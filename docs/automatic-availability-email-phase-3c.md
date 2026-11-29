@@ -1,6 +1,6 @@
 # Phase 3C: Automatic availability email
 
-**Implementation status:** Code path and mocked-provider integration are implemented. Production delivery remains disabled. The Firestore emulator integration and controlled demo still need to run before calling the vertical workflow verified.
+**Implementation status:** The initial request email path remains implemented behind independent safety gates. Phase 3D extends the shared delivery lifecycle to reminders and leader summaries; see the [Phase 3D handoff](automatic-availability-notifications-phase-3d.md) for current integration results and policy. Production delivery remains disabled.
 
 ## Safety controls
 
@@ -73,4 +73,4 @@ The form-creation guard uses an indexed active availability overlap query on `te
 
 ## Not included
 
-Automatic SMS, nonresponder reminders, leader summaries, Auto-fill, schedule draft generation, publication, production activation, a worker, and Heroku Scheduler remain out of scope. Manual SMS, consent and A2P handling are unchanged.
+Phase 3C originally left nonresponder reminders and leader summaries out of scope; Phase 3D now implements both in the shared email lifecycle. Automatic SMS, Auto-fill, schedule draft generation, publication, production activation, a worker, and Heroku Scheduler remain out of scope. Manual SMS, consent and A2P handling are unchanged.

@@ -60,6 +60,7 @@ export const createSchedulingAutomationProcessor = ({
   collections,
   createAvailabilityRequest,
   deliverAvailabilityEmails = async () => ({ blocked: true, reason: "Email delivery is unavailable." }),
+  previewAvailabilityEmails = async () => ({ eligible: false, reason: "Email delivery preview is unavailable." }),
   automaticEmailDeliveryEnabled = false,
   emailDeliveryConfigured = false,
   now = () => new Date(),
@@ -148,16 +149,33 @@ export const createSchedulingAutomationProcessor = ({
         fresh.cycle.createdByAutomation = true;
         fresh.actions = fresh.actions.map((action) => {
           if (!runnableTypes.has(action.actionType)) return action;
+          const emailActivatedAt = Date.parse(latestDefaults.availabilityEmailDeliveryActivatedAt || "");
+          const emailAction = ["availability_follow_up", "leader_summary"].includes(action.actionType);
           const timing = action.actionType === "availability_request"
             ? timingForAction({ action, cycle: fresh.cycle, activationAt, now: now() })
-            : { eligible: Date.parse(action.dueAt || "") >= Date.parse(activationAt || ""), reason: "The action date predates automation activation; leader review is required." };
+            : emailAction
+              ? { eligible: latestDefaults.availabilityEmailDeliveryEnabled === true &&
+                  Number.isFinite(emailActivatedAt) && Date.parse(action.dueAt || "") >= emailActivatedAt,
+                reason: "This action predates email activation and needs explicit administrator catch-up authorization." }
+              : { eligible: false, reason: "This action requires a separate manual workflow." };
           const formCreationPaused = action.actionType === "availability_request" &&
             latestDefaults.availabilityFormCreationEnabled !== true;
-          const state = formCreationPaused ? "pending" : timing.eligible ? "pending" : "review_required";
+          const emailPaused = emailAction && latestDefaults.availabilityEmailDeliveryEnabled !== true;
+          const needsCatchUp = emailAction && latestDefaults.availabilityEmailDeliveryEnabled === true && !timing.eligible;
+          const state = formCreationPaused || emailPaused ? "pending" : timing.eligible ? "pending" : "review_required";
           const reason = timing.eligible ? null : timing.reason;
-          return { ...action, enabled: state === "pending" && !formCreationPaused, state,
+          const deliveryAuthorization = emailAction && timing.eligible ? {
+            kind: "automatic",
+            authorizedAt: now().toISOString(),
+            activationBoundaryAt: latestDefaults.availabilityEmailDeliveryActivatedAt,
+            authorizedBy: null,
+          } : undefined;
+          return { ...action, enabled: state === "pending" && !formCreationPaused && !emailPaused, state,
+            ...(deliveryAuthorization ? { deliveryAuthorization } : {}),
+            ...(needsCatchUp ? { requiresCatchUpAuthorization: true } : {}),
             ...(formCreationPaused ? { lastError: "Automatic availability form creation is disabled." } : {}),
-            ...(!formCreationPaused && reason ? { lastError: reason } : {}) };
+            ...(emailPaused ? { lastError: "Automatic availability email is disabled." } : {}),
+            ...(!formCreationPaused && !emailPaused && reason ? { lastError: reason } : {}) };
         });
         transaction.create(cycleRef, fresh.cycle);
         fresh.actions.forEach((action) => transaction.create(
@@ -224,23 +242,45 @@ export const createSchedulingAutomationProcessor = ({
       const runnableTypes = new Set(["availability_request", "availability_follow_up", "leader_summary"]);
       const updatedActions = actions.map((action) => {
         if (action.actionType === "availability_email_delivery") {
+          if (["completed", "skipped", "canceled", "permanent_failure"].includes(action.state)) return action;
           const eligibleState = ["pending", "retryable_failure", "claimed"].includes(action.state);
-          // A non-delivery run must not revoke an authorization made by a live run.
-          // Claims and retry metadata belong to the action and are never reset here.
-          const shouldEnable = currentDefaults.availabilityEmailDeliveryEnabled !== true
-            ? false
-            : mode === "live" && automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
-                eligibleState && Boolean(action.relatedFormId)
-              ? true
-              : action.enabled;
-          if (shouldEnable !== action.enabled) {
-            transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), {
-              enabled: shouldEnable,
-              updatedAt: now().toISOString(),
-            }, { merge: true });
-            return { ...action, enabled: shouldEnable };
-          }
-          return action;
+          const emailBoundary = Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+          const dueAt = Date.parse(action.dueAt || "");
+          const canAuthorizeAutomatically = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && dueAt >= emailBoundary && eligibleState &&
+            (action.enabled || action.lastError === "Email delivery remains disabled until an authorized live run.") &&
+            !action.deliveryAuthorization;
+          const deliveryAuthorization = canAuthorizeAutomatically ? {
+            kind: "automatic",
+            authorizedAt: now().toISOString(),
+            activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt,
+            authorizedBy: null,
+          } : action.deliveryAuthorization;
+          const enabled = action.state === "claimed" ? action.enabled :
+            currentDefaults.availabilityEmailDeliveryEnabled === true && eligibleState &&
+            Boolean(action.relatedFormId) && Boolean(deliveryAuthorization);
+          const needsCatchUp = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            ["pending", "retryable_failure", "review_required"].includes(action.state) && Boolean(action.relatedFormId) &&
+            Number.isFinite(emailBoundary) && dueAt < emailBoundary &&
+            !deliveryAuthorization;
+          const hasNewAuthorization = Boolean(deliveryAuthorization && !action.deliveryAuthorization);
+          const clearCatchUpRequirement = Boolean(deliveryAuthorization && action.requiresCatchUpAuthorization);
+          const clearDeliveryGateError = Boolean(deliveryAuthorization && [
+            "Email delivery remains disabled until an authorized live run.",
+            "This open availability request predates email activation and needs explicit administrator catch-up authorization.",
+          ].includes(action.lastError));
+          const patch = {
+            ...(enabled !== action.enabled ? { enabled } : {}),
+            ...(hasNewAuthorization ? { deliveryAuthorization } : {}),
+            ...(needsCatchUp ? { requiresCatchUpAuthorization: true,
+              lastError: "This open availability request predates email activation and needs explicit administrator catch-up authorization." } : {}),
+            ...(!needsCatchUp && clearCatchUpRequirement ? { requiresCatchUpAuthorization: false } : {}),
+            ...(!needsCatchUp && clearDeliveryGateError ? { lastError: null } : {}),
+            ...((enabled !== action.enabled || hasNewAuthorization || needsCatchUp || clearCatchUpRequirement || clearDeliveryGateError)
+              ? { updatedAt: now().toISOString() } : {}),
+          };
+          if (Object.keys(patch).length) transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
+          return { ...action, ...patch };
         }
         if (action.actionType === "availability_request" && ["pending", "retryable_failure"].includes(action.state)) {
           if (currentDefaults.availabilityFormCreationEnabled !== true) {
@@ -273,7 +313,58 @@ export const createSchedulingAutomationProcessor = ({
           }
           return action;
         }
-        if (!runnableTypes.has(action.actionType) || ["completed", "skipped", "review_required", "canceled", "permanent_failure"].includes(action.state)) return action;
+        if (!runnableTypes.has(action.actionType)) return action;
+        if (["availability_follow_up", "leader_summary"].includes(action.actionType)) {
+          const terminalLegacyUnsupported = ["pending", "review_required"].includes(action.state) && action.enabled === false &&
+            action.result?.reason === "notification_delivery_disabled" && action.result?.waitingForDelivery === true;
+          const emailBoundary = Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+          const eligibleState = ["pending", "retryable_failure", "claimed"].includes(action.state);
+          const futureAuthorized = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && Date.parse(action.dueAt || "") >= emailBoundary &&
+            (action.enabled || ["Automatic availability email is disabled.",
+              "Email delivery remains disabled until an authorized live run."].includes(action.lastError) || terminalLegacyUnsupported);
+          const restoreLegacy = terminalLegacyUnsupported && currentDefaults.availabilityEmailDeliveryEnabled === true;
+          const deliveryAuthorization = action.deliveryAuthorization ||
+            ((futureAuthorized && eligibleState) || (restoreLegacy && futureAuthorized) ? {
+              kind: "automatic", authorizedAt: now().toISOString(),
+              activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt, authorizedBy: null,
+            } : null);
+          if (terminalLegacyUnsupported && currentDefaults.availabilityEmailDeliveryEnabled === true) {
+            const enable = Boolean(deliveryAuthorization) && futureAuthorized;
+            const patch = enable
+              ? { state: "pending", enabled: true, deliveryAuthorization, requiresCatchUpAuthorization: false,
+                  lastError: null, result: { lifecycle: "ready_after_compatibility_upgrade" }, updatedAt: now().toISOString() }
+              : { state: "review_required", enabled: false, requiresCatchUpAuthorization: true,
+                  lastError: "This action predates email activation and needs explicit administrator catch-up authorization.", updatedAt: now().toISOString() };
+            transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
+            return { ...action, ...patch };
+          }
+          const needsCatchUp = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && Date.parse(action.dueAt || "") < emailBoundary &&
+            Boolean(action.relatedFormId || cycle.availabilityFormIds?.length) &&
+            !deliveryAuthorization && ["pending", "retryable_failure", "review_required"].includes(action.state);
+          if (needsCatchUp && action.requiresCatchUpAuthorization !== true) {
+            const patch = { requiresCatchUpAuthorization: true,
+              lastError: "This action predates email activation and needs explicit administrator catch-up authorization.",
+              updatedAt: now().toISOString() };
+            transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
+            return { ...action, ...patch };
+          }
+          if (deliveryAuthorization && action.state !== "claimed" && ["pending", "retryable_failure"].includes(action.state)) {
+            const shouldEnable = currentDefaults.availabilityEmailDeliveryEnabled === true;
+            const clearDeliveryGateError = ["Automatic availability email is disabled.",
+              "Email delivery remains disabled until an authorized live run.",
+              "This action predates email activation and needs explicit administrator catch-up authorization."].includes(action.lastError);
+            if (!action.deliveryAuthorization || action.enabled !== shouldEnable || action.requiresCatchUpAuthorization || clearDeliveryGateError) {
+              const patch = { deliveryAuthorization, requiresCatchUpAuthorization: false,
+                enabled: shouldEnable, ...(clearDeliveryGateError ? { lastError: null } : {}), updatedAt: now().toISOString() };
+              transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
+              return { ...action, ...patch };
+            }
+          }
+          return action;
+        }
+        if (["completed", "skipped", "review_required", "canceled", "permanent_failure"].includes(action.state)) return action;
         const dueAt = Date.parse(action.dueAt || "");
         if (action.state === "retryable_failure" || action.state === "claimed" || action.state === "pending") return action;
         const timing = action.actionType === "availability_request"
@@ -365,7 +456,8 @@ export const createSchedulingAutomationProcessor = ({
   };
 
   const finalizeAction = async ({ action, claimToken, state, result = null, error = null, retryAt = null,
-    enabledOverride, releaseAttempt = false, enableEmailDelivery = false }) => {
+    enabledOverride, releaseAttempt = false, enableEmailDelivery = false, deliveryAuthorization = null,
+    requiresCatchUpAuthorization = false }) => {
     const actionRef = firestore.collection(collections.teamSchedulingActions).doc(action.actionId);
     return firestore.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(actionRef);
@@ -382,6 +474,12 @@ export const createSchedulingAutomationProcessor = ({
         ? firestore.collection(collections.teamSchedulingActions).doc(schedulingActionIdFor(action.cycleId, "availability_email_delivery"))
         : null;
       const emailDeliverySnapshot = emailDeliveryRef ? await transaction.get(emailDeliveryRef) : null;
+      const linkedActions = (result?.formId || result?.skipped) && action.actionType === "availability_request"
+        ? await Promise.all(["availability_follow_up", "leader_summary"].map((actionType) => {
+          const ref = firestore.collection(collections.teamSchedulingActions).doc(schedulingActionIdFor(action.cycleId, actionType));
+          return transaction.get(ref).then((snapshot) => ({ ref, snapshot }));
+        }))
+        : [];
       const timestamp = now().toISOString();
       const patch = {
         state,
@@ -398,6 +496,9 @@ export const createSchedulingAutomationProcessor = ({
         ...(result?.formId ? { relatedFormId: result.formId } : {}),
         ...(result?.failureClass ? { lastFailureClassification: result.failureClass } :
           state === "completed" ? { lastFailureClassification: null } : {}),
+        ...(result?.reason === "catch_up_authorization_required"
+          ? { requiresCatchUpAuthorization: true }
+          : {}),
         ...(retryAt ? { nextAttemptAt: retryAt } : {}),
         ...(!retryAt ? { nextAttemptAt: null } : {}),
       };
@@ -408,15 +509,36 @@ export const createSchedulingAutomationProcessor = ({
         transaction.set(cycleRef, { availabilityFormIds: formIds, updatedAt: timestamp }, { merge: true });
       }
       if (emailDeliverySnapshot?.exists) {
-        transaction.set(emailDeliveryRef, {
-          state: "pending",
-          enabled: enableEmailDelivery,
-          relatedFormId: result.formId,
-          dueAt: action.dueAt,
-          result: { lifecycle: "awaiting_email_delivery", ...(enableEmailDelivery ? {} : { reason: "delivery_not_authorized_in_this_run" }) },
-          lastError: enableEmailDelivery ? null : "Email delivery remains disabled until an authorized live run.",
-          updatedAt: timestamp,
-        }, { merge: true });
+        const currentDelivery = emailDeliverySnapshot.data();
+        if (!["completed", "skipped", "canceled", "permanent_failure"].includes(currentDelivery.state) && currentDelivery.state !== "claimed") {
+          transaction.set(emailDeliveryRef, {
+            state: currentDelivery.state === "retryable_failure" ? "retryable_failure" : "pending",
+            enabled: enableEmailDelivery && Boolean(deliveryAuthorization),
+            relatedFormId: result.formId,
+            dueAt: currentDelivery.dueAt || action.dueAt,
+            ...(deliveryAuthorization && !currentDelivery.deliveryAuthorization ? { deliveryAuthorization } : {}),
+            requiresCatchUpAuthorization,
+            result: { ...(currentDelivery.result || {}), lifecycle: "awaiting_email_delivery",
+              ...(requiresCatchUpAuthorization ? { reason: "catch_up_authorization_required" } : {}) },
+            lastError: deliveryAuthorization ? null : requiresCatchUpAuthorization
+              ? "This open availability request needs explicit administrator catch-up authorization."
+              : "Email delivery remains disabled until an authorized live run.",
+            updatedAt: timestamp,
+          }, { merge: true });
+        } else if (currentDelivery.state === "claimed" && !currentDelivery.relatedFormId) {
+          transaction.set(emailDeliveryRef, { relatedFormId: result.formId, updatedAt: timestamp }, { merge: true });
+        }
+      }
+      for (const { ref, snapshot } of linkedActions) {
+        if (!snapshot.exists || ["completed", "skipped", "canceled", "permanent_failure", "claimed"].includes(snapshot.data().state)) continue;
+        if (result.skipped) {
+          transaction.set(ref, { state: "skipped", enabled: false, completedAt: timestamp,
+            lastError: result.reason || "The availability request was skipped.",
+            result: { lifecycle: "availability_request_skipped", reason: result.reason || "request_skipped" },
+            updatedAt: timestamp }, { merge: true });
+        } else {
+          transaction.set(ref, { relatedFormId: result.formId, updatedAt: timestamp }, { merge: true });
+        }
       }
       return true;
     });
@@ -436,14 +558,21 @@ export const createSchedulingAutomationProcessor = ({
     if (!team || team.churchId !== action.churchId || team.archivedAt) return { eligible: false, reason: "Team is archived or unavailable." };
     const effective = resolveEffectiveSchedulingSettings({ defaults, override: override || { mode: "inherit" } });
     if (!effective.enabled) return { eligible: false, reason: "Availability automation is disabled for this team." };
-    if (action.actionType === "availability_email_delivery" && defaults.availabilityEmailDeliveryEnabled !== true) {
+    const emailAction = ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType);
+    if (emailAction && defaults.availabilityEmailDeliveryEnabled !== true) {
       return { eligible: false, reason: "Automatic availability email is disabled for this church." };
+    }
+    if (emailAction && (!action.deliveryAuthorization ||
+        !["automatic", "catch_up"].includes(action.deliveryAuthorization.kind) ||
+        !Number.isFinite(Date.parse(action.deliveryAuthorization.authorizedAt || "")) ||
+        !Number.isFinite(Date.parse(action.deliveryAuthorization.activationBoundaryAt || "")))) {
+      return { eligible: false, reason: "This open availability notification needs explicit administrator catch-up authorization." };
     }
     if (action.actionType === "availability_request" && defaults.availabilityFormCreationEnabled !== true) {
       return { eligible: false, reason: "Automatic availability form creation is disabled for this church." };
     }
     if (!cycle || cycle.churchId !== action.churchId || cycle.teamId !== action.teamId || !cycle.automationEnabled ||
-        cycle.activationBoundaryAt !== defaults.availabilityAutomationActivatedAt) {
+        (action.actionType === "availability_request" && cycle.activationBoundaryAt !== defaults.availabilityAutomationActivatedAt)) {
       return { eligible: false, reason: "The saved cycle is not eligible under the current activation." };
     }
     if (action.actionType === "availability_request") {
@@ -638,6 +767,45 @@ export const createSchedulingAutomationProcessor = ({
                 projectedState: savedEmailAction?.state || (automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
                   defaults.availabilityEmailDeliveryEnabled && hasForm && timing.eligible ? "pending" : "disabled"),
                 why: emailWhy });
+              const formIdForPreview = savedEmailAction?.relatedFormId || savedRequestAction?.relatedFormId || availabilityPreview?.formId || "";
+              const emailActivationAt = Date.parse(defaults.availabilityEmailDeliveryActivatedAt || "");
+              for (const purpose of ["availability_follow_up", "leader_summary"]) {
+                const plannedAction = planned.actions.find((action) => action.actionType === purpose);
+                const savedAction = existing && plannedAction
+                  ? await getData(collections.teamSchedulingActions, plannedAction.actionId)
+                  : null;
+                const actionAuthorized = Boolean(savedAction?.deliveryAuthorization) ||
+                  (Number.isFinite(emailActivationAt) && Date.parse(plannedAction?.dueAt || "") >= emailActivationAt &&
+                    defaults.availabilityEmailDeliveryEnabled === true);
+                const purposePreview = existing && formIdForPreview && defaults.availabilityEmailDeliveryEnabled === true
+                  ? await previewAvailabilityEmails({ churchId: currentChurchId, teamId: team.teamId,
+                    cycle: existing || planned.cycle, formId: formIdForPreview, purpose, now })
+                  : { eligible: false, purpose, reason: !existing
+                    ? purpose === "availability_follow_up"
+                      ? "Nonresponders are determined after the initial request; this future cycle has no response data yet."
+                      : "Response totals are calculated after this cycle creates its availability form."
+                    : !defaults.availabilityEmailDeliveryEnabled
+                    ? "Automatic availability email is disabled in church settings."
+                    : "The availability form and personalized requests must be prepared first." };
+                const savedReason = savedAction?.result?.reason || "";
+                const unsupportedHistory = savedReason === "notification_delivery_disabled" &&
+                  savedAction?.result?.waitingForDelivery === true;
+                actions.push({ churchId: currentChurchId, teamId: team.teamId, periodId: targetPeriodId,
+                  cycleId: planned.cycle.cycleId, actionType: purpose,
+                  dueAt: savedAction?.dueAt || plannedAction?.dueAt || null,
+                  existingCycle: Boolean(existing), wouldBe: savedAction ? "reuse" : existing ? "reuse" : "ensure",
+                  projectedState: savedAction?.state || (actionAuthorized ? "pending" : "waiting_for_authorization"),
+                  why: savedAction?.state === "completed"
+                    ? "This notification action is complete and will not replay."
+                    : savedAction?.state === "review_required" && !unsupportedHistory
+                      ? "This action requires leader review and will not reopen automatically."
+                      : unsupportedHistory && !actionAuthorized
+                        ? "This earlier action needs explicit administrator catch-up authorization."
+                        : purposePreview.reason || (purposePreview.eligible
+                          ? `${purpose === "availability_follow_up" ? "Reminder" : "Leader summary"} eligibility is previewed from current records.`
+                          : "This notification is not currently eligible."),
+                  availabilityPreview: purposePreview });
+              }
               if (existing) summary.cyclesReused += 1;
               else summary.cyclesCreated += 1;
               continue;
@@ -694,7 +862,7 @@ export const createSchedulingAutomationProcessor = ({
     for (const candidate of candidates) {
       if (signal?.aborted || now().getTime() >= stopAt || now().getTime() - startedAt >= limits.budgetMs) break;
       if (counts.claimed >= maxActions) break;
-      if (candidate.actionType === "availability_email_delivery" && mode !== "live") continue;
+      if (["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(candidate.actionType) && mode !== "live") continue;
       const runClaimToken = randomUUID();
       const action = await claimAction({ candidate, runId, claimToken: runClaimToken, scope: candidate.scope });
       if (!action) continue;
@@ -726,11 +894,20 @@ export const createSchedulingAutomationProcessor = ({
           continue;
         }
         if (!current.eligible) {
-          if (["availability_email_delivery", "availability_request"].includes(action.actionType) &&
+          if (["availability_email_delivery", "availability_follow_up", "leader_summary", "availability_request"].includes(action.actionType) &&
               /disabled/i.test(current.reason || "")) {
             const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending", enabledOverride: false,
               error: current.reason, result: { lifecycle: "email_delivery_blocked", reason: current.reason }, releaseAttempt: true });
             if (finalized) counts.waitingForDelivery += 1;
+            else counts.staleClaims += 1;
+            continue;
+          }
+          if (["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType) &&
+              /catch-up authorization/i.test(current.reason || "")) {
+            const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "review_required",
+              enabledOverride: false, error: current.reason,
+              result: { lifecycle: "waiting_for_catch_up_authorization", reason: "catch_up_authorization_required" } });
+            if (finalized) counts.reviewRequired += 1;
             else counts.staleClaims += 1;
             continue;
           }
@@ -741,7 +918,7 @@ export const createSchedulingAutomationProcessor = ({
           continue;
         }
         if (action.actionType !== "availability_request") {
-          if (action.actionType === "availability_email_delivery") {
+          if (["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)) {
             if (mode !== "live") continue;
             if (!automaticEmailDeliveryEnabled || !emailDeliveryConfigured) {
               const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending", enabledOverride: false,
@@ -757,12 +934,30 @@ export const createSchedulingAutomationProcessor = ({
               counts.staleClaims += 1;
               continue;
             }
+            let formId = action.relatedFormId || current.cycle.availabilityFormIds?.[0] || "";
+            if (!formId) {
+              const requestAction = await getData(collections.teamSchedulingActions,
+                schedulingActionIdFor(action.cycleId, "availability_request"));
+              formId = requestAction?.relatedFormId || "";
+            }
+            if (!formId) {
+              const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "review_required",
+                error: "The availability form dependency is missing; leader review is required.",
+                result: { lifecycle: "form_dependency_missing" }, enabledOverride: false });
+              if (finalized) counts.reviewRequired += 1;
+              else counts.staleClaims += 1;
+              continue;
+            }
+            const purpose = action.actionType === "availability_email_delivery" ? "availability_request" : action.actionType;
             const delivery = await deliverAvailabilityEmails({
               churchId: action.churchId,
               teamId: action.teamId,
               cycle: current.cycle,
-              formId: action.relatedFormId,
-              operationId: `scheduling-availability-email-${action.cycleId}`,
+              formId,
+              purpose,
+              action,
+              now,
+              operationId: `scheduling-${purpose}-${action.cycleId}`,
               runId,
             });
             if (delivery?.blocked) {
@@ -779,14 +974,15 @@ export const createSchedulingAutomationProcessor = ({
             }
             const completed = Boolean(delivery?.completed);
             const finalized = await finalizeAction({ action, claimToken: runClaimToken,
-              state: delivery?.reviewRequired ? "review_required" : completed ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending",
+              state: delivery?.reviewRequired ? "review_required" : delivery?.skipped ? "skipped" : completed ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending",
               enabledOverride: delivery?.reviewRequired ? false : !completed,
               error: delivery?.reason || null,
               result: { lifecycle: "availability_email_delivery", ...delivery },
               retryAt: delivery?.retryAt || null,
               releaseAttempt: Boolean(delivery?.retryAt),
             });
-            if (finalized && completed) counts.completed += 1;
+            if (finalized && delivery?.skipped) counts.skipped += 1;
+            else if (finalized && completed) counts.completed += 1;
             else if (finalized && delivery?.reviewRequired) counts.reviewRequired += 1;
             else if (finalized) counts.waitingForDelivery += 1;
             else counts.staleClaims += 1;
@@ -821,10 +1017,19 @@ export const createSchedulingAutomationProcessor = ({
           cycle: current.cycle,
           operationId: `scheduling-availability-${action.cycleId}`,
         });
+        const emailActivatedAt = Date.parse(current.defaults?.availabilityEmailDeliveryActivatedAt || "");
+        const emailDeliveryActive = current.defaults?.availabilityEmailDeliveryEnabled === true;
+        const emailActionDateIsFuture = Number.isFinite(emailActivatedAt) && Date.parse(action.dueAt || "") >= emailActivatedAt;
+        const emailAuthorizedThisRun = mode === "live" && automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
+          emailDeliveryActive && emailActionDateIsFuture;
         const finalized = await finalizeAction({ action, claimToken: runClaimToken,
           state: result.skipped ? "skipped" : "completed",
-          enableEmailDelivery: mode === "live" && automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
-            current.defaults?.availabilityEmailDeliveryEnabled === true,
+          enableEmailDelivery: emailAuthorizedThisRun,
+          deliveryAuthorization: emailAuthorizedThisRun
+            ? { kind: "automatic", authorizedAt: now().toISOString(),
+                activationBoundaryAt: current.defaults.availabilityEmailDeliveryActivatedAt, authorizedBy: null }
+            : null,
+          requiresCatchUpAuthorization: emailDeliveryActive && Number.isFinite(emailActivatedAt) && !emailActionDateIsFuture,
           error: result.skipped ? result.reason : null,
           result: { formId: result.formId, recipientCount: Number(result.recipientCount || 0),
             skippedRecipientCount: Number(result.skippedRecipientCount || 0), reused: Boolean(result.reused),

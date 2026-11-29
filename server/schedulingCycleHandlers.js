@@ -7,6 +7,7 @@ import {
   normalizeSchedulingAutomationSettings,
   planSchedulingCycle,
   resolveEffectiveSchedulingSettings,
+  schedulingActionIdFor,
   schedulingCycleIdFor,
   schedulingSettingsIdFor,
 } from "./schedulingCycles.js";
@@ -521,6 +522,111 @@ export const createSchedulingCycleHandlers = ({
     }
   };
 
+  const authorizeSchedulingEmailCatchUp = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const teamId = String(req.params.teamId || "").trim();
+      const actionId = String(req.params.actionId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(actionId)) throw httpError(400, "Scheduling action is invalid.");
+      if (req.body?.confirmed !== true) throw httpError(409, "Confirm this specific catch-up notification before authorizing it.");
+      const actor = await requireAdminSession(req, churchId);
+      const [church, team, { defaults, override, effective }] = await Promise.all([
+        readChurch(churchId), readTeam(churchId, teamId), readSettings(churchId, teamId),
+      ]);
+      if (church.archivedAt || !defaults.availabilityAutomationEnabled || !defaults.availabilityEmailDeliveryEnabled || !effective.enabled) {
+        throw httpError(409, "Church email delivery and team scheduling automation must be enabled before catch-up authorization.");
+      }
+      const db = requireFirestore();
+      if (!db) throw httpError(503, "Durable scheduling state is unavailable.");
+      const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId);
+      const preview = await actionRef.get();
+      if (!preview.exists) throw httpError(404, "Scheduling action not found.");
+      const previewAction = preview.data();
+      if (previewAction.churchId !== churchId || previewAction.teamId !== teamId ||
+          !["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(previewAction.actionType)) {
+        throw httpError(404, "Scheduling action not found.");
+      }
+      const cycleRef = db.collection(COLLECTIONS.teamSchedulingCycles).doc(previewAction.cycleId);
+      const requestRef = db.collection(COLLECTIONS.teamSchedulingActions)
+        .doc(schedulingActionIdFor(previewAction.cycleId, "availability_request"));
+      const cycleSnapshot = await cycleRef.get();
+      if (!cycleSnapshot.exists) throw httpError(409, "The scheduling cycle is no longer available.");
+      const cycle = cycleSnapshot.data();
+      let formId = String(previewAction.relatedFormId || cycle.availabilityFormIds?.[0] || "");
+      if (!formId) {
+        const requestId = schedulingActionIdFor(previewAction.cycleId, "availability_request");
+        const request = await getDoc(COLLECTIONS.teamSchedulingActions, requestId);
+        formId = String(request?.relatedFormId || "");
+      }
+      if (!formId) throw httpError(409, "Create or select the cycle's availability form before authorizing catch-up.");
+      const formRef = db.collection(COLLECTIONS.teamIntakeForms).doc(formId);
+      const timestamp = nowIso();
+      const result = await db.runTransaction(async (transaction) => {
+        const [actionSnapshot, currentCycleSnapshot, formSnapshot, defaultsSnapshot, overrideSnapshot, churchSnapshot, teamSnapshot, requestSnapshot] = await Promise.all([
+          transaction.get(actionRef), transaction.get(cycleRef), transaction.get(formRef),
+          transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(defaultsId(churchId))),
+          transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(overrideId(churchId, teamId))),
+          transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+          transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+          transaction.get(requestRef),
+        ]);
+        if (!actionSnapshot.exists || !currentCycleSnapshot.exists || !formSnapshot.exists) throw httpError(409, "The scheduling action or form changed. Reload before authorizing catch-up.");
+        const action = actionSnapshot.data();
+        const currentCycle = currentCycleSnapshot.data();
+        const form = formSnapshot.data();
+        const currentRequest = requestSnapshot.exists ? requestSnapshot.data() : null;
+        const associatedFormId = action.relatedFormId || currentCycle.availabilityFormIds?.[0] || currentRequest?.relatedFormId || "";
+        const currentDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : defaults;
+        const currentOverride = overrideSnapshot.exists ? overrideSnapshot.data() : override;
+        const currentEffective = resolveEffectiveSchedulingSettings({ defaults: currentDefaults, override: currentOverride || { mode: "inherit" } });
+        if (action.churchId !== churchId || action.teamId !== teamId || action.cycleId !== previewAction.cycleId ||
+            action.actionType !== previewAction.actionType || action.state === "claimed" ||
+            ["completed", "skipped", "canceled", "permanent_failure"].includes(action.state) || associatedFormId !== formId) {
+          throw httpError(409, "This scheduling action is no longer eligible for catch-up authorization.");
+        }
+        const legacyUnsupported = action.result?.reason === "notification_delivery_disabled" && action.result?.waitingForDelivery === true;
+        if (!action.requiresCatchUpAuthorization && !legacyUnsupported) {
+          throw httpError(409, "This action has no recorded catch-up authorization requirement.");
+        }
+        if (!churchSnapshot.exists || churchSnapshot.data().archivedAt || !teamSnapshot.exists ||
+            teamSnapshot.data().churchId !== churchId || teamSnapshot.data().archivedAt ||
+            !currentDefaults.availabilityAutomationEnabled || !currentDefaults.availabilityEmailDeliveryEnabled || !currentEffective.enabled ||
+            !currentCycle.automationEnabled || form.churchId !== churchId || form.purpose !== "team_availability" ||
+            form.schedulingCycleId && form.schedulingCycleId !== action.cycleId || !form.active || form.archivedAt) {
+          throw httpError(409, "The church, team, cycle, or availability form is no longer eligible.");
+        }
+        const deadline = Date.parse(currentCycle.deadlines?.availabilityResponse?.dueAt || "");
+        if (!Number.isFinite(deadline) || deadline <= Date.parse(timestamp) ||
+            !form.responseDeadline || calendarDateInTimeZone(timestamp, churchSnapshot.data().serviceTimeZone || "UTC") > form.responseDeadline) {
+          throw httpError(409, "The availability response deadline has passed.");
+        }
+        const authorization = {
+          kind: "catch_up",
+          authorizedAt: timestamp,
+          activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt || timestamp,
+          authorizedBy: actorUid(actor),
+        };
+        const patch = {
+          state: action.state === "retryable_failure" ? "retryable_failure" : "pending",
+          enabled: true,
+          deliveryAuthorization: authorization,
+          requiresCatchUpAuthorization: false,
+          lastError: null,
+          updatedAt: timestamp,
+          audit: { ...(action.audit || {}), updatedBy: actorUid(actor) },
+        };
+        transaction.set(actionRef, patch, { merge: true });
+        return { actionId, ...action, ...patch };
+      });
+      await recordSettingsAudit({ actor, churchId, teamId, revision: defaults.revision,
+        type: "scheduling_email_catch_up_authorized", details: { actionId, actionType: result.actionType, cycleId: result.cycleId } });
+      return res.json({ success: true, action: result });
+    } catch (error) {
+      return sendError(res, error, "Could not authorize this scheduling notification.");
+    }
+  };
+
   const ensureSchedulingCycle = async (req, res) => {
     try {
       await assertCsrf(req);
@@ -606,6 +712,7 @@ export const createSchedulingCycleHandlers = ({
     saveTeamSchedulingOverride,
     setAvailabilityAutomation,
     setAvailabilityEmailDelivery,
+    authorizeSchedulingEmailCatchUp,
     ensureSchedulingCycle,
   };
 };

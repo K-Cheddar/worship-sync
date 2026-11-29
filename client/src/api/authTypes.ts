@@ -451,6 +451,13 @@ export type SchedulingCycleAction = {
   claimExpiresAt: string | null;
   lastAttemptAt: string | null;
   nextAttemptAt?: string | null;
+  requiresCatchUpAuthorization?: boolean;
+  deliveryAuthorization?: {
+    kind: "automatic" | "catch_up";
+    authorizedAt: string;
+    activationBoundaryAt: string;
+    authorizedBy: string | null;
+  } | null;
   completedAt: string | null;
   lastFailureClassification?: "transient" | "review_required" | "uncertain_or_permanent" | null;
   lastError: string | null;

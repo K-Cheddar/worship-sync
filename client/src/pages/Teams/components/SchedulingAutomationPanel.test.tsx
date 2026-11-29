@@ -4,6 +4,7 @@ import {
   getSchedulingAutomation,
   getSchedulingCycle,
   previewSchedulingCycle,
+  authorizeSchedulingEmailCatchUp,
   saveChurchSchedulingDefaults,
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
@@ -22,6 +23,7 @@ jest.mock("../../../api/auth", () => ({
   saveChurchSchedulingDefaults: jest.fn(),
   setAvailabilityAutomation: jest.fn(),
   setAvailabilityEmailDelivery: jest.fn(),
+  authorizeSchedulingEmailCatchUp: jest.fn(),
   saveTeamSchedulingOverride: jest.fn(),
 }));
 
@@ -142,6 +144,7 @@ const renderPanel = () => {
     success: true, defaults: { ...response().defaults, availabilityEmailDeliveryEnabled: true },
     availabilitySmsDeliveryEnabled: false,
   });
+  jest.mocked(authorizeSchedulingEmailCatchUp).mockResolvedValue({ success: true, action: actions[0] });
   return render(
     <SchedulingAutomationPanel
       churchId="church-1"
@@ -287,4 +290,68 @@ it("reports provider acceptance and failures separately in the saved timeline", 
 
   expect(await screen.findByText("1 accepted by provider, 1 failed")).toBeInTheDocument();
   expect(screen.getByText("Completed with failures")).toBeInTheDocument();
+});
+
+it("authorizes only the selected open notification for catch-up and reloads its saved state", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const catchUpAction: SchedulingCycleAction = {
+    ...actions[0],
+    actionId: "action-follow-up",
+    id: "availability_follow_up",
+    actionType: "availability_follow_up",
+    state: "review_required",
+    requiresCatchUpAuthorization: true,
+    lastError: "This action predates email activation and needs explicit administrator catch-up authorization.",
+  };
+  jest.mocked(getSchedulingCycle)
+    .mockResolvedValueOnce({ success: true, savedCycle: cycle, savedActions: [catchUpAction] })
+    .mockResolvedValueOnce({ success: true, savedCycle: cycle, savedActions: [{
+      ...catchUpAction, state: "pending", enabled: true, requiresCatchUpAuthorization: false,
+    }] });
+  renderPanel();
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(await screen.findByRole("button", { name: "Authorize catch-up" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("Remind nonresponders"));
+  expect(authorizeSchedulingEmailCatchUp).toHaveBeenCalledWith("church-1", "team-1", "action-follow-up");
+  await waitFor(() => expect(getSchedulingCycle).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText("Pending delivery")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Authorize catch-up" })).not.toBeInTheDocument();
+  confirm.mockRestore();
+});
+
+it("ignores a catch-up response after the selected team changes", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const catchUpAction: SchedulingCycleAction = {
+    ...actions[0], actionId: "action-follow-up", id: "availability_follow_up",
+    actionType: "availability_follow_up", state: "review_required", requiresCatchUpAuthorization: true,
+  };
+  jest.mocked(getSchedulingCycle).mockResolvedValueOnce({
+    success: true, savedCycle: cycle, savedActions: [catchUpAction],
+  });
+  let finishAuthorization: (() => void) | undefined;
+  const view = renderPanel();
+  jest.mocked(authorizeSchedulingEmailCatchUp).mockImplementation(async () => {
+    await new Promise<void>((resolve) => { finishAuthorization = resolve; });
+    return { success: true, action: catchUpAction };
+  });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(await screen.findByRole("button", { name: "Authorize catch-up" }));
+  await waitFor(() => expect(finishAuthorization).toBeDefined());
+  const oldTeamReads = jest.mocked(getSchedulingCycle).mock.calls
+    .filter(([, requestedTeamId]) => requestedTeamId === "team-1").length;
+
+  view.rerender(
+    <SchedulingAutomationPanel churchId="church-1" teamId="team-2" teamName="Media"
+      periodId="2026-12" existingScheduleStatus="No saved schedule for this period."
+      serviceTimeZone="America/New_York" canManageTeam canManageDefaults />,
+  );
+  await waitFor(() => expect(getSchedulingCycle).toHaveBeenCalledWith("church-1", "team-2", "2026-12"));
+  finishAuthorization?.();
+  await waitFor(() => expect(jest.mocked(getSchedulingCycle).mock.calls
+    .filter(([, requestedTeamId]) => requestedTeamId === "team-1")).toHaveLength(oldTeamReads));
+  expect(screen.queryByText("Pending delivery")).not.toBeInTheDocument();
+  confirm.mockRestore();
 });

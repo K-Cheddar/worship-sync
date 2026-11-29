@@ -3,6 +3,8 @@ import React, { type ReactElement } from "react";
 import {
   AccountRestoredEmail,
   AvailabilityRequestEmail,
+  AvailabilityReminderEmail,
+  AvailabilitySummaryEmail,
   AdminRecoveryRequestEmail,
   InviteAcceptedAdminEmail,
   InviteEmail,
@@ -118,6 +120,31 @@ export async function renderAvailabilityRequestEmail(props: {
   availabilityUrl: string;
 }) {
   return renderEmailHtmlAndText(<AvailabilityRequestEmail {...props} />);
+}
+
+export async function renderAvailabilityReminderEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+}) {
+  return renderEmailHtmlAndText(<AvailabilityReminderEmail {...props} />);
+}
+
+export async function renderAvailabilitySummaryEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  volunteersRequested: number;
+  responsesReceived: number;
+  responsesOutstanding: number;
+  responseDeadline: string;
+  preparationDeadline: string;
+  reviewUrl: string;
+}) {
+  return renderEmailHtmlAndText(<AvailabilitySummaryEmail {...props} />);
 }
 
 export async function renderServicePlanShareEmail(props: {

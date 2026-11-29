@@ -1740,6 +1740,10 @@ app.post(
   authHandlers.setAvailabilityEmailDelivery,
 );
 app.post(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId/actions/:actionId/catch-up",
+  authHandlers.authorizeSchedulingEmailCatchUp,
+);
+app.post(
   "/api/churches/:churchId/scheduling-automation/teams/:teamId",
   authHandlers.saveTeamSchedulingOverride,
 );

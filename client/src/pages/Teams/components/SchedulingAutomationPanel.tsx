@@ -10,6 +10,7 @@ import {
   saveTeamSchedulingOverride,
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
+  authorizeSchedulingEmailCatchUp,
   type SchedulingAutomationResponse,
 } from "../../../api/auth";
 import type {
@@ -166,7 +167,12 @@ const SettingsFields = ({
   </div>
 );
 
-const Timeline = ({ plan, serviceTimeZone }: { plan: PlannedCycle; serviceTimeZone: string | null }) => (
+const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, catchUpActionId = "" }: {
+  plan: PlannedCycle;
+  serviceTimeZone: string | null;
+  onAuthorizeCatchUp?: (action: SchedulingCycleAction) => void;
+  catchUpActionId?: string;
+}) => (
   <ol aria-label="Scheduling timeline" className="space-y-2">
     {plan.actions.map((action) => (
       <li key={action.actionId} className="flex min-w-0 items-start justify-between gap-3 rounded-lg border border-gray-700/80 bg-gray-950/30 px-3 py-2">
@@ -183,12 +189,16 @@ const Timeline = ({ plan, serviceTimeZone }: { plan: PlannedCycle; serviceTimeZo
           ) : (
             <p className="text-sm text-gray-300">Leader decision; publication is never automatic.</p>
           )}
-          {action.actionType === "availability_email_delivery" && action.result ? (() => {
+          {["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType) && action.result ? (() => {
             const result = action.result || {};
             const accepted = Number(result.acceptedCount || 0);
             const eligible = Number(result.emailEligibleCount || 0);
             const withoutEmail = Number(result.noEmailContactCount || 0);
             const details = [
+              ...(action.actionType === "availability_follow_up" && Number(result.recipientCount || 0)
+                ? [`${Number(result.recipientCount)} nonresponders checked`] : []),
+              ...(action.actionType === "leader_summary" && Number(result.volunteersRequested || 0)
+                ? [`${Number(result.responsesReceived || 0)} of ${Number(result.volunteersRequested)} volunteers responded, ${Number(result.responsesOutstanding || 0)} outstanding`] : []),
               ...(eligible || accepted ? [`${accepted} accepted by provider`] : []),
               ...(Number(result.failedCount || 0) ? [`${Number(result.failedCount)} failed`] : []),
               ...(Number(result.pendingCount || 0) + Number(result.retryableFailureCount || 0)
@@ -202,13 +212,33 @@ const Timeline = ({ plan, serviceTimeZone }: { plan: PlannedCycle; serviceTimeZo
             if (details.length) return <p className="mt-1 text-xs text-gray-400">{details.join(", ")}</p>;
             return action.lastError ? <p className="mt-1 text-xs text-amber-200">{action.lastError}</p> : null;
           })() : null}
+          {action.requiresCatchUpAuthorization ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <p className="text-xs text-amber-200">This open notification predates email activation and needs one-time administrator authorization.</p>
+              {onAuthorizeCatchUp ? (
+                <Button variant="tertiary" isLoading={catchUpActionId === action.actionId}
+                  disabled={Boolean(catchUpActionId)} onClick={() => onAuthorizeCatchUp(action)}>
+                  Authorize catch-up
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
         <span className="shrink-0 rounded-full bg-gray-800 px-2 py-1 text-xs text-gray-300">
-          {action.state === "manual" ? "Manual" : action.state === "completed"
-            ? action.actionType === "availability_email_delivery" && Number(action.result?.failedCount || 0) > 0
-              ? "Completed with failures"
+          {action.requiresCatchUpAuthorization ? "Waiting for authorization" : action.state === "manual" ? "Manual" : action.state === "completed"
+            ? ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)
+              ? Number(action.result?.uncertainCount || 0) > 0 ? "Needs review"
+                : Number(action.result?.failedCount || 0) > 0 ? "Completed with failures"
+                  : Number(action.result?.acceptedCount || 0) > 0 ? "Accepted by provider" : "Completed"
               : "Completed"
-            : action.state === "skipped" ? "Skipped" : action.state === "review_required" ? "Needs attention" : action.state === "retryable_failure" ? "Retry pending" : "Upcoming"}
+            : action.state === "skipped" ? "Skipped"
+              : action.state === "review_required" ? "Needs attention"
+                : action.state === "retryable_failure" ? "Retry pending"
+                  : action.state === "claimed" ? "In progress"
+                    : ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)
+                      ? action.enabled ? "Pending delivery" : "Waiting"
+                      : action.state === "planned" ? "Upcoming"
+                        : !action.enabled ? "Waiting" : "Upcoming"}
         </span>
       </li>
     ))}
@@ -245,6 +275,7 @@ export const SchedulingAutomationPanel = ({
   const [saving, setSaving] = useState(false);
   const [activationSaving, setActivationSaving] = useState(false);
   const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
+  const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [isOpen, setIsOpen] = useState(false);
@@ -292,6 +323,7 @@ export const SchedulingAutomationPanel = ({
     setPreview(null);
     setSaveError("");
     setPreviewError("");
+    setCatchUpActionId("");
     settingsRequestRef.current += 1;
     cycleRequestRef.current += 1;
     previewRequestRef.current += 1;
@@ -309,6 +341,7 @@ export const SchedulingAutomationPanel = ({
     const requestId = ++cycleRequestRef.current;
     const requestedOwner = ownerKey;
     setCycleLoading(true);
+    setCatchUpActionId("");
     setSnapshot(null);
     setSavedActions([]);
     void getSchedulingCycle(churchId, teamId, periodId).then((result) => {
@@ -380,6 +413,30 @@ export const SchedulingAutomationPanel = ({
   const savedView = useMemo(() => snapshot
     ? cycleFromSaved(snapshot, savedActions)
     : null, [savedActions, snapshot]);
+
+  const authorizeCatchUp = async (action: SchedulingCycleAction) => {
+    if (!canManageDefaults || action.requiresCatchUpAuthorization !== true) return;
+    const requestedOwner = ownerKey;
+    const label = actionTitles[action.actionType] || "availability notification";
+    if (!window.confirm(`Authorize one catch-up email for “${label}”? It will be sent only if the form, recipient, and current settings still pass their checks.`)) return;
+    const requestId = ++cycleRequestRef.current;
+    setCatchUpActionId(action.actionId);
+    setSaveError("");
+    try {
+      await authorizeSchedulingEmailCatchUp(churchId, teamId, action.actionId);
+      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      const result = await getSchedulingCycle(churchId, teamId, periodId);
+      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      setSnapshot(result.savedCycle || null);
+      setSavedActions(result.savedActions || []);
+    } catch (error) {
+      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not authorize this catch-up notification.");
+      }
+    } finally {
+      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) setCatchUpActionId("");
+    }
+  };
 
   const save = async () => {
     if (!currentData) return;
@@ -692,7 +749,9 @@ export const SchedulingAutomationPanel = ({
                 <h3 className="font-semibold text-gray-100">{savedView ? "Saved cycle timeline" : "Future settings preview"}</h3>
                 <p className="text-xs text-gray-400">{serviceTimeZone || "Church timezone unavailable"} · {effectiveForDraft?.localExecutionTime || "09:00"}</p>
               </div>
-              {savedView ? <Timeline plan={savedView} serviceTimeZone={serviceTimeZone} /> : preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
+              {savedView ? <Timeline plan={savedView} serviceTimeZone={serviceTimeZone}
+                onAuthorizeCatchUp={canManageDefaults ? (action) => void authorizeCatchUp(action) : undefined}
+                catchUpActionId={catchUpActionId} /> : preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
                 <p role="status" className="text-sm text-gray-400">{cycleLoading ? "Loading saved cycle…" : "Calculating timeline…"}</p>
               )}
               {savedView ? (

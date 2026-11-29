@@ -2,6 +2,6 @@
   "id": "2026-11-24-scheduling-automation",
   "date": "2026-11-24",
   "type": "improved",
-  "title": "Automatic availability requests",
-  "description": "Church administrators can prepare availability forms and personalized links automatically, then separately enable initial email delivery and track provider acceptance. Email and SMS automation stay off by default; manual SMS is unchanged."
+  "title": "Automatic availability collection",
+  "description": "Churches can prepare availability forms and, when enabled, send initial requests, nonresponder reminders, and leader summaries while tracking each result; email stays opt-in and manual SMS is unchanged."
 }

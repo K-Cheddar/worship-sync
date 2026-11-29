@@ -2752,6 +2752,18 @@ export const setAvailabilityEmailDelivery = async (
   body: JSON.stringify(body),
 });
 
+export const authorizeSchedulingEmailCatchUp = async (
+  churchId: string,
+  teamId: string,
+  actionId: string,
+) => apiFetch<{
+  success: boolean;
+  action: SchedulingCycleAction;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/actions/${encodeURIComponent(actionId)}/catch-up`, {
+  method: "POST",
+  body: JSON.stringify({ confirmed: true }),
+});
+
 export const saveTeamSchedulingOverride = async (
   churchId: string,
   teamId: string,

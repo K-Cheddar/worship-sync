@@ -58,6 +58,7 @@ import {
 } from "./scheduleResponses.js";
 import { createVolunteerOperations } from "./volunteerOperations.js";
 import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
+import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailabilityEmailOperations.js";
 import { resolveEffectiveSchedulingSettings, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
@@ -307,6 +308,8 @@ export const createTeamsAuthHandlers = ({
   getMembershipForUser = async () => null,
   renderScheduleAssignmentEmail,
   renderAvailabilityRequestEmail,
+  renderAvailabilityReminderEmail,
+  renderAvailabilitySummaryEmail,
   renderServicePlanShareEmail,
   sendRosterMemberInvite,
   linkVolunteerRosterMember,
@@ -13013,444 +13016,45 @@ export const createTeamsAuthHandlers = ({
     return { form: { formId, ...form }, results };
   };
 
-  const deliverAutomatedAvailabilityEmails = async ({ churchId, teamId, cycle, formId, operationId, runId }) => {
-    const db = requireFirestore?.();
-    const blocked = (reason) => ({ blocked: true, completed: false, reason });
-    if (!automaticEmailDeliveryEnabled) return blocked("The server automatic email gate is disabled.");
-    const providerConfigured = typeof emailDeliveryConfigured === "function"
-      ? emailDeliveryConfigured()
-      : emailDeliveryConfigured;
-    if (!providerConfigured || typeof sendEmail !== "function" || typeof renderAvailabilityRequestEmail !== "function") {
-      return blocked("Resend automatic email delivery is not configured.");
-    }
-    if (!db || !cycle?.cycleId || !formId || !operationId) {
-      return { reviewRequired: true, completed: false, reason: "Durable email delivery state is unavailable." };
-    }
+  const automatedAvailabilityEmailOperations = createSchedulingAvailabilityEmailOperations({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getChurchById,
+    getUserByUid,
+    getMembershipForUser,
+    listMembershipsForChurch,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    assertTeamIntakeFormIsOpen,
+    assertTeamIntakeFormResponseDeadline,
+    prepareAvailabilityNotificationRecipients,
+    getTeamAvailabilityScopeRecords,
+    isMemberWithinTeamAvailabilityScope,
+    hashValue,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderAvailabilityRequestEmail,
+    renderAvailabilityReminderEmail,
+    renderAvailabilitySummaryEmail,
+    appBaseUrl: APP_BASE_URL,
+  });
 
-    const currentAuthorization = async () => {
-      const [church, defaults, team, override, savedCycle, form] = await Promise.all([
-        getDoc(COLLECTIONS.churches, churchId),
-        getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
-        getDoc(COLLECTIONS.teams, teamId),
-        getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId, teamId })),
-        getDoc(COLLECTIONS.teamSchedulingCycles, cycle.cycleId),
-        getDoc(COLLECTIONS.teamIntakeForms, formId),
-      ]);
-      if (!church || church.archivedAt || !defaults?.availabilityAutomationEnabled) {
-        return { eligible: false, reason: "Church availability automation is disabled." };
-      }
-      if (defaults.availabilityEmailDeliveryEnabled !== true) {
-        return { eligible: false, reason: "Automatic availability email is disabled for this church." };
-      }
-      if (!team || team.churchId !== churchId || team.archivedAt) {
-        return { eligible: false, reason: "Team is archived or unavailable." };
-      }
-      const effective = resolveEffectiveSchedulingSettings({ defaults, override: override || { mode: "inherit" } });
-      if (!effective.enabled) return { eligible: false, reason: "Availability automation is disabled for this team." };
-      if (!savedCycle || savedCycle.churchId !== churchId || savedCycle.teamId !== teamId ||
-          savedCycle.activationBoundaryAt !== defaults.availabilityAutomationActivatedAt) {
-        return { eligible: false, reason: "The saved cycle is no longer active." };
-      }
-      if (!form || form.churchId !== churchId || form.purpose !== "team_availability" ||
-          (form.schedulingCycleId && form.schedulingCycleId !== cycle.cycleId) || !form.active || form.archivedAt) {
-        return { eligible: false, reason: "The availability form is closed or unavailable." };
-      }
-      try {
-        assertTeamIntakeFormIsOpen(form);
-        assertTeamIntakeFormResponseDeadline(form, church.serviceTimeZone || "UTC");
-      } catch {
-        return { eligible: false, reason: "The availability response window has expired." };
-      }
-      return { eligible: true, church, defaults, team, form };
-    };
-
-    const initialAuthorization = await currentAuthorization();
-    if (!initialAuthorization.eligible) return blocked(initialAuthorization.reason);
-    const recipientQuery = db.collection(COLLECTIONS.teamIntakeRecipients)
-      .where("churchId", "==", churchId)
-      .where("formId", "==", formId)
-      .limit(501);
-    const recipientSnapshot = await recipientQuery.get();
-    if (recipientSnapshot.size > 500) {
-      return { reviewRequired: true, completed: false,
-        reason: "The form has more than 500 personalized requests; delivery requires a smaller reviewed batch." };
-    }
-    const candidateMemberIds = recipientSnapshot.docs.map((doc) => doc.data().memberId).filter(Boolean);
-    const prepared = await prepareAvailabilityNotificationRecipients({
-      churchId,
-      formId,
-      memberIds: candidateMemberIds,
-      purpose: "availability_request",
-      audienceType: "not_contacted",
-      actorUid: "scheduling-automation",
-      channel: "email",
-    });
-    const preparedByMemberId = new Map((prepared.results || []).map((row) => [row.memberId, row]));
-    const counts = { recipientCount: 0, emailEligibleCount: 0, noEmailContactCount: 0,
-      preferenceSkippedCount: 0, acceptedCount: 0, failedCount: 0, suppressedCount: 0, retryableFailureCount: 0,
-      uncertainCount: 0, pendingCount: 0, intentCount: 0 };
-    const emailCandidates = [];
-    for (const memberId of candidateMemberIds) {
-      const result = preparedByMemberId.get(memberId);
-      if (!result?.recipient || result.recipient.revokedAt || result.recipient.respondedAt || !result.publicUrl || !result.member) continue;
-      counts.recipientCount += 1;
-      const member = result.member;
-      const linkedUser = member.userId ? await getUserByUid(member.userId) : null;
-      const membership = member.userId ? await getMembershipForUser(member.userId, churchId) : null;
-      if (member.userId && (!membership || membership.status !== "active")) {
-        counts.preferenceSkippedCount += 1;
-        continue;
-      }
-      const address = resolveMemberAddress(member, () => ({
-        email: linkedUser?.primaryEmail || linkedUser?.email || "",
-      }));
-      const email = normalizeEmail(address.email || "");
-      if (!address.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        counts.noEmailContactCount += 1;
-        continue;
-      }
-      if (membership && !isNotificationEnabled("availabilityRequests",
-        normalizeNotificationPreferences(membership.notifications).availabilityRequests)) {
-        counts.preferenceSkippedCount += 1;
-        continue;
-      }
-      emailCandidates.push({ ...result, email, member, membership });
-    }
-    counts.emailEligibleCount = emailCandidates.length;
-
-    const suppressUnclaimedIntent = async ({ ref, reason }) => db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists || !["ready", "retryable_failure"].includes(snapshot.data().status)) return false;
-      transaction.set(ref, {
-        status: "suppressed",
-        suppressionReason: reason,
-        nextAttemptAt: null,
-        updatedAt: nowIso(),
-      }, { merge: true });
-      return true;
+  const deliverAutomatedAvailabilityEmails = (options = {}) =>
+    automatedAvailabilityEmailOperations.deliver({
+      ...options,
+      purpose: options.purpose || "availability_request",
+      now: options.now || (() => new Date()),
     });
 
-    const periodDate = new Date(`${cycle.periodId}-01T12:00:00.000Z`);
-    const periodLabel = new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(periodDate);
-    const deadlineDate = String(prepared.form?.responseDeadline || "");
-    const responseDeadline = deadlineDate
-      ? new Intl.DateTimeFormat("en-US", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" })
-          .format(new Date(`${deadlineDate}T12:00:00.000Z`))
-      : "the requested date";
-    const intentRefs = [];
-    for (const candidate of emailCandidates) {
-      const logicalIdentity = [churchId, cycle.cycleId, formId, candidate.recipient.recipientId,
-        "availability_request", "email"].join("|");
-      const idempotencyKey = hashValue(logicalIdentity);
-      const intentId = hashValue(`${churchId}|notification-intent|${idempotencyKey}`);
-      const providerIdempotencyKey = hashValue(`resend|${logicalIdentity}`);
-      const ref = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
-      const timestamp = nowIso();
-      const created = await db.runTransaction(async (transaction) => {
-        const existing = await transaction.get(ref);
-        if (existing.exists) {
-          const current = existing.data();
-          if (current.channel !== "email" || current.churchId !== churchId || current.formId !== formId ||
-              current.recipientId !== candidate.recipient.recipientId || current.idempotencyKey !== idempotencyKey) {
-            return { reviewRequired: true };
-          }
-          return { created: false, status: current.status };
-        }
-        transaction.create(ref, {
-          intentId,
-          churchId,
-          intentType: "availability_request",
-          sourceType: "scheduling_cycle",
-          sourceId: cycle.cycleId,
-          sourceVersion: formId,
-          memberId: candidate.member.memberId,
-          recipientId: candidate.recipient.recipientId,
-          formId,
-          cycleId: cycle.cycleId,
-          operationId,
-          createdByRunId: runId,
-          channel: "email",
-          idempotencyKey,
-          providerIdempotencyKey,
-          status: "ready",
-          attemptCount: 0,
-          createdByAutomation: true,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        });
-        return { created: true, status: "ready" };
-      });
-      if (created.reviewRequired || ![
-        "ready", "sending", "sent", "failed", "suppressed", "unknown", "review_required", "retryable_failure",
-      ].includes(created.status)) {
-        return { reviewRequired: true, completed: false, reason: "An email intent identity is occupied by unrelated delivery data." };
-      }
-      if (["ready", "sending", "retryable_failure"].includes(created.status)) {
-        intentRefs.push({ ref, intentId, candidate, providerIdempotencyKey });
-      }
-    }
-    counts.intentCount = intentRefs.length;
-
-    // Candidates describe current eligibility, not the durable work already
-    // queued. Reconcile orphaned intents independently before counting them.
-    const existingIntents = await db.collection(COLLECTIONS.notificationIntents)
-      .where("churchId", "==", churchId).where("formId", "==", formId).limit(501).get();
-    if (existingIntents.size > 500) {
-      return { reviewRequired: true, completed: false, reason: "Availability email history exceeded its safe review limit.", ...counts };
-    }
-    const eligibleMembers = new Set(emailCandidates.map((candidate) => candidate.member.memberId));
-    await mapWithConcurrency(existingIntents.docs, 4, async (doc) => {
-      const intent = doc.data();
-      if (intent.channel !== "email" || intent.sourceType !== "scheduling_cycle" ||
-          intent.sourceId !== cycle.cycleId || intent.intentType !== "availability_request" ||
-          eligibleMembers.has(intent.memberId)) return;
-      await db.runTransaction(async (transaction) => {
-        const snapshot = await transaction.get(doc.ref);
-        if (!snapshot.exists) return;
-        const current = snapshot.data();
-        if (["ready", "retryable_failure"].includes(current.status)) {
-          transaction.set(doc.ref, { status: "suppressed", suppressionReason: "recipient_no_longer_eligible",
-            nextAttemptAt: null, updatedAt: nowIso() }, { merge: true });
-        } else if (current.status === "sending" &&
-            !(Date.parse(current.sendLeaseExpiresAt || "") > Date.now())) {
-          transaction.set(doc.ref, { status: "unknown", failureClassification: "interrupted_after_dispatch_claim",
-            reviewReason: "The prior process stopped after the provider call may have begun.", updatedAt: nowIso() }, { merge: true });
-        }
-      });
+  const previewAutomatedAvailabilityEmails = (options = {}) =>
+    automatedAvailabilityEmailOperations.preview({
+      ...options,
+      now: options.now || (() => new Date()),
     });
-
-    const deliverOne = async ({ ref, candidate, providerIdempotencyKey }) => {
-      const freshAuthorization = await currentAuthorization();
-      if (!freshAuthorization.eligible) return { blocked: freshAuthorization.reason };
-      const [fresh] = await prepareAvailabilityNotificationRecipients({
-        churchId,
-        formId,
-        memberIds: [candidate.member.memberId],
-        purpose: "availability_request",
-        audienceType: "not_contacted",
-        actorUid: "scheduling-automation",
-        channel: "email",
-      }).then((value) => value.results || []);
-      if (!fresh?.recipient || fresh.recipient.revokedAt || fresh.recipient.respondedAt || !fresh.publicUrl || !fresh.member) {
-        await suppressUnclaimedIntent({ ref, reason: "recipient_no_longer_eligible" });
-        return { suppressed: true };
-      }
-      const currentUser = fresh.member.userId ? await getUserByUid(fresh.member.userId) : null;
-      const currentMembership = fresh.member.userId ? await getMembershipForUser(fresh.member.userId, churchId) : null;
-      if (fresh.member.userId && (!currentMembership || currentMembership.status !== "active")) {
-        await suppressUnclaimedIntent({ ref, reason: "account_not_active" });
-        return { suppressed: true };
-      }
-      if (currentMembership && !isNotificationEnabled("availabilityRequests",
-        normalizeNotificationPreferences(currentMembership.notifications).availabilityRequests)) {
-        await suppressUnclaimedIntent({ ref, reason: "email_preference_disabled" });
-        return { suppressed: true };
-      }
-      const currentAddress = resolveMemberAddress(fresh.member, () => ({
-        email: currentUser?.primaryEmail || currentUser?.email || "",
-      }));
-      const currentEmail = normalizeEmail(currentAddress.email || "");
-      if (!currentAddress.reachable || !currentEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(currentEmail)) {
-        await suppressUnclaimedIntent({ ref, reason: "email_contact_unavailable" });
-        return { suppressed: true };
-      }
-      const destinationFingerprint = hashValue(currentEmail);
-      const claimToken = crypto.randomUUID();
-      const claimResult = await db.runTransaction(async (transaction) => {
-        const snapshot = await transaction.get(ref);
-        if (!snapshot.exists) return { terminal: "missing" };
-        const current = snapshot.data();
-        if (current.status === "sent") return { terminal: "sent" };
-        if (["unknown", "review_required"].includes(current.status)) return { terminal: "review" };
-        if (["failed", "suppressed"].includes(current.status)) return { terminal: current.status };
-        if (current.status === "sending") {
-          if (Date.parse(current.sendLeaseExpiresAt || "") > Date.now()) return { terminal: "in_progress" };
-          transaction.set(ref, { status: "unknown", failureClassification: "interrupted_after_dispatch_claim",
-            reviewReason: "The prior process stopped after the provider call may have begun.", updatedAt: nowIso() }, { merge: true });
-          return { terminal: "review" };
-        }
-        if (current.status === "retryable_failure" && Date.parse(current.nextAttemptAt || "") > Date.now()) {
-          return { terminal: "retry_later", nextAttemptAt: current.nextAttemptAt };
-        }
-        if (current.status === "retryable_failure" && Date.parse(current.safeToRetryUntil || "") <= Date.now()) {
-          transaction.set(ref, { status: "review_required", reviewReason: "The provider idempotency window expired before a safe retry.", updatedAt: nowIso() }, { merge: true });
-          return { terminal: "review" };
-        }
-        if (!(["ready", "retryable_failure"].includes(current.status)) || Number(current.attemptCount || 0) >= 3) {
-          transaction.set(ref, { status: "review_required", reviewReason: "The email intent exceeded its safe retry limit.", updatedAt: nowIso() }, { merge: true });
-          return { terminal: "review" };
-        }
-        if (current.destinationFingerprint && current.destinationFingerprint !== destinationFingerprint) {
-          transaction.set(ref, { status: "review_required", reviewReason: "The recipient address changed after this email was queued.", updatedAt: nowIso() }, { merge: true });
-          return { terminal: "review" };
-        }
-        const timestamp = nowIso();
-        transaction.set(ref, {
-          status: "sending",
-          claimToken,
-          destinationFingerprint,
-          firstAttemptAt: current.firstAttemptAt || timestamp,
-          attemptCount: Number(current.attemptCount || 0) + 1,
-          sendStartedAt: timestamp,
-          sendLeaseExpiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-          lastProcessorRunId: runId,
-          updatedAt: timestamp,
-        }, { merge: true });
-        return { claimed: true };
-      });
-      if (claimResult.terminal) return claimResult;
-      const finalAuthorization = await currentAuthorization();
-      if (!finalAuthorization.eligible) {
-        await db.runTransaction(async (transaction) => {
-          const snapshot = await transaction.get(ref);
-          if (snapshot.exists && snapshot.data().status === "sending" && snapshot.data().claimToken === claimToken) {
-            transaction.set(ref, { status: "ready", claimToken: null, sendLeaseExpiresAt: null,
-              destinationFingerprint: null, attemptCount: Math.max(0, Number(snapshot.data().attemptCount || 1) - 1),
-              updatedAt: nowIso() }, { merge: true });
-          }
-        });
-        return { blocked: finalAuthorization.reason };
-      }
-      let finalFresh;
-      try {
-        [finalFresh] = await prepareAvailabilityNotificationRecipients({
-          churchId,
-          formId,
-          memberIds: [candidate.member.memberId],
-          purpose: "availability_request",
-          audienceType: "not_contacted",
-          actorUid: "scheduling-automation",
-          channel: "email",
-        }).then((value) => value.results || []);
-      } catch (error) {
-        if (![404, 409].includes(Number(error?.statusCode))) throw error;
-        await finalizeIntent({ ref, claimToken, patch: { status: "suppressed",
-          suppressionReason: "recipient_scope_changed_before_dispatch", failureClassification: null } });
-        return { suppressed: true };
-      }
-      if (!finalFresh?.recipient || finalFresh.recipient.revokedAt || finalFresh.recipient.respondedAt ||
-          !finalFresh.publicUrl || !finalFresh.member) {
-        await finalizeIntent({ ref, claimToken, patch: { status: "suppressed",
-          suppressionReason: "recipient_no_longer_eligible", failureClassification: null } });
-        return { suppressed: true };
-      }
-      const finalUser = finalFresh.member.userId ? await getUserByUid(finalFresh.member.userId) : null;
-      const finalMembership = finalFresh.member.userId ? await getMembershipForUser(finalFresh.member.userId, churchId) : null;
-      if (finalFresh.member.userId && (!finalMembership || finalMembership.status !== "active")) {
-        await finalizeIntent({ ref, claimToken, patch: { status: "suppressed",
-          suppressionReason: "account_not_active", failureClassification: null } });
-        return { suppressed: true };
-      }
-      if (finalMembership && !isNotificationEnabled("availabilityRequests",
-        normalizeNotificationPreferences(finalMembership.notifications).availabilityRequests)) {
-        await finalizeIntent({ ref, claimToken, patch: { status: "suppressed",
-          suppressionReason: "email_preference_disabled", failureClassification: null } });
-        return { suppressed: true };
-      }
-      const finalAddress = resolveMemberAddress(finalFresh.member, () => ({
-        email: finalUser?.primaryEmail || finalUser?.email || "",
-      }));
-      const finalEmail = normalizeEmail(finalAddress.email || "");
-      if (!finalAddress.reachable || !finalEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(finalEmail)) {
-        await finalizeIntent({ ref, claimToken, patch: { status: "suppressed",
-          suppressionReason: "email_contact_unavailable", failureClassification: null } });
-        return { suppressed: true };
-      }
-      if (finalEmail !== currentEmail) {
-        await finalizeIntent({ ref, claimToken, patch: { status: "review_required",
-          reviewReason: "The recipient address changed before dispatch; review the current contact before sending.",
-          failureClassification: "destination_changed" } });
-        return { terminal: "review" };
-      }
-      const message = await renderAvailabilityRequestEmail({
-        churchName: finalAuthorization.church.name || "WorshipSync",
-        teamName: finalAuthorization.team.name || "Team",
-        periodLabel,
-        responseDeadline,
-        memberFirstName: String(finalFresh.member.firstName || "").trim(),
-        availabilityUrl: finalFresh.publicUrl,
-      });
-      const subject = `${periodLabel} availability — ${finalAuthorization.team.name || "Team"}`;
-      try {
-        const providerResponse = await sendEmail({
-          to: finalEmail,
-          subject,
-          textBody: message.text,
-          htmlBody: message.html,
-          tags: { category: "availability_request", source: "scheduling_automation" },
-          idempotencyKey: providerIdempotencyKey,
-          requireProviderAcceptance: true,
-          timeoutMs: 25_000,
-        });
-        const providerMessageId = String(providerResponse?.id || "").trim();
-        if (!providerMessageId) {
-          await finalizeIntent({ ref, claimToken, patch: { status: "unknown", failureClassification: "missing_provider_receipt",
-            reviewReason: "The provider response did not include an acceptance receipt." } });
-          return { terminal: "review" };
-        }
-        await finalizeIntent({ ref, claimToken, patch: { status: "sent", providerMessageId,
-          providerAcceptedAt: nowIso(), sentAt: nowIso(), failureClassification: null, reviewReason: null } });
-        return { terminal: "sent" };
-      } catch (error) {
-        const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
-        if (statusCode === 429) {
-          const timestamp = nowIso();
-          const nextAttemptAt = new Date(Date.now() + 60_000).toISOString();
-          const currentIntent = await ref.get();
-          const firstAttemptAt = currentIntent.exists ? currentIntent.data().firstAttemptAt : timestamp;
-          const safeToRetryUntil = new Date(Date.parse(firstAttemptAt || timestamp) + 23 * 60 * 60 * 1000).toISOString();
-          await finalizeIntent({ ref, claimToken, patch: { status: "retryable_failure", nextAttemptAt, safeToRetryUntil,
-            failureClassification: "provider_rejected_retryable", lastError: "Email provider asked the sender to retry later." } });
-          return { terminal: "retry_later", nextAttemptAt };
-        }
-        // An idempotency conflict can mean an equivalent request was accepted.
-        const definiteRejection = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
-        await finalizeIntent({ ref, claimToken, patch: {
-          status: definiteRejection ? "failed" : "unknown",
-          failureClassification: definiteRejection ? "provider_rejected" : "provider_outcome_uncertain",
-          reviewReason: definiteRejection ? null : "The provider outcome could not be confirmed; automatic resend is held.",
-          lastError: definiteRejection ? "The email provider rejected the request." : "Email outcome could not be confirmed.",
-        } });
-        return { terminal: definiteRejection ? "failed" : "review" };
-      }
-    };
-
-    const finalizeIntent = async ({ ref, claimToken, patch: update }) => db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists || snapshot.data().status !== "sending" || snapshot.data().claimToken !== claimToken) return false;
-      transaction.set(ref, { ...update, claimToken: null, sendLeaseExpiresAt: null, updatedAt: nowIso() }, { merge: true });
-      return true;
-    });
-
-    const batch = intentRefs.slice(0, 50);
-    const outcomes = await mapWithConcurrency(batch, 4, deliverOne);
-    const blockedOutcome = outcomes.find((outcome) => outcome?.blocked);
-    const allIntentRows = await db.collection(COLLECTIONS.notificationIntents)
-      .where("churchId", "==", churchId).where("formId", "==", formId).limit(501).get();
-    if (allIntentRows.size > 500) {
-      return { reviewRequired: true, completed: false, reason: "Availability email history exceeded its safe review limit.", ...counts };
-    }
-    const rows = allIntentRows.docs.map((doc) => doc.data())
-      .filter((intent) => intent.channel === "email" && intent.sourceType === "scheduling_cycle" && intent.sourceId === cycle.cycleId && intent.intentType === "availability_request");
-    counts.intentCount = rows.length;
-    counts.acceptedCount = rows.filter((intent) => intent.status === "sent").length;
-    counts.failedCount = rows.filter((intent) => intent.status === "failed").length;
-    counts.suppressedCount = rows.filter((intent) => intent.status === "suppressed").length;
-    counts.retryableFailureCount = rows.filter((intent) => intent.status === "retryable_failure").length;
-    counts.uncertainCount = rows.filter((intent) => ["unknown", "review_required"].includes(intent.status)).length;
-    counts.pendingCount = rows.filter((intent) => ["ready", "sending"].includes(intent.status)).length;
-    if (counts.uncertainCount > 0) return { reviewRequired: true, completed: false, ...counts,
-      reason: "At least one email outcome is uncertain and needs review." };
-    if (blockedOutcome) return { blocked: true, completed: false, reason: blockedOutcome.blocked, ...counts };
-    const pendingRows = rows.filter((intent) => ["ready", "sending", "retryable_failure"].includes(intent.status));
-    if (pendingRows.length) {
-      const retryAt = pendingRows.map((intent) => intent.nextAttemptAt || intent.sendLeaseExpiresAt)
-        .filter(Boolean).sort()[0] || new Date(Date.now() + 30_000).toISOString();
-      return { completed: false, retryAt, ...counts, lifecycle: "email_pending" };
-    }
-    return { completed: true, ...counts, lifecycle: "email_complete" };
-  };
-
   const resolveAvailabilityNotificationContext = async (
     intent,
     actorUid = "",
@@ -15425,6 +15029,7 @@ export const createTeamsAuthHandlers = ({
   return {
     createAutomatedAvailabilityRequest,
     deliverAutomatedAvailabilityEmails,
+    previewAutomatedAvailabilityEmails,
     ...createSchedulingCycleHandlers({
       COLLECTIONS,
       assertCsrf,

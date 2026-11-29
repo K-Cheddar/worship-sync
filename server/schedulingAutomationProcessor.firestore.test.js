@@ -84,7 +84,8 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
   let calls = 0;
   const processor = processorFor({
     db: fixture.db,
-    createAvailabilityRequest: async () => {
+    createAvailabilityRequest: async (requestOptions = {}) => {
+      if (requestOptions.dryRun) return { formId: "preview-form-id", recipientCount: 4, skippedRecipientCount: 1 };
       calls += 1;
       await new Promise((resolve) => setTimeout(resolve, 100));
       return { formId: "stable-form-id", recipientCount: 4, skippedRecipientCount: 1 };
@@ -93,7 +94,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
   try {
     const dryRun = await scopedRun(fixture, processor, "dry-run");
     assert.equal(dryRun.summary.cyclesCreated, 1);
-    assert.equal(dryRun.actions.length, 2);
+    assert.equal(dryRun.actions.length, 4);
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", fixture.churchId).get()).size, 0);
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId).get()).size, 0);
 
@@ -101,9 +102,11 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
       scopedRun(fixture, processor),
       scopedRun(fixture, processor),
     ]);
-    assert.equal(calls, 1);
     const cycles = await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", fixture.churchId).get();
     const actionRows = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId).get();
+    assert.equal(calls, 1, JSON.stringify({ calls, first: first.summary, second: second.summary,
+      actions: actionRows.docs.map((doc) => ({ actionType: doc.data().actionType, state: doc.data().state,
+        claimTokenPresent: Boolean(doc.data().claimToken), lastError: doc.data().lastError })) }));
     assert.equal(cycles.size, 1);
     assert.equal(actionRows.size, 7);
     const request = actionRows.docs.map((doc) => doc.data()).find((action) => action.actionType === "availability_request");
@@ -111,7 +114,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
     assert.equal(request.relatedFormId, "stable-form-id");
     assert.equal(cycles.docs[0].data().availabilityFormIds[0], "stable-form-id");
     assert.equal(first.summary.completed + second.summary.completed, 1);
-    assert.equal(first.summary.waitingForDelivery + second.summary.waitingForDelivery, 2);
+    assert.equal(first.summary.waitingForDelivery + second.summary.waitingForDelivery, 0);
     assert.equal(first.summary.reviewRequired + second.summary.reviewRequired, 0);
     const waitingActions = actionRows.docs.map((doc) => doc.data()).filter((action) =>
       ["availability_follow_up", "leader_summary"].includes(action.actionType));
@@ -177,7 +180,7 @@ test("an isolated expired claim is recovered without cycle discovery", { skip: !
   const request = planned.actions.find((action) => action.actionType === "availability_request");
   Object.assign(request, { enabled: true, state: "claimed", claimToken: "expired-owner-token",
     claimOwner: "previous-run", claimedAt: "2026-12-01T14:00:00.000Z",
-    claimExpiresAt: "2026-12-01T15:00:00.000Z", attemptCount: 1 });
+    dueAt: "2026-11-25T14:00:00.000Z", claimExpiresAt: "2026-12-01T15:00:00.000Z", attemptCount: 1 });
   await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).doc(planned.cycle.cycleId).set(planned.cycle);
   await Promise.all(planned.actions.map((action) => fixture.db.collection(COLLECTIONS.teamSchedulingActions)
     .doc(action.actionId).set(action)));
@@ -191,7 +194,9 @@ test("an isolated expired claim is recovered without cycle discovery", { skip: !
     const saved = (await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(request.actionId).get()).data();
     assert.equal(calls, 1);
     assert.equal(result.summary.cyclesCreated, 0);
-    assert.equal(result.summary.expiredClaimsRecovered, 1);
+    assert.equal(result.summary.expiredClaimsRecovered, 1, JSON.stringify({ summary: result.summary,
+      dueActionsDiscovered: result.summary.dueActionsDiscovered,
+      saved: { state: saved.state, attemptCount: saved.attemptCount, claimExpiresAt: saved.claimExpiresAt } }));
     assert.equal(saved.state, "completed");
     assert.equal(saved.attemptCount, 2);
   } finally {
@@ -287,7 +292,8 @@ test("email rediscovery preserves a future retry and an active claim across live
   const fixture = await createFixture(randomUUID());
   const defaultsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
     .doc(schedulingSettingsIdFor({ churchId: fixture.churchId }));
-  await defaultsRef.set({ availabilityEmailDeliveryEnabled: true }, { merge: true });
+  await defaultsRef.set({ availabilityEmailDeliveryEnabled: true,
+    availabilityEmailDeliveryActivatedAt: fixture.activationAt }, { merge: true });
   const defaults = (await defaultsRef.get()).data();
   const planned = planSchedulingCycle({ churchId: fixture.churchId, teamId: fixture.teamId,
     periodId: "2027-02", serviceTimeZone: "America/New_York",
@@ -299,7 +305,9 @@ test("email rediscovery preserves a future retry and an active claim across live
   Object.assign(request, { state: "completed", enabled: false, relatedFormId: "existing-form" });
   const email = planned.actions.find((action) => action.actionType === "availability_email_delivery");
   Object.assign(email, { state: "retryable_failure", enabled: true, relatedFormId: "existing-form",
-    nextAttemptAt: "2026-12-01T17:00:00.000Z", attemptCount: 2, lastError: "provider retry" });
+    nextAttemptAt: "2026-12-01T17:00:00.000Z", attemptCount: 2, lastError: "provider retry",
+    deliveryAuthorization: { kind: "automatic", authorizedAt: fixture.activationAt,
+      activationBoundaryAt: fixture.activationAt, authorizedBy: null } });
   await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).doc(planned.cycle.cycleId).set(planned.cycle);
   await Promise.all(planned.actions.map((action) => fixture.db.collection(COLLECTIONS.teamSchedulingActions)
     .doc(action.actionId).set(action)));

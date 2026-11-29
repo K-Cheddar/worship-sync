@@ -786,3 +786,110 @@ export function AvailabilityRequestEmail({
     </WorshipSyncEmailLayout>
   );
 }
+
+type AvailabilityReminderEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+};
+
+export function AvailabilityReminderEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  responseDeadline,
+  memberFirstName,
+  availabilityUrl,
+}: AvailabilityReminderEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  const greeting = memberFirstName.trim() || "there";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`Reminder to share your ${periodLabel} availability`}
+      title="Availability reminder"
+    >
+      <Text style={bodyText}>Hi {greeting},</Text>
+      <Text style={bodyText}>
+        Please share your availability for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {periodLabel ? ` for ${periodLabel}` : ""} by {responseDeadline} so we can prepare the schedule.
+      </Text>
+      <Text style={bodyText}>Thank you for serving with {churchDisplay}.</Text>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={availabilityUrl} style={ctaButtonStyle}>
+          Share my availability
+        </Button>
+      </Section>
+      <Text style={finePrint}>
+        If the button does not work, copy and paste this link into your browser:
+      </Text>
+      <Text style={urlText}>
+        <Link href={availabilityUrl} style={{ color: worshipSyncEmailBrand.link }}>
+          {availabilityUrl}
+        </Link>
+      </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
+type AvailabilitySummaryEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  volunteersRequested: number;
+  responsesReceived: number;
+  responsesOutstanding: number;
+  responseDeadline: string;
+  preparationDeadline: string;
+  reviewUrl: string;
+};
+
+export function AvailabilitySummaryEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  volunteersRequested,
+  responsesReceived,
+  responsesOutstanding,
+  responseDeadline,
+  preparationDeadline,
+  reviewUrl,
+}: AvailabilitySummaryEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  const countLine = (label: string, count: number) => (
+    <Text key={label} style={digestListItemStyle}>
+      <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{label}:</strong> {count}
+    </Text>
+  );
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`${responsesReceived} of ${volunteersRequested} volunteers responded for ${periodLabel}`}
+      title="Availability update"
+    >
+      <Text style={bodyText}>
+        Availability collection is in progress for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {periodLabel ? ` for ${periodLabel}` : ""} at {churchDisplay}.
+      </Text>
+      <Section style={{ margin: "0 0 18px" }}>
+        {countLine("Volunteers requested", volunteersRequested)}
+        {countLine("Responses received", responsesReceived)}
+        {countLine("Responses outstanding", responsesOutstanding)}
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Response deadline:</strong> {responseDeadline}
+        </Text>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Schedule preparation deadline:</strong> {preparationDeadline}
+        </Text>
+      </Section>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={reviewUrl} style={ctaButtonStyle}>
+          Review availability in WorshipSync
+        </Button>
+      </Section>
+    </WorshipSyncEmailLayout>
+  );
+}
