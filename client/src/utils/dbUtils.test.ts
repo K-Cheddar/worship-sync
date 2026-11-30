@@ -28,7 +28,7 @@ import {
   putCreditDoc,
   putGeneratedCreditDoc,
   putCreditHistoryDoc,
-  putCreditHistoryDocs,
+  appendCreditHistoryLines,
   putOverlayHistoryDoc,
   putOverlayHistoryDocs,
   removeCreditHistoryDoc,
@@ -302,18 +302,18 @@ describe("dbUtils", () => {
 
   it.each([
     ["credit history batch writer", getCreditHistoryDocId("race-credit-batch"),
-      (db: PouchDB.Database, values: string[]) => putCreditHistoryDocs(db, { "race-credit-batch": values }, ["race-credit-batch"]),
-      { heading: "race-credit-batch", lines: ["initial"], docType: "credit-history" }],
+      (db: PouchDB.Database, values: string[]) => appendCreditHistoryLines(db, { "race-credit-batch": values }, ["race-credit-batch"]),
+      { heading: "race-credit-batch", lines: ["initial"], docType: "credit-history" }, ["initial", "newest", "older"]],
     ["credit history single writer", getCreditHistoryDocId("race-credit-single"),
       (db: PouchDB.Database, values: string[]) => putCreditHistoryDoc(db, "race-credit-single", values),
-      { heading: "race-credit-single", lines: ["initial"], docType: "credit-history" }],
+      { heading: "race-credit-single", lines: ["initial"], docType: "credit-history" }, ["newest"]],
     ["overlay history batch writer", getOverlayHistoryDocId("race-overlay-batch" as never),
       (db: PouchDB.Database, values: string[]) => putOverlayHistoryDocs(db, { "race-overlay-batch": values }, ["race-overlay-batch"]),
-      { key: "race-overlay-batch", values: ["initial"], docType: "overlay-history" }],
+      { key: "race-overlay-batch", values: ["initial"], docType: "overlay-history" }, ["newest"]],
     ["overlay history single writer", getOverlayHistoryDocId("race-overlay-single" as never),
       (db: PouchDB.Database, values: string[]) => putOverlayHistoryDoc(db, "race-overlay-single", values),
-      { key: "race-overlay-single", values: ["initial"], docType: "overlay-history" }],
-  ])("serializes overlapping saves in the %s", async (_label, id, write, fields) => {
+      { key: "race-overlay-single", values: ["initial"], docType: "overlay-history" }, ["newest"]],
+  ])("serializes overlapping saves in the %s", async (_label, id, write, fields, expected) => {
     let stored: Record<string, any> = { _id: id, _rev: "1-initial", ...fields };
     let getCount = 0;
     let putCount = 0;
@@ -360,7 +360,7 @@ describe("dbUtils", () => {
     await newestSave;
 
     const latestField = "lines" in stored ? stored.lines : stored.values;
-    expect(latestField).toEqual(["newest"]);
+    expect(latestField).toEqual(expected);
   });
 
   it("replaces stale V2 activation only after a complete library scan", async () => {
@@ -512,7 +512,7 @@ describe("dbUtils", () => {
     });
   });
 
-  it("creates and updates credit history docs and skips empty lines", async () => {
+  it("appends to existing history, creates missing headings, and skips empty additions", async () => {
     const db = createDb();
     db.get.mockImplementation(async (id: string) => {
       if (id === getCreditHistoryDocId("Existing")) {
@@ -521,7 +521,7 @@ describe("dbUtils", () => {
       throw createNotFoundError();
     });
 
-    await putCreditHistoryDocs(
+    await appendCreditHistoryLines(
       db as unknown as PouchDB.Database,
       {
         Existing: ["new line"],
@@ -537,7 +537,7 @@ describe("dbUtils", () => {
         _id: getCreditHistoryDocId("Existing"),
         _rev: "1-a",
         heading: "Existing",
-        lines: ["new line"],
+        lines: ["new line", "old"],
       }),
     );
     expect(db.put.mock.calls[1][0]).toEqual(
@@ -559,7 +559,7 @@ describe("dbUtils", () => {
       lines: ["Alice", "Bob"],
     });
 
-    await putCreditHistoryDocs(
+    await appendCreditHistoryLines(
       db as unknown as PouchDB.Database,
       { Speakers: ["Alice", "Bob"] },
       ["Speakers"],

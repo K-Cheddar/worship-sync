@@ -1,9 +1,8 @@
 import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import Credit from "../Credit";
-import { putCreditDoc } from "../../../utils/dbUtils";
-import { resetAppliedCreditVersions } from "../../../utils/creditVersions";
+import Credit, { dismissCreditDraft, getUnlistedCreditDrafts } from "../Credit";
+import { CreditDraftConflict, putCreditDoc } from "../../../utils/dbUtils";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import { broadcastCreditsUpdate } from "../../../store/store";
 import { getCreditsDocId } from "../../../types";
@@ -15,6 +14,7 @@ jest.mock("../../../store/store", () => ({
 }));
 
 jest.mock("../../../utils/dbUtils", () => ({
+  CreditDraftConflict: class CreditDraftConflict extends Error {},
   putCreditDoc: jest.fn(),
 }));
 
@@ -23,15 +23,14 @@ jest.mock("../../../utils/creditsHistoryFlush", () => ({
 }));
 
 const mockDispatch = jest.fn();
+const mockDatabase = { name: "editing-church", get: jest.fn(), put: jest.fn() };
 let mockGlobalDb: PouchDB.Database | undefined;
 jest.mock("../../../hooks", () => ({
   useDispatch: () => mockDispatch,
 }));
 
 jest.mock("../../../context/controllerInfo", () => ({
-  ControllerInfoContext: React.createContext<unknown>({
-    db: { get: jest.fn(), put: jest.fn() },
-  }),
+  ControllerInfoContext: React.createContext<unknown>(null),
   get globalDb() { return mockGlobalDb; },
 }));
 
@@ -56,8 +55,8 @@ jest.mock("@dnd-kit/utilities", () => ({
 
 jest.mock("../../../components/Button/Button", () => ({
   __esModule: true,
-  default: ({ onClick }: { onClick?: () => void }) => (
-    <button type="button" onClick={onClick} />
+  default: ({ onClick, children }: { onClick?: () => void; children?: React.ReactNode }) => (
+    <button type="button" onClick={onClick}>{children}</button>
   ),
 }));
 
@@ -117,13 +116,18 @@ const baseProps = {
 };
 
 const renderCredit = (overrides: Partial<React.ComponentProps<typeof Credit>> = {}) =>
-  render(<Credit {...baseProps} heading="Band" text="Original" {...overrides} />);
+  render(<Credit {...baseProps} heading="Band" text="Original" {...overrides} />, {
+    wrapper: ({ children }) => (
+      <ControllerInfoContext.Provider value={{ db: mockDatabase } as never}>
+        {children}
+      </ControllerInfoContext.Provider>
+    ),
+  });
 
 describe("Credit row sync guards", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockGlobalDb = undefined;
-    resetAppliedCreditVersions();
+    mockGlobalDb = mockDatabase as unknown as PouchDB.Database;
     (putCreditDoc as jest.Mock).mockResolvedValue({
       _id: "credits-outline-1-credit-credit-1",
       id: "credit-1",
@@ -227,6 +231,35 @@ describe("Credit row sync guards", () => {
     expect(payload).toEqual({ id: "credit-1", heading: "Updated heading" });
   });
 
+  it("keeps an incompatible draft and retries only after the operator confirms it", async () => {
+    const user = userEvent.setup();
+    jest.mocked(putCreditDoc).mockRejectedValueOnce(new CreditDraftConflict());
+    renderCredit();
+    const field = screen.getByLabelText("Text");
+    await user.type(field, "!");
+    await user.tab();
+    const retry = await screen.findByRole("button", { name: "Save my edit" });
+    expect(field).toHaveValue("Original!");
+    expect(putCreditDoc).toHaveBeenCalledTimes(1);
+    await user.click(retry);
+    expect(putCreditDoc).toHaveBeenLastCalledWith(
+      mockDatabase, "outline-1", { id: "credit-1", text: "Original!" },
+      expect.objectContaining({ baseline: undefined }),
+    );
+  });
+
+  it("keeps the draft available to copy after the winning index removes the row", async () => {
+    const user = userEvent.setup();
+    jest.mocked(putCreditDoc).mockResolvedValue(null);
+    const view = renderCredit();
+    await user.type(screen.getByLabelText("Text"), " draft");
+    await act(async () => view.unmount());
+    expect(getUnlistedCreditDrafts(mockGlobalDb, baseProps.outlineId, [])).toEqual([
+      expect.objectContaining({ id: baseProps.id, text: "Original draft" }),
+    ]);
+    dismissCreditDraft(mockGlobalDb, baseProps.outlineId, baseProps.id);
+  });
+
   it("broadcasts a committed same-db delete after unmount but suppresses its late component commit", async () => {
     const db = {
       name: "church-A",
@@ -250,7 +283,7 @@ describe("Credit row sync guards", () => {
 
     expect(db.get).toHaveBeenCalledWith(getCreditsDocId("outline-1"));
     expect(db.put).toHaveBeenCalledWith(expect.objectContaining({ creditIds: [] }));
-    expect(mockDispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "credits/deleteCredit" }));
+    expect(mockDispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "credits/removeSavedCredit" }));
     expect(broadcastCreditsUpdate).toHaveBeenCalledWith([expect.objectContaining({ creditIds: [] })]);
   });
 });

@@ -25,6 +25,7 @@ import { recordStartupAggregate, recordStartupDiagnostic } from "../utils/startu
 
 type ItemCacheSyncOptions = {
   onHydrated?: () => void;
+  onDocumentChanges?: (changes: readonly IncomingChange[]) => void;
   getCachedDocuments?: () => readonly (DBItem | DBHeading)[];
 };
 export { isItemDocument } from "./allDocsSlice";
@@ -379,6 +380,7 @@ export const startItemCacheSync = (
     }
 
     const lastSequence = batch.at(-1)?.seq;
+    options.onDocumentChanges?.(batch);
     if (lastSequence !== undefined) sequence = lastSequence;
     recordStartupAggregate("item-cache", {
       changeFeedEvents: batch.length,

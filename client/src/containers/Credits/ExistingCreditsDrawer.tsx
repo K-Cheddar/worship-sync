@@ -15,7 +15,7 @@ import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
 import DeleteModal from "../../components/Modal/DeleteModal";
 import { useDispatch, useSelector } from "../../hooks";
-import { addCredit, deleteCredit } from "../../store/creditsSlice";
+import { addCredit } from "../../store/creditsSlice";
 import store, { broadcastCreditsUpdate, RootState } from "../../store/store";
 import { saveCreditOrder } from "../../utils/saveCreditOrder";
 import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
@@ -170,10 +170,6 @@ const ExistingCreditsDrawer = ({
 
       if (!isCurrentOwner(db, outlineId, sessionToken)) return;
       setCredits((prev) => prev.filter((c) => c._id !== toDelete._id));
-
-      if (currentListIds.includes(toDelete.id)) {
-        dispatch(deleteCredit(toDelete.id));
-      }
 
       setCreditListNames((prev) => {
         const next = new Map(prev);

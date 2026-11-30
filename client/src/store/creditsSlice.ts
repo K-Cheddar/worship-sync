@@ -1,4 +1,5 @@
-import { createSlice, PayloadAction } from "@reduxjs/toolkit";
+import { createSlice, current, PayloadAction } from "@reduxjs/toolkit";
+import isEqual from "lodash/isEqual";
 import { CreditsInfo } from "../types";
 import generateRandomId from "../utils/generateRandomId";
 
@@ -286,7 +287,15 @@ const dummyList = [
 //   },
 // ];
 
+export type CreditSetting = "transitionScene" | "creditsScene" | "scheduleName";
+type CreditsEdit =
+  | { kind: "row"; before: CreditsInfo; after: CreditsInfo }
+  | { kind: "order"; before: string[]; after: string[]; starter: boolean }
+  | { kind: "setting"; field: CreditSetting; before: string; after: string };
+
 type CreditsState = {
+  lastEdit?: CreditsEdit;
+  orderSaveFailed?: boolean;
   indexOwner?: { database: string; outlineId: string };
   /** The visible list came from the built-in starter rows rather than a saved index. */
   isStarterList: boolean;
@@ -318,11 +327,23 @@ const initialState: CreditsState = {
   isInitialized: false,
 };
 
+function recordOrder(state: CreditsState, before: string[]) {
+  const after = state.list.map(credit => credit.id);
+  if (!isEqual(before, after)) state.lastEdit = { kind: "order", before, after, starter: state.isStarterList };
+}
+
+function writeSetting(state: CreditsState, field: CreditSetting, after: string) {
+  if (state[field] === after) return;
+  state.lastEdit = { kind: "setting", field, before: state[field], after };
+  state[field] = after;
+}
+
 export const creditsSlice = createSlice({
   name: "credits",
   initialState,
   reducers: {
     addCredit: (state, action: PayloadAction<CreditsInfo>) => {
+      const before = state.list.map(credit => credit.id);
       const newCredit = action.payload;
       const selectedIndex = state.list.findIndex(
         (credit) => credit.id === state.selectedCreditId,
@@ -333,6 +354,16 @@ export const creditsSlice = createSlice({
         state.list.splice(selectedIndex + 1, 0, newCredit);
       }
       state.selectedCreditId = newCredit.id;
+      recordOrder(state, before);
+    },
+    addSavedCredit: (state, action: PayloadAction<CreditsInfo>) => {
+      if (!state.list.some(credit => credit.id === action.payload.id)) {
+        const before = state.list.map(credit => credit.id);
+        const selected = before.indexOf(state.selectedCreditId);
+        state.list.splice(selected < 0 ? before.length : selected + 1, 0, action.payload);
+        recordOrder(state, before);
+      }
+      state.selectedCreditId = action.payload.id;
     },
     selectCredit: (state, action: PayloadAction<string>) => {
       state.selectedCreditId = action.payload;
@@ -341,16 +372,18 @@ export const creditsSlice = createSlice({
       state.transitionScene = action.payload;
     },
     setTransitionScene: (state, action: PayloadAction<string>) => {
-      state.transitionScene = action.payload;
+      writeSetting(state, "transitionScene", action.payload);
     },
     initiateCreditsScene: (state, action: PayloadAction<string>) => {
       state.creditsScene = action.payload;
     },
     setCreditsScene: (state, action: PayloadAction<string>) => {
-      state.creditsScene = action.payload;
+      writeSetting(state, "creditsScene", action.payload);
     },
     updateCreditsList: (state, action: PayloadAction<CreditsInfo[]>) => {
+      const before = state.list.map(credit => credit.id);
       state.list = action.payload;
+      recordOrder(state, before);
     },
     /** Sets liveCredits from visible rows and merges lines into shared creditsHistory (debounced / autosave). */
     syncVisibleCreditsMirrorAndHistory: (state) => {
@@ -362,11 +395,13 @@ export const creditsSlice = createSlice({
       );
     },
     initiateCreditsList: {
-      prepare: (credits: CreditsInfo[], owner?: CreditsState["indexOwner"]) => ({ payload: credits, meta: owner }),
-      reducer: (state, action: PayloadAction<CreditsInfo[], string, CreditsState["indexOwner"]>) => {
-        state.indexOwner = action.meta;
-        state.isStarterList = action.payload.length === 0;
-        if (action.payload.length === 0) {
+      prepare: (credits: CreditsInfo[], owner?: CreditsState["indexOwner"], showStarter = credits.length === 0) =>
+        ({ payload: credits, meta: { owner, showStarter } }),
+      reducer: (state, action: PayloadAction<CreditsInfo[], string, { owner?: CreditsState["indexOwner"]; showStarter: boolean }>) => {
+        state.indexOwner = action.meta.owner;
+        state.lastEdit = undefined;
+        state.isStarterList = action.meta.showStarter;
+        if (action.meta.showStarter) {
           state.list = dummyList;
         } else {
           state.list = action.payload.map((credit) => ({
@@ -419,7 +454,14 @@ export const creditsSlice = createSlice({
       }));
     },
     deleteCredit: (state, action: PayloadAction<string>) => {
+      const before = state.list.map(credit => credit.id);
       state.list = state.list.filter((credit) => credit.id !== action.payload);
+      recordOrder(state, before);
+    },
+    removeSavedCredit: (state, action: PayloadAction<string>) => {
+      const before = state.list.map(credit => credit.id);
+      state.list = state.list.filter(credit => credit.id !== action.payload);
+      recordOrder(state, before);
     },
     updateCredit: (
       state,
@@ -436,6 +478,8 @@ export const creditsSlice = createSlice({
               ? next.text !== credit.generatedBaselineText
               : credit.generatedTextOverridden;
           }
+          if (isEqual(credit, next)) return credit;
+          state.lastEdit = { kind: "row", before: current(credit), after: next };
           return next;
         }
         return credit;
@@ -461,11 +505,17 @@ export const creditsSlice = createSlice({
       state.isLoading = action.payload;
     },
     setScheduleName: (state, action: PayloadAction<string>) => {
+      writeSetting(state, "scheduleName", action.payload);
+    },
+    initiateScheduleName: (state, action: PayloadAction<string>) => {
       state.scheduleName = action.payload;
     },
     setIsInitialized: (state, action: PayloadAction<boolean>) => {
       state.isInitialized = action.payload;
     },
+    restoreCreditsAfterUndo: (_state, action: PayloadAction<CreditsState>) => action.payload,
+    setOrderSaveFailed: (state, action: PayloadAction<boolean>) => { state.orderSaveFailed = action.payload; },
+    retryCreditOrderSave: () => {},
     initiateCreditsHistory: (
       state,
       action: PayloadAction<Record<string, string[]>>,
@@ -512,6 +562,7 @@ export const creditsSlice = createSlice({
 
 export const {
   addCredit,
+  addSavedCredit,
   selectCredit,
   initiateTransitionScene,
   setTransitionScene,
@@ -520,6 +571,7 @@ export const {
   updateCreditsList: updateList,
   syncVisibleCreditsMirrorAndHistory,
   deleteCredit,
+  removeSavedCredit,
   updateCredit,
   updateCreditFromGeneration,
   initiateCreditsList,
@@ -533,9 +585,11 @@ export const {
   updateInitialList,
   setIsLoading,
   setScheduleName,
+  initiateScheduleName,
   setIsInitialized,
   forceUpdate,
   markStarterCreditsPersisted,
+  retryCreditOrderSave,
 } = creditsSlice.actions;
 
 export default creditsSlice.reducer;

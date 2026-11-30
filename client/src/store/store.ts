@@ -74,6 +74,7 @@ import {
   BoardPostStreamInfo,
   DBCredit,
   DBCredits,
+  CreditsInfo,
   DBItem,
   DBItemLists,
   DBOverlay,
@@ -84,7 +85,6 @@ import {
   DBServices,
   FormattedTextDisplayInfo,
   ItemState,
-  getCreditsDocId,
   getControllerMediaRouteFoldersDocId,
   OverlayInfo,
   Presentation,
@@ -166,8 +166,8 @@ import { nestSlashPathOutputs } from "../utils/nestSlashPathOutputs";
 import { recordPresentationDiagnostic } from "../utils/presentationDiagnostics";
 import { recordStartupAggregate } from "../utils/startupDiagnostics";
 import {
-  ensureCreditsIndexDoc,
-  getCreditsByIds,
+  putCreditDoc,
+  persistStarterCreditRows,
   migrateLegacyCreditsToActiveOutlineIfNeeded,
 } from "../utils/dbUtils";
 import { applyPouchAudit } from "@/utils/pouchAudit";
@@ -1165,6 +1165,11 @@ const excludedActions: string[] = [
   creditsSlice.actions.initiateCreditsList.toString(),
   creditsSlice.actions.initiateTransitionScene.toString(),
   creditsSlice.actions.initiateCreditsScene.toString(),
+  creditsSlice.actions.initiateScheduleName.toString(),
+  creditsSlice.actions.setIsInitialized.toString(),
+  creditsSlice.actions.restoreCreditsAfterUndo.toString(),
+  creditsSlice.actions.setOrderSaveFailed.toString(),
+  creditsSlice.actions.retryCreditOrderSave.toString(),
   creditsSlice.actions.initiateLiveCredits.toString(),
   creditsSlice.actions.updateCreditsListFromRemote.toString(),
   creditsSlice.actions.markStarterCreditsPersisted.toString(),
@@ -1260,6 +1265,9 @@ const undoableReducers = undoable(
   }),
   {
     groupBy: (action) => {
+      // A credits intent owns one undo entry and is replayed independently of
+      // unrelated Redux snapshots received between edits.
+      if (action.type.startsWith("credits/")) return null;
       const now = Date.now();
       const timeSinceLastUpdate = now - lastActionTime;
 
@@ -3880,251 +3888,208 @@ listenerMiddleware.startListening({
   },
 });
 
-// handle updating credits
+type CreditOrderIntent = {
+  before: string[];
+  after: string[];
+  starterRows?: CreditsInfo[];
+};
+
+const failedCreditOrders = new WeakMap<PouchDB.Database, Map<string, CreditOrderIntent[]>>();
+
+function currentCreditsOutline(state: RootState) {
+  return state.undoable.present.itemLists.selectedList?._id ?? state.undoable.present.itemLists.activeList?._id;
+}
+
+async function runCreditOrder(
+  database: PouchDB.Database,
+  outline: string,
+  intent: CreditOrderIntent,
+  canCommit?: () => boolean,
+) {
+  if (intent.starterRows) {
+    await persistStarterCreditRows(database, outline, intent.starterRows, canCommit ?? (() => true));
+  }
+  return saveCreditOrder(database, outline, intent.before, intent.after, !!intent.starterRows, canCommit);
+}
+
+// The index has one writer per explicit intent. Successful direct writes use
+// acknowledgment actions rather than starting another index save.
 listenerMiddleware.startListening({
-  predicate: (action, currentState, previousState) => {
-    const state = (currentState as RootState).undoable.present.credits;
-    // Don't save until initialization is complete
-    if (!state.isInitialized) return false;
-
-    const excluded = isAnyOf(
-      creditsSlice.actions.initiateCreditsList,
-      creditsSlice.actions.initiateCreditsHistory,
-      creditsSlice.actions.initiateLiveCredits,
-      creditsSlice.actions.updateCreditsListFromRemote,
-      creditsSlice.actions.markStarterCreditsPersisted,
-      creditsSlice.actions.updateInitialList,
-      creditsSlice.actions.setIsLoading,
-      creditsSlice.actions.initiateTransitionScene,
-      creditsSlice.actions.initiateCreditsScene,
-      creditsSlice.actions.selectCredit,
-      creditsSlice.actions.setIsInitialized,
-      creditsSlice.actions.deleteCreditsHistoryEntry,
-      creditsSlice.actions.updateCreditsHistoryEntry,
-      creditsSlice.actions.removeCreditsHistoryLineEverywhere,
-      creditsSlice.actions.syncVisibleCreditsMirrorAndHistory,
-    );
-    const current = (currentState as RootState).undoable.present.credits;
-    const previous = (previousState as RootState).undoable.present.credits;
-    const authoredCreditsChanged = isUndoRedoAction(action)
-      ? !_.isEqual(
-        {
-          list: current.list,
-          creditsHistory: current.creditsHistory,
-          transitionScene: current.transitionScene,
-          creditsScene: current.creditsScene,
-          scheduleName: current.scheduleName,
-        },
-        {
-          list: previous.list,
-          creditsHistory: previous.creditsHistory,
-          transitionScene: previous.transitionScene,
-          creditsScene: previous.creditsScene,
-          scheduleName: previous.scheduleName,
-        },
-      )
-      : current !== previous;
-    return (
-      authoredCreditsChanged &&
-      !excluded(action) &&
-      !isStoreResetAction(action)
-    );
-  },
-
-  effect: async (_action, listenerApi) => {
-    const preDelay = listenerApi.getState() as RootState;
-    const snapshotCredits = preDelay.undoable.present.credits;
-    const dbAtStart = db;
-    if (!snapshotCredits.isInitialized) return;
-    if (!dbAtStart) return;
-    const contentSessionAtStart = getContentDatabaseSessionToken(dbAtStart.name);
-    const fireDbAtStart = globalFireDbInfo.db;
-    const fireChurchIdAtStart = globalFireDbInfo.churchId;
-
-    const snapshotOutlineId =
-      preDelay.undoable.present.itemLists.selectedList?._id ??
-      preDelay.undoable.present.itemLists.activeList?._id;
-    if (!snapshotOutlineId) return;
-
-    const owner = snapshotCredits.indexOwner;
-    if (owner && (owner.database !== dbAtStart.name || owner.outlineId !== snapshotOutlineId)) return;
-    const before = (listenerApi.getOriginalState() as RootState).undoable.present.credits;
-    const beforeIds = before.list.map(credit => credit.id);
-    const intendedIds = snapshotCredits.list.map(credit => credit.id);
-
-    // The Firebase debounce may be superseded by any outline. An accepted order edit
-    // belongs to this index and must finish even if another outline is selected.
-    const indexSave = !_.isEqual(beforeIds, intendedIds)
-      ? saveCreditOrder(dbAtStart, snapshotOutlineId, beforeIds, intendedIds, before.isStarterList)
-          .then(saved => {
-            if (before.isStarterList) {
-              listenerApi.dispatch(creditsSlice.actions.markStarterCreditsPersisted({
-                database: dbAtStart.name,
-                outlineId: snapshotOutlineId,
-              }));
-            }
-            if (saved &&
-                db === dbAtStart &&
-                globalFireDbInfo.churchId === fireChurchIdAtStart &&
-                getContentDatabaseSessionToken(dbAtStart.name) === contentSessionAtStart) {
-              broadcastCreditsUpdate([saved]);
-            }
-          })
-          .catch(error => console.error("credits index save failed", error))
-      : undefined;
-
-    listenerApi.dispatch(
-      autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
-        AUTOSAVE_DEBOUNCE_KEYS.credits,
-      ),
-    );
-    try {
-      listenerApi.cancelActiveListeners();
-      await listenerApi.delay(1500);
-      listenerApi.throwIfCancelled();
-      if (db !== dbAtStart || globalFireDbInfo.churchId !== fireChurchIdAtStart) return;
-
-      const afterDelay = listenerApi.getState() as RootState;
-      const currentOutlineId =
-        afterDelay.undoable.present.itemLists.selectedList?._id ??
-        afterDelay.undoable.present.itemLists.activeList?._id;
-
-      const afterDelayCredits = afterDelay.undoable.present.credits;
-      /** Same outline: use latest Redux (e.g. after updateCreditsListFromRemote). Switched outline: only snapshot still matches this Pouch doc. */
-      const creditsForPersist =
-        currentOutlineId === snapshotOutlineId &&
-        afterDelayCredits.isInitialized
-          ? afterDelayCredits
-          : snapshotCredits;
-
-      const fireDb = fireDbAtStart;
-      const fireChurchId = fireChurchIdAtStart;
-      const shouldSyncGlobalRtdbCredits =
-        Boolean(fireDb) &&
-        Boolean(fireChurchId) &&
-        currentOutlineId === snapshotOutlineId &&
-        creditsForPersist.isInitialized;
-
-      if (shouldSyncGlobalRtdbCredits && fireDb && fireChurchId) {
-        const {
-          list: rtdbList,
-          transitionScene,
-          creditsScene,
-          scheduleName,
-        } = creditsForPersist;
-        const activeOutlineId =
-          afterDelay.undoable.present.itemLists.activeList?._id;
-        const isEditingLiveOutline =
-          activeOutlineId != null && currentOutlineId === activeOutlineId;
-        const liveCreditsForRtdb = rtdbList
-          .filter((c) => !c.hidden)
-          .map((credit) => ({ ...credit }));
-
-        if (isEditingLiveOutline) {
-          set(
-            ref(
-              fireDb,
-              getChurchDataPath(fireChurchId, "credits", "publishedList"),
-            ),
-            cleanObject(liveCreditsForRtdb),
-          );
-        }
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "transitionScene"),
-          ),
-          transitionScene,
-        );
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "creditsScene"),
-          ),
-          creditsScene,
-        );
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "scheduleName"),
-          ),
-          scheduleName,
-        );
+  matcher: isAnyOf(
+    creditsSlice.actions.addCredit,
+    creditsSlice.actions.deleteCredit,
+    creditsSlice.actions.updateCreditsList,
+    creditsSlice.actions.retryCreditOrderSave,
+    creditsSlice.actions.initiateCreditsList,
+  ),
+  effect: async (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const credits = root.undoable.present.credits;
+    const original = (listenerApi.getOriginalState() as RootState).undoable.present.credits;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    if (!database || !outline || !credits.isInitialized ||
+        credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const sameSession = () => db === database && globalFireDbInfo?.churchId === church &&
+      getContentDatabaseSessionToken(database.name) === session;
+    const indicate = (failed: boolean) => {
+      if (sameSession() && currentCreditsOutline(listenerApi.getState() as RootState) === outline) {
+        listenerApi.dispatch(creditsSlice.actions.setOrderSaveFailed(failed));
       }
-    } finally {
-      await indexSave;
-      listenerApi.dispatch(
-        autosaveIndicatorSlice.actions.endKeyedDebouncedSave(
-          AUTOSAVE_DEBOUNCE_KEYS.credits,
-        ),
-      );
+    };
+    const failuresByOutline = failedCreditOrders.get(database) ?? new Map<string, CreditOrderIntent[]>();
+    if (creditsSlice.actions.initiateCreditsList.match(action)) {
+      indicate(Boolean(failuresByOutline.get(outline)?.length));
+      return;
+    }
+
+    if (creditsSlice.actions.retryCreditOrderSave.match(action)) {
+      const failures = failuresByOutline.get(outline);
+      if (!failures?.length) return;
+      failuresByOutline.delete(outline);
+      indicate(false);
+      for (const intent of failures) {
+        if (!sameSession()) return;
+        try {
+          const saved = await runCreditOrder(database, outline, intent, sameSession);
+          if (saved && sameSession()) broadcastCreditsUpdate([saved]);
+        } catch (error) {
+          failuresByOutline.set(outline, [...(failuresByOutline.get(outline) ?? []), intent]);
+          console.error("Could not save credits order", error);
+        }
+      }
+      indicate(Boolean(failuresByOutline.get(outline)?.length));
+      return;
+    }
+
+    const edit = credits.lastEdit;
+    if (edit?.kind !== "order" || edit === original.lastEdit) return;
+    const intent: CreditOrderIntent = {
+      before: edit.before,
+      after: edit.after,
+      starterRows: edit.starter ? credits.list.filter(credit => edit.before.includes(credit.id)) : undefined,
+    };
+    try {
+      // An accepted local write stays on this captured database and outline.
+      const saved = await runCreditOrder(database, outline, intent);
+      if (saved && sameSession()) broadcastCreditsUpdate([saved]);
+    } catch (error) {
+      if (!sameSession()) return;
+      failuresByOutline.set(outline, [...(failuresByOutline.get(outline) ?? []), intent]);
+      failedCreditOrders.set(database, failuresByOutline);
+      indicate(true);
+      console.error("Could not save credits order", error);
     }
   },
 });
 
-/** When the active outline changes, push that outline's credits from Pouch to RTDB live display. */
 listenerMiddleware.startListening({
-  predicate: (action, currentState, previousState) => {
-    // Full RESET or controller-session soft reset clear itemLists to initial
-    // state; activeList becomes undefined transiently. Do not treat that as
-    // "no active outline" for audience RTDB — avoids wiping `publishedList`
-    // while displays stay open.
-    if (isStoreResetAction(action)) return false;
-    const prevId = (previousState as RootState).undoable.present.itemLists
-      .activeList?._id;
-    const nextId = (currentState as RootState).undoable.present.itemLists
-      .activeList?._id;
-    return prevId !== nextId;
+  predicate: isUndoRedoAction,
+  effect: async (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const historical = root.undoable.present.credits;
+    const previous = (listenerApi.getOriginalState() as RootState).undoable.present.credits;
+    if (historical === previous) return;
+    const sameOutline = _.isEqual(previous.indexOwner, historical.indexOwner);
+    const undo = action.type === "@@redux-undo/UNDO";
+    const edit = sameOutline && previous.lastEdit !== historical.lastEdit
+      ? (undo ? previous.lastEdit : historical.lastEdit)
+      : undefined;
+    const restored = { ...previous, lastEdit: sameOutline ? historical.lastEdit : previous.lastEdit };
+    if (edit?.kind === "setting") restored[edit.field] = undo ? edit.before : edit.after;
+    listenerApi.dispatch(creditsSlice.actions.restoreCreditsAfterUndo(restored));
+
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const owner = previous.indexOwner;
+    if (!edit || !database || !outline || owner?.database !== database.name || owner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const canCommit = () => db === database && globalFireDbInfo?.churchId === church &&
+      getContentDatabaseSessionToken(database.name) === session;
+    try {
+      if (edit.kind === "order") {
+        const saved = await saveCreditOrder(database, outline, undo ? edit.after : edit.before,
+          undo ? edit.before : edit.after, false, canCommit);
+        if (saved && canCommit()) broadcastCreditsUpdate([saved]);
+      } else if (edit.kind === "row") {
+        const baseline = undo ? edit.after : edit.before;
+        const desired = undo ? edit.before : edit.after;
+        const patch = {
+          id: desired.id,
+          ...(baseline.heading !== desired.heading ? { heading: desired.heading } : {}),
+          ...(baseline.text !== desired.text ? { text: desired.text } : {}),
+          ...(baseline.hidden !== desired.hidden ? { hidden: desired.hidden } : {}),
+        };
+        const saved = await putCreditDoc(database, outline, patch, { baseline, canCommit });
+        if (saved && canCommit()) broadcastCreditsUpdate([saved]);
+      } else if (canCommit() && church && globalFireDbInfo?.db && globalFireDbInfo.writeCapabilities?.presentation) {
+        const firebase = globalFireDbInfo.db;
+        await set(ref(firebase, getChurchDataPath(church, "credits", edit.field)), restored[edit.field]);
+      }
+    } catch (error) {
+      console.error("Could not undo or redo a credits edit", error);
+    }
   },
+});
+
+// Each Firebase setting has its own debounce, driven only by an authored action.
+for (const [field, author] of [
+  ["transitionScene", creditsSlice.actions.setTransitionScene],
+  ["creditsScene", creditsSlice.actions.setCreditsScene],
+  ["scheduleName", creditsSlice.actions.setScheduleName],
+] as const) {
+  listenerMiddleware.startListening({
+    matcher: author.match,
+    effect: async (_action, listenerApi) => {
+      const val = (listenerApi.getState() as RootState).undoable.present.credits[field];
+      const firebase = globalFireDbInfo?.db;
+      const church = globalFireDbInfo?.churchId;
+      const database = db;
+      if (!firebase || !church || !database || !globalFireDbInfo.writeCapabilities?.presentation) return;
+      const session = getContentDatabaseSessionToken(database.name);
+      listenerApi.cancelActiveListeners();
+      await listenerApi.delay(1500);
+      if (globalFireDbInfo.db !== firebase || globalFireDbInfo.churchId !== church ||
+          db !== database || getContentDatabaseSessionToken(database.name) !== session ||
+          !globalFireDbInfo.writeCapabilities?.presentation ||
+          (listenerApi.getState() as RootState).undoable.present.credits[field] !== val) return;
+      await set(ref(firebase, getChurchDataPath(church, "credits", field)), val)
+        .catch(error => console.error("Could not publish credits settings", error));
+    },
+  });
+}
+
+// Existing legacy outlines can still adopt the legacy index when made active.
+listenerMiddleware.startListening({
+  predicate: (action, currentState, previousState) =>
+    !isStoreResetAction(action) &&
+    (currentState as RootState).undoable.present.itemLists.activeList?._id !==
+      (previousState as RootState).undoable.present.itemLists.activeList?._id,
   effect: async (_action, listenerApi) => {
-    const stateBefore = listenerApi.getState() as RootState;
-    const outlineId = stateBefore.undoable.present.itemLists.activeList?._id;
-    const dbAtStart = db;
-    const fireDbAtStart = globalFireDbInfo.db;
-    const churchIdAtStart = globalFireDbInfo.churchId;
-
-    if (!fireDbAtStart || !churchIdAtStart) return;
-
-    const publishedRef = ref(
-      fireDbAtStart,
-      getChurchDataPath(churchIdAtStart, "credits", "publishedList"),
-    );
-
-    if (!outlineId) {
-      set(publishedRef, []);
+    const outline = (listenerApi.getState() as RootState).undoable.present.itemLists.activeList?._id;
+    const database = db;
+    const church = globalFireDbInfo?.churchId;
+    if (!outline) {
+      listenerApi.dispatch(creditsSlice.actions.updateLiveCreditsFromRemote([]));
+      const firebase = globalFireDbInfo?.db;
+      if (firebase && church && globalFireDbInfo.writeCapabilities?.presentation) {
+        void set(ref(firebase, getChurchDataPath(church, "credits", "publishedList")), [])
+          .catch(error => console.error("Could not clear published credits", error));
+      }
       return;
     }
-
-    if (!dbAtStart) return;
-    const isCurrentScope = () =>
-      db === dbAtStart &&
-      globalFireDbInfo.db === fireDbAtStart &&
-      globalFireDbInfo.churchId === churchIdAtStart;
-
+    if (!database || !globalFireDbInfo?.writeCapabilities?.presentation) return;
+    const session = getContentDatabaseSessionToken(database.name);
     try {
-      await migrateLegacyCreditsToActiveOutlineIfNeeded(dbAtStart, outlineId);
-      if (!isCurrentScope()) return;
-      await ensureCreditsIndexDoc(dbAtStart, outlineId);
-      if (!isCurrentScope()) return;
-      const creditsDoc = (await dbAtStart.get(
-        getCreditsDocId(outlineId),
-      )) as DBCredits;
-      if (!isCurrentScope()) return;
-      const creditIds = creditsDoc.creditIds ?? [];
-      const credits = await getCreditsByIds(dbAtStart, outlineId, creditIds);
-      if (!isCurrentScope()) return;
-      const visible = credits.filter((c) => !c.hidden).map((c) => ({ ...c }));
-
-      const stillActive = (listenerApi.getState() as RootState).undoable.present
-        .itemLists.activeList?._id;
-      if (!isCurrentScope() || stillActive !== outlineId) return;
-
-      set(publishedRef, cleanObject(visible as unknown as object));
-    } catch (e) {
-      console.error(
-        "Failed to sync published credits to RTDB after active outline change",
-        e,
-      );
+      await migrateLegacyCreditsToActiveOutlineIfNeeded(database, outline, () =>
+        db === database && globalFireDbInfo.churchId === church &&
+        globalFireDbInfo.writeCapabilities.presentation &&
+        getContentDatabaseSessionToken(database.name) === session);
+    } catch (error) {
+      console.error("Could not copy legacy credits", error);
     }
   },
 });

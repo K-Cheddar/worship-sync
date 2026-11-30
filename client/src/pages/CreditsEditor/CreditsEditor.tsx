@@ -28,40 +28,13 @@ import {
 import Icon from "../../components/Icon/Icon";
 import { useDispatch, useSelector } from "../../hooks";
 import { ControllerInfoContext } from "../../context/controllerInfo";
+import { DBItemListDetails, ItemLists } from "../../types";
+import { getOverlaysByIds } from "../../utils/dbUtils";
 import {
-  CREDIT_HISTORY_ID_PREFIX,
-  DBCredits,
-  DBCredit,
-  DBItemListDetails,
-  DocType,
-  getCreditDocId,
-  getCreditsDocId,
-  ItemLists,
-} from "../../types";
-import {
-  creditInfoFromDoc,
-  ensureCreditsIndexDoc,
-  getAllCreditsHistory,
-  getCreditDocsByIds,
-  getOverlaysByIds,
-} from "../../utils/dbUtils";
-import {
-  isStaleCreditDoc,
-  recordAppliedCreditVersion,
-  resetAppliedCreditVersions,
-} from "../../utils/creditVersions";
-import {
-  initiateCreditsHistory,
-  initiateCreditsList,
   initiateCreditsScene,
   initiateLiveCredits,
   initiateTransitionScene,
-  setIsInitialized as setCreditsIsInitialized,
-  setIsLoading,
-  setScheduleName,
-  syncVisibleCreditsMirrorAndHistory,
-  updateCredit,
-  updateCreditsListFromRemote,
+  initiateScheduleName,
 } from "../../store/creditsSlice";
 import {
   initiateItemLists,
@@ -80,14 +53,13 @@ import {
 } from "@/components/ui/tabs";
 import cn from "classnames";
 import ActionBar, { type ActionBarItem as ActionBarItemDef } from "../../components/ActionBar/ActionBar";
-import { onValue, ref, set } from "firebase/database";
+import { onValue, ref } from "firebase/database";
 import Menu from "../../components/Menu/Menu";
 import Outlines from "../../containers/Toolbar/ToolbarElements/Outlines";
 import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
 import Undo from "../../containers/Toolbar/ToolbarElements/Undo";
 import { setItemListIsLoading } from "../../store/itemListSlice";
 import { initiateOverlayList } from "../../store/overlaysSlice";
-import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
 import { useSyncOnReconnect } from "../../hooks";
 import { getChurchDataPath } from "../../utils/firebasePaths";
 import { CREDITS_EDITOR_PAGE_READY, type RootState } from "../../store/store";
@@ -106,9 +78,6 @@ import { useAboutChangelogMenu } from "../../hooks/useAboutChangelogMenu";
 import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { interfaceZoomMenuItem } from "../../components/InterfaceZoomMenuControl/InterfaceZoomMenuControl";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
-
-const cleanForRtdb = (obj: object) =>
-  JSON.parse(JSON.stringify(obj, (_, val) => (val === undefined ? null : val)));
 
 export type CreditsEditorProps = {
   /** Render inside overlay controller shell (no duplicate menu, outlines, or full-page loading). */
@@ -133,20 +102,10 @@ const CreditsEditor = ({
       state.undoable.present.itemLists.selectedList?._id ??
       state.undoable.present.itemLists.activeList?._id,
   );
-  /** RTDB live credits (`publishedList` key) follow the active outline only (Set Active). */
-  const activeOutlineId = useSelector(
-    (state) => state.undoable.present.itemLists.activeList?._id,
-  );
   const itemListsReady = useSelector(
     (state) => state.undoable.present.itemLists.isInitialized,
   );
   const hasDispatchedPageReady = useRef(false);
-  /** Latest on-screen credits, read by the update handlers without re-subscribing per edit. */
-  const listRef = useRef(list);
-  useEffect(() => {
-    listRef.current = list;
-  }, [list]);
-
   const {
     generateFromOverlays,
     isGenerating,
@@ -166,7 +125,6 @@ const CreditsEditor = ({
     subscribeToStartupActivity,
     isMobile = false,
     setIsMobile,
-    updater,
     pullFromRemote,
   } = useContext(ControllerInfoContext) ?? {};
 
@@ -317,14 +275,6 @@ const CreditsEditor = ({
   }, [dispatch, embeddedInOverlayController]);
 
   useEffect(() => {
-    if (embeddedInOverlayController) return;
-    return () => {
-      dispatch(setCreditsIsInitialized(false));
-      dispatch(setIsLoading(true));
-    };
-  }, [dispatch, embeddedInOverlayController]);
-
-  useEffect(() => {
     if (!db) return;
     (async () => {
       try {
@@ -379,278 +329,29 @@ const CreditsEditor = ({
   }, [db, outlineIdForCredits, dispatch]);
 
   useEffect(() => {
-    if (!db || !outlineIdForCredits) return;
-
-    let cancelled = false;
-    const outlineId = outlineIdForCredits;
-
-    const loadCreditsForOutline = async () => {
-      dispatch(setIsLoading(true));
-      dispatch(setCreditsIsInitialized(false));
-      try {
-        if (cancelled) return;
-
-        await ensureCreditsIndexDoc(db, outlineId);
-        if (cancelled) return;
-
-        const creditsDoc = (await db.get(
-          getCreditsDocId(outlineId),
-        )) as DBCredits;
-        const creditIds = creditsDoc.creditIds ?? [];
-        const creditDocs = await getCreditDocsByIds(db, outlineId, creditIds);
-        const credits = creditDocs.map(creditInfoFromDoc);
-        if (cancelled) return;
-
-        // Reseed revision tracking for the outline now on screen; ids are outline-scoped,
-        // so stale entries from a previous outline would only waste memory.
-        resetAppliedCreditVersions();
-        for (const doc of creditDocs) {
-          recordAppliedCreditVersion(doc._id, doc._rev);
-        }
-
-        dispatch(initiateCreditsList(credits, {
-          database: db.name,
-          outlineId,
-        }));
-
-        const historyMap = await getAllCreditsHistory(db);
-        if (cancelled) return;
-
-        dispatch(initiateCreditsHistory(historyMap));
-
-        dispatch(syncVisibleCreditsMirrorAndHistory());
-
-        if (
-          firebaseDb &&
-          churchId &&
-          activeOutlineId &&
-          outlineId === activeOutlineId
-        ) {
-          const visible = credits.filter((c) => !c.hidden);
-          set(
-            ref(
-              firebaseDb,
-              getChurchDataPath(churchId, "credits", "publishedList"),
-            ),
-            cleanForRtdb(visible as unknown as object),
-          );
-        }
-      } catch (error: unknown) {
-        if (cancelled) return;
-        console.error(error);
-        dispatch(initiateCreditsList([], { database: db.name, outlineId }));
-        dispatch(initiateCreditsHistory({}));
-      } finally {
-        if (!cancelled) {
-          dispatch(setIsLoading(false));
-        }
-      }
-    };
-
-    loadCreditsForOutline();
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    db,
-    outlineIdForCredits,
-    activeOutlineId,
-    dispatch,
-    firebaseDb,
-    churchId,
-  ]);
-
-  useEffect(() => {
     if (creditsInitialized && !hasDispatchedPageReady.current) {
       hasDispatchedPageReady.current = true;
       dispatch({ type: CREDITS_EDITOR_PAGE_READY });
     }
   }, [creditsInitialized, dispatch]);
 
-  const updateCreditsListFromExternal = useCallback(
-    async (event: CustomEventInit) => {
-      if (!db) return;
-      const outlineId = outlineIdForCredits;
-      if (!outlineId) return;
-      const expectedIndexId = getCreditsDocId(outlineId);
-      try {
-        const updates = event.detail as { _id?: string; docType?: DocType }[] | undefined;
-        if (!Array.isArray(updates)) return;
-        const indexFromUpdates = updates.find(
-          (u): u is DBCredits => u._id === expectedIndexId,
-        );
-        if (!indexFromUpdates) return;
-
-        const creditIds = indexFromUpdates.creditIds ?? [];
-
-        const docsFromDb = await getCreditDocsByIds(db, outlineId, creditIds);
-        const docsFromDbById = new Map(docsFromDb.map((d) => [d.id, d]));
-        const docsFromUpdates = new Map(
-          updates
-            .filter((d): d is DBCredit => d.docType === "credit")
-            .map((d) => [d.id, d]),
-        );
-        const onScreenById = new Map(listRef.current.map((c) => [c.id, c]));
-
-        // An index-doc update only tells us which credits belong to the list and in what
-        // order. Row text is taken from the newest revision available, and a row whose
-        // stored revision predates what we already applied keeps its on-screen value —
-        // otherwise a routine index save from another surface reverts edits that are still
-        // inside this window's debounce.
-        const credits = creditIds
-          .map((creditId) => {
-            const doc = docsFromUpdates.get(creditId) ?? docsFromDbById.get(creditId);
-            if (!doc) return undefined;
-            if (isStaleCreditDoc(doc._id, doc._rev)) {
-              return onScreenById.get(creditId) ?? creditInfoFromDoc(doc);
-            }
-            recordAppliedCreditVersion(doc._id, doc._rev);
-            return {
-              id: doc.id,
-              heading: doc.heading ?? "",
-              text: doc.text ?? "",
-              hidden: doc.hidden,
-            };
-          })
-          .filter((c): c is NonNullable<typeof c> => c != null);
-
-        dispatch(updateCreditsListFromRemote(credits));
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [dispatch, db, outlineIdForCredits]
-  );
-
-  const updateCreditFromExternal = useCallback(
-    async (event: CustomEventInit) => {
-      try {
-        const updates = event.detail as (DBCredit | { docType?: DocType })[] | undefined;
-        if (!Array.isArray(updates)) return;
-
-        const outlineId = outlineIdForCredits;
-        if (!outlineId) return;
-
-        const creditDocs = updates
-          .filter((u): u is DBCredit => u.docType === "credit")
-          .filter((doc) => {
-            if (doc.outlineId) return doc.outlineId === outlineId;
-            return doc._id === getCreditDocId(outlineId, doc.id);
-          });
-        if (!creditDocs.length) return;
-
-        creditDocs.forEach((doc) => {
-          // Replication, broadcast, and post-reconnect pulls all land here with no ordering
-          // guarantee between them. Dropping revisions older than the one already applied
-          // stops a late straggler from reverting newer text.
-          if (isStaleCreditDoc(doc._id, doc._rev)) return;
-          recordAppliedCreditVersion(doc._id, doc._rev);
-          dispatch(
-            updateCredit({
-              id: doc.id,
-              heading: doc.heading ?? "",
-              text: doc.text ?? "",
-              hidden: doc.hidden,
-            })
-          );
-        });
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [dispatch, outlineIdForCredits]
-  );
-
-  const updateHistoryFromExternal = useCallback(
-    async (event: CustomEventInit) => {
-      const updates = event.detail as { _id?: string; docType?: string }[] | undefined;
-      if (!db || !Array.isArray(updates)) return;
-      const hasCreditHistory = updates.some(
-        (d) =>
-          d.docType === "credit-history" ||
-          (typeof d._id === "string" && d._id.startsWith(CREDIT_HISTORY_ID_PREFIX))
-      );
-      try {
-        if (hasCreditHistory) {
-          const historyMap = await getAllCreditsHistory(db);
-          dispatch(initiateCreditsHistory(historyMap));
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [db, dispatch]
-  );
-
-  useEffect(() => {
-    if (!updater) return;
-
-    updater.addEventListener("update", updateCreditsListFromExternal);
-    updater.addEventListener("update", updateCreditFromExternal);
-    updater.addEventListener("update", updateHistoryFromExternal);
-
-    return () => {
-      updater.removeEventListener("update", updateCreditsListFromExternal);
-      updater.removeEventListener("update", updateCreditFromExternal);
-      updater.removeEventListener("update", updateHistoryFromExternal);
-    };
-  }, [updater, updateCreditsListFromExternal, updateCreditFromExternal, updateHistoryFromExternal]);
-
-  useGlobalBroadcast(updateCreditsListFromExternal);
-  useGlobalBroadcast(updateCreditFromExternal);
-  useGlobalBroadcast(updateHistoryFromExternal);
   useSyncOnReconnect(pullFromRemote);
 
   useEffect(() => {
-    const getCreditsFromFirebase = async () => {
-      if (!firebaseDb) return;
-
-      const transitionSceneRef = ref(
-        firebaseDb,
-        getChurchDataPath(churchId, "credits", "transitionScene")
-      );
-      onValue(transitionSceneRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          dispatch(initiateTransitionScene(data));
-        }
-      });
-
-      const creditsSceneRef = ref(
-        firebaseDb,
-        getChurchDataPath(churchId, "credits", "creditsScene")
-      );
-      onValue(creditsSceneRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          dispatch(initiateCreditsScene(data));
-        }
-      });
-
-      const scheduleNameRef = ref(
-        firebaseDb,
-        getChurchDataPath(churchId, "credits", "scheduleName")
-      );
-      onValue(scheduleNameRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          dispatch(setScheduleName(data));
-        }
-      });
-
-      const liveCreditsRtdbRef = ref(
-        firebaseDb,
-        getChurchDataPath(churchId, "credits", "publishedList")
-      );
-      onValue(liveCreditsRtdbRef, (snapshot) => {
-        const data = snapshot.val();
-        if (data) {
-          dispatch(initiateLiveCredits(data));
-        }
-      });
-    };
-
-    getCreditsFromFirebase();
+    if (!firebaseDb || !churchId) return;
+    const creditsRef = (field: string) =>
+      ref(firebaseDb, getChurchDataPath(churchId, "credits", field));
+    const subscriptions = [
+      onValue(creditsRef("transitionScene"), snapshot =>
+        dispatch(initiateTransitionScene(snapshot.val() ?? ""))),
+      onValue(creditsRef("creditsScene"), snapshot =>
+        dispatch(initiateCreditsScene(snapshot.val() ?? ""))),
+      onValue(creditsRef("scheduleName"), snapshot =>
+        dispatch(initiateScheduleName(snapshot.val() ?? ""))),
+      onValue(creditsRef("publishedList"), snapshot =>
+        dispatch(initiateLiveCredits(snapshot.val() ?? []))),
+    ];
+    return () => subscriptions.forEach(unsubscribe => unsubscribe?.());
   }, [churchId, dispatch, firebaseDb]);
 
   const editorRef = useCallback(
@@ -873,6 +574,7 @@ const CreditsEditor = ({
         position={isMobile ? "bottom" : "right"}
       />
       <CreditHistoryDrawer
+        key={JSON.stringify([churchId, db?.name])}
         isOpen={isHistoryDrawerOpen}
         onClose={() => setIsHistoryDrawerOpen(false)}
         size={isMobile ? "xl" : "lg"}

@@ -1,4 +1,8 @@
 import { flushItemCacheChanges, startItemCacheSync } from "../store/itemCacheSync";
+import { startCreditsProjection } from "../store/creditsProjection";
+import { updateLiveCreditsFromRemote } from "../store/creditsSlice";
+import { ref, set } from "firebase/database";
+import { getChurchDataPath } from "../utils/firebasePaths";
 import { resetItemCache } from "../store/allDocsSlice";
 import {
   createContext,
@@ -406,10 +410,11 @@ const ControllerInfoProvider = ({ children }: any) => {
   const location = useLocation();
   const dispatch = useDispatch();
   const reduxStore = useStore<RootState>();
+  const republishCreditsRef = useRef<(() => void) | null>(null);
   // A full Redux session reset retires the feed even if the database name is unchanged.
   const cacheSession = useSelector((state) => state.allDocs.session);
 
-  const { database, churchId, userId, device, loginState, logout, setLoginState, login } =
+  const { database, churchId, userId, device, loginState, logout, setLoginState, login, firebaseDb } =
     useContext(GlobalInfoContext) || {};
 
   const isAuthenticatedSession = loginState === "success";
@@ -662,7 +667,24 @@ const ControllerInfoProvider = ({ children }: any) => {
     }
     const owner = JSON.stringify([databaseSessionKey, db.name]);
     setItemCacheHydratedFor(null);
-    return startItemCacheSync(db, dispatch, {
+    const credits = startCreditsProjection(
+      db,
+      reduxStore,
+      () => globalDb === db && databaseSessionRef.current === databaseSessionKey &&
+        dbSessionRef.current === databaseSessionKey,
+      (visible) => {
+        dispatch(updateLiveCreditsFromRemote(visible));
+        const firebase = globalFireDbInfo.db;
+        if (firebase && churchId && globalFireDbInfo.churchId === churchId &&
+            globalFireDbInfo.writeCapabilities.presentation) {
+          const published = JSON.parse(JSON.stringify(visible));
+          void set(ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")), published)
+            .catch(error => console.error("Could not publish saved credits", error));
+        }
+      },
+    );
+    const stopItemCache = startItemCacheSync(db, dispatch, {
+      onDocumentChanges: credits.onDocumentChanges,
       getCachedDocuments: () => {
         const cache = reduxStore.getState().allDocs;
         return [
@@ -678,7 +700,17 @@ const ControllerInfoProvider = ({ children }: any) => {
         ? { onHydrated: () => setItemCacheHydratedFor(owner) }
         : {}),
     });
-  }, [db, activeDatabaseKey, databaseSessionKey, cacheSession, isGuestSession, isAuthenticatedSession, isSequentialStartup, startupDiagnosticMode, dispatch, reduxStore]);
+    republishCreditsRef.current = credits.republishActive;
+    return () => {
+      republishCreditsRef.current = null;
+      credits.stop();
+      stopItemCache();
+    };
+  }, [db, activeDatabaseKey, databaseSessionKey, cacheSession, isGuestSession, isAuthenticatedSession, isSequentialStartup, startupDiagnosticMode, dispatch, reduxStore, churchId]);
+
+  useEffect(() => {
+    if (firebaseDb) republishCreditsRef.current?.();
+  }, [firebaseDb]);
 
   const updater = useRef(new EventTarget());
   const syncRef = useRef<any>(null);

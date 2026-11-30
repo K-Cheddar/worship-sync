@@ -1,4 +1,5 @@
 import { discoverSongLibrary } from "./songLibraryDiscovery";
+import isEqual from "lodash/isEqual";
 import {
   beginSongLibraryRefresh,
   isCurrentSongLibraryRefresh,
@@ -177,94 +178,85 @@ export const getAllCreditsHistory = async (
 const sameOrderedStrings = (left: readonly string[] | undefined, right: readonly string[]) =>
   left?.length === right.length && right.every((value, index) => left[index] === value);
 
-const historyWriteQueues = new WeakMap<PouchDB.Database, Map<string, Promise<void>>>();
+const creditWriteQueues = new WeakMap<PouchDB.Database, Map<string, Promise<void>>>();
 
-const serializeHistoryWrite = <T,>(
+const serializeCreditWrite = <T,>(
   db: PouchDB.Database,
   id: string,
   write: () => Promise<T>,
 ): Promise<T> => {
-  const databaseQueue = historyWriteQueues.get(db) ?? new Map<string, Promise<void>>();
+  const databaseQueue = creditWriteQueues.get(db) ?? new Map<string, Promise<void>>();
   const previous = databaseQueue.get(id) ?? Promise.resolve();
   const next = previous.then(write, write);
   const settled = next.then(() => undefined, () => undefined);
   databaseQueue.set(id, settled);
-  historyWriteQueues.set(db, databaseQueue);
+  creditWriteQueues.set(db, databaseQueue);
   void settled.then(() => {
     if (databaseQueue.get(id) !== settled) return;
     databaseQueue.delete(id);
-    if (databaseQueue.size === 0) historyWriteQueues.delete(db);
+    if (databaseQueue.size === 0) creditWriteQueues.delete(db);
   });
   return next;
 };
 
-/** Persist credit history docs for the given headings. Call after credits mirror/history sync (debounced save) so creditsHistory in state is updated. */
-export const putCreditHistoryDocs = async (
+/** Append explicitly authored history lines against each current winning document. */
+export async function appendCreditHistoryLines(
   db: PouchDB.Database,
-  creditsHistory: Record<string, string[]>,
+  additions: Record<string, string[]>,
   headings: string[],
-): Promise<void> => {
-  const now = new Date().toISOString();
+  canCommit: () => boolean = () => true,
+): Promise<void> {
   for (const heading of headings) {
-    const lines = creditsHistory[heading];
-    if (!lines?.length) continue;
-    const id = getCreditHistoryDocId(heading);
-    await serializeHistoryWrite(db, id, async () => {
-      let doc: DBCreditHistory;
-      try {
-        const existing = (await db.get(id)) as DBCreditHistory;
-        if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) return;
-        doc = {
-          ...existing,
-          heading,
-          lines,
-          updatedAt: now,
-        };
-      } catch {
-        doc = {
-          _id: id,
-          heading,
-          lines,
-          createdAt: now,
-          updatedAt: now,
-          docType: "credit-history",
-        };
-      }
-      await db.put(doc);
-    });
+    await putCreditHistoryDoc(db, heading, additions[heading] ?? [], [], canCommit);
   }
-};
+}
 
-/** Persist a single credit history doc. Call when user edits a history entry in the drawer. */
+/** Apply authored history additions/removals without replacing unseen lines. */
 export const putCreditHistoryDoc = async (
   db: PouchDB.Database,
   heading: string,
   lines: string[],
+  baseline?: string[],
+  canCommit: () => boolean = () => true,
 ): Promise<void> => {
   const id = getCreditHistoryDocId(heading);
-  await serializeHistoryWrite(db, id, async () => {
-    const now = new Date().toISOString();
-    let doc: DBCreditHistory;
-    try {
-      const existing = (await db.get(id)) as DBCreditHistory;
-      if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) return;
-      doc = {
-        ...existing,
-        heading,
-        lines,
-        updatedAt: now,
-      };
-    } catch {
-      doc = {
-        _id: id,
-        heading,
-        lines,
-        createdAt: now,
-        updatedAt: now,
-        docType: "credit-history",
-      };
+  if (baseline && sameOrderedStrings(baseline, lines)) return;
+  await serializeCreditWrite(db, id, async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!canCommit()) return;
+      let saved: (DBCreditHistory & { _rev: string }) | undefined;
+      try {
+        saved = await db.get<DBCreditHistory>(id);
+      } catch (error) {
+        if ((error as { status?: number }).status !== 404) throw error;
+      }
+      const next = baseline
+        ? [...new Set([
+            ...(saved?.lines ?? []).filter(line => !baseline.includes(line) || lines.includes(line)),
+            ...lines.filter(line => !baseline.includes(line)),
+          ])].sort((left, right) => left.localeCompare(right, undefined, { sensitivity: "base" }))
+        : lines;
+      if (!saved && baseline && !next.length) return;
+      if (saved && (baseline
+        ? saved.lines.length === next.length && next.every(line => saved?.lines.includes(line))
+        : sameOrderedStrings(saved.lines, next))) return;
+      if (!canCommit()) return;
+      try {
+        if (saved && baseline && !next.length) {
+          await db.remove(saved);
+        } else {
+          const now = new Date().toISOString();
+          await db.put({
+            ...(saved ?? { _id: id, heading, docType: "credit-history", createdAt: now }),
+            lines: next,
+            updatedAt: now,
+          });
+        }
+        return;
+      } catch (error) {
+        if (!isPouchRevisionConflict(error) || attempt === 1) throw error;
+      }
     }
-    await db.put(doc);
   });
 };
 
@@ -314,7 +306,7 @@ export const putOverlayHistoryDocs = async (
     const values = overlayHistory[key];
     if (!values?.length) continue;
     const id = getOverlayHistoryDocId(key as OverlayHistoryKey);
-    await serializeHistoryWrite(db, id, async () => {
+    await serializeCreditWrite(db, id, async () => {
       let doc: DBOverlayHistory;
       try {
         const existing = (await db.get(id)) as DBOverlayHistory;
@@ -347,7 +339,7 @@ export const putOverlayHistoryDoc = async (
   values: string[],
 ): Promise<void> => {
   const id = getOverlayHistoryDocId(key as OverlayHistoryKey);
-  await serializeHistoryWrite(db, id, async () => {
+  await serializeCreditWrite(db, id, async () => {
     const now = new Date().toISOString();
     let doc: DBOverlayHistory;
     try {
@@ -387,7 +379,7 @@ export const removeOverlayHistoryDoc = async (
   }
 };
 
-/** Credit docs for `creditIds`, in index order, keeping `updatedAt` for revision comparisons. */
+/** Winning credit documents for `creditIds`, in index order. */
 export const getCreditDocsByIds = async (
   db: PouchDB.Database,
   outlineId: string,
@@ -458,6 +450,7 @@ export const getAllCreditDocsForOutline = async (
 export const migrateLegacyCreditsToActiveOutlineIfNeeded = async (
   db: PouchDB.Database,
   outlineId: string,
+  canCommit: () => boolean = () => true,
 ): Promise<void> => {
   const scopedId = getCreditsDocId(outlineId);
   try {
@@ -465,6 +458,7 @@ export const migrateLegacyCreditsToActiveOutlineIfNeeded = async (
     return;
   } catch (e: unknown) {
     if ((e as { status?: number }).status !== 404) throw e;
+    if ((e as { reason?: string }).reason === "deleted") return;
   }
 
   let legacyIndex: DBCredits;
@@ -478,30 +472,27 @@ export const migrateLegacyCreditsToActiveOutlineIfNeeded = async (
   const creditIds = legacyIndex.creditIds ?? [];
   const now = new Date().toISOString();
 
-  await db.put({
-    _id: scopedId,
-    outlineId,
-    creditIds: [...creditIds],
-    createdAt: now,
-    updatedAt: now,
-    docType: "credits",
-  } as unknown as DBCredits);
-
   for (const creditId of creditIds) {
+    if (!canCommit()) return;
     try {
-      const legacy = (await db.get(`credit-${creditId}`)) as DBCredit;
+      const legacy = await db.get<DBCredit>(`credit-${creditId}`);
       const newId = getCreditDocId(outlineId, creditId);
       const { _id: _legacyId, _rev: _legacyRev, ...rest } = legacy;
-      await db.put({
-        ...rest,
-        _id: newId,
-        outlineId,
-        docType: "credit",
-        updatedAt: now,
-      } as DBCredit);
-    } catch {
-      // missing legacy credit doc — skip
+      if (!canCommit()) return;
+      await db.put({ ...rest, _id: newId, outlineId, docType: "credit", updatedAt: now } as DBCredit);
+    } catch (error) {
+      if (!isPouchRevisionConflict(error) && (error as { status?: number }).status !== 404) throw error;
     }
+  }
+
+  if (!canCommit()) return;
+  try {
+    await db.put({
+      _id: scopedId, outlineId, creditIds: [...creditIds],
+      createdAt: now, updatedAt: now, docType: "credits",
+    });
+  } catch (error) {
+    if (!isPouchRevisionConflict(error)) throw error;
   }
 };
 
@@ -534,55 +525,90 @@ export const ensureCreditsIndexDoc = async (
   }
 };
 
-/**
- * Persist a single credit to the db (get-then-put; does not touch _rev). Returns the doc for broadcasting, or null on error.
- */
 const isPouchRevisionConflict = (error: unknown) =>
   typeof error === "object"
   && error !== null
   && "status" in error
   && error.status === 409;
 
+export class CreditDraftConflict extends Error {}
+
+/** Starter rows stay virtual until an operator explicitly edits that list. */
+export async function persistStarterCreditRows(
+  db: PouchDB.Database,
+  outlineId: string,
+  credits: readonly CreditsInfo[],
+  canCommit: () => boolean,
+): Promise<void> {
+  if (!credits.length || !canCommit()) return;
+  const keys = credits.map(credit => getCreditDocId(outlineId, credit.id));
+  const { rows } = await db.allDocs({ keys });
+  const missing = new Set(rows.filter(row => "error" in row).map(row => row.key));
+  const now = new Date().toISOString();
+  const docs = credits.flatMap((credit, index) => missing.has(keys[index]) ? [{
+    ...credit, _id: keys[index], outlineId, docType: "credit", createdAt: now, updatedAt: now,
+  }] : []);
+  if (!docs.length || !canCommit()) return;
+  for (const result of await db.bulkDocs(docs)) {
+    if (!("ok" in result) && result.name !== "conflict") throw result;
+  }
+}
+
+/** Apply a credit patch to the current winner and acknowledge unchanged content as well. */
 export const putCreditDoc = async (
   db: PouchDB.Database,
   outlineId: string,
   credit: Pick<CreditsInfo, "id"> & Partial<Omit<CreditsInfo, "id">>,
+  options: { baseline?: CreditsInfo; canCommit?: () => boolean; onWritten?: () => void } = {},
 ): Promise<DBCredit | null> => {
-  try {
-    const docId = getCreditDocId(outlineId, credit.id);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const existing: DBCredit = await db.get(docId);
-      const hasField = (field: keyof CreditsInfo) =>
-        Object.prototype.hasOwnProperty.call(credit, field);
-      if (hasField("heading")) existing.heading = credit.heading ?? "";
-      if (hasField("text")) existing.text = credit.text ?? "";
-      if (hasField("hidden")) existing.hidden = credit.hidden;
-      if (hasField("generatedBaselineText")) {
-        existing.generatedBaselineText = credit.generatedBaselineText;
+  const docId = getCreditDocId(outlineId, credit.id);
+  return serializeCreditWrite(db, docId, async () => {
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (options.canCommit?.() === false) return null;
+        const saved: DBCredit = await db.get(docId);
+        const existing = { ...saved };
+        const hasField = (field: keyof CreditsInfo) =>
+          Object.prototype.hasOwnProperty.call(credit, field);
+        const baseline = options.baseline;
+        if (baseline && (["heading", "text", "hidden"] as const).some(field =>
+          hasField(field) && saved[field] !== baseline[field] && saved[field] !== credit[field])) {
+          throw new CreditDraftConflict("This credit changed while you were editing it.");
+        }
+        if (hasField("heading")) existing.heading = credit.heading ?? "";
+        if (hasField("text")) existing.text = credit.text ?? "";
+        if (hasField("hidden")) existing.hidden = credit.hidden;
+        if (hasField("generatedBaselineText")) {
+          existing.generatedBaselineText = credit.generatedBaselineText;
+        }
+        if (hasField("generatedSource")) {
+          existing.generatedSource = credit.generatedSource;
+        }
+        if (hasField("generatedTextOverridden")) {
+          existing.generatedTextOverridden = credit.generatedTextOverridden;
+        }
+        if (existing.generatedBaselineText !== undefined && hasField("text")) {
+          // Text edits are authoritative even if an older client omitted the explicit flag.
+          existing.generatedTextOverridden = existing.text !== existing.generatedBaselineText;
+        }
+        if (isEqual(creditInfoFromDoc(saved), creditInfoFromDoc(existing))) return saved;
+        existing.updatedAt = new Date().toISOString();
+        try {
+          if (options.canCommit?.() === false) return null;
+          const result = await db.put(existing);
+          options.onWritten?.();
+          return { ...existing, ...(result?.rev ? { _rev: result.rev } : {}) };
+        } catch (error) {
+          if (!isPouchRevisionConflict(error) || attempt === 1) throw error;
+        }
       }
-      if (hasField("generatedSource")) {
-        existing.generatedSource = credit.generatedSource;
-      }
-      if (hasField("generatedTextOverridden")) {
-        existing.generatedTextOverridden = credit.generatedTextOverridden;
-      }
-      if (existing.generatedBaselineText !== undefined && hasField("text")) {
-        // Text edits are authoritative even if an older client omitted the explicit flag.
-        existing.generatedTextOverridden = existing.text !== existing.generatedBaselineText;
-      }
-      existing.updatedAt = new Date().toISOString();
-      try {
-        const result = await db.put(existing);
-        return { ...existing, ...(result?.rev ? { _rev: result.rev } : {}) };
-      } catch (error) {
-        if (!isPouchRevisionConflict(error) || attempt === 1) throw error;
-      }
+      return null;
+    } catch (e) {
+      if (e instanceof CreditDraftConflict) throw e;
+      console.error("putCreditDoc failed", credit.id, e);
+      return null;
     }
-    return null;
-  } catch (e) {
-    console.error("putCreditDoc failed", credit.id, e);
-    return null;
-  }
+  });
 };
 
 export type GeneratedCreditWriteResult = {
@@ -716,21 +742,26 @@ async function appendCreditIdToIndex(
   outlineId: string,
   creditId: string,
 ): Promise<{ doc: DBCredits; added: boolean }> {
-  await ensureCreditsIndexDoc(db, outlineId);
   const indexId = getCreditsDocId(outlineId);
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const index = (await db.get(indexId)) as DBCredits;
-    const creditIds = Array.isArray(index.creditIds) ? index.creditIds : [];
-    if (creditIds.includes(creditId)) return { doc: index, added: false };
-
-    index.creditIds = [...creditIds, creditId];
-    index.updatedAt = new Date().toISOString();
+    let index: DBCredits | undefined;
     try {
-      const result = await db.put(index);
-      return {
-        doc: { ...index, ...(result?.rev ? { _rev: result.rev } : {}) },
-        added: true,
-      };
+      index = await db.get<DBCredits>(indexId);
+    } catch (error) {
+      if ((error as { status?: number }).status !== 404) throw error;
+    }
+    const creditIds = index?.creditIds ?? [];
+    if (index && creditIds.includes(creditId)) return { doc: index, added: false };
+
+    const now = new Date().toISOString();
+    const next = {
+      ...(index ?? { _id: indexId, outlineId, docType: "credits", createdAt: now }),
+      creditIds: [...creditIds, creditId],
+      updatedAt: now,
+    } as DBCredits;
+    try {
+      const result = await db.put(next);
+      return { doc: { ...next, ...(result?.rev ? { _rev: result.rev } : {}) }, added: true };
     } catch (error) {
       if (!isPouchRevisionConflict(error) || attempt === 2) throw error;
     }

@@ -1,11 +1,12 @@
+import { saveCreditOrder } from "../utils/saveCreditOrder";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useDispatch, useSelector } from "../hooks";
 import { ControllerInfoContext } from "../context/controllerInfo";
 import { GlobalInfoContext } from "../context/globalInfo";
-import { putGeneratedCreditDoc } from "../utils/dbUtils";
+import { persistStarterCreditRows, putGeneratedCreditDoc } from "../utils/dbUtils";
 import { getTeamsBootstrap } from "../api/auth";
 import {
-  addCredit,
+  addSavedCredit,
   selectCredit,
   updateCreditFromGeneration,
 } from "../store/creditsSlice";
@@ -162,7 +163,7 @@ function buildTeamCreditsText(
  */
 export function useGenerateCreditsFromOverlays() {
   const dispatch = useDispatch();
-  const { list } = useSelector((state) => state.undoable.present.credits);
+  const { list, isStarterList } = useSelector((state) => state.undoable.present.credits);
   const outlineIdForCredits = useSelector(
     (state) =>
       state.undoable.present.itemLists.selectedList?._id ??
@@ -678,6 +679,12 @@ export function useGenerateCreditsFromOverlays() {
         GeneratedCreditWriteResult["doc"]
         | NonNullable<GeneratedCreditWriteResult["indexDoc"]>
       > = [];
+      if (db && outlineIdForCredits && isStarterList && plannedUpdates.length && isGenerationDatabaseCurrent()) {
+        // First authored use of the virtual starter rows, with index publication last.
+        await persistStarterCreditRows(db, outlineIdForCredits, list, isGenerationDatabaseCurrent);
+        const starterIndex = await saveCreditOrder(db, outlineIdForCredits, [], list.map(credit => credit.id), true, isGenerationDatabaseCurrent);
+        if (starterIndex) docsToBroadcast.push(starterIndex);
+      }
       let hadPersistenceError = false;
       for (const { credit, previousText } of plannedUpdates) {
         dispatch(setGeneratedCreditActive({ operationId, creditId: credit.id }));
@@ -820,7 +827,7 @@ export function useGenerateCreditsFromOverlays() {
             } else {
               const lastCredit = latestCredits[latestCredits.length - 1];
               if (lastCredit) dispatch(selectCredit(lastCredit.id));
-              dispatch(addCredit({
+              dispatch(addSavedCredit({
                 id: credit.id,
                 heading: result.doc.heading ?? credit.heading,
                 ...(result.doc.hidden === undefined ? {} : { hidden: result.doc.hidden }),
@@ -884,6 +891,7 @@ export function useGenerateCreditsFromOverlays() {
         }, 2000);
       }
     } catch (error) {
+      dispatch(failGeneratedCredits({ operationId, error: "Some credits could not be saved." }));
       console.error("Error generating from overlays:", error);
     } finally {
       if (inFlightGenerationIdsRef.current.get(generationOwnerKey) === operationId) {
@@ -896,6 +904,7 @@ export function useGenerateCreditsFromOverlays() {
   }, [
     participantOverlays,
     list,
+    isStarterList,
     dispatch,
     churchId,
     db,

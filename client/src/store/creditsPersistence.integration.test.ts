@@ -16,7 +16,7 @@ jest.mock("firebase/database", () => ({
 }));
 
 const store = jest.requireActual<typeof import("./store")>("./store").default;
-const { addCredit, initiateCreditsList, updateCredit, updateList } =
+const { addCredit, initiateCreditsList, retryCreditOrderSave, updateCredit, updateCreditsListFromRemote, updateList } =
   jest.requireActual<typeof import("./creditsSlice")>("./creditsSlice");
 const { initiateItemLists, selectItemList } = jest.requireActual<typeof import("./itemListsSlice")>("./itemListsSlice");
 const { preferencesSlice } = jest.requireActual<typeof import("./preferencesSlice")>("./preferencesSlice");
@@ -40,13 +40,12 @@ beforeEach(() => {
 });
 afterEach(() => jest.useRealTimers());
 
-it("publishes changed live row text without revising or broadcasting the index", async () => {
+it("treats incoming projections and row acknowledgments as read-side updates", async () => {
   mockFirebase.db = {};
-  store.dispatch(updateCredit({ id: "one", text: "updated" }));
+  store.dispatch(updateCreditsListFromRemote([row("one"), { ...row("two"), text: "Remote" }]));
+  store.dispatch(updateCredit({ id: "one", text: "Locally committed" }));
   await jest.advanceTimersByTimeAsync(1500);
-  expect(mockSet).toHaveBeenCalledWith("churches/A/data/credits/publishedList", [
-    { ...row("one"), text: "updated" }, row("two"),
-  ]);
+  expect(mockSet).not.toHaveBeenCalled();
   expect(mockDb.put).not.toHaveBeenCalled();
   expect(mockPost).not.toHaveBeenCalled();
 });
@@ -59,6 +58,27 @@ it("does not broadcast an order already committed by another controller", async 
   expect(mockPost).not.toHaveBeenCalled();
 });
 
+it("undoes and redoes the authored row field without replaying a remotely updated row", async () => {
+  let saved = { _id: "credits-outline-a-credit-one", _rev: "2-local", ...row("one"), text: "Authored" };
+  mockDb.get.mockImplementation(async () => ({ ...saved }));
+  mockDb.put.mockImplementation(async doc => {
+    saved = { ...doc, _rev: `revision-${mockDb.put.mock.calls.length}` };
+    return { rev: saved._rev };
+  });
+  store.dispatch({ type: "CREDITS_EDITOR_PAGE_READY" });
+  await jest.advanceTimersByTimeAsync(100);
+  store.dispatch(updateCredit({ id: "one", text: "Authored" }));
+  const newerPeer = { ...row("two"), text: "This arrived after the edit" };
+  store.dispatch(updateCreditsListFromRemote([{ ...row("one"), text: "Authored" }, newerPeer]));
+  store.dispatch({ type: "@@redux-undo/UNDO" });
+  store.dispatch({ type: "@@redux-undo/REDO" });
+  await jest.advanceTimersByTimeAsync(100);
+  expect(mockDb.put.mock.calls.map(([doc]) => [doc._id, doc.text])).toEqual([
+    [saved._id, ""], [saved._id, "Authored"],
+  ]);
+  expect(store.getState().undoable.present.credits.list).toContainEqual(newerPeer);
+});
+
 it("completes pending membership and ordering edits on their originating outlines", async () => {
   mockDb.get.mockImplementation(async (id: string) => ({ _id: id, _rev: "1-old", creditIds: ["one", "two"] }));
   store.dispatch(updateList([row("two"), row("one")]));
@@ -69,6 +89,19 @@ it("completes pending membership and ordering edits on their originating outline
     [getCreditsDocId("a"), ["two", "one"]], [getCreditsDocId("b"), ["one", "two", "three"]],
   ]);
   expect(mockPost).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a failed order intent and rebases its retry on current membership", async () => {
+  mockDb.get.mockResolvedValue({ _id: getCreditsDocId("a"), _rev: "1-original", creditIds: ["one", "two"] });
+  mockDb.put.mockRejectedValueOnce(new Error("Local storage interrupted"));
+  store.dispatch(updateList([row("two"), row("one")]));
+  await jest.advanceTimersByTimeAsync(100);
+  expect(store.getState().undoable.present.credits.orderSaveFailed).toBe(true);
+  mockDb.get.mockResolvedValue({ _id: getCreditsDocId("a"), _rev: "2-remote", creditIds: ["one", "two", "peer"] });
+  store.dispatch(retryCreditOrderSave());
+  await jest.advanceTimersByTimeAsync(100);
+  expect(mockDb.put).toHaveBeenLastCalledWith(expect.objectContaining({ creditIds: ["two", "one", "peer"] }));
+  expect(store.getState().undoable.present.credits.orderSaveFailed).toBe(false);
 });
 
 it("finishes an accepted write on church A without publishing into church B", async () => {

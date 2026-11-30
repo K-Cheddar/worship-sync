@@ -12,10 +12,12 @@ export function saveCreditOrder(
   before: string[],
   intended: string[],
   baselineWasStarter = false,
+  canCommit: () => boolean = () => true,
 ): Promise<DBCredits | undefined> {
   const id = getCreditsDocId(outlineId);
   const save = async () => {
     for (let attempt = 0; ; attempt++) {
+      if (!canCommit()) return;
       let existing: DBCredits | undefined;
       try {
         existing = await db.get<DBCredits>(id);
@@ -23,10 +25,9 @@ export function saveCreditOrder(
         if ((error as { status?: number }).status !== 404) throw error;
       }
       const current = existing?.creditIds ?? [];
-      if (isEqual(current, intended) || (!existing && isEqual(before, intended))) return;
+      if (isEqual(before, intended) || isEqual(current, intended)) return;
       let creditIds = intended;
-      if (existing && !isEqual(current, before)) {
-        if (isEqual(before, intended)) return;
+      if (!isEqual(current, before)) {
         const retained = current.filter(key => !before.includes(key) || intended.includes(key));
         const added = intended.filter(key =>
           (baselineWasStarter || !before.includes(key)) && !retained.includes(key),
@@ -38,6 +39,7 @@ export function saveCreditOrder(
       const doc = { ...(existing ?? { _id: id, docType: "credits" as const, outlineId, createdAt: now }),
         creditIds, updatedAt: now };
       try {
+        if (!canCommit()) return;
         const { rev } = await db.put(doc);
         return { ...doc, _rev: rev };
       } catch (error) {

@@ -4363,7 +4363,7 @@ describe("store module", () => {
     const activeB = { get: jest.fn(), put: jest.fn() };
     const firebaseA = { church: "a" };
     const firebaseB = { church: "b" };
-    const fireInfo: any = { db: firebaseA, churchId: "church-a", canWriteSharedData: true };
+    const fireInfo: any = { db: firebaseA, churchId: "church-a", writeCapabilities: { presentation: true } };
     let activeDb: any = activeA;
     const refMock = jest.fn((_firebase: unknown, path: string) => ({ path }));
     const setMock = jest.fn();
@@ -4393,11 +4393,14 @@ describe("store module", () => {
       activeListId: "same-outline",
     }));
     for (let attempt = 0; attempt < 20 && migrate.mock.calls.length === 0; attempt += 1) await Promise.resolve();
-    expect(migrate).toHaveBeenCalledWith(activeA, "same-outline");
+    expect(migrate).toHaveBeenCalledWith(activeA, "same-outline", expect.any(Function));
+    const canCommit = (migrate.mock.calls[0] as unknown[])[2] as () => boolean;
+    expect(canCommit()).toBe(true);
 
     activeDb = activeB;
     fireInfo.db = firebaseB;
     fireInfo.churchId = "church-b";
+    expect(canCommit()).toBe(false);
     resolveMigration();
     await flushListenerEffects();
 
