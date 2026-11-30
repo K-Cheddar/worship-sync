@@ -1,4 +1,5 @@
 import type { DBOverlay, OverlayInfo } from "../types";
+import isEqual from "lodash/isEqual";
 import { applyPouchAudit } from "./pouchAudit";
 
 const POUCH_CONFLICT_STATUS = 409;
@@ -29,8 +30,16 @@ export const persistExistingOverlayDoc = async (
       _id: _ignoredId,
       _rev: _ignoredRev,
       docType: _ignoredDocType,
+      createdAt: _ignoredCreatedAt,
+      createdBy: _ignoredCreatedBy,
+      updatedAt: _ignoredUpdatedAt,
+      updatedBy: _ignoredUpdatedBy,
       ...overlayFields
     } = overlay as OverlayInfo & Partial<DBOverlay>;
+    if (!canCommit()) throw new Error("Overlay save is no longer active.");
+    if (Object.entries(overlayFields).every(([key, value]) =>
+      isEqual((dbOverlay as unknown as Record<string, unknown>)[key], value),
+    )) return dbOverlay;
     const merged = applyPouchAudit(
       dbOverlay,
       {
