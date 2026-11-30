@@ -15573,6 +15573,45 @@ test("sending notifies a schedule guest and counts one with no email", async (t)
   assert.equal(res.payload.unreachableMemberIds.length, 1);
 });
 
+test("schedule email keeps volunteers with a shared address separate", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("send_shared_address");
+  const { memberId, scheduleId, occurrenceId, media } = await seedPublishedAssignedSchedule(
+    context, "shared_address", { link: false, cameraSlots: 2 },
+  );
+  await callHandler(authHandlers.updateTeamRosterMember, {
+    context, params: { memberId },
+    body: { firstName: "Res", lastName: "Ponder", email: "shared@church.test" },
+  });
+  const guest = await callHandler(authHandlers.updateTeamScheduleAssignment, {
+    context, params: { scheduleId },
+    body: { serviceId: occurrenceId, positionSlotKey: `${media.positionIds.Camera}::1`,
+      guest: { name: "Gail Guest", email: "shared@church.test" } },
+  });
+  assert.equal(guest.statusCode, 200);
+  const schedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+  const guestId = schedule.guests[0].guestId;
+  const sent = [];
+  setSendEmailForServerTests(async (message) => sent.push(message));
+  try {
+    const result = await callHandler(authHandlers.sendTeamSchedule, { context, params: { scheduleId } });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.payload.notified, 2);
+    assert.equal(sent.length, 2);
+    assert.ok(sent.every((message) => message.to === "shared@church.test"));
+    const memberIds = sent.map((message) => {
+      const match = message.textBody.match(/\/schedule-response\/([^\s?]+)/);
+      assert.ok(match, "message contains a personalized response link");
+      const token = decodeURIComponent(match[1]);
+      return Buffer.from(token.split(".")[2], "base64url").toString();
+    });
+    assert.deepEqual(new Set(memberIds), new Set([memberId, guestId]));
+    assert.ok(sent.every((message) => !/2 services/.test(message.subject)));
+  } finally {
+    setSendEmailForServerTests(null);
+  }
+});
+
 test("answers open one coalescing digest window per schedule", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("response_digest");

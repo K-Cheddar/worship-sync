@@ -674,15 +674,16 @@ export const createTeamsAuthHandlers = ({
     // for three Sundays is how people learn to ignore them.
     const byRecipient = new Map();
     for (const candidate of toSend) {
-      const bucket = byRecipient.get(candidate.email) || [];
+      const bucket = byRecipient.get(candidate.member.memberId) || [];
       bucket.push(candidate);
-      byRecipient.set(candidate.email, bucket);
+      byRecipient.set(candidate.member.memberId, bucket);
     }
 
     let sentCount = 0;
     let manualDeliveryReconciliationRequired = false;
     await Promise.all(
-      [...byRecipient.entries()].map(async ([email, entries]) => {
+      [...byRecipient.values()].map(async (entries) => {
+        const email = entries[0].email;
         const ordered = [...entries].sort((a, b) =>
           String(a.startsAt).localeCompare(String(b.startsAt)),
         );
