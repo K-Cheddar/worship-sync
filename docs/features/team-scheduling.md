@@ -236,7 +236,7 @@ These references locate current code, not additional product requirements.
 - Availability suggestion: client/src/pages/Teams/intakeAvailabilitySuggestion.ts
 - Service-plan occurrence lookup: client/src/pages/Services/servicePlanOccurrences.ts and client/src/utils/servicePlanKeys.ts
 - Server validation, persistence, member/public reads, and explicit sending: server/teamsAuthHandlers.js
-- Shared Auto-fill and automatic draft preparation: client/src/pages/Teams/schedule/scheduleAutoFill.ts and server/schedulingDraftPreparation.js
+- Shared Auto-fill and automatic draft preparation: client/src/pages/Teams/schedule/scheduleAutoFill.ts and server/schedulingDraftPreparation.js. [Phase 4B scheduling and notification safeguards](scheduling-cycles.md#phase-4-automatic-draft-preparation-and-review).
 - Public schedule occurrence staffing and export rendering: client/src/pages/Teams/TeamSchedulePublic.tsx and client/src/pages/Teams/schedule/scheduleRequirements.ts
 - Focused current tests: client/src/pages/Teams/schedule/, client/src/utils/teamScheduleOccurrences.test.ts, client/src/pages/Services/servicePlanOccurrences.test.ts, and server/teamsApi.test.js
 

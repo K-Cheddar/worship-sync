@@ -341,6 +341,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
           return { ...action, ...patch };
         }
         if (action.actionType === "draft_ready_notification") {
+          if (action.state === "claimed" || action.result?.reviewRequired) return action;
           if (["completed", "skipped", "canceled", "permanent_failure"].includes(action.state)) return action;
           const prepareAction = actions.find((candidate) => candidate.actionType === "prepare_schedule_draft");
           const scheduleId = prepareAction?.state === "completed"
@@ -360,6 +361,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
           } : null;
           const ready = currentDefaults.availabilityEmailDeliveryEnabled === true &&
             serverDeliveryReady && Boolean(deliveryAuthorization) && mode === "live";
+          if (action.result?.sendingCount > 0) return action;
           const nextState = requiresCatchUp ? "review_required" : action.state === "planned" ? "pending" : action.state;
           const patch = {
             relatedScheduleId: scheduleId,
@@ -647,6 +649,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
         ...(result?.scheduleId ? { relatedScheduleId: result.scheduleId } : {}),
         ...(result?.failureClass ? { lastFailureClassification: result.failureClass } :
           state === "completed" ? { lastFailureClassification: null } : {}),
+        ...(result?.catchUpRequired ? { requiresCatchUpAuthorization: true, deliveryAuthorization: null } : {}),
         ...(result?.reason === "catch_up_authorization_required"
           ? { requiresCatchUpAuthorization: true }
           : {}),
@@ -725,6 +728,11 @@ const hasPreparationAuthorization = (action, activationAt) =>
       getData(collections.teamSchedulingAutomationSettings, settingsId(action.churchId, action.teamId)),
       getData(collections.teamSchedulingCycles, action.cycleId),
     ]);
+    if (action.actionType === "draft_ready_notification") {
+      const prepareAction = await getData(collections.teamSchedulingActions,
+        schedulingActionIdFor(action.cycleId, "prepare_schedule_draft"));
+      return { eligible: true, cycle: cycle || { cycleId: action.cycleId, periodId: action.periodId }, prepareAction };
+    }
     if (!church || church.archivedAt || !defaults?.availabilityAutomationEnabled) {
       return { eligible: false, reason: "Church availability automation is disabled." };
     }
@@ -757,56 +765,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
       if (String(cycle.periodEnd || "") < localToday) {
         return { eligible: false, reason: "This scheduling period has ended and needs leader review." };
       }
-      const schedules = await firestore.collection(collections.teamSchedules)
-        .where("churchId", "==", action.churchId)
-        .where("teamId", "==", action.teamId)
-        .limit(501)
-        .select("startDate", "endDate", "published", "archivedAt", "occurrences")
-        .get();
-      if (schedules.size > 500) return { eligible: false, reason: "The schedule review exceeded its safe read limit; a leader must review this cycle." };
-      const publishedSchedule = schedules.docs.find((doc) => {
-        const schedule = doc.data();
-        if (schedule.archivedAt || schedule.published === false) return false;
-        if (String(schedule.startDate || "") <= action.periodEnd && String(schedule.endDate || "") >= action.periodStart) return true;
-        return (schedule.occurrences || []).some((occurrence) => {
-          const localDate = occurrence.serviceDate || (occurrence.startsAt
-            ? calendarDateInTimeZone(occurrence.startsAt, action.serviceTimeZone || "UTC")
-            : "");
-          return localDate >= action.periodStart && localDate <= action.periodEnd;
-        });
-      });
-      return { eligible: true, church, defaults, team, cycle,
-        ...(publishedSchedule ? { skipReason: "A published schedule already satisfies this scheduling period.",
-          relatedScheduleId: publishedSchedule.id } : {}) };
-    }
-    if (action.actionType === "draft_ready_notification") {
-      const preparationBoundary = defaults.automaticDraftPreparationActivatedAt || null;
-      if (!automaticDraftPreparationEnabled(defaults, override) || !cycle?.automationEnabled ||
-          cycle.automaticDraftPreparationEnabled !== true ||
-          cycle.automaticDraftPreparationActivationBoundaryAt !== preparationBoundary ||
-          !action.relatedScheduleId) {
-        return { eligible: false, reason: "The draft notification is no longer eligible under current scheduling settings." };
-      }
-      const prepareAction = await getData(collections.teamSchedulingActions,
-        schedulingActionIdFor(action.cycleId, "prepare_schedule_draft"));
-      if (prepareAction?.state !== "completed" ||
-          (prepareAction.relatedScheduleId || prepareAction.result?.scheduleId) !== action.relatedScheduleId) {
-        return { eligible: false, reason: "The schedule preparation action is not complete." };
-      }
-      if (!action.deliveryAuthorization || !["automatic", "catch_up"].includes(action.deliveryAuthorization.kind) ||
-          !Number.isFinite(Date.parse(action.deliveryAuthorization.authorizedAt || "")) ||
-          !Number.isFinite(Date.parse(action.deliveryAuthorization.activationBoundaryAt || ""))) {
-        return { eligible: false, reason: "This draft notification needs explicit administrator catch-up authorization." };
-      }
-      const schedule = await getData(collections.teamSchedules, action.relatedScheduleId);
-      if (!schedule || schedule.churchId !== action.churchId || schedule.teamId !== action.teamId ||
-          schedule.archivedAt || schedule.published !== false) {
-        return { eligible: false, reason: "The prepared schedule is no longer an unpublished draft." };
-      }
-      if (defaults.availabilityEmailDeliveryEnabled !== true) {
-        return { eligible: false, reason: "Automatic availability email is disabled for this church." };
-      }
-      return { eligible: true, church, defaults, team, cycle, schedule, prepareAction };
+      return { eligible: true, church, defaults, team, cycle };
     }
     const emailAction = ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType);
     if (emailAction && defaults.availabilityEmailDeliveryEnabled !== true) {
@@ -1242,15 +1201,6 @@ const hasPreparationAuthorization = (action, activationAt) =>
           continue;
         }
         if (action.actionType === "prepare_schedule_draft") {
-          if (current.skipReason) {
-            const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "skipped",
-              enabledOverride: false, error: current.skipReason,
-              result: { lifecycle: "draft_preparation_skipped", reason: "published_schedule_exists",
-                scheduleId: current.relatedScheduleId || null, summary: current.skipReason } });
-            if (finalized) counts.skipped += 1;
-            else counts.staleClaims += 1;
-            continue;
-          }
           if (!await renewClaim({ action, claimToken: runClaimToken })) {
             heartbeatLost = true;
             counts.staleClaims += 1;
@@ -1302,18 +1252,6 @@ const hasPreparationAuthorization = (action, activationAt) =>
         if (action.actionType !== "availability_request") {
           if (action.actionType === "draft_ready_notification") {
             if (mode !== "live") continue;
-            const providerConfigured = typeof emailDeliveryConfigured === "function" ? emailDeliveryConfigured() : emailDeliveryConfigured;
-            if (!automaticEmailDeliveryEnabled || !providerConfigured) {
-              const reason = !automaticEmailDeliveryEnabled
-                ? "The server automatic email gate is disabled." : "Email delivery is not configured on this server.";
-              const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending", enabledOverride: false,
-                error: reason, result: { lifecycle: "draft_ready_notification_blocked",
-                  reason: !automaticEmailDeliveryEnabled ? "environment_gate_disabled" : "provider_unavailable" },
-                releaseAttempt: true });
-              if (finalized) counts.waitingForDelivery += 1;
-              else counts.staleClaims += 1;
-              continue;
-            }
             if (!await renewClaim({ action, claimToken: runClaimToken })) {
               heartbeatLost = true;
               counts.staleClaims += 1;
@@ -1324,6 +1262,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
               teamId: action.teamId,
               cycle: current.cycle,
               action,
+              claimToken: runClaimToken,
               preparationResult: current.prepareAction?.result,
               runId,
               now,
@@ -1334,9 +1273,9 @@ const hasPreparationAuthorization = (action, activationAt) =>
             }
             const complete = Boolean(delivery?.completed);
             const finalized = await finalizeAction({ action, claimToken: runClaimToken,
-              state: delivery?.blocked ? "pending" : delivery?.reviewRequired ? "review_required" : delivery?.skipped ? "skipped"
+              state: delivery?.blocked ? "pending" : (delivery?.reviewRequired || delivery?.catchUpRequired) ? "review_required" : delivery?.skipped ? "skipped"
                 : complete ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending",
-              enabledOverride: delivery?.blocked || delivery?.reviewRequired ? false : !complete,
+              enabledOverride: delivery?.blocked || delivery?.reviewRequired || delivery?.catchUpRequired ? false : !complete,
               error: delivery?.reason || null,
               result: { lifecycle: "draft_ready_notification", ...delivery },
               retryAt: delivery?.retryAt || null,
@@ -1344,7 +1283,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
             });
             if (finalized && delivery?.skipped) counts.skipped += 1;
             else if (finalized && complete) counts.completed += 1;
-            else if (finalized && delivery?.reviewRequired) counts.reviewRequired += 1;
+            else if (finalized && (delivery?.reviewRequired || delivery?.catchUpRequired)) counts.reviewRequired += 1;
             else if (finalized) counts.waitingForDelivery += 1;
             else counts.staleClaims += 1;
             continue;

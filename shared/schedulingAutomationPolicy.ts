@@ -76,7 +76,7 @@ export const canAuthorizeHistoricalEmail = (action: {
     return ["pending", "review_required"].includes(action.state) &&
       action.requiresCatchUpAuthorization === true && !action.deliveryAuthorization &&
       !action.lastFailureClassification && !action.result?.failureClass &&
-      !action.result?.reviewRequired && Number(action.result?.uncertainCount) === 0 &&
+      !action.result?.reviewRequired && Number(action.result?.uncertainCount || 0) === 0 &&
       action.lastError === "This draft notification predates email activation and needs explicit administrator catch-up authorization.";
   }
   if (!["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType) ||

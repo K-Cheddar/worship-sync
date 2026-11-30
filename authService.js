@@ -2777,8 +2777,8 @@ const addWebhookDeliveryEvent = async (deliveryId, event) => {
   return payload;
 };
 
-const getUserByUid = async (uid) => {
-  const user = await getDoc(COLLECTIONS.users, uid);
+const getUserByUid = async (uid, read = getDoc) => {
+  const user = await read(COLLECTIONS.users, uid);
   return user ? { uid: user.id || uid, ...user } : null;
 };
 
@@ -2850,9 +2850,9 @@ const getChurchById = async (churchId) => {
   return church ? { churchId: church.id || churchId, ...church } : null;
 };
 
-const getMembershipForUser = async (userId, churchId) => {
+const getMembershipForUser = async (userId, churchId, read = getDoc) => {
   if (churchId) {
-    const membership = await getDoc(
+    const membership = await read(
       COLLECTIONS.memberships,
       membershipIdFor({ churchId, userId }),
     );

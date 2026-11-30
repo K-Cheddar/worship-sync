@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import { resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { finalizeSchedulingEmail, readSchedulingEmailPages as readPages,
+  readSchedulingLeaderMemberships, suppressUnclaimedSchedulingEmail } from "./schedulingEmailIntentLifecycle.js";
 
-const EMAIL_PAGE_SIZE = 200;
 const EMAIL_DISPATCH_BATCH_SIZE = 50;
 const EMAIL_DISPATCH_CONCURRENCY = 4;
 const AUTOMATED_EMAIL_PURPOSES = new Set([
@@ -22,15 +23,6 @@ const INTENT_STATUSES = [
 
 const unique = (items) => [...new Set(items.filter(Boolean))];
 
-async function* readPages(query, pageSize = EMAIL_PAGE_SIZE) {
-  let page = await query.limit(pageSize).get();
-  while (!page.empty) {
-    yield page.docs;
-    if (page.size < pageSize) break;
-    page = await query.startAfter(page.docs[page.docs.length - 1]).limit(pageSize).get();
-  }
-}
-
 const mapWithConcurrency = async (items, concurrency, mapper) => {
   const results = new Array(items.length);
   let cursor = 0;
@@ -50,7 +42,6 @@ export const createSchedulingAvailabilityEmailOperations = ({
   getDoc,
   getUserByUid,
   getMembershipForUser,
-  listMembershipsForChurch,
   normalizeEmail,
   resolveMemberAddress,
   normalizeNotificationPreferences,
@@ -263,11 +254,7 @@ export const createSchedulingAvailabilityEmailOperations = ({
       counts.volunteersRequested = unique(eligibleRows.map((row) => row.member.memberId)).length;
       counts.responsesReceived = unique(eligibleRows.filter((row) => row.applied).map((row) => row.member.memberId)).length;
       counts.responsesOutstanding = Math.max(0, counts.volunteersRequested - counts.responsesReceived);
-      const memberships = (await listMembershipsForChurch(churchId) || [])
-        .filter((membership) => membership.status === "active" &&
-          (membership.role === "admin" || membership.permissions?.teamScopes?.[teamId] === "edit"));
-      const uniqueLeaders = new Map(memberships.filter((membership) => membership.userId)
-        .map((membership) => [membership.userId, membership]));
+      const uniqueLeaders = await readSchedulingLeaderMemberships({ db, collection: COLLECTIONS.memberships, churchId, teamId });
       for (const [userId, membership] of uniqueLeaders) {
         const email = await getEmailAddress({ userId, membership, category: "scheduleResponses" });
         if (email.eligible) counts.emailEligibleCount += 1;
@@ -380,10 +367,7 @@ export const createSchedulingAvailabilityEmailOperations = ({
       counts.volunteersRequested = unique(eligibleRoster.map((row) => row.member.memberId)).length;
       counts.responsesReceived = unique(eligibleRoster.filter((row) => row.applied).map((row) => row.member.memberId)).length;
       counts.responsesOutstanding = Math.max(0, counts.volunteersRequested - counts.responsesReceived);
-      const memberships = (await listMembershipsForChurch(churchId) || []).filter((membership) =>
-        membership.status === "active" && membership.userId &&
-        (membership.role === "admin" || membership.permissions?.teamScopes?.[teamId] === "edit"));
-      const leadersByUserId = new Map(memberships.map((membership) => [membership.userId, membership]));
+      const leadersByUserId = await readSchedulingLeaderMemberships({ db, collection: COLLECTIONS.memberships, churchId, teamId });
       for (const [userId, membership] of leadersByUserId) {
         const address = await getEmailAddress({ userId, membership, category: "scheduleResponses" });
         if (address.eligible) leaderCandidates.push({ userId, membership, email: address.email });
@@ -493,13 +477,8 @@ export const createSchedulingAvailabilityEmailOperations = ({
       });
     };
 
-    const suppressUnclaimedIntent = async ({ ref, reason }) => db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists || !["ready", "retryable_failure"].includes(snapshot.data().status)) return false;
-      transaction.set(ref, { status: "suppressed", suppressionReason: reason, nextAttemptAt: null,
-        updatedAt: timestamp() }, { merge: true });
-      return true;
-    });
+    const suppressUnclaimedIntent = ({ ref, reason }) =>
+      suppressUnclaimedSchedulingEmail({ db, ref, reason, timestamp });
     const intentRefs = [];
     for (const candidate of emailCandidates) {
       const recipientId = purpose === "leader_summary" ? candidate.userId : candidate.recipient.recipientId;
@@ -568,12 +547,8 @@ export const createSchedulingAvailabilityEmailOperations = ({
       });
     }
 
-    const finalizeIntent = async ({ ref, claimToken, patch }) => db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
-      if (!snapshot.exists || snapshot.data().status !== "sending" || snapshot.data().claimToken !== claimToken) return false;
-      transaction.set(ref, { ...patch, claimToken: null, sendLeaseExpiresAt: null, updatedAt: timestamp() }, { merge: true });
-      return true;
-    });
+    const finalizeIntent = ({ ref, claimToken, patch }) =>
+      finalizeSchedulingEmail({ db, ref, claimToken, patch, timestamp });
 
     const freshVolunteerCandidate = async (candidate) => {
       const prepared = await prepareVolunteerRows({ churchId, formId,

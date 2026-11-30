@@ -634,51 +634,45 @@ export const createSchedulingCycleHandlers = ({
         const scheduleId = String(previewAction.relatedScheduleId || "");
         if (!scheduleId) throw httpError(409, "The prepared draft is no longer available.");
         const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
-        const [cycleSnapshot, scheduleSnapshot, existingIntents] = await Promise.all([
-          cycleRef.get(), scheduleRef.get(),
-          db.collection(COLLECTIONS.notificationIntents).where("scheduleId", "==", scheduleId).limit(501).get(),
-        ]);
-        if (!cycleSnapshot.exists || !scheduleSnapshot.exists) throw httpError(409, "The scheduling cycle or draft is no longer available.");
-        if (existingIntents.size > 500 || existingIntents.docs.some((doc) =>
-          doc.data().churchId === churchId && doc.data().cycleId === previewAction.cycleId &&
-          doc.data().intentType === "draft_ready_notification")) {
-          throw httpError(409, "This draft notification already has delivery history and needs review before it can be sent.");
-        }
-        const cycle = cycleSnapshot.data();
-        const schedule = scheduleSnapshot.data();
-        if (schedule.churchId !== churchId || schedule.teamId !== teamId || schedule.archivedAt || schedule.published !== false ||
-            cycle.churchId !== churchId || cycle.teamId !== teamId || !cycle.automationEnabled) {
-          throw httpError(409, "The saved draft is no longer eligible for notification.");
-        }
-        const prepare = await getDoc(COLLECTIONS.teamSchedulingActions,
-          schedulingActionIdFor(previewAction.cycleId, "prepare_schedule_draft"));
-        if (prepare?.state !== "completed" ||
-            (prepare.relatedScheduleId || prepare.result?.scheduleId) !== scheduleId) {
-          throw httpError(409, "The schedule preparation action is not complete.");
-        }
-        const timestamp = nowIso();
+        const prepareRef = db.collection(COLLECTIONS.teamSchedulingActions)
+          .doc(schedulingActionIdFor(previewAction.cycleId, "prepare_schedule_draft"));
         const result = await db.runTransaction(async (transaction) => {
           const [actionSnapshot, currentCycleSnapshot, currentScheduleSnapshot, defaultsSnapshot, overrideSnapshot,
-            churchSnapshot, teamSnapshot] = await Promise.all([
+            churchSnapshot, teamSnapshot, prepareSnapshot, unresolvedSends] = await Promise.all([
             transaction.get(actionRef), transaction.get(cycleRef), transaction.get(scheduleRef),
             transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(defaultsId(churchId))),
             transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(overrideId(churchId, teamId))),
             transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
             transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+            transaction.get(prepareRef),
+            transaction.get(db.collection(COLLECTIONS.notificationIntents)
+              .where("churchId", "==", churchId).where("operationId", "==", actionId)
+              .where("status", "in", ["sending", "unknown", "review_required"]).limit(1)),
           ]);
           if (!actionSnapshot.exists || !currentCycleSnapshot.exists || !currentScheduleSnapshot.exists ||
-              !churchSnapshot.exists || !teamSnapshot.exists) throw httpError(409, "The draft notification changed. Reload before authorizing catch-up.");
+              !defaultsSnapshot.exists || !churchSnapshot.exists || !teamSnapshot.exists) {
+            throw httpError(409, "The draft notification changed. Reload before authorizing catch-up.");
+          }
+          if (!unresolvedSends.empty) throw httpError(409, "A previous draft notification attempt needs review.");
+          const prepare = prepareSnapshot.data();
+          if (prepare?.state !== "completed" || (prepare.relatedScheduleId || prepare.result?.scheduleId) !== scheduleId) {
+            throw httpError(409, "The schedule preparation action is not complete.");
+          }
           const action = actionSnapshot.data();
           const currentCycle = currentCycleSnapshot.data();
           const currentSchedule = currentScheduleSnapshot.data();
-          const currentDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : defaults;
-          const currentOverride = overrideSnapshot.exists ? overrideSnapshot.data() : override;
+          const currentDefaults = defaultsSnapshot.data();
+          const currentOverride = overrideSnapshot.data();
           const currentEffective = resolveEffectiveSchedulingSettings({ defaults: currentDefaults, override: currentOverride || { mode: "inherit" } });
+          const currentTeam = teamSnapshot.data();
           if (action.churchId !== churchId || action.teamId !== teamId || action.cycleId !== previewAction.cycleId ||
               action.actionType !== "draft_ready_notification" || !canAuthorizeHistoricalEmail(action) ||
+              churchSnapshot.data().archivedAt || currentTeam.archivedAt || currentTeam.churchId !== churchId ||
               action.relatedScheduleId !== scheduleId || currentSchedule.published !== false || currentSchedule.archivedAt ||
               currentSchedule.churchId !== churchId || currentSchedule.teamId !== teamId ||
               currentCycle.churchId !== churchId || currentCycle.teamId !== teamId || !currentCycle.automationEnabled ||
+              currentCycle.automaticDraftPreparationEnabled !== true ||
+              currentCycle.automaticDraftPreparationActivationBoundaryAt !== currentDefaults.automaticDraftPreparationActivatedAt ||
               !currentDefaults.availabilityAutomationEnabled || currentDefaults.availabilityEmailDeliveryEnabled !== true ||
               !currentEffective.enabled || (currentOverride?.automaticDraftPreparationMode || "inherit") === "disabled" ||
               currentDefaults.automaticDraftPreparationEnabled !== true) {
@@ -686,9 +680,10 @@ export const createSchedulingCycleHandlers = ({
           }
           const activationBoundaryAt = currentDefaults.availabilityEmailDeliveryActivatedAt || "";
           const activationBoundary = Date.parse(activationBoundaryAt);
-          if (!Number.isFinite(activationBoundary) || Date.parse(action.dueAt || "") >= activationBoundary) {
+          if (!Number.isFinite(activationBoundary) || !(Date.parse(action.dueAt || "") < activationBoundary)) {
             throw httpError(409, "This draft notification does not predate email activation.");
           }
+          const timestamp = nowIso();
           const authorization = { kind: "catch_up", authorizedAt: timestamp, activationBoundaryAt, authorizedBy: actorUid(actor) };
           const patch = { state: "pending", enabled: true, deliveryAuthorization: authorization,
             requiresCatchUpAuthorization: false, lastError: null, updatedAt: timestamp,

@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { planSchedulingCycle, resolveEffectiveSchedulingSettings, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { planSchedulingCycle, resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingCycleIdFor,
+  schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 
@@ -595,7 +597,7 @@ test("live scheduling creates the availability request, emails once, and recover
   }
 });
 
-test("automatic draft preparation uses the saved schedule model and notifies leaders independently", { skip: !enabled }, async () => {
+test("automatic draft preparation uses the saved schedule model and notifies leaders independently", { skip: !enabled }, async (t) => {
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
   process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
   process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
@@ -611,6 +613,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
   const { COLLECTIONS, runSchedulingAutomationProcessor, seedChurchServiceTimesForServerTests,
     setSendEmailForServerTests } = await import("../authService.js");
   const { buildTeamSchedulePeriod } = await import("../client/src/pages/Teams/schedule/teamSchedulePeriod.ts");
+  const { setDraftPreparationCheckpointForServerTests } = await import("./schedulingDraftPreparation.js");
   const { makeSlotKey } = await import("../client/src/pages/Teams/schedule/scheduleRequirements.ts");
   const { getFirestore } = await import("firebase-admin/firestore");
   const db = getFirestore();
@@ -626,9 +629,10 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
   let currentTime = new Date("2026-11-27T15:00:00.000Z");
   let failFirstDraftNotification = true;
   const providerCalls = [];
+  const extraUserIds = [];
   const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.memberships,
     COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
-    COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams,
+    COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams, COLLECTIONS.teamScheduleOccurrenceOwners,
     COLLECTIONS.teamSchedulingAutomationSettings, COLLECTIONS.churches];
   setSendEmailForServerTests(async (payload) => {
     providerCalls.push(payload);
@@ -690,6 +694,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
     seedChurchServiceTimesForServerTests({ churchId, services: [service] });
 
     const run = (mode, periodId = "2026-12") => runSchedulingAutomationProcessor({ mode, churchId, teamId, periodId,
+      logger: { info() {}, error() {} },
       limit: 10, processorStateNamespace: namespace, now: () => new Date(currentTime) });
     const preview = await run("dry-run");
     const prepPreview = preview.actions.find((action) => action.actionType === "prepare_schedule_draft");
@@ -763,16 +768,18 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
       teamId, schedules: [], startDate: "2027-01-01", endDate: "2027-01-31", timeZone: "UTC",
     });
     const existingScheduleId = `manually-started-january-draft-${suffix}`;
+    const legacyOccurrenceId = "legacy-january-camera-row";
     const existingScheduleAssignments = {
-      [januaryPeriod.occurrences[0].occurrenceId]: {
+      [legacyOccurrenceId]: {
         [makeSlotKey(positionId, 0)]: { primaryMemberId: volunteerId, shadows: [] },
       },
     };
     await db.collection(COLLECTIONS.teamSchedules).doc(existingScheduleId).set({
       scheduleId: existingScheduleId, churchId, teamId, name: "January Draft", source: "manual",
       startDate: "2027-01-01", endDate: "2027-01-31", serviceIds: januaryPeriod.serviceIds,
-      occurrences: januaryPeriod.occurrences.map((occurrence) => ({
+      occurrences: januaryPeriod.occurrences.map((occurrence, index) => ({
         ...occurrence,
+        ...(index === 0 ? { occurrenceId: legacyOccurrenceId, logicalOccurrenceId: null } : {}),
         positionRequirements: januaryPeriod.requirementsByOccurrence.get(occurrence.occurrenceId) || [],
       })),
       assignments: existingScheduleAssignments, guests: [], microphoneAssignments: {}, iemAssignments: {},
@@ -791,7 +798,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
     assert.equal(januaryPreparation.result.preservedAssignments, 1);
     assert.equal(januaryPreparation.result.generatedAssignments, januaryPeriod.occurrences.length - 1);
     const savedJanuary = (await db.collection(COLLECTIONS.teamSchedules).doc(existingScheduleId).get()).data();
-    assert.deepEqual(savedJanuary.assignments[januaryPeriod.occurrences[0].occurrenceId][makeSlotKey(positionId, 0)],
+    assert.deepEqual(savedJanuary.assignments[legacyOccurrenceId][makeSlotKey(positionId, 0)],
       { primaryMemberId: volunteerId, shadows: [] }, "pre-existing manual assignments must be preserved");
     assert.equal(savedJanuary.published, false);
     assert.equal(Object.values(savedJanuary.assignments).flatMap((row) => Object.values(row)).length,
@@ -799,9 +806,426 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
     assert.equal((await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId).get()).size, 2,
       "preparation must reuse the partial draft instead of creating a sibling schedule");
     assert.equal(providerCalls.length, 2, "execute-only preparation must remain independent of email delivery");
+
+    const settingsRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId);
+    const memberships = db.collection(COLLECTIONS.memberships);
+    const phase4IntentRows = (operationId) => db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", churchId).where("operationId", "==", operationId).get();
+    const actionRefFor = (periodId, type = "prepare_schedule_draft") => db.collection(COLLECTIONS.teamSchedulingActions)
+      .doc(schedulingActionIdFor(schedulingCycleIdFor({ churchId, teamId, periodId }), type));
+    const scheduleRefFor = (id) => db.collection(COLLECTIONS.teamSchedules).doc(id);
+    const assignedCount = (doc) => Object.values(doc.assignments || {}).flatMap(Object.values).length;
+
+    await t.test("email disable during dispatch stops later sends and reactivation requires explicit catch-up", async () => {
+      const editorIds = ["admin", "editor"].map((role) => role + "-" + suffix);
+      extraUserIds.push(...editorIds);
+      const seed = db.batch();
+      // Exercise audience discovery beyond the old first-500 membership window.
+      for (let index = 0; index < 499; index += 1) {
+        const userId = "000-member-" + suffix + "-" + index;
+        seed.set(memberships.doc(churchId + "_" + userId), { churchId, userId, role: "member", status: "active" });
+      }
+      await seed.commit();
+      await Promise.all(editorIds.flatMap((userId, index) => [
+        db.collection(COLLECTIONS.users).doc(userId).set({ uid: userId, email: userId + "@example.com" }),
+        memberships.doc(churchId + "_" + userId).set({ churchId, userId, status: "active",
+          role: index === 0 ? "admin" : "member",
+          ...(index === 0 ? {} : { permissions: { teamScopes: { [teamId]: "edit" } } }) }),
+      ]));
+      const januaryNotification = actionRefFor("2027-01", "draft_ready_notification");
+      const initialCalls = providerCalls.length;
+      setSendEmailForServerTests(async (payload) => {
+        providerCalls.push(payload);
+        if (providerCalls.length === initialCalls + 1) await settingsRef.update({ availabilityEmailDeliveryEnabled: false });
+        return { id: payload.idempotencyKey };
+      });
+      await run("live", "2027-01");
+      assert.equal(providerCalls.length, initialCalls + 1);
+      const afterDisable = await phase4IntentRows(januaryNotification.id);
+      assert.equal(afterDisable.size, 3);
+      const accepted = afterDisable.docs.find((doc) => doc.data().status === "sent");
+      assert.ok(accepted?.data().providerMessageId);
+      assert.equal(afterDisable.docs.filter((doc) => doc.data().status === "ready").length, 2);
+
+      currentTime = new Date("2026-12-25T15:10:00.000Z");
+      const activationBoundaryAt = currentTime.toISOString();
+      await settingsRef.update({ availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: activationBoundaryAt });
+      const pending = afterDisable.docs.filter((doc) => doc.data().status === "ready");
+      const removedUid = pending[0].data().recipientId;
+      await memberships.doc(churchId + "_" + removedUid).update({ status: "inactive" });
+      await pending[0].ref.update({ status: "retryable_failure", nextAttemptAt: "2026-12-25T15:11:00.000Z" });
+      await run("live", "2027-01");
+      assert.equal(providerCalls.length, initialCalls + 1);
+      const held = (await januaryNotification.get()).data();
+      assert.equal(held.state, "review_required");
+      assert.equal(held.requiresCatchUpAuthorization, true);
+      assert.equal(held.deliveryAuthorization, null);
+
+      const { authorizeSchedulingEmailCatchUp } = createSchedulingCycleHandlers({
+        COLLECTIONS, requireFirestore: () => db, nowIso: () => currentTime.toISOString(),
+        assertCsrf: () => {},
+        requireAdminSession: () => ({ uid: editorIds[0] }),
+        httpError: (statusCode, message) => Object.assign(new Error(message), { statusCode }),
+        getDoc: async (collection, id) => (await db.collection(collection).doc(id).get()).data(),
+      });
+      const response = { statusCode: 200, body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(body) { this.body = body; return this; } };
+      await authorizeSchedulingEmailCatchUp({ params: { churchId, teamId, actionId: januaryNotification.id },
+        body: { confirmed: true } }, response);
+      assert.equal(response.statusCode, 200, JSON.stringify(response.body));
+      assert.deepEqual(response.body.action.deliveryAuthorization, { kind: "catch_up", authorizedAt: activationBoundaryAt,
+        activationBoundaryAt, authorizedBy: editorIds[0] });
+      await run("live", "2027-01");
+      const reconciled = (await januaryNotification.get()).data();
+      assert.equal(reconciled.state, "completed");
+      assert.equal(reconciled.result.acceptedCount, 2);
+      assert.equal(reconciled.result.suppressedCount, 1);
+      assert.equal(providerCalls.length, initialCalls + 2);
+      assert.equal((await pending[0].ref.get()).data().status, "suppressed");
+      assert.deepEqual((await accepted.ref.get()).data(), accepted.data());
+      await run("live", "2027-01");
+      assert.equal(providerCalls.length, initialCalls + 2);
+    });
+
+    let month = 2;
+    const scenario = (name, verify, { mode = "execute" } = {}) => t.test(name, async () => {
+      const periodDate = new Date(Date.UTC(2027, month++ - 1, 1));
+      const periodId = periodDate.toISOString().slice(0, 7);
+      currentTime = new Date(Date.UTC(periodDate.getUTCFullYear(), periodDate.getUTCMonth() - 1, 26, 15));
+      const actionRef = actionRefFor(periodId);
+      const onCheckpoint = (phase, callback, batchOffset = 0) => {
+        setDraftPreparationCheckpointForServerTests(async (checkpoint) => {
+          if (checkpoint.action.actionId !== actionRef.id || checkpoint.phase !== phase ||
+              (phase === "before_assignment_batch" && checkpoint.offset !== batchOffset)) return;
+          setDraftPreparationCheckpointForServerTests(null);
+          await callback({ ...checkpoint, ref: scheduleRefFor(checkpoint.scheduleId) });
+        });
+      };
+      await verify({ periodId, actionRef, onCheckpoint, start: () => run(mode, periodId) });
+    });
+
+    await scenario("more than 500 historical schedules leave current creation and assignment available", async ({ actionRef, start }) => {
+      for (let offset = 0; offset < 505; offset += 250) {
+        const batch = db.batch();
+        for (let index = offset; index < Math.min(offset + 250, 505); index += 1) {
+          const id = "historical-" + suffix + "-" + index;
+          batch.set(scheduleRefFor(id), { scheduleId: id, churchId, teamId, published: true,
+            startDate: "2020-01-01", endDate: "2020-01-31", occurrences: [], archivedAt: null });
+        }
+        await batch.commit();
+      }
+      await start();
+      const action = (await actionRef.get()).data();
+      assert.equal(action.state, "completed", JSON.stringify(action));
+      assert.ok(action.result.generatedAssignments > 0);
+    });
+
+    const publishPatch = () => ({ published: true, publishedAt: currentTime.toISOString(), updatedByUid: leaderUid });
+    await scenario("a manually created published owner wins after Auto-fill computes", async ({ actionRef, onCheckpoint, start }) => {
+      const manualId = "published-owner-" + suffix;
+      let periodStart;
+      onCheckpoint("planned", async ({ cycle, occurrences }) => {
+        periodStart = cycle.periodStart;
+        await scheduleRefFor(manualId).set({ churchId, teamId, scheduleId: manualId,
+          startDate: cycle.periodStart, endDate: cycle.periodEnd, occurrences, assignments: {}, ...publishPatch() });
+      });
+      await start();
+      const action = (await actionRef.get()).data();
+      assert.notEqual(action.state, "completed");
+      assert.equal(assignedCount((await scheduleRefFor(manualId).get()).data()), 0);
+      const siblings = await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId)
+        .where("teamId", "==", teamId).where("startDate", "==", periodStart).get();
+      assert.deepEqual(siblings.docs.map((doc) => doc.id), [manualId]);
+    });
+
+    await scenario("publication after schedule creation prevents the first assignment batch", async ({ actionRef, onCheckpoint, start }) => {
+      let savedRef;
+      onCheckpoint("before_assignment_batch", async ({ ref }) => {
+        savedRef = ref;
+        assert.equal((await ref.get()).data().published, false);
+        await ref.update(publishPatch());
+      });
+      await start();
+      assert.ok(savedRef);
+      const saved = (await savedRef.get()).data();
+      assert.equal(saved.published, true);
+      assert.equal(assignedCount(saved), 0);
+      assert.equal((await actionRef.get()).data().state, "review_required");
+    });
+
+    await scenario("an assignment changed by a leader is preserved", async ({ actionRef, onCheckpoint, start }) => {
+      let savedRef;
+      let manualAssignment;
+      onCheckpoint("before_assignment_batch", async ({ ref, occurrences }) => {
+        savedRef = ref;
+        manualAssignment = { [occurrences[0].occurrenceId]: {
+          [makeSlotKey(positionId, 0)]: { primaryMemberId: leaderId, shadows: [] },
+        } };
+        await db.collection(COLLECTIONS.teamRosterMembers).doc(leaderId).update({ positionIds: [positionId] });
+        await ref.update({ assignments: manualAssignment });
+      });
+      try {
+        await start();
+      } finally {
+        await db.collection(COLLECTIONS.teamRosterMembers).doc(leaderId).update({ positionIds: [] });
+      }
+      const action = (await actionRef.get()).data();
+      assert.equal(action.state, "completed", JSON.stringify(action));
+      assert.equal(action.result.preservedAssignments, 1);
+      const saved = (await savedRef.get()).data();
+      assert.deepEqual(saved.assignments[Object.keys(manualAssignment)[0]], Object.values(manualAssignment)[0]);
+      assert.equal(assignedCount(saved), action.result.requiredPositions);
+    });
+
+    const volunteerRef = db.collection(COLLECTIONS.teamRosterMembers).doc(volunteerId);
+    const teamRef = db.collection(COLLECTIONS.teams).doc(teamId);
+    for (const [name, mutate, restore] of [
+      ["availability marked unavailable", (row) => volunteerRef.update({ serviceAvailability: { [row.occurrenceId]: "unavailable" } }),
+        () => volunteerRef.update({ serviceAvailability: {} })],
+      ["Time Off added", (row) => volunteerRef.update({ blockoutDates: [{ startDate: row.serviceDate, endDate: row.serviceDate }] }),
+        () => volunteerRef.update({ blockoutDates: [] })],
+      ["removed from the team", () => teamRef.update({ memberIds: [leaderId] }),
+        () => teamRef.update({ memberIds: [leaderId, volunteerId] })],
+      ["archived", () => volunteerRef.update({ archivedAt: currentTime.toISOString() }),
+        () => volunteerRef.update({ archivedAt: null })],
+      ["lost position eligibility", () => volunteerRef.update({ positionIds: [] }),
+        () => volunteerRef.update({ positionIds: [positionId] })],
+    ]) {
+      await scenario("volunteer " + name + " after Auto-fill aborts the batch", async ({ actionRef, onCheckpoint, start }) => {
+        let savedRef;
+        onCheckpoint("before_assignment_batch", async ({ ref, occurrences }) => {
+          savedRef = ref;
+          await mutate(occurrences[0]);
+        });
+        try {
+          await start();
+          assert.ok(savedRef);
+          assert.equal(assignedCount((await savedRef.get()).data()), 0);
+          assert.equal((await actionRef.get()).data().state, "retryable_failure");
+        } finally {
+          await restore();
+        }
+      });
+    }
+
+    await scenario("changed staffing requirements invalidate the computed plan", async ({ actionRef, onCheckpoint, start }) => {
+      let savedRef;
+      onCheckpoint("before_assignment_batch", async ({ ref }) => {
+        savedRef = ref;
+        seedChurchServiceTimesForServerTests({ churchId,
+          services: [{ ...service, positionRequirements: [{ positionId, count: 2 }] }] });
+      });
+      try {
+        await start();
+        assert.ok(savedRef);
+        assert.equal(assignedCount((await savedRef.get()).data()), 0);
+        assert.equal((await actionRef.get()).data().state, "retryable_failure");
+      } finally {
+        seedChurchServiceTimesForServerTests({ churchId, services: [service] });
+      }
+    });
+
+    await scenario("cross-team assignment committed after planning blocks the stale proposal", async ({ actionRef, onCheckpoint, start }) => {
+      let savedRef;
+      const competingId = "competing-schedule-" + suffix;
+      onCheckpoint("before_assignment_batch", async ({ ref, cycle, occurrences }) => {
+        savedRef = ref;
+        await scheduleRefFor(competingId).set({
+          churchId, teamId: "another-team-" + suffix, scheduleId: competingId, published: false,
+          startDate: cycle.periodStart, endDate: cycle.periodEnd, occurrences,
+          assignments: { [occurrences[0].occurrenceId]: {
+            "other-position::0": { primaryMemberId: volunteerId, shadows: [] },
+          } },
+        });
+      });
+      await start();
+      assert.ok(savedRef);
+      assert.equal(assignedCount((await savedRef.get()).data()), 0);
+      assert.equal(assignedCount((await scheduleRefFor(competingId).get()).data()), 1);
+      assert.notEqual((await actionRef.get()).data().state, "completed");
+    });
+
+    await scenario("a replacement worker reclaims a lease and fences a stale schedule write", async ({ actionRef, onCheckpoint, start }) => {
+      let recovery;
+      onCheckpoint("planned", async () => {
+        const expired = new Date(currentTime.getTime() + 6 * 60_000);
+        currentTime = expired;
+        recovery = await start();
+      });
+      const stale = await start();
+      assert.equal(recovery?.summary.expiredClaimsRecovered, 1);
+      assert.equal(stale.summary.staleClaims, 1);
+      const action = (await actionRef.get()).data();
+      assert.equal(action.state, "completed");
+      assert.equal(action.attemptCount, 2);
+      assert.equal(assignedCount((await scheduleRefFor(action.relatedScheduleId).get()).data()), action.result.requiredPositions);
+    });
+
+    for (const draftChange of ["published", "archived"]) {
+      await scenario("a " + draftChange + " draft suppresses its previously queued email", async ({ periodId, start, actionRef }) => {
+        await start();
+        const prepared = (await actionRef.get()).data();
+        const ref = scheduleRefFor(prepared.relatedScheduleId);
+        const draftNotification = actionRefFor(periodId, "draft_ready_notification");
+        const callsBefore = providerCalls.length;
+        setSendEmailForServerTests(async (payload) => {
+          providerCalls.push(payload);
+          throw Object.assign(new Error("controlled retryable rejection"), { statusCode: 429 });
+        });
+        await run("live", periodId);
+        assert.equal((await draftNotification.get()).data().state, "retryable_failure");
+        const queued = await phase4IntentRows(draftNotification.id);
+        assert.ok(queued.size > 0);
+        assert.ok(queued.docs.every((doc) => doc.data().status === "retryable_failure"));
+        await ref.update(draftChange === "published" ? publishPatch() : { archivedAt: currentTime.toISOString() });
+        currentTime = new Date(currentTime.getTime() + 61_000);
+        await run("live", periodId);
+        assert.equal(providerCalls.length, callsBefore + queued.size);
+        assert.ok((await phase4IntentRows(draftNotification.id)).docs.every((doc) => doc.data().status === "suppressed"));
+        assert.equal((await draftNotification.get()).data().state, "skipped");
+      });
+    }
+
+    await scenario("expired sending intent stays visible after the entire audience becomes ineligible", async ({ periodId, start }) => {
+      await start();
+      const draftNotification = actionRefFor(periodId, "draft_ready_notification");
+      const firstCall = providerCalls.length;
+      let priorIntent;
+      let recovered;
+      let duringRecovery;
+      setSendEmailForServerTests(async (payload) => {
+        providerCalls.push(payload);
+        assert.equal(providerCalls.length, firstCall + 1);
+        const rows = await phase4IntentRows(draftNotification.id);
+        priorIntent = rows.docs.find((doc) => doc.data().status === "sending");
+        assert.ok(priorIntent);
+        for (const doc of rows.docs) {
+          await memberships.doc(churchId + "_" + doc.data().recipientId).update({
+            notifications: { scheduleResponses: "off" },
+          });
+        }
+        currentTime = new Date(currentTime.getTime() + 6 * 60_000);
+        recovered = await run("live", periodId);
+        duringRecovery = (await priorIntent.ref.get()).data();
+        return { id: "late-provider-acceptance" };
+      });
+      await run("live", periodId);
+      assert.equal(recovered?.summary.expiredClaimsRecovered, 1);
+      assert.equal(duringRecovery.status, "unknown");
+      assert.equal(duringRecovery.failureClassification, "interrupted_after_dispatch_claim");
+      const action = (await draftNotification.get()).data();
+      assert.equal(action.state, "review_required");
+      assert.equal(action.result.uncertainCount, 1);
+      const rows = await phase4IntentRows(draftNotification.id);
+      assert.equal(rows.docs.filter((doc) => doc.data().status === "suppressed").length, rows.size - 1);
+      assert.equal((await priorIntent.ref.get()).data().providerMessageId, "late-provider-acceptance");
+      await run("live", periodId);
+      assert.equal(providerCalls.length, firstCall + 1);
+    });
+
+    await scenario("later recipients are checked against current permissions, account, contact, and preference", async ({ periodId, start }) => {
+      await start();
+      const newLeaders = ["first", "role", "account", "contact", "preference"].map((label) => label + "-" + suffix);
+      extraUserIds.push(...newLeaders);
+      await Promise.all(newLeaders.flatMap((userId) => [
+        db.collection(COLLECTIONS.users).doc(userId).set({ uid: userId, email: userId + "@example.com" }),
+        memberships.doc(churchId + "_" + userId).set({ churchId, userId, status: "active", role: "admin" }),
+      ]));
+      const notification = actionRefFor(periodId, "draft_ready_notification");
+      const initialCalls = providerCalls.length;
+      setSendEmailForServerTests(async (payload) => {
+        providerCalls.push(payload);
+        const pending = (await phase4IntentRows(notification.id)).docs.filter((doc) => doc.data().status === "ready");
+        if (providerCalls.length === initialCalls + 1) {
+          assert.equal(pending.length, 4);
+          const [role, account, contact, preference] = pending.map((doc) => doc.data().recipientId);
+          await Promise.all([
+            memberships.doc(churchId + "_" + role).update({ role: "member" }),
+            db.collection(COLLECTIONS.users).doc(account).update({ disabled: true }),
+            db.collection(COLLECTIONS.users).doc(contact).update({ email: "" }),
+            memberships.doc(churchId + "_" + preference).update({ notifications: { scheduleResponses: "off" } }),
+          ]);
+        }
+        return { id: payload.idempotencyKey };
+      });
+      await run("live", periodId);
+      assert.equal(providerCalls.length, initialCalls + 1);
+      const result = (await notification.get()).data();
+      assert.equal(result.state, "completed");
+      assert.equal(result.result.acceptedCount, 1);
+      assert.equal(result.result.suppressedCount, 4);
+      const rows = await phase4IntentRows(notification.id);
+      assert.deepEqual(rows.docs.filter((doc) => doc.data().status === "suppressed")
+        .map((doc) => doc.data().suppressionReason).sort(), [
+        "account_not_active", "email_contact_unavailable", "email_preference_disabled", "leader_no_longer_authorized",
+      ]);
+    });
+
+    await scenario("publication between assignment batches preserves the committed batch", async ({ actionRef, onCheckpoint, start }) => {
+      const manyPositions = [];
+      const extraMembers = [];
+      const batch = db.batch();
+      for (let index = 0; index < 34; index += 1) {
+        const extraPositionId = "extra-position-" + suffix + "-" + index;
+        const memberId = "extra-volunteer-" + suffix + "-" + index;
+        manyPositions.push({ positionId: extraPositionId, count: 1 });
+        extraMembers.push(memberId);
+        batch.set(db.collection(COLLECTIONS.teamPositions).doc(extraPositionId), {
+          positionId: extraPositionId, name: extraPositionId, churchId, teamId, archivedAt: null,
+        });
+        batch.set(db.collection(COLLECTIONS.teamRosterMembers).doc(memberId), {
+          memberId, churchId, firstName: "Volunteer " + index, positionIds: [extraPositionId],
+          archivedAt: null, servingFrequency: "as_needed",
+          recurringAvailability: { weeksOfMonth: [], includeLastWeekOfMonth: false },
+        });
+      }
+      batch.update(teamRef, { memberIds: [leaderId, volunteerId, ...extraMembers] });
+      await batch.commit();
+      seedChurchServiceTimesForServerTests({ churchId, services: [{ ...service, positionRequirements: manyPositions }] });
+      let publishedRef;
+      onCheckpoint("before_assignment_batch", async ({ ref }) => {
+        publishedRef = ref;
+        assert.equal(assignedCount((await ref.get()).data()), 100);
+        await ref.update(publishPatch());
+      }, 100);
+      await start();
+      assert.ok(publishedRef);
+      assert.equal((await actionRef.get()).data().state, "review_required");
+      assert.equal((await publishedRef.get()).data().published, true);
+      assert.equal(assignedCount((await publishedRef.get()).data()), 100);
+    });
+
+    await scenario("lease recovery resumes after a durable assignment batch and rejects the interrupted worker", async ({
+      actionRef, onCheckpoint, start,
+    }) => {
+      let recovered;
+      let assignmentsBeforeRecovery;
+      onCheckpoint("before_assignment_batch", async ({ ref }) => {
+        assignmentsBeforeRecovery = (await ref.get()).data().assignments;
+        assert.equal(assignedCount({ assignments: assignmentsBeforeRecovery }), 100);
+        currentTime = new Date(currentTime.getTime() + 6 * 60_000);
+        recovered = await start();
+      }, 100);
+      const stale = await start();
+      assert.equal(recovered?.summary.expiredClaimsRecovered, 1);
+      assert.equal(stale.summary.staleClaims, 1);
+      const action = (await actionRef.get()).data();
+      assert.equal(action.state, "completed");
+      assert.equal(action.result.preservedAssignments, 100);
+      assert.ok(action.result.generatedAssignments > 0);
+      const saved = (await scheduleRefFor(action.relatedScheduleId).get()).data();
+      assert.equal(assignedCount(saved), action.result.requiredPositions);
+      for (const [occurrenceId, cells] of Object.entries(assignmentsBeforeRecovery)) {
+        for (const [slot, assignment] of Object.entries(cells)) {
+          assert.deepEqual(saved.assignments[occurrenceId][slot], assignment);
+        }
+      }
+    });
   } finally {
+    setDraftPreparationCheckpointForServerTests(null);
     setSendEmailForServerTests(null);
-    await db.collection(COLLECTIONS.users).doc(leaderUid).delete();
+    await Promise.all([leaderUid, ...extraUserIds].map((userId) => db.collection(COLLECTIONS.users).doc(userId).delete()));
     await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
   }
 });

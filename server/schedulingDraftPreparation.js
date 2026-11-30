@@ -7,7 +7,22 @@ import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/team
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
 import { matchOccurrencesByIdentity, resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 
+let preparationCheckpointForServerTests = null;
+export const setDraftPreparationCheckpointForServerTests = (checkpoint) => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1" || !process.env.FIRESTORE_EMULATOR_HOST) {
+    throw new Error("Draft preparation checkpoints require the Firestore server test environment.");
+  }
+  preparationCheckpointForServerTests = checkpoint;
+};
+
 const unique = (values) => [...new Set(values.filter(Boolean))];
+export const MAX_PREPARATION_SCHEDULES = 500;
+export const draftPreparationOverlapQuery = ({ db, collection, churchId, teamId, startDate, endDate }) => {
+  let query = db.collection(collection).where("churchId", "==", churchId);
+  if (teamId) query = query.where("teamId", "==", teamId);
+  return query.where("endDate", ">=", startDate).where("startDate", "<=", endDate)
+    .orderBy("endDate").orderBy("startDate").limit(MAX_PREPARATION_SCHEDULES + 1);
+};
 export const schedulePreparationShapeSignature = (schedule) => JSON.stringify([
   schedule.teamId,
   schedule.startDate || "",
@@ -44,12 +59,14 @@ const reviewError = (message) => {
 
 export const createSchedulingDraftPreparationOperation = ({
   COLLECTIONS,
+  requireFirestore,
   getDoc,
   queryDocs,
   readChurchServiceTimes,
   mapWithConcurrency,
   generatedPeriodKeyFor,
   generatedPeriodScheduleId,
+  scheduleOccurrenceOwnerDocumentId,
   persistTeamScheduleWithOccurrenceOwnership,
   updateTeamScheduleAssignmentsBatchInStore,
 }) => async ({ churchId, teamId, cycle, action, claimToken, dryRun = false, now = () => new Date() }) => {
@@ -65,38 +82,48 @@ export const createSchedulingDraftPreparationOperation = ({
   const timeZone = church.serviceTimeZone || "UTC";
   const startDate = cycle.periodStart;
   const endDate = cycle.periodEnd;
+  const db = requireFirestore();
+  const readOverlaps = async (scope) => {
+    const snapshot = await draftPreparationOverlapQuery({
+      db, collection: COLLECTIONS.teamSchedules, churchId, startDate, endDate, ...scope,
+    }).get();
+    if (snapshot.size > MAX_PREPARATION_SCHEDULES) throw reviewError("The scheduling period exceeded its safe review limit.");
+    return snapshot.docs.map((doc) => ({ ...doc.data(), scheduleId: doc.id }));
+  };
   const [services, rawPositions, scheduleRows, qualificationLevels] = await Promise.all([
     readChurchServiceTimes(churchId),
     queryDocs(COLLECTIONS.teamPositions, [
       { field: "churchId", value: churchId }, { field: "teamId", value: teamId },
     ], { limit: 1001 }),
-    queryDocs(COLLECTIONS.teamSchedules, [
-      { field: "churchId", value: churchId }, { field: "teamId", value: teamId },
-    ], { limit: 501 }),
+    readOverlaps({ teamId }),
     queryDocs(COLLECTIONS.teamQualificationLevels, [
       { field: "churchId", value: churchId },
     ], { limit: 501 }),
   ]);
-  if (rawPositions.length > 1000 || scheduleRows.length > 500 || qualificationLevels.length > 500) {
+  if (rawPositions.length > 1000 || qualificationLevels.length > 500) {
     throw reviewError("The team schedule inputs exceeded their safe review limits.");
   }
   const positions = rawPositions.filter((position) => position.teamId === teamId && !position.archivedAt);
   const activeServices = services.filter((service) => !service.archivedAt);
-  const activeTeamSchedules = scheduleRows.filter((schedule) =>
-    schedule.churchId === churchId && schedule.teamId === teamId && !schedule.archivedAt,
-  );
-  const period = buildTeamSchedulePeriod({
-    services: activeServices, positions, teamId, schedules: [], startDate, endDate, timeZone,
-  });
-  const expectedOccurrences = omitRedundantGroupedMemberOccurrences(
-    period.occurrences, activeServices, timeZone,
-  ).map((occurrence) => ({
+  const overlapSchedules = scheduleRows.filter((schedule) => !schedule.archivedAt);
+  const publishedOverlap = overlapSchedules.find((schedule) => schedule.published !== false);
+  if (publishedOverlap) return {
+    skipped: true, reason: "A published schedule already satisfies this scheduling period.",
+    scheduleId: publishedOverlap.scheduleId, scheduleAction: "published_schedule_reused",
+  };
+  const occurrencesForServices = (periodServices) => {
+    const period = buildTeamSchedulePeriod({
+      services: periodServices, positions, teamId, schedules: [], startDate, endDate, timeZone,
+    });
+    return omitRedundantGroupedMemberOccurrences(period.occurrences, periodServices, timeZone).map((occurrence) => ({
     ...occurrence,
     logicalOccurrenceId: occurrence.logicalOccurrenceId || resolveOccurrenceIdentity(occurrence, timeZone)?.logicalOccurrenceId,
     serviceIds: occurrence.serviceIds || resolveOccurrenceIdentity(occurrence, timeZone)?.serviceIds || [occurrence.serviceId],
     serviceDate: occurrence.serviceDate || resolveOccurrenceIdentity(occurrence, timeZone)?.serviceDate,
     positionRequirements: period.requirementsByOccurrence.get(occurrence.occurrenceId) || occurrence.positionRequirements || [],
-  }));
+    }));
+  };
+  const expectedOccurrences = occurrencesForServices(activeServices);
   if (!expectedOccurrences.length) return {
     skipped: true,
     reason: "No active service occurrences with staffing requirements were found for this team and period.",
@@ -110,9 +137,19 @@ export const createSchedulingDraftPreparationOperation = ({
 
   const generatedPeriodKey = generatedPeriodKeyFor({ churchId, teamId, startDate, endDate });
   const generatedScheduleId = generatedPeriodScheduleId(generatedPeriodKey);
-  const overlapSchedules = activeTeamSchedules.filter((schedule) =>
-    String(schedule.startDate || "") <= endDate && String(schedule.endDate || "") >= startDate,
-  );
+  // Legacy schedules with canonical ownership claims can still be found even
+  // when their parent date range was imported incorrectly.
+  const claims = await mapWithConcurrency(unique(expectedOccurrences.map((row) => row.logicalOccurrenceId)), 4,
+    (id) => getDoc(COLLECTIONS.teamScheduleOccurrenceOwners, scheduleOccurrenceOwnerDocumentId(churchId, teamId, id)));
+  const knownIds = new Set(scheduleRows.map((schedule) => schedule.scheduleId));
+  const extraIds = unique([generatedScheduleId, ...claims.map((claim) => claim?.scheduleId)])
+    .filter((id) => !knownIds.has(id));
+  const extraSchedules = await mapWithConcurrency(extraIds, 4, async (id) => {
+    const schedule = await getDoc(COLLECTIONS.teamSchedules, id);
+    return schedule ? { ...schedule, scheduleId: id } : null;
+  });
+  const activeTeamSchedules = [...overlapSchedules, ...extraSchedules.filter((schedule) =>
+    schedule?.churchId === churchId && schedule.teamId === teamId && !schedule.archivedAt)];
   const owningSchedules = [];
   for (const schedule of activeTeamSchedules) {
     const match = matchOccurrencesByIdentity(schedule.occurrences || [], expectedOccurrences, timeZone);
@@ -197,12 +234,7 @@ export const createSchedulingDraftPreparationOperation = ({
     positions, teamPositionIds,
   });
   const duplicateFirstNames = getDuplicateScheduleFirstNames(members);
-  const crossTeamSchedules = await queryDocs(COLLECTIONS.teamSchedules, [
-    { field: "churchId", value: churchId },
-    { field: "startDate", op: "<=", value: endDate },
-    { field: "endDate", op: ">=", value: startDate },
-  ], { limit: 501 });
-  if (crossTeamSchedules.length > 500) throw reviewError("Cross-team schedule conflicts exceeded their safe review limit.");
+  const crossTeamSchedules = await readOverlaps({});
   const crossTeamWarning = (memberId, occurrenceId) => findCrossTeamScheduleOccurrenceConflicts({
     schedule: scheduleForPlan,
     occurrenceId,
@@ -260,9 +292,26 @@ export const createSchedulingDraftPreparationOperation = ({
     teamId,
     activationBoundaryAt: cycle.automaticDraftPreparationActivationBoundaryAt,
     serviceTimeZone: timeZone,
+    startDate,
+    endDate,
     scheduleShapeSignature: schedulePreparationShapeSignature(scheduleForPlan),
     now,
   };
+  const assertCurrentServiceRequirements = async () => {
+    const latestServices = (await readChurchServiceTimes(churchId)).filter((service) => !service.archivedAt);
+    const signature = schedulePreparationShapeSignature({
+      teamId, occurrences: occurrencesForServices(latestServices),
+    });
+    if (signature !== originalRequirementsSignature) {
+      const error = new Error("Service staffing changed during automatic preparation.");
+      error.code = "ABORTED";
+      error.retryable = true;
+      throw error;
+    }
+  };
+  const originalRequirementsSignature = schedulePreparationShapeSignature({ teamId, occurrences: expectedOccurrences });
+  await preparationCheckpointForServerTests?.({ phase: "planned", scheduleId, occurrences, action, cycle });
+  await assertCurrentServiceRequirements();
   let savedSchedule = scheduleForPlan;
   if (shouldPersistSchedule) {
     const payload = {
@@ -301,6 +350,8 @@ export const createSchedulingDraftPreparationOperation = ({
   }));
   let generatedAssignments = 0;
   for (let offset = 0; offset < changes.length; offset += 100) {
+    await preparationCheckpointForServerTests?.({ phase: "before_assignment_batch", scheduleId, occurrences, action, cycle, offset });
+    await assertCurrentServiceRequirements();
     const result = await updateTeamScheduleAssignmentsBatchInStore({
       churchId, scheduleId, changes: changes.slice(offset, offset + 100),
       skipChangedCells: true,

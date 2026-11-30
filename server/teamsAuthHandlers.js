@@ -64,7 +64,8 @@ import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/team
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
 import { scheduleAssignmentIssue } from "../client/src/pages/Teams/schedule/scheduleRoster.ts";
 import { hasUnavailableAvailabilityAnswer } from "../client/src/pages/Teams/schedule/serviceAvailability.ts";
-import { createSchedulingDraftPreparationOperation, schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
+import { createSchedulingDraftPreparationOperation, draftPreparationOverlapQuery, MAX_PREPARATION_SCHEDULES,
+  schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
 import { createSchedulingDraftReadyNotificationOperation } from "./schedulingDraftReadyNotification.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
@@ -1748,15 +1749,17 @@ export const createTeamsAuthHandlers = ({
     const overrideRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
       .doc(schedulingSettingsIdFor({ churchId: fence.churchId, teamId: fence.teamId }));
     const teamRef = db.collection(COLLECTIONS.teams).doc(fence.teamId);
-    const [actionSnapshot, cycleSnapshot, defaultsSnapshot, overrideSnapshot, teamSnapshot] = await Promise.all([
+    const [actionSnapshot, cycleSnapshot, defaultsSnapshot, overrideSnapshot, teamSnapshot, churchSnapshot] = await Promise.all([
       transaction.get(actionRef), transaction.get(cycleRef), transaction.get(defaultsRef),
       transaction.get(overrideRef), transaction.get(teamRef),
+      transaction.get(db.collection(COLLECTIONS.churches).doc(fence.churchId)),
     ]);
     const action = actionSnapshot.exists ? actionSnapshot.data() : null;
     const cycle = cycleSnapshot.exists ? cycleSnapshot.data() : null;
     const defaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
     const override = overrideSnapshot.exists ? overrideSnapshot.data() : null;
     const team = teamSnapshot.exists ? teamSnapshot.data() : null;
+    const church = churchSnapshot.exists ? churchSnapshot.data() : null;
     const leaseExpiresAt = Date.parse(action?.claimExpiresAt || "");
     const fenceNow = typeof fence.now === "function" ? fence.now().getTime() : Date.now();
     if (!action || action.state !== "claimed" || action.claimToken !== fence.claimToken ||
@@ -1765,7 +1768,8 @@ export const createTeamsAuthHandlers = ({
       error.staleClaim = true;
       throw error;
     }
-    if (!team || team.churchId !== fence.churchId || team.archivedAt ||
+    if (!church || church.archivedAt || (church.serviceTimeZone || "UTC") !== fence.serviceTimeZone ||
+        !team || team.churchId !== fence.churchId || team.archivedAt ||
         !defaults?.availabilityAutomationEnabled || defaults.automaticDraftPreparationEnabled !== true ||
         defaults.automaticDraftPreparationActivatedAt !== fence.activationBoundaryAt ||
         (override?.automaticDraftPreparationMode || "inherit") === "disabled" ||
@@ -1823,13 +1827,15 @@ export const createTeamsAuthHandlers = ({
         const fenceState = automationFence
           ? await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence })
           : null;
-        const allSnapshot = await transaction.get(
-          db.collection(COLLECTIONS.teamSchedules)
+        const ownershipQuery = automationFence
+          ? draftPreparationOverlapQuery({ db, collection: COLLECTIONS.teamSchedules, churchId, teamId: payload.teamId,
+              startDate: payload.startDate, endDate: payload.endDate })
+          : db.collection(COLLECTIONS.teamSchedules)
             .where("churchId", "==", churchId)
             .where("teamId", "==", payload.teamId)
-            .limit(501),
-        );
-        if (allSnapshot.size > 500) throw httpError(409, "The team schedule ownership scope exceeded its safe review limit.");
+            .limit(MAX_PREPARATION_SCHEDULES + 1);
+        const allSnapshot = await transaction.get(ownershipQuery);
+        if (allSnapshot.size > MAX_PREPARATION_SCHEDULES) throw httpError(409, "The team schedule ownership scope exceeded its safe review limit.");
         const allSchedules = allSnapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
         const ref = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
         const snapshot = await transaction.get(ref);
@@ -1847,6 +1853,12 @@ export const createTeamsAuthHandlers = ({
         }
         const next = buildSchedule(current);
         const activeSchedules = allSchedules.filter((item) => !item.archivedAt);
+        if (automationFence && activeSchedules.some((item) => item.scheduleId !== scheduleId &&
+            scheduleOverlapsDateRange(item, automationFence.startDate, automationFence.endDate))) {
+          const error = httpError(409, "Another team schedule overlaps this preparation period.");
+          error.reviewRequired = true;
+          throw error;
+        }
         const occurrenceOwnershipChanged = !current || current.teamId !== next.teamId ||
           !isDeepStrictEqual(ownershipSignature(current), ownershipSignature(next));
         if (occurrenceOwnershipChanged) {
@@ -11801,6 +11813,7 @@ export const createTeamsAuthHandlers = ({
     transaction,
     db,
     occurrenceIds,
+    boundedForPreparation = false,
   }) => {
     const { startDate, endDate } = occurrenceIds?.length
       ? getScheduleConflictDateRangeForOccurrences(schedule, occurrenceIds)
@@ -11830,13 +11843,18 @@ export const createTeamsAuthHandlers = ({
     // incomplete occurrence details, in which case conflict matching falls
     // back to overlapping schedule ranges. Firestore uses this composite index
     // to read only schedules whose ranges can overlap this schedule window.
-    let query = firestore.collection(COLLECTIONS.teamSchedules)
-      .where("churchId", "==", churchId)
-      .where("startDate", "<=", endDate)
-      .where("endDate", ">=", startDate);
+    const query = boundedForPreparation
+      ? draftPreparationOverlapQuery({ db: firestore, collection: COLLECTIONS.teamSchedules, churchId, startDate, endDate })
+      : firestore.collection(COLLECTIONS.teamSchedules)
+        .where("churchId", "==", churchId)
+        .where("startDate", "<=", endDate)
+        .where("endDate", ">=", startDate);
     const snapshot = transaction
       ? await transaction.get(query)
       : await query.get();
+    if (boundedForPreparation && snapshot.size > MAX_PREPARATION_SCHEDULES) {
+      throw httpError(409, "Cross-team schedule conflicts exceeded the safe preparation limit.");
+    }
     return snapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
   };
 
@@ -12208,6 +12226,12 @@ export const createTeamsAuthHandlers = ({
           throw error;
         }
         await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence });
+        if (candidateSchedules.some((candidate) => candidate.scheduleId !== schedule.scheduleId &&
+            candidate.teamId === team.teamId && !candidate.archivedAt && candidate.published !== false)) {
+          const error = httpError(409, "Another schedule was published for this team during preparation.");
+          error.reviewRequired = true;
+          throw error;
+        }
         if (automationFence.scheduleShapeSignature &&
             schedulePreparationShapeSignature(schedule) !== automationFence.scheduleShapeSignature) {
           const error = httpError(409, "The draft's service occurrences or staffing requirements changed during preparation.");
@@ -12288,7 +12312,7 @@ export const createTeamsAuthHandlers = ({
           if (automationFence) {
             if (!freshMembers.has(memberId)) {
               const memberSnapshot = await transaction.get(db.collection(COLLECTIONS.teamRosterMembers).doc(memberId));
-              freshMembers.set(memberId, readTransactionTeamEntity(memberSnapshot, "memberId", "Member"));
+            freshMembers.set(memberId, readTransactionTeamEntity(memberSnapshot, "memberId", "Member", { active: false }));
             }
             member = freshMembers.get(memberId);
             if (member.churchId !== churchId) throw httpError(404, "Member not found.");
@@ -12407,6 +12431,7 @@ export const createTeamsAuthHandlers = ({
         churchId,
         schedule,
         occurrenceIds: [...new Set(changes.map((change) => change.serviceId))],
+        boundedForPreparation: Boolean(automationFence),
       });
       const result = await applyBatch(schedule, team, candidateSchedules, transaction);
       const update = result.accepted.length ? {
@@ -13135,7 +13160,6 @@ export const createTeamsAuthHandlers = ({
     getChurchById,
     getUserByUid,
     getMembershipForUser,
-    listMembershipsForChurch,
     normalizeEmail,
     resolveMemberAddress,
     normalizeNotificationPreferences,
@@ -15140,12 +15164,14 @@ export const createTeamsAuthHandlers = ({
 
   const prepareAutomatedDraftSchedule = createSchedulingDraftPreparationOperation({
     COLLECTIONS,
+    requireFirestore,
     getDoc,
     queryDocs,
     readChurchServiceTimes,
     mapWithConcurrency,
     generatedPeriodKeyFor,
     generatedPeriodScheduleId,
+    scheduleOccurrenceOwnerDocumentId,
     persistTeamScheduleWithOccurrenceOwnership,
     updateTeamScheduleAssignmentsBatchInStore,
   });
@@ -15156,7 +15182,6 @@ export const createTeamsAuthHandlers = ({
     getDoc,
     getUserByUid,
     getMembershipForUser,
-    listMembershipsForChurch,
     normalizeEmail,
     resolveMemberAddress,
     normalizeNotificationPreferences,
