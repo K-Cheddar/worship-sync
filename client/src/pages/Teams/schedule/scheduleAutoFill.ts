@@ -5,7 +5,7 @@ import type {
   TeamRosterMember,
   TeamScheduleAssignments,
 } from "../../../api/authTypes";
-import { countScheduleAssignmentsForMember, getCellMemberIds, getCellPrimaryMemberId } from "../teamsUtils";
+import { countScheduleAssignmentsForMember, getCellMemberIds, getCellPrimaryMemberId } from "./scheduleRoster";
 import { getRequiredCount, type ScheduleSlotColumn } from "./scheduleRequirements";
 import {
   buildScheduleMemberPickerMembers,

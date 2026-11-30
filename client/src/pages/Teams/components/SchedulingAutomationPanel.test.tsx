@@ -5,6 +5,7 @@ import {
   getSchedulingCycle,
   previewSchedulingCycle,
   authorizeSchedulingEmailCatchUp,
+  authorizeSchedulingDraftPreparation,
   saveChurchSchedulingDefaults,
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
@@ -24,6 +25,7 @@ jest.mock("../../../api/auth", () => ({
   setAvailabilityAutomation: jest.fn(),
   setAvailabilityEmailDelivery: jest.fn(),
   authorizeSchedulingEmailCatchUp: jest.fn(),
+  authorizeSchedulingDraftPreparation: jest.fn(),
   saveTeamSchedulingOverride: jest.fn(),
 }));
 
@@ -145,6 +147,7 @@ const renderPanel = () => {
     availabilitySmsDeliveryEnabled: false,
   });
   jest.mocked(authorizeSchedulingEmailCatchUp).mockResolvedValue({ success: true, action: actions[0] });
+  jest.mocked(authorizeSchedulingDraftPreparation).mockResolvedValue({ success: true, action: actions[0] });
   return render(
     <SchedulingAutomationPanel
       churchId="church-1"
@@ -327,6 +330,7 @@ it("ignores a catch-up response after the selected team changes", async () => {
   const catchUpAction: SchedulingCycleAction = {
     ...actions[0], actionId: "action-follow-up", id: "availability_follow_up",
     actionType: "availability_follow_up", state: "review_required", requiresCatchUpAuthorization: true,
+    lastError: "This action predates email activation and needs explicit administrator catch-up authorization.",
   };
   jest.mocked(getSchedulingCycle).mockResolvedValueOnce({
     success: true, savedCycle: cycle, savedActions: [catchUpAction],

@@ -1,4 +1,4 @@
-import { calendarDateInTimeZone } from "./teamScheduleOccurrences.ts";
+import { calendarDateInTimeZone } from "./teamScheduleOccurrences";
 
 const addCalendarDays = (value: string, days: number) => {
   const [year, month, day] = value.split("-").map(Number);
@@ -60,4 +60,36 @@ export const evaluateAvailabilityRequestTiming = ({
     status: "review_required" as const,
     reason: `The request is more than ${graceHours} hours overdue and fewer than ${catchUpCalendarDays} full church-local calendar days remain; leader review is required.`,
   };
+};
+
+/** Durable evidence that an administrator can authorize historical email delivery. */
+export const canAuthorizeHistoricalEmail = (action: {
+  actionType: string;
+  state: string;
+  deliveryAuthorization?: unknown;
+  lastFailureClassification?: string | null;
+  result?: Record<string, unknown> | null;
+  lastError?: string | null;
+  requiresCatchUpAuthorization?: boolean;
+}) => {
+  if (action.actionType === "draft_ready_notification") {
+    return ["pending", "review_required"].includes(action.state) &&
+      action.requiresCatchUpAuthorization === true && !action.deliveryAuthorization &&
+      !action.lastFailureClassification && !action.result?.failureClass &&
+      !action.result?.reviewRequired && Number(action.result?.uncertainCount) === 0 &&
+      action.lastError === "This draft notification predates email activation and needs explicit administrator catch-up authorization.";
+  }
+  if (!["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType) ||
+      !["pending", "review_required"].includes(action.state) || action.deliveryAuthorization ||
+      action.lastFailureClassification) return false;
+  const result = action.result;
+  if (result?.failureClass || result?.reviewRequired || Number(result?.uncertainCount) > 0 ||
+      Number(result?.failedCount) > 0 || Number(result?.intentCount) > 0) return false;
+  if (result?.reason === "notification_delivery_disabled" && result.waitingForDelivery === true) return true;
+  if (result?.reason === "catch_up_authorization_required") return true;
+  if (["This action predates email activation and needs explicit administrator catch-up authorization.",
+    "This open availability request predates email activation and needs explicit administrator catch-up authorization."
+  ].includes(action.lastError || "")) return true;
+  return action.state === "pending" && (!action.lastError || ["Automatic availability email is disabled.",
+    "Email delivery remains disabled until an authorized live run."].includes(action.lastError));
 };

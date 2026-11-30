@@ -2752,6 +2752,17 @@ export const setAvailabilityEmailDelivery = async (
   body: JSON.stringify(body),
 });
 
+export const setAutomaticDraftPreparation = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/draft-preparation`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
 export const authorizeSchedulingEmailCatchUp = async (
   churchId: string,
   teamId: string,
@@ -2764,12 +2775,25 @@ export const authorizeSchedulingEmailCatchUp = async (
   body: JSON.stringify({ confirmed: true }),
 });
 
+export const authorizeSchedulingDraftPreparation = async (
+  churchId: string,
+  teamId: string,
+  actionId: string,
+) => apiFetch<{
+  success: boolean;
+  action: SchedulingCycleAction;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/actions/${encodeURIComponent(actionId)}/authorize-preparation`, {
+  method: "POST",
+  body: JSON.stringify({ confirmed: true }),
+});
+
 export const saveTeamSchedulingOverride = async (
   churchId: string,
   teamId: string,
   body: {
     mode: "inherit" | "customize" | "disabled";
     settings?: SchedulingAutomationSettings | null;
+    automaticDraftPreparationMode?: "inherit" | "disabled";
     revision: number;
   },
 ) => apiFetch<{ success: boolean; override: SchedulingSettingsRecord }>(

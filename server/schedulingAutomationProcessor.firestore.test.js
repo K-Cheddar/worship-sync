@@ -94,7 +94,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
   try {
     const dryRun = await scopedRun(fixture, processor, "dry-run");
     assert.equal(dryRun.summary.cyclesCreated, 1);
-    assert.equal(dryRun.actions.length, 4);
+    assert.equal(dryRun.actions.length, 6);
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", fixture.churchId).get()).size, 0);
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId).get()).size, 0);
 
@@ -108,7 +108,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
       actions: actionRows.docs.map((doc) => ({ actionType: doc.data().actionType, state: doc.data().state,
         claimTokenPresent: Boolean(doc.data().claimToken), lastError: doc.data().lastError })) }));
     assert.equal(cycles.size, 1);
-    assert.equal(actionRows.size, 7);
+    assert.equal(actionRows.size, 8);
     const request = actionRows.docs.map((doc) => doc.data()).find((action) => action.actionType === "availability_request");
     assert.equal(request.state, "completed");
     assert.equal(request.relatedFormId, "stable-form-id");

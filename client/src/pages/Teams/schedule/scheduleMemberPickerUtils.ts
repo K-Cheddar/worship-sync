@@ -6,7 +6,7 @@ import type {
 import {
   compareTeamRosterMembersByScheduleDisplay,
   memberMatchesScheduleQuery,
-} from "../teamsUtils";
+} from "./scheduleRoster";
 import type { MemberAssignmentActionIssues } from "./MemberAssignmentSubmenu";
 
 export type ScheduleMemberPickerMember = {

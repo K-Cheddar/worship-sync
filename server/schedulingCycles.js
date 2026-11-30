@@ -257,6 +257,7 @@ export const planSchedulingCycle = ({
     { actionType: "leader_summary", localDate: leaderSummaryDate, enabled: false, state: "planned" },
     { actionType: "availability_response_deadline", localDate: responseDeadline, enabled: false, state: "planned" },
     { actionType: "prepare_schedule_draft", localDate: preparationDeadline, enabled: false, state: "planned" },
+    { actionType: "draft_ready_notification", localDate: preparationDeadline, enabled: false, state: "planned" },
     { actionType: "manual_review_and_publish", localDate: null, enabled: false, state: "manual" },
   ];
   const actions = draftActions.map((draft) => {

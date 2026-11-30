@@ -5,6 +5,7 @@ import {
   AvailabilityRequestEmail,
   AvailabilityReminderEmail,
   AvailabilitySummaryEmail,
+  DraftReadyNotificationEmail,
   AdminRecoveryRequestEmail,
   InviteAcceptedAdminEmail,
   InviteEmail,
@@ -145,6 +146,18 @@ export async function renderAvailabilitySummaryEmail(props: {
   reviewUrl: string;
 }) {
   return renderEmailHtmlAndText(<AvailabilitySummaryEmail {...props} />);
+}
+
+export async function renderDraftReadyNotificationEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  filledPositions: number;
+  requiredPositions: number;
+  unfilledPositions: number;
+  reviewUrl: string;
+}) {
+  return renderEmailHtmlAndText(<DraftReadyNotificationEmail {...props} />);
 }
 
 export async function renderServicePlanShareEmail(props: {

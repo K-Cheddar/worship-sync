@@ -61,6 +61,7 @@ test("live scheduling creates the availability request, emails once, and recover
   };
   const collectionNames = [
     COLLECTIONS.notificationIntents,
+    COLLECTIONS.memberships,
     COLLECTIONS.teamIntakeSubmissions,
     COLLECTIONS.teamIntakeRecipients,
     COLLECTIONS.teamIntakeForms,
@@ -477,6 +478,17 @@ test("live scheduling creates the availability request, emails once, and recover
         recipientId: lateRecipientId, churchId, formId: lateFormId, memberId: lateMemberId, revokedAt: null,
       }),
     ]);
+    // A reminder can be claimed while the initial worker is still preparing this recipient.
+    const initialActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(
+      late.actions.find((action) => action.actionType === "availability_email_delivery").actionId);
+    await initialActionRef.update({ state: "claimed", claimExpiresAt: "2026-12-20T15:05:00.000Z" });
+    await run("live", "2027-03");
+    const reminderRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(
+      late.actions.find((action) => action.actionType === "availability_follow_up").actionId);
+    assert.equal((await reminderRef.get()).data().state, "retryable_failure");
+    assert.equal(providerCalls.length, beforeDeadlineChecks);
+    await initialActionRef.update({ state: "completed" });
+    currentTime = new Date("2026-12-20T15:01:00.000Z");
     const initialLogicalIdentity = [churchId, late.cycle.cycleId, lateFormId, lateRecipientId, "availability_request", "email"].join("|");
     const initialIdempotencyKey = createHash("sha256").update(initialLogicalIdentity).digest("hex");
     const initialIntentId = createHash("sha256").update(`${churchId}|notification-intent|${initialIdempotencyKey}`).digest("hex");
@@ -538,8 +550,258 @@ test("live scheduling creates the availability request, emails once, and recover
       .where("formId", "==", activeFormId).where("intentType", "==", "leader_summary")
       .where("channel", "==", "email").get();
     assert.equal(heldIntents.size, summaryRows.length, "the held run must not create more logical summary intents");
+
+    const raceFormId = `preference-form-${suffix}`;
+    const race = await seedCycle("2027-04", raceFormId);
+    const linkedMembers = directEmailMemberIds.slice(0, 12);
+    const membershipRef = (memberId) => db.collection(COLLECTIONS.memberships).doc(`${churchId}_${memberId}`);
+    for (const memberId of linkedMembers) {
+      await Promise.all([
+        db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).update({ userId: memberId }),
+        db.collection(COLLECTIONS.users).doc(memberId).set({ uid: memberId, email: `${memberId}@example.com` }),
+        membershipRef(memberId).set({ churchId, userId: memberId, status: "active", role: "member" }),
+      ]);
+    }
+    const prepared = await authHandlers.prepareAvailabilityNotificationRecipients({ churchId, formId: raceFormId,
+      memberIds: linkedMembers, purpose: "availability_request", channel: "email", actorUid: "test" });
+    const ordered = prepared.results.sort((a, b) => a.recipientId < b.recipientId ? -1 : 1);
+    const [muted, removed] = ordered.slice(-2);
+    let changed;
+    setSendEmailForServerTests(async (payload) => {
+      changed ||= Promise.all([
+        membershipRef(muted.memberId).update({ "notifications.availabilityRequests": "off" }),
+        membershipRef(removed.memberId).update({ status: "inactive" }),
+      ]);
+      await changed;
+      return { id: payload.idempotencyKey };
+    });
+    const delivery = race.actions.find((action) => action.actionType === "availability_email_delivery");
+    const deliveryRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(delivery.actionId);
+    await deliveryRef.update({ state: "pending", enabled: true, dueAt: currentTime.toISOString(),
+      deliveryAuthorization: { kind: "automatic", authorizedAt: currentTime.toISOString(),
+        activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt } });
+    await run("live", "2027-04");
+    const delivered = (await deliveryRef.get()).data();
+    assert.equal(delivered.result.acceptedCount, 10);
+    const evidence = await db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", churchId).where("formId", "==", raceFormId).get();
+    const reasons = new Map(evidence.docs.map((doc) => [doc.data().memberId, doc.data().suppressionReason]));
+    assert.equal(reasons.get(muted.memberId), "email_preference_disabled");
+    assert.equal(reasons.get(removed.memberId), "account_not_active");
   } finally {
     setSendEmailForServerTests(null);
+    await Promise.all(directEmailMemberIds.slice(0, 12).map((id) => db.collection(COLLECTIONS.users).doc(id).delete()));
+    await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
+  }
+});
+
+test("automatic draft preparation uses the saved schedule model and notifies leaders independently", { skip: !enabled }, async () => {
+  process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
+  process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
+  process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
+  process.env.FIREBASE_CLIENT_EMAIL = "scheduling-email-test@demo-worshipsync.iam.gserviceaccount.com";
+  process.env.FIREBASE_PRIVATE_KEY = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  }).privateKey;
+  process.env.FIREBASE_DATABASE_URL = "";
+  process.env.VITE_FIREBASE_DATABASE_URL = "";
+
+  const { COLLECTIONS, runSchedulingAutomationProcessor, seedChurchServiceTimesForServerTests,
+    setSendEmailForServerTests } = await import("../authService.js");
+  const { buildTeamSchedulePeriod } = await import("../client/src/pages/Teams/schedule/teamSchedulePeriod.ts");
+  const { makeSlotKey } = await import("../client/src/pages/Teams/schedule/scheduleRequirements.ts");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  const db = getFirestore();
+  const suffix = randomUUID();
+  const churchId = `draft-prep-church-${suffix}`;
+  const teamId = `draft-prep-team-${suffix}`;
+  const positionId = `draft-prep-position-${suffix}`;
+  const leaderId = `draft-prep-leader-${suffix}`;
+  const volunteerId = `draft-prep-volunteer-${suffix}`;
+  const leaderUid = `draft-prep-user-${suffix}`;
+  const settingsId = schedulingSettingsIdFor({ churchId });
+  const namespace = `draft-prep-${suffix}`;
+  let currentTime = new Date("2026-11-27T15:00:00.000Z");
+  let failFirstDraftNotification = true;
+  const providerCalls = [];
+  const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.memberships,
+    COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
+    COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams,
+    COLLECTIONS.teamSchedulingAutomationSettings, COLLECTIONS.churches];
+  setSendEmailForServerTests(async (payload) => {
+    providerCalls.push(payload);
+    if (payload.tags?.category === "draft_ready_notification" && failFirstDraftNotification) {
+      failFirstDraftNotification = false;
+      throw Object.assign(new Error("controlled temporary provider backoff"), { statusCode: 429 });
+    }
+    return { id: payload.idempotencyKey };
+  });
+  try {
+    await db.collection(COLLECTIONS.churches).doc(churchId).set({
+      churchId, name: "Draft Demo Church", status: "active", serviceTimeZone: "UTC",
+    });
+    await db.collection(COLLECTIONS.teams).doc(teamId).set({
+      teamId, churchId, name: "Media Team", memberIds: [leaderId, volunteerId], archivedAt: null,
+    });
+    await db.collection(COLLECTIONS.teamPositions).doc(positionId).set({
+      positionId, churchId, teamId, name: "Camera", archivedAt: null,
+    });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(leaderId).set({
+      memberId: leaderId, churchId, userId: leaderUid, firstName: "Morgan", lastName: "Leader",
+      email: "morgan@example.com", positionIds: [], archivedAt: null,
+      teamMemberships: { [teamId]: { teamId, status: "active", active: true, isTeamLead: true } },
+    });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(volunteerId).set({
+      memberId: volunteerId, churchId, firstName: "Casey", lastName: "Volunteer",
+      email: "casey@example.com", positionIds: [positionId], servingFrequency: "as_needed",
+      recurringAvailability: { weeksOfMonth: [], includeLastWeekOfMonth: false },
+      archivedAt: null, teamMemberships: { [teamId]: { teamId, status: "active", active: true } },
+    });
+    await db.collection(COLLECTIONS.users).doc(leaderUid).set({
+      uid: leaderUid, email: "morgan@example.com", primaryEmail: "morgan@example.com",
+    });
+    await db.collection(COLLECTIONS.memberships).doc(`${churchId}_${leaderUid}`).set({
+      churchId, userId: leaderUid, status: "active", role: "member",
+      notifications: { scheduleResponses: "default" },
+    });
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).set({
+      settingsId, churchId, teamId: null, scopeType: "church_defaults",
+      settings: {
+        frequency: "monthly", preparationDay: 24, availabilityRequestLeadDays: 60,
+        followUpAfterDays: 3, leaderSummaryAfterDays: 3, availabilityResponseLeadDays: 14,
+        localExecutionTime: "09:00", publicationPolicy: "manual",
+      },
+      availabilityAutomationEnabled: true,
+      availabilityFormCreationEnabled: false,
+      availabilityAutomationActivatedAt: "2026-11-01T00:00:00.000Z",
+      availabilityEmailDeliveryEnabled: true,
+      availabilityEmailDeliveryActivatedAt: "2026-11-01T00:00:00.000Z",
+      automaticDraftPreparationEnabled: true,
+      automaticDraftPreparationActivatedAt: "2026-11-01T00:00:00.000Z",
+      revision: 1,
+    });
+    const service = {
+      id: "sabbath-service", serviceId: "sabbath-service", churchId, name: "Sabbath Service",
+      reccurence: "weekly", dayOfWeek: 6, time: "10:00",
+      positionRequirements: [{ positionId, count: 1 }],
+    };
+    seedChurchServiceTimesForServerTests({ churchId, services: [service] });
+
+    const run = (mode, periodId = "2026-12") => runSchedulingAutomationProcessor({ mode, churchId, teamId, periodId,
+      limit: 10, processorStateNamespace: namespace, now: () => new Date(currentTime) });
+    const preview = await run("dry-run");
+    const prepPreview = preview.actions.find((action) => action.actionType === "prepare_schedule_draft");
+    assert.equal(prepPreview?.preparationPreview?.dryRun, true);
+    assert.equal(prepPreview?.preparationPreview?.scheduleAction, "create");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId).get()).size, 0);
+    assert.equal(providerCalls.length, 0);
+
+    const preparedRuns = await Promise.all([run("execute"), run("execute")]);
+    const cycles = await db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", churchId).get();
+    assert.equal(cycles.size, 1);
+    const cycle = cycles.docs[0].data();
+    const cycleActionRows = await db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("cycleId", "==", cycle.cycleId).get();
+    const actionIdFor = (actionType) => cycleActionRows.docs.find((doc) => doc.data().actionType === actionType)?.id;
+    const prepActionId = actionIdFor("prepare_schedule_draft");
+    const prepRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(prepActionId);
+    const preparedAction = (await prepRef.get()).data();
+    assert.equal(preparedAction.state, "completed", JSON.stringify({ summaries: preparedRuns.map((result) => result.summary), action: preparedAction }));
+    assert.equal(preparedAction.result.lifecycle, "draft_prepared");
+    assert.equal(preparedAction.result.publication, "manual");
+    assert.equal(preparedAction.result.scheduleAction, "created");
+    assert.ok(preparedAction.result.generatedAssignments > 0);
+    assert.equal(preparedAction.result.unfilledPositions, 0);
+    const scheduleRows = await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId).get();
+    assert.equal(scheduleRows.size, 1);
+    const schedule = scheduleRows.docs[0].data();
+    assert.equal(schedule.published, false);
+    assert.equal(schedule.occurrences.length, 4);
+    assert.equal(Object.values(schedule.assignments).flatMap((row) => Object.values(row)).length, 4);
+    assert.equal(providerCalls.length, 0, "execute mode must not dispatch the leader email");
+    assert.equal(preparedRuns.reduce((sum, result) => sum + result.summary.claimed, 0), 1,
+      "concurrent processors must claim the preparation action only once");
+
+    currentTime = new Date("2026-11-27T15:01:00.000Z");
+    await run("live");
+    const notificationActionId = actionIdFor("draft_ready_notification");
+    const notificationRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(notificationActionId);
+    const failedNotification = (await notificationRef.get()).data();
+    assert.equal(failedNotification.state, "retryable_failure");
+    assert.equal(failedNotification.result.acceptedCount, 0);
+    assert.equal(providerCalls.length, 1);
+    assert.equal((await prepRef.get()).data().attemptCount, preparedAction.attemptCount,
+      "a notification failure must not rerun Auto-fill");
+
+    currentTime = new Date(Date.parse(failedNotification.nextAttemptAt) + 1000);
+    await run("live");
+    const notification = (await notificationRef.get()).data();
+    assert.equal(notification.state, "completed");
+    assert.equal(notification.result.acceptedCount, 1);
+    assert.equal(providerCalls.length, 2);
+    assert.match(providerCalls[0].subject, /December 2026 Media Team schedule is ready for review/);
+    assert.match(providerCalls[1].textBody, /Assignments filled: 4 of 4/);
+    assert.match(providerCalls[1].textBody, /publish when it is ready/i);
+    assert.match(providerCalls[1].textBody, /scheduleId=/);
+    const intents = await db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", churchId).where("intentType", "==", "draft_ready_notification").get();
+    assert.equal(intents.size, 1);
+    assert.equal(intents.docs[0].data().status, "sent");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).doc(schedule.scheduleId).get()).data().published, false);
+
+    const attemptsBeforeRepeat = (await prepRef.get()).data().attemptCount;
+    await run("live");
+    assert.equal(providerCalls.length, 2, "accepted notification must not be sent again");
+    assert.equal((await prepRef.get()).data().attemptCount, attemptsBeforeRepeat, "notification retry must not rerun Auto-fill");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId).get()).size, 1);
+
+    currentTime = new Date("2026-12-25T15:00:00.000Z");
+    const januaryPeriod = buildTeamSchedulePeriod({
+      services: [service], positions: [{ positionId, churchId, teamId, name: "Camera", archivedAt: null }],
+      teamId, schedules: [], startDate: "2027-01-01", endDate: "2027-01-31", timeZone: "UTC",
+    });
+    const existingScheduleId = `manually-started-january-draft-${suffix}`;
+    const existingScheduleAssignments = {
+      [januaryPeriod.occurrences[0].occurrenceId]: {
+        [makeSlotKey(positionId, 0)]: { primaryMemberId: volunteerId, shadows: [] },
+      },
+    };
+    await db.collection(COLLECTIONS.teamSchedules).doc(existingScheduleId).set({
+      scheduleId: existingScheduleId, churchId, teamId, name: "January Draft", source: "manual",
+      startDate: "2027-01-01", endDate: "2027-01-31", serviceIds: januaryPeriod.serviceIds,
+      occurrences: januaryPeriod.occurrences.map((occurrence) => ({
+        ...occurrence,
+        positionRequirements: januaryPeriod.requirementsByOccurrence.get(occurrence.occurrenceId) || [],
+      })),
+      assignments: existingScheduleAssignments, guests: [], microphoneAssignments: {}, iemAssignments: {},
+      additionalPositionSlots: {}, published: false, archivedAt: null,
+    });
+    await Promise.all([run("execute", "2027-01"), run("execute", "2027-01")]);
+    const januaryCycle = (await db.collection(COLLECTIONS.teamSchedulingCycles)
+      .where("churchId", "==", churchId).where("periodId", "==", "2027-01").get()).docs[0]?.data();
+    assert.ok(januaryCycle, "the next cycle must be discoverable after the preparation date");
+    const januaryActions = await db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("cycleId", "==", januaryCycle.cycleId).get();
+    const januaryPreparation = januaryActions.docs.map((doc) => doc.data())
+      .find((action) => action.actionType === "prepare_schedule_draft");
+    assert.equal(januaryPreparation?.state, "completed");
+    assert.equal(januaryPreparation.result.scheduleAction, "reused");
+    assert.equal(januaryPreparation.result.preservedAssignments, 1);
+    assert.equal(januaryPreparation.result.generatedAssignments, januaryPeriod.occurrences.length - 1);
+    const savedJanuary = (await db.collection(COLLECTIONS.teamSchedules).doc(existingScheduleId).get()).data();
+    assert.deepEqual(savedJanuary.assignments[januaryPeriod.occurrences[0].occurrenceId][makeSlotKey(positionId, 0)],
+      { primaryMemberId: volunteerId, shadows: [] }, "pre-existing manual assignments must be preserved");
+    assert.equal(savedJanuary.published, false);
+    assert.equal(Object.values(savedJanuary.assignments).flatMap((row) => Object.values(row)).length,
+      januaryPeriod.occurrences.length);
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId).get()).size, 2,
+      "preparation must reuse the partial draft instead of creating a sibling schedule");
+    assert.equal(providerCalls.length, 2, "execute-only preparation must remain independent of email delivery");
+  } finally {
+    setSendEmailForServerTests(null);
+    await db.collection(COLLECTIONS.users).doc(leaderUid).delete();
     await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
   }
 });

@@ -1,3 +1,4 @@
+import { scheduleAssignmentIssue } from "./scheduleRoster";
 import {
   Fragment,
   startTransition,
@@ -11,7 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CalendarDays,
   Clipboard,
@@ -211,7 +212,6 @@ import {
 } from "../teamsUtils";
 import { buildScheduleReturnTo } from "../teamsReturnNavigation";
 import {
-  isMemberAvailableOnDate,
   servingFrequencyTargetReached,
 } from "../memberPreferences";
 import {
@@ -493,6 +493,7 @@ const ScheduleTab = ({
   const context = useContext(GlobalInfoContext);
   const { showToast, removeToast } = useToast();
   const churchId = context?.churchId || "";
+  const [searchParams] = useSearchParams();
   const isChurchAdmin = context?.role === "admin";
   const churchName = context?.churchName || "";
   const activeTeams = useMemo(() => data.teams.filter(isActive), [data.teams]);
@@ -571,6 +572,27 @@ const ScheduleTab = ({
     scheduleId: string;
   } | null>(null);
   const periodSelectionScope = `${workspaceTeamId}:${periodPreset}:${periodRange.start}:${periodRange.end}`;
+  const requestedScheduleId = searchParams.get("scheduleId") || "";
+  const requestedSchedule = requestedScheduleId
+    ? schedules.find((schedule) => schedule.scheduleId === requestedScheduleId) || null
+    : null;
+  const handledRequestedScheduleIdRef = useRef("");
+  useEffect(() => {
+    if (!requestedSchedule || handledRequestedScheduleIdRef.current === requestedScheduleId) return;
+    if (requestedSchedule.teamId !== workspaceTeamId) {
+      updateScheduleTeamFilter(requestedSchedule.teamId);
+      return;
+    }
+    handledRequestedScheduleIdRef.current = requestedScheduleId;
+    markExplicitPeriodSelection();
+    setPeriodScheduleSelection(null);
+    setViewingSavedSchedule(true);
+    if (requestedSchedule.startDate && requestedSchedule.endDate) {
+      setPeriodSelection("custom", { start: requestedSchedule.startDate, end: requestedSchedule.endDate });
+    }
+    setSelectedScheduleId(requestedScheduleId, true);
+  }, [markExplicitPeriodSelection, requestedSchedule, requestedScheduleId, setPeriodSelection,
+    setSelectedScheduleId, updateScheduleTeamFilter, workspaceTeamId]);
   const canEdit = viewingSavedSchedule
     ? canEditSelectedSchedule
     : Boolean(
@@ -2879,24 +2901,7 @@ const ScheduleTab = ({
     ) => {
       const member = data.members.find((item) => item.memberId === memberId);
       const occurrence = scheduleOccurrences.find((item) => item.occurrenceId === occurrenceId);
-      if (!member || !occurrence || !selectedTeam) return "Not available";
-      if (member.archivedAt) return "Member archived";
-      if (!selectedTeam.memberIds.includes(memberId)) return "Not on this team";
-      // Being already assigned in this service is the dominant, most actionable
-      // reason — it applies even to eligible members and tells the admin the
-      // person is taken (vs. simply not eligible). Surface it before the
-      // eligibility/blockout checks so those don't mask it.
-      if (assignmentKind !== "shadow" && !(member.positionIds || []).includes(positionId)) {
-        return "Not eligible for this position";
-      }
-      if (serviceDateBlockedOut(member, getOccurrenceDate(occurrence, serviceTimeZone))) return "Blocked out";
-      if (!isMemberAvailableOnDate(member, getOccurrenceDate(occurrence, serviceTimeZone))) {
-        return "Unavailable this week of the month";
-      }
-      // Intake service availability is intentionally not a hard block; it is
-      // surfaced as a soft warning. Blockouts and recurring availability need
-      // an explicit confirmation before a manual assignment can continue.
-      return "";
+      return scheduleAssignmentIssue(member, occurrence, selectedTeam, positionId, serviceTimeZone, assignmentKind);
     },
     [data.members, scheduleOccurrences, selectedTeam, serviceTimeZone],
   );

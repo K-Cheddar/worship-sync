@@ -1,7 +1,9 @@
+import { canAuthorizeHistoricalEmail } from "../../../../../shared/schedulingAutomationPolicy";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
 import Modal from "../../../components/Modal/Modal";
 import Select from "../../../components/Select/Select";
+import { Link } from "react-router-dom";
 import {
   getSchedulingCycle,
   getSchedulingAutomation,
@@ -10,6 +12,8 @@ import {
   saveTeamSchedulingOverride,
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
+  setAutomaticDraftPreparation,
+  authorizeSchedulingDraftPreparation,
   authorizeSchedulingEmailCatchUp,
   type SchedulingAutomationResponse,
 } from "../../../api/auth";
@@ -20,6 +24,7 @@ import type {
 } from "../../../api/authTypes";
 
 type OverrideMode = "inherit" | "customize" | "disabled";
+type DraftPreparationMode = "inherit" | "disabled";
 type SettingsScope = "church" | "team";
 type PlannedCycle = {
   cycle: SchedulingCycleRecord;
@@ -34,6 +39,7 @@ const actionTitles: Record<string, string> = {
   leader_summary: "Send leaders a response summary",
   availability_response_deadline: "Availability response deadline",
   prepare_schedule_draft: "Prepare the schedule draft",
+  draft_ready_notification: "Notify leaders the draft is ready",
   manual_review_and_publish: "Review and publish",
 };
 
@@ -167,10 +173,11 @@ const SettingsFields = ({
   </div>
 );
 
-const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, catchUpActionId = "" }: {
+const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePreparation, catchUpActionId = "" }: {
   plan: PlannedCycle;
   serviceTimeZone: string | null;
   onAuthorizeCatchUp?: (action: SchedulingCycleAction) => void;
+  onAuthorizePreparation?: (action: SchedulingCycleAction) => void;
   catchUpActionId?: string;
 }) => (
   <ol aria-label="Scheduling timeline" className="space-y-2">
@@ -189,7 +196,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, catchUpActionId =
           ) : (
             <p className="text-sm text-gray-300">Leader decision; publication is never automatic.</p>
           )}
-          {["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType) && action.result ? (() => {
+          {["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(action.actionType) && action.result ? (() => {
             const result = action.result || {};
             const accepted = Number(result.acceptedCount || 0);
             const eligible = Number(result.emailEligibleCount || 0);
@@ -212,9 +219,9 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, catchUpActionId =
             if (details.length) return <p className="mt-1 text-xs text-gray-400">{details.join(", ")}</p>;
             return action.lastError ? <p className="mt-1 text-xs text-amber-200">{action.lastError}</p> : null;
           })() : null}
-          {action.requiresCatchUpAuthorization ? (
+          {action.requiresCatchUpAuthorization && canAuthorizeHistoricalEmail(action) ? (
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <p className="text-xs text-amber-200">This open notification predates email activation and needs one-time administrator authorization.</p>
+              <p className="text-xs text-amber-200">This notification predates email activation and needs one-time administrator authorization.</p>
               {onAuthorizeCatchUp ? (
                 <Button variant="tertiary" isLoading={catchUpActionId === action.actionId}
                   disabled={Boolean(catchUpActionId)} onClick={() => onAuthorizeCatchUp(action)}>
@@ -223,19 +230,44 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, catchUpActionId =
               ) : null}
             </div>
           ) : null}
+          {action.actionType === "prepare_schedule_draft" && action.requiresPreparationAuthorization ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <p className="text-xs text-amber-200">This cycle predates the current preparation setting or has already started. An administrator must authorize this cycle once.</p>
+              {onAuthorizePreparation ? (
+                <Button variant="tertiary" isLoading={catchUpActionId === action.actionId}
+                  disabled={Boolean(catchUpActionId)} onClick={() => onAuthorizePreparation(action)}>
+                  Authorize preparation
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {action.actionType === "prepare_schedule_draft" && action.result ? (() => {
+            const result = action.result || {};
+            const scheduleId = String(action.relatedScheduleId || result.scheduleId || "");
+            return <div className="mt-1 text-xs text-gray-400">
+              <p>{Number(result.serviceOccurrencesConsidered || 0)} service occurrences · {Number(result.filledPositions || 0)} of {Number(result.requiredPositions || 0)} positions filled · {Number(result.unfilledPositions || 0)} remaining</p>
+              {Number(result.preservedAssignments || 0) ? <p>{Number(result.preservedAssignments)} existing assignments preserved</p> : null}
+              {scheduleId ? <Link className="mt-1 inline-block font-medium text-cyan-300 underline"
+                to={`/teams-and-services/schedules?teamId=${encodeURIComponent(action.teamId)}&scheduleId=${encodeURIComponent(scheduleId)}`}>
+                Review {periodName(action.periodId).toLowerCase()} draft
+              </Link> : null}
+            </div>;
+          })() : null}
         </div>
         <span className="shrink-0 rounded-full bg-gray-800 px-2 py-1 text-xs text-gray-300">
-          {action.requiresCatchUpAuthorization ? "Waiting for authorization" : action.state === "manual" ? "Manual" : action.state === "completed"
-            ? ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)
+          {action.requiresPreparationAuthorization || (action.requiresCatchUpAuthorization && canAuthorizeHistoricalEmail(action)) ? "Waiting for authorization" : action.state === "manual" ? "Manual" : action.state === "completed"
+            ? ["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(action.actionType)
               ? Number(action.result?.uncertainCount || 0) > 0 ? "Needs review"
                 : Number(action.result?.failedCount || 0) > 0 ? "Completed with failures"
                   : Number(action.result?.acceptedCount || 0) > 0 ? "Accepted by provider" : "Completed"
-              : "Completed"
+              : action.actionType === "prepare_schedule_draft"
+                ? Number(action.result?.unfilledPositions || 0) > 0 ? "Draft ready · review" : "Draft ready"
+                : "Completed"
             : action.state === "skipped" ? "Skipped"
               : action.state === "review_required" ? "Needs attention"
                 : action.state === "retryable_failure" ? "Retry pending"
                   : action.state === "claimed" ? "In progress"
-                    : ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)
+                    : ["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(action.actionType)
                       ? action.enabled ? "Pending delivery" : "Waiting"
                       : action.state === "planned" ? "Upcoming"
                         : !action.enabled ? "Waiting" : "Upcoming"}
@@ -268,6 +300,7 @@ export const SchedulingAutomationPanel = ({
   const [dataOwnerKey, setDataOwnerKey] = useState("");
   const [defaultsDraft, setDefaultsDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [overrideMode, setOverrideMode] = useState<OverrideMode>("inherit");
+  const [draftPreparationMode, setDraftPreparationMode] = useState<DraftPreparationMode>("inherit");
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -275,6 +308,7 @@ export const SchedulingAutomationPanel = ({
   const [saving, setSaving] = useState(false);
   const [activationSaving, setActivationSaving] = useState(false);
   const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
+  const [draftPreparationSaving, setDraftPreparationSaving] = useState(false);
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -302,6 +336,7 @@ export const SchedulingAutomationPanel = ({
       if (result.defaults.settings) setDefaultsDraft(cloneSettings(result.defaults.settings));
       const mode = result.override?.mode || "inherit";
       setOverrideMode(mode);
+      setDraftPreparationMode(result.override?.automaticDraftPreparationMode || "inherit");
       setOverrideDraft(cloneSettings(result.override?.settings || result.defaults.settings!));
     } catch (error) {
       if (requestId === settingsRequestRef.current && ownerKeyRef.current === requestedOwner) {
@@ -318,6 +353,7 @@ export const SchedulingAutomationPanel = ({
     setDefaultsDraft(null);
     setOverrideDraft(null);
     setOverrideMode("inherit");
+    setDraftPreparationMode("inherit");
     setSnapshot(null);
     setSavedActions([]);
     setPreview(null);
@@ -371,10 +407,11 @@ export const SchedulingAutomationPanel = ({
     const defaultsDirty = canManageDefaults && defaultsDraft &&
       JSON.stringify(defaultsDraft) !== JSON.stringify(currentData.defaults.settings);
     const originalMode = currentData.override?.mode || "inherit";
-    const overrideDirty = overrideMode !== originalMode || (overrideMode === "customize" &&
+    const originalDraftPreparationMode = currentData.override?.automaticDraftPreparationMode || "inherit";
+    const overrideDirty = overrideMode !== originalMode || draftPreparationMode !== originalDraftPreparationMode || (overrideMode === "customize" &&
       JSON.stringify(overrideDraft) !== JSON.stringify(currentData.override?.settings));
     return Boolean((scope === "church" && defaultsDirty) || (scope === "team" && overrideDirty));
-  }, [canManageDefaults, currentData, defaultsDraft, overrideDraft, overrideMode, scope]);
+  }, [canManageDefaults, currentData, defaultsDraft, draftPreparationMode, overrideDraft, overrideMode, scope]);
 
   useEffect(() => {
     if (!isOpen || !currentData || !effectiveForDraft) return undefined;
@@ -415,7 +452,7 @@ export const SchedulingAutomationPanel = ({
     : null, [savedActions, snapshot]);
 
   const authorizeCatchUp = async (action: SchedulingCycleAction) => {
-    if (!canManageDefaults || action.requiresCatchUpAuthorization !== true) return;
+    if (!canManageDefaults || action.requiresCatchUpAuthorization !== true || !canAuthorizeHistoricalEmail(action)) return;
     const requestedOwner = ownerKey;
     const label = actionTitles[action.actionType] || "availability notification";
     if (!window.confirm(`Authorize one catch-up email for “${label}”? It will be sent only if the form, recipient, and current settings still pass their checks.`)) return;
@@ -438,6 +475,30 @@ export const SchedulingAutomationPanel = ({
     }
   };
 
+  const authorizePreparation = async (action: SchedulingCycleAction) => {
+    if (!canManageDefaults || action.actionType !== "prepare_schedule_draft" ||
+        action.requiresPreparationAuthorization !== true) return;
+    const requestedOwner = ownerKey;
+    if (!window.confirm(`Authorize preparation for the ${periodName(action.periodId)} ${teamName || "team"} schedule? This may create or update a draft. It will not publish the schedule or send email.`)) return;
+    const requestId = ++cycleRequestRef.current;
+    setCatchUpActionId(action.actionId);
+    setSaveError("");
+    try {
+      await authorizeSchedulingDraftPreparation(churchId, teamId, action.actionId);
+      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      const result = await getSchedulingCycle(churchId, teamId, periodId);
+      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      setSnapshot(result.savedCycle || null);
+      setSavedActions(result.savedActions || []);
+    } catch (error) {
+      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not authorize this schedule preparation.");
+      }
+    } finally {
+      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) setCatchUpActionId("");
+    }
+  };
+
   const save = async () => {
     if (!currentData) return;
     const requestedOwner = ownerKey;
@@ -454,6 +515,7 @@ export const SchedulingAutomationPanel = ({
         await saveTeamSchedulingOverride(churchId, teamId, {
           mode: overrideMode,
           settings: overrideMode === "customize" ? overrideDraft : null,
+          automaticDraftPreparationMode: draftPreparationMode,
           revision: currentData.override?.revision || 0,
         });
       }
@@ -562,6 +624,34 @@ export const SchedulingAutomationPanel = ({
     }
   };
 
+  const changeDraftPreparation = async () => {
+    if (!currentData || !canManageDefaults) return;
+    const enabled = currentData.defaults.automaticDraftPreparationEnabled !== true;
+    if (enabled && !window.confirm(
+      `Enable automatic draft preparation for future ${teamName || "team"} schedules? Existing assignments stay in place, and leaders still review and publish. Continue?`,
+    )) return;
+    const requestedOwner = ownerKey;
+    setDraftPreparationSaving(true);
+    setSaveError("");
+    try {
+      const result = await setAutomaticDraftPreparation(churchId, {
+        enabled,
+        revision: currentData.defaults.revision,
+      });
+      if (ownerKeyRef.current === requestedOwner) {
+        setData((previous) => previous && dataOwnerKey === requestedOwner
+          ? { ...previous, defaults: result.defaults }
+          : previous);
+      }
+    } catch (error) {
+      if (ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not update automatic draft preparation.");
+      }
+    } finally {
+      setDraftPreparationSaving(false);
+    }
+  };
+
   const isInherit = overrideMode === "inherit";
   const isTeamSettingsEditable = scope === "team" && overrideMode === "customize" && canManageTeam;
   const canEditCurrentSettings = scope === "church" ? canManageDefaults : isTeamSettingsEditable;
@@ -629,6 +719,19 @@ export const SchedulingAutomationPanel = ({
                   />
                 </div>
               ) : null}
+              {scope === "team" && canManageTeam ? (
+                <div className="w-full sm:max-w-sm">
+                  <Select
+                    label="Automatic draft preparation"
+                    value={draftPreparationMode}
+                    onChange={(value) => setDraftPreparationMode(value as DraftPreparationMode)}
+                    options={[
+                      { label: "Inherit church setting", value: "inherit" },
+                      { label: "Disable for this team", value: "disabled" },
+                    ]}
+                  />
+                </div>
+              ) : null}
             </div>
 
             {scope === "church" && canManageDefaults ? (
@@ -650,6 +753,27 @@ export const SchedulingAutomationPanel = ({
                     disabled={saving || activationSaving}
                   >
                     {currentData.defaults.availabilityAutomationEnabled ? "Disable automation" : "Enable automation"}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {scope === "church" && canManageDefaults ? (
+              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h3 className="font-semibold text-gray-100">Automatic draft preparation</h3>
+                    <p className="mt-1 text-sm text-gray-300">
+                      {currentData.defaults.automaticDraftPreparationEnabled
+                        ? "Enabled for future eligible cycles. Existing assignments stay in place; publication remains manual."
+                        : "Disabled. Availability collection and manual Auto-fill continue independently."}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-400">Uses the preparation date above and church timezone. Email delivery is separate.</p>
+                  </div>
+                  <Button variant={currentData.defaults.automaticDraftPreparationEnabled ? "tertiary" : "primary"}
+                    onClick={() => void changeDraftPreparation()} isLoading={draftPreparationSaving}
+                    disabled={saving || activationSaving || draftPreparationSaving || !currentData.defaults.availabilityAutomationEnabled}>
+                    {currentData.defaults.automaticDraftPreparationEnabled ? "Disable draft preparation" : "Enable draft preparation"}
                   </Button>
                 </div>
               </div>
@@ -751,6 +875,7 @@ export const SchedulingAutomationPanel = ({
               </div>
               {savedView ? <Timeline plan={savedView} serviceTimeZone={serviceTimeZone}
                 onAuthorizeCatchUp={canManageDefaults ? (action) => void authorizeCatchUp(action) : undefined}
+                onAuthorizePreparation={canManageDefaults ? (action) => void authorizePreparation(action) : undefined}
                 catchUpActionId={catchUpActionId} /> : preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
                 <p role="status" className="text-sm text-gray-400">{cycleLoading ? "Loading saved cycle…" : "Calculating timeline…"}</p>
               )}

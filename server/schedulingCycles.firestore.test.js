@@ -104,7 +104,10 @@ test("Firestore atomically revisions scheduling settings and creates one durable
     const savedActions = await db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).get();
     assert.equal(savedCycles.size, 1);
-    assert.equal(savedActions.size, 6);
+    assert.deepEqual(savedActions.docs.map((doc) => doc.data().actionType).sort(), [
+      "availability_email_delivery", "availability_follow_up", "availability_request", "availability_response_deadline",
+      "draft_ready_notification", "leader_summary", "manual_review_and_publish", "prepare_schedule_draft",
+    ]);
     const cycle = savedCycles.docs[0].data();
     assert.equal(cycle.configurationRevision, "church:1");
     assert.equal(cycle.automationEnabled, false);

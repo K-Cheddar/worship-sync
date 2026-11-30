@@ -410,6 +410,10 @@ export type SchedulingSettingsRecord = {
   availabilityEmailDeliveryActivatedAt?: string | null;
   availabilityEmailDeliveryDisabledAt?: string | null;
   availabilitySmsDeliveryEnabled?: boolean;
+  automaticDraftPreparationEnabled?: boolean;
+  automaticDraftPreparationActivatedAt?: string | null;
+  automaticDraftPreparationDisabledAt?: string | null;
+  automaticDraftPreparationMode?: "inherit" | "disabled";
   notificationDeliveryEnabled?: boolean;
   revision: number;
   createdAt?: string | null;
@@ -452,6 +456,13 @@ export type SchedulingCycleAction = {
   lastAttemptAt: string | null;
   nextAttemptAt?: string | null;
   requiresCatchUpAuthorization?: boolean;
+  requiresPreparationAuthorization?: boolean;
+  preparationAuthorization?: {
+    kind: "manual";
+    authorizedAt: string;
+    authorizedBy: string;
+    activationBoundaryAt: string | null;
+  };
   deliveryAuthorization?: {
     kind: "automatic" | "catch_up";
     authorizedAt: string;
@@ -481,6 +492,8 @@ export type SchedulingCycleRecord = {
   lifecycleState: "planned" | "active" | "complete" | "cancelled";
   automationEnabled: boolean;
   availabilityFormCreationEnabled?: boolean;
+  automaticDraftPreparationEnabled?: boolean;
+  automaticDraftPreparationActivationBoundaryAt?: string | null;
   activationBoundaryAt?: string | null;
   publicationPolicy: "manual";
   availabilityFormIds: string[];

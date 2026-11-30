@@ -62,6 +62,10 @@ import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailab
 import { resolveEffectiveSchedulingSettings, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
+import { scheduleAssignmentIssue } from "../client/src/pages/Teams/schedule/scheduleRoster.ts";
+import { hasUnavailableAvailabilityAnswer } from "../client/src/pages/Teams/schedule/serviceAvailability.ts";
+import { createSchedulingDraftPreparationOperation, schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
+import { createSchedulingDraftReadyNotificationOperation } from "./schedulingDraftReadyNotification.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
   ASSIGNMENT_TOKEN_TTL_MS,
@@ -310,6 +314,7 @@ export const createTeamsAuthHandlers = ({
   renderAvailabilityRequestEmail,
   renderAvailabilityReminderEmail,
   renderAvailabilitySummaryEmail,
+  renderDraftReadyNotificationEmail,
   renderServicePlanShareEmail,
   sendRosterMemberInvite,
   linkVolunteerRosterMember,
@@ -1734,6 +1739,47 @@ export const createTeamsAuthHandlers = ({
       }
     }
   };
+  const assertAutomatedDraftPreparationFence = async ({ transaction, db, fence }) => {
+    if (!fence) return null;
+    const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(fence.actionId);
+    const cycleRef = db.collection(COLLECTIONS.teamSchedulingCycles).doc(fence.cycleId);
+    const defaultsRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+      .doc(schedulingSettingsIdFor({ churchId: fence.churchId }));
+    const overrideRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+      .doc(schedulingSettingsIdFor({ churchId: fence.churchId, teamId: fence.teamId }));
+    const teamRef = db.collection(COLLECTIONS.teams).doc(fence.teamId);
+    const [actionSnapshot, cycleSnapshot, defaultsSnapshot, overrideSnapshot, teamSnapshot] = await Promise.all([
+      transaction.get(actionRef), transaction.get(cycleRef), transaction.get(defaultsRef),
+      transaction.get(overrideRef), transaction.get(teamRef),
+    ]);
+    const action = actionSnapshot.exists ? actionSnapshot.data() : null;
+    const cycle = cycleSnapshot.exists ? cycleSnapshot.data() : null;
+    const defaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
+    const override = overrideSnapshot.exists ? overrideSnapshot.data() : null;
+    const team = teamSnapshot.exists ? teamSnapshot.data() : null;
+    const leaseExpiresAt = Date.parse(action?.claimExpiresAt || "");
+    const fenceNow = typeof fence.now === "function" ? fence.now().getTime() : Date.now();
+    if (!action || action.state !== "claimed" || action.claimToken !== fence.claimToken ||
+        !Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= fenceNow) {
+      const error = httpError(409, "The preparation claim changed before the schedule could be saved.");
+      error.staleClaim = true;
+      throw error;
+    }
+    if (!team || team.churchId !== fence.churchId || team.archivedAt ||
+        !defaults?.availabilityAutomationEnabled || defaults.automaticDraftPreparationEnabled !== true ||
+        defaults.automaticDraftPreparationActivatedAt !== fence.activationBoundaryAt ||
+        (override?.automaticDraftPreparationMode || "inherit") === "disabled" ||
+        override?.mode === "disabled" || !cycle || cycle.churchId !== fence.churchId ||
+        cycle.teamId !== fence.teamId || cycle.automationEnabled !== true ||
+        cycle.automaticDraftPreparationEnabled !== true ||
+        cycle.automaticDraftPreparationActivationBoundaryAt !== fence.activationBoundaryAt) {
+      const error = httpError(409, "Draft preparation settings or team eligibility changed before the schedule could be saved.");
+      error.retryable = true;
+      error.code = "ABORTED";
+      throw error;
+    }
+    return { actionRef, cycleRef, cycle, team };
+  };
   const persistTeamScheduleWithOccurrenceOwnership = async ({
     churchId,
     scheduleId = `teamSchedule_${crypto.randomUUID()}`,
@@ -1741,6 +1787,8 @@ export const createTeamsAuthHandlers = ({
     adminUserId,
     timeZone,
     existingSchedule = null,
+    automationFence = null,
+    requireUnpublished = false,
   }) => {
     const db = requireFirestore();
     const buildSchedule = (current) => {
@@ -1772,9 +1820,16 @@ export const createTeamsAuthHandlers = ({
 
     if (db) {
       return db.runTransaction(async (transaction) => {
+        const fenceState = automationFence
+          ? await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence })
+          : null;
         const allSnapshot = await transaction.get(
-          db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId),
+          db.collection(COLLECTIONS.teamSchedules)
+            .where("churchId", "==", churchId)
+            .where("teamId", "==", payload.teamId)
+            .limit(501),
         );
+        if (allSnapshot.size > 500) throw httpError(409, "The team schedule ownership scope exceeded its safe review limit.");
         const allSchedules = allSnapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
         const ref = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
         const snapshot = await transaction.get(ref);
@@ -1784,6 +1839,9 @@ export const createTeamsAuthHandlers = ({
           throw httpError(409, "This schedule changed while you were editing it. Refresh before saving again.");
         }
         if (!existingSchedule && current) throw httpError(409, "This schedule already exists. Refresh before continuing.");
+        if (requireUnpublished && current && current.published !== false) {
+          throw httpError(409, "This schedule is published or has unknown publication state; it was left unchanged.");
+        }
         if (current && hasOccurrenceIdentityAmbiguity(current.occurrences || [], payload.occurrences || [], timeZone)) {
           throw httpError(409, "The schedule's service identities changed in a way that cannot be reconciled safely. Its data was preserved.");
         }
@@ -1813,6 +1871,10 @@ export const createTeamsAuthHandlers = ({
           db,
         });
         transaction.set(ref, next, { merge: false });
+        if (fenceState) {
+          const scheduleIds = [...new Set([...(fenceState.cycle.scheduleIds || []), scheduleId])];
+          transaction.set(fenceState.cycleRef, { scheduleIds, updatedAt: nowIso() }, { merge: true });
+        }
         return next;
       });
     }
@@ -12083,9 +12145,11 @@ export const createTeamsAuthHandlers = ({
     adminUserId,
     operationId,
     operationFingerprint,
+    automationFence = null,
   }) => {
     const MAX_SCHEDULE_ASSIGNMENT_BATCH_RECEIPTS = 100;
     const db = requireFirestore();
+    if (automationFence && !db) throw httpError(503, "Durable automatic schedule preparation is unavailable.");
     const receiptFor = (schedule, ledger) => {
       if (!operationId) return null;
       const receipt = (Array.isArray(ledger?.operations) ? ledger.operations : [])
@@ -12136,7 +12200,22 @@ export const createTeamsAuthHandlers = ({
         ].slice(-MAX_SCHEDULE_ASSIGNMENT_BATCH_RECEIPTS),
       };
     };
-    const applyBatch = async (schedule, team, candidateSchedules) => {
+    const applyBatch = async (schedule, team, candidateSchedules, transaction = null) => {
+      if (automationFence) {
+        if (!transaction || schedule.published !== false || schedule.archivedAt) {
+          const error = httpError(409, "This draft is no longer unpublished and active; automatic assignments were not applied.");
+          error.reviewRequired = true;
+          throw error;
+        }
+        await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence });
+        if (automationFence.scheduleShapeSignature &&
+            schedulePreparationShapeSignature(schedule) !== automationFence.scheduleShapeSignature) {
+          const error = httpError(409, "The draft's service occurrences or staffing requirements changed during preparation.");
+          error.retryable = true;
+          error.code = "ABORTED";
+          throw error;
+        }
+      }
       const assignments = JSON.parse(JSON.stringify(schedule.assignments || {}));
       const accepted = [];
       const skipped = [];
@@ -12144,6 +12223,8 @@ export const createTeamsAuthHandlers = ({
       const targetOccurrenceIds = [...new Set(changes.map((change) => change.serviceId))];
       const introducedMemberIds = new Set();
       const targetMemberIdsByOccurrence = {};
+      const freshMembers = new Map();
+      const freshPositions = new Map();
 
       for (const change of changes) {
         const occurrence = getScheduleOccurrencesForConflict(schedule).find(
@@ -12156,7 +12237,20 @@ export const createTeamsAuthHandlers = ({
           occurrenceId: change.serviceId,
           positionSlotKey: change.positionSlotKey,
         });
-        const position = await assertTeamEntityInChurch("position", slot.slot.positionId, churchId, { label: "Position" });
+        let position = await assertTeamEntityInChurch("position", slot.slot.positionId, churchId, { label: "Position" });
+        if (automationFence) {
+          if (!freshPositions.has(slot.slot.positionId)) {
+            const positionSnapshot = await transaction.get(db.collection(COLLECTIONS.teamPositions).doc(slot.slot.positionId));
+            freshPositions.set(slot.slot.positionId, readTransactionTeamEntity(positionSnapshot, "positionId", "Position"));
+          }
+          position = freshPositions.get(slot.slot.positionId);
+          if (position.churchId !== churchId || position.teamId !== team.teamId || position.archivedAt) {
+            const error = httpError(409, "Position eligibility changed during automatic preparation.");
+            error.retryable = true;
+            error.code = "ABORTED";
+            throw error;
+          }
+        }
         if (position.teamId !== team.teamId) throw httpError(400, "That position is not part of this team.");
 
         const row = { ...(assignments[change.serviceId] || {}) };
@@ -12190,7 +12284,24 @@ export const createTeamsAuthHandlers = ({
         const serviceDate = String(change.serviceDate || occurrence.serviceDate || occurrence.startsAt || "").slice(0, 10);
         const normalized = normalizeScheduleAssignmentCell(desired);
         for (const memberId of desiredMemberIds) {
-          const member = await assertTeamEntityInChurch("member", memberId, churchId, { label: "Member" });
+          let member;
+          if (automationFence) {
+            if (!freshMembers.has(memberId)) {
+              const memberSnapshot = await transaction.get(db.collection(COLLECTIONS.teamRosterMembers).doc(memberId));
+              freshMembers.set(memberId, readTransactionTeamEntity(memberSnapshot, "memberId", "Member"));
+            }
+            member = freshMembers.get(memberId);
+            if (member.churchId !== churchId) throw httpError(404, "Member not found.");
+            const issue = scheduleAssignmentIssue(member, occurrence, team, slot.slot.positionId, automationFence.serviceTimeZone);
+            if (issue || hasUnavailableAvailabilityAnswer(member, occurrence, automationFence.serviceTimeZone)) {
+              const error = httpError(409, issue || "The volunteer marked this service unavailable during automatic preparation.");
+              error.retryable = true;
+              error.code = "ABORTED";
+              throw error;
+            }
+          } else {
+            member = await assertTeamEntityInChurch("member", memberId, churchId, { label: "Member" });
+          }
           if (!(team.memberIds || []).includes(memberId)) throw httpError(400, "That member is not part of this team.");
           if (normalized.primaryMemberId === memberId && !(member.positionIds || []).includes(slot.slot.positionId)) {
             throw httpError(400, "That member cannot serve in this position.");
@@ -12297,14 +12408,14 @@ export const createTeamsAuthHandlers = ({
         schedule,
         occurrenceIds: [...new Set(changes.map((change) => change.serviceId))],
       });
-      const result = await applyBatch(schedule, team, candidateSchedules);
-      const update = {
+      const result = await applyBatch(schedule, team, candidateSchedules, transaction);
+      const update = result.accepted.length ? {
         assignments: result.assignments,
         responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
         updatedAt: nowIso(),
         updatedByUid: adminUserId,
-      };
-      transaction.update(scheduleRef, update);
+      } : {};
+      if (result.accepted.length) transaction.update(scheduleRef, update);
       if (operationId) {
         transaction.set(
           receiptRef,
@@ -12312,7 +12423,8 @@ export const createTeamsAuthHandlers = ({
           { merge: false },
         );
       }
-      return { schedule: { ...schedule, ...update }, accepted: result.accepted, skipped: result.skipped };
+      return { schedule: { ...schedule, ...update }, accepted: result.accepted, skipped: result.skipped,
+        ...(result.accepted.length ? {} : { unchanged: true }) };
     });
   };
 
@@ -15026,8 +15138,42 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
+  const prepareAutomatedDraftSchedule = createSchedulingDraftPreparationOperation({
+    COLLECTIONS,
+    getDoc,
+    queryDocs,
+    readChurchServiceTimes,
+    mapWithConcurrency,
+    generatedPeriodKeyFor,
+    generatedPeriodScheduleId,
+    persistTeamScheduleWithOccurrenceOwnership,
+    updateTeamScheduleAssignmentsBatchInStore,
+  });
+
+  const automatedDraftReadyNotification = createSchedulingDraftReadyNotificationOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    listMembershipsForChurch,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    mapWithConcurrency,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderDraftReadyNotificationEmail,
+    appBaseUrl: APP_BASE_URL,
+  });
+
   return {
     createAutomatedAvailabilityRequest,
+    prepareAutomatedDraftSchedule,
+    deliverAutomatedDraftReadyNotification: (options = {}) => automatedDraftReadyNotification.deliver(options),
     deliverAutomatedAvailabilityEmails,
     previewAutomatedAvailabilityEmails,
     ...createSchedulingCycleHandlers({

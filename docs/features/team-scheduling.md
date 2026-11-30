@@ -45,6 +45,14 @@ A schedule follows **Virtual → Draft ↔ Published**.
 
 **Approval source:** Current product-owner request, 2026-11-18 (unified schedule lifecycle status banner).
 
+### Shared manual and automated Auto-fill
+
+Manual Auto-fill and automatic cycle preparation call the same pure `buildAutoFillPlan` operation. It ranks eligible roster members using the existing serving-frequency, spacing, qualification-level, desired-position and fairness rules. Explicit unavailability, Time Off, team/position ineligibility and cross-team conflicts block automatic fills. Unanswered availability stays neutral, and recurring availability remains the existing roster preference. Grouped service occurrences are produced and matched by the shared schedule-period and occurrence-identity helpers.
+
+Automatic preparation creates or reuses the ordinary `teamSchedules` draft and proposes changes only for empty required cells. It preserves existing assignments and returns actual created, reused, preserved, generated and unfilled counts. Ambiguous ownership or occurrence changes require leader review. The server applies proposals in the existing transactional assignment batch path, which checks the current claim, draft publication state, schedule shape, roster, position, availability and conflict state before writing. Manual publication remains a separate leader action, and drafts remain private from volunteers.
+
+**Implementation:** `client/src/pages/Teams/schedule/scheduleAutoFill.ts` and `server/schedulingDraftPreparation.js`. The selected team uses the existing values stored on each roster member; this phase does not add a new preference schema or migration.
+
 ### Public view-only schedule links
 
 **Approval source:** Current product-owner request, 2026-11-04.
@@ -228,6 +236,7 @@ These references locate current code, not additional product requirements.
 - Availability suggestion: client/src/pages/Teams/intakeAvailabilitySuggestion.ts
 - Service-plan occurrence lookup: client/src/pages/Services/servicePlanOccurrences.ts and client/src/utils/servicePlanKeys.ts
 - Server validation, persistence, member/public reads, and explicit sending: server/teamsAuthHandlers.js
+- Shared Auto-fill and automatic draft preparation: client/src/pages/Teams/schedule/scheduleAutoFill.ts and server/schedulingDraftPreparation.js
 - Public schedule occurrence staffing and export rendering: client/src/pages/Teams/TeamSchedulePublic.tsx and client/src/pages/Teams/schedule/scheduleRequirements.ts
 - Focused current tests: client/src/pages/Teams/schedule/, client/src/utils/teamScheduleOccurrences.test.ts, client/src/pages/Services/servicePlanOccurrences.test.ts, and server/teamsApi.test.js
 

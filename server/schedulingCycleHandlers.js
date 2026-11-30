@@ -1,6 +1,6 @@
 import { serializeAuthError } from "./authErrorResponse.js";
 import { calendarDateInTimeZone } from "../shared/teamScheduleOccurrences.ts";
-import { evaluateAvailabilityRequestTiming } from "../shared/schedulingAutomationPolicy.ts";
+import { canAuthorizeHistoricalEmail, evaluateAvailabilityRequestTiming } from "../shared/schedulingAutomationPolicy.ts";
 import {
   DEFAULT_SCHEDULING_AUTOMATION_SETTINGS,
   SchedulingCycleValidationError,
@@ -101,6 +101,9 @@ export const createSchedulingCycleHandlers = ({
       availabilityEmailDeliveryActivatedAt: null,
       availabilityEmailDeliveryDisabledAt: null,
       availabilitySmsDeliveryEnabled: false,
+      automaticDraftPreparationEnabled: false,
+      automaticDraftPreparationActivatedAt: null,
+      automaticDraftPreparationDisabledAt: null,
       notificationDeliveryEnabled: false,
       notificationDeliveryActivatedAt: null,
       notificationDeliveryDisabledAt: null,
@@ -116,6 +119,7 @@ export const createSchedulingCycleHandlers = ({
       mode: "inherit",
       revision: 0,
       settings: null,
+      automaticDraftPreparationMode: "inherit",
       createdAt: null,
       updatedAt: null,
     } : null;
@@ -282,7 +286,8 @@ export const createSchedulingCycleHandlers = ({
         id,
         churchId,
         expectedRevision,
-        buildNext: (current, revision, timestamp) => ({
+        buildNext: (current, revision, timestamp) => {
+          return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
           churchId,
@@ -299,13 +304,17 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
           availabilitySmsDeliveryEnabled: false,
+          automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
+          automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
+          automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
           notificationDeliveryEnabled: current?.notificationDeliveryEnabled === true,
           notificationDeliveryActivatedAt: current?.notificationDeliveryActivatedAt || null,
           notificationDeliveryDisabledAt: current?.notificationDeliveryDisabledAt || null,
           revision,
           updatedAt: timestamp,
           audit: { updatedBy: actorUid(actor) },
-        }),
+          });
+        },
       });
       await recordSettingsAudit({ actor, churchId, revision: saved.revision });
       return res.json({ success: true, defaults: saved });
@@ -327,6 +336,10 @@ export const createSchedulingCycleHandlers = ({
       const settings = mode === "customize"
         ? normalizeSchedulingAutomationSettings(req.body?.settings)
         : null;
+      const draftPreparationMode = req.body?.automaticDraftPreparationMode;
+      if (draftPreparationMode !== undefined && !["inherit", "disabled"].includes(draftPreparationMode)) {
+        throw httpError(400, "Choose inherited draft preparation or disable it for this team.");
+      }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = overrideId(churchId, teamId);
       const saved = await saveRevisionedSettings({
@@ -343,6 +356,7 @@ export const createSchedulingCycleHandlers = ({
           scopeType: "team_override",
           mode,
           settings,
+          automaticDraftPreparationMode: draftPreparationMode || current?.automaticDraftPreparationMode || "inherit",
           revision,
           updatedAt: timestamp,
           audit: { updatedBy: actorUid(actor) },
@@ -435,6 +449,9 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
           availabilitySmsDeliveryEnabled: false,
+          automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
+          automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
+          automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
           notificationDeliveryEnabled: current?.notificationDeliveryEnabled === true,
           notificationDeliveryActivatedAt: current?.notificationDeliveryActivatedAt || null,
           notificationDeliveryDisabledAt: current?.notificationDeliveryDisabledAt || null,
@@ -504,6 +521,9 @@ export const createSchedulingCycleHandlers = ({
               : null,
             availabilityEmailDeliveryDisabledAt: enabled ? null : timestamp,
             availabilitySmsDeliveryEnabled: false,
+            automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
+            automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
+            automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
             notificationDeliveryEnabled: current?.notificationDeliveryEnabled === true,
             notificationDeliveryActivatedAt: current?.notificationDeliveryActivatedAt || null,
             notificationDeliveryDisabledAt: current?.notificationDeliveryDisabledAt || null,
@@ -519,6 +539,65 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, defaults: saved, availabilitySmsDeliveryEnabled: false });
     } catch (error) {
       return sendError(res, error, "Could not update automatic availability email.");
+    }
+  };
+
+  const setAutomaticDraftPreparation = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const actor = await requireAdminSession(req, churchId);
+      await readChurch(churchId);
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean") throw httpError(400, "Choose whether automatic draft preparation is enabled.");
+      const expectedRevision = revisionNumber(req.body?.revision);
+      const id = defaultsId(churchId);
+      const saved = await saveRevisionedSettings({
+        collection: COLLECTIONS.teamSchedulingAutomationSettings,
+        id,
+        churchId,
+        expectedRevision,
+        buildNext: (current, revision, timestamp) => {
+          if (enabled && current?.availabilityAutomationEnabled !== true) {
+            throw httpError(409, "Enable church availability automation before enabling automatic draft preparation.");
+          }
+          return ({
+          ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
+          settingsId: id,
+          churchId,
+          teamId: null,
+          scopeType: "church_defaults",
+          settings: current?.settings || DEFAULT_SCHEDULING_AUTOMATION_SETTINGS,
+          availabilityAutomationEnabled: current?.availabilityAutomationEnabled === true,
+          availabilityFormCreationEnabled: current?.availabilityFormCreationEnabled === true,
+          availabilityFormCreationActivatedAt: current?.availabilityFormCreationActivatedAt || null,
+          availabilityFormCreationDisabledAt: current?.availabilityFormCreationDisabledAt || null,
+          availabilityAutomationActivatedAt: current?.availabilityAutomationActivatedAt || null,
+          availabilityAutomationDisabledAt: current?.availabilityAutomationDisabledAt || null,
+          availabilityEmailDeliveryEnabled: current?.availabilityEmailDeliveryEnabled === true,
+          availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
+          availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
+          availabilitySmsDeliveryEnabled: false,
+          automaticDraftPreparationEnabled: enabled,
+          automaticDraftPreparationActivatedAt: enabled
+            ? (current?.automaticDraftPreparationEnabled ? current.automaticDraftPreparationActivatedAt || timestamp : timestamp)
+            : null,
+          automaticDraftPreparationDisabledAt: enabled ? null : timestamp,
+          notificationDeliveryEnabled: current?.notificationDeliveryEnabled === true,
+          notificationDeliveryActivatedAt: current?.notificationDeliveryActivatedAt || null,
+          notificationDeliveryDisabledAt: current?.notificationDeliveryDisabledAt || null,
+          revision,
+          updatedAt: timestamp,
+          audit: { updatedBy: actorUid(actor) },
+          });
+        },
+      });
+      await recordSettingsAudit({ actor, churchId, revision: saved.revision,
+        type: enabled ? "automatic_draft_preparation_enabled" : "automatic_draft_preparation_disabled",
+        details: { automaticDraftPreparationEnabled: enabled } });
+      return res.json({ success: true, defaults: saved });
+    } catch (error) {
+      return sendError(res, error, "Could not update automatic draft preparation.");
     }
   };
 
@@ -544,10 +623,83 @@ export const createSchedulingCycleHandlers = ({
       if (!preview.exists) throw httpError(404, "Scheduling action not found.");
       const previewAction = preview.data();
       if (previewAction.churchId !== churchId || previewAction.teamId !== teamId ||
-          !["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(previewAction.actionType)) {
+          !["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(previewAction.actionType)) {
         throw httpError(404, "Scheduling action not found.");
       }
       const cycleRef = db.collection(COLLECTIONS.teamSchedulingCycles).doc(previewAction.cycleId);
+      if (previewAction.actionType === "draft_ready_notification") {
+        if (!canAuthorizeHistoricalEmail(previewAction)) {
+          throw httpError(409, "This draft notification has no supported catch-up authorization requirement.");
+        }
+        const scheduleId = String(previewAction.relatedScheduleId || "");
+        if (!scheduleId) throw httpError(409, "The prepared draft is no longer available.");
+        const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
+        const [cycleSnapshot, scheduleSnapshot, existingIntents] = await Promise.all([
+          cycleRef.get(), scheduleRef.get(),
+          db.collection(COLLECTIONS.notificationIntents).where("scheduleId", "==", scheduleId).limit(501).get(),
+        ]);
+        if (!cycleSnapshot.exists || !scheduleSnapshot.exists) throw httpError(409, "The scheduling cycle or draft is no longer available.");
+        if (existingIntents.size > 500 || existingIntents.docs.some((doc) =>
+          doc.data().churchId === churchId && doc.data().cycleId === previewAction.cycleId &&
+          doc.data().intentType === "draft_ready_notification")) {
+          throw httpError(409, "This draft notification already has delivery history and needs review before it can be sent.");
+        }
+        const cycle = cycleSnapshot.data();
+        const schedule = scheduleSnapshot.data();
+        if (schedule.churchId !== churchId || schedule.teamId !== teamId || schedule.archivedAt || schedule.published !== false ||
+            cycle.churchId !== churchId || cycle.teamId !== teamId || !cycle.automationEnabled) {
+          throw httpError(409, "The saved draft is no longer eligible for notification.");
+        }
+        const prepare = await getDoc(COLLECTIONS.teamSchedulingActions,
+          schedulingActionIdFor(previewAction.cycleId, "prepare_schedule_draft"));
+        if (prepare?.state !== "completed" ||
+            (prepare.relatedScheduleId || prepare.result?.scheduleId) !== scheduleId) {
+          throw httpError(409, "The schedule preparation action is not complete.");
+        }
+        const timestamp = nowIso();
+        const result = await db.runTransaction(async (transaction) => {
+          const [actionSnapshot, currentCycleSnapshot, currentScheduleSnapshot, defaultsSnapshot, overrideSnapshot,
+            churchSnapshot, teamSnapshot] = await Promise.all([
+            transaction.get(actionRef), transaction.get(cycleRef), transaction.get(scheduleRef),
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(defaultsId(churchId))),
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(overrideId(churchId, teamId))),
+            transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+            transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+          ]);
+          if (!actionSnapshot.exists || !currentCycleSnapshot.exists || !currentScheduleSnapshot.exists ||
+              !churchSnapshot.exists || !teamSnapshot.exists) throw httpError(409, "The draft notification changed. Reload before authorizing catch-up.");
+          const action = actionSnapshot.data();
+          const currentCycle = currentCycleSnapshot.data();
+          const currentSchedule = currentScheduleSnapshot.data();
+          const currentDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : defaults;
+          const currentOverride = overrideSnapshot.exists ? overrideSnapshot.data() : override;
+          const currentEffective = resolveEffectiveSchedulingSettings({ defaults: currentDefaults, override: currentOverride || { mode: "inherit" } });
+          if (action.churchId !== churchId || action.teamId !== teamId || action.cycleId !== previewAction.cycleId ||
+              action.actionType !== "draft_ready_notification" || !canAuthorizeHistoricalEmail(action) ||
+              action.relatedScheduleId !== scheduleId || currentSchedule.published !== false || currentSchedule.archivedAt ||
+              currentSchedule.churchId !== churchId || currentSchedule.teamId !== teamId ||
+              currentCycle.churchId !== churchId || currentCycle.teamId !== teamId || !currentCycle.automationEnabled ||
+              !currentDefaults.availabilityAutomationEnabled || currentDefaults.availabilityEmailDeliveryEnabled !== true ||
+              !currentEffective.enabled || (currentOverride?.automaticDraftPreparationMode || "inherit") === "disabled" ||
+              currentDefaults.automaticDraftPreparationEnabled !== true) {
+            throw httpError(409, "The church, team, draft, or notification action is no longer eligible.");
+          }
+          const activationBoundaryAt = currentDefaults.availabilityEmailDeliveryActivatedAt || "";
+          const activationBoundary = Date.parse(activationBoundaryAt);
+          if (!Number.isFinite(activationBoundary) || Date.parse(action.dueAt || "") >= activationBoundary) {
+            throw httpError(409, "This draft notification does not predate email activation.");
+          }
+          const authorization = { kind: "catch_up", authorizedAt: timestamp, activationBoundaryAt, authorizedBy: actorUid(actor) };
+          const patch = { state: "pending", enabled: true, deliveryAuthorization: authorization,
+            requiresCatchUpAuthorization: false, lastError: null, updatedAt: timestamp,
+            audit: { ...(action.audit || {}), updatedBy: actorUid(actor) } };
+          transaction.set(actionRef, patch, { merge: true });
+          return { actionId, ...action, ...patch };
+        });
+        await recordSettingsAudit({ actor, churchId, teamId, revision: defaults.revision,
+          type: "scheduling_email_catch_up_authorized", details: { actionId, actionType: result.actionType, cycleId: result.cycleId } });
+        return res.json({ success: true, action: result });
+      }
       const requestRef = db.collection(COLLECTIONS.teamSchedulingActions)
         .doc(schedulingActionIdFor(previewAction.cycleId, "availability_request"));
       const cycleSnapshot = await cycleRef.get();
@@ -586,7 +738,8 @@ export const createSchedulingCycleHandlers = ({
           throw httpError(409, "This scheduling action is no longer eligible for catch-up authorization.");
         }
         const legacyUnsupported = action.result?.reason === "notification_delivery_disabled" && action.result?.waitingForDelivery === true;
-        if (!action.requiresCatchUpAuthorization && !legacyUnsupported) {
+        const predatesActivation = Date.parse(action.dueAt || "") < Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+        if (!canAuthorizeHistoricalEmail(action) || !(legacyUnsupported || (action.requiresCatchUpAuthorization && predatesActivation))) {
           throw httpError(409, "This action has no recorded catch-up authorization requirement.");
         }
         if (!churchSnapshot.exists || churchSnapshot.data().archivedAt || !teamSnapshot.exists ||
@@ -624,6 +777,108 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, action: result });
     } catch (error) {
       return sendError(res, error, "Could not authorize this scheduling notification.");
+    }
+  };
+
+  const authorizeSchedulingDraftPreparation = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const teamId = String(req.params.teamId || "").trim();
+      const actionId = String(req.params.actionId || "").trim();
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(actionId)) throw httpError(400, "Scheduling action is invalid.");
+      if (req.body?.confirmed !== true) throw httpError(409, "Confirm this specific schedule preparation before authorizing it.");
+      const actor = await requireAdminSession(req, churchId);
+      const [{ defaults, override, effective }, church, team] = await Promise.all([
+        readSettings(churchId, teamId), readChurch(churchId), readTeam(churchId, teamId),
+      ]);
+      if (church.archivedAt || !defaults.availabilityAutomationEnabled ||
+          defaults.automaticDraftPreparationEnabled !== true ||
+          (override?.automaticDraftPreparationMode || "inherit") === "disabled" || !effective.enabled) {
+        throw httpError(409, "Church scheduling and automatic draft preparation must be enabled before authorizing this cycle.");
+      }
+      const db = requireFirestore();
+      if (!db) throw httpError(503, "Durable scheduling state is unavailable.");
+      const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId);
+      const preview = await actionRef.get();
+      if (!preview.exists) throw httpError(404, "Scheduling action not found.");
+      const previewAction = preview.data();
+      if (previewAction.churchId !== churchId || previewAction.teamId !== teamId ||
+          previewAction.actionType !== "prepare_schedule_draft") {
+        throw httpError(404, "Scheduling action not found.");
+      }
+      const cycleRef = db.collection(COLLECTIONS.teamSchedulingCycles).doc(previewAction.cycleId);
+      const cycleSnapshot = await cycleRef.get();
+      if (!cycleSnapshot.exists) throw httpError(409, "The scheduling cycle is no longer available.");
+      const cycle = cycleSnapshot.data();
+      const schedules = await db.collection(COLLECTIONS.teamSchedules)
+        .where("churchId", "==", churchId).where("teamId", "==", teamId).limit(501).get();
+      if (schedules.size > 500) throw httpError(409, "Schedule review exceeded its safe read limit. Review this cycle in the schedule workspace.");
+      const alreadyPublished = schedules.docs.some((doc) => {
+        const schedule = doc.data();
+        if (schedule.archivedAt || schedule.published === false) return false;
+        if (String(schedule.startDate || "") <= previewAction.periodEnd && String(schedule.endDate || "") >= previewAction.periodStart) return true;
+        return (schedule.occurrences || []).some((occurrence) => {
+          const date = occurrence.serviceDate || (occurrence.startsAt
+            ? calendarDateInTimeZone(occurrence.startsAt, church.serviceTimeZone || "UTC") : "");
+          return date >= previewAction.periodStart && date <= previewAction.periodEnd;
+        });
+      });
+      if (alreadyPublished) throw httpError(409, "A published schedule already covers this period. Review it in the schedule workspace.");
+      const timestamp = nowIso();
+      const result = await db.runTransaction(async (transaction) => {
+        const [actionSnapshot, currentCycleSnapshot, defaultsSnapshot, overrideSnapshot,
+          churchSnapshot, teamSnapshot] = await Promise.all([
+          transaction.get(actionRef), transaction.get(cycleRef),
+          transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(defaultsId(churchId))),
+          transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(overrideId(churchId, teamId))),
+          transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+          transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+        ]);
+        if (!actionSnapshot.exists || !currentCycleSnapshot.exists || !churchSnapshot.exists || !teamSnapshot.exists) {
+          throw httpError(409, "The scheduling action changed. Reload before authorizing preparation.");
+        }
+        const action = actionSnapshot.data();
+        const currentCycle = currentCycleSnapshot.data();
+        const currentDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : defaults;
+        const currentOverride = overrideSnapshot.exists ? overrideSnapshot.data() : override;
+        const currentEffective = resolveEffectiveSchedulingSettings({ defaults: currentDefaults, override: currentOverride || { mode: "inherit" } });
+        const deadline = Date.parse(currentCycle.deadlines?.availabilityResponse?.dueAt || "");
+        const localToday = calendarDateInTimeZone(timestamp, churchSnapshot.data().serviceTimeZone || "UTC");
+        if (action.churchId !== churchId || action.teamId !== teamId || action.cycleId !== previewAction.cycleId ||
+            action.actionType !== "prepare_schedule_draft" || action.state !== "review_required" ||
+            action.requiresPreparationAuthorization !== true ||
+            ["completed", "skipped", "canceled", "permanent_failure", "claimed"].includes(action.state)) {
+          throw httpError(409, "This preparation action no longer needs authorization.");
+        }
+        if (churchSnapshot.data().archivedAt || !currentDefaults.availabilityAutomationEnabled ||
+            currentDefaults.automaticDraftPreparationEnabled !== true ||
+            (currentOverride?.automaticDraftPreparationMode || "inherit") === "disabled" ||
+            !currentEffective.enabled || teamSnapshot.data().churchId !== churchId || teamSnapshot.data().archivedAt ||
+            !currentCycle.automationEnabled) {
+          throw httpError(409, "Church, team, or cycle settings no longer allow preparation.");
+        }
+        if (!Number.isFinite(deadline) || deadline > Date.parse(timestamp) || String(currentCycle.periodEnd || "") < localToday) {
+          throw httpError(409, "The response deadline must pass before preparation, and the schedule period must still be open.");
+        }
+        const authorization = { kind: "manual", authorizedAt: timestamp, authorizedBy: actorUid(actor),
+          activationBoundaryAt: currentDefaults.automaticDraftPreparationActivatedAt || null };
+        const patch = { state: action.state === "retryable_failure" ? "retryable_failure" : "pending",
+          enabled: true, preparationAuthorization: authorization, requiresPreparationAuthorization: false,
+          lastError: null, updatedAt: timestamp, audit: { ...(action.audit || {}), updatedBy: actorUid(actor) } };
+        transaction.set(actionRef, patch, { merge: true });
+        transaction.set(cycleRef, {
+          automaticDraftPreparationEnabled: true,
+          automaticDraftPreparationActivationBoundaryAt: currentDefaults.automaticDraftPreparationActivatedAt || null,
+          updatedAt: timestamp,
+        }, { merge: true });
+        return { actionId, ...action, ...patch };
+      });
+      await recordSettingsAudit({ actor, churchId, teamId, revision: defaults.revision,
+        type: "scheduling_draft_preparation_authorized", details: { actionId, cycleId: result.cycleId } });
+      return res.json({ success: true, action: result });
+    } catch (error) {
+      return sendError(res, error, "Could not authorize this schedule preparation.");
     }
   };
 
@@ -712,7 +967,9 @@ export const createSchedulingCycleHandlers = ({
     saveTeamSchedulingOverride,
     setAvailabilityAutomation,
     setAvailabilityEmailDelivery,
+    setAutomaticDraftPreparation,
     authorizeSchedulingEmailCatchUp,
+    authorizeSchedulingDraftPreparation,
     ensureSchedulingCycle,
   };
 };

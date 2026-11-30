@@ -893,3 +893,49 @@ export function AvailabilitySummaryEmail({
     </WorshipSyncEmailLayout>
   );
 }
+
+type DraftReadyNotificationEmailProps = {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  filledPositions: number;
+  requiredPositions: number;
+  unfilledPositions: number;
+  reviewUrl: string;
+};
+
+export function DraftReadyNotificationEmail({
+  churchName,
+  teamName,
+  periodLabel,
+  filledPositions,
+  requiredPositions,
+  unfilledPositions,
+  reviewUrl,
+}: DraftReadyNotificationEmailProps) {
+  const teamDisplay = teamName.trim() || "your team";
+  const churchDisplay = churchName.trim() || "your church";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`${periodLabel} ${teamDisplay} schedule is ready for review`}
+      title="Schedule draft ready"
+    >
+      <Text style={bodyText}>
+        Your {periodLabel} schedule for <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>{teamDisplay}</strong>
+        {churchDisplay ? ` at ${churchDisplay}` : ""} has been prepared automatically.
+      </Text>
+      <Section style={{ margin: "0 0 18px" }}>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Assignments filled:</strong> {filledPositions} of {requiredPositions}
+        </Text>
+        <Text style={digestListItemStyle}>
+          <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>Positions still open:</strong> {unfilledPositions}
+        </Text>
+      </Section>
+      <Text style={bodyText}>Review the draft, make any needed changes, and publish when it is ready.</Text>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={reviewUrl} style={ctaButtonStyle}>Review schedule draft</Button>
+      </Section>
+    </WorshipSyncEmailLayout>
+  );
+}
