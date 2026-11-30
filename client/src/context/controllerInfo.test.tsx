@@ -566,6 +566,9 @@ describe("controller replication 413 batch policy", () => {
     expect(liveSyncHandles[1].cancel).not.toHaveBeenCalled();
     act(() => liveSyncHandles[1].emit("active"));
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
+    act(() => liveSyncHandles[1].emit("paused"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(true));
   });
 
   it("excludes the legacy media aggregate from startup and reconnect pulls", async () => {
@@ -628,8 +631,11 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => {
       expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
     });
-    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true);
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
     expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes");
+    await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
+    act(() => liveSyncHandles.at(-1)!.emit("paused"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true));
     const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
     await expect(localDb.get("_local/worship-sync-initial-content-replication-v1")).resolves.toEqual(
       expect.objectContaining({
@@ -669,6 +675,9 @@ describe("controller replication 413 batch policy", () => {
     expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
 
     act(() => initialPullHandles.at(-1)!.emit("complete"));
+    await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
+    act(() => liveSyncHandles.at(-1)!.emit("paused"));
     await waitFor(() => expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true));
   });
 

@@ -105,7 +105,6 @@ const initialState: ItemState = {
   remoteUpdateReason: null,
   baseItem: null,
   pendingRemoteItem: null,
-  pendingItemRevisionConflict: undefined,
   shouldSendTo: defaultShouldSendTo,
   restoreFocusToBox: null,
   songMetadata: undefined,
@@ -382,7 +381,6 @@ export const itemSlice = createSlice({
       resetBackgroundTargetUi(state);
       state.baseItem = createItemSnapshot(action.payload);
       state.pendingRemoteItem = null;
-      state.pendingItemRevisionConflict = undefined;
       state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
@@ -408,7 +406,6 @@ export const itemSlice = createSlice({
       state.hasRemoteUpdate = current.hasRemoteUpdate;
       state.remoteUpdateReason = current.remoteUpdateReason;
       state.itemPersistenceError = current.itemPersistenceError;
-      state.pendingItemRevisionConflict = current.pendingItemRevisionConflict;
       state.selectedSlide = current.selectedSlide;
       state.selectedBox = current.selectedBox;
       state.isLyricsEditorOpen = current.isLyricsEditorOpen;
@@ -689,7 +686,6 @@ export const itemSlice = createSlice({
         ).length > 0 || !!state.pendingSongV2Conflicts?.length || !!state.remoteUpdateReason;
         if (!state.hasPendingUpdate) {
           state.pendingRemoteItem = null;
-          state.pendingItemRevisionConflict = undefined;
           state.pendingSongV2Conflicts = undefined;
           state.hasRemoteUpdate = false;
           state.remoteUpdateReason = null;
@@ -729,26 +725,13 @@ export const itemSlice = createSlice({
     bufferRemoteItemUpdate: (state, action: PayloadAction<DBItem>) => {
       if (state._id !== action.payload._id) return;
       state.pendingRemoteItem = action.payload;
-      state.pendingItemRevisionConflict = undefined;
       state.hasRemoteUpdate = true;
-    },
-    bufferItemRevisionConflict: (state, action: PayloadAction<{
-      item: DBItem;
-      revisions: string[];
-    }>) => {
-      if (state._id !== action.payload.item._id) return;
-      state.pendingRemoteItem = action.payload.item;
-      state.pendingItemRevisionConflict = { revisions: [...action.payload.revisions].sort() };
-      state.pendingSongV2Conflicts = undefined;
-      state.hasRemoteUpdate = true;
-      state.hasPendingUpdate = true;
     },
     bufferSongV2RevisionConflict: (state, action: PayloadAction<{
       item: DBItem; conflicts: NonNullable<ItemState["pendingSongV2Conflicts"]>;
     }>) => {
       if (state._id !== action.payload.item._id) return;
       state.pendingRemoteItem = action.payload.item;
-      state.pendingItemRevisionConflict = undefined;
       state.pendingSongV2Conflicts = action.payload.conflicts;
       state.hasRemoteUpdate = true;
       state.hasPendingUpdate = true;
@@ -764,7 +747,6 @@ export const itemSlice = createSlice({
     },
     discardPendingRemoteItem: (state) => {
       state.pendingRemoteItem = null;
-      state.pendingItemRevisionConflict = undefined;
       state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
@@ -776,7 +758,6 @@ export const itemSlice = createSlice({
       if (!state.pendingRemoteItem) return;
       if (state.pendingRemoteItem._id !== state._id) {
         state.pendingRemoteItem = null;
-        state.pendingItemRevisionConflict = undefined;
         state.hasRemoteUpdate = false;
         return;
       }
@@ -790,7 +771,6 @@ export const itemSlice = createSlice({
       resetBackgroundTargetUi(state);
       state.baseItem = createItemSnapshot(state.pendingRemoteItem);
       state.pendingRemoteItem = null;
-      state.pendingItemRevisionConflict = undefined;
       state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
@@ -802,7 +782,6 @@ export const itemSlice = createSlice({
       const hasRevisionConflicts = !!state.pendingSongV2Conflicts?.length;
       state.baseItem = createItemSnapshot(state.pendingRemoteItem);
       state.pendingRemoteItem = null;
-      state.pendingItemRevisionConflict = undefined;
       state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
@@ -1446,7 +1425,6 @@ export const {
   setShouldSendTo,
   forceUpdate,
   bufferRemoteItemUpdate,
-  bufferItemRevisionConflict,
   bufferSongV2RevisionConflict,
   discardPendingRemoteItem,
   applyPendingRemoteItem,

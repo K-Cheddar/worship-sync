@@ -2,8 +2,11 @@ import { flushItemCacheChanges, startItemCacheSync } from "../store/itemCacheSyn
 import { startCreditsProjection } from "../store/creditsProjection";
 import { updateLiveCreditsFromRemote } from "../store/creditsSlice";
 import { ref, runTransaction } from "firebase/database";
-import isEqual from "lodash/isEqual";
 import { getChurchDataPath } from "../utils/firebasePaths";
+import {
+  creditsPublicationTransactionValue,
+  isCreditsPublicationFresh,
+} from "../utils/creditsPublication";
 import { resetItemCache } from "../store/allDocsSlice";
 import {
   createContext,
@@ -18,7 +21,12 @@ import {
 
 import PouchDB from "pouchdb-browser";
 import { Cloudinary } from "@cloudinary/url-gen";
-import { GlobalInfoContext, globalFireDbInfo } from "./globalInfo";
+import {
+  GlobalInfoContext,
+  getWriteAuthorityRevision,
+  globalFireDbInfo,
+} from "./globalInfo";
+import { subscribeToActiveControllerPresence } from "../utils/activeControllerPresence";
 import { useLocation } from "react-router-dom";
 import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
@@ -41,6 +49,8 @@ import {
   type ContentReplicationActivity,
   hasSuccessfulInitialContentReplication,
   hasSuccessfulLiveContentReplication,
+  getLiveContentReplicationFence,
+  isLiveContentReplicationFenceCurrent,
   isContentReplicationIdle,
   hasVerifiedInitialContentReplication,
   recordVerifiedInitialContentReplication,
@@ -670,28 +680,67 @@ const ControllerInfoProvider = ({ children }: any) => {
     }
     const owner = JSON.stringify([databaseSessionKey, db.name]);
     setItemCacheHydratedFor(null);
+    let active = true;
+    let publicationVersion = 0;
+    let observedActiveOutline = reduxStore.getState().undoable.present.itemLists.activeList?._id;
+    const unsubscribeOutline = reduxStore.subscribe(() => {
+      const currentOutline = reduxStore.getState().undoable.present.itemLists.activeList?._id;
+      if (currentOutline !== observedActiveOutline) {
+        observedActiveOutline = currentOutline;
+        publicationVersion += 1;
+      }
+    });
     const credits = startCreditsProjection(
       db,
       reduxStore,
       () => globalDb === db && databaseSessionRef.current === databaseSessionKey &&
         dbSessionRef.current === databaseSessionKey,
       (visible) => {
+        const attemptVersion = ++publicationVersion;
         dispatch(updateLiveCreditsFromRemote(visible));
+        const outlineId = reduxStore.getState().undoable.present.itemLists.activeList?._id;
         const firebase = globalFireDbInfo.db;
-        if (firebase && churchId && globalFireDbInfo.churchId === churchId &&
-            globalFireDbInfo.writeCapabilities.presentation &&
-            hasSuccessfulLiveContentReplication(
-              db.name,
-              contentDatabaseSessionRef.current?.token ?? null,
-            ) &&
-            isContentReplicationIdle(db.name)) {
-          const published = JSON.parse(JSON.stringify(visible));
-          void runTransaction(
-            ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")),
-            (current: unknown) => isEqual(current, published) ? undefined : published,
-          )
-            .catch(error => console.error("Could not publish saved credits", error));
-        }
+        const remote = remoteDbRef.current;
+        const contentSession = contentDatabaseSessionRef.current;
+        const sessionToken = contentSession?.token ?? null;
+        const authorityRevision = getWriteAuthorityRevision();
+        if (!outlineId || !firebase || !remote || !churchId || !contentSession || !sessionToken) return;
+        const isCurrentPublication = () =>
+          active &&
+          attemptVersion === publicationVersion &&
+          getWriteAuthorityRevision() === authorityRevision &&
+          globalDb === db &&
+          databaseSessionRef.current === databaseSessionKey &&
+          dbSessionRef.current === databaseSessionKey &&
+          contentDatabaseSessionRef.current === contentSession &&
+          contentSession.token === sessionToken &&
+          globalFireDbInfo.db === firebase &&
+          globalFireDbInfo.isConnected &&
+          globalFireDbInfo.churchId === churchId &&
+          globalFireDbInfo.writeCapabilities.presentation &&
+          reduxStore.getState().undoable.present.itemLists.activeList?._id === outlineId &&
+          isContentReplicationIdle(db.name) &&
+          remoteDbRef.current === remote;
+        if (!isCurrentPublication()) return;
+        const published = JSON.parse(JSON.stringify(visible));
+        void isCreditsPublicationFresh(db, remote, outlineId, visible)
+          .then((isFresh) => {
+            if (!isFresh || !isCurrentPublication()) return;
+            const fence = getLiveContentReplicationFence(db.name, sessionToken);
+            if (!fence) return;
+            const isCurrentTransaction = () => isCurrentPublication() &&
+              isLiveContentReplicationFenceCurrent(db.name, fence);
+            if (!isCurrentTransaction()) return;
+            return runTransaction(
+              ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")),
+              (current: unknown) => creditsPublicationTransactionValue(
+                current,
+                published,
+                isCurrentTransaction,
+              ),
+            );
+          })
+          .catch(error => console.error("Could not publish saved credits", error));
       },
     );
     const stopItemCache = startItemCacheSync(db, dispatch, {
@@ -712,7 +761,24 @@ const ControllerInfoProvider = ({ children }: any) => {
         : {}),
     });
     republishCreditsRef.current = credits.republishActive;
+    let previouslyConnected = globalFireDbInfo.isConnected;
+    const invalidateWhenFirebaseDisconnects = () => {
+      if (!active) return;
+      if (!globalFireDbInfo.isConnected) {
+        previouslyConnected = false;
+        contentDatabaseSessionRef.current?.invalidateLiveReplication();
+      } else if (!previouslyConnected) {
+        previouslyConnected = true;
+        republishCreditsRef.current?.();
+      }
+    };
+    invalidateWhenFirebaseDisconnects();
+    const unsubscribePresence = subscribeToActiveControllerPresence(invalidateWhenFirebaseDisconnects);
     return () => {
+      active = false;
+      publicationVersion += 1;
+      unsubscribeOutline();
+      unsubscribePresence();
       republishCreditsRef.current = null;
       credits.stop();
       stopItemCache();
@@ -880,6 +946,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const syncDb = useCallback(
     (localDb: PouchDB.Database, remoteDb: PouchDB.Database, churchKey: string) => {
       contentSyncActivityRef.current?.release();
+      contentDatabaseSessionRef.current?.invalidateLiveReplication();
       const syncActivity = trackContentReplication(localDb.name);
       contentSyncActivityRef.current = syncActivity;
       contentLiveSyncDiagnosticRunRef.current?.finish("replaced");
@@ -925,6 +992,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           })
           .on("active", () => {
             recordStartupDiagnostic("content", "live-sync.active");
+            contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             if (syncRef.current === liveSync) {
               setConnectionStatus({ status: "connected", retryCount: syncRetryRef.current });
@@ -933,6 +1001,9 @@ const ControllerInfoProvider = ({ children }: any) => {
           .on("paused", (error?: unknown) => {
             if (error) {
               diagnosticRun.recordRetry((error as { status?: number }).status);
+              contentDatabaseSessionRef.current?.invalidateLiveReplication();
+            } else {
+              contentDatabaseSessionRef.current?.markLiveReplicationComplete();
             }
             syncActivity.setBusy(Boolean(error));
             if (syncRef.current === liveSync) {
@@ -947,14 +1018,17 @@ const ControllerInfoProvider = ({ children }: any) => {
             }
           })
           .on("denied", (error: any) => {
+            contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             void handleSyncError(error, liveSync);
           })
           .on("error", (error: any) => {
+            contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             void handleSyncError(error, liveSync);
           })
           .on("complete", () => {
+            contentDatabaseSessionRef.current?.invalidateLiveReplication();
             diagnosticRun.finish("complete");
             if (contentLiveSyncDiagnosticRunRef.current === diagnosticRun) {
               contentLiveSyncDiagnosticRunRef.current = null;
@@ -1485,7 +1559,6 @@ const ControllerInfoProvider = ({ children }: any) => {
     // Keep that fact when authentication refreshes the same local DB session.
     if (initialRemoteDatabaseRef.current === localDb) {
       contentDatabaseSession.markInitialReplicationComplete();
-      contentDatabaseSession.markLiveReplicationComplete();
     }
     let active = true;
     const checkpointCheckStartedAt = performance.now();

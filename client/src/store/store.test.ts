@@ -3337,7 +3337,43 @@ describe("custom item autosave integrity against PouchDB", () => {
     }
   });
 
-  it("surfaces competing revisions from two real PouchDB replicas without discarding either draft", async () => {
+  it("does not recreate a remotely deleted custom item from a stale autosave", async () => {
+    const itemId = `custom-delete-race-${Date.now()}-${Math.random()}`;
+    const databaseA = new PouchDB(`${itemId}-a`, { adapter: "idb" });
+    const databaseB = new PouchDB(`${itemId}-b`, { adapter: "idb" });
+    await seedItem(databaseA, itemId);
+    await databaseA.replicate.to(databaseB);
+    const env = await openItem(databaseA, itemId);
+    const realPut = databaseA.put.bind(databaseA);
+    const localItemPuts = jest.spyOn(databaseA, "put").mockImplementation((document: any) => realPut(document));
+
+    try {
+      env.store.dispatch(env.itemSlice.actions._setName("Stale local draft"));
+      await flushListenerEffects();
+
+      const peerWinner = await databaseB.get<DBItem>(itemId);
+      await databaseB.remove(peerWinner);
+      await databaseB.replicate.to(databaseA);
+      await jest.advanceTimersByTimeAsync(1500);
+      await waitForItemState(
+        env,
+        (item) => item.itemPersistenceError != null,
+        "a missing-document save error",
+      );
+
+      await expect(databaseA.get(itemId)).rejects.toMatchObject({ status: 404 });
+      expect(localItemPuts.mock.calls.filter(([document]) => document._id === itemId)).toHaveLength(0);
+      expect(env.store.getState().undoable.present.item).toMatchObject({
+        name: "Stale local draft",
+        hasPendingUpdate: true,
+      });
+    } finally {
+      await env.close();
+      await databaseB.destroy();
+    }
+  });
+
+  it("converges clean editors to PouchDB's winning revision after independent offline saves", async () => {
     jest.useRealTimers();
     const itemId = `custom-two-controllers-${Date.now()}-${Math.random()}`;
     const databaseA = new PouchDB(`${itemId}-a`, { adapter: "idb" });
@@ -3384,13 +3420,13 @@ describe("custom item autosave integrity against PouchDB", () => {
       }
       throw new Error("Controller item save did not finish");
     };
-    const waitForBufferedConflict = async (env: ReturnType<typeof loadStoreWithItemPersistence>) => {
+    const waitForWinner = async (env: ReturnType<typeof loadStoreWithItemPersistence>, revision: string) => {
       for (let attempt = 0; attempt < 100; attempt += 1) {
         await flushListenerEffects();
-        if (env.store.getState().undoable.present.item.pendingItemRevisionConflict?.revisions.length) return;
+        if (env.store.getState().undoable.present.item.baseItem?._rev === revision) return;
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      throw new Error("Controller did not receive the Pouch revision conflict");
+      throw new Error("Controller did not adopt the Pouch winning revision");
     };
 
     try {
@@ -3403,21 +3439,25 @@ describe("custom item autosave integrity against PouchDB", () => {
 
       await databaseA.replicate.to(databaseB);
       await databaseB.replicate.to(databaseA);
-      const conflictA = await databaseA.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
-      const conflictB = await databaseB.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
-      expect(conflictA._conflicts?.length).toBeGreaterThan(0);
-      expect(conflictB._conflicts?.length).toBeGreaterThan(0);
-
-      const { _conflicts: _conflictsA, ...visibleA } = conflictA;
-      const { _conflicts: _conflictsB, ...visibleB } = conflictB;
+      const winnerA = await databaseA.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+      const winnerB = await databaseB.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+      expect(winnerA._conflicts).toHaveLength(1);
+      expect(winnerB._conflicts).toHaveLength(1);
+      expect(winnerA._rev).toBe(winnerB._rev);
+      const { _conflicts: _conflictsA, ...visibleA } = winnerA;
+      const { _conflicts: _conflictsB, ...visibleB } = winnerB;
       envA.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: visibleA } });
       envB.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: visibleB } });
-      await Promise.all([waitForBufferedConflict(envA), waitForBufferedConflict(envB)]);
+      await Promise.all([waitForWinner(envA, winnerA._rev!), waitForWinner(envB, winnerB._rev!)]);
 
-      expect(envA.store.getState().undoable.present.item.slides).toEqual(localSlidesA);
-      expect(envB.store.getState().undoable.present.item.slides).toEqual(localSlidesB);
-      expect(envA.store.getState().undoable.present.item.hasRemoteUpdate).toBe(true);
-      expect(envB.store.getState().undoable.present.item.hasRemoteUpdate).toBe(true);
+      expect(envA.store.getState().undoable.present.item.slides).toEqual(winnerA.slides);
+      expect(envB.store.getState().undoable.present.item.slides).toEqual(winnerB.slides);
+      expect(envA.store.getState().undoable.present.item.hasRemoteUpdate).toBe(false);
+      expect(envB.store.getState().undoable.present.item.hasRemoteUpdate).toBe(false);
+      expect(envA.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+      expect(envB.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+      expect(envA.store.getState().undoable.present.item.pendingRemoteItem).toBeNull();
+      expect(envB.store.getState().undoable.present.item.pendingRemoteItem).toBeNull();
     } finally {
       sessionA.release();
       sessionB.release();
@@ -3426,6 +3466,168 @@ describe("custom item autosave integrity against PouchDB", () => {
       await databaseA.destroy();
       await databaseB.destroy();
     }
+  });
+
+  it("saves custom edits over historical leaves without a false conflict or extra revision", async () => {
+    const itemId = `custom-historical-leaf-${Date.now()}-${Math.random()}`;
+    const database = new PouchDB(itemId, { adapter: "idb" });
+    const env = loadStoreWithItemPersistence(new Map<string, any>(), false, database);
+    const owner: ItemContentOwner = {
+      scopeId: `controller-a:church-a:${database.name}`,
+      databaseKey: database.name,
+      churchId: "church-a",
+      accountId: "controller-a",
+    };
+    const session = env.contentReplicationActivity.beginContentDatabaseSession(database.name);
+    const baseline = await seedItem(database, itemId);
+    env.globalFireDbInfo.churchId = owner.churchId;
+    env.deferredMutations.setActiveContentDatabase(owner, database as never);
+    env.store.dispatch({ type: "CREDITS_EDITOR_PAGE_READY" });
+    env.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: baseline } });
+    env.store.dispatch(env.itemSlice.actions.setActiveItem({ ...baseline, contentOwner: owner }));
+    await flushListenerEffects();
+
+    // Seed two real Pouch leaves from the same parent. They differ only in
+    // audit metadata, so no persisted editor field conflicts with the baseline.
+    const parentHash = baseline._rev!.split("-")[1];
+    const branch = (revision: string, updatedAt: string) => ({
+      ...baseline,
+      _rev: `2-${revision}`,
+      _revisions: { start: 2, ids: [revision, parentHash] },
+      updatedAt,
+    });
+    await database.bulkDocs([
+      branch("auditwinner", "2026-11-01T00:00:00.000Z"),
+      branch("auditloser", "2026-11-02T00:00:00.000Z"),
+    ] as any, { new_edits: false } as any);
+    const conflictHead = await database.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+    expect(conflictHead._conflicts?.length).toBeGreaterThan(0);
+    const { _conflicts: _ignoredConflicts, ...winner } = conflictHead;
+
+    const reads: boolean[] = [];
+    const realGet = database.get.bind(database);
+    jest.spyOn(database, "get").mockImplementation(((id: string, options?: { conflicts?: boolean }) => {
+      if (id === itemId) reads.push(Boolean(options?.conflicts));
+      return realGet(id, options as any);
+    }) as any);
+    env.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: winner } });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await flushListenerEffects();
+      if (env.store.getState().undoable.present.item.baseItem?._rev === winner._rev) break;
+      await jest.advanceTimersByTimeAsync(25);
+    }
+    expect(env.store.getState().undoable.present.item.hasRemoteUpdate).toBe(false);
+    expect(env.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+    expect(env.store.getState().undoable.present.item.baseItem?._rev).toBe(winner._rev);
+    expect(reads).toEqual([false]);
+
+    const sequenceBeforeSave = (await database.info()).update_seq;
+    const realPut = database.put.bind(database);
+    const writes = jest.spyOn(database, "put").mockImplementation((document: any) => realPut(document));
+    env.store.dispatch(env.itemSlice.actions._setName("Ordinary rename"));
+    expect(env.store.getState().undoable.present.item).toMatchObject({
+      name: "Ordinary rename",
+      hasPendingUpdate: true,
+    });
+    await flushListenerEffects();
+    await jest.advanceTimersByTimeAsync(1500);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await flushListenerEffects();
+      if (!env.store.getState().undoable.present.item.hasPendingUpdate) break;
+      await jest.advanceTimersByTimeAsync(25);
+    }
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(env.store.getState().undoable.present.item.hasRemoteUpdate).toBe(false);
+    expect(env.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+    expect(reads).toEqual([false, false, false]);
+    const saved = await database.get<DBItem>(itemId);
+    expect(saved.name).toBe("Ordinary rename");
+    expect(Number(saved._rev!.split("-")[0])).toBe(Number(winner._rev!.split("-")[0]) + 1);
+    const authoredChanges = await database.changes({
+      since: sequenceBeforeSave,
+      include_docs: true,
+    });
+    expect(authoredChanges.results.filter((change) => change.id === itemId)).toHaveLength(1);
+
+    const afterHead = await database.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+    expect(afterHead._conflicts?.sort()).toEqual(conflictHead._conflicts?.sort());
+
+    const beforeNoOpRevision = saved._rev;
+    const sequenceBeforeNoOp = (await database.info()).update_seq;
+    env.store.dispatch(env.itemSlice.actions.forceUpdate());
+    await flushListenerEffects();
+    await jest.advanceTimersByTimeAsync(1500);
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      await flushListenerEffects();
+      if (!env.store.getState().undoable.present.item.hasPendingUpdate) break;
+      await jest.advanceTimersByTimeAsync(25);
+    }
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect((await database.get<DBItem>(itemId))._rev).toBe(beforeNoOpRevision);
+    expect((await database.info()).update_seq).toBe(sequenceBeforeNoOp);
+
+    session.release();
+    env.deferredMutations.setActiveContentDatabase(null);
+    await database.destroy();
+  });
+
+  it("acknowledges a peer revision that already contains the pending custom draft", async () => {
+    jest.useRealTimers();
+    const itemId = `custom-peer-ack-${Date.now()}-${Math.random()}`;
+    const databaseA = new PouchDB(`${itemId}-a`, { adapter: "idb" });
+    const databaseB = new PouchDB(`${itemId}-b`, { adapter: "idb" });
+    const env = loadStoreWithItemPersistence(new Map<string, any>(), false, databaseA);
+    const owner: ItemContentOwner = {
+      scopeId: `controller-a:church-a:${databaseA.name}`,
+      databaseKey: databaseA.name,
+      churchId: "church-a",
+      accountId: "controller-a",
+    };
+    const session = env.contentReplicationActivity.beginContentDatabaseSession(databaseA.name);
+    const baseline = await seedItem(databaseA, itemId);
+    await databaseA.replicate.to(databaseB);
+    const peerBaseline = await databaseB.get<DBItem>(itemId);
+    env.globalFireDbInfo.churchId = owner.churchId;
+    env.deferredMutations.setActiveContentDatabase(owner, databaseA as never);
+    env.store.dispatch({ type: "CREDITS_EDITOR_PAGE_READY" });
+    env.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: baseline } });
+    env.store.dispatch(env.itemSlice.actions.setActiveItem({ ...baseline, contentOwner: owner }));
+    await flushListenerEffects();
+
+    const realPut = databaseA.put.bind(databaseA);
+    const authoredPuts = jest.spyOn(databaseA, "put").mockImplementation((document: any) => realPut(document));
+    const draftName = "Saved by the peer first";
+    env.store.dispatch(env.itemSlice.actions._setName(draftName));
+    await flushListenerEffects();
+    const sequenceBeforePeerRevision = (await databaseA.info()).update_seq;
+    await databaseB.put({ ...peerBaseline, name: draftName } as any);
+    await databaseB.replicate.to(databaseA);
+    const peerWinner = await databaseA.get<DBItem>(itemId);
+    const receivedChanges = await databaseA.changes({
+      since: sequenceBeforePeerRevision,
+      include_docs: true,
+    });
+    env.store.dispatch({ type: "allDocs/applyItemDocumentChange", payload: { id: itemId, doc: peerWinner } });
+
+    for (let attempt = 0; attempt < 220; attempt += 1) {
+      await flushListenerEffects();
+      const active = env.store.getState().undoable.present.item;
+      if (!active.hasPendingUpdate && active.baseItem?._rev === peerWinner._rev) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    expect(authoredPuts.mock.calls.filter(([document]) => document._id === itemId)).toHaveLength(0);
+    expect(env.store.getState().undoable.present.item.name).toBe(draftName);
+    expect(env.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+    expect(env.store.getState().undoable.present.item.hasRemoteUpdate).toBe(false);
+    expect(env.store.getState().undoable.present.item.baseItem?._rev).toBe(peerWinner._rev);
+    expect((await databaseA.get<DBItem>(itemId))._rev).toBe(peerWinner._rev);
+    expect(receivedChanges.results.filter((change) => change.id === itemId)).toHaveLength(1);
+
+    session.release();
+    env.deferredMutations.setActiveContentDatabase(null);
+    await databaseA.destroy();
+    await databaseB.destroy();
   });
 });
 
@@ -11838,6 +12040,33 @@ describe("controller media folder persistence", () => {
 });
 
 describe("preference persistence ordering", () => {
+  it("retains a failed authored save for the next explicit preference edit without looping", async () => {
+    jest.useFakeTimers();
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    const { store, preferences, docs, db } = loadStoreWithControllerMediaFolders();
+    db.put.mockRejectedValueOnce(new Error("local write failed"));
+    store.dispatch(preferences.setIsInitialized(true));
+    store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRow: 9 }));
+    await jest.advanceTimersByTimeAsync(1500);
+    await flushListenerEffects();
+    expect(db.put).toHaveBeenCalledTimes(1);
+    expect(docs.has(PREFERENCES_POUCH_ID)).toBe(false);
+
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(db.put).toHaveBeenCalledTimes(1);
+
+    store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRowMobile: 5 }));
+    await jest.advanceTimersByTimeAsync(1500);
+    await flushListenerEffects();
+    expect(db.put).toHaveBeenCalledTimes(2);
+    expect(docs.get(PREFERENCES_POUCH_ID)?.preferences).toMatchObject({
+      defaultSlidesPerRow: 9,
+      defaultSlidesPerRowMobile: 5,
+    });
+    log.mockRestore();
+    jest.useRealTimers();
+  });
+
   it("commits the latest preference state after an older split-document save settles", async () => {
     jest.useFakeTimers();
     let releaseFirstPut!: () => void;

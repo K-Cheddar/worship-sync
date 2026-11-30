@@ -188,6 +188,11 @@ import {
   type PreferenceMutationValues,
 } from "../utils/persistPreferenceMutation";
 import {
+  acknowledgePreferenceMutations,
+  enqueuePreferenceMutation,
+  getPendingPreferenceMutations,
+} from "../utils/preferenceMutationQueue";
+import {
   loadReconciledSongV2Snapshot, pruneResolvedSongV2Conflicts, SongV2ReplicationConflictError,
 } from "../utils/songV2ReplicationConflicts";
 import {
@@ -404,7 +409,6 @@ const itemActionsThatRefreshHistoryMetadata = isAnyOf(
   itemSlice.actions.rebaseItemPersistence,
   itemSlice.actions.mergeRemoteItemUpdate,
   itemSlice.actions.bufferRemoteItemUpdate,
-  itemSlice.actions.bufferItemRevisionConflict,
   itemSlice.actions.bufferSongV2RevisionConflict,
   itemSlice.actions.applyPendingRemoteItem,
   itemSlice.actions.discardPendingRemoteItem,
@@ -1160,7 +1164,6 @@ const excludedActions: string[] = [
   itemSlice.actions.rebaseItemPersistence.toString(),
   itemSlice.actions.mergeRemoteItemUpdate.toString(),
   itemSlice.actions.bufferRemoteItemUpdate.toString(),
-  itemSlice.actions.bufferItemRevisionConflict.toString(),
   itemSlice.actions.bufferSongV2RevisionConflict.toString(),
   itemSlice.actions.discardPendingRemoteItem.toString(),
   itemSlice.actions.applyPendingRemoteItem.toString(),
@@ -1349,10 +1352,6 @@ const inFlightItemAutosaveDocuments = new Map<string, {
   document: DBItem;
   mutationVersion: number;
 }>();
-// A reviewed Pouch conflict leaf remains retained by CouchDB/PouchDB. Remember
-// the exact leaf set within this store session so its own save echo does not
-// reopen the same decision; a different leaf set still requires review.
-const reviewedItemRevisionConflicts = new Map<string, string>();
 // A partially committed V2 autosave must finish before a coalesced newer
 // autosave can use its original baseline. Keep that predecessor by owner/key.
 const pendingSongV2WriteRecoveries = new Map<string, PendingItemAutosave>();
@@ -1429,9 +1428,6 @@ const itemAutosaveKey = (item: ItemState) =>
     item._id,
     item.type,
   ]);
-
-const itemRevisionConflictFingerprint = (revisions: string[]) =>
-  JSON.stringify([...new Set(revisions)].sort());
 
 const logItemPersistence = (
   event: string,
@@ -1762,33 +1758,7 @@ listenerMiddleware.startListening({
           return decision?.discarding !== true &&
             (decision?.version ?? 0) === explicitRemoteDecisionVersionAtStart;
         };
-        const readGenericItemRevision = async () => {
-          const stored = await writeDatabase.get<DBItem & { _conflicts?: string[] }>(
-            desired._id,
-            { conflicts: true },
-          );
-          const { _conflicts: revisions = [], ...item } = stored;
-          return { item: item as DBItem, revisions };
-        };
-        const bufferGenericRevisionConflict = (
-          item: DBItem,
-          revisions: string[],
-        ) => {
-          if (desired.type === "song" || revisions.length === 0) return false;
-          const fingerprint = itemRevisionConflictFingerprint(revisions);
-          if (reviewedItemRevisionConflicts.get(saveKey) === fingerprint) return false;
-          const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
-          if (!sameItemMutationOwner(
-            getItemMutationOwner(activeItem),
-            getItemMutationOwner(desired),
-          )) return true;
-          logItemPersistence("remote_revision_conflict", desired, writeDatabase, {
-            winningRevision: item._rev,
-            conflictingRevisions: revisions,
-          });
-          listenerApi.dispatch(itemSlice.actions.bufferItemRevisionConflict({ item, revisions }));
-          return true;
-        };
+        const readCurrentGenericItem = () => writeDatabase.get<DBItem>(desired._id);
         const writeMutationGuard = createSongV2MutationGuard(
           writeDatabase,
           writeContentOwner,
@@ -1842,12 +1812,6 @@ listenerMiddleware.startListening({
         }
         let db_item: DBItem = snapshot?.hydrated ?? await loadItemWithSongHydration(writeDatabase, desired._id);
         if (!operationIsRetained()) return;
-        if (desired.type !== "song" && db_item.docType !== "song-v2-root") {
-          const revision = await readGenericItemRevision();
-          if (!operationIsRetained()) return;
-          db_item = revision.item;
-          if (bufferGenericRevisionConflict(db_item, revision.revisions)) return;
-        }
         const changedFields = getItemPersistenceChanges(desired, writeBaseline);
         const conflicts = getItemPersistenceConflicts(
           desired,
@@ -1873,7 +1837,11 @@ listenerMiddleware.startListening({
           return;
         }
 
-        if (changedFields.length === 0) {
+        const alreadyCommittedGenericIntent = desired.type !== "song" &&
+          changedFields.length > 0 && changedFields.every((field) =>
+            _.isEqual(db_item[field], desired[field]),
+          );
+        if (changedFields.length === 0 || alreadyCommittedGenericIntent) {
           let conflictResolutionComplete = !currentPending.resolveReplicationConflicts?.length;
           if (currentPending.resolveReplicationConflicts?.length) {
             const resolved = await pruneResolvedSongV2Conflicts(
@@ -2082,38 +2050,37 @@ listenerMiddleware.startListening({
                   attempt: attempt + 1,
                   changedFields,
                 });
-                const latest = await readGenericItemRevision();
+                const latestItem = await readCurrentGenericItem();
                 if (!operationIsRetained()) return;
-                if (bufferGenericRevisionConflict(latest.item, latest.revisions)) return;
 
                 const latestConflicts = getItemPersistenceConflicts(
                   desired,
                   writeBaseline,
-                  latest.item,
+                  latestItem,
                 );
                 if (latestConflicts.length > 0) {
                   logItemPersistence("remote_content_conflict", desired, writeDatabase, {
                     baseRevision: writeBaseline._rev,
-                    remoteRevision: latest.item._rev,
+                    remoteRevision: latestItem._rev,
                     changedFields: latestConflicts,
                   });
                   const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
                   if (sameItemMutationOwner(
                     getItemMutationOwner(activeItem),
                     getItemMutationOwner(desired),
-                  )) listenerApi.dispatch(itemSlice.actions.bufferRemoteItemUpdate(latest.item));
+                  )) listenerApi.dispatch(itemSlice.actions.bufferRemoteItemUpdate(latestItem));
                   return;
                 }
-                db_item = latest.item;
-                if (changedFields.every((field) => _.isEqual(latest.item[field], desired[field]))) {
+                db_item = latestItem;
+                if (changedFields.every((field) => _.isEqual(latestItem[field], desired[field]))) {
                   // Another writer already committed this exact authored intent.
-                  result = { rev: latest.item._rev! };
+                  result = { rev: latestItem._rev! };
                   committed = true;
                   break;
                 }
                 if (attempt === maxRevisionRaceRetries) {
                   logItemPersistence("revision_retry_exhausted", desired, writeDatabase, {
-                    latestRevision: latest.item._rev,
+                    latestRevision: latestItem._rev,
                     attempts: attempt + 1,
                     changedFields,
                   });
@@ -2588,7 +2555,12 @@ listenerMiddleware.startListening({
           : db;
         if (database) {
           try {
-            const stored = await database.get<DBItem & { _conflicts?: string[] }>(activeId, { conflicts: true });
+            // The cache only forwards PouchDB changes. Confirm the event's
+            // revision against the current winning document; historical losing
+            // leaves do not change editor eligibility.
+            const stored = currentItem.type === "song"
+              ? await database.get<DBItem & { _conflicts?: string[] }>(activeId, { conflicts: true })
+              : await database.get<DBItem>(activeId);
             const latestState = listenerApi.getState() as RootState;
             const latestItem = latestState.undoable.present.item;
             const cachedDoc = [
@@ -2605,24 +2577,7 @@ listenerMiddleware.startListening({
               cachedDoc?._rev !== doc._rev ||
               stored._rev !== doc._rev
             ) return;
-            const conflictingRevisions = stored._conflicts ?? [];
-            const saveKey = itemAutosaveKey(latestItem);
-            const fingerprint = itemRevisionConflictFingerprint(conflictingRevisions);
-            if (latestItem.type !== "song" && conflictingRevisions.length > 0 &&
-              reviewedItemRevisionConflicts.get(saveKey) !== fingerprint) {
-              const { _conflicts: _ignoredConflicts, ...latestDocument } = stored;
-              logItemPersistence("remote_revision_conflict", latestItem, database, {
-                winningRevision: stored._rev,
-                conflictingRevisions,
-              });
-              listenerApi.dispatch(itemSlice.actions.bufferItemRevisionConflict({
-                item: latestDocument,
-                revisions: conflictingRevisions,
-              }));
-              return;
-            }
-            const { _conflicts: _ignoredConflicts, ...latestDocument } = stored;
-            doc = latestDocument;
+            doc = stored;
           } catch (error) {
             logItemPersistence("revision_check_failed", currentItem, database, {
               revision: doc._rev,
@@ -2707,11 +2662,14 @@ listenerMiddleware.startListening({
         return;
       }
 
-      if (docMatchesBase) {
-        return;
-      }
-
-      if (docMatchesCurrent) {
+      if (docMatchesBase || docMatchesCurrent) {
+        // A winner can advance only audit metadata while retaining the saved
+        // content. Move the clean editor baseline to that revision without
+        // creating an authored undo step or another database write.
+        if (currentItem.type !== "song" && !currentItem.hasPendingUpdate &&
+          currentItem.baseItem && doc._rev !== currentItem.baseItem._rev) {
+          listenerApi.dispatch(itemSlice.actions.markItemPersisted(doc, currentItem));
+        }
         return;
       }
 
@@ -4599,27 +4557,6 @@ const getPreferenceMutations = (
   return Object.keys(result).length ? result : undefined;
 };
 
-type PendingPreferenceSave = PreferenceMutationValues;
-const pendingPreferenceSaves = new WeakMap<PouchDB.Database, Map<symbol | null, Map<string, PendingPreferenceSave>>>();
-
-const enqueuePreferenceSave = (
-  database: PouchDB.Database,
-  sessionToken: symbol | null,
-  churchId: string | undefined,
-  mutation: PreferenceMutationValues,
-) => {
-  const bySession = pendingPreferenceSaves.get(database) ?? new Map<symbol | null, Map<string, PendingPreferenceSave>>();
-  const byChurch = bySession.get(sessionToken) ?? new Map<string, PendingPreferenceSave>();
-  const key = churchId ?? "local";
-  const pending = byChurch.get(key) ?? {};
-  if (mutation.preferences) pending.preferences = { ...pending.preferences, ...mutation.preferences };
-  if (mutation.monitorSettings) pending.monitorSettings = { ...pending.monitorSettings, ...mutation.monitorSettings };
-  if (mutation.quickLinks) pending.quickLinks = [...(pending.quickLinks ?? []), ...mutation.quickLinks];
-  byChurch.set(key, pending);
-  bySession.set(sessionToken, byChurch);
-  pendingPreferenceSaves.set(database, bySession);
-};
-
 // Only authored setting actions enqueue document patches. Hydration, remote
 // projection, navigation, and render-only Redux changes have no write path.
 listenerMiddleware.startListening({
@@ -4643,7 +4580,7 @@ listenerMiddleware.startListening({
       listenerApi.getOriginalState() as RootState,
     );
     if (!mutation) return;
-    enqueuePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, mutation);
+    enqueuePreferenceMutation(dbAtStart, sessionToken, fireChurchIdAtStart, mutation);
     const isCurrentScope = () => db === dbAtStart &&
       globalFireDbInfo.churchId === fireChurchIdAtStart &&
       getContentDatabaseSessionToken(dbAtStart.name) === sessionToken;
@@ -4660,55 +4597,85 @@ listenerMiddleware.startListening({
       try {
         await serializePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, async () => {
         if (!isCurrentScope()) return;
-        const pendingBySession = pendingPreferenceSaves.get(dbAtStart);
-        const pendingByChurch = pendingBySession?.get(sessionToken);
-        const pending = pendingByChurch?.get(fireChurchIdAtStart ?? "local");
-        if (!pending) return;
-        pendingByChurch?.delete(fireChurchIdAtStart ?? "local");
-        if (pendingByChurch?.size === 0) pendingBySession?.delete(sessionToken);
-        if (pendingBySession?.size === 0) pendingPreferenceSaves.delete(dbAtStart);
+        const pending = getPendingPreferenceMutations(
+          dbAtStart,
+          sessionToken,
+          fireChurchIdAtStart,
+        );
+        if (!pending.length) return;
+        const sequences = pending.map(({ sequence }) => sequence);
 
         const saved: Array<Record<string, unknown>> = [];
 
-        if (pending.preferences) {
+        const preferenceMutations = pending.flatMap(({ values }) =>
+          values.preferences ? [values.preferences] : [],
+        );
+        if (preferenceMutations.length) {
+          const preferencePatch = Object.assign({}, ...preferenceMutations);
           const savedPreferences = await persistPreferenceDocMutation<PreferencesType>(
             dbAtStart,
             PREFERENCES_POUCH_ID,
-            (current) => mergeSettingsFields(current, pending.preferences!),
+            (current) => mergeSettingsFields(current, preferencePatch),
             defaultPreferencesValue,
             isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequences,
+            "preferences",
           );
           if (savedPreferences) saved.push(savedPreferences);
         }
 
-        if (pending.quickLinks?.length) {
+        const quickLinkMutations = pending.flatMap(({ values }) => values.quickLinks ?? []);
+        if (quickLinkMutations.length) {
           const savedQuickLinks = await persistPreferenceDocMutation<QuickLinkType[]>(
             dbAtStart,
             QUICK_LINKS_POUCH_ID,
-            (current) => pending.quickLinks!.reduce(applyQuickLinkMutation, current),
+            (current) => quickLinkMutations.reduce(applyQuickLinkMutation, current),
             defaultQuickLinksValue,
             isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequences,
+            "quickLinks",
           );
           if (savedQuickLinks) saved.push(savedQuickLinks);
         }
 
         let savedMonitorSettings: Record<string, unknown> | undefined;
-        if (pending.monitorSettings) {
+        const monitorMutations = pending.flatMap(({ values }) =>
+          values.monitorSettings ? [values.monitorSettings] : [],
+        );
+        if (monitorMutations.length) {
+          const monitorPatch = Object.assign({}, ...monitorMutations);
           savedMonitorSettings = await persistPreferenceDocMutation<MonitorSettingsType>(
             dbAtStart,
             MONITOR_SETTINGS_POUCH_ID,
-            (current) => mergeSettingsFields(current, pending.monitorSettings!),
+            (current) => mergeSettingsFields(current, monitorPatch),
             defaultMonitorSettingsValue,
             isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequences,
+            "monitorSettings",
           );
           if (savedMonitorSettings) saved.push(savedMonitorSettings);
         }
 
-        if (savedMonitorSettings && pending.monitorSettings && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
+        if (savedMonitorSettings && monitorMutations.length && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
           try {
             await update(
               ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
-              cleanObject({ ...pending.monitorSettings }),
+              cleanObject(Object.assign({}, ...monitorMutations)),
             );
           } catch (error) {
             console.error("Could not mirror monitor settings", error);
@@ -6380,7 +6347,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
 
   if (
     (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-      itemSlice.actions.bufferItemRevisionConflict.match(action) ||
       itemSlice.actions.bufferSongV2RevisionConflict.match(action)) &&
     !itemBelongsToActiveDatabase
   ) {
@@ -6388,14 +6354,12 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
   }
 
   if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferItemRevisionConflict.match(action) ||
     itemSlice.actions.bufferSongV2RevisionConflict.match(action) ||
     itemSlice.actions.mergeRemoteItemUpdate.match(action) ||
     itemSlice.actions.markItemPersisted.match(action)) {
     flushPendingItemMutations(currentOwner);
   }
   if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferItemRevisionConflict.match(action) ||
     itemSlice.actions.bufferSongV2RevisionConflict.match(action)) {
     const pending = pendingItemAutosaves.get(itemAutosaveKey(currentItem));
     const isSongV2Conflict = currentItem.docType === "song-v2-root" ||
@@ -6403,17 +6367,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
     if (pending && !isSongV2Conflict) pendingItemAutosaves.set(itemAutosaveKey(currentItem), {
       ...pending, mutationVersion: ++itemAutosaveMutationVersion,
     });
-  }
-
-  if (itemSlice.actions.keepLocalItemChanges.match(action) ||
-    itemSlice.actions.applyPendingRemoteItem.match(action)) {
-    const reviewedConflict = currentItem.pendingItemRevisionConflict;
-    if (reviewedConflict?.revisions.length) {
-      reviewedItemRevisionConflicts.set(
-        itemAutosaveKey(currentItem),
-        itemRevisionConflictFingerprint(reviewedConflict.revisions),
-      );
-    }
   }
 
   if (itemSlice.actions.applyPendingRemoteItem.match(action)) {

@@ -541,6 +541,28 @@ export const globalFireDbInfo: globalFireBaseInfoType = {
   churchId: "",
 };
 
+let writeAuthorityRevision = 0;
+let observedWriteAuthority = JSON.stringify([
+  globalFireDbInfo.user,
+  globalFireDbInfo.database,
+  globalFireDbInfo.churchId,
+  globalFireDbInfo.writeCapabilities,
+]);
+
+export const getWriteAuthorityRevision = () => writeAuthorityRevision;
+
+const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeCapabilities"]) => {
+  const nextAuthority = JSON.stringify([
+    globalFireDbInfo.user,
+    globalFireDbInfo.database,
+    globalFireDbInfo.churchId,
+    capabilities,
+  ]);
+  if (nextAuthority !== observedWriteAuthority) writeAuthorityRevision += 1;
+  observedWriteAuthority = nextAuthority;
+  globalFireDbInfo.writeCapabilities = capabilities;
+};
+
 const HOST_ID_STORAGE_KEY = "worshipsync_host_id";
 
 const getStableHostId = () => {
@@ -962,12 +984,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.database = "";
       globalFireDbInfo.churchId = "";
       globalFireDbInfo.canWriteSongContent = false;
-      globalFireDbInfo.writeCapabilities = {
+      setGlobalWriteCapabilities({
         presentation: false,
         timers: false,
         serviceRuntime: false,
         serviceManagement: false,
-      };
+      });
       return;
     }
 
@@ -1040,7 +1062,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       hasSharedWriteSession &&
       (normalizedControllerAccess === "music" ||
         normalizedControllerAccess === "full");
-    globalFireDbInfo.writeCapabilities = {
+    setGlobalWriteCapabilities({
       presentation: canWriteControllerData,
       timers: canWriteControllerData,
       serviceRuntime: canWriteControllerData,
@@ -1049,7 +1071,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         (bootstrap.role === "admin" ||
           bootstrap.permissions?.teams === "edit" ||
           bootstrap.permissions?.services === "edit"),
-    };
+    });
     if (bootstrap.sessionKind === "human") {
       const humanUser = getHumanAuth().currentUser;
       if (humanUser) {
@@ -1617,12 +1639,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.database = "demo";
       globalFireDbInfo.churchId = "";
       globalFireDbInfo.canWriteSongContent = true;
-      globalFireDbInfo.writeCapabilities = {
+      setGlobalWriteCapabilities({
         presentation: false,
         timers: false,
         serviceRuntime: false,
         serviceManagement: false,
-      };
+      });
       dispatch({ type: "RESET" });
       navigate(nextPath, { replace: true });
     },

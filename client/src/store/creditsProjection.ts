@@ -25,6 +25,8 @@ type Snapshot = {
   sequence: number | undefined;
 };
 
+export type CreditsPublicationSource = Pick<Snapshot, "list" | "order" | "revisions" | "missingIndex">;
+
 type Change = { id: string; seq: string | number; doc?: unknown; deleted?: boolean };
 
 async function readCredits(db: PouchDB.Database, outlineId: string): Promise<Snapshot> {
@@ -53,6 +55,30 @@ async function readCredits(db: PouchDB.Database, outlineId: string): Promise<Sna
     return { list, order, revisions, missingIndex: !revision, sequence: typeof update_seq === "number" ? update_seq : undefined };
   }
   throw new Error("Credits membership changed while loading");
+}
+
+export async function readCreditsPublicationSnapshot(
+  db: PouchDB.Database,
+  outlineId: string,
+): Promise<CreditsPublicationSource> {
+  const snapshot = await readCredits(db, outlineId);
+  return {
+    list: snapshot.list,
+    order: snapshot.order,
+    revisions: snapshot.revisions,
+    missingIndex: snapshot.missingIndex,
+  };
+}
+
+export function creditsPublicationSnapshotsEqual(
+  left: CreditsPublicationSource,
+  right: CreditsPublicationSource,
+): boolean {
+  return left.missingIndex === right.missingIndex &&
+    isEqual(left.list, right.list) &&
+    isEqual(left.order, right.order) &&
+    isEqual([...left.revisions.entries()].sort(([a], [b]) => a.localeCompare(b)),
+      [...right.revisions.entries()].sort(([a], [b]) => a.localeCompare(b)));
 }
 
 // An atomic keyed read provides a local sequence. Only feed events after that

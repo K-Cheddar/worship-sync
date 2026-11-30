@@ -94,6 +94,7 @@ import {
 import { ActionCreators } from "redux-undo";
 import { loadControllerMediaRouteFolders } from "../../utils/controllerMediaRouteFolders";
 import { startPreferencesProjection } from "../../store/preferencesProjection";
+import { getPendingPreferenceMutations } from "../../utils/preferenceMutationQueue";
 import { subscribeToContentDocumentChanges } from "../../store/itemCacheSync";
 import { beginOutlineContentLifecycle, getOutlineDatabaseKey, getOutlineOwnerKey, setOutlineContentDatabase } from "../../store/outlineContent";
 import type { ItemContentOwner } from "../../types";
@@ -831,6 +832,11 @@ export const useControllerPageLifecycle = () => {
       isCurrentSession: () => current && databaseRef.current === db &&
         getContentDatabaseSessionToken(db.name) === databaseSessionToken,
       isMusic: access === "music",
+      getPendingMutations: () => getPendingPreferenceMutations(
+        db,
+        databaseSessionToken,
+        churchId,
+      ).map(({ values }) => values),
       subscribe: (listener) => {
         preferencesInvalidationRef.current = listener;
         const unsubscribe = subscribeToContentDocumentChanges(db, (changes) =>

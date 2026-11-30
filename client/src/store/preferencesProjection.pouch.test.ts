@@ -19,6 +19,11 @@ import {
   mergeSettingsFields,
   persistPreferenceDocMutation,
 } from "../utils/persistPreferenceMutation";
+import {
+  acknowledgePreferenceMutations,
+  enqueuePreferenceMutation,
+  getPendingPreferenceMutations,
+} from "../utils/preferenceMutationQueue";
 import { loadOrCreatePreferencesBundle } from "../utils/controllerBootstrapDocs";
 
 type TestState = { present: { preferences: ReturnType<typeof preferencesReducer> } };
@@ -44,12 +49,24 @@ const database = (prefix = "preferences-projection") => {
 };
 
 const stops: (() => void)[] = [];
-const project = (db: PouchDB.Database, readDb: PouchDB.Database = db) => {
+const project = (
+  db: PouchDB.Database,
+  readDb: PouchDB.Database = db,
+  owner: { sessionToken: symbol | null; churchId: string } = {
+    sessionToken: null,
+    churchId: "test-church",
+  },
+) => {
   const store = makeStore();
   const stopFeed = startItemCacheSync(db, store.dispatch, { getCachedDocuments: () => [] });
   const stopProjection = startPreferencesProjection(readDb, store as never, {
     isCurrentSession: () => true,
     isMusic: false,
+    getPendingMutations: () => getPendingPreferenceMutations(
+      db,
+      owner.sessionToken,
+      owner.churchId,
+    ).map(({ values }) => values),
     subscribe: (listener) => subscribeToContentDocumentChanges(db, (changes) =>
       listener(changes.map(({ id }) => id)),
     ),
@@ -217,6 +234,97 @@ it("saves independent preference and monitor edits across offline PouchDB replic
   );
   expect(saved).toBeUndefined();
   expect(await updateSequence(local)).toBe(before);
+});
+
+it("converges both projections to the PouchDB winner after independent offline edits commit", async () => {
+  const local = database("preferences-winner-a");
+  const remote = database("preferences-winner-b");
+  await local.put({ _id: PREFERENCES_POUCH_ID, preferences: defaultPreferencesValue, docType: "preferences" });
+  await local.replicate.to(remote);
+  const ownerA = { sessionToken: Symbol("a"), churchId: "church-a" };
+  const ownerB = { sessionToken: Symbol("b"), churchId: "church-a" };
+  const a = project(local, local, ownerA);
+  const b = project(remote, remote, ownerB);
+  await waitFor(() => expect(a.getState().undoable.present.preferences.isInitialized).toBe(true));
+  await waitFor(() => expect(b.getState().undoable.present.preferences.isInitialized).toBe(true));
+
+  const authoredA = { preferences: { defaultSlidesPerRow: 6 } };
+  const authoredB = { preferences: { defaultSlidesPerRow: 9 } };
+  const sequenceA = enqueuePreferenceMutation(local, ownerA.sessionToken, ownerA.churchId, authoredA);
+  const sequenceB = enqueuePreferenceMutation(remote, ownerB.sessionToken, ownerB.churchId, authoredB);
+  a.dispatch(preferencesSlice.actions.setDefaultPreferences(authoredA.preferences));
+  b.dispatch(preferencesSlice.actions.setDefaultPreferences(authoredB.preferences));
+  await persistPreferenceDocMutation<PreferencesType>(
+    local,
+    PREFERENCES_POUCH_ID,
+    (current) => mergeSettingsFields(current, authoredA.preferences),
+    defaultPreferencesValue,
+  );
+  acknowledgePreferenceMutations(local, ownerA.sessionToken, ownerA.churchId, [sequenceA], "preferences");
+  await persistPreferenceDocMutation<PreferencesType>(
+    remote,
+    PREFERENCES_POUCH_ID,
+    (current) => mergeSettingsFields(current, authoredB.preferences),
+    defaultPreferencesValue,
+  );
+  acknowledgePreferenceMutations(remote, ownerB.sessionToken, ownerB.churchId, [sequenceB], "preferences");
+  expect(getPendingPreferenceMutations(local, ownerA.sessionToken, ownerA.churchId)).toEqual([]);
+  expect(getPendingPreferenceMutations(remote, ownerB.sessionToken, ownerB.churchId)).toEqual([]);
+
+  await local.sync(remote);
+  const winner = (await local.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences;
+  expect((await remote.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences).toEqual(winner);
+  await waitFor(() => expect(a.getState().undoable.present.preferences.preferences).toEqual(winner));
+  await waitFor(() => expect(b.getState().undoable.present.preferences.preferences).toEqual(winner));
+  expect(a.getState().undoable.present.preferences.preferences).toEqual(
+    b.getState().undoable.present.preferences.preferences,
+  );
+  expect(await liveLeaves(local, PREFERENCES_POUCH_ID)).toBe(2);
+});
+
+it("protects an explicit pending edit during an incoming projection, then releases it on acknowledgment", async () => {
+  const local = database("preferences-pending-local");
+  const remote = database("preferences-pending-remote");
+  await local.put({ _id: PREFERENCES_POUCH_ID, preferences: defaultPreferencesValue, docType: "preferences" });
+  await local.replicate.to(remote);
+  const owner = { sessionToken: Symbol("pending"), churchId: "church-pending" };
+  const store = project(local, local, owner);
+  await waitFor(() => expect(store.getState().undoable.present.preferences.isInitialized).toBe(true));
+
+  const intended = { preferences: { defaultSlidesPerRow: 11 } };
+  const sequence = enqueuePreferenceMutation(local, owner.sessionToken, owner.churchId, intended);
+  store.dispatch(preferencesSlice.actions.setDefaultPreferences(intended.preferences));
+  const savedRemote = await remote.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID);
+  await remote.put({ ...savedRemote, preferences: { ...savedRemote.preferences, defaultSlidesPerRow: 5 } });
+  await remote.replicate.to(local);
+  await waitFor(() => expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(11));
+
+  await persistPreferenceDocMutation<PreferencesType>(
+    local,
+    PREFERENCES_POUCH_ID,
+    (current) => mergeSettingsFields(current, intended.preferences),
+    defaultPreferencesValue,
+  );
+  acknowledgePreferenceMutations(local, owner.sessionToken, owner.churchId, [sequence], "preferences");
+  await waitFor(() => expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(11));
+});
+
+it("keeps pending preference intentions isolated by database session and church", async () => {
+  const db = database("preferences-owner-boundary");
+  await db.put({ _id: PREFERENCES_POUCH_ID, preferences: defaultPreferencesValue, docType: "preferences" });
+  const ownerA = { sessionToken: Symbol("account-a"), churchId: "church-a" };
+  const ownerB = { sessionToken: Symbol("account-b"), churchId: "church-b" };
+  enqueuePreferenceMutation(db, ownerA.sessionToken, ownerA.churchId, {
+    preferences: { defaultSlidesPerRow: 12 },
+  });
+  const storeA = project(db, db, ownerA);
+  const storeB = project(db, db, ownerB);
+  await waitFor(() => expect(storeA.getState().undoable.present.preferences.isInitialized).toBe(true));
+  await waitFor(() => expect(storeB.getState().undoable.present.preferences.isInitialized).toBe(true));
+  expect(storeA.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(12);
+  expect(storeB.getState().undoable.present.preferences.preferences.defaultSlidesPerRow)
+    .toBe(defaultPreferencesValue.defaultSlidesPerRow);
+  expect(getPendingPreferenceMutations(db, ownerB.sessionToken, ownerB.churchId)).toEqual([]);
 });
 
 it("retries a real stale preference write after another handle changes an independent field", async () => {

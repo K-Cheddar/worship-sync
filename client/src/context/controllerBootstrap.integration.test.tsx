@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { Provider } from "react-redux";
 import { MemoryRouter } from "react-router-dom";
 import ControllerInfoProvider from "./controllerInfo";
-import { GlobalInfoContext } from "./globalInfo";
+import { GlobalInfoContext, globalFireDbInfo } from "./globalInfo";
 import { ToastProvider } from "./toastContext";
 import { useSelector } from "../hooks";
 import store from "../store/store";
@@ -26,6 +26,7 @@ const mockGet = jest.fn(async (id: string) => {
   return mockDocs.get(id);
 });
 const mockPulls: Array<{ emit: (event: string, value?: unknown) => void }> = [];
+const mockChangeFeeds: Array<{ emit: (event: string, value?: unknown) => void }> = [];
 const applicationPuts = () => mockPut.mock.calls.filter(([doc]) => !String(doc._id).startsWith("_local/"));
 // The default Jest mapper replaces controllerInfo for component tests. These
 // consumers must share the actual provider/context to exercise early DB access.
@@ -41,9 +42,35 @@ const mockHandle = () => {
 jest.mock("pouchdb-browser", () => ({ __esModule: true, default: jest.fn((name: string) => ({
   name, get: mockGet, put: mockPut, destroy: jest.fn().mockResolvedValue(undefined),
   info: jest.fn(async () => ({ doc_count: mockDocs.size })),
-  allDocs: jest.fn(async () => ({ rows: [], update_seq: 0 })), changes: mockHandle, sync: mockHandle,
+  allDocs: jest.fn(async (options: { keys?: string[]; include_docs?: boolean } = {}) => {
+    const allowed = options.keys ? new Set(options.keys) : undefined;
+    const rows = [...mockDocs.entries()]
+      .filter(([id]) => !allowed || allowed.has(id))
+      .map(([id, doc]) => ({
+        id,
+        key: id,
+        value: { rev: doc._rev ?? "1-mock" },
+        ...(options.include_docs ? { doc } : {}),
+      }));
+    return { rows, update_seq: rows.length };
+  }),
+  changes: () => {
+    const feed = mockHandle();
+    mockChangeFeeds.push(feed);
+    return feed;
+  },
+  sync: mockHandle,
   replicate: { to: (_target: unknown, options: { batch_size?: number; selector?: unknown }) => {
     const handle = mockHandle();
+    const emit = handle.emit;
+    handle.emit = (event, value) => {
+      if (event === "complete") {
+        for (const [id, doc] of mockDocs) {
+          for (const feed of mockChangeFeeds) feed.emit("change", { id, doc });
+        }
+      }
+      emit(event, value);
+    };
     if (options.selector) mockPulls.push(handle);
     return handle;
   } },
@@ -84,6 +111,8 @@ describe("controller bootstrap production consumers", () => {
   beforeEach(() => {
     store.dispatch({ type: "RESET" });
     mockDocs.clear(); mockPut.mockClear(); mockGet.mockClear(); mockPulls.length = 0;
+    mockChangeFeeds.length = 0;
+    globalFireDbInfo.churchId = "church-1";
     global.fetch = jest.fn().mockResolvedValue({ headers: { get: () => "application/json" }, json: async () => ({ success: true }) });
     global.BroadcastChannel = jest.fn(() => ({ close: jest.fn(), postMessage: jest.fn(), addEventListener: jest.fn(), removeEventListener: jest.fn() })) as unknown as typeof BroadcastChannel;
   });
@@ -124,14 +153,22 @@ describe("controller bootstrap production consumers", () => {
     await screen.findAllByRole("button", { name: "Saved Aux" });
     expect(applicationPuts()).toHaveLength(0);
   });
-  it("creates defaults once after a successful empty remote pull", async () => {
+  it("creates an empty outline once without materializing virtual preference defaults", async () => {
     mount();
     await waitFor(() => expect(mockPulls).toHaveLength(1));
     expect(mockPut).not.toHaveBeenCalled();
     act(() => mockPulls[0].emit("complete", { ok: true }));
     await screen.findAllByRole("button", { name: "New Outline" });
-    await waitFor(() => expect(applicationPuts()).toHaveLength(6));
-    expect(new Set(applicationPuts().map(([doc]) => doc._id)).size).toBe(6);
+    await waitFor(() => expect(applicationPuts()).toHaveLength(2));
+    expect(new Set(applicationPuts().map(([doc]) => doc._id))).toEqual(
+      new Set(["New Outline", "ItemLists"]),
+    );
+    const preferenceDocumentIds = new Set<string>([
+      PREFERENCES_POUCH_ID,
+      QUICK_LINKS_POUCH_ID,
+      MONITOR_SETTINGS_POUCH_ID,
+    ]);
+    expect(applicationPuts().some(([doc]) => preferenceDocumentIds.has(String(doc._id)))).toBe(false);
   });
   it("initializes a genuinely empty aux scope after verified registry hydration", async () => {
     mount();
