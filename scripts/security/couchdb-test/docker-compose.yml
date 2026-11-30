@@ -1,0 +1,15 @@
+services:
+  couchdb:
+    image: couchdb:${COUCHDB_TEST_VERSION:-3.5.3}
+    environment:
+      COUCHDB_USER: ${COUCHDB_TEST_ADMIN_USER:?generated test admin user required}
+      COUCHDB_PASSWORD: ${COUCHDB_TEST_ADMIN_PASSWORD:?generated test admin password required}
+    ports:
+      - 127.0.0.1:${COUCHDB_TEST_PORT:?generated loopback test port required}:5984
+    volumes:
+      - ./couchdb-tenant-isolation.ini:/opt/couchdb/etc/local.d/couchdb-tenant-isolation.ini:ro
+      - couchdb-test-data:/opt/couchdb/data
+    restart: "no"
+
+volumes:
+  couchdb-test-data:

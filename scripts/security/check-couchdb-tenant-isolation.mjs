@@ -7,6 +7,8 @@
 
 const required = [
   "COUCHDB_BASE_URL",
+  "COUCHDB_INSPECT_USERNAME",
+  "COUCHDB_INSPECT_PASSWORD",
   "TENANT_A_DB",
   "TENANT_B_DB",
   "OLD_AUTHSESSION",
@@ -103,9 +105,31 @@ const expectScopedSession = async (
   else fail(`${label}: unexpected identity or roles`, status);
 };
 
+const assertDatabaseAvailable = async (databaseName) => {
+  const db = encodeURIComponent(databaseName);
+  const inspection = await request(`/${db}`, {
+    Authorization: `Basic ${Buffer.from(
+      `${process.env.COUCHDB_INSPECT_USERNAME}:${process.env.COUCHDB_INSPECT_PASSWORD}`,
+    ).toString("base64")}`,
+  });
+  if (inspection.status === 200) {
+    pass(`${databaseName}: database exists (verified with inspection credential)`);
+    return;
+  }
+  if (inspection.status === 404) {
+    console.error(`UNAVAILABLE ${databaseName}: CouchDB reports that the database does not exist.`);
+  } else {
+    console.error(`UNAVAILABLE ${databaseName}: existence could not be verified (HTTP ${inspection.status}).`);
+  }
+  process.exitCode = 1;
+  throw new Error("Database preflight failed; authorization results would be inconclusive.");
+};
+
 try {
   const a = encodeURIComponent(process.env.TENANT_A_DB);
   const b = encodeURIComponent(process.env.TENANT_B_DB);
+  await assertDatabaseAvailable(process.env.TENANT_A_DB);
+  await assertDatabaseAvailable(process.env.TENANT_B_DB);
   const oldCookie = { Cookie: `AuthSession=${process.env.OLD_AUTHSESSION}` };
   const oldBasic = {
     Authorization: `Basic ${Buffer.from(

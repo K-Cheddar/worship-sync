@@ -20,6 +20,11 @@ jest.mock("../utils/environment", () => ({
   isPackagedElectronRenderer: () => false,
 }));
 
+jest.mock("../utils/couchDbCredentials", () => ({
+  isScopedCouchDbAuthEnabled: () =>
+    (globalThis as any).__worshipSyncScopedCouchDbAuth === true,
+}));
+
 jest.mock("./api", () => ({
   createBoardRequestHeaders: () => ({}),
 }));
@@ -59,7 +64,12 @@ const mockPouchDB = jest.requireMock("pouchdb-browser").default as jest.Mock;
 
 const Consumer = () => {
   const sync = useBoardSync();
-  return <div data-testid="status">{sync?.status}</div>;
+  return (
+    <>
+      <div data-testid="status">{sync?.status}</div>
+      <div data-testid="message">{sync?.connectionStatus.message}</div>
+    </>
+  );
 };
 
 const renderProvider = (contextValue: unknown) =>
@@ -104,6 +114,7 @@ describe("BoardSyncProvider auth gating", () => {
   let warnSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = false;
     mockPouchDB.mockReset();
     mockPouchDB.mockImplementation(() => ({
       close: jest.fn(),
@@ -117,6 +128,7 @@ describe("BoardSyncProvider auth gating", () => {
   });
 
   afterEach(() => {
+    delete (globalThis as any).__worshipSyncScopedCouchDbAuth;
     global.fetch = originalFetch;
     warnSpy.mockRestore();
   });
@@ -136,6 +148,21 @@ describe("BoardSyncProvider auth gating", () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.getByTestId("status")).toHaveTextContent("connecting");
+  });
+
+  it("does not access the shared boards database in scoped mode", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+
+    renderProvider({ database: "church-db", loginState: "success" });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("status")).toHaveTextContent("failed"),
+    );
+    expect(screen.getByTestId("message")).toHaveTextContent(
+      "Discussion boards are unavailable in scoped authentication mode",
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockPouchDB).not.toHaveBeenCalled();
   });
 
   it("stops (rather than retry-loops) when the session has expired", async () => {

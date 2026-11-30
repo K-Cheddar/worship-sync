@@ -21,6 +21,7 @@ import type { BoardConnectionStatus } from "./useBoardData";
 import { createBoardRequestHeaders } from "./api";
 import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
+import { isScopedCouchDbAuthEnabled } from "../utils/couchDbCredentials";
 
 const BOARD_SESSION_TIMEOUT_MS = 15000;
 const getRetryDelay = (attempt: number) => Math.min(30000, 5000 * 2 ** attempt);
@@ -68,6 +69,7 @@ export type BoardSyncStatus = BoardConnectionStatus["status"] | "paused";
 type BoardSyncConnectionStatus = {
   status: BoardSyncStatus;
   retryCount: number;
+  message?: string;
 };
 
 export type BoardSyncChange = {
@@ -144,6 +146,7 @@ const getBoardSession = async () => {
 const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const { database, loginState } = useContext(GlobalInfoContext) || {};
   const isAuthenticated = loginState === "success";
+  const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
   const [retryNonce, setRetryNonce] = useState(0);
   const [connectionStatus, setConnectionStatus] =
@@ -229,6 +232,21 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   }, [db]);
 
   useEffect(() => {
+    if (scopedCouchDbAuthEnabled) {
+      clearRetryTimeout();
+      retryCountRef.current = 0;
+      setDb(undefined);
+      void closeConnections();
+      setConnectionStatus({
+        status: "failed",
+        retryCount: 0,
+        message: "Discussion boards are unavailable in scoped authentication mode. Board database authorization is planned for a later phase.",
+      });
+      return () => {
+        clearRetryTimeout();
+        void closeConnections();
+      };
+    }
     // Still loading the church context — genuinely mid-connect.
     if (!database) {
       setConnectionStatus({ status: "connecting", retryCount: 0 });
@@ -461,7 +479,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       void closeConnections();
       setDb(undefined);
     };
-  }, [database, isAuthenticated, retryNonce, clearRetryTimeout, closeConnections]);
+  }, [database, isAuthenticated, retryNonce, clearRetryTimeout, closeConnections, scopedCouchDbAuthEnabled]);
 
   const value = useMemo(
     () => ({

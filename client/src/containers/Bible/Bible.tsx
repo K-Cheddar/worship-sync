@@ -172,6 +172,7 @@ const Bible = () => {
     db,
     bibleDb,
     bibleDbProgress,
+    bibleSyncAvailability,
     isMobile = false,
   } = useContext(ControllerInfoContext) || {};
   const { access, loginState } = useContext(GlobalInfoContext) || {};
@@ -932,6 +933,14 @@ const Bible = () => {
         </div>
       )}
       <div className="text-base px-2 pt-2 h-full flex flex-col gap-2">
+        {bibleSyncAvailability === "unavailable-scoped-auth" && (
+          <div className="rounded-lg border border-amber-400/40 bg-amber-500/10 p-3 text-sm text-amber-50" role="status">
+            <p className="font-semibold">Bible lookup is unavailable in scoped authentication mode.</p>
+            <p className="mt-1 text-amber-100/90">
+              Bible database access will be enabled in a later authorization phase. Your church content remains available.
+            </p>
+          </div>
+        )}
         {isOfflineGuest && (
           <div className="rounded-lg border border-yellow-400/40 bg-yellow-500/10 p-3 text-sm text-yellow-50">
             <p className="font-semibold">

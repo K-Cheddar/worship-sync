@@ -4,10 +4,20 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import https from "node:https";
+import { fileURLToPath } from "node:url";
+import dotenv from "dotenv";
+import {
+  getAllowedExternalHosts,
+  isAllowedExternalHost,
+  resolvePublicAddress,
+} from "./capacitor-android-network-security.mjs";
 
 const PORT = 8888;
 const TARGET_HOST = "local.worshipsync.net";
 const TARGET_PORT = 5000;
+const CLIENT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+dotenv.config({ path: path.join(CLIENT_DIR, ".env.local"), override: false });
+dotenv.config({ path: path.join(CLIENT_DIR, ".env"), override: false });
 const STATE_PATH = path.join(os.tmpdir(), "worshipsync-capacitor-android-network.json");
 
 const argument = (name) => {
@@ -111,6 +121,7 @@ const restoreNetwork = ({ adb, serial, previousProxy }) => {
 };
 
 const startConnectProxy = () => {
+  const allowedExternalHosts = getAllowedExternalHosts();
   const server = net.createServer((client) => {
     let requestBuffer = Buffer.alloc(0);
     let connected = false;
@@ -123,25 +134,48 @@ const startConnectProxy = () => {
       const firstLine = headers.split("\r\n", 1)[0];
       const match = /^CONNECT\s+([^\s]+)\s+HTTP\/1\.[01]$/i.exec(firstLine);
       const endpoint = match?.[1] || "";
-      if (endpoint.toLowerCase() !== `${TARGET_HOST}:${TARGET_PORT}`) {
+      let target;
+      try {
+        target = new URL(`http://${endpoint}`);
+      } catch {
         client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
       }
-      const upstream = net.connect(TARGET_PORT, TARGET_HOST);
-      upstream.once("connect", () => {
-        connected = true;
-        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-        const extra = requestBuffer.subarray(headerEnd + 4);
-        if (extra.length) upstream.write(extra);
-        upstream.pipe(client);
-        client.pipe(upstream);
-      });
-      upstream.once("error", () => {
+      if (target.username || target.password || target.pathname !== "/" || target.search || target.hash) {
+        client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const hostname = target.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      const port = Number(target.port || 80);
+      const isLocalApi = hostname === TARGET_HOST && port === TARGET_PORT;
+      if (!isLocalApi && (port !== 443 || !isAllowedExternalHost(hostname, allowedExternalHosts))) {
+        client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      const connectUpstream = async () => {
+        const address = isLocalApi
+          ? { address: "127.0.0.1", family: 4 }
+          : await resolvePublicAddress(hostname);
+        const upstream = net.connect({ host: address.address, family: address.family, port: isLocalApi ? TARGET_PORT : 443 });
+        upstream.once("connect", () => {
+          connected = true;
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          const extra = requestBuffer.subarray(headerEnd + 4);
+          if (extra.length) upstream.write(extra);
+          upstream.pipe(client);
+          client.pipe(upstream);
+        });
+        upstream.once("error", () => {
+          if (!connected) client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+          else client.destroy();
+        });
+        client.once("error", () => upstream.destroy());
+        client.once("close", () => upstream.destroy());
+      };
+      void connectUpstream().catch(() => {
         if (!connected) client.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
         else client.destroy();
       });
-      client.once("error", () => upstream.destroy());
-      client.once("close", () => upstream.destroy());
     };
     client.on("data", onData);
     client.once("error", () => undefined);
@@ -173,7 +207,7 @@ const setup = async () => {
     throw error;
   }
   console.log(`Android device: ${serial}`);
-  console.log(`CONNECT proxy: 127.0.0.1:${PORT} -> ${TARGET_HOST}:${TARGET_PORT}`);
+  console.log(`CONNECT proxy: local API ${TARGET_HOST}:${TARGET_PORT}; allowlisted public HTTPS services on port 443`);
   console.log(`Local API TLS: validated${trustsLocalMkcert ? " with the existing mkcert root CA" : " using Node's default trust store"}`);
   console.log("Android debug build must trust the installed public mkcert root CA. The app contains no private key.");
   console.log("Proxy is running. Press Ctrl+C to restore the prior proxy settings, or use npm run cap:network:android:cleanup.");

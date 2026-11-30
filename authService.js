@@ -46,7 +46,7 @@ import {
   withSmsConsentMutationLock,
   verifySmsConsentCode,
 } from "./server/smsConsent.js";
-import { ensureWorshipSyncContentDatabase } from "./server/couchContentDatabase.js";
+import { ensureWorshipSyncContentDatabaseForAuthMode } from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
 import { isRecoverableInvalidHumanSessionError } from "./server/authSessionRecovery.js";
 import { getInviteMembershipConflict } from "./server/inviteMembershipGuards.js";
@@ -1001,6 +1001,21 @@ const sendEmail = async (payload = {}) => {
   const controller = timeoutMs ? new AbortController() : null;
   let timeoutHandle;
   const send = async () => {
+    if (process.env.WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY === "true") {
+      if (requireProviderAcceptance) {
+        const error = new Error("External email delivery is disabled for this development server.");
+        error.name = "ExternalDeliveryDisabledError";
+        throw error;
+      }
+      logAuthEvent("log", "email.debug", {
+        to: emailPayload.to,
+        subject: emailPayload.subject,
+        tags: emailPayload.tags || {},
+        replyTo: emailPayload.replyTo,
+        deliveryDisabled: true,
+      });
+      return null;
+    }
     if (
       process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
       typeof sendEmailForServerTests === "function"
@@ -4272,7 +4287,7 @@ const createChurchWithRootAdmin = async ({
   // Content libraries replicate from CouchDB `worship-sync-<key>`. Create that
   // DB before the church membership so a new church is never left pointing at
   // a missing remote (controller hangs on "Songs are loading...").
-  await ensureWorshipSyncContentDatabase(churchId);
+  await ensureWorshipSyncContentDatabaseForAuthMode(churchId);
 
   const church = {
     churchId,

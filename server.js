@@ -57,7 +57,17 @@ import {
   validateBoardPostTextUpdate,
 } from "./server/boardService.js";
 import { getChurchIntegrationsPath } from "./server/churchIntegrations.js";
-import { ensureWorshipSyncContentDatabase } from "./server/couchContentDatabase.js";
+import {
+  ensureWorshipSyncContentDatabase,
+  ensureNewWorshipSyncContentDatabaseSecure,
+} from "./server/couchContentDatabase.js";
+import {
+  issueCouchDbJwt,
+} from "./server/couchDbJwt.js";
+import {
+  createCouchDbCredentialsHandler,
+  setNoStoreHeaders,
+} from "./server/couchDbCredentialApi.js";
 import {
   createRestreamService,
   normalizeRestreamPostedAtMs,
@@ -125,6 +135,12 @@ import { readReleaseNotes } from "./server/releaseNotes.js";
 const packageJson = JSON.parse(readFileSync("./package.json", "utf8"));
 
 dotenv.config();
+
+// Compatibility mode is intentionally opt-in and is not a remediated state.
+const couchDbAuthMode = String(process.env.COUCHDB_AUTH_MODE || "").trim().toLowerCase();
+if (!["legacy", "scoped"].includes(couchDbAuthMode)) {
+  throw new Error("COUCHDB_AUTH_MODE must be explicitly set to either legacy or scoped.");
+}
 
 const minimumSupportedWebVersion = resolveMinimumSupportedWebVersion(
   process.env.MIN_SUPPORTED_WEB_VERSION,
@@ -3796,6 +3812,12 @@ app.get("/bible", async (req, res) => {
 
 app.use(
   "/db",
+  (_req, res, next) => {
+    if (couchDbAuthMode === "scoped") {
+      return res.status(410).json({ error: "Legacy CouchDB access is disabled." });
+    }
+    return next();
+  },
   requireAppSession,
   createCouchDatabasePathGuard(toWorshipSyncContentDbName),
   async (req, res) => {
@@ -4056,7 +4078,14 @@ app.all("/api/mux/*path", (_req, res) =>
 
 // Database sessions are issued from server-side CouchDB credentials. Require
 // an existing WorshipSync app session before setting the CouchDB cookie.
-app.get("/api/getDbSession", requireAppSession, async (req, res) => {
+app.get(
+  "/api/getDbSession",
+  (_req, res, next) =>
+    couchDbAuthMode === "scoped"
+      ? res.status(410).json({ error: "Legacy CouchDB sessions are disabled." })
+      : next(),
+  requireAppSession,
+  async (req, res) => {
   try {
     // New churches need an empty CouchDB content DB before the client can
     // finish initial replication. Ensure it here so already-created churches
@@ -4094,31 +4123,16 @@ app.get("/api/getDbSession", requireAppSession, async (req, res) => {
 
     const cookies = loginResp.headers["set-cookie"];
 
-    // delete cookies from .worshipsync.net
-    const reqCookieHeader = req.headers.cookie || "";
-    if (reqCookieHeader) {
-      const cookieNames = Array.from(
-        new Set(
-          reqCookieHeader
-            .split(";")
-            .map((c) => c.split("=")[0].trim())
-            .filter(Boolean),
-        ),
+    // Clear only the old CouchDB cookie at the domain/path where this route
+    // issued it. Never expire Firebase or WorshipSync authentication cookies.
+    const hasCouchDbCookie = (req.headers.cookie || "")
+      .split(";")
+      .some((cookie) => cookie.trim().split("=", 1)[0] === "AuthSession");
+    if (hasCouchDbCookie) {
+      res.append(
+        "Set-Cookie",
+        "AuthSession=; Path=/; Domain=.worshipsync.net; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Secure; HttpOnly; SameSite=None",
       );
-      const domainsToClear = [
-        "worshipsync.net",
-        ".worshipsync.net",
-        "www.worshipsync.net",
-        "db.worshipsync.net",
-      ];
-      cookieNames.forEach((name) => {
-        domainsToClear.forEach((domain) => {
-          res.append(
-            "Set-Cookie",
-            `${name}=; Path=/; Domain=${domain}; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Secure; HttpOnly; SameSite=None`,
-          );
-        });
-      });
     }
 
     if (cookies?.length) {
@@ -4143,7 +4157,28 @@ app.get("/api/getDbSession", requireAppSession, async (req, res) => {
       message: "Failed to establish session",
     });
   }
-});
+  },
+);
+
+app.get(
+  "/api/couchdb/credentials",
+  setNoStoreHeaders,
+  (req, res, next) =>
+    couchDbAuthMode === "scoped"
+      ? next()
+      : res.status(410).json({ error: "Scoped CouchDB authentication is not enabled." }),
+  requireAppSession,
+  createCouchDbCredentialsHandler({
+    resolveRequestBootstrap,
+    ensureDatabaseSecure: (database) =>
+      ensureNewWorshipSyncContentDatabaseSecure(database, {
+        host: process.env.COUCHDB_HOST,
+        user: process.env.COUCHDB_PROVISIONER_USER,
+        password: process.env.COUCHDB_PROVISIONER_PASSWORD,
+      }),
+    issueCredential: issueCouchDbJwt,
+  }),
+);
 
 setupExpressErrorHandler(app);
 
@@ -4208,6 +4243,10 @@ let activeHttpServer = null;
 let shutdownStarted = false;
 
 const startServerBackgroundWork = () => {
+  if (process.env.WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS === "true") {
+    console.log("Background recovery and schedule dispatch workers are disabled by WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS.");
+    return;
+  }
   startIntakeSubmissionDigestRecovery();
   startScheduleResponseDigestRecovery();
   startTeamSchedulePublicationEventRecovery();

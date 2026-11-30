@@ -1,0 +1,43 @@
+import { resolveCouchDbCapabilities } from "./couchDbJwt.js";
+
+export const setNoStoreHeaders = (_req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("Pragma", "no-cache");
+  next();
+};
+
+export const createCouchDbCredentialsHandler = ({
+  resolveRequestBootstrap,
+  ensureDatabaseSecure,
+  issueCredential,
+}) => async (req, res) => {
+  try {
+    const bootstrap = await resolveRequestBootstrap(req);
+    const resolved = resolveCouchDbCapabilities(bootstrap);
+    await ensureDatabaseSecure(resolved.database);
+    const credential = issueCredential({ bootstrap });
+    if (credential.database !== resolved.database) {
+      return res.status(403).json({ error: "That content database is not available." });
+    }
+    return res.json({
+      database: credential.database,
+      token: credential.token,
+      expiresAt: credential.expiresAt,
+    });
+  } catch (error) {
+    const statusCode = Number.isInteger(error?.statusCode)
+      ? error.statusCode
+      : 503;
+    // Do not include tokens, private keys, or upstream response bodies in logs.
+    console.error("Scoped CouchDB credential request failed:", {
+      statusCode,
+      code: error?.code || "",
+    });
+    return res.status(statusCode).json({
+      error:
+        statusCode === 401 || statusCode === 403
+          ? error.message
+          : "Scoped content synchronization is unavailable.",
+    });
+  }
+};

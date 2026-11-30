@@ -1,8 +1,10 @@
 # P0: CouchDB tenant isolation and credential cutover
 
-**Status:** Deployment plan; not applied to production.
+**Status:** Scoped implementation and isolated test harness are in this repository; production cutover has not been applied.
 **Severity:** P0 production security vulnerability, confirmed by the current request.
 **Authorization:** Current user request. No production configuration, credential, database, or client changes have been made.
+
+The deployment files in this repository do not identify the production CouchDB version. The isolated harness defaults to CouchDB 3.5.3 and accepts `COUCHDB_TEST_VERSION`; operators must establish the actual cluster version and run the entire harness against that exact patch before cutover.
 
 ## Confirmed finding
 
@@ -158,6 +160,8 @@ After the read-only inspection confirms both tenant DB names and the scoped JWT 
 
 ```text
 COUCHDB_BASE_URL=https://<couchdb-origin>
+COUCHDB_INSPECT_USERNAME=<read-only inspection administrator>
+COUCHDB_INSPECT_PASSWORD=<read-only inspection password>
 TENANT_A_DB=<church-A-content-db>
 TENANT_B_DB=<church-B-content-db>
 OLD_AUTHSESSION=<captured-old-cookie-value>
@@ -213,6 +217,74 @@ GET /<Bible db>/_security
 
 Never put passwords/cookies in shell arguments committed to a script. Use an approved secret store or an interactive credential helper. Record only HTTP status, redacted `userCtx`, role names, DB names, validator revision, counts, and result pass/fail.
 
+### Reproducible isolated integration test
+
+The harness creates a fresh RSA key pair, random CouchDB administrator, random port, temporary CouchDB data volume, and synthetic A/B tenant databases. CouchDB binds only to `127.0.0.1`; the signing private key remains in process memory, while generated admin credentials are written to a temporary env file that is removed after the run. Tests create and delete only random synthetic databases. The harness refuses `NODE_ENV=production` and does not read production CouchDB variables.
+
+```sh
+node scripts/security/run-couchdb-tenant-integration.mjs
+# Optional production-matched image after its exact version is known:
+COUCHDB_TEST_VERSION=3.5.3 node scripts/security/run-couchdb-tenant-integration.mjs
+node --test server/couchContentDatabase.test.js server/couchDbJwt.test.js server/couchDbCredentialApi.test.js
+npm run test:cap:network --prefix client
+```
+
+Docker Engine with the Compose plugin is required for the first command. If unavailable, report the missing service; the Node unit tests remain runnable. The harness verifies CouchDB auth and real PouchDB pull, push, denied per-document writes, bulk replication, attachments, conflicts, tombstones, checkpoints, expiry renewal, and synthetic legacy credential revocation. No production database is a test target.
+
+### Version-specific production containment commands (prepare only)
+
+These are change-window commands, not part of app startup. They have **not** been executed. First confirm the CouchDB release, all node names from `GET /_membership`, backup recovery, the old account type, and a replacement server-only administrator. The config API examples below use CouchDB 3.5's per-node `_config` endpoint. URL-encode node names (including `@`) and the `rsa:<kid>` key name. `curl --user "$COUCHDB_ADMIN_USERNAME"` prompts for the password; do not put passwords or tokens in command arguments or logs.
+
+For every node, remove cookie auth and require authenticated database access, while retaining JWT and default Basic auth for the separate server administrator:
+
+```sh
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '"jwt, default"' \
+  "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/chttpd/authentication_handlers"
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '"true"' \
+  "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/chttpd/require_valid_user"
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '"admin_only"' \
+  "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/couchdb/default_security"
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '"exp,iat,iss,aud"' \
+  "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/jwt_auth/required_claims"
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' --data-binary '"<JSON-escaped-PEM-public-key>"' \
+  "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/jwt_keys/rsa%3A$COUCHDB_JWT_KEY_ID"
+```
+
+The application signs `RS256` tokens and sets `kid=$COUCHDB_JWT_KEY_ID`; CouchDB receives only the matching public key. Keep `COUCHDB_JWT_PRIVATE_KEY` in the server secret store, set the same key id, issuer, audience, and a TTL no greater than 300 seconds in the server environment, then verify the effective settings on every node. To retire a previous key after the overlap period, delete its `jwt_keys/rsa%3A<old-kid>` entry from every node and verify that old-key tokens fail. Do not remove a key while tokens signed by it are expected to remain valid.
+
+Revoke or rotate the old shared identity only after identifying whether it is a regular `_users` account, a CouchDB `[admins]` entry, or both. Keep a distinct provisioner/admin account available for server operations. For a regular `_users` identity, read its current revision, then delete that exact identity document using the approved admin credential:
+
+```sh
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" \
+  "$COUCHDB_BASE_URL/_users/org.couchdb.user%3A$COUCHDB_SHARED_USERNAME"
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X DELETE \
+  "$COUCHDB_BASE_URL/_users/org.couchdb.user%3A$COUCHDB_SHARED_USERNAME?rev=<recorded-rev>"
+```
+
+If the identity is configured as a server administrator, rotate it using the version/provider-supported administrator-management procedure after a replacement admin is confirmed. Removing an `_admin` identity does not become safe merely because database `_security` is configured: an administrator bypasses database member restrictions. Finally, explicitly deny anonymous access and verify `GET /_session`, the same captured old cookie, the same old password, and a valid tenant token using GET-only requests on each node.
+
+For a canary only, first lock the DB down, then install the validator and grant the tenant role through the reviewed provisioning tool:
+
+```sh
+curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"admins":{"names":[],"roles":["_admin"]},"members":{"names":[],"roles":["ws:content:provisioning-lock"]}}' \
+  "$COUCHDB_BASE_URL/<canary-db>/_security"
+COUCHDB_PROVISIONER_USER="$COUCHDB_ADMIN_USERNAME" \
+  node scripts/security/provision-couchdb-content-security.mjs --apply --database-key <canary-content-key>
+```
+
+For a production database backfill, use the same inspected key list and require an approved backup/change window. The tool rejects `--apply` under `NODE_ENV=production` unless `--confirm-production-change` is also present. Run it one bounded batch at a time and verify every result before issuing tenant credentials. Do not run the write commands above in production without the separate explicit approval specified by the change process.
+
+After a staged backfill, enable `COUCHDB_AUTH_MODE=scoped` on the application server and `VITE_COUCHDB_AUTH_MODE=scoped` in the web/Electron client build. Keep `COUCHDB_PROVISIONER_USER/PASSWORD` separate from the old shared identity. Confirm browser CORS allows `Authorization` and the exact client origins; CORS is not an authorization control. `/api/getDbSession` and `/db` return 410 in scoped mode, and Bible/board replication reports unavailable until its separate migration is complete.
+
+`node scripts/security/check-couchdb-tenant-isolation.mjs` now takes `COUCHDB_INSPECT_USERNAME` and `COUCHDB_INSPECT_PASSWORD` for a GET-only preflight of each representative database. It reports a missing DB as `UNAVAILABLE` and stops before calling that condition an authorization denial. The script still checks only two representative church DBs: it is not a substitute for auditing every production database's `_security`, validator, and ownership mapping.
+
 ### Go/no-go gates
 
 - **No-go:** actual CouchDB version/config is unknown; an old token remains accepted; anonymous access succeeds; the legacy identity can still authenticate; a client token carries `_admin`; a tenant token can access another tenant; a read-only write succeeds; a design/security operation succeeds; validator coverage is unknown for a permitted document type; new DB setup can issue a token before ACL setup; backup restore has not been verified; or the pending-change/restart scenario fails.
@@ -220,4 +292,4 @@ Never put passwords/cookies in shell arguments committed to a script. Use an app
 
 ## Current implementation status and follow-up
 
-This document prepares the containment and migration sequence requested. The application code still issues the shared CouchDB AuthSession cookie, the direct CouchDB clients still rely on cookies, content provisioning still omits `_security` and validators, and shared board replication still uses a selector. Therefore this repository is not yet tenant-isolated and this plan is not a remediation by itself. The code, isolated CouchDB integration tests, deployment artifacts, and client release still need implementation and staging verification before declaring the vulnerability eliminated.
+Scoped credential issuance, tenant security provisioning, validators, in-memory content credential refresh, content replication integration, legacy retirement gates, and the isolated CouchDB/PouchDB harness are implemented locally. This branch has not been deployed, production settings and databases have not been changed, and the real CouchDB/PouchDB harness has not passed until it is run against an available Docker engine and the production-matched CouchDB version. Shared board and Bible authorization/migration remain follow-up phases. The production vulnerability remains open until the approved cutover is performed and verified.

@@ -238,7 +238,7 @@ const getSelectedAliasViewData = async (
 };
 
 export const BoardControllerContent = () => {
-  const { db, status, pullFromRemote, retryNow, subscribeToChanges } =
+  const { db, status, connectionStatus, pullFromRemote, retryNow, subscribeToChanges } =
     useBoardSync() || {};
   const { database, loginState, churchId, userId, logout, churchIntegrations } =
     useContext(GlobalInfoContext) || {};
@@ -1330,7 +1330,7 @@ export const BoardControllerContent = () => {
   let boardSyncEmptyDescription = "Loading the latest posts from the server.";
   if (status === "failed") {
     boardSyncEmptyTitle = "Could not connect discussion board data.";
-    boardSyncEmptyDescription = "Check the server connection, then try again.";
+    boardSyncEmptyDescription = connectionStatus?.message || "Check the server connection, then try again.";
   } else if (status === "paused") {
     boardSyncEmptyTitle = "Sign-in required.";
     boardSyncEmptyDescription = "Sign in again to load and moderate posts.";

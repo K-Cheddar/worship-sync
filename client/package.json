@@ -123,6 +123,7 @@
     "cap:open:ios": "cap open ios",
     "test": "jest --watchAll=false",
     "test:video-tools:prepare": "node --test scripts/prepare-video-tools.test.mjs",
+    "test:cap:network": "node --test scripts/capacitor-android-network-security.test.mjs",
     "test:coverage": "jest --watchAll=false --coverage",
     "test:watch": "jest",
     "test:e2e:responsive-navigation": "node e2e/run-browser-suite.mjs account-responsive-navigation.mjs",

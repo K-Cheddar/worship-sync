@@ -45,6 +45,13 @@ import {
   subscribeToContentActivity,
 } from "../utils/contentReplicationActivity";
 import { cancelBibleItemCleanupRetry } from "../utils/bibleItemCleanup";
+import {
+  clearCouchDbCredentialScope,
+  createScopedCouchDbFetch,
+  ensureScopedCouchDbCredential,
+  isScopedCouchDbAuthEnabled,
+  setCouchDbCredentialScope,
+} from "../utils/couchDbCredentials";
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -77,6 +84,7 @@ type ControllerInfoContextType = {
   isPhone: boolean;
   dbProgress: number;
   bibleDbProgress: number;
+  bibleSyncAvailability?: "available" | "unavailable-scoped-auth";
   connectionStatus: ConnectionStatus;
   setIsMobile: (val: boolean) => void;
   setIsPhone: (val: boolean) => void;
@@ -295,6 +303,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     location.pathname !== "/" &&
     !isLoginAuthSurface;
   const activeDatabaseKey = (database || DEMO_DATABASE_KEY).toLowerCase();
+  const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
+  const bibleSyncAvailability: ControllerInfoContextType["bibleSyncAvailability"] = scopedCouchDbAuthEnabled
+    ? "unavailable-scoped-auth"
+    : "available";
   const broadcastDatabaseKey = isGuestSession
     ? `${DEMO_DATABASE_KEY}-guest`
     : activeDatabaseKey;
@@ -305,6 +317,27 @@ const ControllerInfoProvider = ({ children }: any) => {
   const dbSessionRef = useRef<string | null>(null);
   const activeDatabaseKeyRef = useRef(activeDatabaseKey);
   activeDatabaseKeyRef.current = activeDatabaseKey;
+
+  useEffect(() => {
+    if (!scopedCouchDbAuthEnabled || !isAuthenticatedSession || isGuestSession) {
+      clearCouchDbCredentialScope();
+      return;
+    }
+    const scope = {
+      churchId: churchId || "",
+      accountId: contentAccountId,
+      databaseKey: activeDatabaseKey,
+    };
+    setCouchDbCredentialScope(scope);
+    return () => clearCouchDbCredentialScope();
+  }, [
+    scopedCouchDbAuthEnabled,
+    isAuthenticatedSession,
+    isGuestSession,
+    churchId,
+    contentAccountId,
+    activeDatabaseKey,
+  ]);
 
   // Update broadcast channel when database changes
   useEffect(() => {
@@ -359,6 +392,26 @@ const ControllerInfoProvider = ({ children }: any) => {
   const prevLocalDbIdentityRef = useRef<string | null>(null);
 
   const getCouchSession = useCallback(async (canCommit: () => boolean = () => true) => {
+    const sessionAtRequest = databaseSessionKey;
+    const mayCommit = () =>
+      databaseSessionRef.current === sessionAtRequest && canCommit();
+    if (scopedCouchDbAuthEnabled) {
+      try {
+        await ensureScopedCouchDbCredential({
+          churchId: churchId || "",
+          accountId: contentAccountId,
+          databaseKey: activeDatabaseKey,
+        });
+        if (mayCommit()) setHasCouchSession(true);
+        return true;
+      } catch (error) {
+        if (mayCommit()) setHasCouchSession(false);
+        if (!(error instanceof Error && error.name === "CouchDbCredentialScopeChangedError")) {
+          console.error("Could not acquire scoped CouchDB credentials:", error instanceof Error ? error.message : "request failed");
+        }
+        return false;
+      }
+    }
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
@@ -378,7 +431,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       }
 
       const data = await response.json();
-      if (canCommit()) setHasCouchSession(data.success);
+      if (mayCommit()) setHasCouchSession(data.success);
       return data.success;
     } catch (error: any) {
       clearTimeout(timeoutId);
@@ -390,7 +443,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       }
       return false;
     }
-  }, []);
+  }, [scopedCouchDbAuthEnabled, churchId, contentAccountId, activeDatabaseKey, databaseSessionKey]);
 
   const syncDb = useCallback(
     (localDb: PouchDB.Database, remoteDb: PouchDB.Database, churchKey: string) => {
@@ -448,7 +501,21 @@ const ControllerInfoProvider = ({ children }: any) => {
           })
           .on("denied", (error: any) => {
             syncActivity.setBusy(true);
-            void handleSyncError(error, liveSync);
+            if (error?.status === 401) {
+              void handleSyncError(error, liveSync);
+              return;
+            }
+            if (syncRef.current === liveSync) {
+              syncRef.current = null;
+              liveSync.cancel();
+              const documentId = error?.id || error?.doc?._id;
+              setConnectionStatus({
+                status: "failed",
+                retryCount: syncRetryRef.current,
+                failureReason: "replication",
+                message: `CouchDB denied a local content change${documentId ? ` (${documentId})` : ""}. The change is still saved on this device and has not synchronized.`,
+              });
+            }
           })
           .on("error", (error: any) => {
             syncActivity.setBusy(true);
@@ -485,7 +552,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           return;
         }
 
-        if (error?.status === 401 || error?.status === 403) {
+        if (error?.status === 401) {
           if (authRecovery) return authRecovery;
           syncRef.current = null;
           failedSync.cancel();
@@ -828,12 +895,16 @@ const ControllerInfoProvider = ({ children }: any) => {
         const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${remoteSourceDbName}`;
         let remoteDb: PouchDB.Database;
         try {
+          const credentialScope = {
+            churchId: churchId || "",
+            accountId: contentAccountId,
+            databaseKey: activeDatabaseKey,
+          };
           remoteDb = new PouchDB(remoteUrl, {
-            fetch: (url, options: any) => {
-              const opts = options ?? {};
-              opts.credentials = "include";
-              return fetch(url, opts);
-            },
+            fetch: scopedCouchDbAuthEnabled
+              ? createScopedCouchDbFetch(credentialScope)
+              : (url, options: any) =>
+                  fetch(url, { ...(options ?? {}), credentials: "include" }),
           });
           remoteDbRef.current = remoteDb;
         } catch (remoteError) {
@@ -871,7 +942,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             if (!isCurrentSession()) return;
             pullFailed = true;
             console.error("Replication error:", error);
-            if (error.status === 401 || error.status === 403) {
+            if (error.status === 401) {
               setHasCouchSession(false);
               replicateRef.current?.cancel();
 
@@ -898,6 +969,18 @@ const ControllerInfoProvider = ({ children }: any) => {
                 return;
               }
               // Do not reset replicateRetryRef here; allow cap to stop the loop
+            } else if (error.status === 403) {
+              replicateRef.current?.cancel();
+              activePullActivity.release();
+              if (initialContentReplicationActivityRef.current === activePullActivity) {
+                initialContentReplicationActivityRef.current = null;
+              }
+              setConnectionStatus({
+                status: "failed",
+                retryCount: replicateRetryRef.current,
+                failureReason: "replication",
+                message: "CouchDB denied content access. Local content remains on this device and was not removed.",
+              });
             }
           })
           .on("complete", (result: { status?: string; ok?: boolean; errors?: unknown[] }) => {
@@ -952,10 +1035,18 @@ const ControllerInfoProvider = ({ children }: any) => {
       initialContentReplicationActivityRef.current?.release();
       initialContentReplicationActivityRef.current = null;
     };
-  }, [db, hasCouchSession, isAuthenticatedSession, databaseSessionKey, activeDatabaseKey, broadcastDatabaseKey, isGuestSession, syncDb, getCouchSession]);
+  }, [db, hasCouchSession, isAuthenticatedSession, databaseSessionKey, activeDatabaseKey, broadcastDatabaseKey, isGuestSession, syncDb, getCouchSession, scopedCouchDbAuthEnabled, churchId, contentAccountId]);
 
   useEffect(() => {
     const setupBibleDb = async () => {
+      if (scopedCouchDbAuthEnabled) {
+        setBibleDb(undefined);
+        setBibleDbProgress(100);
+        setIsBibleDbSetup(true);
+        globalBibleDb = undefined;
+        return;
+      }
+
       if (isCapacitorNative()) {
         setBibleDb(undefined);
         setBibleDbProgress(0);
@@ -1047,7 +1138,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       shouldInitializeControllerData &&
       !isBibleDbSetup &&
       isDbSetup &&
-      hasCouchSession
+      (hasCouchSession || scopedCouchDbAuthEnabled)
     ) {
       setupBibleDb();
     }
@@ -1060,6 +1151,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     getCouchSession,
     isAuthenticatedSession,
     isGuestSession,
+    scopedCouchDbAuthEnabled,
   ]);
 
   const tearDownLocalDatabases = useCallback(async () => {
@@ -1106,19 +1198,27 @@ const ControllerInfoProvider = ({ children }: any) => {
     pendingMax = 0;
     dispatch({ type: "RESET_INITIALIZATION" });
 
-    if (mainDb) {
-      await destroyLocalPouchDatabase(mainDb.name).catch((e) => {
-        console.error(e);
-      });
-    }
-    if (bibleDbInstance) {
-      await destroyLocalPouchDatabase(bibleDbInstance.name).catch((e) => {
-        console.error(e);
-      });
+    if (scopedCouchDbAuthEnabled) {
+      await Promise.all(
+        [mainDb, bibleDbInstance]
+          .filter((database): database is PouchDB.Database => Boolean(database))
+          .map((database) => database.close().catch((error) => console.error(error))),
+      );
+    } else {
+      if (mainDb) {
+        await destroyLocalPouchDatabase(mainDb.name).catch((e) => {
+          console.error(e);
+        });
+      }
+      if (bibleDbInstance) {
+        await destroyLocalPouchDatabase(bibleDbInstance.name).catch((e) => {
+          console.error(e);
+        });
+      }
     }
     setIsDbSetup(false);
     setIsBibleDbSetup(false);
-  }, [db, bibleDb, dispatch]);
+  }, [db, bibleDb, dispatch, scopedCouchDbAuthEnabled]);
 
   useEffect(() => {
     const prev = prevLocalDbIdentityRef.current;
@@ -1149,10 +1249,11 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [localDbIdentity, tearDownLocalDatabases]);
 
   const _logout = useCallback(async () => {
+    if (scopedCouchDbAuthEnabled) clearCouchDbCredentialScope();
     setLoginState?.("loading");
     await tearDownLocalDatabases();
     await logout?.();
-  }, [logout, setLoginState, tearDownLocalDatabases]);
+  }, [logout, setLoginState, tearDownLocalDatabases, scopedCouchDbAuthEnabled]);
 
   const _login = useCallback(
     async ({
@@ -1203,6 +1304,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       isGuestSession,
       bibleDb,
       bibleDbProgress,
+      bibleSyncAvailability,
       logout: _logout,
       isMobile,
       setIsMobile,
@@ -1220,6 +1322,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       canCreateBootstrapDocuments,
       bibleDb,
       bibleDbProgress,
+      bibleSyncAvailability,
       dbProgress,
       isGuestSession,
       isMobile,
