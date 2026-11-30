@@ -2,9 +2,8 @@ import { flushItemCacheChanges, startItemCacheSync } from "../store/itemCacheSyn
 import { startCreditsProjection } from "../store/creditsProjection";
 import { updateLiveCreditsFromRemote } from "../store/creditsSlice";
 import {
-  allocateCreditsPublicationSequence,
-  commitCreditsPublication,
   isCreditsPublicationFresh,
+  publishCreditsListIfNeeded,
 } from "../utils/creditsPublication";
 import { resetItemCache } from "../store/allDocsSlice";
 import {
@@ -727,19 +726,13 @@ const ControllerInfoProvider = ({ children }: any) => {
         const isCurrentTransaction = () => isCurrentPublication() &&
           isLiveContentReplicationFenceCurrent(db.name, fence);
         if (!isCurrentTransaction()) return;
-        void allocateCreditsPublicationSequence(firebase, churchId, isCurrentTransaction)
-          .then(async (sequence) => {
-            if (!sequence || !isCurrentTransaction()) return;
-            const isFresh = await isCreditsPublicationFresh(db, remote, outlineId, visible);
-            if (!isFresh || !isCurrentTransaction()) return;
-            await commitCreditsPublication(
-              firebase,
-              churchId,
-              sequence,
-              published,
-              isCurrentTransaction,
-            );
-          })
+        void publishCreditsListIfNeeded(
+          firebase,
+          churchId,
+          published,
+          isCurrentTransaction,
+          () => isCreditsPublicationFresh(db, remote, outlineId, visible),
+        )
           .catch(error => console.error("Could not publish saved credits", error));
       },
     );

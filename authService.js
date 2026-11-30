@@ -46,7 +46,10 @@ import {
   withSmsConsentMutationLock,
   verifySmsConsentCode,
 } from "./server/smsConsent.js";
-import { ensureWorshipSyncContentDatabase } from "./server/couchContentDatabase.js";
+import {
+  ensureWorshipSyncContentDatabase,
+  provisionInitialOutlineDocuments,
+} from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
 import { isRecoverableInvalidHumanSessionError } from "./server/authSessionRecovery.js";
 import { getInviteMembershipConflict } from "./server/inviteMembershipGuards.js";
@@ -4273,6 +4276,10 @@ const createChurchWithRootAdmin = async ({
   // DB before the church membership so a new church is never left pointing at
   // a missing remote (controller hangs on "Songs are loading...").
   await ensureWorshipSyncContentDatabase(churchId);
+  const createdAt = nowIso();
+  // Initial outlines are provisioned before the church becomes visible, so
+  // independent idle controllers never race to create registry revisions.
+  await provisionInitialOutlineDocuments(churchId, { createdAt });
 
   const church = {
     churchId,
@@ -4283,7 +4290,7 @@ const createChurchWithRootAdmin = async ({
     contentDatabaseKey: churchId,
     firebaseNamespace: churchId,
     cloudinaryUploadPreset: "bpqu4ma5",
-    createdAt: nowIso(),
+    createdAt,
     createdByUid: uid,
   };
   const membershipId = membershipIdFor({ churchId, userId: uid });

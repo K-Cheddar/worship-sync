@@ -3,5 +3,5 @@
   "date": "2026-11-29",
   "type": "improved",
   "title": "More reliable credits syncing",
-  "description": "Saved credits stay in sync across controllers, and your edit remains available to retry if another controller changes the same field."
+  "description": "Credits, overlays, and outline changes stay in sync across controllers, while overlapping saved edits remain available to retry."
 }

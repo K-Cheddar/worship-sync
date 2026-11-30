@@ -9629,6 +9629,73 @@ describe("item list outline persistence", () => {
     }
   });
 
+  it("keeps the acknowledged overlay membership baseline through Undo", async () => {
+    jest.useFakeTimers();
+    const { store, itemListSlice, itemListsSlice, overlaysSlice, db } =
+      loadStoreWithItemListPersistence();
+    let currentDoc: Record<string, any> = {
+      _id: "outline-a",
+      _rev: "1-base",
+      items: [],
+      overlays: ["overlay-a", "overlay-b"],
+    };
+    db.get.mockImplementation(async () => ({ ...currentDoc }));
+    db.put.mockImplementation(async (document: Record<string, any>) => {
+      const revision = `${Number(currentDoc._rev.split("-")[0]) + 1}-saved`;
+      currentDoc = { ...document, _rev: revision };
+      return { ok: true, rev: revision };
+    });
+
+    try {
+      hydrateOutline(store, itemListSlice, itemListsSlice);
+      store.dispatch(overlaysSlice.actions.initiateOverlayList([
+        { id: "overlay-a", name: "A" },
+        { id: "overlay-b", name: "B" },
+      ]));
+      store.dispatch({ type: "CONTROLLER_PAGE_READY" });
+      await jest.advanceTimersByTimeAsync(20);
+      await flushListenerEffects();
+
+      store.dispatch(overlaysSlice.actions.updateOverlayList([
+        { id: "overlay-a", name: "A" },
+        { id: "overlay-c", name: "C" },
+      ]));
+      await jest.advanceTimersByTimeAsync(1500);
+      await flushListenerEffects();
+      expect(currentDoc.overlays).toEqual(["overlay-a", "overlay-c"]);
+      expect(store.getState().undoable.present.overlays.membershipBaselineByOutline[
+        store.getState().undoable.present.overlays.outlineOwnerKey
+      ]).toEqual(["overlay-a", "overlay-c"]);
+
+      store.dispatch({ type: "@@redux-undo/UNDO" });
+      expect(store.getState().undoable.present.overlays.list.map(({ id }: { id: string }) => id)).toEqual([
+        "overlay-a",
+        "overlay-b",
+      ]);
+      expect(store.getState().undoable.present.overlays.membershipBaselineByOutline[
+        store.getState().undoable.present.overlays.outlineOwnerKey
+      ]).toEqual(["overlay-a", "overlay-c"]);
+
+      await jest.advanceTimersByTimeAsync(1500);
+      await flushListenerEffects();
+      expect(currentDoc.overlays).toEqual(["overlay-a", "overlay-b"]);
+
+      store.dispatch({ type: "@@redux-undo/REDO" });
+      expect(store.getState().undoable.present.overlays.list.map(({ id }: { id: string }) => id)).toEqual([
+        "overlay-a",
+        "overlay-c",
+      ]);
+      expect(store.getState().undoable.present.overlays.membershipBaselineByOutline[
+        store.getState().undoable.present.overlays.outlineOwnerKey
+      ]).toEqual(["overlay-a", "overlay-b"]);
+      await jest.advanceTimersByTimeAsync(1500);
+      await flushListenerEffects();
+      expect(currentDoc.overlays).toEqual(["overlay-a", "overlay-c"]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("persists deleting a row and moving a survivor through Undo and Redo", async () => {
     jest.useFakeTimers();
     const database = new PouchDB(`outline-delete-move-undo-${Date.now()}-${Math.random()}`, { adapter: "idb" });

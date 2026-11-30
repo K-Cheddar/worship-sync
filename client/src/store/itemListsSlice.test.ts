@@ -217,6 +217,17 @@ describe("itemListsSlice", () => {
       expect(state.activeList?._id).toBe("id-a");
       expect(state.activeList?.name).toBe("A renamed");
     });
+
+    it("ignores an identical winning registry notification without replacing Redux state", () => {
+      const lists = [outline("A", "id-a"), outline("B", "id-b")];
+      const store = createStore();
+      store.dispatch(initiateItemLists(lists));
+      const before = store.getState().itemLists;
+
+      store.dispatch(updateItemListsFromRemote({ itemLists: lists, activeListId: "id-a" }));
+
+      expect(store.getState().itemLists).toBe(before);
+    });
   });
 
   describe("controller scoping", () => {

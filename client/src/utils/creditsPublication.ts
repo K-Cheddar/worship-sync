@@ -1,5 +1,5 @@
 import isEqual from "lodash/isEqual";
-import { ref, runTransaction, type Database } from "firebase/database";
+import { get, ref, runTransaction, type Database } from "firebase/database";
 import type PouchDB from "pouchdb-browser";
 import type { CreditsInfo } from "../types";
 import { getChurchDataPath } from "./firebasePaths";
@@ -39,6 +39,30 @@ const publicationState = (value: unknown): CreditsPublicationState =>
 
 const sequenceNumber = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+
+/** Read the shared value before reserving a ticket. This is deliberately a
+ * read, not a local publication cache: it also detects stale Firebase state
+ * after reconnect. */
+export async function readCreditsPublicationState(
+  firebase: Database,
+  churchId: string,
+): Promise<CreditsPublicationState> {
+  const snapshot = await get(ref(firebase, getChurchDataPath(churchId, "credits")));
+  return publicationState(snapshot.val());
+}
+
+/** A no-op is safe only when no allocated ticket is still unpublished. In
+ * that case there cannot be an older verified commit waiting to overwrite the
+ * matching list. A sequence gap means a new ticket must fence that attempt. */
+export function creditsPublicationNeedsWrite(
+  current: unknown,
+  published: CreditsInfo[],
+): boolean {
+  const state = publicationState(current);
+  return !Array.isArray(state.publishedList) ||
+    !isEqual(state.publishedList, published) ||
+    sequenceNumber(state.publicationSequence) !== sequenceNumber(state.publishedSequence);
+}
 
 /** Allocate a church-wide ticket before checking PouchDB freshness. RTDB
  * serializes this transaction across independent Controllers, so a later
@@ -102,13 +126,23 @@ export async function commitCreditsPublication(
   return result.committed && isCurrent();
 }
 
-export async function publishOrderedCreditsList(
+/** Read the shared value first to avoid needless writes. For changed content
+ * the ticket still precedes winner verification, preserving cross-controller
+ * ordering for attempts already in flight. */
+export async function publishCreditsListIfNeeded(
   firebase: Database,
   churchId: string,
   published: CreditsInfo[],
   isCurrent: () => boolean,
+  isFresh: () => Promise<boolean> = async () => true,
 ): Promise<boolean> {
+  const state = await readCreditsPublicationState(firebase, churchId);
+  if (!isCurrent()) return false;
+  if (!creditsPublicationNeedsWrite(state, published)) return true;
   const sequence = await allocateCreditsPublicationSequence(firebase, churchId, isCurrent);
   if (!sequence || !isCurrent()) return false;
+  if (!(await isFresh()) || !isCurrent()) return false;
   return commitCreditsPublication(firebase, churchId, sequence, published, isCurrent);
 }
+
+export const publishOrderedCreditsList = publishCreditsListIfNeeded;

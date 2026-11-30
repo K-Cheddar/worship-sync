@@ -92,6 +92,53 @@ it("re-reads the active PouchDB winner before republishing after synchronization
   ]));
 });
 
+it("ignores passive navigation, unrelated content, duplicate notifications, hidden edits and inactive credits", async () => {
+  const db = database();
+  await seed(db);
+  const hiddenId = getCreditDocId(outline, "hidden");
+  const order = await db.get<DBCredits>(indexId);
+  await saveCreditOrder(db, outline, order.creditIds, ["band", "hidden"]);
+  await db.put({
+    _id: hiddenId, outlineId: outline, id: "hidden", heading: "Hidden", text: "Private note",
+    hidden: true, docType: "credit",
+  });
+  await saveCreditOrder(db, "service-b", [], ["other"]);
+  await db.put({
+    _id: getCreditDocId("service-b", "other"), outlineId: "service-b", id: "other",
+    heading: "Other", text: "Inactive", docType: "credit",
+  });
+  const work = controller(db);
+  await waitFor(() => expect(work.publish).toHaveBeenCalled());
+  work.publish.mockClear();
+
+  work.projection.onDocumentChanges([{ id: "unrelated-item", seq: 100, doc: { _id: "unrelated-item" } }]);
+  expect(work.publish).not.toHaveBeenCalled();
+
+  const hidden = await db.get<DBCredit>(hiddenId);
+  const editedHidden = { ...hidden, text: "Edited hidden note" };
+  await db.put(editedHidden);
+  const hiddenSequence = Number((await db.info()).update_seq);
+  const hiddenChange = { id: hiddenId, seq: hiddenSequence, doc: editedHidden };
+  work.projection.onDocumentChanges([hiddenChange]);
+  expect(work.publish).not.toHaveBeenCalled();
+  work.projection.onDocumentChanges([hiddenChange]);
+  expect(work.publish).not.toHaveBeenCalled();
+
+  work.store.dispatch(scope("service-b"));
+  await waitFor(() => expect(work.credits().indexOwner?.outlineId).toBe("service-b"));
+  expect(work.publish).not.toHaveBeenCalled();
+  const inactive = await db.get<DBCredit>(getCreditDocId("service-b", "other"));
+  const editedInactive = { ...inactive, text: "Edited while inactive" };
+  await db.put(editedInactive);
+  const inactiveSequence = Number((await db.info()).update_seq);
+  work.projection.onDocumentChanges([{
+    id: editedInactive._id,
+    seq: inactiveSequence,
+    doc: editedInactive,
+  }]);
+  expect(work.publish).not.toHaveBeenCalled();
+});
+
 const writes = async (db: PouchDB.Database) => Number((await db.info()).update_seq);
 
 afterEach(async () => {

@@ -145,6 +145,106 @@ describe("outline winner and intention behavior across PouchDB replicas", () => 
     expect(overlaySave.didWrite).toBe(true);
   });
 
+  it("replays an overlay removal onto a received peer addition", async () => {
+    const shared = database("overlay-membership-shared");
+    const controllerA = database("overlay-membership-a");
+    const controllerB = database("overlay-membership-b");
+    await shared.put({ _id: "outline", docType: "itemListDetails", items: [], overlays: ["A", "B"] });
+    await Promise.all([controllerA.replicate.from(shared), controllerB.replicate.from(shared)]);
+
+    const added = await persistServiceListOverlaysWithResult(
+      controllerA as never,
+      "outline",
+      ["A", "B", "C"],
+      () => true,
+      ["A", "B"],
+    );
+    expect(added.didWrite).toBe(true);
+    await controllerA.replicate.to(shared);
+    await controllerB.replicate.from(shared);
+
+    const removed = await persistServiceListOverlaysWithResult(
+      controllerB as never,
+      "outline",
+      ["B", "C"],
+      () => true,
+      ["A", "B", "C"],
+    );
+    await controllerB.replicate.to(shared);
+
+    expect(removed.document.overlays).toEqual(["B", "C"]);
+    expect((await shared.get<DBItemListDetails>("outline")).overlays).toEqual(["B", "C"]);
+  });
+
+  it("preserves received additions while saving an independent overlay addition", async () => {
+    const shared = database("overlay-additions-shared");
+    const controllerA = database("overlay-additions-a");
+    const controllerB = database("overlay-additions-b");
+    await shared.put({ _id: "outline", docType: "itemListDetails", items: [], overlays: ["A", "B"] });
+    await Promise.all([controllerA.replicate.from(shared), controllerB.replicate.from(shared)]);
+
+    await persistServiceListOverlaysWithResult(controllerA as never, "outline", ["A", "B", "C"], () => true, ["A", "B"]);
+    await controllerA.replicate.to(shared);
+    await controllerB.replicate.from(shared);
+    const saved = await persistServiceListOverlaysWithResult(controllerB as never, "outline", ["A", "B", "D"], () => true, ["A", "B"]);
+    await controllerB.replicate.to(shared);
+
+    expect(saved.document.overlays).toEqual(["A", "B", "D", "C"]);
+    expect((await shared.get<DBItemListDetails>("outline")).overlays).toEqual(["A", "B", "D", "C"]);
+  });
+
+  it("places a local overlay addition against a peer-reordered winning list", async () => {
+    const shared = database("overlay-add-reorder-shared");
+    const controllerA = database("overlay-add-reorder-a");
+    const controllerB = database("overlay-add-reorder-b");
+    const baseline = ["A", "B", "C"];
+    await shared.put({ _id: "outline", docType: "itemListDetails", items: [], overlays: baseline });
+    await Promise.all([controllerA.replicate.from(shared), controllerB.replicate.from(shared)]);
+
+    await persistServiceListOverlaysWithResult(controllerA as never, "outline", ["B", "A", "C"], () => true, baseline);
+    await controllerA.replicate.to(shared);
+    await controllerB.replicate.from(shared);
+    const saved = await persistServiceListOverlaysWithResult(
+      controllerB as never,
+      "outline",
+      ["A", "B", "D", "C"],
+      () => true,
+      baseline,
+    );
+    await controllerB.replicate.to(shared);
+
+    expect(saved.document.overlays).toEqual(["B", "A", "D", "C"]);
+    expect((await shared.get<DBItemListDetails>("outline")).overlays).toEqual(["B", "A", "D", "C"]);
+  });
+
+  it("preserves a peer reorder without restoring a deleted overlay", async () => {
+    const shared = database("overlay-move-delete-shared");
+    const controllerA = database("overlay-move-delete-a");
+    const controllerB = database("overlay-move-delete-b");
+    await shared.put({ _id: "outline", docType: "itemListDetails", items: [], overlays: ["A", "B", "C"] });
+    await Promise.all([controllerA.replicate.from(shared), controllerB.replicate.from(shared)]);
+
+    await persistServiceListOverlaysWithResult(controllerA as never, "outline", ["A", "C"], () => true, ["A", "B", "C"]);
+    await controllerA.replicate.to(shared);
+    await controllerB.replicate.from(shared);
+    const saved = await persistServiceListOverlaysWithResult(controllerB as never, "outline", ["C", "A", "B"], () => true, ["A", "B", "C"]);
+    await controllerB.replicate.to(shared);
+
+    expect(saved.document.overlays).toEqual(["C", "A"]);
+    expect((await shared.get<DBItemListDetails>("outline")).overlays).toEqual(["C", "A"]);
+  });
+
+  it("does not create a revision for an unchanged overlay membership", async () => {
+    const db = database("overlay-noop");
+    await db.put({ _id: "outline", docType: "itemListDetails", items: [], overlays: ["A", "B"] });
+    const before = Number((await db.info()).update_seq);
+
+    const result = await persistServiceListOverlaysWithResult(db as never, "outline", ["A", "B"], () => true, ["A", "B"]);
+
+    expect(result.didWrite).toBe(false);
+    expect(Number((await db.info()).update_seq)).toBe(before);
+  });
+
   it("treats independently committed disconnected branches as a native winner decision", async () => {
     const shared = database("winner-shared");
     const controllerA = database("winner-a");

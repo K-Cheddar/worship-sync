@@ -84,3 +84,40 @@ export function applyOrderedIdMoves(baseOrder: string[], desiredOrder: string[],
 
   return latestOrder;
 }
+
+/** Replay one pending membership and ordering edit onto the latest saved IDs.
+ * Explicit removals apply to the winner, local additions keep their requested
+ * position, and a stale order cannot restore IDs that the winner removed. */
+export function applyOrderedIdMutation(
+  baseOrder: string[],
+  desiredOrder: string[],
+  latestIds: string[],
+) {
+  const desired = new Set(desiredOrder);
+  const removed = new Set(baseOrder.filter((id) => !desired.has(id)));
+  const latest = latestIds.filter((id) => !removed.has(id));
+
+  desiredOrder.forEach((id, index) => {
+    // A missing baseline member was deleted by the winner. Only genuinely new
+    // local members may be inserted; a stale order cannot restore a deletion.
+    if (baseOrder.includes(id) || latest.includes(id)) return;
+    const nextAnchor = desiredOrder
+      .slice(index + 1)
+      .find((candidate) => latest.includes(candidate));
+    if (nextAnchor) {
+      latest.splice(latest.indexOf(nextAnchor), 0, id);
+      return;
+    }
+    const previousAnchor = desiredOrder
+      .slice(0, index)
+      .reverse()
+      .find((candidate) => latest.includes(candidate));
+    if (previousAnchor) {
+      latest.splice(latest.indexOf(previousAnchor) + 1, 0, id);
+      return;
+    }
+    latest.push(id);
+  });
+
+  return applyOrderedIdMoves(baseOrder, desiredOrder, latest);
+}

@@ -77,3 +77,95 @@ export const ensureWorshipSyncContentDatabase = async (
     throw wrapped;
   }
 };
+
+/** Provision the initial church outline before the church becomes available to
+ * controllers. Retrying after a partial request verifies completed documents
+ * and creates only the missing one. */
+export const provisionInitialOutlineDocuments = async (
+  contentDatabaseKey,
+  {
+    host = process.env.COUCHDB_HOST,
+    user = process.env.COUCHDB_USER,
+    password = process.env.COUCHDB_PASSWORD,
+    request = axios,
+    createdAt = new Date().toISOString(),
+  } = {},
+) => {
+  const dbName = toWorshipSyncContentDbName(contentDatabaseKey);
+  if (!host || !user || !password) {
+    const error = new Error("CouchDB is not configured.");
+    error.statusCode = 503;
+    throw error;
+  }
+
+  const baseUrl = `https://${host}/${encodeURIComponent(dbName)}`;
+  const headers = {
+    Authorization: couchAuthHeader({ user, password }),
+    "Content-Type": "application/json",
+  };
+  const outline = { _id: "New Outline", name: "New Outline" };
+  const docs = [
+    {
+      _id: outline._id,
+      name: outline.name,
+      items: [],
+      overlays: [],
+      createdAt,
+      updatedAt: createdAt,
+      docType: "itemListDetails",
+    },
+    {
+      _id: "ItemLists",
+      itemLists: [outline],
+      activeList: outline,
+      createdAt,
+      updatedAt: createdAt,
+      docType: "itemLists",
+    },
+  ];
+
+  for (const doc of docs) {
+    const docUrl = `${baseUrl}/${encodeURIComponent(doc._id)}`;
+    const current = await request({
+      method: "GET",
+      url: docUrl,
+      headers,
+      validateStatus: (status) => status === 200 || status === 404,
+    });
+    if (current.status === 200) {
+      const matches = Object.entries(doc).every(([key, value]) =>
+        JSON.stringify(current.data?.[key]) === JSON.stringify(value),
+      );
+      if (matches) continue;
+      const error = new Error(`The initial outline document ${doc._id} already exists with different content.`);
+      error.statusCode = 409;
+      throw error;
+    }
+
+    const created = await request({
+      method: "PUT",
+      url: docUrl,
+      headers: { ...headers, "If-None-Match": "*" },
+      data: doc,
+      validateStatus: (status) => status === 201 || status === 202 || status === 409 || status === 412,
+    });
+    if (created.status === 201 || created.status === 202) continue;
+
+    const raced = await request({
+      method: "GET",
+      url: docUrl,
+      headers,
+      validateStatus: (status) => status === 200 || status === 404,
+    });
+    const matches = raced.status === 200 && Object.entries(doc).every(([key, value]) =>
+      JSON.stringify(raced.data?.[key]) === JSON.stringify(value),
+    );
+    if (!matches) {
+      const error = new Error(`Could not verify the initial outline document ${doc._id}.`);
+      error.statusCode = 409;
+      throw error;
+    }
+  }
+
+  return { dbName, docs };
+};

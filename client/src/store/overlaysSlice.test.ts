@@ -1,5 +1,6 @@
 import { configureStore } from "@reduxjs/toolkit";
 import overlaysReducer, {
+  acknowledgeOutlineSave,
   addOverlayToList,
   deleteOverlayHistoryEntry,
   getOverlayHistoryKeysForType,
@@ -13,6 +14,7 @@ import overlaysReducer, {
   setHasPendingListUpdate,
   updateOverlayHistoryEntry,
 } from "./overlaysSlice";
+import { activateOutlineContent } from "./outlineContent";
 import type { OverlayInfo } from "../types";
 import { createOverlay } from "../test/fixtures";
 
@@ -37,6 +39,7 @@ describe("overlaysSlice", () => {
   describe("reducer only", () => {
     it("initiateOverlayList sets list and isInitialized", () => {
       const store = createStore();
+      store.dispatch(activateOutlineContent({ ownerKey: "db:outline", hasSelection: true }));
       const list: OverlayInfo[] = [
         createOverlay({ id: "o1", name: "Overlay 1", event: "event1" }),
       ];
@@ -46,6 +49,7 @@ describe("overlaysSlice", () => {
       expect(state.list[0].name).toBe("Overlay 1");
       expect(state.isInitialized).toBe(true);
       expect(state.initialList).toEqual(["o1"]);
+      expect(state.membershipBaselineByOutline?.["db:outline"]).toEqual(["o1"]);
     });
 
     it("initiateOverlayList with empty payload resets outline state and retains history", () => {
@@ -75,6 +79,50 @@ describe("overlaysSlice", () => {
       store.dispatch(updateOverlayList(list));
       expect(store.getState().overlays.list).toHaveLength(2);
       expect(store.getState().overlays.hasPendingUpdate).toBe(true);
+    });
+
+    it("replays a pending removal over a received addition and advances the baseline", () => {
+      const store = createStore();
+      store.dispatch(activateOutlineContent({ ownerKey: "db:outline", hasSelection: true }));
+      store.dispatch(initiateOverlayList([
+        createOverlay({ id: "A" }),
+        createOverlay({ id: "B" }),
+      ]));
+      store.dispatch(updateOverlayList([createOverlay({ id: "B" })]));
+
+      store.dispatch(initiateOverlayList([
+        createOverlay({ id: "A" }),
+        createOverlay({ id: "B" }),
+        createOverlay({ id: "C", name: "Peer addition" }),
+      ]));
+
+      expect(store.getState().overlays.list.map(({ id }) => id)).toEqual(["B", "C"]);
+      expect(store.getState().overlays.membershipBaselineByOutline?.["db:outline"])
+        .toEqual(["A", "B", "C"]);
+      expect(store.getState().overlays.hasPendingUpdate).toBe(true);
+      expect(store.getState().overlays.list.find(({ id }) => id === "C")?.name)
+        .toBe("Peer addition");
+    });
+
+    it("acknowledges a no-op pending membership without replacing the current list", () => {
+      const store = createStore();
+      store.dispatch(activateOutlineContent({ ownerKey: "db:outline", hasSelection: true }));
+      const saved = [createOverlay({ id: "A" }), createOverlay({ id: "B" })];
+      store.dispatch(initiateOverlayList(saved));
+      store.dispatch(updateOverlayList([saved[1]]));
+      store.dispatch(initiateOverlayList([saved[1]]));
+      const latest = store.getState().overlays.list;
+
+      store.dispatch(acknowledgeOutlineSave({
+        ownerKey: "db:outline",
+        list: saved,
+        savedMembership: ["B"],
+      }));
+
+      expect(store.getState().overlays.hasPendingUpdate).toBe(false);
+      expect(store.getState().overlays.membershipBaselineByOutline?.["db:outline"])
+        .toEqual(["B"]);
+      expect(store.getState().overlays.list).toBe(latest);
     });
 
     it("applies a batch of remote overlay rows by ID without changing order or membership", () => {

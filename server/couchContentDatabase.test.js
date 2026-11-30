@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   ensureWorshipSyncContentDatabase,
+  provisionInitialOutlineDocuments,
   toWorshipSyncContentDbName,
 } from "./couchContentDatabase.js";
 
@@ -81,5 +82,100 @@ test("ensureWorshipSyncContentDatabase fails closed when CouchDB is unset", asyn
         },
       }),
     /not configured/i,
+  );
+});
+
+test("provisions an initial outline and registry before controllers receive access", async () => {
+  const docs = new Map();
+  const calls = [];
+  const request = async (options) => {
+    calls.push(options);
+    const id = decodeURIComponent(options.url.split("/").at(-1));
+    if (options.method === "GET") {
+      return docs.has(id)
+        ? { status: 200, data: docs.get(id) }
+        : { status: 404, data: { error: "not_found" } };
+    }
+    if (docs.has(id)) return { status: 409, data: { error: "conflict" } };
+    docs.set(id, { ...options.data, _rev: "1-created" });
+    return { status: 201, data: { ok: true } };
+  };
+
+  const result = await provisionInitialOutlineDocuments("church_new", {
+    host: "db.example.com",
+    user: "admin",
+    password: "secret",
+    request,
+    createdAt: "2026-11-30T12:00:00.000Z",
+  });
+
+  assert.equal(result.dbName, "worship-sync-church_new");
+  assert.deepEqual([...docs.keys()], ["New Outline", "ItemLists"]);
+  assert.deepEqual(docs.get("New Outline"), {
+    _id: "New Outline",
+    name: "New Outline",
+    items: [],
+    overlays: [],
+    createdAt: "2026-11-30T12:00:00.000Z",
+    updatedAt: "2026-11-30T12:00:00.000Z",
+    docType: "itemListDetails",
+    _rev: "1-created",
+  });
+  assert.deepEqual(docs.get("ItemLists").itemLists, [{ _id: "New Outline", name: "New Outline" }]);
+  assert.equal(docs.get("ItemLists").activeList._id, "New Outline");
+  assert.deepEqual(calls.filter(({ method }) => method === "PUT").map(({ url }) => url.split("/").at(-1)), [
+    "New%20Outline",
+    "ItemLists",
+  ]);
+  assert.ok(calls.filter(({ method }) => method === "PUT").every(({ headers }) => headers["If-None-Match"] === "*"));
+});
+
+test("finishes a partial initial provision on retry without rewriting the first document", async () => {
+  const docs = new Map();
+  let failRegistryPut = true;
+  let outlinePuts = 0;
+  const request = async (options) => {
+    const id = decodeURIComponent(options.url.split("/").at(-1));
+    if (options.method === "GET") {
+      return docs.has(id)
+        ? { status: 200, data: docs.get(id) }
+        : { status: 404, data: { error: "not_found" } };
+    }
+    if (id === "ItemLists" && failRegistryPut) {
+      failRegistryPut = false;
+      throw new Error("temporary CouchDB failure");
+    }
+    if (id === "New Outline") outlinePuts += 1;
+    docs.set(id, { ...options.data, _rev: "1-created" });
+    return { status: 201, data: { ok: true } };
+  };
+
+  const options = {
+    host: "db.example.com",
+    user: "admin",
+    password: "secret",
+    request,
+    createdAt: "2026-11-30T12:00:00.000Z",
+  };
+  await assert.rejects(provisionInitialOutlineDocuments("church_retry", options), /temporary CouchDB failure/);
+  await provisionInitialOutlineDocuments("church_retry", options);
+
+  assert.equal(outlinePuts, 1);
+  assert.ok(docs.has("ItemLists"));
+});
+
+test("does not overwrite a pre-existing initial outline with different content", async () => {
+  const request = async (options) => {
+    if (options.method === "GET" && decodeURIComponent(options.url.split("/").at(-1)) === "New Outline") {
+      return { status: 200, data: { _id: "New Outline", name: "Operator outline" } };
+    }
+    throw new Error("unexpected request");
+  };
+
+  await assert.rejects(
+    provisionInitialOutlineDocuments("church_existing", {
+      host: "db.example.com", user: "admin", password: "secret", request,
+    }),
+    /already exists with different content/,
   );
 });

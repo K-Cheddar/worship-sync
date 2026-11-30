@@ -5,6 +5,7 @@ import {
   reconcileOutlineItems,
   type OutlineMoveIntent,
 } from "./outlineSync";
+import { applyOrderedIdMutation } from "./applyOrderedIdMoves";
 
 const SERVICE_LIST_PUT_MAX_ATTEMPTS = 4;
 
@@ -63,7 +64,7 @@ function persistServiceListField<K extends "items" | "overlays">(
   listId: string,
   field: K,
   value: K extends "items" ? ServiceItem[] : string[],
-  baseline?: ServiceItem[],
+  baseline?: FieldValue,
   isCurrent = () => true,
   moveIntents: OutlineMoveIntent[] = [],
 ): Promise<ServiceListSaveResult> {
@@ -90,8 +91,8 @@ function persistServiceListField<K extends "items" | "overlays">(
       listId,
       field,
       value,
-      field === "items" && queue.lastWritten?.didWrite
-        ? queue.lastWritten.intent as ServiceItem[]
+      queue.lastWritten?.didWrite
+        ? queue.lastWritten.intent
         : baseline,
       isCurrent,
       () => versions?.get(key) === version,
@@ -115,7 +116,7 @@ async function persistServiceListFieldNow<K extends "items" | "overlays">(
   listId: string,
   field: K,
   value: K extends "items" ? ServiceItem[] : string[],
-  baseline?: ServiceItem[],
+  baseline?: FieldValue,
   isCurrent = () => true,
   isLatest = () => true,
   moveIntents: OutlineMoveIntent[] = [],
@@ -132,7 +133,7 @@ async function persistServiceListFieldNow<K extends "items" | "overlays">(
     let nextValue = value;
     if (field === "items" && baseline) {
       const reconciled = reconcileOutlineItems(
-        baseline,
+        baseline as ServiceItem[],
         value as ServiceItem[],
         (current.items ?? []) as ServiceItem[],
         undefined,
@@ -142,6 +143,12 @@ async function persistServiceListFieldNow<K extends "items" | "overlays">(
         throw new ServiceListConflictError(reconciled.remoteItems);
       }
       nextValue = reconciled.items as typeof value;
+    } else if (field === "overlays" && baseline) {
+      nextValue = applyOrderedIdMutation(
+        baseline as string[],
+        value as string[],
+        (current.overlays ?? []) as string[],
+      ) as typeof value;
     }
 
     const savedValue = current[field] ?? [];
@@ -190,11 +197,13 @@ export const persistServiceListOverlaysWithResult = (
   listId: string,
   overlays: string[],
   isCurrent?: () => boolean,
-) => persistServiceListField(db, listId, "overlays", overlays, undefined, isCurrent);
+  baseline?: string[],
+) => persistServiceListField(db, listId, "overlays", overlays, baseline, isCurrent);
 
 export const persistServiceListOverlays = async (
   db: ServiceListFieldDb,
   listId: string,
   overlays: string[],
   isCurrent?: () => boolean,
-) => (await persistServiceListOverlaysWithResult(db, listId, overlays, isCurrent)).document;
+  baseline?: string[],
+) => (await persistServiceListOverlaysWithResult(db, listId, overlays, isCurrent, baseline)).document;

@@ -3,6 +3,8 @@ import { activateOutlineContent } from "./outlineContent";
 import { OverlayHistoryKey, OverlayInfo } from "../types";
 import generateRandomId from "../utils/generateRandomId";
 import { getDefaultFormatting } from "../utils/overlayUtils";
+import isEqual from "lodash/isEqual";
+import { applyOrderedIdMutation } from "../utils/applyOrderedIdMoves";
 
 /** Map of overlay type + field to list of unique values for history/suggestions. Keys are OverlayHistoryKey. */
 export type OverlayHistoryState = Record<string, string[]>;
@@ -56,6 +58,8 @@ export function mergeOverlaysIntoHistory(
 type OverlaysState = {
   outlineOwnerKey?: string;
   pendingByOutline?: Record<string, OverlayInfo[]>;
+  /** Last PouchDB winning membership, scoped by outline owner. */
+  membershipBaselineByOutline?: Record<string, string[]>;
   list: OverlayInfo[];
   hasPendingUpdate: boolean;
   initialList: string[];
@@ -103,9 +107,10 @@ export const overlaysSlice = createSlice({
       state.isInitialized = action.payload;
     },
     initiateOverlayList: (state, action: PayloadAction<OverlayInfo[]>) => {
-      const retainedDraft = state.outlineOwnerKey
-        ? state.pendingByOutline?.[state.outlineOwnerKey]
-        : undefined;
+      const ownerKey = state.outlineOwnerKey;
+      const retainedDraft = ownerKey && state.hasPendingUpdate
+        ? state.list
+        : ownerKey ? state.pendingByOutline?.[ownerKey] : undefined;
       const remoteList = action.payload.map((overlay) => {
         return {
           ...overlay,
@@ -116,23 +121,35 @@ export const overlaysSlice = createSlice({
           },
         };
       });
-      if (retainedDraft && state.outlineOwnerKey) {
+      const remoteIds = remoteList.map((overlay) => overlay.id);
+      if (retainedDraft && ownerKey) {
+        state.membershipBaselineByOutline ??= {};
+        const baseline = state.membershipBaselineByOutline[ownerKey] ?? remoteIds;
+        const desiredIds = retainedDraft.map((overlay) => overlay.id);
+        const projectedIds = applyOrderedIdMutation(baseline, desiredIds, remoteIds);
         const remoteById = new Map(remoteList.map((overlay) => [overlay.id, overlay]));
-        state.list = retainedDraft.map((overlay) => ({
-          ...remoteById.get(overlay.id),
-          ...overlay,
-        }));
-        state.hasPendingUpdate = state.list.length !== remoteList.length ||
-          state.list.some((overlay, index) => overlay.id !== remoteList[index]?.id);
+        const retainedById = new Map(retainedDraft.map((overlay) => [overlay.id, overlay]));
+        state.list = projectedIds.flatMap((id) => {
+          const remote = remoteById.get(id);
+          const retained = retainedById.get(id);
+          return remote || retained ? [{ ...remote, ...retained, id } as OverlayInfo] : [];
+        });
+        state.membershipBaselineByOutline[ownerKey] = remoteIds;
+        state.hasPendingUpdate = !isEqual(projectedIds, remoteIds);
         if (state.hasPendingUpdate) {
-          state.pendingByOutline![state.outlineOwnerKey] = state.list;
+          state.pendingByOutline ??= {};
+          state.pendingByOutline[ownerKey] = state.list;
         } else {
-          delete state.pendingByOutline![state.outlineOwnerKey];
+          delete state.pendingByOutline?.[ownerKey];
         }
       } else {
         state.list = remoteList;
         state.hasPendingUpdate = false;
-        if (state.outlineOwnerKey) delete state.pendingByOutline?.[state.outlineOwnerKey];
+        if (ownerKey) {
+          state.membershipBaselineByOutline ??= {};
+          state.membershipBaselineByOutline[ownerKey] = remoteIds;
+          delete state.pendingByOutline?.[ownerKey];
+        }
       }
       state.initialList = state.list.map((overlay) => overlay.id);
       state.isInitialized = true;
@@ -187,13 +204,33 @@ export const overlaysSlice = createSlice({
       state.hasPendingUpdate = action.payload;
       if (!action.payload && state.outlineOwnerKey) delete state.pendingByOutline?.[state.outlineOwnerKey];
     },
-    acknowledgeOutlineSave: (state, action: PayloadAction<{ ownerKey: string; list: OverlayInfo[] }>) => {
+    acknowledgeOutlineSave: (state, action: PayloadAction<{
+      ownerKey: string;
+      list: OverlayInfo[];
+      savedMembership: string[];
+    }>) => {
       const before = original(state)!;
-      const { ownerKey, list } = action.payload;
+      const { ownerKey, list, savedMembership } = action.payload;
+      state.membershipBaselineByOutline ??= {};
+      state.membershipBaselineByOutline[ownerKey] = [...savedMembership];
       if (before.pendingByOutline?.[ownerKey] === list) delete state.pendingByOutline![ownerKey];
       if (state.outlineOwnerKey === ownerKey && before.list === list) {
         state.hasPendingUpdate = false;
         delete state.pendingByOutline?.[ownerKey];
+      } else if (state.outlineOwnerKey === ownerKey &&
+        isEqual(state.list.map((overlay) => overlay.id), savedMembership)) {
+        state.hasPendingUpdate = false;
+        delete state.pendingByOutline?.[ownerKey];
+      }
+    },
+    /** Reapply the latest acknowledged memberships after restoring a history snapshot. */
+    restoreMembershipBaselines: (state, action: PayloadAction<Record<string, string[]>>) => {
+      if (Object.keys(action.payload).length === 0) return;
+      state.membershipBaselineByOutline ??= {};
+      for (const [ownerKey, baseline] of Object.entries(action.payload)) {
+        if (!isEqual(state.membershipBaselineByOutline[ownerKey], baseline)) {
+          state.membershipBaselineByOutline[ownerKey] = [...baseline];
+        }
       }
     },
     forceUpdate: (state) => {
@@ -274,6 +311,8 @@ export const overlaysSlice = createSlice({
     if (state.outlineOwnerKey && state.hasPendingUpdate) {
       state.pendingByOutline ??= {};
       state.pendingByOutline[state.outlineOwnerKey] = state.list;
+      state.membershipBaselineByOutline ??= {};
+      state.membershipBaselineByOutline[state.outlineOwnerKey] ??= [];
     } else if (state.outlineOwnerKey) {
       delete state.pendingByOutline?.[state.outlineOwnerKey];
     }
@@ -305,6 +344,7 @@ export const {
   deleteOverlayHistoryEntry,
   updateOverlayHistoryEntry,
   mergeOverlayIntoHistory,
+  acknowledgeOutlineSave,
 } = overlaysSlice.actions;
 
 export default overlaysSlice.reducer;

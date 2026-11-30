@@ -3711,6 +3711,7 @@ listenerMiddleware.startListening({
         listId,
         list.map((overlay) => overlay.id),
         sessionIsCurrent,
+        state.undoable.present.overlays.membershipBaselineByOutline?.[ownerKey ?? ""],
       );
       if (isSavingOutgoingOutline && (listenerApi.getState() as RootState).undoable.present.overlays.hasPendingUpdate) {
         listenerApi.dispatch(overlaysSlice.actions.forceUpdate());
@@ -3719,7 +3720,11 @@ listenerMiddleware.startListening({
       const persisted = saved.document;
       if (!persisted) return;
 
-      if (ownerKey) listenerApi.dispatch(overlaysSlice.actions.acknowledgeOutlineSave({ ownerKey, list }));
+      if (ownerKey) listenerApi.dispatch(overlaysSlice.actions.acknowledgeOutlineSave({
+        ownerKey,
+        list,
+        savedMembership: persisted.overlays ?? [],
+      }));
       if (!sessionIsCurrent() || (!isSavingOutgoingOutline && (db !== dbAtStart || globalFireDbInfo?.churchId !== churchAtStart))) return;
       const latest = (listenerApi.getState() as RootState).undoable.present;
       if (latest.overlays.outlineOwnerKey !== ownerKey || latest.overlays.list !== list) return;
@@ -6240,12 +6245,18 @@ const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAction) =
         }),
       )
       : live.itemList;
+    const overlays = overlaysSlice.reducer(
+      restored.overlays,
+      overlaysSlice.actions.restoreMembershipBaselines(
+        live.overlays.membershipBaselineByOutline ?? {},
+      ),
+    );
 
     historyRestored = {
       ...reduced,
       undoable: {
         ...reduced.undoable,
-        present: { ...restored, item, itemLists, itemList },
+        present: { ...restored, item, itemLists, itemList, overlays },
       },
     };
   }
