@@ -5,13 +5,17 @@ import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 
 const directory = fileURLToPath(new URL(".", import.meta.url));
-const capacitorPackagePath = resolve(directory, "node_modules/@capacitor/core/package.json");
+const capacitorPackagePath = resolve(
+  directory,
+  "node_modules/@capacitor/core/package.json",
+);
 const capacitorVersion = existsSync(capacitorPackagePath)
-  ? JSON.parse(readFileSync(capacitorPackagePath, "utf8")).version as string
+  ? (JSON.parse(readFileSync(capacitorPackagePath, "utf8")).version as string)
   : "8.x";
 
 export default defineConfig({
   root: directory,
+  envDir: resolve(directory, ".."),
   plugins: [react()],
   resolve: {
     alias: {
@@ -35,5 +39,8 @@ export default defineConfig({
     },
   },
   envPrefix: ["VITE_", "MOBILE_POC_"],
-  define: { __CAPACITOR_VERSION__: JSON.stringify(capacitorVersion) },
+  define: {
+    global: "globalThis",
+    __CAPACITOR_VERSION__: JSON.stringify(capacitorVersion),
+  },
 });

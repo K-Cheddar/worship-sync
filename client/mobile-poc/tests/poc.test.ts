@@ -65,6 +65,7 @@ test("Cordova SQLite adapter registers with PouchDB 9 and calls the native plugi
     await assert.rejects(db.info(), /native plugin probe/);
     assert.ok(receivedOptions);
     assert.equal((receivedOptions as Record<string, unknown> | null)?.iosDatabaseLocation, "Library");
+    assert.equal("location" in (receivedOptions as Record<string, unknown>), false);
   } finally {
     console.error = originalConsoleError;
     if (originalCapacitor === undefined) delete (globalThis as typeof globalThis & { Capacitor?: unknown }).Capacitor;
