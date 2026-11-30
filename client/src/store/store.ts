@@ -1167,6 +1167,7 @@ const excludedActions: string[] = [
   creditsSlice.actions.initiateCreditsScene.toString(),
   creditsSlice.actions.initiateLiveCredits.toString(),
   creditsSlice.actions.updateCreditsListFromRemote.toString(),
+  creditsSlice.actions.markStarterCreditsPersisted.toString(),
   creditsSlice.actions.updateLiveCreditsFromRemote.toString(),
   creditsSlice.actions.updateInitialList.toString(),
   creditsSlice.actions.setIsLoading.toString(),
@@ -3891,6 +3892,7 @@ listenerMiddleware.startListening({
       creditsSlice.actions.initiateCreditsHistory,
       creditsSlice.actions.initiateLiveCredits,
       creditsSlice.actions.updateCreditsListFromRemote,
+      creditsSlice.actions.markStarterCreditsPersisted,
       creditsSlice.actions.updateInitialList,
       creditsSlice.actions.setIsLoading,
       creditsSlice.actions.initiateTransitionScene,
@@ -3953,8 +3955,14 @@ listenerMiddleware.startListening({
     // The Firebase debounce may be superseded by any outline. An accepted order edit
     // belongs to this index and must finish even if another outline is selected.
     const indexSave = !_.isEqual(beforeIds, intendedIds)
-      ? saveCreditOrder(dbAtStart, snapshotOutlineId, beforeIds, intendedIds)
+      ? saveCreditOrder(dbAtStart, snapshotOutlineId, beforeIds, intendedIds, before.isStarterList)
           .then(saved => {
+            if (before.isStarterList) {
+              listenerApi.dispatch(creditsSlice.actions.markStarterCreditsPersisted({
+                database: dbAtStart.name,
+                outlineId: snapshotOutlineId,
+              }));
+            }
             if (saved &&
                 db === dbAtStart &&
                 globalFireDbInfo.churchId === fireChurchIdAtStart &&
@@ -4473,6 +4481,28 @@ listenerMiddleware.startListening({
   },
 });
 
+const preferenceSaveQueues = new WeakMap<PouchDB.Database, Map<string, Promise<void>>>();
+
+const serializePreferenceSave = <T,>(
+  database: PouchDB.Database,
+  churchId: string | undefined,
+  save: () => Promise<T>,
+): Promise<T> => {
+  const databaseQueue = preferenceSaveQueues.get(database) ?? new Map<string, Promise<void>>();
+  const key = churchId ?? "local";
+  const previous = databaseQueue.get(key) ?? Promise.resolve();
+  const next = previous.then(save, save);
+  const settled = next.then(() => undefined, () => undefined);
+  databaseQueue.set(key, settled);
+  preferenceSaveQueues.set(database, databaseQueue);
+  void settled.then(() => {
+    if (databaseQueue.get(key) !== settled) return;
+    databaseQueue.delete(key);
+    if (databaseQueue.size === 0) preferenceSaveQueues.delete(database);
+  });
+  return next;
+};
+
 // handle updating preferences
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
@@ -4532,6 +4562,8 @@ listenerMiddleware.startListening({
     const dbAtStart = db;
     const fireDbAtStart = globalFireDbInfo.db;
     const fireChurchIdAtStart = globalFireDbInfo.churchId;
+    const isCurrentScope = () =>
+      db === dbAtStart && globalFireDbInfo.churchId === fireChurchIdAtStart;
     if (!dbAtStart) return;
     listenerApi.dispatch(
       autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
@@ -4541,50 +4573,56 @@ listenerMiddleware.startListening({
     try {
       listenerApi.cancelActiveListeners();
       await listenerApi.delay(1500);
+      listenerApi.throwIfCancelled();
 
-      if (db !== dbAtStart) return;
-
-      const { preferences, monitorSettings, quickLinks } = (
-        listenerApi.getState() as RootState
-      ).undoable.present.preferences;
-
-      if (fireDbAtStart && fireChurchIdAtStart && globalFireDbInfo.churchId === fireChurchIdAtStart) {
-        set(
-          ref(
-            fireDbAtStart,
-            getChurchDataPath(fireChurchIdAtStart, "monitorSettings"),
-          ),
-          cleanObject({
-            ...monitorSettings,
-          }),
-        );
-      }
-
-      const updates = [
-        { _id: PREFERENCES_POUCH_ID, docType: "preferences", preferences },
-        { _id: QUICK_LINKS_POUCH_ID, docType: "quickLinks", quickLinks },
-        { _id: MONITOR_SETTINGS_POUCH_ID, docType: "monitorSettings", monitorSettings },
-      ] as const;
-      const saved = [];
       try {
+        await serializePreferenceSave(dbAtStart, fireChurchIdAtStart, async () => {
+        if (!isCurrentScope()) return;
+
+        // The queue owns the commit snapshot; queued saves always read the latest Redux state.
+        const { preferences, monitorSettings, quickLinks } = (
+          listenerApi.getState() as RootState
+        ).undoable.present.preferences;
+        const updates = [
+          { _id: PREFERENCES_POUCH_ID, docType: "preferences", preferences },
+          { _id: QUICK_LINKS_POUCH_ID, docType: "quickLinks", quickLinks },
+          { _id: MONITOR_SETTINGS_POUCH_ID, docType: "monitorSettings", monitorSettings },
+        ] as const;
+        const saved: Array<Record<string, unknown>> = [];
+
         for (const fields of updates) {
-          let existing;
-          try {
-            existing = await dbAtStart.get<Record<string, unknown>>(fields._id);
-          } catch (error) {
-            if ((error as { status?: number }).status !== 404) throw error;
+          for (let attempt = 0; ; attempt += 1) {
+            let existing: Record<string, unknown> | undefined;
+            try {
+              existing = await dbAtStart.get<Record<string, unknown>>(fields._id);
+            } catch (error) {
+              if ((error as { status?: number }).status !== 404) throw error;
+            }
+            if (existing && Object.entries(fields).every(([key, value]) => _.isEqual(existing[key], value))) break;
+            const now = new Date().toISOString();
+            const doc = { ...(existing ?? { createdAt: now }), ...fields, updatedAt: now };
+            try {
+              const result = await dbAtStart.put(doc);
+              saved.push({ ...doc, _rev: result.rev });
+              break;
+            } catch (error) {
+              if ((error as { status?: number }).status !== 409 || attempt >= 2) throw error;
+            }
           }
-          if (existing && Object.entries(fields).every(([key, value]) => _.isEqual(existing[key], value))) continue;
-          const now = new Date().toISOString();
-          const doc = { ...(existing ?? { createdAt: now }), ...fields, updatedAt: now };
-          const result = await dbAtStart.put(doc);
-          saved.push({ ...doc, _rev: result.rev });
         }
+
+        if (fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
+          set(
+            ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
+            cleanObject({ ...monitorSettings }),
+          );
+        }
+        if (saved.length && isCurrentScope() && !listenerApi.signal.aborted) {
+          safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
+        }
+        });
       } catch (error) {
         console.error(error);
-      }
-      if (saved.length && db === dbAtStart && globalFireDbInfo.churchId === fireChurchIdAtStart) {
-        safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
       }
     } finally {
       listenerApi.dispatch(

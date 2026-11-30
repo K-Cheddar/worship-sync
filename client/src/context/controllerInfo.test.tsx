@@ -696,6 +696,82 @@ describe("controller replication 413 batch policy", () => {
     jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
   });
 
+  it("keeps a replacement pull's checkpoint token isolated from a retired pull", async () => {
+    completeInitialPullAutomatically = false;
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(true);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    const renderForChurch = (church: string) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId: church,
+          database: church,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(renderForChurch("checkpoint-a"));
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    const pullA = initialPullHandles[0];
+    const dbA = mockPouchInstances.find((instance) => instance.name === "worship-sync-checkpoint-a")!;
+    let resumeFirstWrite!: (rows: unknown[]) => void;
+    dbA.originalBulkDocs.mockImplementationOnce(() => new Promise((resolve) => {
+      resumeFirstWrite = resolve;
+    }));
+    const docs = Array.from({ length: 8 }, (_, index) => ({
+      _id: "shared-document-id",
+      _rev: `1000-a-${index}`,
+      _revisions: { start: 1000, ids: Array.from({ length: 1000 }, (_, depth) => `a-${depth}-${index}`) },
+    }));
+    act(() => pullA.emit("checkpoint", { start_next_batch: "sequence-a" }));
+    let pendingWriteA!: Promise<unknown[]>;
+    act(() => { pendingWriteA = dbA.bulkDocs({ docs, new_edits: false }); });
+    await waitFor(() => expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(1));
+
+    view.rerender(renderForChurch("checkpoint-b"));
+    await waitFor(() => expect(initialPullHandles).toHaveLength(2));
+    const pullB = initialPullHandles[1];
+    const dbB = mockPouchInstances.find((instance) => instance.name === "worship-sync-checkpoint-b")!;
+    act(() => pullB.emit("checkpoint", { start_next_batch: "sequence-b" }));
+    await act(async () => {
+      await dbB.bulkDocs({
+        docs: docs.map((doc) => ({ ...doc, _rev: doc._rev.replace("a-", "b-") })),
+        new_edits: false,
+      });
+    });
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("writes-complete");
+
+    await act(async () => {
+      resumeFirstWrite([]);
+      await pendingWriteA;
+    });
+    expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(2);
+    act(() => {
+      pullA.emit("checkpoint", { checkpoint: "sequence-a" });
+      pullA.emit("complete", { ok: true });
+    });
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("writes-complete");
+
+    act(() => pullB.emit("checkpoint", { checkpoint: "sequence-b" }));
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("complete");
+    view.unmount();
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
+  });
+
   it("keeps a previously verified local database ready while the server is unavailable", async () => {
     jest.useFakeTimers();
     completeInitialPullAutomatically = false;

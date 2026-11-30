@@ -137,11 +137,11 @@ const mockState = {
   },
 };
 
-const makeMockDb = (name: string) => ({
+const makeMockDb = (name: string, indexCreditIds: string[] = ["c1"]) => ({
   name,
   get: jest.fn(async (id: string) => id === getCreditDocId("ol1", "c1")
     ? { _id: id, _rev: "1-credit", id: "c1", heading: "Speaker", text: "Jane Doe" }
-    : { _id: id, _rev: "1-index", creditIds: ["c1"] }),
+    : { _id: id, _rev: "1-index", creditIds: [...indexCreditIds] }),
   put: jest.fn(async () => ({ rev: "2-saved" })),
   remove: jest.fn(async () => ({ ok: true })),
 });
@@ -230,6 +230,40 @@ describe("ExistingCreditsDrawer", () => {
 
     expect(getAllCreditDocsForOutline).not.toHaveBeenCalled();
   });
+
+  it.each(["single", "bulk"] as const)(
+    "removes a concurrently added target from the stored index through the %s delete path",
+    async (path) => {
+      const user = userEvent.setup();
+      mockDb = makeMockDb("church-A", ["remote", "c1", "other"]);
+      mockGlobalDb = mockDb as unknown as PouchDB.Database;
+      render(
+        <ExistingCreditsDrawer
+          isOpen
+          onClose={jest.fn()}
+          db={mockDb as unknown as PouchDB.Database}
+          outlineId="ol1"
+          currentListIds={[]}
+          isMobile={false}
+        />,
+      );
+
+      if (path === "single") {
+        await screen.findByRole("button", { name: "Add to list" });
+        await user.click(screen.getByRole("button", { name: "Delete credit" }));
+        await user.click(screen.getAllByRole("button", { name: "Delete credit" })[1]);
+      } else {
+        await screen.findByRole("button", { name: "Add to list" });
+        await user.click(screen.getByRole("button", { name: "Delete all unused (1)" }));
+        await user.click(screen.getByRole("button", { name: "Delete all unused" }));
+      }
+
+      await waitFor(() => expect(mockDb.remove).toHaveBeenCalledTimes(1));
+      expect(mockDb.put).toHaveBeenCalledWith(expect.objectContaining({
+        creditIds: ["remote", "other"],
+      }));
+    },
+  );
 
   it("keeps a pending delete on its original church and suppresses its stale broadcast", async () => {
     const user = userEvent.setup();

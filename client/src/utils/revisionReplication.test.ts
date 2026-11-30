@@ -152,24 +152,53 @@ describe("bounded incoming revision writes", () => {
     processor.restore();
   });
 
-  it("rejects partial write failures so replication cannot advance its checkpoint", async () => {
+  it("preserves committed chunks, reports failed and unattempted chunks, and retries without loss", async () => {
     const { database, bulkDocs } = createDatabase();
-    bulkDocs.mockImplementationOnce(async () => [
-      { error: "conflict", status: 409 },
-    ]);
+    const storedRevisions = new Map<string, TestRevisionDocument>();
+    const rejectedRow = { id: "complex", error: "conflict", status: 409 };
+    bulkDocs.mockImplementation(async (...args) => {
+      const request = args[0] as { docs: TestRevisionDocument[] };
+      if (bulkDocs.mock.calls.length === 2) return [rejectedRow];
+      for (const document of request.docs) {
+        storedRevisions.set(`${document._id}::${document._rev}`, document);
+      }
+      return [];
+    });
     const onBatchFinish = jest.fn();
-    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const docs = Array.from({ length: 12 }, (_, index) => revision(
+      "complex",
+      `hash-${index}`,
+      1000,
+      index === 11 ? { _deleted: true } : {},
+    ));
     const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchFinish });
+    let checkpoint = "sequence-before";
+    const replicateBatch = async () => {
+      const rows = await database.bulkDocs({ docs, new_edits: false });
+      checkpoint = "sequence-after";
+      return rows;
+    };
 
-    await expect(database.bulkDocs({ docs, new_edits: false })).rejects.toThrow(
-      "A revision write transaction was rejected.",
-    );
+    await expect(replicateBatch()).rejects.toBe(rejectedRow);
 
-    expect(bulkDocs).toHaveBeenCalledTimes(1);
+    expect(checkpoint).toBe("sequence-before");
+    expect([...storedRevisions.keys()]).toHaveLength(4);
     expect(onBatchFinish.mock.calls[0][3]).toBe("failure");
-    expect(onBatchFinish.mock.calls[0][2].writeTransactionCount).toBe(1);
-    await expect(database.bulkDocs({ docs, new_edits: false })).resolves.toEqual([]);
-    expect(bulkDocs).toHaveBeenCalledTimes(3);
+    expect(onBatchFinish.mock.calls[0][2]).toMatchObject({
+      writeTransactionCount: 2,
+      committedWriteTransactionCount: 1,
+      failedWriteTransactionCount: 1,
+      unattemptedWriteTransactionCount: 1,
+      failedDocumentCount: 1,
+    });
+
+    await expect(replicateBatch()).resolves.toEqual([]);
+    expect(checkpoint).toBe("sequence-after");
+    expect(bulkDocs).toHaveBeenCalledTimes(5);
+    expect(storedRevisions.size).toBe(docs.length);
+    expect([...storedRevisions.values()].filter((doc) => doc._deleted)).toHaveLength(1);
+    expect([...storedRevisions.values()].map((doc) => doc._rev).sort())
+      .toEqual(docs.map((doc) => doc._rev).sort());
     processor.restore();
   });
 
@@ -222,6 +251,18 @@ describe("bounded incoming revision writes", () => {
     await expect(database.bulkDocs({ docs, new_edits: false })).rejects.toMatchObject({ name: "AbortError" });
 
     expect(bulkDocs).toHaveBeenCalledTimes(1);
+    processor.restore();
+  });
+
+  it("uses the bulk options new_edits value before the request body value", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+
+    await database.bulkDocs({ docs, new_edits: false }, { new_edits: true });
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+    await database.bulkDocs({ docs, new_edits: true }, { new_edits: false });
+    expect(bulkDocs).toHaveBeenCalledTimes(3);
     processor.restore();
   });
 

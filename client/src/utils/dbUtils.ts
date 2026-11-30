@@ -177,6 +177,27 @@ export const getAllCreditsHistory = async (
 const sameOrderedStrings = (left: readonly string[] | undefined, right: readonly string[]) =>
   left?.length === right.length && right.every((value, index) => left[index] === value);
 
+const historyWriteQueues = new WeakMap<PouchDB.Database, Map<string, Promise<void>>>();
+
+const serializeHistoryWrite = <T,>(
+  db: PouchDB.Database,
+  id: string,
+  write: () => Promise<T>,
+): Promise<T> => {
+  const databaseQueue = historyWriteQueues.get(db) ?? new Map<string, Promise<void>>();
+  const previous = databaseQueue.get(id) ?? Promise.resolve();
+  const next = previous.then(write, write);
+  const settled = next.then(() => undefined, () => undefined);
+  databaseQueue.set(id, settled);
+  historyWriteQueues.set(db, databaseQueue);
+  void settled.then(() => {
+    if (databaseQueue.get(id) !== settled) return;
+    databaseQueue.delete(id);
+    if (databaseQueue.size === 0) historyWriteQueues.delete(db);
+  });
+  return next;
+};
+
 /** Persist credit history docs for the given headings. Call after credits mirror/history sync (debounced save) so creditsHistory in state is updated. */
 export const putCreditHistoryDocs = async (
   db: PouchDB.Database,
@@ -188,10 +209,45 @@ export const putCreditHistoryDocs = async (
     const lines = creditsHistory[heading];
     if (!lines?.length) continue;
     const id = getCreditHistoryDocId(heading);
+    await serializeHistoryWrite(db, id, async () => {
+      let doc: DBCreditHistory;
+      try {
+        const existing = (await db.get(id)) as DBCreditHistory;
+        if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) return;
+        doc = {
+          ...existing,
+          heading,
+          lines,
+          updatedAt: now,
+        };
+      } catch {
+        doc = {
+          _id: id,
+          heading,
+          lines,
+          createdAt: now,
+          updatedAt: now,
+          docType: "credit-history",
+        };
+      }
+      await db.put(doc);
+    });
+  }
+};
+
+/** Persist a single credit history doc. Call when user edits a history entry in the drawer. */
+export const putCreditHistoryDoc = async (
+  db: PouchDB.Database,
+  heading: string,
+  lines: string[],
+): Promise<void> => {
+  const id = getCreditHistoryDocId(heading);
+  await serializeHistoryWrite(db, id, async () => {
+    const now = new Date().toISOString();
     let doc: DBCreditHistory;
     try {
       const existing = (await db.get(id)) as DBCreditHistory;
-      if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) continue;
+      if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) return;
       doc = {
         ...existing,
         heading,
@@ -209,38 +265,7 @@ export const putCreditHistoryDocs = async (
       };
     }
     await db.put(doc);
-  }
-};
-
-/** Persist a single credit history doc. Call when user edits a history entry in the drawer. */
-export const putCreditHistoryDoc = async (
-  db: PouchDB.Database,
-  heading: string,
-  lines: string[],
-): Promise<void> => {
-  const now = new Date().toISOString();
-  const id = getCreditHistoryDocId(heading);
-  let doc: DBCreditHistory;
-  try {
-    const existing = (await db.get(id)) as DBCreditHistory;
-    if (existing.heading === heading && sameOrderedStrings(existing.lines, lines)) return;
-    doc = {
-      ...existing,
-      heading,
-      lines,
-      updatedAt: now,
-    };
-  } catch {
-    doc = {
-      _id: id,
-      heading,
-      lines,
-      createdAt: now,
-      updatedAt: now,
-      docType: "credit-history",
-    };
-  }
-  await db.put(doc);
+  });
 };
 
 /** Remove a credit history doc by heading. Call when user deletes a history entry from the drawer. */
@@ -289,10 +314,45 @@ export const putOverlayHistoryDocs = async (
     const values = overlayHistory[key];
     if (!values?.length) continue;
     const id = getOverlayHistoryDocId(key as OverlayHistoryKey);
+    await serializeHistoryWrite(db, id, async () => {
+      let doc: DBOverlayHistory;
+      try {
+        const existing = (await db.get(id)) as DBOverlayHistory;
+        if (existing.key === key && sameOrderedStrings(existing.values, values)) return;
+        doc = {
+          ...existing,
+          key: key as OverlayHistoryKey,
+          values,
+          updatedAt: now,
+        };
+      } catch {
+        doc = {
+          _id: id,
+          key: key as OverlayHistoryKey,
+          values,
+          createdAt: now,
+          updatedAt: now,
+          docType: "overlay-history",
+        };
+      }
+      await db.put(doc);
+    });
+  }
+};
+
+/** Persist a single overlay history doc. */
+export const putOverlayHistoryDoc = async (
+  db: PouchDB.Database,
+  key: string,
+  values: string[],
+): Promise<void> => {
+  const id = getOverlayHistoryDocId(key as OverlayHistoryKey);
+  await serializeHistoryWrite(db, id, async () => {
+    const now = new Date().toISOString();
     let doc: DBOverlayHistory;
     try {
       const existing = (await db.get(id)) as DBOverlayHistory;
-      if (existing.key === key && sameOrderedStrings(existing.values, values)) continue;
+      if (existing.key === key && sameOrderedStrings(existing.values, values)) return;
       doc = {
         ...existing,
         key: key as OverlayHistoryKey,
@@ -310,38 +370,7 @@ export const putOverlayHistoryDocs = async (
       };
     }
     await db.put(doc);
-  }
-};
-
-/** Persist a single overlay history doc. */
-export const putOverlayHistoryDoc = async (
-  db: PouchDB.Database,
-  key: string,
-  values: string[],
-): Promise<void> => {
-  const now = new Date().toISOString();
-  const id = getOverlayHistoryDocId(key as OverlayHistoryKey);
-  let doc: DBOverlayHistory;
-  try {
-    const existing = (await db.get(id)) as DBOverlayHistory;
-    if (existing.key === key && sameOrderedStrings(existing.values, values)) return;
-    doc = {
-      ...existing,
-      key: key as OverlayHistoryKey,
-      values,
-      updatedAt: now,
-    };
-  } catch {
-    doc = {
-      _id: id,
-      key: key as OverlayHistoryKey,
-      values,
-      createdAt: now,
-      updatedAt: now,
-      docType: "overlay-history",
-    };
-  }
-  await db.put(doc);
+  });
 };
 
 /** Remove an overlay history doc by key. */

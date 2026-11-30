@@ -5,6 +5,7 @@ import {
   createChangeFeedState,
   createInspectorReport,
   isReadOnlyRequestAllowed,
+  mapLimit,
   normalizeDatabaseName,
   parseArgs,
 } from "./inspect-couchdb-revisions.mjs";
@@ -57,6 +58,68 @@ test("feed rows, unique documents and leaf revisions retain distinct counts and 
     ["song-alpha", "2-c"],
   ]);
   assert.equal(state.lastRevisionWindow[1].sequence, '{"shard":12}');
+});
+
+test("latest changes rows determine whether each document is active or deleted", () => {
+  const changes = createChangeFeedState(2);
+  acceptChangeFeedPage(changes, [
+    { id: "song-active", seq: 1, changes: [{ rev: "1-a" }] },
+    { id: "song-removed", seq: 2, changes: [{ rev: "1-b" }] },
+  ]);
+  acceptChangeFeedPage(changes, [
+    { id: "song-removed", seq: 3, deleted: true, changes: [{ rev: "2-c" }] },
+  ]);
+
+  const active = {
+    id: "song-active",
+    activeDocument: true,
+    leafRevisionCount: 1,
+    fetchedRevisionBodies: 1,
+    activeLeafRevisions: 1,
+    deletedLeafRevisions: 0,
+    type: "song",
+    totalLeafPayloadBytes: 1,
+    largestRevisionPayloadBytes: 1,
+    maxRevisionHistoryBytes: 1,
+    attachmentBytes: 0,
+    embeddedMediaBytes: 0,
+    _seenRevisions: new Set(),
+  };
+  const deleted = { ...active, id: "song-removed", activeDocument: false };
+  const report = createInspectorReport({
+    database: "worship-sync-eliathah",
+    databaseInfo: {},
+    changes,
+    summaries: new Map([[active.id, active], [deleted.id, deleted]]),
+    requestedTailCount: 2,
+    topCount: 2,
+    includeDocumentIds: true,
+    missingBodies: 0,
+    bulkGetCalls: 0,
+    elapsedMs: 1,
+  });
+
+  assert.equal(report.changesFeed.activeDocumentIds, 1);
+  assert.equal(report.changesFeed.deletedDocumentIds, 1);
+  assert.equal(report.payloads.largestTotalPayloadByDocument.find((item) =>
+    item.documentId === "song-removed").activeDocument, false);
+});
+
+test("mapLimit stops scheduling work, aborts in-flight workers, and waits before rejecting", async () => {
+  const failure = new Error("first worker failed");
+  const started = [];
+  let cancelledInFlight = false;
+  await assert.rejects(mapLimit([0, 1, 2, 3], 2, async (item, _index, signal) => {
+    started.push(item);
+    if (item === 0) throw failure;
+    await new Promise((resolve) => signal.addEventListener("abort", () => {
+      cancelledInFlight = true;
+      resolve();
+    }, { once: true }));
+  }), (error) => error === failure);
+
+  assert.deepEqual(started, [0, 1]);
+  assert.equal(cancelledInFlight, true);
 });
 
 test("reports hash document IDs by default and never emits document bodies", () => {

@@ -288,6 +288,8 @@ const dummyList = [
 
 type CreditsState = {
   indexOwner?: { database: string; outlineId: string };
+  /** The visible list came from the built-in starter rows rather than a saved index. */
+  isStarterList: boolean;
   list: CreditsInfo[];
   /** Visible rows mirrored for RTDB live display (synced under `credits/publishedList` in Firebase). */
   liveCredits: CreditsInfo[];
@@ -303,6 +305,7 @@ type CreditsState = {
 };
 
 const initialState: CreditsState = {
+  isStarterList: false,
   list: [],
   liveCredits: [],
   creditsHistory: {},
@@ -362,6 +365,7 @@ export const creditsSlice = createSlice({
       prepare: (credits: CreditsInfo[], owner?: CreditsState["indexOwner"]) => ({ payload: credits, meta: owner }),
       reducer: (state, action: PayloadAction<CreditsInfo[], string, CreditsState["indexOwner"]>) => {
         state.indexOwner = action.meta;
+        state.isStarterList = action.payload.length === 0;
         if (action.payload.length === 0) {
           state.list = dummyList;
         } else {
@@ -391,6 +395,7 @@ export const creditsSlice = createSlice({
       state,
       action: PayloadAction<CreditsInfo[]>,
     ) => {
+      state.isStarterList = false;
       if (action.payload.length === 0) {
         state.list = [];
         return;
@@ -493,6 +498,15 @@ export const creditsSlice = createSlice({
       );
     },
     forceUpdate: () => {},
+    markStarterCreditsPersisted: (
+      state,
+      action: PayloadAction<{ database: string; outlineId: string }>,
+    ) => {
+      if (state.indexOwner?.database === action.payload.database &&
+          state.indexOwner.outlineId === action.payload.outlineId) {
+        state.isStarterList = false;
+      }
+    },
   },
 });
 
@@ -521,6 +535,7 @@ export const {
   setScheduleName,
   setIsInitialized,
   forceUpdate,
+  markStarterCreditsPersisted,
 } = creditsSlice.actions;
 
 export default creditsSlice.reducer;

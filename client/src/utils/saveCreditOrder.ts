@@ -7,7 +7,11 @@ const pending = new WeakMap<PouchDB.Database, Map<string, Promise<DBCredits | un
 
 /** Serialize local edit intentions, then rebase each on the winning revision at write time. */
 export function saveCreditOrder(
-  db: PouchDB.Database, outlineId: string, before: string[], intended: string[],
+  db: PouchDB.Database,
+  outlineId: string,
+  before: string[],
+  intended: string[],
+  baselineWasStarter = false,
 ): Promise<DBCredits | undefined> {
   const id = getCreditsDocId(outlineId);
   const save = async () => {
@@ -24,7 +28,9 @@ export function saveCreditOrder(
       if (existing && !isEqual(current, before)) {
         if (isEqual(before, intended)) return;
         const retained = current.filter(key => !before.includes(key) || intended.includes(key));
-        const added = intended.filter(key => !before.includes(key) && !retained.includes(key));
+        const added = intended.filter(key =>
+          (baselineWasStarter || !before.includes(key)) && !retained.includes(key),
+        );
         creditIds = applyOrderedIdMoves(before, intended, [...retained, ...added]);
         if (isEqual(current, creditIds)) return;
       }

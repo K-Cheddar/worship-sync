@@ -695,12 +695,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   const syncRetryRef = useRef(0);
   const replicateRef = useRef<any>(null);
   const initialContentRevisionWritesRef = useRef<ReturnType<typeof installBoundedRevisionWrites> | null>(null);
-  const initialContentCheckpointTokensRef = useRef<ReplicationBatchDiagnosticToken[]>([]);
-  const initialContentFetchTimingRef = useRef({
-    totalDurationMs: 0,
-    requestCount: 0,
-    lastBatchDurationMs: 0,
-  });
+  const initialContentCheckpointSettlementRef = useRef<
+    ((outcome: "complete" | "cancelled" | "failure") => void) | null
+  >(null);
   const bibleSyncRef = useRef<any>(null);
   const bibleSyncRetryRef = useRef(0);
   const bibleReplicateRef = useRef<any>(null);
@@ -712,13 +709,12 @@ const ControllerInfoProvider = ({ children }: any) => {
   const prevLocalDbIdentityRef = useRef<string | null>(null);
 
   const cancelInitialContentReplication = useCallback(async () => {
+    const settleCheckpoints = initialContentCheckpointSettlementRef.current;
+    initialContentCheckpointSettlementRef.current = null;
+    settleCheckpoints?.("cancelled");
     const revisionWrites = initialContentRevisionWritesRef.current;
-    revisionWrites?.cancel();
     initialContentRevisionWritesRef.current = null;
     revisionWrites?.restore();
-    initialContentCheckpointTokensRef.current.splice(0).forEach((token) =>
-      markReplicationBatchCheckpoint(token, "cancelled"),
-    );
     const replication = replicateRef.current;
     replicateRef.current = null;
     await replication?.cancel();
@@ -1491,10 +1487,35 @@ const ControllerInfoProvider = ({ children }: any) => {
       initialRemoteDatabaseRef.current === db
     ) return;
     let cancelled = false;
+    let pullActive = true;
     let initialPullDiagnosticRun: StartupReplicationRun | null = null;
     let revisionWritesForThisPull: ReturnType<typeof installBoundedRevisionWrites> | null = null;
+    let collectFetchTimings = false;
+    let sourceBatchSequence: unknown = null;
+    const fetchTiming = { totalDurationMs: 0, requestCount: 0, lastBatchDurationMs: 0 };
+    const checkpointTokensBySequence = new Map<string, ReplicationBatchDiagnosticToken>();
+    const unsequencedCheckpointTokens: ReplicationBatchDiagnosticToken[] = [];
+    const sequenceKey = (value: unknown) => {
+      try {
+        return JSON.stringify(value) ?? String(value);
+      } catch {
+        return String(value);
+      }
+    };
+    const settlePendingCheckpointTokens = (
+      outcome: "complete" | "cancelled" | "failure",
+    ) => {
+      const pending = [
+        ...checkpointTokensBySequence.values(),
+        ...unsequencedCheckpointTokens,
+      ];
+      checkpointTokensBySequence.clear();
+      unsequencedCheckpointTokens.splice(0);
+      pending.forEach((token) => markReplicationBatchCheckpoint(token, outcome));
+    };
     const sessionAtStart = databaseSessionKey;
     const isCurrentSession = () => !cancelled && databaseSessionRef.current === sessionAtStart;
+    const isActivePull = () => pullActive && isCurrentSession();
     const localDb = db;
     const contentDatabaseSession = contentDatabaseSessionRef.current;
     if (!contentDatabaseSession) return;
@@ -1513,7 +1534,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             retryCount <= MAX_REPLICATION_AUTH_RETRIES;
             retryCount += 1
           ) {
-            if (!isCurrentSession()) return;
+            if (!isActivePull()) return;
             initialPullDiagnosticRun?.recordRetry();
             recordStartupDiagnostic("content", "session-recovery.attempt", {
               attempt: retryCount,
@@ -1521,7 +1542,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             setConnectionStatus({ status: "retrying", retryCount });
             noteStartupActivity(sessionAtStart, true);
             const sessionResult = await getCouchSession(() => false);
-            if (!isCurrentSession()) return;
+            if (!isActivePull()) return;
             if (sessionResult.success) {
               setHasCouchSession(true);
               setConnectionStatus({ status: "connected", retryCount: 0 });
@@ -1537,7 +1558,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             }
           }
 
-          if (!isCurrentSession()) return;
+          if (!isActivePull()) return;
           const message = lastFailureKind === "authentication"
             ? "WorshipSync couldn't verify its database session after automatic retries. Reload WorshipSync to try again. If this continues, contact support."
             : "WorshipSync couldn't reconnect to the server for database sync. Check your connection, then reload WorshipSync.";
@@ -1555,6 +1576,10 @@ const ControllerInfoProvider = ({ children }: any) => {
                 : "Server connection attempts were exhausted"
             ),
           });
+          pullActive = false;
+          if (initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+            initialContentCheckpointSettlementRef.current = null;
+          }
           initialPullDiagnosticRun?.finish("cancelled");
           await cancelInitialContentReplication();
         })().finally(() => {
@@ -1576,31 +1601,41 @@ const ControllerInfoProvider = ({ children }: any) => {
               try {
                 return await fetch(url, opts);
               } finally {
-                if (initialContentRevisionWritesRef.current) {
+                if (collectFetchTimings && isActivePull()) {
                   const durationMs = Math.max(0, performance.now() - startedAt);
-                  initialContentFetchTimingRef.current.totalDurationMs += durationMs;
-                  initialContentFetchTimingRef.current.requestCount += 1;
+                  fetchTiming.totalDurationMs += durationMs;
+                  fetchTiming.requestCount += 1;
                 }
               }
             },
           });
+          if (!isActivePull()) {
+            void remoteDb.close();
+            return;
+          }
           recordStartupDiagnostic("content", "remote-client.created");
           remoteDbRef.current = remoteDb;
         } catch (remoteError) {
           console.error("Error creating remote PouchDB:", remoteError);
-          setStartupFailure(sessionAtStart, {
-            kind: "remote-database",
-            message: "WorshipSync couldn't prepare database synchronization. Check your server connection, then reload WorshipSync.",
-            diagnostic: sanitizeStartupDiagnostic(remoteError),
-          });
+          if (isActivePull()) {
+            setStartupFailure(sessionAtStart, {
+              kind: "remote-database",
+              message: "WorshipSync couldn't prepare database synchronization. Check your server connection, then reload WorshipSync.",
+              diagnostic: sanitizeStartupDiagnostic(remoteError),
+            });
+          }
           return;
         }
 
+        if (!isActivePull()) {
+          void remoteDb.close();
+          return;
+        }
         contentLiveSyncDiagnosticRunRef.current?.finish("replaced");
         contentLiveSyncDiagnosticRunRef.current = null;
         syncRef.current?.cancel();
         await cancelInitialContentReplication();
-        if (!isCurrentSession()) return;
+        if (!isActivePull()) return;
         initialContentReplicationActivityRef.current?.release();
         const activePullActivity = trackContentReplication(localDb.name);
         pullActivity = activePullActivity;
@@ -1608,24 +1643,19 @@ const ControllerInfoProvider = ({ children }: any) => {
         setReplicationPhase(sessionAtStart, "preparing");
         noteStartupActivity(sessionAtStart, true);
         const progressForThisReplication = createReplicationProgressTracker();
-        let latestPendingChangeRows: number | null = null;
+        let lastObservedPendingChangeRows: number | null = null;
         const replicationOptions = REPLICATION_OPTIONS.content;
         initialPullDiagnosticRun = beginStartupReplication("content", {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
         });
-        initialContentCheckpointTokensRef.current = [];
-        initialContentFetchTimingRef.current = {
-          totalDurationMs: 0,
-          requestCount: 0,
-          lastBatchDurationMs: 0,
-        };
         const revisionWrites = installBoundedRevisionWrites(
           localDb as unknown as { bulkDocs: (...args: unknown[]) => Promise<unknown[]> },
           {
-            isCancelled: () => !isCurrentSession(),
+            // An accepted write stays bound to this local database and is allowed to finish
+            // even if its pull is retired; the event handlers below suppress stale results.
             onBatchStart: (summary, boundedWriteProcessingActivated) => {
-              const fetchTiming = initialContentFetchTimingRef.current;
+              if (!isActivePull()) return undefined;
               const fetchHeadersDurationMs = Math.max(
                 0,
                 fetchTiming.totalDurationMs - fetchTiming.lastBatchDurationMs,
@@ -1637,14 +1667,14 @@ const ControllerInfoProvider = ({ children }: any) => {
                 {
                   databaseCategory: "content",
                   replicationKind: "initial-pull",
-                  pendingChangeRows: latestPendingChangeRows,
+                  lastObservedPendingChangeRows: lastObservedPendingChangeRows,
                   fetchHeadersDurationMs,
                   detailed: isStartupDiagnosticsActive(),
                 },
               );
             },
             onTransaction: (token, transaction) => {
-              if (token && typeof token === "object" && "summary" in token) {
+              if (isActivePull() && token && typeof token === "object" && "summary" in token) {
                 recordReplicationWriteTransaction(
                   token as ReplicationBatchDiagnosticToken,
                   transaction,
@@ -1654,6 +1684,15 @@ const ControllerInfoProvider = ({ children }: any) => {
             onBatchFinish: (token, summary, metrics, outcome) => {
               if (!token || typeof token !== "object" || !("summary" in token)) return;
               const diagnosticToken = token as ReplicationBatchDiagnosticToken;
+              if (!isActivePull()) {
+                finishReplicationBatchDiagnostics(
+                  diagnosticToken,
+                  summary,
+                  metrics,
+                  "cancelled",
+                );
+                return;
+              }
               finishReplicationBatchDiagnostics(
                 diagnosticToken,
                 summary,
@@ -1661,7 +1700,11 @@ const ControllerInfoProvider = ({ children }: any) => {
                 outcome,
               );
               if (outcome === "complete") {
-                initialContentCheckpointTokensRef.current.push(diagnosticToken);
+                if (sourceBatchSequence === null || sourceBatchSequence === undefined) {
+                  unsequencedCheckpointTokens.push(diagnosticToken);
+                } else {
+                  checkpointTokensBySequence.set(sequenceKey(sourceBatchSequence), diagnosticToken);
+                }
               } else {
                 markReplicationBatchCheckpoint(
                   diagnosticToken,
@@ -1673,6 +1716,8 @@ const ControllerInfoProvider = ({ children }: any) => {
         );
         revisionWritesForThisPull = revisionWrites;
         initialContentRevisionWritesRef.current = revisionWrites;
+        initialContentCheckpointSettlementRef.current = settlePendingCheckpointTokens;
+        collectFetchTimings = true;
 
         const initialReplication = remoteDb.replicate.to(localDb, {
           retry: true,
@@ -1681,9 +1726,9 @@ const ControllerInfoProvider = ({ children }: any) => {
         });
         replicateRef.current = initialReplication
           .on("change", (info) => {
-            if (!isCurrentSession()) return;
+            if (!isActivePull()) return;
             const change = info as { pending?: unknown; docs?: unknown[] };
-            latestPendingChangeRows = Number.isFinite(change.pending)
+            lastObservedPendingChangeRows = Number.isFinite(change.pending)
               ? Number(change.pending)
               : null;
             initialPullDiagnosticRun?.recordBatch(change.docs?.length ?? 0);
@@ -1695,7 +1740,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             if (progress === null) return;
             setDbProgress((current) => {
               if (
-                !isCurrentSession() ||
+                !isActivePull() ||
                 hasSuccessfulInitialContentReplication(
                   localDb.name,
                   contentDatabaseSession.token,
@@ -1707,7 +1752,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             });
           })
           .on("active", () => {
-            if (!isCurrentSession()) return;
+            if (!isActivePull()) return;
             recordStartupDiagnostic("content", "replication.active");
             setReplicationPhase(sessionAtStart, "synchronizing");
             noteStartupActivity(sessionAtStart);
@@ -1717,15 +1762,32 @@ const ControllerInfoProvider = ({ children }: any) => {
                 : current,
             );
           })
-          .on("checkpoint" as any, (info: { checkpoint?: unknown }) => {
-            if (!info || !Object.prototype.hasOwnProperty.call(info, "checkpoint")) return;
-            const checkpointedBatch = initialContentCheckpointTokensRef.current.shift();
+          .on("checkpoint" as any, (info: { checkpoint?: unknown; start_next_batch?: unknown }) => {
+            if (!isActivePull() || !info) return;
+            if (Object.prototype.hasOwnProperty.call(info, "start_next_batch")) {
+              sourceBatchSequence = info.start_next_batch;
+              if (sourceBatchSequence !== null && sourceBatchSequence !== undefined) {
+                const key = sequenceKey(sourceBatchSequence);
+                const previousAttempt = checkpointTokensBySequence.get(key);
+                if (previousAttempt) {
+                  checkpointTokensBySequence.delete(key);
+                  markReplicationBatchCheckpoint(previousAttempt, "failure");
+                }
+              }
+              return;
+            }
+            if (!Object.prototype.hasOwnProperty.call(info, "checkpoint")) return;
+            const checkpointKey = sequenceKey(info.checkpoint);
+            const checkpointedBatch = checkpointTokensBySequence.get(checkpointKey);
             if (checkpointedBatch) {
+              checkpointTokensBySequence.delete(checkpointKey);
               markReplicationBatchCheckpoint(checkpointedBatch, "complete");
+            } else if (unsequencedCheckpointTokens.length === 1) {
+              markReplicationBatchCheckpoint(unsequencedCheckpointTokens.shift()!, "complete");
             }
           })
           .on("paused", (error?: unknown) => {
-            if (!isCurrentSession()) return;
+            if (!isActivePull()) return;
             if (error) {
               const status = (error as { status?: number })?.status;
               initialPullDiagnosticRun?.recordRetry(status);
@@ -1750,10 +1812,9 @@ const ControllerInfoProvider = ({ children }: any) => {
             }
           })
           .on("error", async (error: any) => {
+            if (!isActivePull()) return;
             initialPullDiagnosticRun?.finish("error");
-            initialContentCheckpointTokensRef.current.splice(0).forEach((token) =>
-              markReplicationBatchCheckpoint(token, "failure"),
-            );
+            settlePendingCheckpointTokens("failure");
             if (initialContentRevisionWritesRef.current === revisionWrites) {
               revisionWrites.restore();
               initialContentRevisionWritesRef.current = null;
@@ -1764,6 +1825,10 @@ const ControllerInfoProvider = ({ children }: any) => {
             if (error.status === 401 || error.status === 403) {
               await recoverInitialReplicationSession();
               return;
+            }
+            pullActive = false;
+            if (initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+              initialContentCheckpointSettlementRef.current = null;
             }
             const message =
               "The initial database sync couldn't finish. Check your connection, then reload WorshipSync to try again.";
@@ -1788,6 +1853,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             doc_write_failures?: number;
             last_seq?: unknown;
           }) => {
+            if (!isActivePull()) return;
             initialPullDiagnosticRun?.finish(
               result?.status === "cancelled" ? "cancelled" : "complete",
             );
@@ -1796,9 +1862,12 @@ const ControllerInfoProvider = ({ children }: any) => {
               : result?.ok === false || result?.errors?.length
                 ? "failure"
                 : "complete";
-            initialContentCheckpointTokensRef.current.splice(0).forEach((token) =>
-              markReplicationBatchCheckpoint(token, terminalBatchOutcome),
-            );
+            settlePendingCheckpointTokens(terminalBatchOutcome);
+            if (terminalBatchOutcome !== "complete") pullActive = false;
+            if (terminalBatchOutcome !== "complete" &&
+                initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+              initialContentCheckpointSettlementRef.current = null;
+            }
             if (initialContentRevisionWritesRef.current === revisionWrites) {
               revisionWrites.restore();
               initialContentRevisionWritesRef.current = null;
@@ -1849,7 +1918,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                   durationMs: Math.round(performance.now() - cacheDrainStartedAt),
                 });
               }
-              if (!isCurrentSession()) return;
+              if (!isActivePull()) return;
               contentDatabaseSession.markInitialReplicationComplete();
               if (isSequentialStartup) {
                 setContentPullCompletedFor(
@@ -1882,23 +1951,32 @@ const ControllerInfoProvider = ({ children }: any) => {
                   syncDb(localDb, remoteDb, activeDatabaseKey);
                 }
               }
+              pullActive = false;
+              if (initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+                initialContentCheckpointSettlementRef.current = null;
+              }
             })();
           });
       } catch (error) {
-        initialPullDiagnosticRun?.finish("error");
+        const pullWasActive = isActivePull();
+        if (pullWasActive) {
+          initialPullDiagnosticRun?.finish("error");
+          settlePendingCheckpointTokens("failure");
+          pullActive = false;
+          if (initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+            initialContentCheckpointSettlementRef.current = null;
+          }
+        }
         if (revisionWritesForThisPull &&
           initialContentRevisionWritesRef.current === revisionWritesForThisPull) {
           revisionWritesForThisPull.restore();
           initialContentRevisionWritesRef.current = null;
         }
-        initialContentCheckpointTokensRef.current.splice(0).forEach((token) =>
-          markReplicationBatchCheckpoint(token, "failure"),
-        );
         pullActivity?.release();
         if (initialContentReplicationActivityRef.current === pullActivity) {
           initialContentReplicationActivityRef.current = null;
         }
-        if (isCurrentSession()) {
+        if (pullWasActive) {
           console.error("Error connecting content replication:", sanitizeStartupDiagnostic(error));
           setStartupFailure(sessionAtStart, {
             kind: "remote-database",

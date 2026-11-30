@@ -15,6 +15,11 @@ import { getMonitorLayoutForSlides } from "../utils/monitorSlideFormatter";
 import { createOutlineMoveIntent } from "../utils/outlineSync";
 import { formatItemList } from "../utils/formatItemList";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
+import {
+  MONITOR_SETTINGS_POUCH_ID,
+  PREFERENCES_POUCH_ID,
+  QUICK_LINKS_POUCH_ID,
+} from "../types";
 
 const mockedCrossWindowLocks = new Map<string, Promise<void>>();
 if (typeof navigator !== "undefined") {
@@ -11824,6 +11829,64 @@ describe("controller media folder persistence", () => {
       doc.controllerProfileId === "church-a-profile" && doc.mediaRouteFolders?.["controller-item-video"] === "a-queued",
     )).toBe(false);
     expect(store.getState().undoable.present.preferences.mediaRouteFolders).toEqual({ "controller-item-image": "b-only" });
+    jest.useRealTimers();
+  });
+});
+
+describe("preference persistence ordering", () => {
+  it("commits the latest preference state after an older split-document save settles", async () => {
+    jest.useFakeTimers();
+    let releaseFirstPut!: () => void;
+    let firstPutStarted!: () => void;
+    const { store, preferences, docs, db } = loadStoreWithControllerMediaFolders();
+    const originalPut = db.put.getMockImplementation()!;
+    const originalGet = db.get.getMockImplementation()!;
+    const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
+    const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
+    let readCount = 0;
+    let secondSequenceRead!: () => void;
+    let allSecondSequenceReads!: () => void;
+    const secondSequenceStarted = new Promise<void>((resolve) => { secondSequenceRead = resolve; });
+    const secondSequenceReadsComplete = new Promise<void>((resolve) => { allSecondSequenceReads = resolve; });
+    db.get.mockImplementation(async (id: string) => {
+      readCount += 1;
+      if (readCount === 4) secondSequenceRead();
+      if (readCount === 6) allSecondSequenceReads();
+      return originalGet(id);
+    });
+    let pauseFirst = true;
+    db.put.mockImplementation(async (doc) => {
+      if (pauseFirst) {
+        pauseFirst = false;
+        firstPutStarted();
+        await firstPutGate;
+      }
+      return originalPut(doc);
+    });
+
+    store.dispatch(preferences.setIsInitialized(true));
+    store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRow: 9 }));
+    await jest.advanceTimersByTimeAsync(1500);
+    await firstPut;
+
+    store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRow: 12 }));
+    await jest.advanceTimersByTimeAsync(1500);
+    releaseFirstPut();
+    await secondSequenceStarted;
+    await secondSequenceReadsComplete;
+    await flushListenerEffects();
+
+    expect(db.put.mock.calls.map(([doc]) => doc._id)).toEqual([
+      PREFERENCES_POUCH_ID,
+      QUICK_LINKS_POUCH_ID,
+      MONITOR_SETTINGS_POUCH_ID,
+      PREFERENCES_POUCH_ID,
+    ]);
+    expect(docs.get(PREFERENCES_POUCH_ID)?.preferences).toEqual(
+      store.getState().undoable.present.preferences.preferences,
+    );
+    expect((docs.get(PREFERENCES_POUCH_ID)?.preferences as { defaultSlidesPerRow: number })
+      .defaultSlidesPerRow).toBe(12);
     jest.useRealTimers();
   });
 });

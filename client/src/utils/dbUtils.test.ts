@@ -300,6 +300,69 @@ describe("dbUtils", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["credit history batch writer", getCreditHistoryDocId("race-credit-batch"),
+      (db: PouchDB.Database, values: string[]) => putCreditHistoryDocs(db, { "race-credit-batch": values }, ["race-credit-batch"]),
+      { heading: "race-credit-batch", lines: ["initial"], docType: "credit-history" }],
+    ["credit history single writer", getCreditHistoryDocId("race-credit-single"),
+      (db: PouchDB.Database, values: string[]) => putCreditHistoryDoc(db, "race-credit-single", values),
+      { heading: "race-credit-single", lines: ["initial"], docType: "credit-history" }],
+    ["overlay history batch writer", getOverlayHistoryDocId("race-overlay-batch" as never),
+      (db: PouchDB.Database, values: string[]) => putOverlayHistoryDocs(db, { "race-overlay-batch": values }, ["race-overlay-batch"]),
+      { key: "race-overlay-batch", values: ["initial"], docType: "overlay-history" }],
+    ["overlay history single writer", getOverlayHistoryDocId("race-overlay-single" as never),
+      (db: PouchDB.Database, values: string[]) => putOverlayHistoryDoc(db, "race-overlay-single", values),
+      { key: "race-overlay-single", values: ["initial"], docType: "overlay-history" }],
+  ])("serializes overlapping saves in the %s", async (_label, id, write, fields) => {
+    let stored: Record<string, any> = { _id: id, _rev: "1-initial", ...fields };
+    let getCount = 0;
+    let putCount = 0;
+    let releaseFirstPut!: () => void;
+    let releaseSecondRead!: () => void;
+    let firstPutStarted!: () => void;
+    let secondReadStarted!: () => void;
+    const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
+    const secondReadGate = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
+    const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
+    const secondRead = new Promise<void>((resolve) => { secondReadStarted = resolve; });
+    const db = {
+      get: jest.fn(async () => {
+        getCount += 1;
+        const snapshot = { ...stored };
+        if (getCount === 2) {
+          secondReadStarted();
+          await secondReadGate;
+        }
+        return snapshot;
+      }),
+      put: jest.fn(async (doc: Record<string, any>) => {
+        const currentPut = putCount++;
+        if (currentPut === 0) {
+          firstPutStarted();
+          await firstPutGate;
+        }
+        if (stored._rev !== doc._rev) {
+          throw Object.assign(new Error("Document update conflict"), { status: 409 });
+        }
+        stored = { ...doc, _rev: `${currentPut + 2}-saved` };
+        return { rev: stored._rev };
+      }),
+    } as unknown as PouchDB.Database;
+
+    const olderSave = write(db, ["older"]);
+    await firstPut;
+    const newestSave = write(db, ["newest"]);
+    await Promise.resolve();
+    releaseFirstPut();
+    await olderSave;
+    await secondRead;
+    releaseSecondRead();
+    await newestSave;
+
+    const latestField = "lines" in stored ? stored.lines : stored.values;
+    expect(latestField).toEqual(["newest"]);
+  });
+
   it("replaces stale V2 activation only after a complete library scan", async () => {
     const db = createDb();
     const legacy = { _id: "song-rollback", type: "song", name: "Restored legacy" };

@@ -39,27 +39,48 @@ export function applyOrderedIdMoves(baseOrder: string[], desiredOrder: string[],
     desiredOrder.filter((id) => !before.has(id) || !stableIds.has(id)),
   );
 
+  const moveGroups: Array<{ ids: string[]; start: number; end: number }> = [];
+  let currentGroup: { ids: string[]; start: number; end: number } | null = null;
   desiredOrder.forEach((id, index) => {
-    if (!localMovedOrAdded.has(id) || !retained.has(id)) return;
+    if (localMovedOrAdded.has(id) && retained.has(id)) {
+      if (!currentGroup) {
+        currentGroup = { ids: [], start: index, end: index };
+        moveGroups.push(currentGroup);
+      }
+      currentGroup.ids.push(id);
+      currentGroup.end = index;
+      return;
+    }
+    currentGroup = null;
+  });
+
+  const movingIds = new Set(moveGroups.flatMap((group) => group.ids));
+  for (const id of movingIds) {
     const existingIndex = latestOrder.indexOf(id);
     if (existingIndex >= 0) latestOrder.splice(existingIndex, 1);
+  }
+
+  const insertGroup = (group: typeof moveGroups[number]) => {
     const nextAnchor = desiredOrder
-      .slice(index + 1)
-      .find((candidate) => latestOrder.includes(candidate));
+      .slice(group.end + 1)
+      .find((candidate) => stableIds.has(candidate) && latestOrder.includes(candidate));
     if (nextAnchor) {
-      latestOrder.splice(latestOrder.indexOf(nextAnchor), 0, id);
+      latestOrder.splice(latestOrder.indexOf(nextAnchor), 0, ...group.ids);
       return;
     }
     const previousAnchor = desiredOrder
-      .slice(0, index)
+      .slice(0, group.start)
       .reverse()
-      .find((candidate) => latestOrder.includes(candidate));
+      .find((candidate) => stableIds.has(candidate) && latestOrder.includes(candidate));
     if (previousAnchor) {
-      latestOrder.splice(latestOrder.indexOf(previousAnchor) + 1, 0, id);
-    } else {
-      latestOrder.push(id);
+      latestOrder.splice(latestOrder.indexOf(previousAnchor) + 1, 0, ...group.ids);
+      return;
     }
-  });
+    latestOrder.push(...group.ids);
+  };
+
+  // Inserting right-to-left preserves the order of separate groups that share a fixed anchor.
+  for (const group of [...moveGroups].reverse()) insertGroup(group);
 
   return latestOrder;
 }

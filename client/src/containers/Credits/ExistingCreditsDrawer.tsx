@@ -160,8 +160,8 @@ const ExistingCreditsDrawer = ({
       const savedIndex = await saveCreditOrder(
         db,
         outlineId,
-        currentListIds,
-        currentListIds.filter((id) => id !== toDelete.id),
+        [toDelete.id],
+        [],
       );
       if (savedIndex && isCurrentDatabase(db, sessionToken)) broadcastCreditsUpdate([savedIndex]);
 
@@ -196,8 +196,8 @@ const ExistingCreditsDrawer = ({
       const savedIndex = await saveCreditOrder(
         db,
         outlineId,
-        currentListIds,
-        currentListIds.filter((id) => !removeLogicalIds.has(id)),
+        [...removeLogicalIds],
+        [],
       );
       if (savedIndex && isCurrentDatabase(db, sessionToken)) broadcastCreditsUpdate([savedIndex]);
 
