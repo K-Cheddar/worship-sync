@@ -91,6 +91,7 @@ import {
 import { createChurchR2UsageLoader } from "./server/churchR2Usage.js";
 import { createProviderStorageService } from "./server/providerStorageService.js";
 import { toWorshipSyncContentDbName } from "./server/couchContentDatabase.js";
+import { createCouchDatabasePathGuard } from "./server/couchDatabaseAccess.js";
 import { createSongAudioUploadGuard } from "./server/songAudioUploadGuard.js";
 import {
   RichLinkPreviewInputError,
@@ -288,6 +289,8 @@ const skipGeniusLyricsImport = process.env.LYRICS_IMPORT_SKIP_GENIUS === "true";
 
 const configuredAllowedOrigins = [
   frontEndHost,
+  "https://app.worshipsync.net",
+  "capacitor://app.worshipsync.net",
   "https://local.worshipsync.net:3000",
   "http://localhost:3000",
   process.env.AUTH_APP_BASE_URL,
@@ -3791,7 +3794,11 @@ app.get("/bible", async (req, res) => {
   res.send(bible);
 });
 
-app.use("/db", async (req, res) => {
+app.use(
+  "/db",
+  requireAppSession,
+  createCouchDatabasePathGuard(toWorshipSyncContentDbName),
+  async (req, res) => {
   const path = req.originalUrl.replace(/^\/db/, ""); // strips `/db` prefix
   const couchURL = `https://${process.env.COUCHDB_HOST}${path}`;
 
@@ -3814,7 +3821,8 @@ app.use("/db", async (req, res) => {
     console.log(err?.response?.data);
     res.status(err?.response?.status || 500).send(err);
   }
-});
+  },
+);
 
 app.get("/api/changelog", async (req, res) => {
   try {
@@ -4046,7 +4054,9 @@ app.all("/api/mux/*path", (_req, res) =>
   res.status(410).json({ error: "Sign in to upload and manage church videos." }),
 );
 
-app.get("/api/getDbSession", async (req, res) => {
+// Database sessions are issued from server-side CouchDB credentials. Require
+// an existing WorshipSync app session before setting the CouchDB cookie.
+app.get("/api/getDbSession", requireAppSession, async (req, res) => {
   try {
     // New churches need an empty CouchDB content DB before the client can
     // finish initial replication. Ensure it here so already-created churches

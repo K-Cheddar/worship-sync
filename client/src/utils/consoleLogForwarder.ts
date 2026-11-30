@@ -1,4 +1,4 @@
-import { getApiBasePath } from "./environment";
+import { getApiUrl } from "./environment";
 
 const serializeArg = (arg: unknown): string => {
   if (arg === null) return "null";
@@ -14,7 +14,7 @@ const serializeArg = (arg: unknown): string => {
 };
 
 const sendToServer = (level: string, messages: string[]) => {
-  const url = `${getApiBasePath()}api/log`;
+  const url = getApiUrl("api/log");
   const body = JSON.stringify({ level, messages });
   fetch(url, {
     method: "POST",

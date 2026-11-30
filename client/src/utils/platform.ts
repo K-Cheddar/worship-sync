@@ -12,6 +12,7 @@
 
 import {
   isElectron,
+  isCapacitorNative,
   isLinuxBrowser,
   isMacBrowser,
   isWindowsBrowser,
@@ -73,16 +74,6 @@ export const isStandaloneDisplayMode = (): boolean => {
  * True when a Capacitor native shell is hosting the renderer. Always false
  * today; this is the single seam a native mobile build needs to light up.
  */
-export const isCapacitorNative = (): boolean => {
-  if (!hasWindow()) return false;
-  const capacitor = (
-    window as Window & {
-      Capacitor?: { isNativePlatform?: () => boolean };
-    }
-  ).Capacitor;
-  return capacitor?.isNativePlatform?.() === true;
-};
-
 export const getAppSurface = (): AppSurface => {
   if (isElectron()) return "electron";
   if (isCapacitorNative()) return "capacitor";
@@ -92,10 +83,58 @@ export const getAppSurface = (): AppSurface => {
 
 /** Checked before `mac` so iPadOS's "Macintosh" user agent resolves to `ios`. */
 export const getAppOs = (): AppOs => {
+  if (isCapacitorNative()) {
+    const platform = window.Capacitor?.getPlatform?.();
+    if (platform === "ios") return "ios";
+    if (platform === "android") return "android";
+  }
   if (isIosBrowser()) return "ios";
   if (isAndroidBrowser()) return "android";
   if (isWindowsBrowser()) return "windows";
   if (isMacBrowser()) return "mac";
   if (isLinuxBrowser()) return "linux";
   return "unknown";
+};
+
+export type AppRuntime =
+  | "electron"
+  | "capacitor-android"
+  | "capacitor-ios"
+  | "capacitor-unknown"
+  | "pwa"
+  | "web";
+
+export type AppCapabilities = {
+  nativeDatabaseStorage: boolean;
+  secureCredentialStorage: boolean;
+  nativeFileAccess: boolean;
+  desktopPresentation: boolean;
+  nativeCamera: boolean;
+  serviceWorker: boolean;
+  nativeLifecycle: boolean;
+};
+
+export const getAppRuntime = (): AppRuntime => {
+  if (isElectron()) return "electron";
+  if (isCapacitorNative()) {
+    const platform = window.Capacitor?.getPlatform?.();
+    if (platform === "android") return "capacitor-android";
+    if (platform === "ios") return "capacitor-ios";
+    return "capacitor-unknown";
+  }
+  return isStandaloneDisplayMode() ? "pwa" : "web";
+};
+
+export const getAppCapabilities = (): AppCapabilities => {
+  const capacitor = isCapacitorNative();
+  return {
+    nativeDatabaseStorage: capacitor,
+    secureCredentialStorage: capacitor,
+    nativeFileAccess: false,
+    desktopPresentation: isElectron(),
+    nativeCamera: false,
+    serviceWorker:
+      !capacitor && typeof navigator !== "undefined" && "serviceWorker" in navigator,
+    nativeLifecycle: capacitor,
+  };
 };

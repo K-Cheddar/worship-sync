@@ -1,4 +1,5 @@
 import * as serviceWorkerRegistration from "./serviceWorkerRegistration";
+import { isCapacitorNative } from "./utils/environment";
 
 class MockServiceWorker extends EventTarget {
   state: ServiceWorkerState;
@@ -28,6 +29,7 @@ describe("checkForUpdate", () => {
     consoleErrorSpy = jest
       .spyOn(console, "error")
       .mockImplementation(() => undefined);
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
   });
 
   afterEach(() => {
@@ -151,5 +153,30 @@ describe("checkForUpdate", () => {
     await Promise.resolve();
 
     await expect(updatePromise).resolves.toBe("restartRequired");
+  });
+});
+
+describe("register", () => {
+  const originalServiceWorker = navigator.serviceWorker;
+
+  afterEach(() => {
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: originalServiceWorker,
+    });
+  });
+
+  it("does not register a PWA service worker inside Capacitor", () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    const registerWorker = jest.fn();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: { register: registerWorker },
+    });
+
+    serviceWorkerRegistration.register();
+
+    expect(registerWorker).not.toHaveBeenCalled();
   });
 });

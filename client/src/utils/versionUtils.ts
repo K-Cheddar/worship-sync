@@ -1,5 +1,5 @@
 import versionInfo from "../version.json";
-import { getApiBasePath } from "./environment";
+import { getApiUrl } from "./environment";
 
 // localStorage keys
 export const VERSION_STORAGE_KEY = "worshipSync_currentVersion";
@@ -13,7 +13,7 @@ export const getChangelogForVersion = async (
   currentVersion?: string,
 ): Promise<string | null> => {
   try {
-    const response = await fetch(`${getApiBasePath()}api/changelog`);
+    const response = await fetch(getApiUrl("api/changelog"));
     if (!response.ok) {
       throw new Error("Failed to fetch changelog");
     }
@@ -194,7 +194,7 @@ export type ServerVersionInfo = {
  */
 export const getServerVersionInfo = async (): Promise<ServerVersionInfo | null> => {
   try {
-    const response = await fetch(`${getApiBasePath()}api/version`, {
+    const response = await fetch(getApiUrl("api/version"), {
       cache: "no-store",
     });
     if (!response.ok) return null;

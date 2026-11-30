@@ -4,10 +4,15 @@ import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { VitePWA } from "vite-plugin-pwa";
 import { resolve } from "path";
 import fs from "fs";
+import { fileURLToPath } from "url";
+
+const configDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig(({ mode }) => {
   const isDev = mode === "development";
   const isHerokuBuild = mode === "heroku";
+  const isCapacitorBuild = mode === "capacitor" || mode === "capacitor-development";
+  const isCapacitorDevelopmentBuild = mode === "capacitor-development";
   const enableSentryUpload =
     !isHerokuBuild && Boolean(process.env.SENTRY_AUTH_TOKEN);
 
@@ -23,26 +28,28 @@ export default defineConfig(({ mode }) => {
     );
   }
 
-  plugins.push(
-    VitePWA({
-      strategies: "injectManifest",
-      srcDir: "src",
-      filename: "service-worker.ts",
-      injectManifest: {
-        maximumFileSizeToCacheInBytes: 7 * 1024 * 1024, // 7 MiB (main bundle is over 5 MiB)
-      },
-    }),
-  );
+  if (!isCapacitorBuild) {
+    plugins.push(
+      VitePWA({
+        strategies: "injectManifest",
+        srcDir: "src",
+        filename: "service-worker.ts",
+        injectManifest: {
+          maximumFileSizeToCacheInBytes: 7 * 1024 * 1024, // 7 MiB (main bundle is over 5 MiB)
+        },
+      }),
+    );
+  }
 
   return {
     root: ".",
     base: "/",
     build: {
       sourcemap: !isHerokuBuild,
-      outDir: "dist",
+      outDir: isCapacitorBuild ? "dist-capacitor" : "dist",
       rollupOptions: {
         input: {
-          index: resolve(__dirname, "index.html"),
+          index: resolve(configDir, "index.html"),
         },
       },
       commonjsOptions: {
@@ -56,11 +63,10 @@ export default defineConfig(({ mode }) => {
       // constructor (see apache/pouchdb#9078, #9118).
       include: ["pouchdb-browser", "events"],
       esbuildOptions: {
-        define: {
-          global: "globalThis",
-        },
+        define: isCapacitorBuild ? { global: "globalThis" } : {},
       },
     },
+    define: isCapacitorBuild ? { global: "globalThis" } : {},
     plugins,
     server: isDev
       ? {
@@ -75,13 +81,13 @@ export default defineConfig(({ mode }) => {
     resolve: {
       dedupe: ["events"],
       alias: {
-        "@/": resolve(__dirname, "./src"),
-        "@/utils": resolve(__dirname, "./src/utils"),
-        "@/components": resolve(__dirname, "./src/components"),
-        "@/containers": resolve(__dirname, "./src/containers"),
-        "@/pages": resolve(__dirname, "./src/pages"),
-        "@/context": resolve(__dirname, "./src/context"),
-        "@/hooks": resolve(__dirname, "./src/hooks"),
+        "@/": resolve(configDir, "./src"),
+        "@/utils": resolve(configDir, "./src/utils"),
+        "@/components": resolve(configDir, "./src/components"),
+        "@/containers": resolve(configDir, "./src/containers"),
+        "@/pages": resolve(configDir, "./src/pages"),
+        "@/context": resolve(configDir, "./src/context"),
+        "@/hooks": resolve(configDir, "./src/hooks"),
       },
     },
   };

@@ -10,7 +10,7 @@
 // To learn more about the benefits of this model and instructions on how to
 // opt-in, read https://cra.link/PWA
 
-import { isElectron } from "./utils/environment";
+import { isElectron, isCapacitorNative, getApiUrl } from "./utils/environment";
 
 const frontEndHost = import.meta.env.DEV
   ? "local.worshipsync.net"
@@ -64,7 +64,7 @@ export function reloadPage() {
 
 export function register(config?: Config) {
   // Don't register service worker in Electron
-  if (isElectron()) {
+  if (isElectron() || isCapacitorNative()) {
     return;
   }
 
@@ -115,7 +115,7 @@ function startVersionPolling(registration: ServiceWorkerRegistration) {
 
   const check = async () => {
     try {
-      const res = await fetch("/api/version", { cache: "no-store" });
+      const res = await fetch(getApiUrl("api/version"), { cache: "no-store" });
       if (!res.ok) return;
       const { version } = await res.json();
       if (knownVersion === null) {

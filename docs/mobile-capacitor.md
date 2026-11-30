@@ -1,0 +1,49 @@
+# WorshipSync Capacitor development
+
+The Capacitor target builds the existing React application into `client/dist-capacitor`. Its application ID is `net.worshipsync.app`; the storage proof of concept keeps its separate identifier and project.
+
+## Android local development
+
+From `client`, install the workspace dependencies and start the local API plus Vite/backend services used by your normal development setup. The existing `client/.env` remains the source for Firebase and CouchDB client configuration. `capacitor-development` defaults the app API to `https://local.worshipsync.net:5000/`; set `VITE_CAPACITOR_API_URL` only when deliberately selecting a different API endpoint.
+
+1. Install the existing public mkcert root CA in the Android emulator's user credential store. The debug network policy trusts user-installed CAs. Do not copy `local.worshipsync.net-key.pem` or the mkcert root private key into Android Studio or the app.
+2. In one terminal, run `npm run cap:network:android`. It finds ADB from `ADB_PATH`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or the standard Windows SDK path. If more than one device is connected, pass `-- --serial emulator-5554` to the npm command. You can pass an explicit ADB binary with `-- --adb C:\path\to\adb.exe`.
+3. In a second terminal, run `npm run cap:run:android`. This builds the actual React app in development mode, synchronizes the Android project, and launches it.
+4. Stop the proxy with Ctrl+C; it restores the emulator's prior global proxy and removes the ADB reverse mapping. If its terminal was closed without cleanup, run `npm run cap:network:android:cleanup` after reconnecting the same emulator. The cleanup command accepts the same `-- --serial` and `-- --adb` arguments.
+
+The helper validates `https://local.worshipsync.net:5000/api/version` with TLS verification enabled, restricts CONNECT tunneling to that host and port, configures `adb reverse tcp:8888 tcp:8888`, and checks Android's proxy readback. It uses the existing `%LOCALAPPDATA%/mkcert/rootCA.pem` as a trust root for the host-side health check when present. It never disables certificate verification and includes no certificate or private key in the app.
+
+The Android network security override lives only under `app/src/debug`; release builds use normal platform certificate validation. Production Capacitor builds use `https://www.worshipsync.net/` by default and do not need the local proxy.
+
+## Build and open projects
+
+Android builds require a supported JDK. The generated Gradle 8.14.3 wrapper was verified with Java 21; select a Java 21 installation for Android Studio or set `JAVA_HOME` before running Gradle. Java 25 in the current Windows setup is not supported by this wrapper.
+
+| Task | Command |
+| --- | --- |
+| Production Capacitor web assets | `npm run build:capacitor` |
+| Local development Capacitor assets | `npm run build:capacitor:dev` |
+| Build and sync Android | `npm run cap:sync:android` |
+| Open Android Studio | `npm run cap:open:android` |
+| Build Android | `npm run cap:build:android` |
+| Run Android development app | `npm run cap:run:android` |
+| Build and sync iOS | `npm run cap:sync:ios` |
+| Open Xcode | `npm run cap:open:ios` |
+
+Normal web, PWA, and Electron targets keep their existing build output and API URL behavior. Capacitor assets use a separate output directory, and the SQLite-compatible build defines `global` as `globalThis`.
+
+## Authentication and replication status
+
+Capacitor uses the existing Firebase email/password and WorshipSync human session flows. The WorshipSync bearer token and Firebase Auth persistence use the native secure-storage plugin, backed by Android Keystore and iOS Keychain; browser cookie authentication and packaged Electron behavior remain on their existing paths. Google and Microsoft login still need a system-browser plus app-link return flow before they should be considered supported on native.
+
+The app's production code still creates its remote PouchDB connections and uses the existing replication protocol. The legacy `/db` bridge is now authenticated and rejects any database except the content database belonging to the caller's app session. However, this repository does not establish that the session issued by `/api/getDbSession` is scoped to one church. The endpoint signs into CouchDB with the server's `COUCHDB_USER` and `COUCHDB_PASSWORD`, and no per-church CouchDB users or `_security` membership configuration is present here. The returned session cookie therefore cannot be considered safe for native tenant replication. The endpoint now requires an authenticated WorshipSync app session, which blocks anonymous cookie issuance, but that alone does not prove per-church CouchDB authorization.
+
+Do not use the native demo app to replicate a real tenant until CouchDB access is scoped and verified. The next server change needs to issue a short-lived CouchDB identity restricted to the authenticated church database (including both read and write rights required by bidirectional sync), or use an equivalent audited transport. Verify `_changes`, `_bulk_docs`, `_bulk_get`, `_revs_diff`, attachments, long polling, cancellation, checkpoints, and recovery with the actual PouchDB fetch path before enabling demo writes. This Windows environment cannot verify the iOS WebView cookie path; iOS currently needs the same scoped identity or transport before replication can be called supported.
+
+## Developer diagnostics
+
+In a Capacitor development build, open `/dev/native-storage` to inspect the runtime, local database metadata, SQLite adapter verification, storage size, document count, and content replication status. This route is absent from production builds and does not read document bodies or credentials.
+
+## Verification limits
+
+Automated tests and builds can verify client configuration and code paths. They do not establish successful Firebase login, native secure storage, demo tenant isolation, real CouchDB replication, offline restart behavior, or performance on a device. Record Android emulator, physical Android, and macOS/iOS results separately; do not infer iOS support from the shared TypeScript build.

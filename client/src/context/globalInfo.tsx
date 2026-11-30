@@ -140,6 +140,7 @@ import {
   isElectron,
   isPackagedElectronRenderer,
   reloadElectronDisplayWindows,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
 import { getTrustedDeviceLabel } from "../utils/deviceInfo";
 import {
@@ -1107,8 +1108,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         applyBootstrap(restoredSession.bootstrap);
-        if (isPackagedElectronRenderer() && restoredSession.humanApiToken) {
-          setHumanApiToken(restoredSession.humanApiToken);
+        if (usesHumanBearerAuthentication() && restoredSession.humanApiToken) {
+          await setHumanApiToken(restoredSession.humanApiToken);
         }
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
@@ -1137,7 +1138,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }, [recoverAuthSessionForApi]);
 
   const finalizeHumanSignIn = useCallback(
-    ({
+    async ({
       bootstrap,
       method,
       humanApiToken,
@@ -1154,14 +1155,14 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       applyBootstrap(bootstrap);
-      if (isPackagedElectronRenderer()) {
+      if (usesHumanBearerAuthentication()) {
         if (humanApiToken) {
-          setHumanApiToken(humanApiToken);
+          await setHumanApiToken(humanApiToken);
         } else {
-          clearHumanApiToken();
+          await clearHumanApiToken();
         }
       } else {
-        clearHumanApiToken();
+        await clearHumanApiToken();
       }
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
@@ -1694,10 +1695,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           if (restoredSession.bootstrap) {
             applyBootstrap(restoredSession.bootstrap);
             if (
-              isPackagedElectronRenderer() &&
+              usesHumanBearerAuthentication() &&
               restoredSession.humanApiToken
             ) {
-              setHumanApiToken(restoredSession.humanApiToken);
+              await setHumanApiToken(restoredSession.humanApiToken);
             }
             return Boolean(restoredSession.bootstrap.authenticated);
           }
@@ -2882,7 +2883,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       if (response.bootstrap) {
         setPendingProviderRedirectState(null);
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -2959,7 +2960,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           desktopAuthSecret,
           exchangeCode,
         });
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -3113,7 +3114,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const pendingRedirect = getPendingProviderRedirectState();
           setPendingProviderRedirectState(null);
           setPendingDesktopEmailResendState(null);
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3191,7 +3192,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (response.bootstrap) {
           const completedMethod =
             consumePendingEmailCodeSignInMethod() ?? "password";
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3412,6 +3413,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     if (sessionKind === "display") {
       clearDisplayToken();
     }
+    await clearHumanApiToken();
     await signOutFirebaseAuth(getSharedDataAuth());
     setPendingEmailVerificationId(null);
     setPendingEmailVerificationEmail(null);

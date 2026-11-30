@@ -12,12 +12,20 @@ import {
 } from "react";
 
 import PouchDB from "pouchdb-browser";
+import {
+  createLocalPouchDatabase,
+  destroyLocalPouchDatabase,
+} from "../utils/localPouchDatabase";
 import { Cloudinary } from "@cloudinary/url-gen";
 import { GlobalInfoContext, globalFireDbInfo } from "./globalInfo";
 import { useLocation } from "react-router-dom";
 import { useDispatch, useSelector } from "../hooks";
 import { backoff } from "../utils/generalUtils";
-import { getApiBasePath } from "../utils/environment";
+import {
+  isCapacitorNative,
+} from "../utils/environment";
+import { authenticatedApiFetchWithRecovery } from "../api/auth";
+import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import { MAX_INITIAL_SESSION_RETRIES, MAX_REPLICATION_AUTH_RETRIES } from "../constants";
 import { seedOfflineGuestDatabase } from "../utils/offlineGuestSeed";
@@ -355,13 +363,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
     try {
-      const response = await fetch(
-        `${getApiBasePath()}api/getDbSession`,
-        {
-          credentials: "include",
-          signal: controller.signal,
-        }
-      );
+      const response = await authenticatedApiFetchWithRecovery("api/getDbSession", {
+        method: "GET",
+        signal: controller.signal,
+      });
 
       clearTimeout(timeoutId);
 
@@ -685,12 +690,12 @@ const ControllerInfoProvider = ({ children }: any) => {
         if (isGuestSession) {
           setDbProgress(0);
           try {
-            await new PouchDB(GUEST_DATABASE_NAME).destroy();
+            await destroyLocalPouchDatabase(GUEST_DATABASE_NAME);
           } catch (error) {
             // Ignore "missing database" and continue with a fresh setup.
           }
 
-          const localDb = new PouchDB(dbName);
+          const localDb = await createLocalPouchDatabase(dbName);
           await seedOfflineGuestDatabase(localDb);
           if (!isCurrentSession()) return;
           dbSessionRef.current = sessionAtStart;
@@ -713,17 +718,17 @@ const ControllerInfoProvider = ({ children }: any) => {
         // Wrap PouchDB initialization in try-catch to handle IndexedDB errors
         let localDb: PouchDB.Database;
         try {
-          localDb = new PouchDB(dbName);
+          localDb = await createLocalPouchDatabase(dbName);
         } catch (dbError: any) {
           console.error("Error creating local PouchDB:", dbError);
           // If IndexedDB fails, try to handle it gracefully
-          if (dbError.name === "IndexedDBError" || dbError.message?.includes("IndexedDB")) {
+          if (!isCapacitorNative() && (dbError.name === "IndexedDBError" || dbError.message?.includes("IndexedDB"))) {
             console.error("IndexedDB error detected. This may be due to browser storage issues.");
             // Try to clear and retry once
             try {
               // Wait a bit and retry
               await new Promise(resolve => setTimeout(resolve, 1000));
-              localDb = new PouchDB(dbName);
+              localDb = await createLocalPouchDatabase(dbName);
             } catch (retryError) {
               console.error("Failed to create PouchDB after retry:", retryError);
               // Set error state or show user notification
@@ -757,6 +762,19 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [shouldInitializeControllerData, databaseSessionKey, churchId, activeDatabaseKey, broadcastDatabaseKey, contentAccountId, isGuestSession, isDbSetup]);
 
   const initialRemoteDatabaseRef = useRef<PouchDB.Database | null>(null);
+  useEffect(
+    () =>
+      subscribeToNativeRecovery(() => {
+        if (!isAuthenticatedSession || isGuestSession) return;
+        initialRemoteDatabaseRef.current = null;
+        syncRef.current?.cancel();
+        syncRef.current = null;
+        replicateRef.current?.cancel();
+        setHasCheckedSession(false);
+        setHasCouchSession(false);
+      }),
+    [isAuthenticatedSession, isGuestSession],
+  );
   const contentDatabaseSessionRef = useRef<
     ReturnType<typeof beginContentDatabaseSession> | null
   >(null);
@@ -922,7 +940,15 @@ const ControllerInfoProvider = ({ children }: any) => {
     void connectRemote();
     return () => {
       cancelled = true;
+      syncRef.current?.cancel();
+      syncRef.current = null;
       replicateRef.current?.cancel();
+      replicateRef.current = null;
+      const remoteDb = remoteDbRef.current;
+      remoteDbRef.current = null;
+      if (typeof remoteDb?.close === "function") {
+        void remoteDb.close().catch(() => undefined);
+      }
       initialContentReplicationActivityRef.current?.release();
       initialContentReplicationActivityRef.current = null;
     };
@@ -930,13 +956,21 @@ const ControllerInfoProvider = ({ children }: any) => {
 
   useEffect(() => {
     const setupBibleDb = async () => {
+      if (isCapacitorNative()) {
+        setBibleDb(undefined);
+        setBibleDbProgress(0);
+        setIsBibleDbSetup(true);
+        globalBibleDb = undefined;
+        return;
+      }
+
       if (isGuestSession) {
         try {
-          await new PouchDB("worship-sync-bibles-guest").destroy();
+          await destroyLocalPouchDatabase("worship-sync-bibles-guest");
         } catch {
           // Ignore missing local guest Bible DB.
         }
-        const localDb = new PouchDB("worship-sync-bibles-guest");
+        const localDb = await createLocalPouchDatabase("worship-sync-bibles-guest");
         setBibleDbProgress(100);
         setBibleDb(localDb);
         setIsBibleDbSetup(true);
@@ -945,7 +979,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       }
 
       const dbName = "worship-sync-bibles";
-      const localDb = new PouchDB(dbName);
+      const localDb = await createLocalPouchDatabase(dbName);
       const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${dbName}`;
       const remoteDb = new PouchDB(remoteUrl, {
         fetch: (url, options: any) => {
@@ -1073,12 +1107,12 @@ const ControllerInfoProvider = ({ children }: any) => {
     dispatch({ type: "RESET_INITIALIZATION" });
 
     if (mainDb) {
-      await mainDb.destroy().catch((e) => {
+      await destroyLocalPouchDatabase(mainDb.name).catch((e) => {
         console.error(e);
       });
     }
     if (bibleDbInstance) {
-      await bibleDbInstance.destroy().catch((e) => {
+      await destroyLocalPouchDatabase(bibleDbInstance.name).catch((e) => {
         console.error(e);
       });
     }

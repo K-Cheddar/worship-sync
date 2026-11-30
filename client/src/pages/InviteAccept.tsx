@@ -43,7 +43,7 @@ import {
   setHumanApiToken,
   setPendingEmailCodeSignInMethod,
 } from "../utils/authStorage";
-import { isPackagedElectronRenderer } from "../utils/environment";
+import { usesHumanBearerAuthentication } from "../utils/environment";
 import {
   getAuthRedirectToFromState,
   setPublicShellAuthReturnPath,
@@ -497,8 +497,8 @@ const InviteAccept = () => {
 
     clearCredentials();
     if (session.bootstrap) {
-      if (isPackagedElectronRenderer() && session.humanApiToken) {
-        setHumanApiToken(session.humanApiToken);
+      if (usesHumanBearerAuthentication() && session.humanApiToken) {
+        await setHumanApiToken(session.humanApiToken);
       }
       await context?.refreshAuthBootstrap();
       const confirmed = await getAuthBootstrap({

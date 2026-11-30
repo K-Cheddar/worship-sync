@@ -1,6 +1,6 @@
 /**
  * Environment detection utilities
- * Determines if the app is running in Electron or web browser
+ * Determines the application shell and its API origin.
  */
 
 /**
@@ -14,6 +14,19 @@ export const isElectron = (): boolean => {
         window.electronAPI.isElectron !== undefined))
   );
 };
+
+/** True only inside Capacitor's installed native runtime. */
+export const isCapacitorNative = (): boolean => {
+  if (typeof window === "undefined") return false;
+  return (
+    window.Capacitor?.isNativePlatform?.() === true &&
+    window.Capacitor?.getPlatform?.() !== "web"
+  );
+};
+
+/** Electron and Capacitor use explicit cross-origin API endpoints. */
+export const usesHumanBearerAuthentication = (): boolean =>
+  isPackagedElectronRenderer() || isCapacitorNative();
 
 /** Packaged app loads the renderer from `file://`; dev loads from HTTPS. */
 export const isPackagedElectronRenderer = (): boolean =>
@@ -106,6 +119,16 @@ export const isLinuxBrowser = (): boolean => {
  * In web, we'll use the environment variable
  */
 export const getApiBasePath = (): string => {
+  if (isCapacitorNative()) {
+    const configuredBase = import.meta.env.VITE_CAPACITOR_API_URL;
+    if (configuredBase) {
+      return configuredBase.endsWith("/") ? configuredBase : `${configuredBase}/`;
+    }
+    return import.meta.env.MODE === "capacitor-development"
+      ? "https://local.worshipsync.net:5000/"
+      : "https://www.worshipsync.net/";
+  }
+
   if (isElectron()) {
     // In Electron, check if we're in production
     // file:// protocol means we're in a packaged app (production)
@@ -128,6 +151,12 @@ export const getApiBasePath = (): string => {
 
   // In web, use the configured base path or default to relative path
   return import.meta.env.VITE_API_BASE_PATH || "/";
+};
+
+/** Resolve an API path without ever treating the bundled WebView asset origin as the API. */
+export const getApiUrl = (path: string): string => {
+  const base = getApiBasePath();
+  return `${base.endsWith("/") ? base : `${base}/`}${path.replace(/^\/+/, "")}`;
 };
 
 const shareablePrefixFromHttpApiBase = (apiBase: string): string => {

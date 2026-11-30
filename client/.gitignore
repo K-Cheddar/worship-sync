@@ -25,6 +25,7 @@ buildResources/video-tools/
 
 # vite
 /dist
+/dist-capacitor
 
 # misc
 .DS_Store

@@ -1,8 +1,11 @@
 const packagedElectron = { value: false };
+const capacitorNative = { value: false };
 
 jest.mock("../../utils/environment", () => ({
   getApiBasePath: () => "http://localhost:5000/",
+  getApiUrl: (path: string) => `http://localhost:5000/${path.replace(/^\/+/, "")}`,
   isPackagedElectronRenderer: () => packagedElectron.value,
+  usesHumanBearerAuthentication: () => packagedElectron.value || capacitorNative.value,
 }));
 
 const csrfStore = { token: "" };
@@ -30,6 +33,7 @@ import {
   abandonPreparedAvailabilityBatch,
   apiFetch,
   authenticatedApiFetch,
+  authenticatedApiFetchWithRecovery,
   dispatchAvailabilityNotificationBatch,
   createHumanSession,
   getAuthBootstrap,
@@ -53,6 +57,7 @@ describe("api/auth", () => {
   beforeEach(() => {
     csrfStore.token = "";
     packagedElectron.value = false;
+    capacitorNative.value = false;
     humanApiTokenStore.value = "";
     workstationTokenStore.value = "";
     setAuthenticatedSessionExpected(false);
@@ -99,6 +104,57 @@ describe("api/auth", () => {
         }),
       }),
     );
+  });
+
+  it("sends Authorization Bearer for Capacitor authenticated API requests", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "capacitor-human-token";
+    await getAuthBootstrap({});
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://localhost:5000/api/auth/me",
+      expect.objectContaining({
+        credentials: "include",
+        headers: expect.objectContaining({
+          Authorization: "Bearer capacitor-human-token",
+        }),
+      }),
+    );
+  });
+
+  it("retries direct Capacitor API requests after the registered session recovery", async () => {
+    capacitorNative.value = true;
+    humanApiTokenStore.value = "expired-token";
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce({ status: 401, ok: false })
+      .mockResolvedValueOnce({ status: 200, ok: true }) as jest.Mock;
+    const unsubscribe = registerAuthRecoveryHandler(async () => {
+      humanApiTokenStore.value = "renewed-token";
+      return true;
+    });
+
+    try {
+      const response = await authenticatedApiFetchWithRecovery("api/getDbSession");
+      expect(response.status).toBe(200);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        1,
+        "http://localhost:5000/api/getDbSession",
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer expired-token" }),
+        }),
+      );
+      expect(global.fetch).toHaveBeenNthCalledWith(
+        2,
+        "http://localhost:5000/api/getDbSession",
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: "Bearer renewed-token" }),
+        }),
+      );
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("keeps browser SSE requests cookie-authenticated", async () => {

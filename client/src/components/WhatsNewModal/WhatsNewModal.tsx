@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import Modal from "../Modal/Modal";
 import Button from "../Button/Button";
-import { getApiBasePath } from "../../utils/environment";
+import { getApiUrl } from "../../utils/environment";
 
 type ReleaseNote = {
   id: string;
@@ -57,7 +57,7 @@ const WhatsNewModal = ({ isOpen, onClose }: WhatsNewModalProps) => {
 
     void (async () => {
       try {
-        const response = await fetch(`${getApiBasePath()}api/release-notes`);
+        const response = await fetch(getApiUrl("api/release-notes"));
         if (!response.ok) throw new Error("Failed to load release notes");
         const data = (await response.json()) as ReleaseNotesResponse;
         if (!Array.isArray(data.notes)) throw new Error("Invalid release notes response");

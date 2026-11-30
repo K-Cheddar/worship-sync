@@ -8,15 +8,18 @@ import {
   useState,
 } from "react";
 import PouchDB from "pouchdb-browser";
+import { createLocalPouchDatabase } from "../utils/localPouchDatabase";
+import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { BOARD_REMOTE_DB_NAME } from "./boardUtils";
 import { GlobalInfoContext } from "../context/globalInfo";
-import { getApiBasePath } from "../utils/environment";
+import { isCapacitorNative } from "../utils/environment";
 import {
   MAX_INITIAL_SESSION_RETRIES,
   MAX_REPLICATION_AUTH_RETRIES,
 } from "../constants";
 import type { BoardConnectionStatus } from "./useBoardData";
 import { createBoardRequestHeaders } from "./api";
+import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
 
 const BOARD_SESSION_TIMEOUT_MS = 15000;
@@ -92,8 +95,8 @@ const getBoardSession = async () => {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), BOARD_SESSION_TIMEOUT_MS);
   try {
-    const bootstrapResponse = await fetch(
-      `${getApiBasePath()}api/boards/admin/bootstrap`,
+    const bootstrapResponse = await authenticatedApiFetchWithRecovery(
+      "api/boards/admin/bootstrap",
       {
         credentials: "include",
         headers: createBoardRequestHeaders(),
@@ -108,8 +111,9 @@ const getBoardSession = async () => {
       }
       throw new Error("Could not prepare discussion boards.");
     }
-    const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
+    const response = await authenticatedApiFetchWithRecovery("api/getDbSession", {
       credentials: "include",
+      headers: createBoardRequestHeaders(),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -170,10 +174,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       remoteDbRef.current = null;
     }
 
-    if (localDbRef.current) {
+    if (localDbRef.current && !isCapacitorNative()) {
       await localDbRef.current.close();
-      localDbRef.current = null;
     }
+    localDbRef.current = null;
   }, []);
 
   const pullFromRemote = useCallback(() => {
@@ -192,6 +196,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     setConnectionStatus({ status: "connecting", retryCount: 0 });
     setRetryNonce((current) => current + 1);
   }, [clearRetryTimeout]);
+
+  useEffect(
+    () => subscribeToNativeRecovery(retryNow),
+    [retryNow],
+  );
 
   const subscribeToChanges = useCallback(
     (listener: BoardSyncChangeListener) => {
@@ -382,7 +391,9 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
         if (cancelled) return;
 
-        const localDb = new PouchDB(`${BOARD_REMOTE_DB_NAME}-${database}`);
+        const localDb = await createLocalPouchDatabase(
+          `${BOARD_REMOTE_DB_NAME}-${database}`,
+        );
         const remoteDb = new PouchDB(
           `${import.meta.env.VITE_COUCHDB_HOST}/${BOARD_REMOTE_DB_NAME}`,
           {

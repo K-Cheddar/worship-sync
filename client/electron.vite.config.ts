@@ -6,6 +6,7 @@ import fs from "fs";
 
 export default defineConfig(({ mode }) => {
   const isDev = mode === "development";
+  const disableSentryUpload = process.env.SENTRY_UPLOAD_DISABLED === "1";
 
   return {
     main: {
@@ -41,11 +42,15 @@ export default defineConfig(({ mode }) => {
       },
       plugins: [
         react(),
-        sentryVitePlugin({
-          authToken: process.env.SENTRY_AUTH_TOKEN,
-          org: "worshipsync",
-          project: "javascript-react",
-        }),
+        ...(!disableSentryUpload
+          ? [
+              sentryVitePlugin({
+                authToken: process.env.SENTRY_AUTH_TOKEN,
+                org: "worshipsync",
+                project: "javascript-react",
+              }),
+            ]
+          : []),
       ],
       resolve: {
         dedupe: ["events"],

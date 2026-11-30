@@ -14,6 +14,10 @@ jest.mock("../context/globalInfo", () => {
 
 jest.mock("../utils/environment", () => ({
   getApiBasePath: () => "",
+  getApiUrl: (path: string) => `/${path.replace(/^\/+/, "")}`,
+  isCapacitorNative: () => false,
+  usesHumanBearerAuthentication: () => false,
+  isPackagedElectronRenderer: () => false,
 }));
 
 jest.mock("./api", () => ({

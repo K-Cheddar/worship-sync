@@ -46,6 +46,7 @@ import { useDocumentPageTitle } from "./hooks/useDocumentPageTitle";
 import WebUpdateCoordinator from "./components/WebUpdateCoordinator/WebUpdateCoordinator";
 import { RehearsalPlaybackProvider } from "./components/RehearsalPlayer/RehearsalPlaybackContext";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
+import { isCapacitorNative } from "./utils/environment";
 
 /**
  * Route-level code splitting.
@@ -94,6 +95,9 @@ const LocalVideoCaptureHost = lazyRoute(
 );
 const PreparedVideoSurfaces = lazyRoute(
   () => import("./pages/PreparedVideoSurfaces"),
+);
+const NativeStorageDiagnostics = lazyRoute(
+  () => import("./pages/NativeStorageDiagnostics"),
 );
 
 // Planning / people
@@ -573,6 +577,12 @@ export const AppRoutes = () => {
               element={<LocalVideoCaptureHost />}
             />
             <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
+            {import.meta.env.DEV && isCapacitorNative() ? (
+              <Route
+                path="/dev/native-storage"
+                element={<NativeStorageDiagnostics />}
+              />
+            ) : null}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
@@ -597,6 +607,7 @@ const App: React.FC = () => {
   const isElectronCaptureHost =
     Boolean(window.__ELECTRON__) &&
     window.location.hash.startsWith("#/local-video-capture-host");
+  const isNativeMobile = isCapacitorNative();
   return (
     <Provider store={store}>
       <Router>
@@ -612,12 +623,16 @@ const App: React.FC = () => {
                   <ToastProvider>
                     <ChatProvider>
                       <RoutePersistence />
-                      <DisplayOutputsSync />
-                      <ControllerProfilesSync />
-                      <TimerManager />
+                      {!isNativeMobile ? (
+                        <>
+                          <DisplayOutputsSync />
+                          <ControllerProfilesSync />
+                          <TimerManager />
+                        </>
+                      ) : null}
                       <AppRoutes />
                       <ChatWindowHost />
-                      <RehearsalPlayerHost />
+                      {!isNativeMobile ? <RehearsalPlayerHost /> : null}
                     </ChatProvider>
                   </ToastProvider>
                 </RehearsalPlaybackProvider>

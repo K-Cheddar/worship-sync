@@ -7,6 +7,7 @@ import LocalVideoCaptureManager from "./components/LocalVideoCaptureManager/Loca
 import LocalVideoListWarmPublisher from "./components/LocalVideoListWarmPublisher/LocalVideoListWarmPublisher";
 import { TransferProvider } from "./context/transferContext";
 import DesktopVideoDownloadManager from "./components/DesktopVideoDownloadManager/DesktopVideoDownloadManager";
+import { isCapacitorNative } from "./utils/environment";
 
 const needsLocalVideoListWarming = (pathname: string) =>
   pathname === "/controller" ||
@@ -15,20 +16,23 @@ const needsLocalVideoListWarming = (pathname: string) =>
 
 const ControllerContextWrapper = () => {
   const { pathname } = useLocation();
+  const isNativeMobile = isCapacitorNative();
 
   return (
     <ControllerInfoProvider>
       <TransferProvider>
-        <DesktopVideoDownloadManager>
-          <LocalImageUploadManager />
-          <LocalMediaCloudShareManager />
-          {needsLocalVideoListWarming(pathname) ? (
-            <LocalVideoListWarmPublisher />
-          ) : null}
-          {!window.__ELECTRON__ && <LocalVideoCaptureManager />}
-          <LocalVideoIssueManager />
-          <Outlet />
-        </DesktopVideoDownloadManager>
+        {!isNativeMobile ? (
+          <DesktopVideoDownloadManager>
+            <LocalImageUploadManager />
+            <LocalMediaCloudShareManager />
+            {needsLocalVideoListWarming(pathname) ? (
+              <LocalVideoListWarmPublisher />
+            ) : null}
+            {!window.__ELECTRON__ && <LocalVideoCaptureManager />}
+            <LocalVideoIssueManager />
+          </DesktopVideoDownloadManager>
+        ) : null}
+        <Outlet />
       </TransferProvider>
     </ControllerInfoProvider>
   );
