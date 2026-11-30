@@ -26,13 +26,55 @@ export const readSchedulingLeaderMemberships = async ({ db, collection, churchId
   return leaders;
 };
 
-export const suppressUnclaimedSchedulingEmail = ({ db, ref, reason, timestamp }) =>
+const ownsSchedulingActionClaim = (snapshot, claimToken, now) => {
+  if (!snapshot?.exists || !claimToken) return false;
+  const action = snapshot.data();
+  return action.state === "claimed" && action.claimToken === claimToken &&
+    Date.parse(action.claimExpiresAt || "") > now().getTime();
+};
+
+export const suppressUnclaimedSchedulingEmail = ({ db, ref, reason, timestamp, actionRef = null,
+  actionClaimToken = null, now = () => new Date() }) =>
   db.runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(ref);
+    const [snapshot, actionSnapshot] = await Promise.all([
+      transaction.get(ref),
+      actionRef ? transaction.get(actionRef) : Promise.resolve(null),
+    ]);
+    if (actionRef && !ownsSchedulingActionClaim(actionSnapshot, actionClaimToken, now)) return false;
     if (!snapshot.exists || !["ready", "retryable_failure"].includes(snapshot.data().status)) return false;
     transaction.set(ref, { status: "suppressed", suppressionReason: reason, nextAttemptAt: null,
       updatedAt: timestamp() }, { merge: true });
     return true;
+  });
+
+/** Convert an abandoned send to an explicit uncertain result without consulting current eligibility. */
+export const recoverExpiredSchedulingEmailLease = ({ db, ref, timestamp, actionRef = null,
+  actionClaimToken = null, coverageRefs = [], now = () => new Date() }) =>
+  db.runTransaction(async (transaction) => {
+    const [snapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
+      transaction.get(ref),
+      actionRef ? transaction.get(actionRef) : Promise.resolve(null),
+      ...coverageRefs.map((coverageRef) => transaction.get(coverageRef)),
+    ]);
+    if (actionRef && !ownsSchedulingActionClaim(actionSnapshot, actionClaimToken, now)) return { stale: true };
+    if (!snapshot.exists || snapshot.data().status !== "sending") return { recovered: false };
+    const row = snapshot.data();
+    const leaseExpiresAt = Date.parse(row.sendLeaseExpiresAt || "");
+    if (Number.isFinite(leaseExpiresAt) && leaseExpiresAt > now().getTime()) {
+      return { recovered: false, active: true, leaseExpiresAt: row.sendLeaseExpiresAt };
+    }
+    transaction.set(ref, { status: "unknown", failureClassification: "interrupted_after_dispatch_claim",
+      reviewReason: "The prior process stopped after the provider call may have begun.", updatedAt: timestamp() },
+    { merge: true });
+    for (let index = 0; index < coverageRefs.length; index += 1) {
+      const coverage = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
+      if (coverage?.status === "sending" && coverage.claimToken === row.claimToken) {
+        transaction.set(coverageRefs[index], { status: "unknown", failureClassification: "interrupted_after_dispatch_claim",
+          reviewReason: "The prior process stopped after the provider call may have begun.", updatedAt: timestamp() },
+        { merge: true });
+      }
+    }
+    return { recovered: true };
   });
 
 export const finalizeSchedulingEmail = ({ db, ref, claimToken, patch, timestamp }) =>

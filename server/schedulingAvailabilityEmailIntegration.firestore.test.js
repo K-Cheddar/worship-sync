@@ -7,6 +7,7 @@ import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
 import { deliveryKey } from "./notificationLedger.js";
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail } from "./publishedScheduleManualDeliveryFence.js";
+import { acceptScheduleAssignmentEmail } from "./scheduleAssignmentEmailDelivery.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 
@@ -30,7 +31,7 @@ test("live scheduling creates the availability request, emails once, and recover
   process.env.VITE_FIREBASE_DATABASE_URL = "";
 
   const { authHandlers, authRuntimeInfo, COLLECTIONS, runSchedulingAutomationProcessor,
-    seedChurchServiceTimesForServerTests, setSendEmailForServerTests } = await import("../authService.js");
+    seedChurchServiceTimesForServerTests, setAuthReadObserverForServerTests, setSendEmailForServerTests } = await import("../authService.js");
   const { getFirestore } = await import("firebase-admin/firestore");
   assert.equal(authRuntimeInfo.hasFirestore, true);
   const db = getFirestore();
@@ -1279,6 +1280,12 @@ test("published schedule email prepares durably, groups private assignments, rec
   const acceptedProviderCalls = [];
   const rateLimitedRecipients = new Set();
   let unpublishOnNextSend = null;
+  let manualProviderGate = null;
+  let manualProviderEntered = null;
+  let manualProviderEnteredCount = 0;
+  let manualProviderExpectedCalls = Number.POSITIVE_INFINITY;
+  let releaseManualProvider = null;
+  let releaseConcurrentProvider = null;
   const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.notificationDeliveries,
     COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
     COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams,
@@ -1288,6 +1295,11 @@ test("published schedule email prepares durably, groups private assignments, rec
 
   setSendEmailForServerTests(async (payload) => {
     providerCalls.push(payload);
+    if (payload.tags?.source === "manual_schedule_send" && manualProviderGate) {
+      manualProviderEnteredCount += 1;
+      if (manualProviderEnteredCount >= manualProviderExpectedCalls) manualProviderEntered?.();
+      await manualProviderGate;
+    }
     if (["alex@example.com", "retry-change@example.com"].includes(payload.to) &&
         !rateLimitedRecipients.has(payload.to)) {
       rateLimitedRecipients.add(payload.to);
@@ -1471,7 +1483,15 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(releasedAction.data().state, "pending");
     assert.equal(releasedAction.data().manualDeliveryInProgress, null);
 
-    const liveRuns = await Promise.all([run("live"), run("live")]);
+    const observedRosterReads = [];
+    setAuthReadObserverForServerTests(({ type, collectionName, id }) => {
+      if (type === "getDoc" && collectionName === COLLECTIONS.teamRosterMembers) observedRosterReads.push(id);
+    });
+    let liveRuns;
+    try { liveRuns = await Promise.all([run("live"), run("live")]); }
+    finally { setAuthReadObserverForServerTests(null); }
+    assert.ok(observedRosterReads.length <= 3 * team.memberIds.length,
+      `dispatch should load one full roster plus targeted recipient reads; observed ${observedRosterReads.length} roster reads for ${team.memberIds.length} members`);
     const actionAfterLive = await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get();
     assert.equal(actionAfterLive.data().state, "retryable_failure",
       "a provider 429 schedules an idempotent retry without losing other recipient results");
@@ -1681,7 +1701,321 @@ test("published schedule email prepares durably, groups private assignments, rec
     await run("live");
     assert.equal(providerCalls.length, callsBeforeRecoveredPublication + 1,
       "live delivery resumes from the durable publication operation");
+
+    const sendManualRoute = async (targetScheduleId) => {
+      const response = makeResponse();
+      await authHandlers.sendTeamSchedule({ params: { churchId, scheduleId: targetScheduleId },
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, response);
+      return response;
+    };
+
+    const originalSettings = (await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).get()).data();
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
+      automaticPublishedScheduleNotificationsEnabled: false,
+    });
+    const manualSharedScheduleId = `${scheduleId}-manual-shared`;
+    const manualSharedSchedule = { ...schedule, scheduleId: manualSharedScheduleId, name: "Manual Shared Schedule",
+      occurrences: [schedule.occurrences[0]], assignments: { first: {
+        [`${positionId}::1`]: { primaryMemberId: alexId },
+        [`${positionId}::2`]: { primaryMemberId: accountlessId },
+        [`${positionId}::4`]: { primaryMemberId: guestId },
+      } }, guests: [{ guestId, name: "Casey Guest", email: "manual-shared@example.com" }], responses: {} };
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(manualSharedScheduleId).set(manualSharedSchedule),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).update({ email: "manual-shared@example.com" }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ email: "manual-shared@example.com" }),
+    ]);
+    manualProviderEnteredCount = 0;
+    manualProviderExpectedCalls = 3;
+    const manualProviderEnteredPromise = new Promise((resolve) => { manualProviderEntered = resolve; });
+    manualProviderGate = new Promise((resolve) => { releaseManualProvider = resolve; });
+    const providerCallsBeforeManual = providerCalls.length;
+    const firstManualSendPromise = sendManualRoute(manualSharedScheduleId);
+    await manualProviderEnteredPromise;
+    const overlappingManualSend = await sendManualRoute(manualSharedScheduleId);
+    assert.equal(overlappingManualSend.statusCode, 200, JSON.stringify(overlappingManualSend.payload));
+    assert.equal(providerCalls.length - providerCallsBeforeManual, 3,
+      "manual assignment claims serialize overlapping requests across each member slot");
+    const adminMembershipRef = db.collection(COLLECTIONS.memberships).doc(`${churchId}_${adminUserId}`);
+    await adminMembershipRef.update({ status: "inactive" });
+    const revokedOperatorSend = await sendManualRoute(manualSharedScheduleId);
+    assert.equal(revokedOperatorSend.statusCode, 403,
+      "a second request observes an operator permission change during an in-flight manual send");
+    await adminMembershipRef.update({ status: "active" });
+    await db.collection(COLLECTIONS.teamSchedules).doc(manualSharedScheduleId).update({ published: false });
+    releaseManualProvider();
+    const firstManualSend = await firstManualSendPromise;
+    manualProviderGate = null;
+    manualProviderEntered = null;
+    assert.equal(firstManualSend.statusCode, 200, JSON.stringify(firstManualSend.payload));
+    assert.equal(firstManualSend.payload.notified + overlappingManualSend.payload.notified, 3,
+      "each roster member and the schedule guest keep a separate personalized message");
+    const manualMessages = providerCalls.slice(providerCallsBeforeManual);
+    assert.equal(manualMessages.length, 3);
+    assert.ok(manualMessages.every((message) => message.to === "manual-shared@example.com"));
+    const manualRecipientIds = manualMessages.map((message) => {
+      const match = message.textBody.match(/\/schedule-response\/([^\s?]+)/);
+      assert.ok(match);
+      return Buffer.from(decodeURIComponent(match[1]).split(".")[2], "base64url").toString();
+    });
+    assert.deepEqual(new Set(manualRecipientIds), new Set([alexId, accountlessId, guestId]));
+    const manualIntentQuery = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", hashValue(`${churchId}|published_schedule_assignment_email|${manualSharedScheduleId}`)).get();
+    const manualIntents = manualIntentQuery.docs.filter((doc) => doc.data().intentType === "schedule_assignment_email_notification");
+    assert.equal(manualIntents.length, 3);
+    assert.ok(manualIntents.every((doc) => doc.data().status === "sent" && doc.data().deliveryAuthorization.kind === "manual"));
+    const manualCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
+      .where("subject", "==", manualSharedScheduleId).get();
+    assert.equal(manualCoverage.size, 3);
+    assert.ok(manualCoverage.docs.every((doc) => doc.data().status === "sent" && doc.data().acceptedMembers?.length === 1));
+    await db.collection(COLLECTIONS.teamSchedules).doc(manualSharedScheduleId).update({ published: true });
+    const callsBeforeManualRepeat = providerCalls.length;
+    const manualRepeat = await sendManualRoute(manualSharedScheduleId);
+    assert.equal(manualRepeat.statusCode, 200, JSON.stringify(manualRepeat.payload));
+    assert.equal(manualRepeat.payload.alreadyNotified, 3);
+    assert.equal(providerCalls.length, callsBeforeManualRepeat,
+      "manual delivery remains deduplicated when automation is disabled and after prior acceptance");
+
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
+      automaticPublishedScheduleNotificationsEnabled: originalSettings.automaticPublishedScheduleNotificationsEnabled,
+    });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).update({ email: "alex@example.com" });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ email: "accountless@example.com" });
+
+    const manualAutomaticScheduleId = `${scheduleId}-manual-automatic`;
+    const manualAutomaticSchedule = { ...schedule, scheduleId: manualAutomaticScheduleId, name: "Manual And Automatic",
+      occurrences: [schedule.occurrences[0]], assignments: { first: {
+        [`${positionId}::1`]: { primaryMemberId: alexId },
+      } }, guests: [], responses: {} };
+    const manualAutomaticAction = makePublishedAction(manualAutomaticSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(manualAutomaticScheduleId).set(manualAutomaticSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(manualAutomaticAction.actionId).set(manualAutomaticAction),
+    ]);
+    await run("execute");
+    manualProviderEnteredCount = 0;
+    manualProviderExpectedCalls = 1;
+    const concurrentProviderEnteredPromise = new Promise((resolve) => { manualProviderEntered = resolve; });
+    manualProviderGate = new Promise((resolve) => { releaseConcurrentProvider = resolve; });
+    const providerCallsBeforeConcurrent = providerCalls.length;
+    const manualConcurrentPromise = sendManualRoute(manualAutomaticScheduleId);
+    await concurrentProviderEnteredPromise;
+    await run("live");
+    assert.equal(providerCalls.length, providerCallsBeforeConcurrent + 1,
+      "automatic processing cannot dispatch while the manual action fence is held");
+    releaseConcurrentProvider();
+    const manualConcurrentResult = await manualConcurrentPromise;
+    manualProviderGate = null;
+    manualProviderEntered = null;
+    assert.equal(manualConcurrentResult.statusCode, 200, JSON.stringify(manualConcurrentResult.payload));
+    await run("live");
+    assert.equal(providerCalls.length, providerCallsBeforeConcurrent + 1,
+      "the automatic pass reconciles the manual provider receipt and accepted assignment coverage");
+    const completedActionManualRepeat = await sendManualRoute(manualAutomaticScheduleId);
+    assert.equal(completedActionManualRepeat.statusCode, 200);
+    assert.equal(completedActionManualRepeat.payload.alreadyNotified, 1);
+    assert.equal(providerCalls.length, providerCallsBeforeConcurrent + 1,
+      "manual delivery stays deduplicated after the automatic action completes");
+
+    const expiredScheduleId = `${scheduleId}-expired-ineligible`;
+    const expiredSchedule = { ...schedule, scheduleId: expiredScheduleId, occurrences: [schedule.occurrences[0]],
+      assignments: { first: { [`${positionId}::2`]: { primaryMemberId: accountlessId } } }, guests: [], responses: {} };
+    const expiredAction = makePublishedAction(expiredSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(expiredScheduleId).set(expiredSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredAction.actionId).set(expiredAction),
+    ]);
+    await run("execute");
+    const expiredIntentQuery = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", expiredAction.actionId).get();
+    assert.equal(expiredIntentQuery.size, 1);
+    const expiredIntentDoc = expiredIntentQuery.docs[0];
+    const originalClaimToken = `interrupted-${suffix}`;
+    const expiredIntentAt = new Date(now.getTime() - 60_000).toISOString();
+    const expiredCoverageRefs = expiredIntentDoc.data().assignmentCoverage.map((slot) =>
+      db.collection(COLLECTIONS.notificationDeliveries).doc(slot.id));
+    await Promise.all([
+      expiredIntentDoc.ref.update({ status: "sending", claimToken: originalClaimToken,
+        sendLeaseExpiresAt: expiredIntentAt, failureClassification: null }),
+      ...expiredCoverageRefs.map((ref) => ref.set({ status: "sending", claimToken: originalClaimToken,
+        sendLeaseExpiresAt: expiredIntentAt }, { merge: true })),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ archivedAt: now.toISOString() }),
+      db.collection(COLLECTIONS.teamSchedules).doc(expiredScheduleId).update({ published: false }),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredAction.actionId).update({ state: "claimed",
+        claimToken: `expired-action-${suffix}`, claimOwner: "interrupted-run", claimExpiresAt: expiredIntentAt }),
+    ]);
+    const callsBeforeExpiredRecovery = providerCalls.length;
+    const expiredRecovery = await run("live");
+    assert.ok(expiredRecovery.summary.reviewRequired >= 1);
+    assert.equal(providerCalls.length, callsBeforeExpiredRecovery);
+    assert.equal((await expiredIntentDoc.ref.get()).data().status, "unknown",
+      "an expired send is recovered before recipient eligibility and publication reconciliation");
+    assert.equal((await expiredCoverageRefs[0].get()).data().status, "unknown");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredAction.actionId).get()).data().state,
+      "review_required", "unpublication does not hide an unresolved provider outcome");
+    const expiredCoverageSnapshots = await Promise.all(expiredCoverageRefs.map((ref) => ref.get()));
+    const acceptedLateReceipt = await acceptScheduleAssignmentEmail({ db, ref: expiredIntentDoc.ref,
+      coverageRows: expiredIntentDoc.data().assignmentCoverage.map((slot, index) => ({ ...slot,
+        ref: expiredCoverageRefs[index], deliveryKey: expiredCoverageSnapshots[index].data().deliveryKey,
+      })), recipientId: accountlessId, claimToken: originalClaimToken,
+      providerMessageId: "late-provider-acceptance", timestamp: () => now.toISOString() });
+    assert.equal(acceptedLateReceipt, true);
+    assert.equal((await expiredIntentDoc.ref.get()).data().status, "sent");
+    assert.equal((await expiredCoverageRefs[0].get()).data().status, "sent");
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ archivedAt: null });
+
+    const manualUncertainScheduleId = `${scheduleId}-manual-uncertain`;
+    const manualUncertainSchedule = { ...schedule, scheduleId: manualUncertainScheduleId,
+      occurrences: [schedule.occurrences[0]],
+      assignments: { first: { [`${positionId}::7`]: { primaryMemberId: uncertainId } } }, guests: [], responses: {} };
+    await db.collection(COLLECTIONS.teamSchedules).doc(manualUncertainScheduleId).set(manualUncertainSchedule);
+    const callsBeforeManualUncertain = providerCalls.length;
+    const uncertainManualFirst = await sendManualRoute(manualUncertainScheduleId);
+    assert.equal(uncertainManualFirst.statusCode, 200, JSON.stringify(uncertainManualFirst.payload));
+    assert.equal(uncertainManualFirst.payload.reviewRequiredCount, 1);
+    const uncertainManualSecond = await sendManualRoute(manualUncertainScheduleId);
+    assert.equal(uncertainManualSecond.statusCode, 200, JSON.stringify(uncertainManualSecond.payload));
+    assert.equal(uncertainManualSecond.payload.reviewRequiredCount, 1);
+    assert.equal(providerCalls.length, callsBeforeManualUncertain + 1,
+      "an uncertain manual outcome remains visible and an ordinary repeated Send does not resend it");
+    const manualUncertainIntent = (await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", hashValue(`${churchId}|published_schedule_assignment_email|${manualUncertainScheduleId}`)).get())
+      .docs.find((doc) => doc.data().intentType === "schedule_assignment_email_notification");
+    assert.equal(manualUncertainIntent.data().status, "unknown");
+
+    const expiredManualActionId = `${actionId}-expired-manual-${suffix}`;
+    const expiredManualIntentId = `${expiredManualActionId}-intent`;
+    const expiredManualCoverageId = `${expiredManualActionId}-coverage`;
+    const expiredManualAction = { ...expiredAction, actionId: expiredManualActionId, state: "claimed",
+      enabled: true, claimToken: `manual-claim-${suffix}`, claimExpiresAt: expiredIntentAt,
+      manualDeliveryInProgress: { claimToken: `manual-claim-${suffix}`, startedAt: expiredIntentAt, claimExpiresAt: expiredIntentAt } };
+    const expiredManualIntent = { churchId, teamId, scheduleId: expiredScheduleId, operationId: expiredManualActionId,
+      intentType: "schedule_assignment_email_notification", channel: "email", recipientId: accountlessId,
+      status: "sending", claimToken: `manual-send-${suffix}`, sendLeaseExpiresAt: expiredIntentAt,
+      assignmentCoverage: [{ id: expiredManualCoverageId, occurrenceId: "first", cellKey: `${positionId}::2` }] };
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredManualActionId).set(expiredManualAction),
+      db.collection(COLLECTIONS.notificationIntents).doc(expiredManualIntentId).set(expiredManualIntent),
+      db.collection(COLLECTIONS.notificationDeliveries).doc(expiredManualCoverageId).set({
+        churchId, deliveryKey: "expired-manual-coverage", status: "sending",
+        claimToken: expiredManualIntent.claimToken, sendLeaseExpiresAt: expiredIntentAt,
+      }),
+    ]);
+    const callsBeforeManualLeaseRecovery = providerCalls.length;
+    await run("live");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredManualActionId).get()).data().state,
+      "review_required");
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents).doc(expiredManualIntentId).get()).data().status,
+      "unknown");
+    assert.equal((await db.collection(COLLECTIONS.notificationDeliveries).doc(expiredManualCoverageId).get()).data().status,
+      "unknown");
+    assert.equal(providerCalls.length, callsBeforeManualLeaseRecovery,
+      "an expired manual fence parks its durable delivery claim without provider retry");
+
+    const pastFutureScheduleId = `${scheduleId}-past-and-future`;
+    const pastFutureSchedule = { ...schedule, scheduleId: pastFutureScheduleId,
+      occurrences: [
+        { ...schedule.occurrences[0], occurrenceId: "past", name: "Past Rehearsal", startsAt: "2026-11-20T15:00:00.000Z" },
+        schedule.occurrences[0],
+      ], assignments: { past: { [`${positionId}::1`]: { primaryMemberId: alexId } },
+        first: { [`${positionId}::1`]: { primaryMemberId: alexId } } }, guests: [], responses: {} };
+    const pastFutureAction = makePublishedAction(pastFutureSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(pastFutureScheduleId).set(pastFutureSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(pastFutureAction.actionId).set(pastFutureAction),
+    ]);
+    await run("execute");
+    const callsBeforePastFuture = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforePastFuture + 1);
+    const upcomingOnlyEmail = providerCalls.at(-1);
+    assert.match(upcomingOnlyEmail.textBody, /Sunday Gathering/);
+    assert.doesNotMatch(upcomingOnlyEmail.textBody, /Past Rehearsal/,
+      "past services are excluded while future assignments remain eligible");
+
+    const allPastScheduleId = `${scheduleId}-all-past`;
+    const allPastSchedule = { ...schedule, scheduleId: allPastScheduleId,
+      occurrences: [{ ...schedule.occurrences[0], occurrenceId: "past-only", name: "Old Service",
+        startsAt: "2026-11-20T15:00:00.000Z" }],
+      assignments: { "past-only": { [`${positionId}::2`]: { primaryMemberId: accountlessId } } }, guests: [], responses: {} };
+    const allPastAction = makePublishedAction(allPastSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(allPastScheduleId).set(allPastSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(allPastAction.actionId).set(allPastAction),
+    ]);
+    await run("execute");
+    const callsBeforeAllPast = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeAllPast);
+    const allPastIntent = (await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", allPastAction.actionId).get()).docs[0].data();
+    assert.equal(allPastIntent.status, "suppressed");
+    assert.equal(allPastIntent.suppressionReason, "no_upcoming_assignments");
+
+    const noTimeScheduleId = `${scheduleId}-missing-service-time`;
+    const noTimeSchedule = { ...schedule, scheduleId: noTimeScheduleId,
+      occurrences: [{ ...schedule.occurrences[0], occurrenceId: "undated", startsAt: "not-an-instant" }],
+      assignments: { undated: { [`${positionId}::1`]: { primaryMemberId: alexId } } }, guests: [], responses: {} };
+    const noTimeAction = makePublishedAction(noTimeSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(noTimeScheduleId).set(noTimeSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(noTimeAction.actionId).set(noTimeAction),
+    ]);
+    await run("execute");
+    const callsBeforeMissingTime = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeMissingTime);
+    const noTimeIntent = (await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", noTimeAction.actionId).get()).docs[0].data();
+    assert.equal(noTimeIntent.status, "suppressed");
+    assert.equal(noTimeIntent.suppressionReason, "service_time_unavailable");
+
+    const delayedScheduleId = `${scheduleId}-delayed-past`;
+    const serviceStartsAt = new Date(now.getTime() + 60_000).toISOString();
+    const delayedSchedule = { ...schedule, scheduleId: delayedScheduleId,
+      occurrences: [{ ...schedule.occurrences[0], occurrenceId: "delayed", startsAt: serviceStartsAt }],
+      assignments: { delayed: { [`${positionId}::1`]: { primaryMemberId: alexId } } }, guests: [], responses: {} };
+    const delayedAction = makePublishedAction(delayedSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(delayedScheduleId).set(delayedSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(delayedAction.actionId).set(delayedAction),
+    ]);
+    await run("execute");
+    now = new Date(Date.parse(serviceStartsAt) + 1_000);
+    const callsBeforeDelayed = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeDelayed,
+      "a delayed live invocation does not send after the service starts");
+    const delayedIntent = (await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", delayedAction.actionId).get()).docs[0].data();
+    assert.equal(delayedIntent.status, "suppressed");
+    assert.equal(delayedIntent.suppressionReason, "no_upcoming_assignments");
+
+    now = new Date(Date.parse(serviceStartsAt) + 60_000);
+    const limitScheduleId = `${scheduleId}-slot-limit`;
+    const tooManySlots = Object.fromEntries(Array.from({ length: 401 }, (_, index) =>
+      [`${positionId}::${index}`, { primaryMemberId: alexId }]));
+    const limitSchedule = { ...schedule, scheduleId: limitScheduleId, occurrences: [schedule.occurrences[0]],
+      assignments: { first: tooManySlots }, guests: [], responses: {} };
+    const limitAction = makePublishedAction(limitSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(limitScheduleId).set(limitSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(limitAction.actionId).set(limitAction),
+    ]);
+    await run("execute");
+    const limitIntents = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", limitAction.actionId).get();
+    assert.equal(limitIntents.size, 0,
+      "the actual 401 assignment cells exceed the limit even though they share one position ID");
+    const limitResponse = await sendManualRoute(limitScheduleId);
+    assert.equal(limitResponse.statusCode, 409,
+      "manual sending returns an actionable conflict before creating delivery work for an oversized schedule");
   } finally {
+    setAuthReadObserverForServerTests(null);
+    releaseManualProvider?.();
+    releaseConcurrentProvider?.();
+    manualProviderGate = null;
+    manualProviderEntered = null;
     setSendEmailForServerTests(null);
     await Promise.all([preferenceUserId, adminUserId, retryChangeUserId]
       .map((userId) => db.collection(COLLECTIONS.users).doc(userId).delete()));

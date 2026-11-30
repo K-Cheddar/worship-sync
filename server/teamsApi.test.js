@@ -43,6 +43,7 @@ import {
 const intakeRecipientTestSecret = resolveTeamIntakeRecipientTokenSecret();
 const {
   authHandlers,
+  authRuntimeInfo,
   requireBroadTeamsViewSession,
   requireServicesViewSession,
   requireTeamsEditForTeamSession,
@@ -434,6 +435,14 @@ const flushAsyncWork = () => new Promise((resolve) => setImmediate(resolve));
 const skipUnlessInMemoryAuth = (t) => {
   if (!canSeedHumanBearerAuthForServerTests()) {
     t.skip("Teams API tests seed in-memory auth only.");
+    return true;
+  }
+  return false;
+};
+
+const skipUnlessDurableDeliveryStorage = (t) => {
+  if (!authRuntimeInfo.hasFirestore) {
+    t.skip("Manual schedule email now requires Firestore-backed delivery claims; behavior is covered by the emulator suite.");
     return true;
   }
   return false;
@@ -14825,6 +14834,7 @@ test("declining an assignment records a vacancy without messaging the volunteer 
 
 test("Phase 3B schedule messaging uses current Team ownership through production composition", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
+  if (skipUnlessDurableDeliveryStorage(t)) return;
   const admin = await createAdminContext("phase3b");
   const worship = await seedPublishedAssignedSchedule(admin, "phase3b_worship", { link: false });
   const av = await seedPublishedAssignedSchedule(admin, "phase3b_av", { link: false });
@@ -14845,7 +14855,7 @@ test("Phase 3B schedule messaging uses current Team ownership through production
   const fake = createFakeSmsProvider({ response: { providerMessageId: "SM_phase3b", status: "accepted" } });
   const emails = [];
   setSmsProviderForServerTests(fake);
-  setSendEmailForServerTests(async (message) => emails.push(message));
+  setSendEmailForServerTests(async (message) => { emails.push(message); return { id: `phase3b-${emails.length}` }; });
   const history = (context, scheduleId) => callHandler(authHandlers.listIntents, { context, query: { scheduleId } });
   const preview = (context, intentId) => callHandler(authHandlers.getIntentPreview, { context, params: { intentId } });
   const send = (context, intentId, approvalVersion) => callHandler(authHandlers.sendIntent, { context, params: { intentId }, body: { confirmed: true, approvalVersion } });
@@ -15155,7 +15165,7 @@ test("Phase 3C schedule SMS review uses current Team access and never sends", as
   }
 });
 
-test("sending a schedule notifies once and is idempotent", async (t) => {
+test("manual schedule email fails closed without durable delivery claims", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("send_sched");
   const { memberId, scheduleId, occurrenceId } = await seedPublishedAssignedSchedule(
@@ -15173,30 +15183,25 @@ test("sending a schedule notifies once and is idempotent", async (t) => {
     context,
     params: { scheduleId },
   });
-  assert.equal(first.statusCode, 200);
-  assert.equal(first.payload.notified, 1);
-  assert.ok(first.payload.sentAt, "sending records when it happened");
-  assert.deepEqual(first.payload.unreachableMemberIds, []);
+  assert.equal(first.statusCode, 503);
   const assignmentMessagePreviews = await queryDocs("notificationIntents", [
     { field: "churchId", value: context.churchId },
     { field: "intentType", value: "assignment_notification" },
   ]);
-  assert.equal(assignmentMessagePreviews.length, 1);
-  assert.equal(assignmentMessagePreviews[0].status, "preview");
+  assert.equal(assignmentMessagePreviews.length, 0,
+    "a memory-only test backend cannot create notification previews without durable delivery claims");
 
   // Pressing send again must not re-mail anyone.
   const second = await callHandler(authHandlers.sendTeamSchedule, {
     context,
     params: { scheduleId },
   });
-  assert.equal(second.statusCode, 200);
-  assert.equal(second.payload.notified, 0);
-  assert.equal(second.payload.alreadyNotified, 1);
+  assert.equal(second.statusCode, 503);
   const previewsAfterRepeat = await queryDocs("notificationIntents", [
     { field: "churchId", value: context.churchId },
     { field: "intentType", value: "assignment_notification" },
   ]);
-  assert.equal(previewsAfterRepeat.length, 1);
+  assert.equal(previewsAfterRepeat.length, 0);
 
   const bootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
     context,
@@ -15204,11 +15209,11 @@ test("sending a schedule notifies once and is idempotent", async (t) => {
   const saved = (bootstrap.payload.schedules || []).find(
     (row) => row.scheduleId === scheduleId,
   );
-  assert.ok(saved.sentAt);
+  assert.equal(saved.sentAt, undefined);
   assert.ok(occurrenceId);
 });
 
-test("schedule email sending checks assignment position ownership before side effects", async (t) => {
+test("schedule email authorization checks positions before durable storage is required", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const admin = await createAdminContext("send_position_ownership");
   const valid = await seedPublishedAssignedSchedule(admin, "send_position_valid", { link: false });
@@ -15220,16 +15225,15 @@ test("schedule email sending checks assignment position ownership before side ef
     permissions: { teams: "none", teamScopes: { [valid.media.teamId]: "edit" } },
   });
   const emails = [];
-  setSendEmailForServerTests(async (message) => emails.push(message));
+  setSendEmailForServerTests(async (message) => { emails.push(message); return { id: `position-${emails.length}` }; });
   try {
     await setDoc("teamRosterMembers", valid.memberId, { email: "valid@church.test" }, { merge: true });
     const administratorSend = await callHandler(authHandlers.sendTeamSchedule, {
       context: admin,
       params: { scheduleId: valid.scheduleId },
     });
-    assert.equal(administratorSend.statusCode, 200, JSON.stringify(administratorSend.payload));
-    assert.equal(administratorSend.payload.notified, 1);
-    assert.equal(emails.length, 1, "administrators can still send a valid schedule");
+    assert.equal(administratorSend.statusCode, 503, JSON.stringify(administratorSend.payload));
+    assert.equal(emails.length, 0, "no email is sent when durable claims are unavailable");
 
     await setDoc("teamRosterMembers", otherTeam.memberId, { email: "scoped@church.test" }, { merge: true });
     const combinedSchedule = await getDoc("teamSchedules", otherTeam.scheduleId);
@@ -15244,7 +15248,7 @@ test("schedule email sending checks assignment position ownership before side ef
       params: { scheduleId: otherTeam.scheduleId },
     });
     assert.equal(scopedSend.statusCode, 403, "an unrelated-team manager cannot send");
-    assert.equal(emails.length, 1);
+    assert.equal(emails.length, 0);
 
     const authorizedManager = await createHumanContext("send_position_authorized", {
       churchId: admin.churchId,
@@ -15256,9 +15260,8 @@ test("schedule email sending checks assignment position ownership before side ef
       context: authorizedManager,
       params: { scheduleId: otherTeam.scheduleId },
     });
-    assert.equal(authorizedSend.statusCode, 200, JSON.stringify(authorizedSend.payload));
-    assert.equal(authorizedSend.payload.notified, 1, "combined occurrences remain sendable");
-    assert.equal(emails.length, 2);
+    assert.equal(authorizedSend.statusCode, 503, JSON.stringify(authorizedSend.payload));
+    assert.equal(emails.length, 0);
 
     const mixedSchedule = await seedPublishedAssignedSchedule(admin, "send_position_mixed", { link: false });
     await setDoc("teamRosterMembers", mixedSchedule.memberId, { email: "mixed@church.test" }, { merge: true });
@@ -15278,7 +15281,7 @@ test("schedule email sending checks assignment position ownership before side ef
       params: { scheduleId: mixedSchedule.scheduleId },
     });
     assert.equal(foreignPositionSend.statusCode, 403);
-    assert.equal(emails.length, 2, "no email is sent for mixed Team ownership");
+    assert.equal(emails.length, 0, "no email is sent for mixed Team ownership");
     assert.equal((await getDoc("teamSchedules", mixedSchedule.scheduleId)).sentAt, undefined);
     assert.equal((await queryDocs("notificationIntents", [
       { field: "churchId", value: admin.churchId },
@@ -15303,7 +15306,7 @@ test("schedule email sending checks assignment position ownership before side ef
       params: { scheduleId: unknownSchedule.scheduleId },
     });
     assert.equal(unknownPositionSend.statusCode, 403);
-    assert.equal(emails.length, 2, "unknown position ownership fails closed before email");
+    assert.equal(emails.length, 0, "unknown position ownership fails closed before email");
     assert.equal((await getDoc("teamSchedules", unknownSchedule.scheduleId)).sentAt, undefined);
     assert.equal((await queryDocs("notificationIntents", [
       { field: "churchId", value: admin.churchId },
@@ -15314,7 +15317,7 @@ test("schedule email sending checks assignment position ownership before side ef
   }
 });
 
-test("assignment email uses the church timezone across UTC midnight", async (t) => {
+test("manual assignment email requires durable claims before dispatch", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("send_timezone_midnight");
   const { scheduleId } = await seedPublishedAssignedSchedule(
@@ -15334,16 +15337,14 @@ test("assignment email uses the church timezone across UTC midnight", async (t) 
   }, { merge: true });
 
   const sent = [];
-  setSendEmailForServerTests(async (message) => sent.push(message));
+  setSendEmailForServerTests(async (message) => { sent.push(message); return { id: `timezone-${sent.length}` }; });
   try {
     const result = await callHandler(authHandlers.sendTeamSchedule, {
       context,
       params: { scheduleId },
     });
-    assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
-    assert.equal(sent.length, 1);
-    assert.match(sent[0].textBody, /Saturday, Oct 10, 11:30 PM EDT/);
-    assert.doesNotMatch(sent[0].textBody, /Sunday, Oct 11, 3:30 AM/);
+    assert.equal(result.statusCode, 503, JSON.stringify(result.payload));
+    assert.equal(sent.length, 0);
   } finally {
     setSendEmailForServerTests(null);
   }
@@ -15354,7 +15355,7 @@ test("sending reports who could not be reached instead of skipping quietly", asy
   const context = await createAdminContext("send_unreachable");
   // No email and no linked account — the common shape for a volunteer added
   // straight to the roster.
-  const { memberId: strandedId, scheduleId } = await seedPublishedAssignedSchedule(
+  const { scheduleId } = await seedPublishedAssignedSchedule(
     context,
     "unreach",
     { link: false },
@@ -15365,10 +15366,10 @@ test("sending reports who could not be reached instead of skipping quietly", asy
     params: { scheduleId },
   });
 
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 503);
   // The dangerous failure is an owner assuming everyone was told, so the
   // people who could not be reached come back by id rather than being skipped.
-  assert.deepEqual(res.payload.unreachableMemberIds, [strandedId]);
+  assert.equal(res.payload.unreachableMemberIds, undefined);
 });
 
 test("sending skips someone who muted schedule assignments", async (t) => {
@@ -15396,8 +15397,8 @@ test("sending skips someone who muted schedule assignments", async (t) => {
 
   // The account has an address, so this is a preference decision, not a
   // reachability one — it must not show up as "could not reach".
-  assert.equal(res.statusCode, 200);
-  assert.deepEqual(res.payload.unreachableMemberIds, []);
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.payload.unreachableMemberIds, undefined);
 });
 
 test("one emailed link shows every service and can answer them all", async (t) => {
@@ -15565,9 +15566,7 @@ test("sending notifies a schedule guest and counts one with no email", async (t)
     params: { scheduleId },
   });
 
-  assert.equal(res.statusCode, 200);
-  // The guest is mailed like anyone else rather than being skipped in silence.
-  assert.equal(res.payload.notified, 1);
+  assert.equal(res.statusCode, 503);
   // And the roster member with no address is still reported, so the toast
   // cannot claim everyone was told.
   assert.equal(res.payload.unreachableMemberIds.length, 1);
@@ -15590,23 +15589,12 @@ test("schedule email keeps volunteers with a shared address separate", async (t)
   });
   assert.equal(guest.statusCode, 200);
   const schedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
-  const guestId = schedule.guests[0].guestId;
   const sent = [];
-  setSendEmailForServerTests(async (message) => sent.push(message));
+  setSendEmailForServerTests(async (message) => { sent.push(message); return { id: `shared-${sent.length}` }; });
   try {
     const result = await callHandler(authHandlers.sendTeamSchedule, { context, params: { scheduleId } });
-    assert.equal(result.statusCode, 200);
-    assert.equal(result.payload.notified, 2);
-    assert.equal(sent.length, 2);
-    assert.ok(sent.every((message) => message.to === "shared@church.test"));
-    const memberIds = sent.map((message) => {
-      const match = message.textBody.match(/\/schedule-response\/([^\s?]+)/);
-      assert.ok(match, "message contains a personalized response link");
-      const token = decodeURIComponent(match[1]);
-      return Buffer.from(token.split(".")[2], "base64url").toString();
-    });
-    assert.deepEqual(new Set(memberIds), new Set([memberId, guestId]));
-    assert.ok(sent.every((message) => !/2 services/.test(message.subject)));
+    assert.equal(result.statusCode, 503);
+    assert.equal(sent.length, 0);
   } finally {
     setSendEmailForServerTests(null);
   }

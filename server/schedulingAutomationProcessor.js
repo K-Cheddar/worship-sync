@@ -8,6 +8,7 @@ import {
   schedulingCycleIdFor,
   schedulingSettingsIdFor,
 } from "./schedulingCycles.js";
+import { recoverExpiredSchedulingEmailLease } from "./schedulingEmailIntentLifecycle.js";
 
 export const SCHEDULING_PROCESSOR_LIMITS = Object.freeze({
   churches: 100,
@@ -546,6 +547,25 @@ const hasPreparationAuthorization = (action, activationAt) =>
       if (!snapshot.exists) return null;
       const current = { actionId: snapshot.id, ...snapshot.data() };
       if (!matchesScope(current, scope)) return null;
+      if (current.manualDeliveryInProgress) {
+        const manualLeaseExpiresAt = Date.parse(current.manualDeliveryInProgress.claimExpiresAt || "");
+        if (Number.isFinite(manualLeaseExpiresAt) && manualLeaseExpiresAt > now().getTime()) return null;
+        const timestamp = now().toISOString();
+        transaction.set(actionRef, {
+          state: "review_required",
+          enabled: false,
+          claimToken: null,
+          claimOwner: null,
+          claimedAt: null,
+          claimExpiresAt: null,
+          manualDeliveryInProgress: null,
+          manualDeliveryReviewRequiredAt: timestamp,
+          lastError: "A manual schedule email may have stopped while sending. Review delivery history before sending again.",
+          result: { ...(current.result || {}), lifecycle: "manual_schedule_delivery_review_required" },
+          updatedAt: timestamp,
+        }, { merge: true });
+        return { manualReviewRequired: true, actionId: current.actionId };
+      }
       const stateIsClaimable = ["pending", "retryable_failure", "claimed"].includes(current.state);
       const leaseStillActive = current.state === "claimed" && Date.parse(current.claimExpiresAt || "") > now().getTime();
       if (!current.enabled || !stateIsClaimable || leaseStillActive || Date.parse(current.dueAt || "") > now().getTime() ||
@@ -581,6 +601,22 @@ const hasPreparationAuthorization = (action, activationAt) =>
       transaction.set(actionRef, next, { merge: true });
       return { ...current, ...next };
     });
+  };
+
+  const recoverExpiredManualScheduleEmailIntents = async (actionId) => {
+    const docs = await firestore.collection(collections.notificationIntents)
+      .where("operationId", "==", actionId).limit(501).get();
+    let recoveredCount = 0;
+    for (const doc of docs.docs) {
+      const row = doc.data();
+      if (row.status !== "sending") continue;
+      const coverageRefs = (row.assignmentCoverage || []).map((slot) =>
+        slot?.id ? firestore.collection(collections.notificationDeliveries).doc(slot.id) : null).filter(Boolean);
+      const recovered = await recoverExpiredSchedulingEmailLease({ db: firestore, ref: doc.ref, coverageRefs,
+        timestamp: () => now().toISOString(), now });
+      if (recovered.recovered) recoveredCount += 1;
+    }
+    return recoveredCount;
   };
 
   const renewClaim = async ({ action, claimToken }) => {
@@ -1142,6 +1178,11 @@ const hasPreparationAuthorization = (action, activationAt) =>
       const runClaimToken = randomUUID();
       const action = await claimAction({ candidate, runId, claimToken: runClaimToken, scope: candidate.scope });
       if (!action) continue;
+      if (action.manualReviewRequired) {
+        await recoverExpiredManualScheduleEmailIntents(action.actionId);
+        counts.reviewRequired += 1;
+        continue;
+      }
       if (action.exhausted) {
         counts.reviewRequired += 1;
         continue;

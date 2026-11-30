@@ -1334,7 +1334,7 @@ test("form history is newest-first, bounded, paginated, and redacts links on eve
   for (let index = 0; index < 265; index += 1) {
     const id = `history_${String(index).padStart(3, "0")}`;
     intents.set(id, {
-      intentId: id, churchId: h.churchId, intentType: "availability_request",
+      intentId: id, churchId: h.churchId, intentType: "availability_request", channel: "sms",
       sourceType: "team_intake_recipient", sourceId: h.recipient.recipientId,
       formId: h.form.formId, recipientId: h.recipient.recipientId, memberId: h.member.memberId,
       idempotencyKey: id, status: index === 264 ? "failed" : "preview",
@@ -1383,6 +1383,7 @@ test("church-wide form history keeps former recipients while scoped editors lose
     intentId: "former_history",
     churchId: broad.churchId,
     intentType: "availability_request",
+    channel: "sms",
     sourceType: "team_intake_recipient",
     sourceId: "former_recipient",
     recipientId: "former_recipient",

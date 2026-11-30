@@ -1,6 +1,6 @@
 # Feature Contract: Availability form text messages
 
-**Schedule email boundary:** Phase 5A adds opt-in automatic email after manual schedule publication through the existing scheduling automation processor and email intent lifecycle. It does not enable automatic SMS, change consent or STOP handling, or replace the manual schedule SMS workflow. See [Team Scheduling](team-scheduling.md#phase-5a-published-schedule-email).
+**Schedule email boundary:** Phase 5A adds opt-in automatic email after manual schedule publication through the existing scheduling automation processor and shared durable manual/automatic email claims. Reachable schedule guests remain supported by manual email; automatic guest email stays excluded. This email work does not enable automatic SMS, change consent or STOP handling, or replace the manual schedule SMS workflow. See [Team Scheduling](team-scheduling.md#phase-5a-published-schedule-email) and the [Phase 5A verification report](../testing/phase5a-published-notifications.md).
 
 **Contract status:** Confirmed product intent
 
