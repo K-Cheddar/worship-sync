@@ -1,0 +1,223 @@
+# P0: CouchDB tenant isolation and credential cutover
+
+**Status:** Deployment plan; not applied to production.
+**Severity:** P0 production security vulnerability, confirmed by the current request.
+**Authorization:** Current user request. No production configuration, credential, database, or client changes have been made.
+
+## Confirmed finding
+
+An already-issued CouchDB `AuthSession` cookie used by WorshipSync clients can be replayed to read any church database in production. This is confirmed production behavior. The cookie is therefore a cross-tenant bearer credential; database-name checks in WorshipSync do not constrain a request made directly to CouchDB.
+
+The repository's current paths explain how it is issued and why the existing guard is insufficient:
+
+- `server.js` `/api/getDbSession` signs in to `/_session` with the server-wide `COUCHDB_USER` and `COUCHDB_PASSWORD`, then copies CouchDB's cookie to `.worshipsync.net`.
+- Content and Bible replication in `client/src/context/controllerInfo.tsx`, and board replication in `client/src/boards/BoardSyncContext.tsx`, connect directly to `VITE_COUCHDB_HOST`. They do not pass through `/db`.
+- The `worship-sync-boards` remote database is shared. The client selector on its `database` field controls replicated documents only; it is not an access rule.
+- `server/couchContentDatabase.js` creates a church content database but does not set its `_security` object or install a write validator.
+- `/db` forwards arbitrary methods and request bodies with the same server credential after checking only a database path. If that identity has administrative privileges, that check does not prevent database deletion, `_security` changes, or design document operations.
+- `COUCHDB_USER` and `COUCHDB_PASSWORD` are also used by server-side database operations. They cannot be rotated or downgraded safely until those callers have been inventoried and moved to distinct server-only credentials or tenant-scoped identities.
+- `/api/getDbSession` currently expires every cookie name received from the browser across several WorshipSync domains. That can clear unrelated app cookies. Cookie cleanup must target only the CouchDB `AuthSession` cookie.
+
+The confirmed cookie's reach proves broad production read access across church databases. It does **not**, by itself, prove that this CouchDB identity is a cluster administrator or can change `_security`; verify those privileges using the controlled tests below. For containment, treat the legacy identity as privileged until that check is complete.
+
+## Required security model
+
+Keep CouchDB, PouchDB, and direct client-to-CouchDB replication. CouchDB must authorize every database request independently of the database name the client asks for.
+
+1. WorshipSync authenticates the user and resolves the active church, account, and current permissions from the server-side session. The client cannot choose its CouchDB `sub`, tenant role, write roles, or target database.
+2. The server signs a short-lived CouchDB JWT with an asymmetric key. The private key stays in the server secret store; CouchDB nodes receive only the matching public key. A token has `sub`, `iss`, `aud`, `iat`, `exp`, `jti`, and the CouchDB roles claim `"_couchdb.roles"`.
+3. A token contains roles for one currently authorized church only. Use a tenant membership role derived server-side from the canonical content database key, for example `ws:tenant:<sha256(canonical-db-name)>:member`. Never include CouchDB's `_admin` role or any database-admin role in a client token.
+4. Each church content database has an explicit `_security` object whose `members.roles` contains only that tenant's membership role. Keep `admins.names` and `admins.roles` empty for clients. CouchDB database members can read all documents and write regular documents, so install and test a server-owned `validate_doc_update` design document before granting the tenant membership role. That validator checks capability roles for each document type and rejects unauthorized create, update, and delete operations. The exact mapping must be derived from WorshipSync's existing Full/Music/View and workstation permissions; default to no write role when permission is unclear.
+5. Existing church database names remain unchanged. This allows current PouchDB local stores, revisions, and checkpoints to survive the transport and `_security` change. New database provisioning must create the database, set restrictive security, install the validator, and only then issue a tenant token. Failure at any step fails closed.
+6. Removed or suspended memberships stop token issuance immediately. Set the normal access revocation window to the maximum token lifetime (recommended five minutes plus documented clock tolerance). For an urgent revocation, remove the affected authorization path or rotate the signing key and remove the previous `kid` from every CouchDB node. Test expiry and urgent revocation against the deployed CouchDB version.
+7. A read-only WorshipSync role cannot be enforced by `_security.members` alone. The document validator must reject writes from a token with only the membership role. If a document permission cannot be faithfully represented in the validator, keep that write on an authenticated server API instead of granting broad direct-write access.
+
+CouchDB 3.1 introduced built-in JWT authentication. The deployment must first confirm the actual production version and test it. Use an asymmetric key where supported: CouchDB documents RSA and EC public keys in `[jwt_keys]`, requires an algorithm on each configured key, requires `sub`, and defaults the roles claim to `_couchdb.roles`. Require and test short token expiry. Include `iss` and `aud` for token clarity, but do not treat those claims as tenant controls; the trusted signing key and server-side role issuance are the authorization boundary. See the official [JWT authentication docs](https://docs.couchdb.org/en/stable/api/server/authn.html), [database security API](https://docs.couchdb.org/en/stable/api/database/security.html), [authentication config](https://docs.couchdb.org/en/stable/config/auth.html), and [document update validation docs](https://docs.couchdb.org/en/stable/ddocs/ddocs.html#validate-document-update-functions).
+
+Suggested CouchDB configuration after compatibility testing (apply consistently to every cluster node):
+
+```ini
+[chttpd]
+require_valid_user = true
+; Keep Basic only for separately rotated server administration if operationally required.
+; Remove cookie before revoking the legacy AuthSession population.
+authentication_handlers = jwt, default
+
+[couchdb]
+default_security = admin_only
+
+[jwt_auth]
+required_claims = exp,iat
+
+[jwt_keys]
+; Public key only. Private key is held by the WorshipSync server.
+rsa:worshipsync-2026-01 = -----BEGIN PUBLIC KEY-----\n<public-key-lines>\n-----END PUBLIC KEY-----\n
+; Default roles claim: JWT payload key is the literal "_couchdb.roles".
+```
+
+Confirm the syntax and accepted algorithms against the deployed CouchDB version and hosting provider before applying it. Do not place private signing material in CouchDB, client bundles, Electron packages, mobile assets, logs, or this repository.
+
+## Immediate containment plan
+
+The cookie is stateless and reusable. CouchDB's documented secret rotation keeps the previous secret cached for the configured auth timeout; rotating only that secret is not immediate revocation. The containment control is to stop accepting cookie authentication and remove or downgrade the old identity. Expect old clients to lose remote replication until upgraded; retain their local databases and pending changes.
+
+### Containment sequence (review before production execution)
+
+1. **Record evidence privately.** Preserve the confirmed test, affected CouchDB version, relevant access logs, and a list of databases/accounts involved. Do not paste tokens or passwords into tickets, chat, shell history, or test output. Have the incident owner review access logs for cross-database reads and writes.
+2. **Inventory the live auth topology read-only.** Record CouchDB version, all cluster nodes, effective `authentication_handlers`, `require_valid_user`, `default_security`, cookie timeout/secret rotation behavior, old user roles, and `_security` for every church DB, Bible DB, and board DB. Do not print secret values. Verify anonymous requests. A database with empty `members` lists may permit regular document reads/writes depending on CouchDB defaults; do not infer safety from an unset `_security` response.
+3. **Prepare the app-side break-glass release.** Disable `/api/getDbSession` cookie issuance and the privileged `/db` bridge. Ensure those paths return a generic 410/503 without forwarding a CouchDB request or leaking upstream error bodies. Remove the broad cookie-clearing loop; expire only `AuthSession` at the exact CouchDB cookie domain/path previously used. This endpoint change must not clear Firebase/WorshipSync cookies.
+4. **At the CouchDB edge, stop cookie auth.** Remove `cookie` from `chttpd/authentication_handlers` on every node. If the JWT public key is already configured, retain `jwt, default`; otherwise temporarily retain only `default` until Stage 1 configures JWT. This makes old AuthSession cookies anonymous/unauthenticated while allowing the server's separately rotated Basic credential during the short transition. Do not re-add `cookie` to restore old clients. Test all nodes, not just the load balancer's current target.
+5. **Invalidate legacy Basic credentials.** Rotate or remove the old shared CouchDB login and remove its broad roles/privileges. Update the server's secret atomically so existing server-side CouchDB functions do not fail halfway through the change. If it is a CouchDB cluster admin, change the admin credential through the CouchDB admin configuration mechanism; changing a `_users` document or database `_security` does not demote the reserved `_admin` role. Do not leave the old password accepted as an alternate handler path. The replacement secret may remain server-only for a short migration interval, but the request-serving app must be moved to tenant-scoped runtime identities before that identity is downgraded or retired.
+6. **Require authentication and explicit database ACLs.** Set `require_valid_user=true` and `default_security=admin_only`. Keep client access disabled for any DB until its explicit `_security`, validator, and tenant token have passed staging acceptance. A CouchDB 3 default is not a substitute for explicitly securing existing databases.
+7. **Verify containment without writes.** From a controlled host, use the captured old AuthSession cookie and old shared username/password for GET-only checks against two known church databases. The cookie must resolve to anonymous or be rejected and must not expose `_all_docs`, documents, attachments, or `_changes`; the old password must fail authentication. Test anonymous access separately. Never perform a production PUT/DELETE test.
+8. **Monitor sync failures and service operation.** Expect pre-migration web/Electron clients to show a CouchDB auth/connection failure. Do not delete or recreate local databases. Operators should use the already cached service content and local changes; prioritize deploying the compatible client release before the next service where practical. Keep server-backed APIs working with their new server-only identities.
+
+Where an active service is in progress, confirm the active controller/output is already operating from locally available content before the auth cutover and keep that session open while cutover proceeds. Schedule the client upgrade between services when practical, but do not keep reusable broad cookies accepted as a standing workaround. If an operator's current service cannot run from available local state, treat that as an explicit incident trade-off and keep the content backup/recovery path ready.
+
+If a rollback is needed, roll back application code only. Do **not** restore the shared cookie handler, old shared password, broad database membership, or unrestricted `/db` bridge. Restore the new scoped authorization path or leave remote sync paused while local data remains available.
+
+## Staged migration plan
+
+### Stage 0 — Read-only production inventory
+
+Run with a dedicated CouchDB admin account from an approved secure host. Store results in the incident record with credentials and cookie values redacted.
+
+- Record CouchDB version and node membership. JWT auth requires CouchDB 3.1 or newer; test the exact deployed patch version.
+- For every `worship-sync-*` DB and system/shared DB, save the database name, `_security`, design document IDs and revisions, document count, update sequence, attachment count/size, and current replication activity.
+- Resolve each Firestore church's canonical `contentDatabaseKey` using `toWorshipSyncContentDbName`; report missing keys and duplicate database names for manual resolution.
+- Check `_security` for empty membership arrays, broad CouchDB identities, `_admin`, and shared roles. Confirm that anonymous reads/writes fail on each exposed DB.
+- Inventory all server `COUCHDB_USER` and `COUCHDB_PASSWORD` call sites. Current code includes database provisioning, `/db`, `/api/getDbSession`, board helpers, and content metadata/audio-size reads. Do not rotate the environment variables until all server-only callers have a replacement.
+- Identify active web/PWA versions and deployed Electron versions. Record local PouchDB database names and board Sync checkpoint behavior. No production changes in this stage.
+
+### Stage 1 — Build and validate in isolated CouchDB
+
+Use a disposable CouchDB instance matching production version/configuration. Install test databases for churches A and B, a Bible database, and two church board databases. Seed synthetic documents, attachments, tombstones, and design docs only.
+
+- Configure asymmetric JWT verification on every node and test valid, missing, malformed, wrong-key, expired, and future-issued tokens. Require short `exp`; fail the release if CouchDB accepts an expired token. Verify the issuer constructs `iss`, `aud`, `sub`, and `_couchdb.roles` exclusively from server-side state; a self-signed token with unexpected roles must be rejected at issuance or fail tenant ACL checks.
+- Implement an issuer behind the existing WorshipSync session validation. It derives one database and permission set from current server bootstrap/membership state; ignores/rejects client-supplied database, church, role, and permission values; returns `{ database, token, expiresAt }` with `Cache-Control: no-store`; never logs the token.
+- Use PouchDB's per-remote `fetch` option to attach `Authorization: Bearer <JWT>` to CouchDB requests, refresh once on 401, deduplicate concurrent refreshes, cancel old replication before church/account switch or sign-out, and keep credentials in memory unless the existing secure native storage abstraction is necessary. Configure CouchDB CORS to allow the `Authorization` header from the exact web, PWA, Electron, and native app origins that need replication; CORS is transport policy, not authorization.
+- Preserve content local DB names, documents, revisions, and checkpoints. On auth failure, stop remote work but leave local databases and pending writes intact.
+- Add explicit tenant security and document validators. The validator must protect every existing document type/operation actually writable by the relevant Full/Music/workstation sessions. Deny unknown document types by default or route writes through a server API. Test validation of deletes, bulk docs, attachments, updates to existing docs, and tombstones.
+- Confirm regular client credentials cannot PUT/DELETE databases, write `_security`, create/update/delete design docs, access `/_all_dbs`, or access another tenant database.
+
+### Stage 2 — Server credential separation and legacy path retirement
+
+- Keep cluster-admin credentials out of the request-serving environment. Use a restricted deployment/provisioning credential for create DB, update `_security`, and install server-owned design docs; run that credential only in a controlled migration/provisioning job.
+- Move request-serving server operations off the shared user. Where a server API must read/write CouchDB, derive the tenant from the validated server session and use a server-only tenant-scoped credential or private server-side JWT with the minimum required roles. Never return it to a client.
+- Inventory and convert the current helper call sites before rotating/removing `COUCHDB_USER`/`COUCHDB_PASSWORD`. Broad app-server credentials are not a permanent substitute for client credentials.
+- Retire `/api/getDbSession` after the JWT client release is available, and permanently remove `/db` pass-through. A database path allowlist is not an authorization substitute for CouchDB ACLs.
+- Ensure new content DB provisioning installs explicit `_security` and validator before any token can be issued. Existing DB provisioning failures must fail closed instead of returning a successful session.
+
+### Stage 3 — Content database canary and backfill
+
+Existing church content database names do not change. This stage changes CouchDB ACLs and validators only; it does not copy song, outline, or media documents.
+
+1. Take and restore-test a provider-native backup/snapshot of the canary DB. Record `_security`, design docs, document counts, update sequence, and active replication status.
+2. Revoke the old broad cookie/identity as in containment. This is a precondition: a CouchDB server admin bypasses per-database member restrictions.
+3. On the canary DB, first set restrictive admin-only `_security`; then install/update the validator with the provisioner; then set the tenant membership role. This order prevents a window where tenant members can write before the validator exists.
+4. Issue a canary user's JWT and verify positive access only to that church, plus permission-appropriate writes. Verify no other tenant is accessible. Confirm all active PouchDB replication requests and attachments still work.
+5. Roll through church DBs in bounded batches. Report every missing/invalid database key and stop for manual resolution; never guess a tenant mapping. Keep per-database before/after audit records and a recoverable backup.
+6. Provision future churches with the exact same create → admin-only security → validator → tenant membership order. Never expose a newly created database before security setup completes.
+
+### Stage 4 — Shared discussion-board migration
+
+The current `worship-sync-boards` database contains multiple churches' aliases, boards, and posts; `selector: { database }` is only a replication filter. Do not issue any JWT with access to that shared database.
+
+Recommended target: one CouchDB board database per church, e.g. `worship-sync-boards-<canonical-key>`, with a tenant role and read-only client replication. Keep public attendee submissions, moderation, resets, alias changes, and board writes on the existing authenticated server API; the API resolves the alias to a church server-side and checks the existing author/moderator rules before writing. If a client-side board write is later required, protect it with a board-specific validator and a role tested against the author/moderator contract.
+
+Migration sequence:
+
+1. Back up `worship-sync-boards` and build an inventory of every alias, its `database`, current/history board IDs, post IDs, attachments, tombstones, duplicate IDs, and orphan documents. Resolve malformed/missing ownership before copying.
+2. Create and lock each target DB, install its validator, then assign its tenant membership role. Do not create an empty-members security object: CouchDB interprets empty membership lists as open to regular document reads/writes in applicable configurations.
+3. Copy each church's docs with CouchDB/PouchDB replication filtered on the canonical `database` value, preserving document IDs, revision history, attachments, and tombstones. Do not JSON export/import the winning revision only. Verify every expected ID/revision and attachment digest.
+4. Keep alias IDs, board IDs, post IDs, public URLs, and moderation state stable. Preserve global alias uniqueness through a small server-only alias index or prove that server lookup stays unambiguous; do not expose that index as a shared client replica.
+5. Update server board APIs to select target DB from the server-validated alias owner. Update `BoardSyncContext` to replicate only the selected church DB. Keep the existing local DB name `worship-sync-boards-${database}` and do not destroy it; its remote checkpoint will be new, so expect a full initial pull from the tenant DB.
+6. Freeze writes to the source for the short final delta/cutover, replicate and verify the delta, switch server/client routing, then keep the source DB admin-only and read-only for the agreed recovery window. Do not delete it until the backup, count/revision comparison, and product-owner retention decision are complete.
+7. Keep public write workflows working through the API during cutover. Test alias collisions, anonymous/attendee submission, own-post edit/delete, moderation, soft/hard reset, attachments, event streams, and offline controller display.
+
+If the existing global alias registry cannot be separated without changing public URL behavior, stop before that dependent migration and agree the index contract. Do not fall back to shared client credentials or selectors.
+
+### Stage 5 — Bible database
+
+First verify that `worship-sync-bibles` contains only common Bible text and no church/user data. Keep it shared and read-only: explicit `members.roles: ["ws:bible:reader"]`, no anonymous access, and a server-owned validator rejecting all client writes. Issue the Bible role only to sessions that need Bible replication. Keep Bible content out of the tenant content write role. Do not require native devices to replicate the Bible DB when active native features do not use it.
+
+### Stage 6 — Client rollout, recovery, and retirement
+
+- **Web/PWA:** deploy the compatible client code before broad user communication; use the existing minimum-version mechanism to require a reload/update once the new credential transport is ready. Verify service-worker update behavior and a clean refresh on current browsers.
+- **Electron:** publish signed installers through the established release channel, announce a deadline, and verify actual packaged release versions. Old clients will not gain safe access merely because their app session remains signed in. After P0 cookie revocation, old Electron apps may keep presenting already-cached local content but remote sync waits for the updated app.
+- **Unsynchronized work:** do not clear IndexedDB, Electron PouchDB stores, native SQLite stores, or replication metadata during auth failure. Do not create a differently named content local DB. A new JWT to the existing content remote URL preserves the established content checkpoint. Keep local edits and retry synchronization after upgrade; test a queued local write across token expiry, app restart, and re-auth before rollout.
+- **Church/account switching:** cancel live and one-shot replications, close remote handles, discard the old in-memory token, resolve the new membership on the server, then create the new remote handle. Never reuse an old token for a newly selected church.
+- **Rollback:** roll back client/server code only if required. Leave CouchDB configured for JWT, keep tenant `_security` and validators, keep old cookie auth disabled, and keep the old account revoked/downgraded. Never reopen the cross-tenant cookie as a service-continuity measure.
+- **Retirement:** after web/Electron adoption and offline-client recovery are measured, delete the legacy environment variables, old user/password, old cookie handler, `/api/getDbSession` and `/db` code, and the shared board replication path. Retain only an admin-only backup of the old shared board DB until its approved retention date.
+
+## Authorization acceptance tests
+
+Run write/admin tests only against disposable staging databases. The production post-cutover checks below are GET-only. The full authorization run must use CouchDB itself; mocked HTTP responses or server endpoint unit tests do not prove CouchDB enforcement.
+
+After the read-only inspection confirms both tenant DB names and the scoped JWT issuer is deployed, run `node scripts/security/check-couchdb-tenant-isolation.mjs` from an approved host. Supply these values through the approved secret store or the current shell environment; the script performs GET requests only and never prints the credentials:
+
+```text
+COUCHDB_BASE_URL=https://<couchdb-origin>
+TENANT_A_DB=<church-A-content-db>
+TENANT_B_DB=<church-B-content-db>
+OLD_AUTHSESSION=<captured-old-cookie-value>
+OLD_COUCHDB_USERNAME=<old-shared-user>
+OLD_COUCHDB_PASSWORD=<old-shared-password>
+TENANT_A_JWT=<new-church-A-test-token>
+TENANT_A_ROLE=<exact-church-A-membership-role>
+TENANT_A_ALLOWED_ROLES=<comma-separated-allow-list-for-A>
+TENANT_B_JWT=<new-church-B-test-token>
+TENANT_B_ROLE=<exact-church-B-membership-role>
+TENANT_B_ALLOWED_ROLES=<comma-separated-allow-list-for-B>
+```
+
+The script checks that anonymous requests, the captured old cookie, and the old shared Basic credential cannot read either DB; that new JWTs contain only the explicitly allow-listed tenant roles and no admin role; and that each new JWT can read only its own church DB. Run the identical credential tests in production only after the approved cutover, with GET-only probes. Run the remaining admin/write/validator cases in staging, never against production.
+
+| Credential/action | Expected result |
+| --- | --- |
+| No credentials → church A `_all_docs`, document, attachment, `_changes` | Rejected (401/403); no data body |
+| Old captured `AuthSession` cookie → `GET /_session` | Rejected or anonymous `userCtx.name` with no privileged roles; never the old shared identity or `_admin` |
+| Old captured cookie → church A and B `_all_docs` / known document / attachment / `_changes` | Rejected; no tenant content disclosed |
+| Old shared username/password → `POST /_session` or Basic `GET /_session` | Authentication fails; no new cookie |
+| Valid church A JWT → church A `_session` and `_all_docs` | Allowed; `userCtx` has only the expected A subject/roles |
+| Valid church A JWT → church B DB and known document | Rejected |
+| Valid church B JWT → church A DB | Rejected |
+| Client changes database/church/roles in credential request | Server ignores/rejects; issued token stays bound to server-resolved current church and permissions |
+| Tenant JWT → `PUT /church-A/_security`, `PUT/DELETE /church-A`, `_all_dbs`, design doc PUT/DELETE, admin endpoints | Rejected |
+| Read-only token → regular PUT, `_bulk_docs`, DELETE/tombstone, attachment update | Rejected by actual installed validator |
+| Authorized writer token → allowed content writes | Allowed only for the verified document types/capabilities; denied for other types |
+| Expired token; wrong signature/kid; missing required claim | Rejected by CouchDB |
+| Membership removed/suspended → new token request | Rejected; an already-issued token expires within the documented maximum TTL; urgent key-removal test denies old token |
+| Browser Pouch replication with JWT | `_changes`, `_revs_diff`, `_bulk_get`, `_bulk_docs` where permitted, attachments, long-poll, checkpoints, cancellation, refresh, offline reconnect all behave correctly |
+| Tenant A board client → tenant B board DB; A board token → legacy shared board DB | Rejected; A token can read only A board DB; attendee writes still go through permission-checked server API |
+| Bible read token → Bible DB / church DB / Bible write | Bible read allowed; church DB and all Bible writes rejected |
+
+For staging, save the old broad cookie and old credential only in the test secret store before the cutover, then assert the **same values** fail after cookie auth and the old identity are revoked. Do not write destructive payloads to production. After production cutover, an authorized operator can perform only these read-only checks using the captured old cookie/password against two known church DBs and verify expected 401/403 or anonymous identity. Do not print token or password values in CI logs.
+
+## Read-only production checks and authorized change checklist
+
+Before any production change, the operator must approve a specific change window, CouchDB nodes/version, backup recovery point, rollback owner, and expected client impact. The deployment artifact should contain a reviewed per-node config diff, per-database `_security`/validator plan, credential rotation order, client release versions, monitoring thresholds, and test output from staging.
+
+Read-only inspection targets (use an authorized admin credential supplied interactively, redact response secrets):
+
+```text
+GET /_membership
+GET /_session
+GET /_all_dbs
+GET /<each church db>/_security
+GET /<each church db>/_design_docs
+GET /<each church db>/_info
+GET /<shared board db>/_security
+GET /<Bible db>/_security
+```
+
+Never put passwords/cookies in shell arguments committed to a script. Use an approved secret store or an interactive credential helper. Record only HTTP status, redacted `userCtx`, role names, DB names, validator revision, counts, and result pass/fail.
+
+### Go/no-go gates
+
+- **No-go:** actual CouchDB version/config is unknown; an old token remains accepted; anonymous access succeeds; the legacy identity can still authenticate; a client token carries `_admin`; a tenant token can access another tenant; a read-only write succeeds; a design/security operation succeeds; validator coverage is unknown for a permitted document type; new DB setup can issue a token before ACL setup; backup restore has not been verified; or the pending-change/restart scenario fails.
+- **Go:** all staging tests pass on a production-matched CouchDB; canary ACL/validator tests pass; the same former broad cookie and password fail; new tokens work only for their current tenant; content PouchDB replication resumes without local DB reset; board tenant copies and route cutover reconcile; web and Electron versions are measured; rollback keeps the broad identity disabled.
+
+## Current implementation status and follow-up
+
+This document prepares the containment and migration sequence requested. The application code still issues the shared CouchDB AuthSession cookie, the direct CouchDB clients still rely on cookies, content provisioning still omits `_security` and validators, and shared board replication still uses a selector. Therefore this repository is not yet tenant-isolated and this plan is not a remediation by itself. The code, isolated CouchDB integration tests, deployment artifacts, and client release still need implementation and staging verification before declaring the vulnerability eliminated.
