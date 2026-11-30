@@ -30,7 +30,7 @@ The [Local video input thumbnails contract](local-video-input-thumbnails.md) rec
 
 The [Unavailable local-source previews contract](unavailable-local-source-previews.md) records operator-facing status for local media and capture sources that cannot preview on this device, while preserving cloud fallback and audience-output behavior confirmed November 18, 2026.
 
-The [Scheduling Cycles contract](scheduling-cycles.md) records the scheduling-cycle foundation, separate church automation/form/email controls, configurable response deadline, processor recovery, initial automatic email delivery and the still-disabled production boundary confirmed November 24, 2026. The [Availability form SMS contract](team-availability-sms.md) also documents automatic email while preserving manual SMS behavior.
+The [Scheduling Cycles contract](scheduling-cycles.md) records the scheduling-cycle foundation, separate church automation/form/email controls, configurable response deadline, processor recovery, initial automatic email delivery, Phase 5A's opt-in email after manual publication, and the still-disabled production boundary. The [Team Scheduling](team-scheduling.md#phase-5a-published-schedule-email), [Unified volunteer My Schedule](volunteer-my-schedule.md), and [Availability form SMS](team-availability-sms.md) contracts cross-reference assignment email, accountless responses, and unchanged SMS safeguards.
 
 ## Feature inventory
 

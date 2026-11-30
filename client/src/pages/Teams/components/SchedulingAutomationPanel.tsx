@@ -13,6 +13,7 @@ import {
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
   setAutomaticDraftPreparation,
+  setAutomaticPublishedScheduleNotifications,
   authorizeSchedulingDraftPreparation,
   authorizeSchedulingEmailCatchUp,
   type SchedulingAutomationResponse,
@@ -25,6 +26,7 @@ import type {
 
 type OverrideMode = "inherit" | "customize" | "disabled";
 type DraftPreparationMode = "inherit" | "disabled";
+type PublishedNotificationsMode = "inherit" | "disabled";
 type SettingsScope = "church" | "team";
 type PlannedCycle = {
   cycle: SchedulingCycleRecord;
@@ -301,6 +303,7 @@ export const SchedulingAutomationPanel = ({
   const [defaultsDraft, setDefaultsDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [overrideMode, setOverrideMode] = useState<OverrideMode>("inherit");
   const [draftPreparationMode, setDraftPreparationMode] = useState<DraftPreparationMode>("inherit");
+  const [publishedNotificationsMode, setPublishedNotificationsMode] = useState<PublishedNotificationsMode>("inherit");
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -309,6 +312,7 @@ export const SchedulingAutomationPanel = ({
   const [activationSaving, setActivationSaving] = useState(false);
   const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
   const [draftPreparationSaving, setDraftPreparationSaving] = useState(false);
+  const [publishedNotificationsSaving, setPublishedNotificationsSaving] = useState(false);
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -337,6 +341,7 @@ export const SchedulingAutomationPanel = ({
       const mode = result.override?.mode || "inherit";
       setOverrideMode(mode);
       setDraftPreparationMode(result.override?.automaticDraftPreparationMode || "inherit");
+      setPublishedNotificationsMode(result.override?.automaticPublishedScheduleNotificationsMode || "inherit");
       setOverrideDraft(cloneSettings(result.override?.settings || result.defaults.settings!));
     } catch (error) {
       if (requestId === settingsRequestRef.current && ownerKeyRef.current === requestedOwner) {
@@ -354,6 +359,7 @@ export const SchedulingAutomationPanel = ({
     setOverrideDraft(null);
     setOverrideMode("inherit");
     setDraftPreparationMode("inherit");
+    setPublishedNotificationsMode("inherit");
     setSnapshot(null);
     setSavedActions([]);
     setPreview(null);
@@ -408,10 +414,12 @@ export const SchedulingAutomationPanel = ({
       JSON.stringify(defaultsDraft) !== JSON.stringify(currentData.defaults.settings);
     const originalMode = currentData.override?.mode || "inherit";
     const originalDraftPreparationMode = currentData.override?.automaticDraftPreparationMode || "inherit";
-    const overrideDirty = overrideMode !== originalMode || draftPreparationMode !== originalDraftPreparationMode || (overrideMode === "customize" &&
+    const originalPublishedNotificationsMode = currentData.override?.automaticPublishedScheduleNotificationsMode || "inherit";
+    const overrideDirty = overrideMode !== originalMode || draftPreparationMode !== originalDraftPreparationMode ||
+      publishedNotificationsMode !== originalPublishedNotificationsMode || (overrideMode === "customize" &&
       JSON.stringify(overrideDraft) !== JSON.stringify(currentData.override?.settings));
     return Boolean((scope === "church" && defaultsDirty) || (scope === "team" && overrideDirty));
-  }, [canManageDefaults, currentData, defaultsDraft, draftPreparationMode, overrideDraft, overrideMode, scope]);
+  }, [canManageDefaults, currentData, defaultsDraft, draftPreparationMode, overrideDraft, overrideMode, publishedNotificationsMode, scope]);
 
   useEffect(() => {
     if (!isOpen || !currentData || !effectiveForDraft) return undefined;
@@ -516,6 +524,7 @@ export const SchedulingAutomationPanel = ({
           mode: overrideMode,
           settings: overrideMode === "customize" ? overrideDraft : null,
           automaticDraftPreparationMode: draftPreparationMode,
+          automaticPublishedScheduleNotificationsMode: publishedNotificationsMode,
           revision: currentData.override?.revision || 0,
         });
       }
@@ -652,6 +661,35 @@ export const SchedulingAutomationPanel = ({
     }
   };
 
+  const changePublishedScheduleNotifications = async () => {
+    if (!currentData || !canManageDefaults) return;
+    const enabled = currentData.defaults.automaticPublishedScheduleNotificationsEnabled !== true;
+    if (enabled && !window.confirm(
+      "Email eligible volunteers when a leader publishes a schedule? This applies to schedules published from now on. It does not send SMS or catch up schedules that are already published.",
+    )) return;
+    const requestedOwner = ownerKey;
+    setPublishedNotificationsSaving(true);
+    setSaveError("");
+    try {
+      const result = await setAutomaticPublishedScheduleNotifications(churchId, {
+        enabled,
+        revision: currentData.defaults.revision,
+        confirmed: enabled,
+      });
+      if (ownerKeyRef.current === requestedOwner) {
+        setData((previous) => previous && dataOwnerKey === requestedOwner
+          ? { ...previous, defaults: result.defaults }
+          : previous);
+      }
+    } catch (error) {
+      if (ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not update published schedule email notifications.");
+      }
+    } finally {
+      setPublishedNotificationsSaving(false);
+    }
+  };
+
   const isInherit = overrideMode === "inherit";
   const isTeamSettingsEditable = scope === "team" && overrideMode === "customize" && canManageTeam;
   const canEditCurrentSettings = scope === "church" ? canManageDefaults : isTeamSettingsEditable;
@@ -732,6 +770,19 @@ export const SchedulingAutomationPanel = ({
                   />
                 </div>
               ) : null}
+              {scope === "team" && canManageTeam ? (
+                <div className="w-full sm:max-w-sm">
+                  <Select
+                    label="Published schedule email notifications"
+                    value={publishedNotificationsMode}
+                    onChange={(value) => setPublishedNotificationsMode(value as PublishedNotificationsMode)}
+                    options={[
+                      { label: "Inherit church setting", value: "inherit" },
+                      { label: "Disable for this team", value: "disabled" },
+                    ]}
+                  />
+                </div>
+              ) : null}
             </div>
 
             {scope === "church" && canManageDefaults ? (
@@ -774,6 +825,33 @@ export const SchedulingAutomationPanel = ({
                     onClick={() => void changeDraftPreparation()} isLoading={draftPreparationSaving}
                     disabled={saving || activationSaving || draftPreparationSaving || !currentData.defaults.availabilityAutomationEnabled}>
                     {currentData.defaults.automaticDraftPreparationEnabled ? "Disable draft preparation" : "Enable draft preparation"}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {scope === "church" && canManageDefaults ? (
+              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h3 className="font-semibold text-gray-100">Published schedule email notifications</h3>
+                    <p className="mt-1 text-sm text-gray-300">
+                      {currentData.defaults.automaticPublishedScheduleNotificationsEnabled
+                        ? "Enabled for new publications. Each eligible volunteer receives one email with their own assignments and response links."
+                        : "Disabled. Publishing a schedule will not send automatic email."}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-400">Requires church automation and automatic email delivery. Existing published schedules are not sent later. Automatic SMS stays disabled.</p>
+                  </div>
+                  <Button
+                    variant={currentData.defaults.automaticPublishedScheduleNotificationsEnabled ? "tertiary" : "primary"}
+                    onClick={() => void changePublishedScheduleNotifications()}
+                    isLoading={publishedNotificationsSaving}
+                    disabled={saving || publishedNotificationsSaving ||
+                      (!currentData.defaults.automaticPublishedScheduleNotificationsEnabled &&
+                        (!currentData.defaults.availabilityAutomationEnabled || !currentData.defaults.availabilityEmailDeliveryEnabled))}
+                  >
+                    {currentData.defaults.automaticPublishedScheduleNotificationsEnabled
+                      ? "Disable notifications" : "Enable notifications"}
                   </Button>
                 </div>
               </div>

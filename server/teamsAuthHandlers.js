@@ -1,5 +1,6 @@
 import { normalizeServicePlanSourceImport, normalizePlanningCenterPdfMatchKey, normalizeServicePlanImportSourceState } from "../shared/servicePlanImportMetadata.ts";
 import crypto from "node:crypto";
+import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail } from "./publishedScheduleManualDeliveryFence.js";
 import { createVolunteerMutations } from "./volunteerMutations.js";
 import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "./volunteerPersonalAccess.js";
 import { createVolunteerPortalHandlers } from "./volunteerPortalHandlers.js";
@@ -67,6 +68,10 @@ import { hasUnavailableAvailabilityAnswer } from "../client/src/pages/Teams/sche
 import { createSchedulingDraftPreparationOperation, draftPreparationOverlapQuery, MAX_PREPARATION_SCHEDULES,
   schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
 import { createSchedulingDraftReadyNotificationOperation } from "./schedulingDraftReadyNotification.js";
+import {
+  createSchedulingPublishedScheduleNotificationOperation,
+  publishedScheduleAssignmentSnapshotHash,
+} from "./schedulingPublishedScheduleNotification.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
   ASSIGNMENT_TOKEN_TTL_MS,
@@ -508,11 +513,11 @@ export const createTeamsAuthHandlers = ({
    * not POST, so the write stays with the reader. (Share links are path-based
    * for Open Graph previews; GET on this URL must never mutate schedule state.)
    */
-  const buildAssignmentResponseUrl = (payload, response = "") => {
+  const buildAssignmentResponseUrl = (payload, response = "", expiresAtMs = Date.now() + ASSIGNMENT_TOKEN_TTL_MS) => {
     const token = createAssignmentResponseToken(
       assignmentResponseTokenSecret,
       payload,
-      Date.now() + ASSIGNMENT_TOKEN_TTL_MS,
+      expiresAtMs,
     );
     const query = response
       ? `?${new URLSearchParams({ respond: response }).toString()}`
@@ -675,6 +680,7 @@ export const createTeamsAuthHandlers = ({
     }
 
     let sentCount = 0;
+    let manualDeliveryReconciliationRequired = false;
     await Promise.all(
       [...byRecipient.entries()].map(async ([email, entries]) => {
         const ordered = [...entries].sort((a, b) =>
@@ -737,6 +743,7 @@ export const createTeamsAuthHandlers = ({
             ),
           );
         } catch (error) {
+          manualDeliveryReconciliationRequired = true;
           logAuthEvent("warn", "schedule.assigned.send-error", {
             scheduleId: schedule.scheduleId,
             errorMessage: error?.message || "send failed",
@@ -749,6 +756,7 @@ export const createTeamsAuthHandlers = ({
       notified: sentCount,
       alreadyNotified: candidates.length - toSend.length,
       unreachableMemberIds,
+      manualDeliveryReconciliationRequired,
     };
   };
 
@@ -14686,6 +14694,50 @@ export const createTeamsAuthHandlers = ({
       return current;
     };
 
+    const publishedNotificationActionId = hashValue(
+      `${churchId}|published_schedule_assignment_email|${scheduleId}`,
+    );
+    const buildPublishedNotificationAction = ({ schedule, defaults, override, church }) => {
+      const activationBoundaryAt = defaults?.automaticPublishedScheduleNotificationsActivatedAt || "";
+      const activationAt = Date.parse(activationBoundaryAt);
+      if (defaults?.availabilityAutomationEnabled !== true ||
+          defaults?.automaticPublishedScheduleNotificationsEnabled !== true ||
+          defaults?.availabilityEmailDeliveryEnabled !== true ||
+          !Number.isFinite(activationAt) || activationAt > Date.parse(updatedAt) ||
+          (override?.automaticPublishedScheduleNotificationsMode || "inherit") === "disabled") return null;
+      const dates = (schedule.occurrences || []).map((occurrence) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(String(occurrence?.serviceDate || ""))) return occurrence.serviceDate;
+        if (isValidPortableTimeZone(church?.serviceTimeZone) && occurrence?.startsAt) {
+          try { return calendarDateInTimeZone(occurrence.startsAt, church.serviceTimeZone); } catch { return ""; }
+        }
+        return "";
+      }).filter(Boolean).sort();
+      const periodId = (dates[0] || String(schedule.startDate || "")).slice(0, 7);
+      return {
+        actionId: publishedNotificationActionId,
+        churchId,
+        teamId: schedule.teamId,
+        scheduleId,
+        cycleId: "",
+        actionType: "published_schedule_assignment_notification",
+        periodId: /^\d{4}-(0[1-9]|1[0-2])$/.test(periodId) ? periodId : "",
+        dueAt: updatedAt,
+        nextAttemptAt: updatedAt,
+        enabled: true,
+        state: "pending",
+        attemptCount: 0,
+        assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(schedule, hashValue),
+        notificationActivationBoundaryAt: activationBoundaryAt,
+        availabilityAutomationActivationBoundaryAt: defaults.availabilityAutomationActivatedAt || "",
+        availabilityEmailActivationBoundaryAt: defaults.availabilityEmailDeliveryActivatedAt || "",
+        publicationTransitionAt: updatedAt,
+        publicationEventId: publicationId,
+        createdAt: updatedAt,
+        updatedAt,
+        result: { lifecycle: "awaiting_published_schedule_notification" },
+      };
+    };
+
     const db = requireFirestore();
     let result;
     if (db?.runTransaction) {
@@ -14709,6 +14761,24 @@ export const createTeamsAuthHandlers = ({
         if ((current.published !== false) === published) {
           return { schedule: current, changed: false };
         }
+        const notificationActionRef = db.collection(COLLECTIONS.teamSchedulingActions)
+          .doc(publishedNotificationActionId);
+        const notificationActionSnapshot = await transaction.get(notificationActionRef);
+        let notificationDefaults = null;
+        let notificationOverride = null;
+        let notificationChurch = null;
+        if (published) {
+          const [defaultsSnapshot, overrideSnapshot, churchSnapshot] = await Promise.all([
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+              .doc(schedulingSettingsIdFor({ churchId }))),
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+              .doc(schedulingSettingsIdFor({ churchId, teamId: current.teamId }))),
+            transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+          ]);
+          notificationDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
+          notificationOverride = overrideSnapshot.exists ? overrideSnapshot.data() : null;
+          notificationChurch = churchSnapshot.exists ? churchSnapshot.data() : null;
+        }
         const events = buildPublicationEvents(current);
         transaction.update(scheduleRef, update);
         events.forEach((event) => transaction.set(
@@ -14716,6 +14786,26 @@ export const createTeamsAuthHandlers = ({
           event,
           { merge: false },
         ));
+        if (published && !notificationActionSnapshot.exists) {
+          const notificationAction = buildPublishedNotificationAction({ schedule: current,
+            defaults: notificationDefaults, override: notificationOverride, church: notificationChurch });
+          if (notificationAction) transaction.create(notificationActionRef, notificationAction);
+        } else if (!published && notificationActionSnapshot.exists &&
+            ["pending", "retryable_failure", "claimed"].includes(notificationActionSnapshot.data().state)) {
+          transaction.set(notificationActionRef, {
+            state: "pending",
+            enabled: true,
+            cancelRequestedAt: updatedAt,
+            dueAt: updatedAt,
+            nextAttemptAt: updatedAt,
+            claimToken: null,
+            claimOwner: null,
+            claimedAt: null,
+            claimExpiresAt: null,
+            lastError: "The schedule was unpublished before initial email delivery.",
+            updatedAt,
+          }, { merge: true });
+        }
         return {
           schedule: { ...current, ...update },
           changed: true,
@@ -14737,6 +14827,24 @@ export const createTeamsAuthHandlers = ({
             }
             await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, update);
             const events = buildPublicationEvents(current);
+            const existingNotificationAction = await getDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId);
+            if (published && !existingNotificationAction) {
+              const [defaults, override, church] = await Promise.all([
+                getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
+                getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId, teamId: current.teamId })),
+                getDoc(COLLECTIONS.churches, churchId),
+              ]);
+              const notificationAction = buildPublishedNotificationAction({ schedule: current, defaults, override, church });
+              if (notificationAction) await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, notificationAction);
+            } else if (!published && existingNotificationAction &&
+                ["pending", "retryable_failure", "claimed"].includes(existingNotificationAction.state)) {
+              await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, {
+                state: "pending", enabled: true, cancelRequestedAt: updatedAt,
+                dueAt: updatedAt, nextAttemptAt: updatedAt, claimToken: null, claimOwner: null,
+                claimedAt: null, claimExpiresAt: null,
+                lastError: "The schedule was unpublished before initial email delivery.", updatedAt,
+              }, { merge: true });
+            }
             try {
               await Promise.all(events.map((event) =>
                 setDoc(COLLECTIONS.teamSchedulePublicationEvents, event.id, event),
@@ -15195,10 +15303,31 @@ export const createTeamsAuthHandlers = ({
     appBaseUrl: APP_BASE_URL,
   });
 
+  const automatedPublishedScheduleNotification = createSchedulingPublishedScheduleNotificationOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    appBaseUrl: APP_BASE_URL,
+  });
+
   return {
     createAutomatedAvailabilityRequest,
     prepareAutomatedDraftSchedule,
     deliverAutomatedDraftReadyNotification: (options = {}) => automatedDraftReadyNotification.deliver(options),
+    deliverAutomatedPublishedScheduleNotification: (options = {}) => automatedPublishedScheduleNotification.deliver(options),
     deliverAutomatedAvailabilityEmails,
     previewAutomatedAvailabilityEmails,
     ...createSchedulingCycleHandlers({
@@ -19543,10 +19672,12 @@ export const createTeamsAuthHandlers = ({
     /**
      * Tell people they are on this schedule.
      *
-     * Sending is a **deliberate act, separate from building**. An owner shuffles
-     * a grid for twenty minutes; if every assignment mailed on save, volunteers
-     * would get a stream of contradictory notices and stop reading them. Nothing
-     * leaves until someone presses send, and `sentAt` records that they did.
+     * Manual sending is a **deliberate act, separate from building**. An owner
+     * shuffles a grid for twenty minutes; if every assignment mailed on save,
+     * volunteers would get a stream of contradictory notices and stop reading
+     * them. A separate, explicit church opt-in can send once after manual
+     * publication. This operator action remains available and shares a durable
+     * action fence with automatic delivery.
      *
      * Idempotent by (recipient, event, schedule, occurrence) through the ledger,
      * so pressing send twice does not re-mail anyone. Adding one person later
@@ -19643,11 +19774,27 @@ export const createTeamsAuthHandlers = ({
           },
         );
 
-        const notified = await notifyScheduleAssignments({
-          churchId: req.params.churchId,
-          schedule,
-          slots,
+        const manualDeliveryClaim = await claimManualPublishedScheduleEmail({
+          db: requireFirestore?.(),
+          collections: COLLECTIONS,
+          actionId: hashValue(`${req.params.churchId}|published_schedule_assignment_email|${req.params.scheduleId}`),
+          actorUid: sessionActorUid(admin),
+          httpError,
         });
+        let notified;
+        try {
+          notified = await notifyScheduleAssignments({
+            churchId: req.params.churchId,
+            schedule,
+            slots,
+          });
+        } finally {
+          await releaseManualPublishedScheduleEmail({
+            db: requireFirestore?.(),
+            claim: manualDeliveryClaim,
+            reviewRequired: notified?.manualDeliveryReconciliationRequired === true,
+          });
+        }
 
         const sentAt = nowIso();
         await setDoc(

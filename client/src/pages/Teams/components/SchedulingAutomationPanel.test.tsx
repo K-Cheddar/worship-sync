@@ -9,6 +9,7 @@ import {
   saveChurchSchedulingDefaults,
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
+  setAutomaticPublishedScheduleNotifications,
   type SchedulingAutomationResponse,
 } from "../../../api/auth";
 import type {
@@ -24,9 +25,9 @@ jest.mock("../../../api/auth", () => ({
   saveChurchSchedulingDefaults: jest.fn(),
   setAvailabilityAutomation: jest.fn(),
   setAvailabilityEmailDelivery: jest.fn(),
+  setAutomaticPublishedScheduleNotifications: jest.fn(),
   authorizeSchedulingEmailCatchUp: jest.fn(),
   authorizeSchedulingDraftPreparation: jest.fn(),
-  saveTeamSchedulingOverride: jest.fn(),
 }));
 
 const settings = {
@@ -112,6 +113,7 @@ const response = (savedCycle: SchedulingCycleRecord | null = null): SchedulingAu
     availabilityAutomationEnabled: false,
     availabilityFormCreationEnabled: false,
     availabilityEmailDeliveryEnabled: false,
+    automaticPublishedScheduleNotificationsEnabled: false,
   },
   override: {
     settingsId: "override-1", churchId: "church-1", teamId: "team-1",
@@ -124,8 +126,8 @@ const response = (savedCycle: SchedulingCycleRecord | null = null): SchedulingAu
   savedActions: savedCycle ? actions : [],
 });
 
-const renderPanel = () => {
-  jest.mocked(getSchedulingAutomation).mockResolvedValue(response());
+const renderPanel = (data: SchedulingAutomationResponse = response()) => {
+  jest.mocked(getSchedulingAutomation).mockResolvedValue(data);
   jest.mocked(getSchedulingCycle).mockResolvedValue({ success: true, savedCycle: null, savedActions: [] });
   jest.mocked(previewSchedulingCycle).mockResolvedValue({
     success: true,
@@ -133,7 +135,7 @@ const renderPanel = () => {
     savedCycle: null,
     isUnsavedPreview: true,
   });
-  jest.mocked(saveChurchSchedulingDefaults).mockResolvedValue({ success: true, defaults: response().defaults });
+  jest.mocked(saveChurchSchedulingDefaults).mockResolvedValue({ success: true, defaults: data.defaults });
   jest.mocked(setAvailabilityAutomation).mockResolvedValue({
     success: true,
     defaults: response().defaults,
@@ -144,6 +146,11 @@ const renderPanel = () => {
   });
   jest.mocked(setAvailabilityEmailDelivery).mockResolvedValue({
     success: true, defaults: { ...response().defaults, availabilityEmailDeliveryEnabled: true },
+    availabilitySmsDeliveryEnabled: false,
+  });
+  jest.mocked(setAutomaticPublishedScheduleNotifications).mockResolvedValue({
+    success: true,
+    defaults: { ...data.defaults, automaticPublishedScheduleNotificationsEnabled: true },
     availabilitySmsDeliveryEnabled: false,
   });
   jest.mocked(authorizeSchedulingEmailCatchUp).mockResolvedValue({ success: true, action: actions[0] });
@@ -189,6 +196,28 @@ it("previews unsaved church defaults without saving a cycle or triggering schedu
   expect(timeline.getByText(/Respond through November 21, 2026/)).toBeInTheDocument();
   expect(saveChurchSchedulingDefaults).not.toHaveBeenCalled();
   expect(setAvailabilityAutomation).not.toHaveBeenCalled();
+  expect(setAutomaticPublishedScheduleNotifications).not.toHaveBeenCalled();
+});
+
+it("requires explicit church confirmation to enable email for newly published schedules", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const current = response();
+  const enabledDefaults = {
+    ...current.defaults,
+    availabilityAutomationEnabled: true,
+    availabilityEmailDeliveryEnabled: true,
+  };
+  renderPanel({ ...current, defaults: enabledDefaults });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(await screen.findByRole("button", { name: "Enable notifications" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("schedules that are already published"));
+  await waitFor(() => expect(setAutomaticPublishedScheduleNotifications).toHaveBeenCalledWith("church-1", {
+    enabled: true, revision: 1, confirmed: true,
+  }));
+  expect(screen.getByText(/Each eligible volunteer receives one email/)).toBeInTheDocument();
+  confirm.mockRestore();
 });
 
 it("keeps church automation and automatic form creation as independent controls", async () => {

@@ -4,6 +4,9 @@ import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { planSchedulingCycle, resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingCycleIdFor,
   schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
+import { deliveryKey } from "./notificationLedger.js";
+import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
+import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail } from "./publishedScheduleManualDeliveryFence.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 
@@ -1226,6 +1229,462 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
     setDraftPreparationCheckpointForServerTests(null);
     setSendEmailForServerTests(null);
     await Promise.all([leaderUid, ...extraUserIds].map((userId) => db.collection(COLLECTIONS.users).doc(userId).delete()));
+    await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
+  }
+});
+
+test("published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent", { skip: !enabled }, async () => {
+  process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
+  process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
+  process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
+  process.env.FIREBASE_CLIENT_EMAIL = "published-schedule-email-test@demo-worshipsync.iam.gserviceaccount.com";
+  process.env.FIREBASE_PRIVATE_KEY = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" },
+  }).privateKey;
+  process.env.FIREBASE_DATABASE_URL = "";
+  process.env.VITE_FIREBASE_DATABASE_URL = "";
+
+  const { authHandlers, authRuntimeInfo, COLLECTIONS, runSchedulingAutomationProcessor, setSendEmailForServerTests } =
+    await import("../authService.js");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  assert.equal(authRuntimeInfo.hasFirestore, true);
+  const db = getFirestore();
+  const suffix = randomUUID();
+  const churchId = `published-email-church-${suffix}`;
+  const teamId = `published-email-team-${suffix}`;
+  const scheduleId = `published-email-schedule-${suffix}`;
+  const positionId = `published-email-position-${suffix}`;
+  const alexId = `published-email-alex-${suffix}`;
+  const samId = `published-email-sam-${suffix}`;
+  const accountlessId = `published-email-accountless-${suffix}`;
+  const noEmailId = `published-email-no-contact-${suffix}`;
+  const guestId = `published-email-guest-${suffix}`;
+  const preferenceId = `published-email-preference-${suffix}`;
+  const preferenceUserId = `published-email-user-${suffix}`;
+  const retryChangeId = `published-email-retry-change-${suffix}`;
+  const retryChangeUserId = `published-email-retry-user-${suffix}`;
+  const adminUserId = `published-email-admin-${suffix}`;
+  const contactChangeId = `published-email-contact-change-${suffix}`;
+  const uncertainId = `published-email-uncertain-${suffix}`;
+  const archivedId = `published-email-archived-${suffix}`;
+  const removedId = `published-email-removed-${suffix}`;
+  const actionId = `published-email-action-${suffix}`;
+  const namespace = `published-email-processor-${suffix}`;
+  const activationAt = "2026-11-01T00:00:00.000Z";
+  let now = new Date("2026-11-30T16:00:00.000Z");
+  const settingsId = schedulingSettingsIdFor({ churchId });
+  const providerCalls = [];
+  const acceptedProviderCalls = [];
+  const rateLimitedRecipients = new Set();
+  let unpublishOnNextSend = null;
+  const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.notificationDeliveries,
+    COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
+    COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams,
+    COLLECTIONS.teamSchedulingAutomationSettings, COLLECTIONS.teamSchedulePublicationEvents,
+    COLLECTIONS.securityEvents, COLLECTIONS.churches, COLLECTIONS.memberships];
+  const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
+
+  setSendEmailForServerTests(async (payload) => {
+    providerCalls.push(payload);
+    if (["alex@example.com", "retry-change@example.com"].includes(payload.to) &&
+        !rateLimitedRecipients.has(payload.to)) {
+      rateLimitedRecipients.add(payload.to);
+      const error = new Error("Temporary provider rate limit.");
+      error.statusCode = 429;
+      throw error;
+    }
+    if (payload.to === "uncertain@example.com") throw new Error("Provider connection timed out after dispatch began.");
+    if (unpublishOnNextSend && payload.to === "alex@example.com") {
+      const target = unpublishOnNextSend;
+      unpublishOnNextSend = null;
+      await Promise.all([
+        db.collection(COLLECTIONS.teamSchedules).doc(target.scheduleId).update({ published: false }),
+        db.collection(COLLECTIONS.teamSchedulingActions).doc(target.actionId).update({
+          state: "pending", enabled: true, cancelRequestedAt: now.toISOString(),
+          claimToken: null, claimOwner: null, claimedAt: null, claimExpiresAt: null,
+          updatedAt: now.toISOString(),
+        }),
+      ]);
+    }
+    acceptedProviderCalls.push(payload);
+    return { id: `accepted-${acceptedProviderCalls.length}` };
+  });
+  try {
+    const team = { teamId, churchId, name: "Media Team", memberIds: [alexId, samId, accountlessId, noEmailId,
+      preferenceId, contactChangeId, uncertainId, archivedId, removedId, retryChangeId], archivedAt: null };
+    const schedule = {
+      scheduleId, churchId, teamId, name: "December Schedule", published: true, archivedAt: null,
+      startDate: "2026-12-01", endDate: "2026-12-15", serviceIds: ["first", "second"],
+      occurrences: [
+        { occurrenceId: "first", serviceId: "first", name: "Sunday Gathering", serviceDate: "2026-12-06", startsAt: "2026-12-06T15:00:00.000Z" },
+        { occurrenceId: "second", serviceId: "second", name: "Christmas Rehearsal", serviceDate: "2026-12-13", startsAt: "2026-12-13T19:00:00.000Z" },
+      ],
+      assignments: {
+        first: {
+          [`${positionId}::1`]: { primaryMemberId: alexId },
+          [`${positionId}::2`]: { primaryMemberId: samId },
+          [`${positionId}::3`]: { primaryMemberId: noEmailId },
+          [`${positionId}::4`]: { primaryMemberId: guestId },
+          [`${positionId}::5`]: { primaryMemberId: preferenceId },
+          [`${positionId}::6`]: { primaryMemberId: contactChangeId },
+          [`${positionId}::7`]: { primaryMemberId: uncertainId },
+          [`${positionId}::8`]: { primaryMemberId: archivedId },
+          [`${positionId}::9`]: { primaryMemberId: removedId },
+          [`${positionId}::10`]: { primaryMemberId: retryChangeId },
+        },
+        second: {
+          [`${positionId}::1`]: { primaryMemberId: alexId },
+          [`${positionId}::2`]: { primaryMemberId: accountlessId },
+        },
+      },
+      guests: [{ guestId, name: "Casey Guest", email: "casey.guest@example.com" }],
+      responses: { first: { [`${positionId}::1`]: { memberId: alexId, response: "accepted", respondedAt: "2026-11-29T12:00:00.000Z" } } },
+    };
+    const refs = [
+      db.collection(COLLECTIONS.churches).doc(churchId).set({ churchId, name: "Grace Church", status: "active", serviceTimeZone: "UTC" }),
+      db.collection(COLLECTIONS.teams).doc(teamId).set(team),
+      db.collection(COLLECTIONS.teamPositions).doc(positionId).set({ positionId, churchId, teamId, name: "Camera", archivedAt: null }),
+      db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).set(schedule),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).set({ memberId: alexId, churchId, firstName: "Alex", lastName: "Volunteer", email: "alex@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(samId).set({ memberId: samId, churchId, firstName: "Sam", lastName: "Manual", email: "sam@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).set({ memberId: accountlessId, churchId,
+        firstName: "Taylor", lastName: "Accountless", email: "accountless@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(noEmailId).set({ memberId: noEmailId, churchId, firstName: "No", lastName: "Contact", email: "", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(preferenceId).set({ memberId: preferenceId, churchId,
+        userId: preferenceUserId, firstName: "Preference", lastName: "Volunteer", email: "preference@example.com",
+        teamMemberships: { [teamId]: { teamId, status: "active", active: true } }, archivedAt: null }),
+      db.collection(COLLECTIONS.users).doc(preferenceUserId).set({ uid: preferenceUserId,
+        primaryEmail: "preference@example.com", email: "preference@example.com", disabled: false }),
+      db.collection(COLLECTIONS.users).doc(adminUserId).set({ uid: adminUserId,
+        primaryEmail: "automation-admin@example.com", email: "automation-admin@example.com",
+        displayName: "Automation Admin", disabled: false }),
+      db.collection(COLLECTIONS.memberships).doc(`${churchId}_${preferenceUserId}`).set({ churchId,
+        userId: preferenceUserId, status: "active", notifications: { scheduleAssignments: "on" } }),
+      db.collection(COLLECTIONS.memberships).doc(`${churchId}_${adminUserId}`).set({ churchId,
+        userId: adminUserId, role: "admin", controllerAccess: "full", appAccess: "full", status: "active",
+        permissions: { teams: "edit", services: "edit", teamScopes: {} } }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(retryChangeId).set({ memberId: retryChangeId, churchId,
+        userId: retryChangeUserId, firstName: "Retry", lastName: "Change", email: "retry-change@example.com",
+        teamMemberships: { [teamId]: { teamId, status: "active", active: true } }, archivedAt: null }),
+      db.collection(COLLECTIONS.users).doc(retryChangeUserId).set({ uid: retryChangeUserId,
+        primaryEmail: "retry-change@example.com", email: "retry-change@example.com", disabled: false }),
+      db.collection(COLLECTIONS.memberships).doc(`${churchId}_${retryChangeUserId}`).set({ churchId,
+        userId: retryChangeUserId, status: "active", notifications: { scheduleAssignments: "on" } }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(contactChangeId).set({ memberId: contactChangeId,
+        churchId, firstName: "Contact", lastName: "Changed", email: "contact-old@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(uncertainId).set({ memberId: uncertainId,
+        churchId, firstName: "Uncertain", lastName: "Outcome", email: "uncertain@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(archivedId).set({ memberId: archivedId,
+        churchId, firstName: "Archived", lastName: "Volunteer", email: "archived@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(removedId).set({ memberId: removedId,
+        churchId, firstName: "Removed", lastName: "Volunteer", email: "removed@example.com", archivedAt: null }),
+      db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).set({
+        settingsId, churchId, teamId: null, scopeType: "church_defaults",
+        settings: { frequency: "monthly", preparationDay: 20, availabilityRequestLeadDays: 14,
+          followUpAfterDays: 3, leaderSummaryAfterDays: 3, availabilityResponseLeadDays: 3,
+          localExecutionTime: "09:00", publicationPolicy: "manual" },
+        availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: activationAt,
+        availabilityFormCreationEnabled: false,
+        availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: activationAt,
+        automaticPublishedScheduleNotificationsEnabled: true,
+        automaticPublishedScheduleNotificationsActivatedAt: activationAt,
+        automaticDraftPreparationEnabled: false, availabilitySmsDeliveryEnabled: false,
+        revision: 1,
+      }),
+    ];
+    await Promise.all(refs);
+
+    const action = {
+      actionId, churchId, teamId, scheduleId, cycleId: "", periodId: "2026-12",
+      actionType: "published_schedule_assignment_notification", enabled: true, state: "pending",
+      attemptCount: 0, dueAt: now.toISOString(), nextAttemptAt: now.toISOString(),
+      assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(schedule, hashValue),
+      notificationActivationBoundaryAt: activationAt,
+      availabilityAutomationActivationBoundaryAt: activationAt,
+      availabilityEmailActivationBoundaryAt: activationAt,
+      publicationTransitionAt: now.toISOString(), createdAt: now.toISOString(), updatedAt: now.toISOString(),
+    };
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).set(action);
+    const manualKey = deliveryKey({ recipient: "sam@example.com", event: "schedule.assigned", subject: scheduleId,
+      occurrence: `first#${positionId}::2` });
+    await db.collection(COLLECTIONS.notificationDeliveries).doc(hashValue(`${churchId}|${manualKey}`)).set({
+      churchId, deliveryKey: manualKey, recipient: "sam@example.com", event: "schedule.assigned",
+      subject: scheduleId, occurrence: `first#${positionId}::2`, createdAt: now.toISOString(),
+    });
+
+    const run = (mode) => runSchedulingAutomationProcessor({ mode, churchId, teamId, periodId: "2026-12", limit: 10,
+      processorStateNamespace: namespace, now: () => new Date(now) });
+    const dryRun = await run("dry-run");
+    assert.ok(dryRun.actions.some((row) => row.actionType === "published_schedule_assignment_notification"));
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", actionId).get()).size, 0,
+      "dry run is read-only");
+    assert.equal(providerCalls.length, 0);
+
+    const prepared = await run("execute");
+    assert.ok(prepared.summary.claimed >= 1);
+    assert.equal(providerCalls.length, 0, "execute prepares intents without provider delivery");
+    const preparedRows = await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", actionId).get();
+    assert.equal(preparedRows.size, 11);
+    assert.ok(preparedRows.docs.every((doc) => doc.data().channel === "email" && doc.data().status === "ready"));
+
+    const replacementClaimToken = `replacement-${suffix}`;
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).update({
+      state: "claimed", claimToken: replacementClaimToken,
+      claimExpiresAt: new Date(now.getTime() + 5 * 60_000).toISOString(),
+    });
+    const staleDelivery = await authHandlers.deliverAutomatedPublishedScheduleNotification({
+      churchId, teamId,
+      action: { ...action, state: "claimed", claimToken: `stale-${suffix}` },
+      claimToken: `stale-${suffix}`, mode: "live", now: () => new Date(now),
+    });
+    assert.equal(staleDelivery.blocked, true);
+    assert.ok(preparedRows.docs.every((doc) => doc.data().status === "ready"),
+      "a stale processor claim cannot suppress intents owned by a replacement claim");
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).update({
+      state: "pending", claimToken: null, claimOwner: null, claimedAt: null, claimExpiresAt: null,
+    });
+
+    await Promise.all([
+      db.collection(COLLECTIONS.memberships).doc(`${churchId}_${preferenceUserId}`)
+        .update({ "notifications.scheduleAssignments": "off" }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(contactChangeId)
+        .update({ email: "contact-new@example.com" }),
+      db.collection(COLLECTIONS.teamRosterMembers).doc(archivedId)
+        .update({ archivedAt: now.toISOString() }),
+      db.collection(COLLECTIONS.teams).doc(teamId).update({
+        memberIds: team.memberIds.filter((memberId) => memberId !== removedId),
+      }),
+    ]);
+
+    const manualFence = await claimManualPublishedScheduleEmail({
+      db, collections: COLLECTIONS, actionId, actorUid: "leader-demo",
+      httpError: (statusCode, message) => Object.assign(new Error(message), { statusCode }),
+      now: () => new Date(now),
+    });
+    assert.ok(manualFence?.claimToken);
+    await run("live");
+    assert.equal(providerCalls.length, 0, "a concurrent manual send owns the same durable action fence");
+    await releaseManualPublishedScheduleEmail({ db, claim: manualFence, now: () => new Date(now) });
+    const releasedAction = await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get();
+    assert.equal(releasedAction.data().state, "pending");
+    assert.equal(releasedAction.data().manualDeliveryInProgress, null);
+
+    const liveRuns = await Promise.all([run("live"), run("live")]);
+    const actionAfterLive = await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get();
+    assert.equal(actionAfterLive.data().state, "retryable_failure",
+      "a provider 429 schedules an idempotent retry without losing other recipient results");
+    assert.equal(providerCalls.length, 4, "the first live pass attempts each currently eligible recipient once");
+    now = new Date(now.getTime() + 60_000);
+    const retryChangeIntent = await db.collection(COLLECTIONS.notificationIntents).doc(
+      preparedRows.docs.find((doc) => doc.data().recipientId === retryChangeId).id,
+    ).get();
+    assert.equal(retryChangeIntent.data().status, "retryable_failure");
+    await db.collection(COLLECTIONS.memberships).doc(`${churchId}_${retryChangeUserId}`)
+      .update({ "notifications.scheduleAssignments": "off" });
+    const retryRun = await run("live");
+    assert.ok(retryRun.summary.reviewRequired >= 1,
+      "a changed destination remains visible for review after the retryable recipient is handled");
+    assert.equal(providerCalls.length, 5, "only Alex is retried; the now-ineligible retry recipient is suppressed");
+    assert.equal(acceptedProviderCalls.length, 2, "Alex and the accountless roster member each have one accepted send");
+    assert.equal(new Set(providerCalls.filter((call) => call.to === "alex@example.com")
+      .map((call) => call.idempotencyKey)).size, 1, "the retry keeps the original provider idempotency key");
+    assert.ok(providerCalls.every((call) => call.tags?.type === "schedule_assigned"), "the published schedule action dispatches email only");
+    const alexEmail = providerCalls.find((call) => call.to === "alex@example.com");
+    assert.ok(alexEmail);
+    assert.match(alexEmail.textBody, /Sunday Gathering/);
+    assert.match(alexEmail.textBody, /Christmas Rehearsal/);
+    assert.match(alexEmail.textBody, /schedule-response/);
+    assert.doesNotMatch(alexEmail.textBody, /casey\.guest@example\.com|Sam Manual/);
+    const accountlessEmail = providerCalls.find((call) => call.to === "accountless@example.com");
+    assert.ok(accountlessEmail);
+    assert.equal(providerCalls.some((call) => call.to === "casey.guest@example.com"), false,
+      "guest assignments retain the existing manual notification policy");
+    assert.match(accountlessEmail.textBody, /Christmas Rehearsal/);
+    assert.match(accountlessEmail.textBody, /schedule-response/);
+    assert.doesNotMatch(accountlessEmail.textBody, /Alex Volunteer|alex@example\.com|Casey Guest/);
+
+    const finalRows = await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", actionId).get();
+    const statusByMember = new Map(finalRows.docs.map((doc) => [doc.data().memberId, doc.data()]));
+    assert.equal(statusByMember.get(alexId).status, "sent");
+    assert.equal(statusByMember.get(guestId).status, "suppressed");
+    assert.equal(statusByMember.get(guestId).suppressionReason, "guest_assignment_unsupported");
+    assert.equal(statusByMember.get(accountlessId).status, "sent");
+    assert.equal(statusByMember.get(samId).status, "suppressed");
+    assert.equal(statusByMember.get(samId).suppressionReason, "already_sent_manually");
+    assert.equal(statusByMember.get(noEmailId).status, "suppressed");
+    assert.equal(statusByMember.get(noEmailId).suppressionReason, "email_contact_unavailable");
+    assert.equal(statusByMember.get(preferenceId).status, "suppressed");
+    assert.equal(statusByMember.get(preferenceId).suppressionReason, "email_preference_disabled");
+    assert.equal(statusByMember.get(retryChangeId).status, "suppressed");
+    assert.equal(statusByMember.get(retryChangeId).suppressionReason, "email_preference_disabled");
+    assert.equal(statusByMember.get(contactChangeId).status, "review_required");
+    assert.equal(statusByMember.get(contactChangeId).failureClassification, "destination_changed");
+    assert.equal(statusByMember.get(uncertainId).status, "unknown");
+    assert.equal(statusByMember.get(uncertainId).failureClassification, "provider_outcome_uncertain");
+    assert.equal(statusByMember.get(archivedId).status, "suppressed");
+    assert.equal(statusByMember.get(archivedId).suppressionReason, "assignment_not_current");
+    assert.equal(statusByMember.get(removedId).status, "suppressed");
+    assert.equal(statusByMember.get(removedId).suppressionReason, "assignment_not_current");
+    assert.equal((await db.collection(COLLECTIONS.notificationDeliveries).where("churchId", "==", churchId).get()).size, 4,
+      "automatic acceptances are written to the manual schedule ledger");
+
+    const acceptedAttemptCount = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, acceptedAttemptCount, "accepted email intents are not resent on a repeated processor run");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).get()).data().responses.first[`${positionId}::1`].response,
+      "accepted", "notification delivery leaves volunteer responses unchanged");
+
+    const makePublishedAction = (publishedSchedule) => {
+      const publishedActionId = hashValue(`${churchId}|published_schedule_assignment_email|${publishedSchedule.scheduleId}`);
+      return { ...action, actionId: publishedActionId, scheduleId: publishedSchedule.scheduleId,
+        assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(publishedSchedule, hashValue),
+        state: "pending", enabled: true, attemptCount: 0, claimToken: null, claimOwner: null,
+        claimedAt: null, claimExpiresAt: null, cancelRequestedAt: null,
+        createdAt: now.toISOString(), updatedAt: now.toISOString(), nextAttemptAt: now.toISOString(),
+        result: { lifecycle: "awaiting_published_schedule_notification" } };
+    };
+
+    const unpublishedSchedule = { ...schedule, scheduleId: `${scheduleId}-unpublished` };
+    const unpublishedAction = makePublishedAction(unpublishedSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(unpublishedSchedule.scheduleId).set(unpublishedSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(unpublishedAction.actionId).set(unpublishedAction),
+    ]);
+    await run("execute");
+    const callsBeforeUnpublish = providerCalls.length;
+    await db.collection(COLLECTIONS.teamSchedules).doc(unpublishedSchedule.scheduleId).update({ published: false });
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeUnpublish, "unpublishing suppresses every prepared message before provider dispatch");
+    const unpublishedRows = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", unpublishedAction.actionId).get();
+    assert.ok(unpublishedRows.docs.length > 0);
+    assert.ok(unpublishedRows.docs.every((doc) => doc.data().status === "suppressed"));
+
+    const changedSchedule = { ...schedule, scheduleId: `${scheduleId}-changed`, source: "generated-period" };
+    const changedAction = makePublishedAction(changedSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(changedSchedule.scheduleId).set(changedSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(changedAction.actionId).set(changedAction),
+    ]);
+    await run("execute");
+    const changedAssignments = structuredClone(changedSchedule.assignments);
+    changedAssignments.first[`${positionId}::1`] = { primaryMemberId: samId };
+    await db.collection(COLLECTIONS.teamSchedules).doc(changedSchedule.scheduleId).update({ assignments: changedAssignments });
+    const expiredAt = new Date(now.getTime() - 1_000).toISOString();
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(changedAction.actionId).update({
+      state: "claimed", claimToken: "expired-publication-claim", claimOwner: "interrupted-run",
+      claimedAt: expiredAt, claimExpiresAt: expiredAt,
+    });
+    const callsBeforeStaleSchedule = providerCalls.length;
+    const recoveredStaleAction = await run("live");
+    assert.ok(recoveredStaleAction.summary.expiredClaimsRecovered >= 1,
+      "the processor recovers an expired claim before reconciling assignment changes");
+    assert.equal(providerCalls.length, callsBeforeStaleSchedule,
+      "a changed assignment snapshot suppresses stale prepared messages before provider dispatch");
+    const changedRows = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", changedAction.actionId).get();
+    assert.ok(changedRows.docs.length > 0);
+    assert.ok(changedRows.docs.every((doc) => doc.data().status === "suppressed"));
+    assert.equal((await db.collection(COLLECTIONS.teamSchedules).doc(changedSchedule.scheduleId).get())
+      .data().responses.first[`${positionId}::1`].response, "accepted",
+    "assignment reconciliation does not clear a previously saved response");
+
+    const boundarySchedule = { ...schedule, scheduleId: `${scheduleId}-boundary` };
+    const boundaryAction = makePublishedAction(boundarySchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(boundarySchedule.scheduleId).set(boundarySchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(boundaryAction.actionId).set(boundaryAction),
+    ]);
+    await run("execute");
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
+      automaticPublishedScheduleNotificationsActivatedAt: new Date(now.getTime() + 60_000).toISOString(),
+      availabilityEmailDeliveryActivatedAt: new Date(now.getTime() + 60_000).toISOString(),
+    });
+    const callsBeforeBoundaryChange = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeBoundaryChange,
+      "activation boundary changes suppress prepared notifications before provider dispatch");
+    const boundaryRows = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", boundaryAction.actionId).get();
+    assert.ok(boundaryRows.docs.length > 0);
+    assert.ok(boundaryRows.docs.every((doc) => doc.data().status === "suppressed"));
+
+    const duringSendScheduleId = `${scheduleId}-during-send`;
+    const duringSendSchedule = { ...schedule, scheduleId: duringSendScheduleId,
+      assignments: { first: { [`${positionId}::1`]: { primaryMemberId: alexId } } } };
+    const duringSendAction = makePublishedAction(duringSendSchedule);
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(duringSendScheduleId).set(duringSendSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(duringSendAction.actionId).set(duringSendAction),
+    ]);
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
+      automaticPublishedScheduleNotificationsActivatedAt: activationAt,
+      availabilityEmailDeliveryActivatedAt: activationAt,
+    });
+    await run("execute");
+    unpublishOnNextSend = { scheduleId: duringSendScheduleId, actionId: duringSendAction.actionId };
+    const callsBeforeInFlightUnpublish = providerCalls.length;
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeInFlightUnpublish + 1,
+      "the send already in flight may finish when the schedule is unpublished");
+    const inFlightRows = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", duringSendAction.actionId).get();
+    assert.equal(inFlightRows.size, 1);
+    assert.equal(inFlightRows.docs[0].data().status, "sent",
+      "an authoritative provider acceptance is retained after an in-flight unpublish");
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeInFlightUnpublish + 1,
+      "unpublishing prevents an in-flight accepted notification from being resent");
+
+    const routeScheduleId = `${scheduleId}-publication-route`;
+    const routeSchedule = { ...schedule, scheduleId: routeScheduleId, published: false,
+      source: "generated-period", generatedPeriodKey: "controlled-publication-recovery",
+      assignments: { first: { [`${positionId}::1`]: { primaryMemberId: alexId } } } };
+    await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).set(routeSchedule);
+    const adminSession = { auth: { sessionKind: "human", userId: adminUserId, churchId, issuedAt: Date.now() } };
+    const makeResponse = () => ({ statusCode: 200, payload: null,
+      status(code) { this.statusCode = code; return this; },
+      json(payload) { this.payload = payload; return this; } });
+    const authMeResponse = makeResponse();
+    await authHandlers.getAuthMe({ params: {}, headers: {}, session: adminSession, body: {}, query: {} }, authMeResponse);
+    assert.equal(authMeResponse.statusCode, 200, JSON.stringify(authMeResponse.payload));
+    assert.equal(authMeResponse.payload.sessionKind, "human");
+    const publicationResponse = makeResponse();
+    await authHandlers.publishTeamSchedule({
+      params: { churchId, scheduleId: routeScheduleId },
+      headers: { "x-csrf-token": authMeResponse.payload.csrfToken },
+      session: adminSession, body: {}, query: {},
+    }, publicationResponse);
+    assert.equal(publicationResponse.statusCode, 200, JSON.stringify(publicationResponse.payload));
+    assert.equal(publicationResponse.payload.schedule.published, true);
+    const routeActionId = hashValue(`${churchId}|published_schedule_assignment_email|${routeScheduleId}`);
+    const durablePublicationAction = await db.collection(COLLECTIONS.teamSchedulingActions).doc(routeActionId).get();
+    assert.equal(durablePublicationAction.exists, true,
+      "the Firestore publication transaction persists the notification action before the next processor run");
+    assert.equal(durablePublicationAction.data().state, "pending");
+    assert.equal(durablePublicationAction.data().cycleId, "");
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", routeActionId).get()).size, 0,
+      "publication does not call the provider or prepare notification intents inside its transaction");
+    const callsBeforeRecoveredPublication = providerCalls.length;
+    now = new Date();
+    const recoveredPublicationPrepare = await run("execute");
+    assert.ok(recoveredPublicationPrepare.summary.claimed >= 1,
+      "a later bounded processor invocation discovers the durable publication action");
+    assert.equal(providerCalls.length, callsBeforeRecoveredPublication,
+      "execute recovers publication work without provider delivery");
+    const routeIntents = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", routeActionId).get();
+    assert.equal(routeIntents.size, 1);
+    assert.equal(routeIntents.docs[0].data().status, "ready");
+    await run("live");
+    assert.equal(providerCalls.length, callsBeforeRecoveredPublication + 1,
+      "live delivery resumes from the durable publication operation");
+  } finally {
+    setSendEmailForServerTests(null);
+    await Promise.all([preferenceUserId, adminUserId, retryChangeUserId]
+      .map((userId) => db.collection(COLLECTIONS.users).doc(userId).delete()));
     await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
   }
 });

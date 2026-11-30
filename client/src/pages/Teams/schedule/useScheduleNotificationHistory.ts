@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getNotificationIntents } from "../../../api/auth";
-import type { NotificationIntent } from "../../../api/authTypes";
+import type { NotificationIntent, PublishedScheduleNotificationStatus } from "../../../api/authTypes";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import {
   isPersistedScheduleId,
@@ -20,6 +20,7 @@ export const useScheduleNotificationHistory = ({
   showToast: Parameters<typeof showApiErrorToast>[0];
 }) => {
   const [intents, setIntents] = useState<NotificationIntent[]>([]);
+  const [publishedScheduleNotification, setPublishedScheduleNotification] = useState<PublishedScheduleNotificationStatus | null>(null);
   const [nextCursor, setNextCursor] = useState("");
   const [loading, setLoading] = useState(false);
   const [historyScope, setHistoryScope] = useState("");
@@ -35,6 +36,7 @@ export const useScheduleNotificationHistory = ({
     requestScopeRef.current = scope;
     setHistoryScope(scope);
     setIntents([]);
+    setPublishedScheduleNotification(null);
     setNextCursor("");
     setLoading(Boolean(scope));
 
@@ -53,6 +55,7 @@ export const useScheduleNotificationHistory = ({
       .then((response) => {
         if (!isCurrent()) return;
         setIntents(response.intents || []);
+        setPublishedScheduleNotification(response.publishedScheduleNotification || null);
         setNextCursor(response.nextCursor || "");
       })
       .catch((error) => {
@@ -83,6 +86,7 @@ export const useScheduleNotificationHistory = ({
     const response = await getNotificationIntents(churchId, { scheduleId: requestedScheduleId });
     if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
     setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
+    setPublishedScheduleNotification(response.publishedScheduleNotification || null);
     setNextCursor(response.nextCursor || "");
   }, [canEdit, churchId, scheduleId]);
 
@@ -110,6 +114,7 @@ export const useScheduleNotificationHistory = ({
       const response = await getNotificationIntents(churchId, { scheduleId, cursor });
       if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
       setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
+      setPublishedScheduleNotification(response.publishedScheduleNotification || null);
       setNextCursor(response.nextCursor || "");
     } catch (error) {
       if (requestGenerationRef.current === generation && requestScopeRef.current === scope) {
@@ -122,8 +127,20 @@ export const useScheduleNotificationHistory = ({
     }
   }, [churchId, currentScope, hasCurrentHistory, loading, nextCursor, scheduleId, showToast]);
 
+  useEffect(() => {
+    if (!hasCurrentHistory || !["pending", "claimed", "retryable_failure"].includes(publishedScheduleNotification?.actionState || "")) {
+      return undefined;
+    }
+    const interval = window.setInterval(() => {
+      void refresh(scheduleId).catch((error) =>
+        showApiErrorToast(showToast, error, "Could not refresh schedule email status."));
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [hasCurrentHistory, publishedScheduleNotification?.actionState, refresh, scheduleId, showToast]);
+
   return {
     intents: hasCurrentHistory ? intents : [],
+    publishedScheduleNotification: hasCurrentHistory ? publishedScheduleNotification : null,
     nextCursor: hasCurrentHistory ? nextCursor : "",
     loading: Boolean(currentScope) && (!hasCurrentHistory || loading),
     refresh,

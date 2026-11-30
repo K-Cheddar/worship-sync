@@ -7370,6 +7370,7 @@ export const runSchedulingAutomationProcessor = (options = {}) => {
     prepareScheduleDraft: teamsAuthHandlers.prepareAutomatedDraftSchedule,
     deliverAvailabilityEmails: teamsAuthHandlers.deliverAutomatedAvailabilityEmails,
     deliverDraftReadyNotification: teamsAuthHandlers.deliverAutomatedDraftReadyNotification,
+    deliverPublishedScheduleNotification: teamsAuthHandlers.deliverAutomatedPublishedScheduleNotification,
     previewAvailabilityEmails: teamsAuthHandlers.previewAutomatedAvailabilityEmails,
     automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
     emailDeliveryConfigured: Boolean(resendClient || (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && sendEmailForServerTests)),

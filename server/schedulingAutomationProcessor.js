@@ -61,6 +61,7 @@ export const createSchedulingAutomationProcessor = ({
   createAvailabilityRequest,
   deliverAvailabilityEmails = async () => ({ blocked: true, reason: "Email delivery is unavailable." }),
   deliverDraftReadyNotification = async () => ({ blocked: true, reason: "Draft notification delivery is unavailable." }),
+  deliverPublishedScheduleNotification = async () => ({ blocked: true, reason: "Published schedule notification delivery is unavailable." }),
   previewAvailabilityEmails = async () => ({ eligible: false, reason: "Email delivery preview is unavailable." }),
   prepareScheduleDraft = async ({ dryRun } = {}) => {
     if (dryRun) return { eligible: false, reason: "Automatic draft preparation preview is unavailable." };
@@ -721,6 +722,9 @@ const hasPreparationAuthorization = (action, activationAt) =>
   };
 
   const revalidate = async (action) => {
+    if (action.actionType === "published_schedule_assignment_notification") {
+      return { eligible: true, publishedScheduleNotification: true };
+    }
     const [church, defaults, team, override, cycle] = await Promise.all([
       getData(collections.churches, action.churchId),
       getData(collections.teamSchedulingAutomationSettings, settingsId(action.churchId)),
@@ -1250,6 +1254,59 @@ const hasPreparationAuthorization = (action, activationAt) =>
           continue;
         }
         if (action.actionType !== "availability_request") {
+          if (action.actionType === "published_schedule_assignment_notification") {
+            if (!await renewClaim({ action, claimToken: runClaimToken })) {
+              heartbeatLost = true;
+              counts.staleClaims += 1;
+              continue;
+            }
+            const delivery = await deliverPublishedScheduleNotification({
+              churchId: action.churchId,
+              teamId: action.teamId,
+              action,
+              claimToken: runClaimToken,
+              mode,
+              runId,
+              now,
+            });
+            if (heartbeatLost) {
+              counts.staleClaims += 1;
+              continue;
+            }
+            const complete = Boolean(delivery?.completed);
+            const preparedOnly = Boolean(delivery?.preparedOnly);
+            const pending = Boolean(delivery?.blocked || delivery?.retryAt || preparedOnly);
+            const state = delivery?.reviewRequired ? "review_required" : delivery?.skipped ? "skipped" :
+              complete ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending";
+            const finalized = await finalizeAction({ action, claimToken: runClaimToken, state,
+              enabledOverride: pending || state === "retryable_failure",
+              error: delivery?.reason || null,
+              result: { lifecycle: delivery?.lifecycle || (preparedOnly ? "published_schedule_notifications_prepared" :
+                delivery?.reviewRequired ? "published_schedule_notification_review_required" :
+                  complete ? "published_schedule_notifications_complete" : "published_schedule_notifications_pending"),
+                recipientCount: Number(delivery?.recipientCount || 0),
+                emailEligibleCount: Number(delivery?.emailEligibleCount || 0),
+                acceptedCount: Number(delivery?.acceptedCount || 0),
+                noEmailContactCount: Number(delivery?.noEmailContactCount || 0),
+                preferenceSkippedCount: Number(delivery?.preferenceSkippedCount || 0),
+                suppressedCount: Number(delivery?.suppressedCount || 0),
+                failedCount: Number(delivery?.failedCount || 0),
+                pendingCount: Number(delivery?.pendingCount || 0),
+                retryableFailureCount: Number(delivery?.retryableFailureCount || 0),
+                uncertainCount: Number(delivery?.uncertainCount || 0),
+                intentCount: Number(delivery?.intentCount || 0),
+                ...(delivery?.reason ? { reason: delivery.reason } : {}) },
+              retryAt: delivery?.retryAt || (pending ? now().toISOString() : null),
+              releaseAttempt: pending,
+            });
+            if (!finalized) counts.staleClaims += 1;
+            else if (delivery?.reviewRequired) counts.reviewRequired += 1;
+            else if (delivery?.skipped) counts.skipped += 1;
+            else if (complete) counts.completed += 1;
+            else if (delivery?.retryAt) counts.retryableFailures += 1;
+            else counts.waitingForDelivery += 1;
+            continue;
+          }
           if (action.actionType === "draft_ready_notification") {
             if (mode !== "live") continue;
             if (!await renewClaim({ action, claimToken: runClaimToken })) {
@@ -1461,7 +1518,11 @@ const hasPreparationAuthorization = (action, activationAt) =>
       }
     };
 
-    if (selectedCycle?.plannedActionIds?.length) {
+    // A cycle-scoped invocation can use its durable action list directly. A
+    // church/team/period invocation must still query the bounded due queue:
+    // publication notifications are standalone actions and intentionally do
+    // not require a scheduling cycle or belong to its plannedActionIds.
+    if (selectedCycle?.plannedActionIds?.length && scope.requestedCycleId) {
       const snapshots = await Promise.all(selectedCycle.plannedActionIds.map((id) =>
         firestore.collection(collections.teamSchedulingActions).doc(id).get(),
       ));

@@ -92,6 +92,7 @@ import type {
   TeamSchedulePublicSnapshot,
   TeamScheduleShadowKind,
   SchedulingAutomationSettings,
+  PublishedScheduleNotificationStatus,
   SchedulingCycleAction,
   SchedulingCycleRecord,
   SchedulingEffectiveSettings,
@@ -1506,6 +1507,7 @@ export const getNotificationIntents = async (
     intents: NotificationIntent[];
     nextCursor: string;
     limit: number;
+    publishedScheduleNotification?: PublishedScheduleNotificationStatus;
   }>(
     `api/churches/${churchId}/notification-intents${query.size ? `?${query.toString()}` : ""}`,
   );
@@ -2752,6 +2754,18 @@ export const setAvailabilityEmailDelivery = async (
   body: JSON.stringify(body),
 });
 
+export const setAutomaticPublishedScheduleNotifications = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+  availabilitySmsDeliveryEnabled: false;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/published-schedule-notifications`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
 export const setAutomaticDraftPreparation = async (
   churchId: string,
   body: { enabled: boolean; revision: number },
@@ -2794,6 +2808,7 @@ export const saveTeamSchedulingOverride = async (
     mode: "inherit" | "customize" | "disabled";
     settings?: SchedulingAutomationSettings | null;
     automaticDraftPreparationMode?: "inherit" | "disabled";
+    automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
     revision: number;
   },
 ) => apiFetch<{ success: boolean; override: SchedulingSettingsRecord }>(

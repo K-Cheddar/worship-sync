@@ -79,7 +79,7 @@ import { volunteerIdentityClaimId } from "./volunteerIdentity.js";
 import { createVolunteerContactIndex, volunteerContactIndexFields } from "./volunteerContactIndex.js";
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
-import { schedulingCycleIdFor } from "./schedulingCycles.js";
+import { schedulingCycleIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
 
 // Minimal stand-in for an SSE response: captures the `data:` frames the teams
 // broadcaster writes. Shares the same teamsSse.js singleton the handlers use.
@@ -12906,6 +12906,109 @@ test("team schedule publishing toggles visibility and preserves concurrent and s
   assert.ok((await callHandler(authHandlers.getMyTeamAssignments, { context })).payload.occurrences.some(
     (row) => row.serving.some((entry) => entry.scheduleId === assigned.scheduleId),
   ));
+});
+
+test("published schedule email is explicitly activated, team opt-out is honored, and publication is idempotent", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("published_schedule_email_action");
+  const activatedAt = "2026-01-01T00:00:00.000Z";
+  const defaultsId = schedulingSettingsIdFor({ churchId: context.churchId });
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, defaultsId, {
+    settingsId: defaultsId,
+    churchId: context.churchId,
+    teamId: null,
+    scopeType: "church_defaults",
+    availabilityAutomationEnabled: true,
+    availabilityAutomationActivatedAt: activatedAt,
+    availabilityEmailDeliveryEnabled: true,
+    availabilityEmailDeliveryActivatedAt: activatedAt,
+    automaticPublishedScheduleNotificationsEnabled: false,
+    automaticPublishedScheduleNotificationsActivatedAt: null,
+    automaticPublishedScheduleNotificationsDisabledAt: activatedAt,
+    availabilitySmsDeliveryEnabled: false,
+  }, { merge: true });
+
+  const publishedWhileOff = await seedAssignedSchedule(context, "published_email_off");
+  await publishTestSchedule(context, publishedWhileOff.scheduleId);
+  const offActionId = createHash("sha256")
+    .update(`${context.churchId}|published_schedule_assignment_email|${publishedWhileOff.scheduleId}`)
+    .digest("hex");
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, offActionId), null,
+    "publishing while disabled does not create catch-up work later");
+
+  const missingConfirmation = await callHandler(authHandlers.setAutomaticPublishedScheduleNotifications, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: 0, confirmed: false },
+  });
+  assert.equal(missingConfirmation.statusCode, 409);
+  const activated = await callHandler(authHandlers.setAutomaticPublishedScheduleNotifications, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(activated.statusCode, 200, JSON.stringify(activated.payload));
+  assert.equal(activated.payload.defaults.automaticPublishedScheduleNotificationsEnabled, true);
+  assert.ok(activated.payload.defaults.automaticPublishedScheduleNotificationsActivatedAt);
+
+  const optedOut = await seedAssignedSchedule(context, "published_email_team_optout");
+  const optedOutOverrideId = schedulingSettingsIdFor({ churchId: context.churchId, teamId: optedOut.media.teamId });
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, optedOutOverrideId, {
+    settingsId: optedOutOverrideId, churchId: context.churchId, teamId: optedOut.media.teamId,
+    scopeType: "team_override", mode: "inherit", automaticPublishedScheduleNotificationsMode: "disabled",
+  }, { merge: true });
+  await publishTestSchedule(context, optedOut.scheduleId);
+  const optedOutActionId = createHash("sha256")
+    .update(`${context.churchId}|published_schedule_assignment_email|${optedOut.scheduleId}`)
+    .digest("hex");
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, optedOutActionId), null,
+    "a team opt-out does not create initial notification work");
+
+  const assigned = await seedAssignedSchedule(context, "published_email_on");
+  const overrideId = schedulingSettingsIdFor({ churchId: context.churchId, teamId: assigned.media.teamId });
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, overrideId, {
+    settingsId: overrideId,
+    churchId: context.churchId,
+    teamId: assigned.media.teamId,
+    scopeType: "team_override",
+    mode: "inherit",
+    automaticPublishedScheduleNotificationsMode: "inherit",
+  }, { merge: true });
+
+  const publications = await Promise.all([
+    callHandler(authHandlers.publishTeamSchedule, { context, params: { scheduleId: assigned.scheduleId } }),
+    callHandler(authHandlers.publishTeamSchedule, { context, params: { scheduleId: assigned.scheduleId } }),
+  ]);
+  assert.ok(publications.every((result) => result.statusCode === 200));
+  const actionId = createHash("sha256")
+    .update(`${context.churchId}|published_schedule_assignment_email|${assigned.scheduleId}`)
+    .digest("hex");
+  const queued = await getDoc(COLLECTIONS.teamSchedulingActions, actionId);
+  assert.equal(queued.actionType, "published_schedule_assignment_notification");
+  assert.equal(queued.scheduleId, assigned.scheduleId);
+  assert.equal(queued.assignmentSnapshotHash.length > 0, true);
+  assert.equal(queued.state, "pending");
+  assert.equal(queued.enabled, true);
+  assert.equal(queued.cycleId, "", "manual schedules do not require a scheduling cycle");
+
+  const republished = await callHandler(authHandlers.publishTeamSchedule, {
+    context, params: { scheduleId: assigned.scheduleId },
+  });
+  assert.equal(republished.statusCode, 200);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedulingActions, actionId)).createdAt, queued.createdAt,
+    "a repeated publication request preserves the first logical notification operation");
+
+  const unpublished = await callHandler(authHandlers.unpublishTeamSchedule, {
+    context, params: { scheduleId: assigned.scheduleId },
+  });
+  assert.equal(unpublished.statusCode, 200);
+  const cancelled = await getDoc(COLLECTIONS.teamSchedulingActions, actionId);
+  assert.equal(cancelled.cancelRequestedAt.length > 0, true);
+  assert.equal(cancelled.state, "pending", "the processor must reconcile queued intents after unpublish");
+  const republishAfterCancel = await callHandler(authHandlers.publishTeamSchedule, {
+    context, params: { scheduleId: assigned.scheduleId },
+  });
+  assert.equal(republishAfterCancel.statusCode, 200);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedulingActions, actionId)).cancelRequestedAt, cancelled.cancelRequestedAt,
+    "republishing cannot revive unsent work from the prior publication");
 });
 
 test("failed publication follow-ups stay durable and recover after the HTTP request", async (t) => {

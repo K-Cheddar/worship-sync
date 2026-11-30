@@ -32,7 +32,7 @@ describe("ScheduleMessagesPanel", () => {
     render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} intents={[]} members={[
       { memberId: "candidate", churchId: "church-1", firstName: "Rae", lastName: "Rivera", positionIds: ["camera"], blockoutDates: [] },
       { memberId: "unrelated", churchId: "church-1", firstName: "Other", lastName: "Team", positionIds: [], blockoutDates: [] },
-    ]} duplicateFirstNames={new Set()} counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0, optedOut: 0 }} loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} replacementVacancies={[vacancy]} onPrepareReplacement={onPrepare} />);
+    ]} publishedScheduleNotification={null} duplicateFirstNames={new Set()} counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} replacementVacancies={[vacancy]} onPrepareReplacement={onPrepare} />);
     await user.click(screen.getByText("Invite a replacement by text message"));
     expect(screen.getByRole("button", { name: "Review replacement text message" })).toBeDisabled();
     await user.click(screen.getByRole("combobox", { name: /Vacant or declined assignment/ }));
@@ -96,10 +96,11 @@ describe("ScheduleMessagesPanel", () => {
       <ScheduleMessagesPanel
         open
         onOpenChange={jest.fn()}
+        publishedScheduleNotification={null}
         intents={[assignmentIntent, replacementIntent, uncertainIntent]}
         members={[]}
         duplicateFirstNames={new Set()}
-        counts={{ requested: 3, accepted: 1, delivered: 1, failed: 0, uncertain: 1, responded: 0, waiting: 3, optedOut: 0 }}
+        counts={{ requested: 3, accepted: 1, delivered: 1, failed: 0, uncertain: 1, responded: 0, waiting: 3, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
         loading={false}
         nextCursor="older"
         sendingIntentId=""
@@ -120,5 +121,48 @@ describe("ScheduleMessagesPanel", () => {
     expect(onSend).toHaveBeenCalledWith(assignmentIntent);
     expect(onCloseInvitation).toHaveBeenCalledWith(replacementIntent);
     expect(onLoadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows skipped recipient reasons while prepared email waits for live eligibility checks", () => {
+    const guestIntent = intent({
+      intentId: "intent-guest-email",
+      intentType: "schedule_assignment_email_notification",
+      recipientType: "guest",
+      channel: "email",
+      status: "ready",
+      preparationEligibility: "guest_assignment_unsupported",
+      messagePreview: "",
+    });
+    render(
+      <ScheduleMessagesPanel
+        open
+        onOpenChange={jest.fn()}
+        publishedScheduleNotification={{
+          enabled: true,
+          published: true,
+          actionState: "pending",
+          result: { emailEligibleCount: 2, suppressedCount: 1 },
+        }}
+        intents={[guestIntent]}
+        members={[]}
+        duplicateFirstNames={new Set()}
+        counts={{ requested: 1, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0,
+          waiting: 1, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
+        loading={false}
+        nextCursor=""
+        sendingIntentId=""
+        getVolunteerResponse={() => "waiting"}
+        onSend={jest.fn()}
+        onCloseInvitation={jest.fn()}
+        onLoadOlder={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Initial schedule email is queued for 2 eligible volunteers; 1 skipped (1 other).",
+    );
+    expect(screen.getByText(/Eligibility check pending/)).toBeInTheDocument();
+    expect(screen.getByText(/Guest assignments are not included in automatic schedule email/)).toBeInTheDocument();
+    expect(screen.getByText(/Delivery checks current eligibility again before sending/)).toBeInTheDocument();
   });
 });

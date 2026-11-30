@@ -101,6 +101,9 @@ export const createSchedulingCycleHandlers = ({
       availabilityEmailDeliveryActivatedAt: null,
       availabilityEmailDeliveryDisabledAt: null,
       availabilitySmsDeliveryEnabled: false,
+      automaticPublishedScheduleNotificationsEnabled: false,
+      automaticPublishedScheduleNotificationsActivatedAt: null,
+      automaticPublishedScheduleNotificationsDisabledAt: null,
       automaticDraftPreparationEnabled: false,
       automaticDraftPreparationActivatedAt: null,
       automaticDraftPreparationDisabledAt: null,
@@ -120,6 +123,7 @@ export const createSchedulingCycleHandlers = ({
       revision: 0,
       settings: null,
       automaticDraftPreparationMode: "inherit",
+      automaticPublishedScheduleNotificationsMode: "inherit",
       createdAt: null,
       updatedAt: null,
     } : null;
@@ -304,6 +308,9 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
           availabilitySmsDeliveryEnabled: false,
+          automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
+          automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
+          automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -340,6 +347,10 @@ export const createSchedulingCycleHandlers = ({
       if (draftPreparationMode !== undefined && !["inherit", "disabled"].includes(draftPreparationMode)) {
         throw httpError(400, "Choose inherited draft preparation or disable it for this team.");
       }
+      const publishedNotificationsMode = req.body?.automaticPublishedScheduleNotificationsMode;
+      if (publishedNotificationsMode !== undefined && !["inherit", "disabled"].includes(publishedNotificationsMode)) {
+        throw httpError(400, "Choose inherited published schedule notifications or disable them for this team.");
+      }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = overrideId(churchId, teamId);
       const saved = await saveRevisionedSettings({
@@ -357,6 +368,7 @@ export const createSchedulingCycleHandlers = ({
           mode,
           settings,
           automaticDraftPreparationMode: draftPreparationMode || current?.automaticDraftPreparationMode || "inherit",
+          automaticPublishedScheduleNotificationsMode: publishedNotificationsMode || current?.automaticPublishedScheduleNotificationsMode || "inherit",
           revision,
           updatedAt: timestamp,
           audit: { updatedBy: actorUid(actor) },
@@ -449,6 +461,9 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
           availabilitySmsDeliveryEnabled: false,
+          automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
+          automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
+          automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -521,6 +536,9 @@ export const createSchedulingCycleHandlers = ({
               : null,
             availabilityEmailDeliveryDisabledAt: enabled ? null : timestamp,
             availabilitySmsDeliveryEnabled: false,
+            automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
+            automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
+            automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
             automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
             automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
             automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -578,6 +596,9 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
           availabilitySmsDeliveryEnabled: false,
+          automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
+          automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
+          automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
           automaticDraftPreparationEnabled: enabled,
           automaticDraftPreparationActivatedAt: enabled
             ? (current?.automaticDraftPreparationEnabled ? current.automaticDraftPreparationActivatedAt || timestamp : timestamp)
@@ -598,6 +619,89 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, defaults: saved });
     } catch (error) {
       return sendError(res, error, "Could not update automatic draft preparation.");
+    }
+  };
+
+  const setAutomaticPublishedScheduleNotifications = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const actor = await requireAdminSession(req, churchId);
+      await readChurch(churchId);
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean") {
+        throw httpError(400, "Choose whether published schedule email notifications are enabled.");
+      }
+      if (enabled && req.body?.confirmed !== true) {
+        throw httpError(409, "Confirm that newly published schedules should email eligible assigned volunteers.");
+      }
+      const expectedRevision = revisionNumber(req.body?.revision);
+      const id = defaultsId(churchId);
+      const saved = await saveRevisionedSettings({
+        collection: COLLECTIONS.teamSchedulingAutomationSettings,
+        id,
+        churchId,
+        expectedRevision,
+        buildNext: (current, revision, timestamp) => {
+          if (enabled && current?.availabilityAutomationEnabled !== true) {
+            throw httpError(409, "Enable church scheduling automation before enabling published schedule notifications.");
+          }
+          if (enabled && current?.availabilityEmailDeliveryEnabled !== true) {
+            throw httpError(409, "Enable automatic email delivery before enabling published schedule notifications.");
+          }
+          return {
+            ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
+            settingsId: id,
+            churchId,
+            teamId: null,
+            scopeType: "church_defaults",
+            settings: current?.settings || DEFAULT_SCHEDULING_AUTOMATION_SETTINGS,
+            availabilityAutomationEnabled: current?.availabilityAutomationEnabled === true,
+            availabilityFormCreationEnabled: current?.availabilityFormCreationEnabled === true,
+            availabilityFormCreationActivatedAt: current?.availabilityFormCreationActivatedAt || null,
+            availabilityFormCreationDisabledAt: current?.availabilityFormCreationDisabledAt || null,
+            availabilityAutomationActivatedAt: current?.availabilityAutomationActivatedAt || null,
+            availabilityAutomationDisabledAt: current?.availabilityAutomationDisabledAt || null,
+            availabilityEmailDeliveryEnabled: current?.availabilityEmailDeliveryEnabled === true,
+            availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
+            availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
+            availabilitySmsDeliveryEnabled: false,
+            automaticPublishedScheduleNotificationsEnabled: enabled,
+            automaticPublishedScheduleNotificationsActivatedAt: enabled
+              ? (current?.automaticPublishedScheduleNotificationsEnabled
+                ? current.automaticPublishedScheduleNotificationsActivatedAt || timestamp
+                : timestamp)
+              : null,
+            automaticPublishedScheduleNotificationsDisabledAt: enabled ? null : timestamp,
+            automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
+            automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
+            automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
+            notificationDeliveryEnabled: current?.notificationDeliveryEnabled === true,
+            notificationDeliveryActivatedAt: current?.notificationDeliveryActivatedAt || null,
+            notificationDeliveryDisabledAt: current?.notificationDeliveryDisabledAt || null,
+            revision,
+            updatedAt: timestamp,
+            audit: { updatedBy: actorUid(actor) },
+          };
+        },
+      });
+      await recordSettingsAudit({
+        actor,
+        churchId,
+        revision: saved.revision,
+        type: enabled
+          ? "published_schedule_notifications_enabled"
+          : "published_schedule_notifications_disabled",
+        details: {
+          automaticPublishedScheduleNotificationsEnabled: enabled,
+          availabilityAutomationEnabled: saved.availabilityAutomationEnabled === true,
+          availabilityEmailDeliveryEnabled: saved.availabilityEmailDeliveryEnabled === true,
+          availabilitySmsDeliveryEnabled: false,
+        },
+      });
+      return res.json({ success: true, defaults: saved, availabilitySmsDeliveryEnabled: false });
+    } catch (error) {
+      return sendError(res, error, "Could not update published schedule notifications.");
     }
   };
 
@@ -963,6 +1067,7 @@ export const createSchedulingCycleHandlers = ({
     setAvailabilityAutomation,
     setAvailabilityEmailDelivery,
     setAutomaticDraftPreparation,
+    setAutomaticPublishedScheduleNotifications,
     authorizeSchedulingEmailCatchUp,
     authorizeSchedulingDraftPreparation,
     ensureSchedulingCycle,

@@ -1,10 +1,10 @@
 # Scheduling Cycles Contract
 
-**Contract status:** Availability email delivery and automated draft preparation are implemented behind independent opt-in settings and existing server/environment gates. Firestore emulator verification uses controlled providers. Production activation, index deployment, and a real-church demo remain separate steps.
+**Contract status:** Availability email delivery, automated draft preparation, and opt-in email notifications after manual schedule publication are implemented behind independent settings and existing server/environment gates. Production activation, index deployment, and a real-church demo remain separate steps.
 
 **Approval source:** Product-owner request, “WorshipSync — Phase 2: Scheduling Cycles and Automation Settings,” supplied 2026-11-23.
 
-**Last reviewed:** 2026-11-29
+**Last reviewed:** 2026-11-30
 
 ## Purpose
 
@@ -14,7 +14,7 @@ A scheduling cycle coordinates the existing availability and team-schedule workf
 
 Church administrators configure monthly church-wide defaults in the existing Teams and Services settings area. A team leader may inherit those defaults, customize the team’s timing, or disable cycle planning for a team they manage. A chronological preview shows the target period, calculated local dates and times, future planned actions, and the manual publication step. The existing Teams schedule workspace may show a compact summary for its selected period.
 
-Saving timing settings or viewing a preview does not activate processing. The church automation master, automatic form creation, automatic draft preparation, automatic email delivery, and automatic SMS delivery remain independent. Existing churches default to draft preparation disabled. Enabling or disabling it records a revision-safe activation boundary and is audited; it does not enable form creation or email. Email still requires explicit confirmation and the server environment gate. Automatic SMS remains disabled. Manual schedule and SMS workflows remain available.
+Saving timing settings or viewing a preview does not activate processing. The church automation master, automatic form creation, automatic draft preparation, automatic email delivery, and automatic SMS delivery remain independent. Existing churches default to draft preparation and published-schedule email disabled. Published-schedule email requires explicit administrator confirmation, the church master and email settings, the server environment gate, and a team that inherits rather than opts out. Automatic SMS remains disabled. Manual schedule and SMS workflows remain available.
 
 ## Expected behavior
 
@@ -27,7 +27,7 @@ Saving timing settings or viewing a preview does not activate processing. The ch
 - Automatic draft preparation is a separate durable action. It can run with form creation and email delivery disabled, after the saved availability response deadline, using current occurrence-scoped roster answers, Time Off, serving frequency, recurring availability, active team/position eligibility, and the same Auto-fill planner as the manual workspace. Unanswered availability remains neutral under current manual Auto-fill rules. No associated form is required; existing roster occurrence answers remain the source of explicit availability. The action records a concise saved result and is idempotent.
 - Draft preparation creates or reuses the existing `teamSchedules` document, adds only empty assignment cells, and leaves existing assignments untouched. Multiple owners, ambiguous occurrence identity, changed staffing shape, and unsafe overlaps are held for review. A transactional action fence and assignment-batch checks prevent a stale worker from writing after claim recovery or publication. A completed partial draft is successful and reports open positions.
 - A separate draft-ready notification action can retry delivery without rerunning preparation. It rechecks team authorization, account status, contact, preference, cycle, and unpublished schedule before dispatch. Uncertain provider outcomes are held for review. The email says the schedule is a draft and links to its authenticated workspace. Publication remains manual; draft preparation does not expose assignments to volunteers or trigger assignment confirmations or reminders.
-- Automatic SMS and Phase 5 workflows remain disabled.
+- Automatic SMS remains disabled. Phase 5A adds a separate opt-in email action only after a leader manually publishes a schedule; it does not publish schedules, send automatic SMS, send confirmation follow-ups, or send service reminders.
 - The server is authoritative for validation, timezone conversion, authorization, persistence, and configuration revisions. Browser Firestore access remains denied by the existing rules.
 - If cycle settings or preview data cannot load, the ordinary Teams scheduling workflow remains available.
 
@@ -173,3 +173,23 @@ Emergency disable: use **Disable email delivery** first to stop new provider cal
 - **Why:** A useful draft can be prepared consistently while assignments and publication remain under leader control.
 - **Approval source/date:** Product-owner Phase 4 request supplied 2026-11-29.
 - **Affected workflow/contract:** `prepare_schedule_draft`, draft-ready leader notification, and manual schedule publication.
+
+## Phase 5A automated published-schedule notifications
+
+The current Phase 5A request supplied 2026-11-30 authorizes one grouped initial email per eligible volunteer after an authorized leader manually publishes a schedule. Automatic publication, confirmations, reminders, replacement invitations, automatic SMS, production activation, index deployment, and scheduler configuration are outside this phase.
+
+The church-level `automaticPublishedScheduleNotificationsEnabled` setting defaults off and has its own activation boundary. Only a church administrator can enable it, after the church automation master and existing automatic email setting are active. Team setting `automaticPublishedScheduleNotificationsMode` inherits or opts out. A setting change is revision-safe and audited. Timing saves, cycle creation/preparation, previews, and currently published schedules do not enqueue work. Only a new Draft-to-Published transition reads current settings and writes the durable action in the same publication transaction.
+
+The action uses a stable church/schedule identity, publication boundary, and assignment snapshot. It is discoverable without a cycle and is recovered by the existing bounded processor. `dry-run` reads only; `execute` persists recipient intents but never calls the email provider; `live` rechecks church/team scope, all activation boundaries, publication, assignments, account/roster, contact, preference, email environment/configuration, action claim, and response-link expiry before sending. It uses stable recipient/member/channel intent IDs, the provider idempotency key, existing email lifecycle helpers, and the schedule delivery ledger. Preview intents do not count as accepted sends. Uncertain outcomes are held for review. Manual sends stay available and share a transactional action fence with automation; completed manual delivery ledger rows reconcile before automatic sends. A stale manual-send marker after interruption requires review.
+
+Recipients are current primary roster assignments with usable email; members do not need a linked WorshipSync account. Existing manual email behavior excludes schedule guests, and Phase 5A preserves that policy. Shadows, inactive/archived members, inactive linked accounts, disabled assignment-email preferences, and missing email contacts are not sent; skipped recipients remain visible in durable history. Grouped occurrences are included in one recipient email with service, local date/time, position, team and church name. The authoritative church timezone is required; it never falls back. Accountless roster volunteers use the existing signed response link, while signed-in volunteers retain My Schedule and existing responses. Schedule edits after publication suppress queued stale content and remain on the manual update workflow. Unpublishing cancels unsent work. Republishing does not create a second logical identity or reset responses. No historical catch-up occurs.
+
+The operation performs bounded reads (200 recipients, 1,000 slots, 500 intents) and bounded provider dispatch per run. It uses the existing `teamSchedulingActions` due-action indexes, a single-field `operationId` intent query, and the existing schedule history composite index `(churchId, sourceId, sourceType, createdAt)`; no production index deployment is authorized.
+
+See the [Phase 5A verification report](../testing/phase5a-published-notifications.md) for the actual scenario matrix, focused test results, controlled demo and remaining rollout requirements.
+
+- **Question/problem:** Should a published schedule automatically notify volunteers?
+- **Approved behavior:** Only after explicit church administrator activation and a real manual Draft-to-Published transition, send grouped assignment email through the existing bounded processor. Keep the team opt-out, automation master, email setting, server gate, history and response link safeguards; never send historical catch-up or automatic SMS.
+- **Why:** Leaders retain control of assignments and publication while opting into prompt volunteer notice.
+- **Approval source/date:** Product-owner Phase 5A request supplied 2026-11-30.
+- **Affected workflow/contract:** Scheduling Automation settings, manual schedule publication, assignment email, Schedule Messages history and volunteer responses.

@@ -1740,6 +1740,10 @@ app.post(
   authHandlers.setAvailabilityEmailDelivery,
 );
 app.post(
+  "/api/churches/:churchId/scheduling-automation/published-schedule-notifications",
+  authHandlers.setAutomaticPublishedScheduleNotifications,
+);
+app.post(
   "/api/churches/:churchId/scheduling-automation/draft-preparation",
   authHandlers.setAutomaticDraftPreparation,
 );

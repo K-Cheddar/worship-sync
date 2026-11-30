@@ -19,8 +19,10 @@ const intentStatusLabels = {
   preview: "Preview · not sent",
   ready: "Prepared · not sent",
   sending: "Sending · check history before retrying",
+  retryable_failure: "Retry pending",
   sent: "Sent",
   failed: "Failed · check delivery outcome",
+  review_required: "Needs review",
   unknown: "Unconfirmed · check history before retrying",
   suppressed: "Not sent",
 };

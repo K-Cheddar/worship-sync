@@ -18,6 +18,7 @@ import {
   getScheduleMemberAssignments,
 } from "./scheduleInitialSms.js";
 import { approveReviewedScheduleBatch, executeReviewedNotificationBatch } from "./notificationBatches.js";
+import { schedulingSettingsIdFor } from "./schedulingCycles.js";
 
 const createHarness = ({
   providerSend,
@@ -152,7 +153,8 @@ const createHarness = ({
       notificationDeliveries: "notificationDeliveries",
       teamSchedules: "teamSchedules", teamRosterMembers: "teamRosterMembers", churches: "churches",
     churchMessagingConfigs: "churchMessagingConfigs", smsConsents: "smsConsents",
-    teamPositions: "teamPositions",
+    teamPositions: "teamPositions", teamSchedulingAutomationSettings: "teamSchedulingAutomationSettings",
+    teamSchedulingActions: "teamSchedulingActions",
     },
     assertCsrf: assertCsrf || (async () => undefined),
     createId: (prefix) => `${prefix}_${++nextId}`,
@@ -1704,6 +1706,7 @@ test("shared intents cover every requested volunteer notification event", () => 
     "availability_request", "availability_reminder", "assignment_notification",
     "assignment_confirmation", "schedule_change", "replacement_request",
     "schedule_initial_notification",
+    "schedule_assignment_email_notification",
     "custom_message",
   ]);
   for (const intentType of NOTIFICATION_INTENT_TYPES) {
@@ -1712,6 +1715,53 @@ test("shared intents cover every requested volunteer notification event", () => 
       memberId: "member_a", idempotencyKey: `${intentType}|one`, message: "Preview only", now: "now",
     }).status, "preview");
   }
+});
+
+test("schedule message history includes published email status without exposing send credentials", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  const actionId = `h_${Buffer.from(`${h.churchId}|published_schedule_assignment_email|${scheduleId}`).toString("hex")}`;
+  const defaultsId = schedulingSettingsIdFor({ churchId: h.churchId });
+  const overrideId = schedulingSettingsIdFor({ churchId: h.churchId, teamId: h.schedule.teamId });
+  h.storeFor("teamSchedulingAutomationSettings").set(defaultsId, {
+    availabilityAutomationEnabled: true,
+    automaticPublishedScheduleNotificationsEnabled: true,
+    availabilityEmailDeliveryEnabled: true,
+  });
+  h.storeFor("teamSchedulingAutomationSettings").set(overrideId, {
+    automaticPublishedScheduleNotificationsMode: "inherit",
+  });
+  h.storeFor("teamSchedulingActions").set(actionId, {
+    actionId, churchId: h.churchId, scheduleId, state: "pending", enabled: true,
+    result: { emailEligibleCount: 1, acceptedCount: 0, pendingCount: 1 },
+  });
+  h.storeFor("notificationIntents").set("published-email-intent", {
+    intentId: "published-email-intent", churchId: h.churchId, teamId: h.schedule.teamId,
+    intentType: "schedule_assignment_email_notification", channel: "email", status: "ready",
+    sourceType: "team_schedule", sourceId: scheduleId, operationId: actionId,
+    memberId: h.member.memberId, recipientId: h.member.memberId, recipientEmail: "private@example.com",
+    providerIdempotencyKey: "private-provider-key", occurrenceId: "occ_1", cellKey: "position::0",
+    createdAt: "2026-11-30T16:00:00.000Z", updatedAt: "2026-11-30T16:00:00.000Z",
+  });
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId } }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.payload.intents.length, 1);
+  assert.equal(response.payload.intents[0].intentType, "schedule_assignment_email_notification");
+  assert.equal(response.payload.intents[0].channel, "email");
+  assert.equal(response.payload.intents[0].previewEligible, false);
+  assert.equal(response.payload.intents[0].recipientEmail, undefined);
+  assert.equal(response.payload.intents[0].providerIdempotencyKey, undefined);
+  assert.deepEqual(response.payload.publishedScheduleNotification, {
+    enabled: true,
+    published: true,
+    actionState: "pending",
+    lastError: "",
+    result: { emailEligibleCount: 1, acceptedCount: 0, pendingCount: 1 },
+    cancelRequestedAt: "",
+  });
 });
 
 test("notification intent creation retains the original declining assignment holder", () => {

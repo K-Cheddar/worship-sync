@@ -1611,6 +1611,7 @@ const ScheduleTab = ({
   const [autoFilling, setAutoFilling] = useState(false);
   const {
     intents: scheduleNotificationIntents,
+    publishedScheduleNotification,
     nextCursor: scheduleNotificationNextCursor,
     loading: loadingScheduleNotifications,
     refresh: refreshScheduleNotificationHistory,
@@ -1650,12 +1651,22 @@ const ScheduleTab = ({
     const responseTrackedIntents = scheduleNotificationIntents.filter((intent) => intent.intentType !== "schedule_initial_notification");
     const responded = responseTrackedIntents.filter((intent) => {
       if (intent.intentType === "replacement_request") return Boolean(intent.replacementResolvedAt);
+      if (intent.intentType === "schedule_assignment_email_notification") {
+        return Object.values(selectedSchedule?.responses || {}).some((occurrenceResponses) =>
+          Object.values(occurrenceResponses || {}).some((response) =>
+            response?.memberId === intent.memberId && ["accepted", "declined"].includes(response.response),
+          ),
+        );
+      }
       const response = selectedSchedule?.responses?.[intent.occurrenceId]?.[intent.cellKey || ""];
       return response?.memberId === intent.memberId && ["accepted", "declined"].includes(response.response);
     }).length;
     return {
       requested: scheduleNotificationIntents.length,
       accepted: scheduleNotificationIntents.filter((intent) => ["accepted", "sent", "delivered"].includes(intent.attemptStatus || "")).length,
+      emailAccepted: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && intent.status === "sent").length,
+      emailPending: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["ready", "sending", "retryable_failure"].includes(intent.status)).length,
+      emailNeedsReview: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)).length,
       delivered: scheduleNotificationIntents.filter((intent) => intent.attemptStatus === "delivered").length,
       failed: scheduleNotificationIntents.filter((intent) => ["failed", "undelivered"].includes(intent.attemptStatus || "")).length,
       uncertain: scheduleNotificationIntents.filter((intent) => intent.status === "unknown" || intent.attemptOutcome === "unknown").length,
@@ -1671,6 +1682,7 @@ const ScheduleTab = ({
     (intent) =>
       ["preview", "ready"].includes(intent.status) ||
       ["failed", "undelivered"].includes(intent.attemptStatus || "") ||
+      (intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)) ||
       intent.status === "unknown" ||
       intent.attemptOutcome === "unknown",
   ).length;
@@ -7766,6 +7778,7 @@ const ScheduleTab = ({
                   open={scheduleMessagesOpen}
                   onOpenChange={setScheduleMessagesOpen}
                   intents={scheduleNotificationIntents}
+                  publishedScheduleNotification={publishedScheduleNotification}
                   members={data.members}
                   duplicateFirstNames={duplicateScheduleFirstNames}
                   counts={scheduleNotificationCounts}
@@ -7773,6 +7786,19 @@ const ScheduleTab = ({
                   nextCursor={scheduleNotificationNextCursor}
                   sendingIntentId={sendingNotificationIntentId}
                   getVolunteerResponse={(intent) => {
+                    if (intent.intentType === "schedule_assignment_email_notification") {
+                      const responses = Object.entries(selectedSchedule.assignments || {}).flatMap(([occurrenceId, cells]) =>
+                        Object.entries(cells || {}).filter(([, cell]) =>
+                          (typeof cell === "string" ? cell : cell?.primaryMemberId) === intent.memberId,
+                        ).map(([cellKey]) => selectedSchedule.responses?.[occurrenceId]?.[cellKey]),
+                      ).filter((response) => response?.memberId === intent.memberId);
+                      const accepted = responses.filter((response) => response?.response === "accepted").length;
+                      const declined = responses.filter((response) => response?.response === "declined").length;
+                      if (declined) return `declined ${declined} assignment${declined === 1 ? "" : "s"}`;
+                      if (responses.length > 0 && accepted === responses.length) return "accepted all assignments";
+                      if (accepted) return `accepted ${accepted} assignment${accepted === 1 ? "" : "s"}`;
+                      return "waiting for a response";
+                    }
                     const response = selectedSchedule.responses?.[intent.occurrenceId]?.[intent.cellKey || ""];
                     return response?.memberId === intent.memberId ? response.response : "waiting";
                   }}

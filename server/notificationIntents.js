@@ -22,6 +22,7 @@ import {
   mapWithConcurrency,
   scheduleInitialSmsIdempotencyKey,
 } from "./scheduleInitialSms.js";
+import { schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { hasPersonalizedIntakeResponseFields, intakeFormCollectsServiceAvailability } from "./teamIntakeFields.js";
 
 export const NOTIFICATION_INTENT_TYPES = Object.freeze([
@@ -32,6 +33,7 @@ export const NOTIFICATION_INTENT_TYPES = Object.freeze([
   "schedule_change",
   "replacement_request",
   "schedule_initial_notification",
+  "schedule_assignment_email_notification",
   "custom_message",
 ]);
 
@@ -43,6 +45,8 @@ export const NOTIFICATION_INTENT_STATUSES = Object.freeze([
   "failed",
   "unknown",
   "suppressed",
+  "retryable_failure",
+  "review_required",
 ]);
 export const NOTIFICATION_SEND_STALE_AFTER_MS = 2 * 60 * 1000;
 export const NOTIFICATION_PREVIEW_TTL_MS = 10 * 60 * 1000;
@@ -791,6 +795,12 @@ export const createNotificationIntentHandlers = ({
       sentAt: intent.sentAt || "",
       replacementResolvedAt: intent.replacementResolvedAt || "",
       messagePreview: messagePreview,
+      operationId: intent.operationId || "",
+      suppressionReason: intent.suppressionReason || "",
+      reviewReason: intent.reviewReason || "",
+      failureClassification: intent.failureClassification || "",
+      providerAcceptedAt: intent.providerAcceptedAt || "",
+      ...(intent.preparationEligibility ? { preparationEligibility: intent.preparationEligibility } : {}),
       ...extra,
     };
   };
@@ -844,7 +854,7 @@ export const createNotificationIntentHandlers = ({
       const filters = formId
         ? [{ field: "formId", value: formId }, { field: "channel", value: "sms" }]
         : scheduleId
-          ? [{ field: "sourceId", value: scheduleId }, { field: "sourceType", value: "team_schedule" }, { field: "channel", value: "sms" }]
+          ? [{ field: "sourceId", value: scheduleId }, { field: "sourceType", value: "team_schedule" }]
           : [{ field: "channel", value: "sms" }];
       const limit = Math.max(1, Math.min(100, Number.parseInt(req.query?.limit, 10) || 50));
       const cursor = normalize(req.query?.cursor);
@@ -872,7 +882,7 @@ export const createNotificationIntentHandlers = ({
       if (scheduleAccess) {
         scheduleAccess = await authorizeScheduleSource(req, churchId, scheduleId, intents.map((intent) => intent.cellKey));
       }
-      const attemptByIntentId = await loadAttemptsForIntents(churchId, intents);
+      const attemptByIntentId = await loadAttemptsForIntents(churchId, intents.filter((intent) => intent.channel !== "email"));
       const recipients = formId
         ? await listChurchDocs(COLLECTIONS.teamIntakeRecipients, churchId, [{ field: "formId", value: formId }], 1000)
         : [];
@@ -880,18 +890,20 @@ export const createNotificationIntentHandlers = ({
       const schedule = scheduleAccess?.schedule || null;
       const enriched = await Promise.all(intents.map(async (intent) => {
         let currentIntent = intent;
-        if ((intent.status === "sending" && isStaleSending(intent)) || intent.status === "unknown") {
+        if (intent.channel !== "email" && ((intent.status === "sending" && isStaleSending(intent)) || intent.status === "unknown")) {
           currentIntent = await markUnknownAfterInterruption(intent);
         }
-        const attempt = currentIntent.attemptId
+        const attempt = currentIntent.channel === "email" ? null : currentIntent.attemptId
           ? await getDoc(COLLECTIONS.smsDeliveryAttempts, currentIntent.attemptId)
           : attemptByIntentId.get(currentIntent.intentId);
         const recipient = recipientById.get(currentIntent.recipientId);
         const response = schedule?.responses?.[currentIntent.occurrenceId]?.[currentIntent.cellKey || ""];
-        const previewEligible = ["preview", "ready", "failed"].includes(currentIntent.status);
+        const previewEligible = currentIntent.channel !== "email" && ["preview", "ready", "failed"].includes(currentIntent.status);
         return safeIntentProjection(currentIntent, {
           previewEligible,
-          previewError: currentIntent.status === "unknown"
+          previewError: currentIntent.channel === "email"
+            ? currentIntent.reviewReason || currentIntent.suppressionReason || ""
+            : currentIntent.status === "unknown"
             ? "Provider outcome is uncertain. Review delivery history before taking further action."
             : previewEligible ? "Open the message preview to recheck eligibility and approve its current content." : "",
           ...(attempt ? { attemptStatus: attempt.status, attemptOutcome: attempt.outcome || "" } : {}),
@@ -899,7 +911,32 @@ export const createNotificationIntentHandlers = ({
           responded: Boolean(recipient?.respondedAt || (response?.memberId === currentIntent.memberId && ["accepted", "declined"].includes(response.response))),
         });
       }));
-      return res.json({ success: true, intents: enriched, nextCursor: page.nextCursor, limit });
+      let publishedScheduleNotification = null;
+      if (scheduleId && scheduleAccess?.schedule) {
+        const [defaults, override] = await Promise.all([
+          getDoc(COLLECTIONS.teamSchedulingAutomationSettings,
+            schedulingSettingsIdFor({ churchId })),
+          getDoc(COLLECTIONS.teamSchedulingAutomationSettings,
+            schedulingSettingsIdFor({ churchId, teamId: scheduleAccess.schedule.teamId })),
+        ]);
+        const actionId = hashValue(`${churchId}|published_schedule_assignment_email|${scheduleId}`);
+        const action = await getDoc(COLLECTIONS.teamSchedulingActions, actionId);
+        const active = defaults?.availabilityAutomationEnabled === true &&
+          defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
+          defaults?.availabilityEmailDeliveryEnabled === true &&
+          (override?.automaticPublishedScheduleNotificationsMode || "inherit") !== "disabled";
+        publishedScheduleNotification = {
+          enabled: active,
+          published: scheduleAccess.schedule.published !== false,
+          actionState: action?.churchId === churchId && action?.scheduleId === scheduleId
+            ? action.state || "pending" : "",
+          lastError: action?.lastError || "",
+          result: action?.result || null,
+          cancelRequestedAt: action?.cancelRequestedAt || "",
+        };
+      }
+      return res.json({ success: true, intents: enriched, nextCursor: page.nextCursor, limit,
+        ...(publishedScheduleNotification ? { publishedScheduleNotification } : {}) });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, errorMessage: safeErrorMessage(error, "Could not load message previews."), ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}) });
     }
@@ -996,6 +1033,7 @@ export const createNotificationIntentHandlers = ({
       const churchId = normalize(req.params.churchId);
       const intent = await getDoc(COLLECTIONS.notificationIntents, normalize(req.params.intentId));
       if (!intent || intent.churchId !== churchId) throw httpError(404, "Message preview not found.");
+      if (intent.channel === "email") throw httpError(409, "Email notifications do not use text message previews.");
       const access = await authorizeIntent(req, churchId, intent);
       const authorizationFingerprint = accessFingerprintFor(access);
       if (!["preview", "ready", "failed"].includes(intent.status)) throw httpError(409, "This message is no longer available for preview.");

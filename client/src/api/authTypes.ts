@@ -410,6 +410,10 @@ export type SchedulingSettingsRecord = {
   availabilityEmailDeliveryActivatedAt?: string | null;
   availabilityEmailDeliveryDisabledAt?: string | null;
   availabilitySmsDeliveryEnabled?: boolean;
+  automaticPublishedScheduleNotificationsEnabled?: boolean;
+  automaticPublishedScheduleNotificationsActivatedAt?: string | null;
+  automaticPublishedScheduleNotificationsDisabledAt?: string | null;
+  automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
   automaticDraftPreparationEnabled?: boolean;
   automaticDraftPreparationActivatedAt?: string | null;
   automaticDraftPreparationDisabledAt?: string | null;
@@ -937,6 +941,7 @@ export type NotificationIntentType =
   | "schedule_change"
   | "replacement_request"
   | "schedule_initial_notification"
+  | "schedule_assignment_email_notification"
   | "custom_message";
 
 export type NotificationIntentStatus =
@@ -946,7 +951,9 @@ export type NotificationIntentStatus =
   | "sent"
   | "failed"
   | "unknown"
-  | "suppressed";
+  | "suppressed"
+  | "retryable_failure"
+  | "review_required";
 
 export type NotificationIntent = {
   intentId: string;
@@ -958,12 +965,13 @@ export type NotificationIntent = {
   memberId: string;
   formId?: string;
   recipientId?: string;
+  recipientType?: "guest" | "roster_member";
   batchId?: string;
   reminderRound?: number;
   occurrenceId: string;
   cellKey?: string;
   idempotencyKey?: string;
-  channel: "sms";
+  channel: "sms" | "email";
   message?: string;
   messagePreview?: string;
   status: NotificationIntentStatus;
@@ -978,10 +986,40 @@ export type NotificationIntent = {
   respondedAt?: string;
   responded?: boolean;
   replacementResolvedAt?: string;
+  operationId?: string;
+  suppressionReason?: string;
+  preparationEligibility?: string;
+  reviewReason?: string;
+  failureClassification?: string;
+  providerAcceptedAt?: string;
+  sendLeaseExpiresAt?: string;
   approvalVersion?: string;
   segmentCount?: number;
   maskedPhoneNumber?: string;
   phoneNumberSnapshot?: string;
+};
+
+export type PublishedScheduleNotificationStatus = {
+  enabled: boolean;
+  published?: boolean;
+  actionState: "pending" | "claimed" | "completed" | "skipped" | "retryable_failure" | "review_required" | "";
+  lastError?: string;
+  cancelRequestedAt?: string;
+  result?: {
+    recipientCount?: number;
+    emailEligibleCount?: number;
+    acceptedCount?: number;
+    noEmailContactCount?: number;
+    preferenceSkippedCount?: number;
+    suppressedCount?: number;
+    failedCount?: number;
+    pendingCount?: number;
+    retryableFailureCount?: number;
+    uncertainCount?: number;
+    intentCount?: number;
+    lifecycle?: string;
+    reason?: string;
+  } | null;
 };
 
 export type NotificationBatchRecipient = {
