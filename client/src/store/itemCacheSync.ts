@@ -42,9 +42,27 @@ type IncomingChange = {
   doc?: unknown;
 };
 
+export type ContentDocumentInvalidation = Pick<IncomingChange, "id" | "seq" | "deleted">;
+type ContentDocumentListener = (changes: readonly ContentDocumentInvalidation[]) => void;
+
 type CacheChange = { id: string; doc?: DBItem | DBHeading; deleted?: boolean };
 
 const itemCacheDrainers = new WeakMap<object, () => Promise<void>>();
+const contentDocumentListeners = new WeakMap<object, Set<ContentDocumentListener>>();
+
+/** Subscribe to the existing per-database PouchDB feed without receiving event bodies. */
+export const subscribeToContentDocumentChanges = (
+  db: PouchDB.Database,
+  listener: ContentDocumentListener,
+) => {
+  const listeners = contentDocumentListeners.get(db) ?? new Set<ContentDocumentListener>();
+  listeners.add(listener);
+  contentDocumentListeners.set(db, listeners);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) contentDocumentListeners.delete(db);
+  };
+};
 
 /** Wait until the current database's queued change batches have been applied. */
 export const flushItemCacheChanges = (db: PouchDB.Database) =>
@@ -381,6 +399,11 @@ export const startItemCacheSync = (
 
     const lastSequence = batch.at(-1)?.seq;
     options.onDocumentChanges?.(batch);
+    const listeners = contentDocumentListeners.get(db);
+    if (listeners?.size) {
+      const invalidations = batch.map(({ id, seq, deleted }) => ({ id, seq, deleted }));
+      listeners.forEach((listener) => listener(invalidations));
+    }
     if (lastSequence !== undefined) sequence = lastSequence;
     recordStartupAggregate("item-cache", {
       changeFeedEvents: batch.length,

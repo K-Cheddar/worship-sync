@@ -49,9 +49,15 @@ function controller(db: PouchDB.Database, initial = outline) {
     ...store, getState: () => store.getState() as unknown as RootState,
   }, () => current, publish);
   const disconnect = startItemCacheSync(db, store.dispatch, { onDocumentChanges: projection.onDocumentChanges });
-  stops.push(() => { projection.stop(); disconnect(); });
+  let feedStopped = false;
+  const stopFeed = () => {
+    if (feedStopped) return;
+    feedStopped = true;
+    disconnect();
+  };
+  stops.push(() => { projection.stop(); stopFeed(); });
   return {
-    store, publish, projection,
+    store, publish, projection, stopFeed,
     retire: () => { current = false; },
     credits: () => store.getState().undoable.present.credits,
   };
@@ -66,6 +72,25 @@ const liveLeaves = async (db: PouchDB.Database, id: string) => {
   const doc = await db.get(id, { conflicts: true });
   return 1 + (doc._conflicts?.length ?? 0);
 };
+
+it("re-reads the active PouchDB winner before republishing after synchronization", async () => {
+  const db = database();
+  await seed(db);
+  const work = controller(db);
+  await waitFor(() => expect(work.publish).toHaveBeenLastCalledWith([
+    expect.objectContaining({ id: "band", text: "Original" }),
+  ]));
+  work.stopFeed();
+  work.publish.mockClear();
+  const current = await db.get<DBCredit>(rowId);
+  await db.put({ ...current, text: "Pulled winner" });
+
+  work.projection.republishActive();
+  expect(work.publish).not.toHaveBeenCalled();
+  await waitFor(() => expect(work.publish).toHaveBeenLastCalledWith([
+    expect.objectContaining({ id: "band", text: "Pulled winner" }),
+  ]));
+});
 
 const writes = async (db: PouchDB.Database) => Number((await db.info()).update_seq);
 

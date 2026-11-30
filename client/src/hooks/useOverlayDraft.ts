@@ -11,10 +11,14 @@ const createOverlayDraftId = () => `overlay-draft-${++nextOverlayDraftId}`;
 function buildCommitPayload(
   fromRedux: OverlayInfo,
   draft: OverlayInfo,
+  dirtyFields: readonly (keyof OverlayInfo)[],
 ): OverlayInfo {
+  const patch = Object.fromEntries(
+    dirtyFields.map((field) => [field, draft[field]]),
+  ) as Partial<OverlayInfo>;
   const merged: OverlayInfo = {
     ...fromRedux,
-    ...draft,
+    ...patch,
     id: draft.id || fromRedux.id,
   };
   const d = Number(merged.duration);
@@ -30,8 +34,8 @@ function buildCommitPayload(
  */
 export function useOverlayDraft(
   selectedOverlay: OverlayInfo,
-  onCommit: (overlay: OverlayInfo) => void,
-  onDraftPendingChange?: (overlayId: string, isPending: boolean, draftId: string) => void,
+  onCommit: (overlay: OverlayInfo, changedFields?: Partial<OverlayInfo>) => void,
+  onDraftPendingChange?: (overlayId: string, isPending: boolean, draftId: string, fields?: string[]) => void,
   owner?: unknown,
 ) {
   const [draft, setDraft] = useState<OverlayInfo>(selectedOverlay);
@@ -39,6 +43,7 @@ export function useOverlayDraft(
   draftRef.current = draft;
 
   const isDirtyRef = useRef(false);
+  const dirtyFieldsRef = useRef(new Set<keyof OverlayInfo>());
   const lastCommittedRef = useRef<OverlayInfo>(selectedOverlay);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevSerializedRef = useRef("");
@@ -76,6 +81,7 @@ export function useOverlayDraft(
     draftRef.current = normalized;
     lastCommittedRef.current = normalized;
     isDirtyRef.current = false;
+    dirtyFieldsRef.current.clear();
     prevSerializedRef.current = JSON.stringify(normalized);
   }, []);
 
@@ -86,22 +92,24 @@ export function useOverlayDraft(
       const fromRedux = draftSourceRef.current;
       const draft = draftRef.current;
       if (!draft.id || draft.id !== fromRedux.id) return;
-      const next = buildCommitPayload(fromRedux, draft);
+      const fields = [...dirtyFieldsRef.current];
+      const changedFields = Object.fromEntries(fields.map((field) => [field, draft[field]])) as Partial<OverlayInfo>;
+      const next = buildCommitPayload(fromRedux, draft, fields);
       onDraftPendingChangeRef.current?.(draft.id, false, draftIdRef.current);
       draftRef.current = next;
       setDraft(next);
       lastCommittedRef.current = next;
       isDirtyRef.current = false;
-      onCommitRef.current(next);
+      dirtyFieldsRef.current.clear();
+      onCommitRef.current(next, changedFields);
     }, OVERLAY_DRAFT_DEBOUNCE_MS);
   }, []);
 
   const patchDraft = useCallback(
     (partial: Partial<OverlayInfo>) => {
       const next = { ...draftRef.current, ...partial };
-      if (!isDirtyRef.current && next.id) {
-        onDraftPendingChangeRef.current?.(next.id, true, draftIdRef.current);
-      }
+      Object.keys(partial).forEach((key) => dirtyFieldsRef.current.add(key as keyof OverlayInfo));
+      if (next.id) onDraftPendingChangeRef.current?.(next.id, true, draftIdRef.current, [...dirtyFieldsRef.current]);
       draftRef.current = next;
       isDirtyRef.current = true;
       setDraft(next);
@@ -118,10 +126,13 @@ export function useOverlayDraft(
     const fromRedux = draftSourceRef.current;
     const draft = draftRef.current;
     if (!isDirtyRef.current || draft.id !== fromRedux.id) return;
-    const next = buildCommitPayload(fromRedux, draft);
+    const fields = [...dirtyFieldsRef.current];
+    const changedFields = Object.fromEntries(fields.map((field) => [field, draft[field]])) as Partial<OverlayInfo>;
+    const next = buildCommitPayload(fromRedux, draft, fields);
     if (_.isEqual(next, lastCommittedRef.current)) {
       onDraftPendingChangeRef.current?.(draft.id, false, draftIdRef.current);
       isDirtyRef.current = false;
+      dirtyFieldsRef.current.clear();
       return;
     }
     onDraftPendingChangeRef.current?.(draft.id, false, draftIdRef.current);
@@ -129,13 +140,18 @@ export function useOverlayDraft(
     setDraft(next);
     lastCommittedRef.current = next;
     isDirtyRef.current = false;
-    onCommitRef.current(next);
+    dirtyFieldsRef.current.clear();
+    onCommitRef.current(next, changedFields);
   }, []);
 
   /** Merge into draft without scheduling Redux (parent already committed, e.g. style editor). */
   const mergeDraftLocal = useCallback((partial: Partial<OverlayInfo>) => {
     setDraft((prev) => {
       const next = { ...prev, ...partial };
+      if (isDirtyRef.current) {
+        Object.keys(partial).forEach((key) => dirtyFieldsRef.current.add(key as keyof OverlayInfo));
+        if (next.id) onDraftPendingChangeRef.current?.(next.id, true, draftIdRef.current, [...dirtyFieldsRef.current]);
+      }
       draftRef.current = next;
       return next;
     });
@@ -152,7 +168,12 @@ export function useOverlayDraft(
     if (current.id && (current.id !== incoming.id || draftOwnerRef.current !== owner)) {
       if (isDirtyRef.current && !_.isEqual(current, lastCommittedRef.current)) {
         // Redux already points at the next overlay; commit the previous overlay as-is (normalized).
-        onCommitRef.current(normalizeOverlayForSync(current));
+        const fields = [...dirtyFieldsRef.current];
+        const changedFields = Object.fromEntries(fields.map((field) => [field, current[field]])) as Partial<OverlayInfo>;
+        onCommitRef.current(
+          buildCommitPayload(draftSourceRef.current, current, fields),
+          changedFields,
+        );
       }
     }
     replaceDraft(incoming);
@@ -169,17 +190,12 @@ export function useOverlayDraft(
     }
 
     if (isDirtyRef.current) {
-      if (!_.isEqual(selectedOverlay.formatting, draftRef.current.formatting)) {
-        setDraft((d) => {
-          const next = {
-            ...selectedOverlay,
-            ...d,
-            formatting: selectedOverlay.formatting ?? d.formatting,
-          };
-          draftRef.current = next;
-          return next;
-        });
-      }
+      const localFields = Object.fromEntries(
+        [...dirtyFieldsRef.current].map((field) => [field, draftRef.current[field]]),
+      ) as Partial<OverlayInfo>;
+      const next = { ...selectedOverlay, ...localFields };
+      draftRef.current = next;
+      setDraft(next);
       prevSerializedRef.current = ser;
       return;
     }
@@ -200,11 +216,13 @@ export function useOverlayDraft(
         if (
           draft.id === fromRedux.id &&
           !_.isEqual(
-            buildCommitPayload(fromRedux, draft),
+            buildCommitPayload(fromRedux, draft, [...dirtyFieldsRef.current]),
             lastCommittedRef.current,
           )
         ) {
-          onCommitRef.current(buildCommitPayload(fromRedux, draft));
+          const fields = [...dirtyFieldsRef.current];
+          const changedFields = Object.fromEntries(fields.map((field) => [field, draft[field]])) as Partial<OverlayInfo>;
+          onCommitRef.current(buildCommitPayload(fromRedux, draft, fields), changedFields);
         }
       }
     },

@@ -78,7 +78,6 @@ import {
   DBItem,
   DBItemLists,
   DBOverlay,
-  DBOverlayTemplates,
   MONITOR_SETTINGS_POUCH_ID,
   PREFERENCES_POUCH_ID,
   QUICK_LINKS_POUCH_ID,
@@ -88,6 +87,9 @@ import {
   getControllerMediaRouteFoldersDocId,
   OverlayInfo,
   Presentation,
+  PreferencesType,
+  MonitorSettingsType,
+  QuickLinkType,
   ServiceItem,
   ServiceTime,
   TimerInfo,
@@ -123,6 +125,10 @@ import { extractMediaUrlsFromBackgrounds } from "../utils/mediaCacheUtils";
 import { persistMediaStateChanges } from "../utils/mediaDocUtils";
 import { normalizeOverlayForSync } from "../utils/overlayUtils";
 import { persistExistingOverlayDoc } from "../utils/persistOverlayDoc";
+import {
+  persistOverlayTemplatesMutation,
+  type OverlayTemplatesMutation,
+} from "../utils/persistOverlayTemplatesMutation";
 import {
   cancelBibleItemCleanupRetry,
   deleteUnusedBibleItems,
@@ -171,6 +177,16 @@ import {
   migrateLegacyCreditsToActiveOutlineIfNeeded,
 } from "../utils/dbUtils";
 import { applyPouchAudit } from "@/utils/pouchAudit";
+import {
+  applyQuickLinkMutation,
+  defaultMonitorSettingsValue,
+  defaultPreferencesValue,
+  defaultQuickLinksValue,
+  diffQuickLinks,
+  mergeSettingsFields,
+  persistPreferenceDocMutation,
+  type PreferenceMutationValues,
+} from "../utils/persistPreferenceMutation";
 import {
   loadReconciledSongV2Snapshot, pruneResolvedSongV2Conflicts, SongV2ReplicationConflictError,
 } from "../utils/songV2ReplicationConflicts";
@@ -410,29 +426,42 @@ const normalizeOverlayForPersistenceCompare = (overlay: OverlayInfo) => {
   return persistableFields;
 };
 
+const getOverlayAuthoredPatch = (
+  overlay: OverlayInfo,
+  baseline?: OverlayInfo | null,
+): Partial<OverlayInfo> => {
+  if (!baseline) return { ...overlay };
+  const currentFields = normalizeOverlayForPersistenceCompare(overlay) as Record<string, unknown>;
+  const baselineFields = normalizeOverlayForPersistenceCompare(baseline) as Record<string, unknown>;
+  const changed = Object.fromEntries(
+    Object.entries(currentFields).filter(([key, value]) =>
+      key !== "id" && !_.isEqual(baselineFields[key], value),
+    ),
+  );
+  return { id: overlay.id, ...changed } as Partial<OverlayInfo>;
+};
+
 const getChangedOverlayDocsForUndoRedo = (
   currentList: OverlayInfo[],
   previousList: OverlayInfo[],
   selectedOverlayId?: string,
-): OverlayInfo[] => {
+): Partial<OverlayInfo>[] => {
   const previousById = new Map(
     previousList.map((overlay) => [overlay.id, overlay]),
   );
 
-  return currentList.filter((overlay) => {
+  return currentList.flatMap((overlay) => {
     if (!overlay.id || overlay.id === selectedOverlayId) {
-      return false;
+      return [];
     }
 
     const previousOverlay = previousById.get(overlay.id);
     if (!previousOverlay) {
-      return false;
+      return [];
     }
 
-    return !_.isEqual(
-      normalizeOverlayForPersistenceCompare(overlay),
-      normalizeOverlayForPersistenceCompare(previousOverlay),
-    );
+    const patch = getOverlayAuthoredPatch(overlay, previousOverlay);
+    return Object.keys(patch).length > 1 ? [patch] : [];
   });
 };
 
@@ -3566,6 +3595,7 @@ listenerMiddleware.startListening({
       overlaySlice.actions.setHasPendingUpdate,
       overlaySlice.actions.setIsOverlayLoading,
       overlaySlice.actions.markOverlayPersisted,
+      overlaySlice.actions.rebaseOverlayFromRemote,
       overlaySlice.actions.bufferRemoteOverlayUpdate,
       overlaySlice.actions.markOverlayDraftPending,
       overlaySlice.actions.clearOverlayDraftPending,
@@ -3591,6 +3621,7 @@ listenerMiddleware.startListening({
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
     if (!dbAtStart) return;
+    const sessionToken = getContentDatabaseSessionToken(dbAtStart.name);
     const persistOutgoingSelection =
       overlaySlice.actions.selectOverlay.match(action);
 
@@ -3599,7 +3630,7 @@ listenerMiddleware.startListening({
       await listenerApi.delay(1500);
     }
 
-    if (db !== dbAtStart) return;
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
 
     if (
       !(listenerApi.getState() as RootState).undoable.present.overlay
@@ -3608,25 +3639,21 @@ listenerMiddleware.startListening({
       return;
     }
 
-    const readOverlayToPersist = (): OverlayInfo | undefined => {
-      if (persistOutgoingSelection) {
-        return (listenerApi.getOriginalState() as RootState).undoable.present
-          .overlay.selectedOverlay;
-      }
-      return (listenerApi.getState() as RootState).undoable.present.overlay
-        .selectedOverlay;
-    };
-
-    let overlayToPersist = readOverlayToPersist();
-
+    const sourceState = (persistOutgoingSelection
+      ? listenerApi.getOriginalState()
+      : listenerApi.getState()) as RootState;
+    const overlayToPersist = sourceState.undoable.present.overlay.selectedOverlay;
     if (!overlayToPersist?.id) {
       listenerApi.throwIfCancelled();
       listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
       return;
     }
     listenerApi.throwIfCancelled();
-    overlayToPersist = readOverlayToPersist();
-    if (!overlayToPersist?.id) {
+    const authoredPatch = getOverlayAuthoredPatch(
+      overlayToPersist,
+      sourceState.undoable.present.overlay.baseOverlay,
+    );
+    if (Object.keys(authoredPatch).length <= 1) {
       listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
       return;
     }
@@ -3634,7 +3661,11 @@ listenerMiddleware.startListening({
     let persisted: DBOverlay | undefined;
     try {
       persisted = await listenerApi.pause(
-        persistExistingOverlayDoc(dbAtStart, overlayToPersist),
+        persistExistingOverlayDoc(
+          dbAtStart,
+          authoredPatch as OverlayInfo,
+          () => db === dbAtStart && getContentDatabaseSessionToken(dbAtStart.name) === sessionToken,
+        ),
       );
     } catch (e) {
       if (isListenerCancelledTaskError(e)) {
@@ -3650,7 +3681,7 @@ listenerMiddleware.startListening({
     }
 
     listenerApi.throwIfCancelled();
-    if (db !== dbAtStart) return;
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
     listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
     listenerApi.dispatch(
       overlaySlice.actions.markOverlayPersisted(
@@ -3667,6 +3698,7 @@ listenerMiddleware.startListening({
       overlaysSlice.actions.initiateOverlayList,
       overlaysSlice.actions.updateOverlayListFromRemote,
       overlaysSlice.actions.updateOverlaysByIdFromRemote,
+      overlaysSlice.actions.removeOverlayFromListFromRemote,
       overlaysSlice.actions.setHasPendingUpdate,
       overlaysSlice.actions.acknowledgeOutlineSave,
       overlaysSlice.actions.updateInitialList,
@@ -4446,90 +4478,175 @@ listenerMiddleware.startListening({
   },
 });
 
-const preferenceSaveQueues = new WeakMap<PouchDB.Database, Map<string, Promise<void>>>();
+const preferenceSaveQueues = new WeakMap<PouchDB.Database, Map<symbol | null, Map<string, Promise<void>>>>();
 
 const serializePreferenceSave = <T,>(
   database: PouchDB.Database,
+  sessionToken: symbol | null,
   churchId: string | undefined,
   save: () => Promise<T>,
 ): Promise<T> => {
-  const databaseQueue = preferenceSaveQueues.get(database) ?? new Map<string, Promise<void>>();
+  const bySession = preferenceSaveQueues.get(database) ?? new Map<symbol | null, Map<string, Promise<void>>>();
+  const databaseQueue = bySession.get(sessionToken) ?? new Map<string, Promise<void>>();
   const key = churchId ?? "local";
   const previous = databaseQueue.get(key) ?? Promise.resolve();
   const next = previous.then(save, save);
   const settled = next.then(() => undefined, () => undefined);
   databaseQueue.set(key, settled);
-  preferenceSaveQueues.set(database, databaseQueue);
+  bySession.set(sessionToken, databaseQueue);
+  preferenceSaveQueues.set(database, bySession);
   void settled.then(() => {
     if (databaseQueue.get(key) !== settled) return;
     databaseQueue.delete(key);
-    if (databaseQueue.size === 0) preferenceSaveQueues.delete(database);
+    if (databaseQueue.size === 0) bySession.delete(sessionToken);
+    if (bySession.size === 0) preferenceSaveQueues.delete(database);
   });
   return next;
 };
 
-// handle updating preferences
+const preferenceActions = preferencesSlice.actions;
+const preferenceFieldByAction: Record<string, keyof PreferencesType> = {
+  [preferenceActions.setOverlayTargetOutputIds.type]: "overlayTargetOutputIds",
+  [preferenceActions.setDefaultSongBackgroundBrightness.type]: "defaultSongBackgroundBrightness",
+  [preferenceActions.setDefaultTimerBackgroundBrightness.type]: "defaultTimerBackgroundBrightness",
+  [preferenceActions.setDefaultBibleBackgroundBrightness.type]: "defaultBibleBackgroundBrightness",
+  [preferenceActions.setDefaultFreeFormBackgroundBrightness.type]: "defaultFreeFormBackgroundBrightness",
+  [preferenceActions.setDefaultSlidesPerRow.type]: "defaultSlidesPerRow",
+  [preferenceActions.setDefaultSlidesPerRowMobile.type]: "defaultSlidesPerRowMobile",
+  [preferenceActions.setDefaultSlidesPerRowMusic.type]: "defaultSlidesPerRowMusic",
+  [preferenceActions.setDefaultSlidesPerRowMusicMobile.type]: "defaultSlidesPerRowMusicMobile",
+  [preferenceActions.setDefaultFormattedLyricsPerRow.type]: "defaultFormattedLyricsPerRow",
+  [preferenceActions.setDefaultMediaItemsPerRow.type]: "defaultMediaItemsPerRow",
+};
+const monitorFieldByAction: Record<string, keyof MonitorSettingsType> = {
+  [preferenceActions.setMonitorShowClock.type]: "showClock",
+  [preferenceActions.setMonitorShowTimer.type]: "showTimer",
+  [preferenceActions.setMonitorClockFontSize.type]: "clockFontSize",
+  [preferenceActions.setMonitorTimerFontSize.type]: "timerFontSize",
+  [preferenceActions.setMonitorTimerId.type]: "timerId",
+  [preferenceActions.setMonitorShowNextSlide.type]: "showNextSlide",
+};
+const quickLinkActions = new Set<string>([
+  preferenceActions.setQuickLinks.type,
+  preferenceActions.setSelectedQuickLinkImage.type,
+  preferenceActions.setSelectedQuickLinkPresentation.type,
+]);
+const preferenceMutationActions = new Set([
+  preferenceActions.setDefaultPreferences.type,
+  ...Object.keys(preferenceFieldByAction),
+  ...Object.keys(monitorFieldByAction),
+  ...quickLinkActions,
+  preferenceActions.replaceMediaReferencesInPreferences.type,
+]);
+
+const changedFields = <T extends Record<string, unknown>>(before: T, after: T): Partial<T> =>
+  Object.fromEntries(Object.entries(after).filter(([key, value]) => !_.isEqual(before[key], value))) as Partial<T>;
+
+const getPreferenceMutations = (
+  action: { type: string; payload?: unknown },
+  currentRoot: RootState,
+  previousRoot: RootState,
+): PreferenceMutationValues | undefined => {
+  if (!isUndoRedoAction(action) && !preferenceMutationActions.has(action.type)) return;
+  const current = currentRoot.undoable.present.preferences;
+  const previous = previousRoot.undoable.present.preferences;
+  const result: PreferenceMutationValues = {};
+
+  if (isUndoRedoAction(action)) {
+    const preferenceFields = changedFields(
+      previous.preferences as unknown as Record<string, unknown>,
+      current.preferences as unknown as Record<string, unknown>,
+    ) as Partial<PreferencesType>;
+    const monitorFields = changedFields(
+      previous.monitorSettings as unknown as Record<string, unknown>,
+      current.monitorSettings as unknown as Record<string, unknown>,
+    ) as Partial<MonitorSettingsType>;
+    const quickLinks = diffQuickLinks(previous.quickLinks, current.quickLinks);
+    if (Object.keys(preferenceFields).length) result.preferences = preferenceFields;
+    if (Object.keys(monitorFields).length) result.monitorSettings = monitorFields;
+    if (quickLinks.additions.length || quickLinks.updates.length || quickLinks.removals.length || quickLinks.order) {
+      result.quickLinks = [quickLinks];
+    }
+    return Object.keys(result).length ? result : undefined;
+  }
+
+  if (preferenceActions.setDefaultPreferences.match(action as never)) {
+    result.preferences = action.payload as Partial<PreferencesType>;
+  } else if (preferenceActions.replaceMediaReferencesInPreferences.match(action as never)) {
+    const preferenceFields = changedFields(
+      previous.preferences as unknown as Record<string, unknown>,
+      current.preferences as unknown as Record<string, unknown>,
+    ) as Partial<PreferencesType>;
+    if (Object.keys(preferenceFields).length) result.preferences = preferenceFields;
+  } else if (preferenceFieldByAction[action.type]) {
+    const key = preferenceFieldByAction[action.type];
+    result.preferences = { [key]: current.preferences[key] } as Partial<PreferencesType>;
+  }
+
+  if (monitorFieldByAction[action.type]) {
+    const key = monitorFieldByAction[action.type];
+    result.monitorSettings = { [key]: current.monitorSettings[key] } as Partial<MonitorSettingsType>;
+  }
+
+  if (quickLinkActions.has(action.type) ||
+      preferenceActions.replaceMediaReferencesInPreferences.match(action as never)) {
+    const quickLinks = diffQuickLinks(previous.quickLinks, current.quickLinks);
+    if (quickLinks.additions.length || quickLinks.updates.length || quickLinks.removals.length || quickLinks.order) {
+      result.quickLinks = [quickLinks];
+    }
+  }
+
+  return Object.keys(result).length ? result : undefined;
+};
+
+type PendingPreferenceSave = PreferenceMutationValues;
+const pendingPreferenceSaves = new WeakMap<PouchDB.Database, Map<symbol | null, Map<string, PendingPreferenceSave>>>();
+
+const enqueuePreferenceSave = (
+  database: PouchDB.Database,
+  sessionToken: symbol | null,
+  churchId: string | undefined,
+  mutation: PreferenceMutationValues,
+) => {
+  const bySession = pendingPreferenceSaves.get(database) ?? new Map<symbol | null, Map<string, PendingPreferenceSave>>();
+  const byChurch = bySession.get(sessionToken) ?? new Map<string, PendingPreferenceSave>();
+  const key = churchId ?? "local";
+  const pending = byChurch.get(key) ?? {};
+  if (mutation.preferences) pending.preferences = { ...pending.preferences, ...mutation.preferences };
+  if (mutation.monitorSettings) pending.monitorSettings = { ...pending.monitorSettings, ...mutation.monitorSettings };
+  if (mutation.quickLinks) pending.quickLinks = [...(pending.quickLinks ?? []), ...mutation.quickLinks];
+  byChurch.set(key, pending);
+  bySession.set(sessionToken, byChurch);
+  pendingPreferenceSaves.set(database, bySession);
+};
+
+// Only authored setting actions enqueue document patches. Hydration, remote
+// projection, navigation, and render-only Redux changes have no write path.
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     const state = (currentState as RootState).undoable.present.preferences;
-    // Don't save until initialization is complete
     if (!state.isInitialized) return false;
-
-    const excluded = isAnyOf(
-      preferencesSlice.actions.initiatePreferences,
-      preferencesSlice.actions.initiateMonitorSettings,
-      preferencesSlice.actions.initiateQuickLinks,
-      preferencesSlice.actions.increaseSlides,
-      preferencesSlice.actions.increaseSlidesMobile,
-      preferencesSlice.actions.decreaseSlides,
-      preferencesSlice.actions.decreaseSlidesMobile,
-      preferencesSlice.actions.setSlides,
-      preferencesSlice.actions.setSlidesMobile,
-      preferencesSlice.actions.increaseFormattedLyrics,
-      preferencesSlice.actions.decreaseFormattedLyrics,
-      preferencesSlice.actions.setFormattedLyrics,
-      preferencesSlice.actions.setMediaItems,
-      preferencesSlice.actions.setShouldShowItemEditor,
-      preferencesSlice.actions.setIsMediaExpanded,
-      preferencesSlice.actions.setToolbarSection,
-      preferencesSlice.actions.setLastControllerConfigurationRoute,
-      preferencesSlice.actions.setOverlayControllerPanel,
-      preferencesSlice.actions.setIsLoading,
-      preferencesSlice.actions.setSelectedPreference,
-      preferencesSlice.actions.setSelectedQuickLink,
-      preferencesSlice.actions.setTab,
-      preferencesSlice.actions.setScrollbarWidth,
-      preferencesSlice.actions.updatePreferencesFromRemote,
-      preferencesSlice.actions.setMediaRouteFolder,
-      preferencesSlice.actions.initiateMediaRouteFolders,
-      preferencesSlice.actions.updateControllerMediaRouteFoldersFromRemote,
-      preferencesSlice.actions.markMediaRouteFolderPersisted,
-      preferencesSlice.actions.repairActiveMediaRouteFolders,
-      preferencesSlice.actions.replaceMediaReferencesInPreferences,
-      preferencesSlice.actions.setIsInitialized,
-    );
-    const current = (currentState as RootState).undoable.present.preferences;
-    const previous = (previousState as RootState).undoable.present.preferences;
-    const persistedPreferencesChanged = isUndoRedoAction(action)
-      ? !_.isEqual(
-        { preferences: current.preferences, monitorSettings: current.monitorSettings, quickLinks: current.quickLinks },
-        { preferences: previous.preferences, monitorSettings: previous.monitorSettings, quickLinks: previous.quickLinks },
-      )
-      : current !== previous;
-    return (
-      persistedPreferencesChanged &&
-      !excluded(action) &&
-      !isStoreResetAction(action)
+    return !isStoreResetAction(action) && Boolean(
+      getPreferenceMutations(action, currentState as RootState, previousState as RootState),
     );
   },
 
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
+    const sessionToken = dbAtStart ? getContentDatabaseSessionToken(dbAtStart.name) : null;
     const fireDbAtStart = globalFireDbInfo.db;
     const fireChurchIdAtStart = globalFireDbInfo.churchId;
-    const isCurrentScope = () =>
-      db === dbAtStart && globalFireDbInfo.churchId === fireChurchIdAtStart;
     if (!dbAtStart) return;
+    const mutation = getPreferenceMutations(
+      action,
+      listenerApi.getState() as RootState,
+      listenerApi.getOriginalState() as RootState,
+    );
+    if (!mutation) return;
+    enqueuePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, mutation);
+    const isCurrentScope = () => db === dbAtStart &&
+      globalFireDbInfo.churchId === fireChurchIdAtStart &&
+      getContentDatabaseSessionToken(dbAtStart.name) === sessionToken;
     listenerApi.dispatch(
       autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
         AUTOSAVE_DEBOUNCE_KEYS.preferences,
@@ -4541,48 +4658,63 @@ listenerMiddleware.startListening({
       listenerApi.throwIfCancelled();
 
       try {
-        await serializePreferenceSave(dbAtStart, fireChurchIdAtStart, async () => {
+        await serializePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, async () => {
         if (!isCurrentScope()) return;
+        const pendingBySession = pendingPreferenceSaves.get(dbAtStart);
+        const pendingByChurch = pendingBySession?.get(sessionToken);
+        const pending = pendingByChurch?.get(fireChurchIdAtStart ?? "local");
+        if (!pending) return;
+        pendingByChurch?.delete(fireChurchIdAtStart ?? "local");
+        if (pendingByChurch?.size === 0) pendingBySession?.delete(sessionToken);
+        if (pendingBySession?.size === 0) pendingPreferenceSaves.delete(dbAtStart);
 
-        // The queue owns the commit snapshot; queued saves always read the latest Redux state.
-        const { preferences, monitorSettings, quickLinks } = (
-          listenerApi.getState() as RootState
-        ).undoable.present.preferences;
-        const updates = [
-          { _id: PREFERENCES_POUCH_ID, docType: "preferences", preferences },
-          { _id: QUICK_LINKS_POUCH_ID, docType: "quickLinks", quickLinks },
-          { _id: MONITOR_SETTINGS_POUCH_ID, docType: "monitorSettings", monitorSettings },
-        ] as const;
         const saved: Array<Record<string, unknown>> = [];
 
-        for (const fields of updates) {
-          for (let attempt = 0; ; attempt += 1) {
-            let existing: Record<string, unknown> | undefined;
-            try {
-              existing = await dbAtStart.get<Record<string, unknown>>(fields._id);
-            } catch (error) {
-              if ((error as { status?: number }).status !== 404) throw error;
-            }
-            if (existing && Object.entries(fields).every(([key, value]) => _.isEqual(existing[key], value))) break;
-            const now = new Date().toISOString();
-            const doc = { ...(existing ?? { createdAt: now }), ...fields, updatedAt: now };
-            try {
-              const result = await dbAtStart.put(doc);
-              saved.push({ ...doc, _rev: result.rev });
-              break;
-            } catch (error) {
-              if ((error as { status?: number }).status !== 409 || attempt >= 2) throw error;
-            }
-          }
+        if (pending.preferences) {
+          const savedPreferences = await persistPreferenceDocMutation<PreferencesType>(
+            dbAtStart,
+            PREFERENCES_POUCH_ID,
+            (current) => mergeSettingsFields(current, pending.preferences!),
+            defaultPreferencesValue,
+            isCurrentScope,
+          );
+          if (savedPreferences) saved.push(savedPreferences);
         }
 
-        if (fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
-          set(
-            ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
-            cleanObject({ ...monitorSettings }),
+        if (pending.quickLinks?.length) {
+          const savedQuickLinks = await persistPreferenceDocMutation<QuickLinkType[]>(
+            dbAtStart,
+            QUICK_LINKS_POUCH_ID,
+            (current) => pending.quickLinks!.reduce(applyQuickLinkMutation, current),
+            defaultQuickLinksValue,
+            isCurrentScope,
           );
+          if (savedQuickLinks) saved.push(savedQuickLinks);
         }
-        if (saved.length && isCurrentScope() && !listenerApi.signal.aborted) {
+
+        let savedMonitorSettings: Record<string, unknown> | undefined;
+        if (pending.monitorSettings) {
+          savedMonitorSettings = await persistPreferenceDocMutation<MonitorSettingsType>(
+            dbAtStart,
+            MONITOR_SETTINGS_POUCH_ID,
+            (current) => mergeSettingsFields(current, pending.monitorSettings!),
+            defaultMonitorSettingsValue,
+            isCurrentScope,
+          );
+          if (savedMonitorSettings) saved.push(savedMonitorSettings);
+        }
+
+        if (savedMonitorSettings && pending.monitorSettings && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
+          try {
+            await update(
+              ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
+              cleanObject({ ...pending.monitorSettings }),
+            );
+          } catch (error) {
+            console.error("Could not mirror monitor settings", error);
+          }
+        }
+        if (saved.length && isCurrentScope()) {
           safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
         }
         });
@@ -4611,6 +4743,10 @@ listenerMiddleware.startListening({
     const id = getControllerMediaRouteFoldersDocId(controllerProfileId);
     const database = db;
     if (!database) return;
+    const sessionToken = getContentDatabaseSessionToken(database.name);
+    const isCurrentScope = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === sessionToken &&
+      (listenerApi.getState() as RootState).undoable.present.preferences.mediaRouteFoldersControllerProfileId === controllerProfileId;
     let databaseQueues = mediaFolderSaveQueues.get(database);
     if (!databaseQueues) {
       databaseQueues = new Map();
@@ -4618,9 +4754,9 @@ listenerMiddleware.startListening({
     }
     const previous = databaseQueues.get(id) ?? Promise.resolve();
     const save = previous.catch(() => undefined).then(async () => {
-      const saved = await patchControllerMediaRouteFolder(database, controllerProfileId, key, folderId);
+      const saved = await patchControllerMediaRouteFolder(database, controllerProfileId, key, folderId, isCurrentScope);
       const currentState = (listenerApi.getState() as RootState).undoable.present.preferences;
-      if (db !== database || currentState.mediaRouteFoldersControllerProfileId !== controllerProfileId) return;
+      if (!isCurrentScope() || currentState.mediaRouteFoldersControllerProfileId !== controllerProfileId) return;
       listenerApi.dispatch(preferencesSlice.actions.markMediaRouteFolderPersisted({ controllerProfileId, key, folderId }));
       safePostMessage({ type: "update", data: { docs: [saved], hostId: globalHostId } });
     });
@@ -4628,6 +4764,7 @@ listenerMiddleware.startListening({
     try {
       await save;
     } catch (error) {
+      if (error instanceof Error && error.message === "Controller profile save is no longer active.") return;
       console.error("Could not save controller media folder selection", error);
     } finally {
       if (databaseQueues.get(id) === save) databaseQueues.delete(id);
@@ -4636,6 +4773,7 @@ listenerMiddleware.startListening({
 });
 
 // handle updating overlay templates
+const pendingOverlayTemplateMutations = new WeakMap<PouchDB.Database, Map<symbol | null, OverlayTemplatesMutation>>();
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     const state = (currentState as RootState).undoable.present.overlayTemplates;
@@ -4670,49 +4808,79 @@ listenerMiddleware.startListening({
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
     if (!dbAtStart) return;
-    listenerApi.cancelActiveListeners();
-    await listenerApi.delay(1500);
+    const sessionToken = getContentDatabaseSessionToken(dbAtStart.name);
+    const before = (listenerApi.getOriginalState() as RootState).undoable.present.overlayTemplates;
+    const after = (listenerApi.getState() as RootState).undoable.present.overlayTemplates;
+    const mutation: OverlayTemplatesMutation = {
+      templatesByType: {},
+      defaultTemplateIdsByType: {},
+    };
+    for (const type of Object.keys(after.templatesByType) as (keyof typeof after.templatesByType)[]) {
+      if (!_.isEqual(before.templatesByType[type], after.templatesByType[type])) {
+        mutation.templatesByType![type] = after.templatesByType[type];
+      }
+    }
+    const defaultTypes = new Set([
+      ...Object.keys(before.defaultTemplateIdsByType),
+      ...Object.keys(after.defaultTemplateIdsByType),
+    ] as (keyof typeof after.templatesByType)[]);
+    for (const type of defaultTypes) {
+      if (before.defaultTemplateIdsByType[type] !== after.defaultTemplateIdsByType[type]) {
+        mutation.defaultTemplateIdsByType![type] = after.defaultTemplateIdsByType[type];
+      }
+    }
+    if (
+      Object.keys(mutation.templatesByType!).length === 0 &&
+      Object.keys(mutation.defaultTemplateIdsByType!).length === 0
+    ) return;
+    const pendingBySession = pendingOverlayTemplateMutations.get(dbAtStart) ?? new Map<symbol | null, OverlayTemplatesMutation>();
+    const pending = pendingBySession.get(sessionToken) ?? {
+      templatesByType: {},
+      defaultTemplateIdsByType: {},
+    };
+    Object.assign(pending.templatesByType!, mutation.templatesByType);
+    Object.assign(pending.defaultTemplateIdsByType!, mutation.defaultTemplateIdsByType);
+    pendingBySession.set(sessionToken, pending);
+    pendingOverlayTemplateMutations.set(dbAtStart, pendingBySession);
 
-    if (db !== dbAtStart) return;
+    listenerApi.cancelActiveListeners();
+    try {
+      await listenerApi.delay(1500);
+    } catch (error) {
+      if (isListenerCancelledTaskError(error)) return;
+      throw error;
+    }
+
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) {
+      pendingBySession.delete(sessionToken);
+      return;
+    }
+
+    const pendingMutation = pendingBySession.get(sessionToken);
+    if (!pendingMutation) return;
+    pendingBySession.delete(sessionToken);
+    if (pendingBySession.size === 0) pendingOverlayTemplateMutations.delete(dbAtStart);
 
     listenerApi.dispatch(
       overlayTemplatesSlice.actions.setHasPendingUpdate(false),
     );
 
-    // update overlay templates
-    const { templatesByType, defaultTemplateIdsByType } = (
-      listenerApi.getState() as RootState
-    ).undoable.present.overlayTemplates;
-
     try {
-      const db_templates: DBOverlayTemplates =
-        await dbAtStart.get("overlay-templates");
-      if (_.isEqual(db_templates.templatesByType, templatesByType) &&
-          _.isEqual(db_templates.defaultTemplateIdsByType, defaultTemplateIdsByType)) return;
-      db_templates.templatesByType = templatesByType;
-      db_templates.defaultTemplateIdsByType = defaultTemplateIdsByType;
-      db_templates.updatedAt = new Date().toISOString();
-      await dbAtStart.put(db_templates);
-      // Local machine updates
-      if (db !== dbAtStart) return;
+      const saved = await persistOverlayTemplatesMutation(
+        dbAtStart,
+        pendingMutation,
+        () => db === dbAtStart && getContentDatabaseSessionToken(dbAtStart.name) === sessionToken,
+      );
+      if (!saved || db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
       safePostMessage({
         type: "update",
         data: {
-          docs: db_templates,
+          docs: saved,
           hostId: globalHostId,
         },
       });
     } catch (error) {
-      // if the templates are not found, create a new one
-      console.error(error);
-      const db_templates = {
-        _id: "overlay-templates",
-        templatesByType: templatesByType,
-        defaultTemplateIdsByType,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      await dbAtStart.put(db_templates);
+      console.error("Could not save overlay templates", error);
     }
   },
 });
@@ -5884,7 +6052,7 @@ listenerMiddleware.startListening({
     if (dbAtStart && changedOverlayDocs.length > 0) {
       for (const overlay of changedOverlayDocs) {
         try {
-          await listenerApi.pause(persistExistingOverlayDoc(dbAtStart, overlay));
+          await listenerApi.pause(persistExistingOverlayDoc(dbAtStart, overlay as OverlayInfo));
         } catch (e) {
           if (isListenerCancelledTaskError(e)) {
             return;

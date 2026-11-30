@@ -16,9 +16,7 @@ import { createOutlineMoveIntent } from "../utils/outlineSync";
 import { formatItemList } from "../utils/formatItemList";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
-  MONITOR_SETTINGS_POUCH_ID,
   PREFERENCES_POUCH_ID,
-  QUICK_LINKS_POUCH_ID,
 } from "../types";
 
 const mockedCrossWindowLocks = new Map<string, Promise<void>>();
@@ -7553,7 +7551,7 @@ describe("store module", () => {
     jest.spyOn(console, "error").mockImplementation(() => undefined);
     const { store, overlayTemplatesSlice, db } =
       loadStoreWithOverlayTemplatePersistence();
-    db.get.mockRejectedValue(new Error("missing"));
+    db.get.mockRejectedValue(Object.assign(new Error("missing"), { status: 404, name: "not_found" }));
     db.put.mockResolvedValue({
       ok: true,
       id: "overlay-templates",
@@ -11675,11 +11673,14 @@ describe("selected overlay persistence races", () => {
 
     await jest.advanceTimersByTimeAsync(1500);
     for (let attempt = 0; attempt < 40; attempt += 1) await Promise.resolve();
-    expect(db.put).toHaveBeenCalledTimes(2);
-    expect(persisted.name).toBe("Newer local edit");
+    expect(db.put).toHaveBeenCalledTimes(1);
+    expect(persisted.name).toBe("First local edit");
 
     finishFirstPut?.();
-    for (let attempt = 0; attempt < 30; attempt += 1) await Promise.resolve();
+    for (let attempt = 0; attempt < 60 && db.put.mock.calls.length < 2; attempt += 1) {
+      await Promise.resolve();
+    }
+    expect(db.put).toHaveBeenCalledTimes(2);
     const state = store.getState().undoable.present;
     expect(persisted.name).toBe("Newer local edit");
     expect(state.overlay.selectedOverlay?.name).toBe("Newer local edit");
@@ -11769,7 +11770,7 @@ describe("controller media folder persistence", () => {
     await flushListenerEffects();
 
     expect([...docs.keys()]).toEqual(["mediaRouteFolders:aux-1"]);
-    expect(db.put).toHaveBeenCalledTimes(2);
+    expect(db.put).toHaveBeenCalledTimes(1);
     expect(db.put.mock.calls.every(([doc]) => doc._id === "mediaRouteFolders:aux-1")).toBe(true);
     expect(postMessage.mock.calls[0][0].data.docs[0]).toMatchObject({
       _id: "mediaRouteFolders:aux-1",
@@ -11846,17 +11847,7 @@ describe("preference persistence ordering", () => {
     const originalGet = db.get.getMockImplementation()!;
     const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
     const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
-    let readCount = 0;
-    let secondSequenceRead!: () => void;
-    let allSecondSequenceReads!: () => void;
-    const secondSequenceStarted = new Promise<void>((resolve) => { secondSequenceRead = resolve; });
-    const secondSequenceReadsComplete = new Promise<void>((resolve) => { allSecondSequenceReads = resolve; });
-    db.get.mockImplementation(async (id: string) => {
-      readCount += 1;
-      if (readCount === 4) secondSequenceRead();
-      if (readCount === 6) allSecondSequenceReads();
-      return originalGet(id);
-    });
+    db.get.mockImplementation(originalGet);
     let pauseFirst = true;
     db.put.mockImplementation(async (doc) => {
       if (pauseFirst) {
@@ -11874,15 +11865,16 @@ describe("preference persistence ordering", () => {
 
     store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRow: 12 }));
     await jest.advanceTimersByTimeAsync(1500);
+    await flushListenerEffects();
+    expect(db.put).toHaveBeenCalledTimes(1);
     releaseFirstPut();
-    await secondSequenceStarted;
-    await secondSequenceReadsComplete;
+    for (let attempt = 0; attempt < 60 && db.put.mock.calls.length < 2; attempt += 1) {
+      await Promise.resolve();
+    }
     await flushListenerEffects();
 
     expect(db.put.mock.calls.map(([doc]) => doc._id)).toEqual([
       PREFERENCES_POUCH_ID,
-      QUICK_LINKS_POUCH_ID,
-      MONITOR_SETTINGS_POUCH_ID,
       PREFERENCES_POUCH_ID,
     ]);
     expect(docs.get(PREFERENCES_POUCH_ID)?.preferences).toEqual(

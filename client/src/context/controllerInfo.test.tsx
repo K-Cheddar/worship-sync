@@ -13,7 +13,10 @@ import ControllerInfoProvider, {
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
-import { hasSuccessfulInitialContentReplication } from "../utils/contentReplicationActivity";
+import {
+  hasSuccessfulInitialContentReplication,
+  hasSuccessfulLiveContentReplication,
+} from "../utils/contentReplicationActivity";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
 
@@ -612,6 +615,7 @@ describe("controller replication 413 batch policy", () => {
 
     await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
     expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(false);
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
     expect(screen.getByTestId("has-db")).toHaveTextContent("yes");
     act(() => initialPullHandles.at(-1)!.emit("change", { pending: 12, docs: [{ _id: "song" }] }));
     expect(screen.getByTestId("progress")).toHaveTextContent("0");
@@ -624,6 +628,7 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => {
       expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
     });
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true);
     expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes");
     const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
     await expect(localDb.get("_local/worship-sync-initial-content-replication-v1")).resolves.toEqual(
@@ -633,6 +638,38 @@ describe("controller replication 413 batch policy", () => {
         complete: true,
       }),
     );
+  });
+
+  it("does not treat a saved offline checkpoint as a successful live pull", async () => {
+    completeInitialPullAutomatically = false;
+    verifiedCheckpointDatabaseNames.add("worship-sync-startup-test-church");
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          database: "startup-test-church",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
+    const databaseName = "worship-sync-startup-test-church";
+    expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
+
+    act(() => initialPullHandles.at(-1)!.emit("complete"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true));
   });
 
   it("bounds expensive content initial-pull writes and marks diagnostics complete only after a checkpoint", async () => {

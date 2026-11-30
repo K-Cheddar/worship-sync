@@ -2,7 +2,11 @@ const activeByDatabase = new Map<string, Set<symbol>>();
 const bibleDocumentActivityByDatabase = new Map<string, Set<symbol>>();
 const contentDatabaseSessions = new Map<
   string,
-  { token: symbol; initialReplicationComplete: boolean }
+  {
+    token: symbol;
+    initialReplicationComplete: boolean;
+    liveReplicationComplete: boolean;
+  }
 >();
 const activityListeners = new Set<() => void>();
 const VERIFIED_CONTENT_REPLICATION_DOC_ID =
@@ -78,6 +82,7 @@ export const beginContentDatabaseSession = (databaseName: string) => {
   contentDatabaseSessions.set(databaseName, {
     token,
     initialReplicationComplete: false,
+    liveReplicationComplete: false,
   });
   notifyActivityChanged();
 
@@ -89,6 +94,16 @@ export const beginContentDatabaseSession = (databaseName: string) => {
       contentDatabaseSessions.set(databaseName, {
         token,
         initialReplicationComplete: true,
+        liveReplicationComplete: current.liveReplicationComplete,
+      });
+      notifyActivityChanged();
+    },
+    markLiveReplicationComplete: () => {
+      const current = contentDatabaseSessions.get(databaseName);
+      if (current?.token !== token || current.liveReplicationComplete) return;
+      contentDatabaseSessions.set(databaseName, {
+        ...current,
+        liveReplicationComplete: true,
       });
       notifyActivityChanged();
     },
@@ -110,6 +125,17 @@ export const hasSuccessfulInitialContentReplication = (
   const current = contentDatabaseSessions.get(databaseName);
   return Boolean(
     token && current?.token === token && current.initialReplicationComplete,
+  );
+};
+
+/** A local checkpoint can unlock offline editing, but not shared publication. */
+export const hasSuccessfulLiveContentReplication = (
+  databaseName: string,
+  token: symbol | null = getContentDatabaseSessionToken(databaseName),
+) => {
+  const current = contentDatabaseSessions.get(databaseName);
+  return Boolean(
+    token && current?.token === token && current.liveReplicationComplete,
   );
 };
 

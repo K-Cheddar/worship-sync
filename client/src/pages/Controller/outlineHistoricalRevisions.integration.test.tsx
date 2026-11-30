@@ -31,7 +31,7 @@ jest.mock("../../hooks/useGlobalBroadcast", () => ({ useGlobalBroadcast: jest.fn
 jest.mock("../../hooks/useSyncOnReconnect", () => ({ useSyncOnReconnect: jest.fn() }));
 jest.mock("../../context/toastContext", () => ({ useToast: () => ({ showToast: jest.fn() }) }));
 jest.mock("../../utils/controllerBootstrapDocs", () => ({ loadOrCreatePreferencesBundle: jest.fn().mockResolvedValue(undefined) }));
-jest.mock("../../utils/controllerMediaRouteFolders", () => ({ loadOrCreateControllerMediaRouteFolders: jest.fn().mockResolvedValue({ mediaRouteFolders: {} }) }));
+jest.mock("../../utils/controllerMediaRouteFolders", () => ({ loadControllerMediaRouteFolders: jest.fn().mockResolvedValue({ mediaRouteFolders: {} }) }));
 jest.mock("../../utils/mediaDocUtils", () => ({
   ...jest.requireActual("../../utils/mediaDocUtils"),
   loadMediaLibrary: jest.fn().mockResolvedValue({ list: [], folders: [] }),

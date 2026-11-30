@@ -103,6 +103,7 @@ export function startCreditsProjection(
   let historyLoaded = false;
   let selectedDirty = false;
   let activeDirty = false;
+  let activePublishRequired = false;
   let epoch = 0;
   let reading = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -131,7 +132,10 @@ export function startCreditsProjection(
     const previous = activeApplied;
     activeApplied = snapshot;
     const visible = snapshot.list.filter(credit => !credit.hidden);
-    if (!previous || !isEqual(previous.list.filter(credit => !credit.hidden), visible)) publishActive(visible);
+    if (activePublishRequired || !previous || !isEqual(previous.list.filter(credit => !credit.hidden), visible)) {
+      activePublishRequired = false;
+      publishActive(visible);
+    }
   };
 
   const refresh = async () => {
@@ -204,7 +208,12 @@ export function startCreditsProjection(
   updateScope();
   return {
     republishActive() {
-      if (current() && activeApplied) publishActive(activeApplied.list.filter(credit => !credit.hidden));
+      if (!current() || !active) return;
+      // Re-read the winner before publishing after replication settles. The
+      // prior snapshot may predate the pull that just completed.
+      activeDirty = true;
+      activePublishRequired = true;
+      schedule();
     },
     onDocumentChanges(changes: readonly Change[]) {
       if (!current()) return;

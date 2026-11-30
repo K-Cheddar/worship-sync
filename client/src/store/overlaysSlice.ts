@@ -163,6 +163,9 @@ export const overlaysSlice = createSlice({
         return remote ? { ...overlay, ...remote, id: overlay.id } : overlay;
       });
     },
+    removeOverlayFromListFromRemote: (state, action: PayloadAction<string>) => {
+      state.list = state.list.filter((overlay) => overlay.id !== action.payload);
+    },
     deleteOverlayFromList: (state, action: PayloadAction<string>) => {
       state.list = state.list.filter(
         (overlay) => overlay.id !== action.payload
@@ -293,6 +296,7 @@ export const {
   setIsInitialized,
   updateOverlayListFromRemote,
   updateOverlaysByIdFromRemote,
+  removeOverlayFromListFromRemote,
   setHasPendingUpdate: setHasPendingListUpdate,
   updateInitialList,
   addToInitialList,

@@ -94,7 +94,7 @@ jest.mock("../../utils/dbUtils", () => ({
 }));
 
 jest.mock("../../utils/controllerMediaRouteFolders", () => ({
-  loadOrCreateControllerMediaRouteFolders: jest.fn().mockResolvedValue({
+  loadControllerMediaRouteFolders: jest.fn().mockResolvedValue({
     mediaRouteFolders: {},
   }),
 }));
@@ -124,10 +124,35 @@ const details = (name: string) => ({
 
 const createDb = (
   loads: Record<string, Deferred<ReturnType<typeof details>>>,
-) => ({
-  get: jest.fn((id: string) => loads[id]?.promise ?? Promise.resolve(undefined)),
-  put: jest.fn().mockResolvedValue({ ok: true, rev: "1-saved" }),
-} as any);
+) => {
+  const get = jest.fn((id: string) => loads[id]?.promise ?? Promise.resolve(undefined));
+  const allDocs = jest.fn(async (options: { keys?: string[] }) => ({
+    rows: await Promise.all((options.keys ?? []).map(async (key) => {
+      const doc = await get(key);
+      return doc ? { id: key, key, value: { rev: (doc as { _rev?: string })._rev }, doc } : { key, error: "not_found" as const };
+    })),
+  }));
+  return { get, allDocs, put: jest.fn().mockResolvedValue({ ok: true, rev: "1-saved" }) } as any;
+};
+
+const createOverlayDb = (...overlays: OverlayInfo[]) => {
+  const docs = new Map(overlays.map((overlay) => [
+    `overlay-${overlay.id}`,
+    { ...overlay, _id: `overlay-${overlay.id}`, _rev: "1-winner" },
+  ]));
+  const get = jest.fn(async (id: string) => {
+    const doc = docs.get(id);
+    if (doc) return doc;
+    throw Object.assign(new Error("not found"), { status: 404, name: "not_found" });
+  });
+  const allDocs = jest.fn(async (options: { keys?: string[] }) => ({
+    rows: await Promise.all((options.keys ?? []).map(async (key) => {
+      const doc = docs.get(key);
+      return doc ? { id: key, key, value: { rev: doc._rev }, doc } : { key, error: "not_found" as const };
+    })),
+  }));
+  return { get, allDocs, put: jest.fn().mockResolvedValue({ ok: true, rev: "1-saved" }) } as any;
+};
 
 describe("useControllerPageLifecycle selected outline loading", () => {
   beforeEach(() => {
@@ -1108,7 +1133,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
   it("refreshes overlay content on /controller before navigating to the Overlays page", async () => {
     const user = userEvent.setup();
     const overlay: OverlayInfo = { id: "participant", type: "participant", name: "Before", title: "Host" };
-    const db = createDb({});
+    const db = createOverlayDb({ ...overlay, name: "Remote name", title: "Remote title" });
     const updater = new EventTarget();
     const Session = () => {
       useControllerPageLifecycle();
@@ -1136,6 +1161,9 @@ describe("useControllerPageLifecycle selected outline loading", () => {
         ...overlay, _id: "overlay-participant", name: "Remote name", title: "Remote title",
       }] }));
     });
+    await waitFor(() => expect(store.getState().undoable.present.overlays.list[0]).toMatchObject({
+      id: "participant", name: "Remote name", title: "Remote title",
+    }));
     expect(screen.getByText("Song workspace")).toBeInTheDocument();
     expect(store.getState().undoable.present.overlays.list).toEqual([
       expect.objectContaining({ id: "participant", name: "Remote name", title: "Remote title" }),
@@ -1148,14 +1176,18 @@ describe("useControllerPageLifecycle selected outline loading", () => {
     expect(getOverlaysByIds).not.toHaveBeenCalled();
   });
 
-  it.each(["editor draft", "Redux edit"])("buffers remote content against a selected %s outside Overlays", (pendingKind) => {
+  it.each(["editor draft", "Redux edit"])("buffers remote content against a selected %s outside Overlays", async (pendingKind) => {
     const overlay: OverlayInfo = { id: "participant", type: "participant", name: "Local", title: "Host" };
     const other: OverlayInfo = { id: "other", type: "participant", name: "Other" };
+    const db = createOverlayDb(
+      { ...overlay, name: "Remote" },
+      { ...other, name: "Remote other" },
+    );
     const updater = new EventTarget();
     renderHook(() => useControllerPageLifecycle(), {
       wrapper: ({ children }) => (
         <Provider store={store}>
-          <ControllerInfoContext.Provider value={{ updater } as any}>{children}</ControllerInfoContext.Provider>
+          <ControllerInfoContext.Provider value={{ db, updater } as any}>{children}</ControllerInfoContext.Provider>
         </Provider>
       ),
     });
@@ -1174,6 +1206,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       updater.dispatchEvent(new CustomEvent("update", { detail: docs }));
       updater.dispatchEvent(new CustomEvent("update", { detail: docs }));
     });
+    await waitFor(() => expect(store.getState().undoable.present.overlay.hasRemoteUpdate).toBe(true));
     const { overlays, overlay: selected } = store.getState().undoable.present;
     expect(overlays.list).toEqual([
       expect.objectContaining({ id: "participant", name: "Local" }),
@@ -1185,13 +1218,14 @@ describe("useControllerPageLifecycle selected outline loading", () => {
     expect(selected.pendingRemoteOverlay).toEqual(expect.objectContaining({ id: "participant", name: "Remote" }));
   });
 
-  it("syncs a clean selection from a broadcast and removes the replication listener on unmount", () => {
+  it("syncs a clean selection from a broadcast and removes the replication listener on unmount", async () => {
     const overlay: OverlayInfo = { id: "participant", type: "participant", name: "Before" };
+    const db = createOverlayDb({ ...overlay, name: "Broadcast name" });
     const updater = new EventTarget();
     const { unmount } = renderHook(() => useControllerPageLifecycle(), {
       wrapper: ({ children }) => (
         <Provider store={store}>
-          <ControllerInfoContext.Provider value={{ updater } as any}>{children}</ControllerInfoContext.Provider>
+          <ControllerInfoContext.Provider value={{ db, updater } as any}>{children}</ControllerInfoContext.Provider>
         </Provider>
       ),
     });
@@ -1201,6 +1235,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       store.dispatch(overlaySlice.actions.selectOverlay(overlay));
       broadcastHandler({ detail: [{ ...overlay, _id: "overlay-participant", name: "Broadcast name" }] });
     });
+    await waitFor(() => expect(store.getState().undoable.present.overlay.selectedOverlay?.name).toBe("Broadcast name"));
     expect(store.getState().undoable.present.overlay.selectedOverlay?.name).toBe("Broadcast name");
     expect(store.getState().undoable.present.overlays.list[0].name).toBe("Broadcast name");
     expect(store.getState().undoable.present.overlay.hasPendingUpdate).toBe(false);

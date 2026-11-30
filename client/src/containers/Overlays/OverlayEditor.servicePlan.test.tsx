@@ -102,12 +102,14 @@ describe("OverlayEditor Service Plan review removal", () => {
     ownerA.isCurrent.mockReturnValue(false);
     rerender(tree(ownerB, "B original", saveB));
     act(() => { jest.advanceTimersByTime(300); });
-    expect(saveA).toHaveBeenCalledWith(expect.objectContaining({ id: "X", imageUrl: "A pending" }));
+    expect(saveA.mock.calls[0][0]).toMatchObject({ id: "X", imageUrl: "A pending" });
+    expect(saveA.mock.calls[0][1]).toEqual({ imageUrl: "A pending" });
     expect(saveB).not.toHaveBeenCalled();
     expect(screen.getByLabelText(/Image URL/)).toHaveValue("B original");
     fireEvent.change(screen.getByLabelText(/Image URL/), { target: { value: "B pending" } });
     unmount();
-    expect(saveB).toHaveBeenCalledWith(expect.objectContaining({ id: "X", imageUrl: "B pending" }));
+    expect(saveB.mock.calls[0][0]).toMatchObject({ id: "X", imageUrl: "B pending" });
+    expect(saveB.mock.calls[0][1]).toEqual({ imageUrl: "B pending" });
     expect(saveA).toHaveBeenCalledTimes(1);
     jest.useRealTimers();
   });
@@ -134,7 +136,9 @@ describe("OverlayEditor Service Plan review removal", () => {
     const clearA = mockDispatch.mock.calls
       .map(([action]) => action)
       .find((action) => action.type === "overlay/clearOverlayDraftPending");
-    expect(clearA).toMatchObject({ payload: markA.payload });
+    expect(clearA).toMatchObject({
+      payload: { overlayId: markA.payload.overlayId, draftId: markA.payload.draftId },
+    });
 
     fireEvent.change(screen.getByLabelText(/Image URL/), { target: { value: "B pending" } });
     const markB = mockDispatch.mock.calls

@@ -1,7 +1,8 @@
 import { flushItemCacheChanges, startItemCacheSync } from "../store/itemCacheSync";
 import { startCreditsProjection } from "../store/creditsProjection";
 import { updateLiveCreditsFromRemote } from "../store/creditsSlice";
-import { ref, set } from "firebase/database";
+import { ref, runTransaction } from "firebase/database";
+import isEqual from "lodash/isEqual";
 import { getChurchDataPath } from "../utils/firebasePaths";
 import { resetItemCache } from "../store/allDocsSlice";
 import {
@@ -39,6 +40,8 @@ import {
   beginContentDatabaseSession,
   type ContentReplicationActivity,
   hasSuccessfulInitialContentReplication,
+  hasSuccessfulLiveContentReplication,
+  isContentReplicationIdle,
   hasVerifiedInitialContentReplication,
   recordVerifiedInitialContentReplication,
   subscribeToContentActivity,
@@ -676,9 +679,17 @@ const ControllerInfoProvider = ({ children }: any) => {
         dispatch(updateLiveCreditsFromRemote(visible));
         const firebase = globalFireDbInfo.db;
         if (firebase && churchId && globalFireDbInfo.churchId === churchId &&
-            globalFireDbInfo.writeCapabilities.presentation) {
+            globalFireDbInfo.writeCapabilities.presentation &&
+            hasSuccessfulLiveContentReplication(
+              db.name,
+              contentDatabaseSessionRef.current?.token ?? null,
+            ) &&
+            isContentReplicationIdle(db.name)) {
           const published = JSON.parse(JSON.stringify(visible));
-          void set(ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")), published)
+          void runTransaction(
+            ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")),
+            (current: unknown) => isEqual(current, published) ? undefined : published,
+          )
             .catch(error => console.error("Could not publish saved credits", error));
         }
       },
@@ -711,6 +722,22 @@ const ControllerInfoProvider = ({ children }: any) => {
   useEffect(() => {
     if (firebaseDb) republishCreditsRef.current?.();
   }, [firebaseDb]);
+
+  useEffect(() => {
+    if (!db) return;
+    const republishWhenReady = () => {
+      const token = contentDatabaseSessionRef.current?.token ?? null;
+      if (
+        globalDb === db &&
+        databaseSessionRef.current === databaseSessionKey &&
+        hasSuccessfulLiveContentReplication(db.name, token) &&
+        isContentReplicationIdle(db.name)
+      ) republishCreditsRef.current?.();
+    };
+    const unsubscribe = subscribeToContentActivity(republishWhenReady);
+    republishWhenReady();
+    return unsubscribe;
+  }, [db, databaseSessionKey]);
 
   const updater = useRef(new EventTarget());
   const syncRef = useRef<any>(null);
@@ -1458,6 +1485,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     // Keep that fact when authentication refreshes the same local DB session.
     if (initialRemoteDatabaseRef.current === localDb) {
       contentDatabaseSession.markInitialReplicationComplete();
+      contentDatabaseSession.markLiveReplicationComplete();
     }
     let active = true;
     const checkpointCheckStartedAt = performance.now();
@@ -1952,6 +1980,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               }
               if (!isActivePull()) return;
               contentDatabaseSession.markInitialReplicationComplete();
+              contentDatabaseSession.markLiveReplicationComplete();
               if (isSequentialStartup) {
                 setContentPullCompletedFor(
                   JSON.stringify([sessionAtStart, localDb.name]),
