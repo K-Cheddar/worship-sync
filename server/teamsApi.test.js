@@ -15537,7 +15537,7 @@ test("clearing a slot drops the answer that was about it", async (t) => {
   assert.equal(own.response, "pending");
 });
 
-test("sending notifies a schedule guest and counts one with no email", async (t) => {
+test("manual schedule sending fails closed when durable delivery is unavailable", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("send_guests");
   const { scheduleId, occurrenceId, media } = await seedPublishedAssignedSchedule(
@@ -15567,9 +15567,9 @@ test("sending notifies a schedule guest and counts one with no email", async (t)
   });
 
   assert.equal(res.statusCode, 503);
-  // And the roster member with no address is still reported, so the toast
-  // cannot claim everyone was told.
-  assert.equal(res.payload.unreachableMemberIds.length, 1);
+  assert.equal(res.payload.success, false);
+  assert.equal(res.payload.unreachableMemberIds, undefined,
+    "recipient counts are not reported when durable delivery cannot start");
 });
 
 test("schedule email keeps volunteers with a shared address separate", async (t) => {

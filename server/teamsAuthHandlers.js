@@ -163,6 +163,7 @@ const MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES = 12;
 const SCHEDULE_EMAIL_DISPATCH_CONCURRENCY = 4;
 const SCHEDULE_EMAIL_SEND_LEASE_MS = 5 * 60_000;
 const SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS = 23 * 60 * 60_000;
+const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 
 const churchSettingsWriteQueues = new Map();
 const withChurchSettingsWriteLock = async (churchId, operation) => {
@@ -19780,6 +19781,10 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           schedule,
         );
+        const church = await getChurchById(req.params.churchId);
+        if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
+          throw httpError(409, "Set a valid church time zone in Service setup before sending this schedule.");
+        }
 
         const assignmentSlotCount = Object.values(schedule.assignments || {}).reduce((total, row) =>
           total + Object.keys(row || {}).length, 0);

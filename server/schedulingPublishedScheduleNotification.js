@@ -352,7 +352,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     };
   };
 
-  const prepareIntent = async ({ db, action, context, recipient, now, runId }) => {
+  const prepareIntent = async ({ db, action, context, recipient, now, runId, priorOperationIntents = [] }) => {
     const identity = identityFor({ churchId: action.churchId, scheduleId: action.scheduleId,
       memberId: recipient.memberId, email: recipient.email, slots: recipient.slots });
     const ref = db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId);
@@ -370,8 +370,17 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     }
     const assignmentsHash = hashValue(JSON.stringify(stableValue(recipient.assignments)));
     const slotsHash = hashValue(JSON.stringify(stableValue(recipient.slots.map((slot) => [slot.occurrenceId, slot.cellKey]))));
+    const priorForRecipient = priorOperationIntents.find((doc) => {
+      const row = doc.data();
+      return row.churchId === action.churchId && row.scheduleId === action.scheduleId &&
+        row.operationId === action.actionId && row.recipientId === recipient.memberId &&
+        row.intentType === "schedule_assignment_email_notification" && row.channel === "email" &&
+        row.assignmentSnapshotHash === assignmentsHash && row.assignedSlotSnapshotHash === slotsHash;
+    });
+    if (priorForRecipient) return { existing: priorForRecipient.data(), ref: priorForRecipient.ref };
     const assignmentCoverage = scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
-      recipientEmail: recipient.email, memberId: recipient.memberId, slots: recipient.slots, hashValue, collections, db })
+      recipientEmail: recipient.email, memberId: recipient.memberId, slots: recipient.slots,
+      hashValue, collections: COLLECTIONS, db })
       .map(({ id, occurrenceId, cellKey }) => ({ id, occurrenceId, cellKey }));
     const createdAt = stamp(now);
     await db.runTransaction(async (transaction) => {
@@ -413,7 +422,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
 
   const coverageRowsForRecipient = ({ db, action, recipient, slots }) =>
     scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
-      recipientEmail: recipient.email, memberId: recipient.memberId, slots, hashValue, collections, db });
+      recipientEmail: recipient.email, memberId: recipient.memberId, slots,
+      hashValue, collections: COLLECTIONS, db });
 
   const finalizeAcceptedWithLedger = ({ db, ref, claimToken, recipient, coverageRows, now, providerMessageId }) =>
     acceptScheduleAssignmentEmail({ db, ref, claimToken, recipientId: recipient.memberId, coverageRows,
@@ -597,8 +607,11 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       else if (recipient.reason === "email_preference_disabled" || recipient.reason === "account_not_active") counts.preferenceSkippedCount += 1;
       else counts.suppressedCount += 1;
     }
+    const priorOperationIntents = await operationIntents(db, action);
+    if (priorOperationIntents.length > MAX_INTENTS) return { reviewRequired: true, completed: false,
+      reason: "The notification exceeded its safe intent limit. Reduce the schedule audience and ask an administrator to review it.", ...counts };
     const prepared = await mapWithConcurrency(audience.recipients, DISPATCH_CONCURRENCY, async (recipient) =>
-      prepareIntent({ db, action: { ...action, claimToken }, context: initial, recipient, now, runId }));
+      prepareIntent({ db, action: { ...action, claimToken }, context: initial, recipient, now, runId, priorOperationIntents }));
     if (prepared.some((row) => row.conflict)) {
       return { reviewRequired: true, completed: false, reason: "A notification intent identity is occupied by unrelated delivery data.", ...counts };
     }

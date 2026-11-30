@@ -405,7 +405,8 @@ describe("useLocalMediaCloudShare church scope", () => {
     const imageB = { ...localImage, name: "Church B photo.jpg" };
     mockMediaList = [imageA];
     mockWaitForLocalImageUpload.mockRejectedValueOnce(new Error("Temporary image upload failure"));
-    let activeDb: PouchDB.Database = { name: "church-a" } as PouchDB.Database;
+    const churchADb = { name: "church-a" } as PouchDB.Database;
+    let activeDb = churchADb;
     let activeChurchId = "church-a";
     const wrapper = ({ children }: { children: ReactNode }) => (
       <ControllerInfoContext.Provider value={{ db: activeDb, isGuestSession: false } as any}>
@@ -428,14 +429,15 @@ describe("useLocalMediaCloudShare church scope", () => {
     expect(mockEnqueueLocalImageUpload).toHaveBeenCalledTimes(1);
     expect(mockTransfers.get(transferId).files[0].error).toContain("original church");
 
-    activeDb = { name: "church-a" } as PouchDB.Database;
+    activeDb = churchADb;
     activeChurchId = "church-a";
     mockMediaList = [imageA];
     rerender();
     let resolveJob!: (job: { status: string; cancelRequested: boolean }) => void;
-    mockGetLocalImageUploadJob.mockReturnValueOnce(new Promise((resolve) => { resolveJob = resolve; }));
+    mockGetLocalImageUploadJob.mockReturnValueOnce(new Promise((resolve) => { resolveJob = resolve; }))
+      .mockResolvedValue({ status: "failed", cancelRequested: false });
     let preparing!: Promise<void>;
-    act(() => { preparing = retry!(); });
+    act(() => { preparing = Promise.resolve(retry!()); });
     await waitFor(() => expect(mockGetLocalImageUploadJob).toHaveBeenCalledTimes(1));
 
     activeDb = { name: "church-b" } as PouchDB.Database;
@@ -449,7 +451,7 @@ describe("useLocalMediaCloudShare church scope", () => {
     expect(mockRetryLocalImageUpload).not.toHaveBeenCalled();
     expect(mockEnqueueLocalImageUpload).toHaveBeenCalledTimes(1);
 
-    activeDb = { name: "church-a" } as PouchDB.Database;
+    activeDb = churchADb;
     activeChurchId = "church-a";
     mockMediaList = [imageA];
     rerender();

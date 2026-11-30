@@ -1,6 +1,6 @@
 # Phase 5A: Published schedule email notifications
 
-**Stabilization status (2026-11-30):** Changes and deterministic test cases are implemented. The Firestore emulator suite could not run in this environment because no emulator host was configured or listening. Phase 5A is **not yet verified complete**; Phase 5B is **not ready** until the emulator matrix passes.
+**Phase 5A verdict (2026-11-30): COMPLETE.** The full required Firestore matrix ran with 39 passed, 0 failed, and 0 skipped tests. The tested notification paths have no unresolved integrity issues. The broader server suite still has three unrelated availability/intake and browser-bootstrap failures, recorded below.
 
 ## Existing infrastructure reused
 
@@ -9,6 +9,30 @@
 - Existing schedule email templates, assignment response tokens, and Volunteer Portal response handlers provide grouped email and Accept/Decline links.
 - Existing notification preferences, roster/account checks, `notificationIntents`, `notificationDeliveries`, and `deliveryKey` identities remain the source of delivery state and manual-send reconciliation. Manual and automatic email now use the same transactional intent and per-assignment coverage claims.
 - Existing schedule SMS and assignment response workflows remain in place. This phase adds no automatic SMS channel or new response system.
+
+## Verification environment
+
+The local Firestore emulator was started with the repository Firebase configuration and demo project `demo-worshipsync`. `firebase emulators:exec` supplied the emulator host to the test process; the CLI's demo-project mode prevents non-emulated Firebase services from succeeding. Email dispatch in the integration tests uses controlled callbacks. No production Firestore, email provider, deployment, or index was used.
+
+The local environment used Node 22.23.1, global Firebase CLI 15.26.0, and Java 25. The repository CI workflow uses Node 24 and `firebase-tools@14.4.0`. The CLI needed a repo-local `XDG_CONFIG_HOME` plus `DOTENV_CONFIG_PATH=NUL`, `CI=1`, and the Android Studio JBR on `JAVA_HOME` to start reliably. The remote CLI MOTD lookup warned that network access was unavailable; it did not prevent emulator startup.
+
+From the repository root, the emulator setup and matrix command were:
+
+```powershell
+$env:XDG_CONFIG_HOME = Join-Path (Get-Location) '.firebase-cli-appdata'
+$env:DOTENV_CONFIG_PATH = 'NUL'
+$env:CI = '1'
+$env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
+$env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
+Remove-Item Env:DEBUG -ErrorAction SilentlyContinue
+firebase.cmd emulators:exec --only firestore --project demo-worshipsync "node --import tsx --test --test-concurrency=1 server/schedulingAvailabilityEmailIntegration.firestore.test.js server/schedulingAutomationProcessor.firestore.test.js server/schedulingCycles.firestore.test.js server/notificationBatches.firestore.test.js"
+```
+
+The full server command used the same environment:
+
+```powershell
+firebase.cmd emulators:exec --only firestore --project demo-worshipsync "npm run test:server"
+```
 
 ## Settings and activation
 
@@ -50,7 +74,7 @@ The publication-action fence still serializes manual and automatic work while an
 
 ## Firestore read behavior
 
-Before stabilization, each automatic recipient dispatch reloaded the full audience, repeating roster, account, preference, and position reads for every recipient. Stabilization reads the assigned audience once for preparation and uses targeted roster, position, linked-account, membership, preference, and contact reads for each dispatching member. Manual Send now reads only the schedule's assigned roster IDs, involved position IDs, and owning team instead of listing the church-wide roster, positions, and teams. Schedule, settings, action-claim, and assignment-coverage state are still refreshed at dispatch boundaries. Durable outstanding intents are reconciled independently of the current audience. The emulator scenario instruments roster reads and asserts dispatch stays within one full roster pass plus targeted recipient reads rather than N full audience passes.
+Before stabilization, each automatic recipient dispatch reloaded the full audience, repeating roster, account, preference, and position reads for every recipient. Stabilization reads the assigned audience once for preparation and uses targeted roster, position, linked-account, membership, preference, and contact reads for each dispatching member. Manual Send now reads only the schedule's assigned roster IDs, involved position IDs, and owning team instead of listing the church-wide roster, positions, and teams. Schedule, settings, action-claim, and assignment-coverage state are still refreshed at dispatch boundaries. Durable outstanding intents are reconciled independently of the current audience. The Firestore measurement scenario observed **21 targeted roster reads for 10 assigned members**, under its `3 × N` ceiling of 30; repeated full-roster loading would scale with recipients × roster size.
 
 ## Firestore queries and indexes
 
@@ -60,17 +84,25 @@ The processor uses existing scoped/indexed `teamSchedulingActions` due-action qu
 
 | Check | Result |
 | --- | --- |
-| `server/scheduleAssignmentEmailDelivery.test.js` | 5 passed, 0 failed: overlapping claims, late acceptance, safe manual rearming, retry-window enforcement, partial coverage, holder changes, and legacy ledger evidence |
-| `server/notificationIntents.test.js` | 89 passed, 0 failed, 8 skipped. The two prior form-history failures were fixture omissions; both fixtures now include the required `channel: "sms"` metadata. |
-| Focused `server/teamsApi.test.js` memory-backend checks | 6 passed, 0 failed, 1 skipped. The skipped Phase 3B route scenario needs durable Firestore and is retained in the emulator suite. |
-| `server/schedulingAvailabilityEmailIntegration.firestore.test.js` | 3 skipped because `FIRESTORE_EMULATOR_HOST` was unset and `127.0.0.1:8080` was not listening. The newly added emulator assertions have not run here. |
-| JavaScript `node --check` and `git diff --check` | Passed for the changed server files; rerun after the final documentation/test edits. |
-| Client `npm run type-check --prefix client` baseline and post-change comparison | Five existing diagnostics remain in unchanged files: one in `client/src/containers/Media/localMediaCloudShare.lifecycle.test.tsx` and four in `client/src/containers/Toolbar/ToolbarElements/UserSection.tsx`. No changed TypeScript files are part of this work. |
-| Client lint and UI Jest coverage | Not rerun; no client source or UI behavior was changed. |
-| `server/accountTeamLeads.test.js` | 11 passed, 2 failed. Both failures are unchanged expectations that exclude the existing `availabilityRequests` preference key; this file was not modified. |
-| Full `npm run test:server` | Started across 122 server test files, then interrupted before a final summary after it produced the unrelated `accountTeamLeads.test.js` preference expectation failures and stopped making timely progress. The full suite is therefore incomplete. |
+| `server/scheduleAssignmentEmailDelivery.test.js` + `server/publishedScheduleManualDeliveryFence.test.js` | 11 passed, 0 failed: expired leases, duplicate dispatch confirmation, stable idempotency on safe retry, accepted holder evidence, partial coverage, and manual/automatic claim fencing. |
+| `server/accountTeamLeads.test.js` with delivery unit tests | Combined targeted run: 21 passed, 0 failed. Preference expectations now include the existing `availabilityRequests` category. |
+| `server/notificationIntents.test.js` + `server/schedulingCycles.test.js` | 98 passed, 0 failed, 8 skipped. The skips are emulator-only intent cases; the complete Firestore matrix below ran without skips. |
+| Focused `server/teamsApi.test.js` | 2 passed, 0 failed: invalid church time zone is rejected before delivery setup, and the in-memory route fails closed when durable delivery is unavailable. |
+| Firestore matrix: `schedulingAvailabilityEmailIntegration.firestore.test.js`, `schedulingAutomationProcessor.firestore.test.js`, `schedulingCycles.firestore.test.js`, `notificationBatches.firestore.test.js` | **39 passed, 0 failed, 0 skipped.** This includes manual/automatic concurrency, interruption and recovery, late receipts, shared-address reassignment, changed contacts, preference/permission changes, guest behavior, and bounded roster reads. |
+| Full `npm run test:server` under the Firestore emulator | **1,703 passed, 3 failed, 2 skipped** (1,708 total), completed in 470.5 seconds. The remaining failures are outside Phase 5A and listed below. |
+| Relevant client Jest suites: `UserSection.test.tsx`, `localMediaCloudShare.lifecycle.test.tsx` | 14 passed, 0 failed. |
+| Client `npm run type-check --prefix client` | Passed with 0 diagnostics; all five reported TypeScript errors were corrected. |
+| Client `npm run lint:check --prefix client` | Passed. |
+| Client `npm run build:heroku` | Passed. Vite printed CSS parser and chunk-splitting warnings; the build and service worker completed. |
+| Changed server JavaScript `node --check` + `git diff --check` | Passed. |
 
-No Firestore emulator or production provider was contacted in this run. The deterministic Firestore cases are authored but remain unverified until the emulator matrix runs. The type-check diagnostics are in files untouched by this phase; those existing errors remain for a separate cleanup.
+The full server run's three remaining failures are:
+
+- `teamAvailabilityWorkflow.test.js`: the legacy form purpose-change case expects HTTP 400 when adding `team_availability` to a form that had no purpose; the route returned 200. This is separate Team intake validation behavior.
+- `teamIntakeRecipientConcurrency.test.js`: revoking a recipient immediately after the fixture issues it returned HTTP 404, “Individual request not found.” The route's recipient/church lookup did not find the ID returned by the fixture. This is separate Team intake recipient behavior.
+- `volunteerBrowser.firestore.test.js`: the built public My Schedule browser scenario timed out waiting for the seeded “Alex Volunteer” button; the app remained on “Getting WorshipSync ready.” The focused Phase 5A Firestore scenarios and the other browser/API tests passed.
+
+The two Phase 5A-related server checks that failed in the first full run now pass: schedule sending checks the church time zone before opening delivery, and the old in-memory guest-send test now asserts the durable-delivery fail-closed contract rather than a recipient-count payload that is not returned on error.
 
 ## Controlled demo steps
 
@@ -99,4 +131,4 @@ npm run process:scheduling-automation -- --dry-run --church=STAGING_CHURCH_ID --
 
 ## Phase 5B readiness
 
-**NOT READY.** The new Firestore assertions for interrupted manual/automatic claims, late receipts, manual/automatic concurrency, guest/shared-address behavior, past-service filtering, and read counts have not run because the emulator was unavailable. Phase 5B remains out of scope. First run the full Phase 5A emulator matrix, resolve any failures, and update this verdict before beginning follow-up confirmations, service reminders, or replacement invitations.
+**READY TO PROCEED TO PHASE 5B.** The required Phase 5A Firestore matrix completed with 39/39 passing and no skipped tests, and no unresolved notification integrity issue remains. The three full-server failures above are in separate Team intake and browser bootstrap paths. Phase 5B implementation remains out of scope for this closeout; production activation remains a separate task.

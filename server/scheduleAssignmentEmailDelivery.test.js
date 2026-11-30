@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import {
   acceptScheduleAssignmentEmail,
   claimScheduleAssignmentEmail,
+  confirmScheduleAssignmentEmailDispatch,
+  finishScheduleAssignmentEmail,
   isScheduleAssignmentCoverageAccepted,
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentEmailIdentity,
@@ -125,6 +127,100 @@ test("a late provider acceptance repairs an expired uncertain intent and assignm
   assert.equal(intent.providerMessageId, "provider-123");
   assert.equal(coverage.status, "sent");
   assert.deepEqual(coverage.acceptedMembers, ["member"]);
+});
+
+test("expired intent or assignment leases cannot authorize provider dispatch", async () => {
+  const now = () => new Date("2026-11-30T12:00:00.000Z");
+  for (const expiredLease of ["intent", "coverage"]) {
+    const db = createMemoryFirestore();
+    const ref = db.collection("notificationIntents").doc(`expired-${expiredLease}`);
+    const coverageRows = makeCoverage(db, `expired-${expiredLease}-slot`);
+    const lease = "2026-11-30T11:59:59.999Z";
+    await ref.set(makeIntent({ status: "sending", claimToken: "paused-worker",
+      sendLeaseExpiresAt: expiredLease === "intent" ? lease : "2026-11-30T12:01:00.000Z" }));
+    await coverageRows[0].ref.set({ status: "sending", claimToken: "paused-worker",
+      sendLeaseExpiresAt: expiredLease === "coverage" ? lease : "2026-11-30T12:01:00.000Z" });
+
+    const confirmed = await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+      claimToken: "paused-worker", now });
+    assert.equal(confirmed, false, `${expiredLease} lease expiry must fence a manual send without an action claim`);
+    assert.equal((await ref.get()).data().providerDispatchClaimedAt, undefined);
+    assert.equal((await coverageRows[0].ref.get()).data().providerDispatchClaimedAt, undefined);
+  }
+});
+
+test("each claim authorizes one provider dispatch while safe retries keep stable idempotency", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("retryable-intent");
+  const coverageRows = makeCoverage(db, "retryable-slot");
+  const providerIdempotencyKey = "stable-provider-payload-key";
+  let currentTime = new Date("2026-11-30T12:00:00.000Z");
+  const now = () => new Date(currentTime);
+  await ref.set(makeIntent({ idempotencyKey: "stable-logical-id", providerIdempotencyKey }));
+
+  const firstClaim = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "attempt-one", timestamp, now, leaseMs: 60_000 });
+  assert.equal(firstClaim.terminal, "claimed");
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "attempt-one", now }), true);
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "attempt-one", now }), false, "a second confirmation cannot reauthorize the same attempt");
+  assert.equal((await ref.get()).data().providerDispatchClaimToken, "attempt-one");
+
+  await finishScheduleAssignmentEmail({ db, ref, coverageRows, claimToken: "attempt-one",
+    status: "retryable_failure", failureClassification: "provider_rejected_retryable",
+    nextAttemptAt: "2026-11-30T12:01:00.000Z", safeToRetryUntil: "2026-12-01T12:00:00.000Z", timestamp });
+  assert.equal((await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "attempt-two-early", timestamp, now, leaseMs: 60_000 })).terminal, "retry_later");
+
+  currentTime = new Date("2026-11-30T12:01:01.000Z");
+  const retryClaim = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "attempt-two", timestamp, now, leaseMs: 60_000 });
+  assert.equal(retryClaim.terminal, "claimed", "a safe provider rejection permits a later retry");
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "attempt-two", now }), true);
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "attempt-two", now }), false);
+  assert.equal((await ref.get()).data().providerIdempotencyKey, providerIdempotencyKey,
+    "a retry uses a new claim token but the same provider idempotency identity");
+  assert.equal((await coverageRows[0].ref.get()).data().providerDispatchClaimToken, "attempt-two");
+
+  await finishScheduleAssignmentEmail({ db, ref, coverageRows, claimToken: "attempt-two",
+    status: "failed", failureClassification: "provider_rejected", timestamp });
+  const definitiveRetry = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "attempt-three", timestamp, now, leaseMs: 60_000, allowKnownFailedRetry: true });
+  assert.equal(definitiveRetry.terminal, "claimed", "a definitive provider rejection permits an authorized manual retry");
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "attempt-three", now }), true);
+  assert.equal((await ref.get()).data().providerIdempotencyKey, providerIdempotencyKey);
+});
+
+test("accepted holder evidence survives a shared-address reassignment and uncertain new delivery", async () => {
+  const db = createMemoryFirestore();
+  const email = "shared@example.com";
+  const coverageRows = makeCoverage(db, "shared-address-slot");
+  await coverageRows[0].ref.set({ status: "sent", recipient: email, recipientId: "volunteer-a",
+    providerMessageId: "accepted-for-a" });
+  const ref = db.collection("notificationIntents").doc("volunteer-b-intent");
+  await ref.set(makeIntent({ recipientEmail: email, recipientId: "volunteer-b" }));
+
+  const claimed = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "volunteer-b",
+    claimToken: "volunteer-b-attempt", timestamp, now, leaseMs: 60_000 });
+  assert.equal(claimed.terminal, "claimed", "a new slot holder gets a legitimate delivery attempt");
+  let coverage = (await coverageRows[0].ref.get()).data();
+  assert.deepEqual(coverage.acceptedMembers, ["volunteer-a"],
+    "legacy holder acceptance is materialized before the row moves to the new holder");
+  assert.equal(isScheduleAssignmentCoverageAccepted(coverage, "volunteer-a"), true,
+    "a later sending status cannot hide the previous holder's accepted email");
+  assert.equal(isScheduleAssignmentCoverageAccepted(coverage, "volunteer-b"), false);
+
+  await finishScheduleAssignmentEmail({ db, ref, coverageRows, claimToken: "volunteer-b-attempt",
+    status: "unknown", failureClassification: "provider_outcome_uncertain", timestamp });
+  coverage = (await coverageRows[0].ref.get()).data();
+  assert.equal(coverage.status, "unknown");
+  assert.equal(isScheduleAssignmentCoverageAccepted(coverage, "volunteer-a"), true,
+    "uncertain delivery to the new holder preserves the accepted evidence for the former holder");
+  assert.equal(isScheduleAssignmentCoverageAccepted(coverage, "volunteer-b"), false);
 });
 
 test("manual authorization can rearm only pre-dispatch suppression", async () => {

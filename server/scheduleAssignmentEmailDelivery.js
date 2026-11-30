@@ -34,8 +34,8 @@ const ownsAction = (snapshot, token, now) => {
 
 export const isScheduleAssignmentCoverageAccepted = (row, recipientId) => {
   if (!row) return false;
-  if (["sending", "unknown", "review_required", "failed", "retryable_failure", "suppressed"].includes(row.status)) return false;
   if (Array.isArray(row.acceptedMembers)) return row.acceptedMembers.includes(recipientId);
+  if (["sending", "unknown", "review_required", "failed", "retryable_failure", "suppressed"].includes(row.status)) return false;
   if (row.recipientId || row.memberId) return (row.recipientId || row.memberId) === recipientId;
   // Historical ledger rows predate holder identity. Preserve them as evidence.
   return row.status !== "sending" && row.status !== "unknown" && row.status !== "review_required" &&
@@ -151,10 +151,16 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
     return { terminal: "review" };
   }
   for (const { row, snapshot } of sendRows) {
+    const previouslyAcceptedMember = snapshot?.recipientId || snapshot?.memberId;
+    const acceptedMembers = Array.isArray(snapshot?.acceptedMembers)
+      ? snapshot.acceptedMembers
+      : (previouslyAcceptedMember && isScheduleAssignmentCoverageAccepted(snapshot, previouslyAcceptedMember)
+        ? [previouslyAcceptedMember] : null);
     transaction.set(row.ref, { churchId: intent.churchId, deliveryKey: row.deliveryKey,
       recipient: intent.recipientEmail, recipientId, event: "schedule.assigned", subject: intent.scheduleId,
       occurrence: `${row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
       intentId: ref.id, sendLeaseExpiresAt: leaseExpiresAt, updatedAt: timestamp(),
+      ...(acceptedMembers ? { acceptedMembers } : {}),
       ...(snapshot ? {} : { createdAt: timestamp() }) }, { merge: true });
   }
   transaction.set(ref, { status: "sending", claimToken, sendLeaseExpiresAt: leaseExpiresAt,
@@ -203,12 +209,25 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
   if (!intentSnapshot.exists) return false;
   const intent = intentSnapshot.data();
   if (intent.status !== "sending" || intent.claimToken !== claimToken) return false;
-  if (!coverageSnapshots.every((snapshot) => snapshot.exists && snapshot.data().status === "sending" &&
-    snapshot.data().claimToken === claimToken)) return false;
-  const dispatchClaimedAt = now().toISOString();
-  transaction.set(ref, { providerDispatchClaimedAt: dispatchClaimedAt, updatedAt: dispatchClaimedAt }, { merge: true });
+  const dispatchClaimedAt = now();
+  const dispatchClaimedAtMs = dispatchClaimedAt.getTime();
+  const intentLeaseExpiresAt = Date.parse(intent.sendLeaseExpiresAt || "");
+  if (!Number.isFinite(intentLeaseExpiresAt) || intentLeaseExpiresAt <= dispatchClaimedAtMs ||
+      intent.providerDispatchClaimToken === claimToken) return false;
+  if (!coverageSnapshots.every((snapshot) => {
+    if (!snapshot.exists) return false;
+    const coverage = snapshot.data();
+    const leaseExpiresAt = Date.parse(coverage.sendLeaseExpiresAt || "");
+    return coverage.status === "sending" && coverage.claimToken === claimToken &&
+      Number.isFinite(leaseExpiresAt) && leaseExpiresAt > dispatchClaimedAtMs &&
+      coverage.providerDispatchClaimToken !== claimToken;
+  })) return false;
+  const timestamp = dispatchClaimedAt.toISOString();
+  transaction.set(ref, { providerDispatchClaimToken: claimToken,
+    providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });
   for (const row of coverageRows) {
-    transaction.set(row.ref, { providerDispatchClaimedAt: dispatchClaimedAt, updatedAt: dispatchClaimedAt }, { merge: true });
+    transaction.set(row.ref, { providerDispatchClaimToken: claimToken,
+      providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });
   }
   return true;
 });

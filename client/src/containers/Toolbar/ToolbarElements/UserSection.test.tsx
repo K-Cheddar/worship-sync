@@ -307,7 +307,7 @@ describe("UserSection", () => {
     expect(
       screen.getByRole("button", { name: /email notifications/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText("2 of 4 on")).toBeInTheDocument();
+    expect(screen.getByText("3 of 5 on")).toBeInTheDocument();
     expect(
       screen.queryByRole("switch", { name: /email me when i am scheduled/i }),
     ).not.toBeInTheDocument();

@@ -271,7 +271,8 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   });
   assert.equal(denied.statusCode, 403);
   const after = await call(authHandlers.getAuthMe, admin);
-  assert.deepEqual(after.payload.notificationCategories, ["scheduleAssignments", "scheduleReminders"]);
+  assert.deepEqual(after.payload.notificationCategories,
+    ["scheduleAssignments", "availabilityRequests", "scheduleReminders"]);
   const beforePreferences = (await getDoc(C.memberships, `${churchId}_${lead.userId}`)).permissions;
   const muted = await call(authHandlers.updateOwnNotificationPreferences, lead,
     { body: { intakeSubmissions: "off", scheduleResponses: "off" } });
@@ -365,7 +366,8 @@ test("bootstrap offers team email settings only for active scopes and an account
   await setDoc(C.users, lead.userId, { email: "", primaryEmail: "" }, { merge: true });
   const result = await call(authHandlers.getAuthMe, lead);
   assert.deepEqual(result.payload.permissions.teamScopes, { [media]: "edit" });
-  assert.deepEqual(result.payload.notificationCategories, ["scheduleAssignments", "scheduleReminders"]);
+  assert.deepEqual(result.payload.notificationCategories,
+    ["scheduleAssignments", "availabilityRequests", "scheduleReminders"]);
 });
 
 test("Firestore role transactions retain valid scopes and replace privilege maps on demotion", async () => {
