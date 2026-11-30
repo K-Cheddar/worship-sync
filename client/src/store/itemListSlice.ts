@@ -14,38 +14,25 @@ import {
   reconcileOutlineItems,
   type OutlineMoveIntent,
 } from "../utils/outlineSync";
-import { outlineRevisionToken, type OutlineRevisionConflict, type OutlineRevisionSelection } from "../utils/persistServiceListField";
 
 export type OutlineRemoteConflict = {
   baselineItems: ServiceItem[];
   localItems: ServiceItem[];
   originalLocalItems?: ServiceItem[];
   remoteItems: ServiceItem[];
-  revisionToken?: string;
-  revisionConflict?: OutlineRevisionConflict;
-  draftBaselineItems?: ServiceItem[];
   moveIntents?: OutlineMoveIntent[];
   /** Keep the retained draft until the selected resolution is acknowledged. */
   resolutionChoice?: "keep-local" | "use-remote";
   saveError?: boolean;
 };
 
-type PendingOutlineRevisionResolution = {
-  choice: "keep-local" | "use-remote";
-  conflict?: OutlineRevisionConflict;
-  selection?: OutlineRevisionSelection;
-  revisionToken?: string;
-  items?: ServiceItem[];
-  draftItems?: ServiceItem[];
-};
-
 type InitiateItemListPayload =
   | ServiceItem[]
-  | { items: ServiceItem[]; outlineId?: string | null; revisionToken?: string };
+  | { items: ServiceItem[]; outlineId?: string | null };
 
 type UpdateItemListFromRemotePayload =
   | ServiceItem[]
-  | { items: ServiceItem[]; outlineId?: string; revisionToken?: string };
+  | { items: ServiceItem[]; outlineId?: string };
 
 export type ItemListState = {
   outlineOwnerKey?: string;
@@ -69,7 +56,8 @@ export type ItemListState = {
   loadedOutlineId?: string;
   /** Remote draft retained until an operator resolves a genuine edit conflict. */
   remoteConflicts: Record<string, OutlineRemoteConflict>;
-  pendingRevisionResolutions: Record<string, PendingOutlineRevisionResolution>;
+  /** Failed saves are recoverable without presenting them as edit conflicts. */
+  saveErrorsByOutline: Record<string, boolean>;
   pendingMoveIntents: OutlineMoveIntent[];
 };
 
@@ -87,7 +75,7 @@ const initialState: ItemListState = {
   syncBaseline: [],
   loadedOutlineId: undefined,
   remoteConflicts: {},
-  pendingRevisionResolutions: {},
+  saveErrorsByOutline: {},
   pendingMoveIntents: [],
 };
 
@@ -97,22 +85,16 @@ const normalizeRows = (items: ServiceItem[]) =>
     listId: item.listId || generateRandomId(),
   }));
 
-const revisionTokenForConflict = (conflict?: OutlineRevisionConflict) => conflict
-  ? outlineRevisionToken(conflict.graph.winningRevision, conflict.graph.conflictRevisions)
-  : undefined;
-
-const winningRevisionItems = (conflict?: OutlineRevisionConflict) => conflict?.versions.find(
-  (version) => version.revision === conflict.graph.winningRevision,
-)?.items;
-
-const didRemoteSnapshotChange = (
-  previousItems: ServiceItem[],
-  nextItems: ServiceItem[],
-  previousToken?: string,
-  nextToken?: string,
-) => previousToken && nextToken
-  ? previousToken !== nextToken
-  : !outlineItemsEqual(previousItems, nextItems);
+const includeRemoteInsertionsInConflictBase = (
+  baseline: ServiceItem[],
+  remote: ServiceItem[],
+) => {
+  const knownIds = new Set(baseline.map(item => item.listId));
+  return [
+    ...baseline,
+    ...remote.filter(item => !knownIds.has(item.listId)),
+  ];
+};
 
 const preserveCursor = (state: ItemListState) => {
   if (
@@ -180,7 +162,6 @@ export const itemListSlice = createSlice({
       if (!state.syncBaseline) state.syncBaseline = [];
       if (!state.pendingMoveIntents) state.pendingMoveIntents = [];
       if (!state.remoteConflicts) state.remoteConflicts = {};
-      if (!state.pendingRevisionResolutions) state.pendingRevisionResolutions = {};
       const currentOwnerKey = state.outlineOwnerKey;
       const retainedDraft = currentOwnerKey
         ? state.pendingByOutline?.[currentOwnerKey]
@@ -190,7 +171,6 @@ export const itemListSlice = createSlice({
         : undefined;
       const previouslyLoadedOutlineId = state.loadedOutlineId;
       const previousList = state.list;
-      const previousSyncBaseline = state.syncBaseline ?? [];
       const payload = Array.isArray(action.payload)
         ? { items: action.payload }
         : action.payload;
@@ -208,100 +188,38 @@ export const itemListSlice = createSlice({
       const conflict = payload.outlineId
         ? state.remoteConflicts[payload.outlineId]
         : undefined;
-      let pendingResolution = payload.outlineId
-        ? state.pendingRevisionResolutions[payload.outlineId]
-        : undefined;
-      const resolutionInvalidated = Boolean(pendingResolution && didRemoteSnapshotChange(
-        winningRevisionItems(pendingResolution?.conflict) ?? conflict?.remoteItems ?? previousSyncBaseline,
-        remoteItems,
-        pendingResolution.revisionToken ?? conflict?.revisionToken,
-        payload.revisionToken,
-      ));
-      if (resolutionInvalidated && payload.outlineId) {
-        delete state.pendingRevisionResolutions[payload.outlineId];
-        pendingResolution = undefined;
-      }
       if (conflict) {
         const latestLocal = previouslyLoadedOutlineId === payload.outlineId
           ? previousList
           : conflict.localItems;
-        // If the winner returns to the original common baseline, rebase the
-        // retained draft from that point. Otherwise advance from the last
-        // remote snapshot so copied remote additions keep their provenance.
-        const reconcileBaseline = outlineItemsEqual(remoteItems, conflict.baselineItems)
-          ? conflict.baselineItems
-          : conflict.remoteItems;
-        const remoteChanged = didRemoteSnapshotChange(
+        // Keep the original shared base while this current edit remains
+        // unresolved. Replacing it with the latest remote snapshot would make
+        // a conflicting remote edit look like a new baseline after navigation.
+        const reconcileBaseline = includeRemoteInsertionsInConflictBase(
+          conflict.baselineItems,
           conflict.remoteItems,
-          remoteItems,
-          conflict.revisionToken,
-          payload.revisionToken,
         );
-        const revisionChanged = Boolean(conflict.revisionToken && payload.revisionToken &&
-          conflict.revisionToken !== payload.revisionToken);
+        const remoteChanged = !outlineItemsEqual(conflict.remoteItems, remoteItems);
         const refreshed = reconcileOutlineItems(reconcileBaseline, latestLocal, state.list,
-          undefined, state.pendingMoveIntents, revisionChanged ? undefined : conflict.baselineItems);
-        if (remoteChanged) {
-          // A saved choice belongs to the winner that was reviewed. Returning
-          // after another save must not apply it over unseen competing edits.
-          delete conflict.resolutionChoice;
-          delete state.pendingRevisionResolutions[payload.outlineId!];
-          pendingResolution = undefined;
-        }
-        const preserveConflict = refreshed.kind === "conflict" || Boolean(pendingResolution) ||
-          resolutionInvalidated || (!remoteChanged && !isSameRows(refreshed.items, refreshed.remoteItems));
+          undefined, state.pendingMoveIntents);
+        if (remoteChanged) delete conflict.resolutionChoice;
         state.list = refreshed.items;
         state.syncBaseline = refreshed.remoteItems;
         state.initialItems = state.list.map((item) => item.listId);
         if (refreshed.kind === "conflict") {
           state.remoteConflicts[payload.outlineId!] = {
-            baselineItems: conflict.baselineItems,
+            baselineItems: includeRemoteInsertionsInConflictBase(reconcileBaseline, refreshed.remoteItems),
             localItems: refreshed.items,
             originalLocalItems: conflict.originalLocalItems ?? latestLocal.map((item) => ({ ...item })),
             remoteItems: refreshed.remoteItems,
-            ...(payload.revisionToken ? { revisionToken: payload.revisionToken } : {}),
-            ...(!remoteChanged && conflict.revisionConflict ? { revisionConflict: conflict.revisionConflict } : {}),
-            ...(!remoteChanged && conflict.draftBaselineItems ? { draftBaselineItems: conflict.draftBaselineItems } : {}),
             ...(!remoteChanged && conflict.resolutionChoice ? { resolutionChoice: conflict.resolutionChoice } : {}),
             ...(!remoteChanged && conflict.saveError ? { saveError: true } : {}),
             ...(state.pendingMoveIntents.length ? { moveIntents: state.pendingMoveIntents.map(intent => ({ ...intent })) } : {}),
           };
           state.hasPendingUpdate = true;
         } else {
-          if (pendingResolution) {
-            // A CouchDB leaf choice is a separate save intent from row
-            // reconciliation. Keep its reviewed graph until the writer
-            // acknowledges it, even when the visible rows now match.
-            state.remoteConflicts[payload.outlineId!] = {
-              baselineItems: conflict.baselineItems,
-              localItems: refreshed.items,
-              originalLocalItems: conflict.originalLocalItems ?? latestLocal.map((item) => ({ ...item })),
-              remoteItems: refreshed.remoteItems,
-              resolutionChoice: pendingResolution.choice,
-              ...(payload.revisionToken ? { revisionToken: payload.revisionToken } : {}),
-              ...(pendingResolution.conflict ? { revisionConflict: pendingResolution.conflict } : {}),
-              ...(conflict.draftBaselineItems ? { draftBaselineItems: conflict.draftBaselineItems } : {}),
-              ...(conflict.saveError ? { saveError: true } : {}),
-            };
-          } else if (preserveConflict) {
-            state.remoteConflicts[payload.outlineId!] = {
-              baselineItems: conflict.baselineItems,
-              localItems: refreshed.items,
-              originalLocalItems: conflict.originalLocalItems ?? latestLocal.map((item) => ({ ...item })),
-              remoteItems: refreshed.remoteItems,
-              ...((payload.revisionToken ?? (!remoteChanged ? conflict.revisionToken : undefined))
-                ? { revisionToken: payload.revisionToken ?? conflict.revisionToken } : {}),
-              ...(!remoteChanged && conflict.revisionConflict ? { revisionConflict: conflict.revisionConflict } : {}),
-              ...(!remoteChanged && conflict.draftBaselineItems ? { draftBaselineItems: conflict.draftBaselineItems } : {}),
-              ...(!remoteChanged && conflict.resolutionChoice ? { resolutionChoice: conflict.resolutionChoice } : {}),
-              ...(!remoteChanged && conflict.saveError ? { saveError: true } : {}),
-              ...(state.pendingMoveIntents.length ? { moveIntents: state.pendingMoveIntents.map(intent => ({ ...intent })) } : {}),
-            };
-          } else {
-            delete state.remoteConflicts[payload.outlineId!];
-          }
-          state.hasPendingUpdate = Boolean(pendingResolution) || preserveConflict ||
-            !isSameRows(refreshed.items, refreshed.remoteItems);
+          delete state.remoteConflicts[payload.outlineId!];
+          state.hasPendingUpdate = !isSameRows(refreshed.items, refreshed.remoteItems);
         }
         if (currentOwnerKey && state.hasPendingUpdate) {
           state.pendingByOutline ??= {};
@@ -316,8 +234,7 @@ export const itemListSlice = createSlice({
           delete state.pendingMoveIntentsByOutline?.[currentOwnerKey];
         }
       } else if (retainedDraft && currentOwnerKey && payload.outlineId) {
-        // Reopened drafts use their last persisted baseline; only the pending
-        // CouchDB choice itself survives a row-equivalent refresh.
+        // Reopened drafts are replayed against the current winning document.
         const merged = reconcileOutlineItems(
           retainedBaseline ?? [],
           retainedDraft,
@@ -328,7 +245,7 @@ export const itemListSlice = createSlice({
         state.list = merged.items;
         state.syncBaseline = merged.remoteItems.map((item) => ({ ...item }));
         state.initialItems = state.list.map((item) => item.listId);
-        state.hasPendingUpdate = Boolean(pendingResolution) || merged.kind === "conflict" ||
+        state.hasPendingUpdate = merged.kind === "conflict" ||
           !isSameRows(merged.items, merged.remoteItems);
         if (merged.kind === "conflict") {
           state.remoteConflicts[payload.outlineId] = {
@@ -358,7 +275,7 @@ export const itemListSlice = createSlice({
           delete state.remoteConflicts[payload.outlineId];
         }
       } else {
-        state.hasPendingUpdate = Boolean(pendingResolution);
+        state.hasPendingUpdate = false;
         if (currentOwnerKey) {
           delete state.pendingByOutline?.[currentOwnerKey];
           delete state.syncBaselineByOutline?.[currentOwnerKey];
@@ -397,17 +314,12 @@ export const itemListSlice = createSlice({
       state.remoteConflicts = Object.fromEntries(
         Object.entries(current.remoteConflicts ?? {}).map(([id, conflict]) => [id, { ...conflict }]),
       );
-      state.pendingRevisionResolutions = { ...(current.pendingRevisionResolutions ?? {}) };
       state.list = list;
       state.pendingMoveIntents = moveIntents;
 
       const conflict = outlineId ? state.remoteConflicts[outlineId] : undefined;
-      const hasPendingRevisionResolution = Boolean(
-        outlineId && state.pendingRevisionResolutions[outlineId],
-      );
       if (conflict) conflict.localItems = list;
       state.hasPendingUpdate = !!(conflict && !conflict.resolutionChoice) ||
-        hasPendingRevisionResolution ||
         !isSameRows(list, baseline);
 
       if (ownerKey && state.hasPendingUpdate) {
@@ -432,43 +344,19 @@ export const itemListSlice = createSlice({
       if (!state.syncBaseline) state.syncBaseline = [];
       if (!state.pendingMoveIntents) state.pendingMoveIntents = [];
       if (!state.remoteConflicts) state.remoteConflicts = {};
-      if (!state.pendingRevisionResolutions) state.pendingRevisionResolutions = {};
       const payload = Array.isArray(action.payload)
         ? { items: action.payload }
         : action.payload;
       if (!state.isInitialized || (payload.outlineId && state.loadedOutlineId !== payload.outlineId)) return;
       state.loadError = null;
-      const remoteItems = payload.items;
+      const remoteItems = normalizeRows(payload.items);
       const outlineId = state.loadedOutlineId;
       const unresolvedConflict = outlineId
         ? state.remoteConflicts[outlineId]
         : undefined;
-      const pendingBeforeRefresh = outlineId
-        ? state.pendingRevisionResolutions[outlineId]
-        : undefined;
-      const incomingSnapshotChanged = pendingBeforeRefresh
-        ? didRemoteSnapshotChange(
-          winningRevisionItems(pendingBeforeRefresh.conflict) ?? unresolvedConflict?.remoteItems ?? state.syncBaseline,
-          remoteItems,
-          pendingBeforeRefresh.revisionToken ?? unresolvedConflict?.revisionToken,
-          payload.revisionToken,
-        )
-        : false;
-      const resolutionInvalidated = Boolean(pendingBeforeRefresh && incomingSnapshotChanged);
-      const reconcileBaseline = unresolvedConflict && outlineItemsEqual(
-        remoteItems,
-        unresolvedConflict.baselineItems,
-      )
-        ? unresolvedConflict.baselineItems
-        : unresolvedConflict?.remoteItems ?? state.syncBaseline;
-      const remoteChanged = Boolean(unresolvedConflict && didRemoteSnapshotChange(
-        unresolvedConflict.remoteItems,
-        remoteItems,
-        unresolvedConflict.revisionToken,
-        payload.revisionToken,
-      ));
-      const revisionChanged = Boolean(unresolvedConflict?.revisionToken && payload.revisionToken &&
-        unresolvedConflict.revisionToken !== payload.revisionToken);
+      const reconcileBaseline = unresolvedConflict
+        ? includeRemoteInsertionsInConflictBase(unresolvedConflict.baselineItems, unresolvedConflict.remoteItems)
+        : state.syncBaseline;
       const result = reconcileOutlineItems(
         // Treat the last remote snapshot as the next common base. This keeps
         // remote-origin candidate rows distinguishable from local additions:
@@ -479,77 +367,26 @@ export const itemListSlice = createSlice({
         remoteItems,
         undefined,
         state.pendingMoveIntents,
-        !revisionChanged ? unresolvedConflict?.baselineItems : undefined,
       );
       state.list = preserveOutlineBackgroundPresentation(result.items, state.list);
-      if (resolutionInvalidated && outlineId) {
-        delete state.pendingRevisionResolutions[outlineId];
-        if (unresolvedConflict) delete unresolvedConflict.resolutionChoice;
-      }
-      const pendingResolution = outlineId && !resolutionInvalidated
-        ? state.pendingRevisionResolutions[outlineId]
-        : undefined;
-      const preserveConflict = Boolean(unresolvedConflict && (
-        result.kind === "conflict" || pendingResolution || resolutionInvalidated ||
-        (!remoteChanged && !isSameRows(result.items, result.remoteItems))
-      ));
       if (result.kind === "conflict" && outlineId) {
         state.remoteConflicts[outlineId] = {
-          baselineItems: unresolvedConflict?.baselineItems ?? state.syncBaseline.map((item) => ({ ...item })),
+          baselineItems: includeRemoteInsertionsInConflictBase(reconcileBaseline, result.remoteItems)
+            .map((item) => ({ ...item })),
           localItems: state.list,
           originalLocalItems: unresolvedConflict?.originalLocalItems ??
             state.list.map((item) => ({ ...item })),
           remoteItems: result.remoteItems,
-          ...(payload.revisionToken ? { revisionToken: payload.revisionToken } : {}),
-          ...(!remoteChanged && unresolvedConflict?.revisionConflict
-            ? { revisionConflict: unresolvedConflict.revisionConflict, draftBaselineItems: unresolvedConflict.draftBaselineItems }
-            : {}),
-          ...(!remoteChanged && (pendingResolution?.choice ?? unresolvedConflict?.resolutionChoice)
-            ? { resolutionChoice: pendingResolution?.choice ?? unresolvedConflict?.resolutionChoice }
-            : {}),
-          ...(!remoteChanged && unresolvedConflict?.saveError ? { saveError: true } : {}),
+          ...(unresolvedConflict?.resolutionChoice ? { resolutionChoice: unresolvedConflict.resolutionChoice } : {}),
+          ...(unresolvedConflict?.saveError ? { saveError: true } : {}),
           ...(state.pendingMoveIntents.length ? { moveIntents: state.pendingMoveIntents.map(intent => ({ ...intent })) } : {}),
         };
         state.syncBaseline = result.remoteItems.map((item) => ({ ...item }));
         state.hasPendingUpdate = true;
       } else {
         state.syncBaseline = result.remoteItems.map((item) => ({ ...item }));
-        if (outlineId && pendingResolution) {
-          // A row merge may complete while the selected CouchDB revision
-          // operation is still awaiting its own durable acknowledgment.
-          state.remoteConflicts[outlineId] = {
-            baselineItems: unresolvedConflict?.baselineItems ?? state.syncBaseline.map((item) => ({ ...item })),
-            localItems: state.list,
-            originalLocalItems: unresolvedConflict?.originalLocalItems ?? state.list.map((item) => ({ ...item })),
-            remoteItems: result.remoteItems,
-            resolutionChoice: pendingResolution.choice,
-            ...(payload.revisionToken ? { revisionToken: payload.revisionToken } : {}),
-            ...(pendingResolution.conflict ? { revisionConflict: pendingResolution.conflict } : {}),
-            ...(unresolvedConflict?.draftBaselineItems ? { draftBaselineItems: unresolvedConflict.draftBaselineItems } : {}),
-            ...(unresolvedConflict?.saveError ? { saveError: true } : {}),
-          };
-        } else if (outlineId && preserveConflict && unresolvedConflict) {
-          state.remoteConflicts[outlineId] = {
-            baselineItems: unresolvedConflict.baselineItems,
-            localItems: state.list,
-            originalLocalItems: unresolvedConflict.originalLocalItems ?? state.list.map((item) => ({ ...item })),
-            remoteItems: result.remoteItems,
-            ...((payload.revisionToken ?? (!remoteChanged ? unresolvedConflict.revisionToken : undefined))
-              ? { revisionToken: payload.revisionToken ?? unresolvedConflict.revisionToken } : {}),
-            ...(!remoteChanged && unresolvedConflict.revisionConflict
-              ? { revisionConflict: unresolvedConflict.revisionConflict } : {}),
-            ...(!remoteChanged && unresolvedConflict.draftBaselineItems
-              ? { draftBaselineItems: unresolvedConflict.draftBaselineItems } : {}),
-            ...(!remoteChanged && unresolvedConflict.resolutionChoice
-              ? { resolutionChoice: unresolvedConflict.resolutionChoice } : {}),
-            ...(!remoteChanged && unresolvedConflict.saveError ? { saveError: true } : {}),
-            ...(state.pendingMoveIntents.length ? { moveIntents: state.pendingMoveIntents.map(intent => ({ ...intent })) } : {}),
-          };
-        } else if (outlineId) {
-          delete state.remoteConflicts[outlineId];
-        }
-        state.hasPendingUpdate = Boolean(pendingResolution) || preserveConflict ||
-          !isSameRows(result.items, result.remoteItems);
+        if (outlineId) delete state.remoteConflicts[outlineId];
+        state.hasPendingUpdate = !isSameRows(result.items, result.remoteItems);
       }
       if (state.outlineOwnerKey) {
         if (state.hasPendingUpdate) {
@@ -574,49 +411,42 @@ export const itemListSlice = createSlice({
         reviewedItems?: ServiceItem[];
         reviewedRemoteItems?: ServiceItem[];
         draftItems?: ServiceItem[];
-        revisionSelection?: OutlineRevisionSelection;
-        reviewedRevisionConflict?: OutlineRevisionConflict;
       }>,
     ) => {
       if (!state.remoteConflicts) state.remoteConflicts = {};
-      if (!state.pendingRevisionResolutions) state.pendingRevisionResolutions = {};
       const conflict = state.remoteConflicts[action.payload.outlineId];
       if (!conflict || state.loadedOutlineId !== action.payload.outlineId) return;
       if (action.payload.draftItems && !isSameRows(action.payload.draftItems, state.list)) return;
       if (action.payload.reviewedRemoteItems && !isSameRows(action.payload.reviewedRemoteItems, conflict.remoteItems)) return;
-      if (action.payload.revisionSelection && !isEqual(action.payload.reviewedRevisionConflict, conflict.revisionConflict)) return;
       delete conflict.saveError;
       if (action.payload.choice === "keep-local") {
-        // The current list stays editable while the banner is visible. Use it
-        // directly so resolving the notice cannot roll back later edits.
+        if (action.payload.reviewedItems) {
+          state.list = preserveOutlineBackgroundPresentation(
+            normalizeRows(action.payload.reviewedItems), state.list,
+          );
+        }
         state.syncBaseline = conflict.remoteItems.map((item) => ({ ...item }));
-        state.hasPendingUpdate = true;
+        state.hasPendingUpdate = !isSameRows(state.list, state.syncBaseline);
+        if (state.hasPendingUpdate) conflict.resolutionChoice = action.payload.choice;
+        else delete state.remoteConflicts[action.payload.outlineId];
       } else {
         state.list = conflict.remoteItems.map((item) => ({ ...item }));
         state.syncBaseline = conflict.remoteItems.map((item) => ({ ...item }));
         state.hasPendingUpdate = false;
         state.pendingMoveIntents = [];
         if (state.outlineOwnerKey) delete state.pendingMoveIntentsByOutline?.[state.outlineOwnerKey];
-      }
-      if (conflict.revisionConflict || action.payload.reviewedItems) {
-        state.pendingRevisionResolutions[action.payload.outlineId] = {
-          choice: action.payload.choice,
-          conflict: conflict.revisionConflict,
-          selection: action.payload.revisionSelection,
-          revisionToken: revisionTokenForConflict(conflict.revisionConflict) ?? conflict.revisionToken,
-          items: action.payload.reviewedItems,
-          draftItems: action.payload.draftItems,
-        };
-        state.hasPendingUpdate = true;
-      } else {
-        delete state.pendingRevisionResolutions[action.payload.outlineId];
-      }
-      if (action.payload.choice === "use-remote" && !conflict.revisionConflict) {
-        // Adopting the current winner needs no write; historical leaves
-        // remain untouched.
         delete state.remoteConflicts[action.payload.outlineId];
-      } else {
-        conflict.resolutionChoice = action.payload.choice;
+      }
+      if (state.outlineOwnerKey) {
+        if (state.hasPendingUpdate) {
+          state.pendingByOutline ??= {};
+          state.pendingByOutline[state.outlineOwnerKey] = state.list;
+          state.syncBaselineByOutline ??= {};
+          state.syncBaselineByOutline[state.outlineOwnerKey] = state.syncBaseline.map(item => ({ ...item }));
+        } else {
+          delete state.pendingByOutline?.[state.outlineOwnerKey];
+          delete state.syncBaselineByOutline?.[state.outlineOwnerKey];
+        }
       }
       preserveCursor(state);
     },
@@ -624,7 +454,11 @@ export const itemListSlice = createSlice({
       const conflict = state.remoteConflicts?.[action.payload];
       if (!conflict) return;
       conflict.saveError = true;
-      // The selected graph and choice remain the retryable save intent.
+    },
+    setOutlineSaveError: (state, action: PayloadAction<{ outlineId: string; failed: boolean }>) => {
+      if (!state.saveErrorsByOutline) state.saveErrorsByOutline = {};
+      if (action.payload.failed) state.saveErrorsByOutline[action.payload.outlineId] = true;
+      else delete state.saveErrorsByOutline[action.payload.outlineId];
     },
     recordOutlineConflict: (
       state,
@@ -633,52 +467,22 @@ export const itemListSlice = createSlice({
         baselineItems: ServiceItem[];
         localItems: ServiceItem[];
         remoteItems: ServiceItem[];
-        revisionToken?: string;
-        revisionConflict?: OutlineRevisionConflict;
         moveIntents?: OutlineMoveIntent[];
       }>,
     ) => {
       if (!state.syncBaseline) state.syncBaseline = [];
       if (!state.pendingMoveIntents) state.pendingMoveIntents = [];
       if (!state.remoteConflicts) state.remoteConflicts = {};
-      if (!state.pendingRevisionResolutions) state.pendingRevisionResolutions = {};
-      delete state.pendingRevisionResolutions[action.payload.outlineId];
       const remoteItems = normalizeRows(action.payload.remoteItems);
-      const revisionToken = action.payload.revisionToken ?? revisionTokenForConflict(action.payload.revisionConflict);
       const localItems =
         state.loadedOutlineId === action.payload.outlineId
           ? state.list
           : state.remoteConflicts[action.payload.outlineId]?.localItems ?? action.payload.localItems;
       const previousConflict = state.remoteConflicts[action.payload.outlineId];
       const moveIntents = action.payload.moveIntents ?? state.pendingMoveIntents;
-      if (action.payload.revisionConflict) {
-        const winningItems = action.payload.revisionConflict.remoteDocument?.items;
-        const revisionWinnerItems = normalizeRows(
-          Array.isArray(winningItems)
-            ? winningItems
-            : action.payload.revisionConflict.itemReview?.remoteItems ?? remoteItems,
-        );
-        const retainedLocal = localItems.map((item) => ({ ...item }));
-        const itemReview = action.payload.revisionConflict.itemReview;
-        state.remoteConflicts[action.payload.outlineId] = {
-          baselineItems: (itemReview?.baselineItems ?? revisionWinnerItems).map((item) => ({ ...item })),
-          localItems: retainedLocal,
-          originalLocalItems: state.remoteConflicts[action.payload.outlineId]?.originalLocalItems ?? retainedLocal.map((item) => ({ ...item })),
-          remoteItems: revisionWinnerItems.map((item) => ({ ...item })),
-          ...(revisionToken ? { revisionToken } : {}),
-          revisionConflict: action.payload.revisionConflict,
-          draftBaselineItems: action.payload.baselineItems,
-          ...(action.payload.moveIntents?.length ? { moveIntents: action.payload.moveIntents } : {}),
-        };
-        if (state.loadedOutlineId === action.payload.outlineId) {
-          state.list = retainedLocal;
-          state.syncBaseline = revisionWinnerItems.map((item) => ({ ...item }));
-          state.hasPendingUpdate = true;
-          preserveCursor(state);
-        }
-        return;
-      }
-      const mergeBaseline = previousConflict?.remoteItems ?? action.payload.baselineItems;
+      const mergeBaseline = previousConflict
+        ? includeRemoteInsertionsInConflictBase(previousConflict.baselineItems, previousConflict.remoteItems)
+        : action.payload.baselineItems;
       const result = reconcileOutlineItems(
         mergeBaseline,
         localItems,
@@ -686,24 +490,15 @@ export const itemListSlice = createSlice({
         undefined,
         moveIntents,
       );
-      const remoteChanged = Boolean(previousConflict && didRemoteSnapshotChange(
-        previousConflict.remoteItems,
-        result.remoteItems,
-        previousConflict.revisionToken,
-        revisionToken,
-      ));
       if (result.kind === "conflict") {
-        if (remoteChanged) delete state.pendingRevisionResolutions[action.payload.outlineId];
         state.remoteConflicts[action.payload.outlineId] = {
-          baselineItems: previousConflict?.baselineItems ?? action.payload.baselineItems,
+          baselineItems: includeRemoteInsertionsInConflictBase(mergeBaseline, result.remoteItems)
+            .map(item => ({ ...item })),
           localItems: result.items,
           originalLocalItems: previousConflict?.originalLocalItems ?? localItems.map((item) => ({ ...item })),
           remoteItems: result.remoteItems,
-          ...(revisionToken ? { revisionToken } : {}),
-          ...(!remoteChanged && previousConflict?.revisionConflict ? { revisionConflict: previousConflict.revisionConflict } : {}),
-          ...(!remoteChanged && previousConflict?.draftBaselineItems ? { draftBaselineItems: previousConflict.draftBaselineItems } : {}),
-          ...(!remoteChanged && previousConflict?.resolutionChoice ? { resolutionChoice: previousConflict.resolutionChoice } : {}),
-          ...(!remoteChanged && previousConflict?.saveError ? { saveError: true } : {}),
+          ...(previousConflict?.resolutionChoice ? { resolutionChoice: previousConflict.resolutionChoice } : {}),
+          ...(previousConflict?.saveError ? { saveError: true } : {}),
           ...(moveIntents.length ? { moveIntents: moveIntents.map(intent => ({ ...intent })) } : {}),
         };
         if (state.loadedOutlineId === action.payload.outlineId) {
@@ -715,7 +510,6 @@ export const itemListSlice = createSlice({
         }
       } else {
         delete state.remoteConflicts[action.payload.outlineId];
-        delete state.pendingRevisionResolutions[action.payload.outlineId];
       }
       if (result.kind !== "conflict" && state.loadedOutlineId === action.payload.outlineId) {
         state.list = preserveOutlineBackgroundPresentation(result.items, state.list);
@@ -736,7 +530,6 @@ export const itemListSlice = createSlice({
     ) => {
       if (!state.remoteConflicts) state.remoteConflicts = {};
       if (!state.pendingMoveIntents) state.pendingMoveIntents = [];
-      if (!state.pendingRevisionResolutions) state.pendingRevisionResolutions = {};
       const removeAcknowledgedMoves = (moves: OutlineMoveIntent[]) => {
         const submitted = action.payload.submittedMoveIntents ?? [];
         if (submitted.length && isEqual(moves.slice(0, submitted.length), submitted)) return moves.slice(submitted.length);
@@ -770,7 +563,6 @@ export const itemListSlice = createSlice({
             ? state.pendingMoveIntentsByOutline?.[action.payload.ownerKey] ?? [] : []);
           const result = reconcileOutlineItems(action.payload.submittedItems, retained.localItems, action.payload.items,
             undefined, remainingMoves);
-          delete state.pendingRevisionResolutions[action.payload.outlineId];
           if (result.kind === "conflict") {
             state.remoteConflicts[action.payload.outlineId] = {
               baselineItems: action.payload.submittedItems.map((item) => ({ ...item })),
@@ -820,7 +612,6 @@ export const itemListSlice = createSlice({
       );
       state.syncBaseline = persistedItems.map((item) => ({ ...item }));
       state.pendingMoveIntents = remainingMoves;
-      delete state.pendingRevisionResolutions[action.payload.outlineId];
       state.list = preserveOutlineBackgroundPresentation(result.items, state.list);
       if (result.kind === "conflict") {
         state.remoteConflicts[action.payload.outlineId] = {
@@ -1103,6 +894,7 @@ export const {
   updateItemListFromRemote,
   resolveOutlineConflict,
   failOutlineResolution,
+  setOutlineSaveError,
   recordOutlineConflict,
   markItemListPersisted,
   setHasPendingUpdate,

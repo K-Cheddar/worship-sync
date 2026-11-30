@@ -98,13 +98,13 @@ import { getPendingPreferenceMutations } from "../../utils/preferenceMutationQue
 import { subscribeToContentDocumentChanges } from "../../store/itemCacheSync";
 import { beginOutlineContentLifecycle, getOutlineDatabaseKey, getOutlineOwnerKey, setOutlineContentDatabase } from "../../store/outlineContent";
 import type { ItemContentOwner } from "../../types";
+import { isPouchNotFoundError } from "../../utils/songPersistence";
 import { getActiveContentDatabaseOwner, getContentDatabaseForOwner } from "../../store/deferredItemMutations";
 import {
   getContentDatabaseSessionToken,
   hasVerifiedInitialContentReplication,
   subscribeToContentActivity,
 } from "../../utils/contentReplicationActivity";
-import { outlineRevisionToken, reconcileConcurrentOutlineMoves } from "../../utils/persistServiceListField";
 
 type PendingMediaReplicationChange = {
   revision: number;
@@ -174,13 +174,6 @@ export const useControllerPageLifecycle = () => {
   } = useContext(GlobalInfoContext) || {};
   const accessRef = useRef(access);
   accessRef.current = access;
-  const canReconcileOutlineMoves = useCallback((movedRows: DBItemListDetails["items"]) => {
-    const currentAccess = accessRef.current;
-    return currentAccess === "full" || (currentAccess === "music" && movedRows.every(row =>
-      row.type === "song" || row.type === "free",
-    ));
-  }, []);
-
   const selectedListId = useSelector(
     (state) => state.undoable.present.itemLists.selectedList?._id,
   );
@@ -337,14 +330,13 @@ export const useControllerPageLifecycle = () => {
             if (!dbAtRead) continue;
             const databaseSessionToken = getContentDatabaseSessionToken(dbAtRead.name);
             const selectionIdentity = selectedOutlineIdentityRef.current;
-            const eventKey = _update._rev ? `${selectionIdentity.generation}:${_update._id}:${_update._rev}` : undefined;
+            const requestedEventKey = _update._rev ? `${selectionIdentity.generation}:${_update._id}:${_update._rev}` : undefined;
             const events = outlineEventsRef.current;
-            if (eventKey && events.has(eventKey)) continue;
-            if (eventKey) events.add(eventKey);
+            if (requestedEventKey && events.has(requestedEventKey)) continue;
+            let eventKey: string | undefined;
             const clearPendingEvent = () => {
               if (eventKey) events.delete(eventKey);
             };
-            if (events.size > 200) events.delete(events.values().next().value!);
             const outlineGeneration = currentState.undoable.present.itemList.outlineLoadGeneration;
             const syncGeneration = ++serviceListSyncGenerationRef.current;
             const isCurrentUpdate = () => {
@@ -358,32 +350,44 @@ export const useControllerPageLifecycle = () => {
             };
             let update: DBItemListDetails;
             try {
-              const head = await dbAtRead.get(_update._id, { conflicts: true }) as DBItemListDetails;
+              const head = await dbAtRead.get(_update._id) as DBItemListDetails;
               if (!isCurrentUpdate()) {
                 clearPendingEvent();
                 continue;
               }
               if (!head) throw new Error("The selected outline document was not returned by the database");
               update = head;
-              if (accessRef.current === "full" || accessRef.current === "music") {
-                const reconciled = await reconcileConcurrentOutlineMoves(
-                  dbAtRead,
-                  _update._id,
-                  isCurrentUpdate,
-                  canReconcileOutlineMoves,
-                  update,
-                );
-                if (!isCurrentUpdate()) {
-                  clearPendingEvent();
-                  continue;
-                }
-                if (reconciled) update = reconciled;
-              }
+              eventKey = head._rev
+                ? `${selectionIdentity.generation}:${_update._id}:${head._rev}`
+                : requestedEventKey;
+              if (eventKey && events.has(eventKey)) continue;
+              if (eventKey) events.add(eventKey);
+              if (events.size > 200) events.delete(events.values().next().value!);
             } catch (error) {
               if (eventKey) events.delete(eventKey);
               if (isCurrentUpdate()) {
-                dispatch(setItemListLoadError("Could not check this outline for updates. Check the connection and try again."));
+                if (isPouchNotFoundError(error)) {
+                  const latest = (store.getState() as RootState).undoable.present;
+                  const latestItems = latest.itemList;
+                  const hasLocalDraft = latestItems.hasPendingUpdate ||
+                    Boolean(latestItems.remoteConflicts?.[_update._id]);
+                  if (!hasLocalDraft && latestItems.loadedOutlineId === _update._id) {
+                    dispatch(updateItemListFromRemote({ outlineId: _update._id, items: [] }));
+                  }
+                  const latestOverlays = (store.getState() as RootState).undoable.present.overlays;
+                  if (!latestOverlays.hasPendingUpdate) {
+                    dispatch(updateOverlayListFromRemote([]));
+                  }
+                  dispatch(setServicePlanningOutlinePlanBinding(null));
+                  dispatch(setItemListLoadError(hasLocalDraft
+                    ? "This saved outline was deleted. Your unsaved changes are still shown on this device; select another outline to recover them."
+                    : "This saved outline was deleted. Select or create another outline."));
+                  dispatch(setItemListIsLoading(false));
+                } else {
+                  dispatch(setItemListLoadError("Could not check this outline for updates. Check the connection and try again."));
+                }
               }
+              if (isPouchNotFoundError(error)) continue;
               throw error;
             }
             if (!isCurrentUpdate()) {
@@ -400,19 +404,13 @@ export const useControllerPageLifecycle = () => {
               const itemListState = (store.getState() as RootState).undoable.present.itemList;
               const priorConflict = itemListState.remoteConflicts?.[update._id];
               const wasBlockingConflict = Boolean(priorConflict && !priorConflict.resolutionChoice);
-              const revisionToken = outlineRevisionToken(
-                (update as DBItemListDetails & { _rev?: string })._rev,
-                (update as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-              );
               if (
                 itemListState.isInitialized && itemListState.loadedOutlineId === update._id &&
-                (!outlineItemsEqual(itemListState.syncBaseline, remoteItems) ||
-                  Boolean(itemListState.pendingRevisionResolutions?.[update._id]))
+                !outlineItemsEqual(itemListState.syncBaseline, remoteItems)
               ) {
                 dispatch(updateItemListFromRemote({
                   outlineId: update._id,
                   items: remoteItems,
-                  revisionToken,
                 }));
                 if (itemListState.isLoading) {
                   dispatch(setItemListIsLoading(false));
@@ -550,7 +548,7 @@ export const useControllerPageLifecycle = () => {
         console.error(e);
       }
     },
-    [dispatch, cloud, db, store, canReconcileOutlineMoves],
+    [dispatch, cloud, db, store],
   );
 
   const updateMediaFromExternal = useCallback(
@@ -1119,13 +1117,15 @@ export const useControllerPageLifecycle = () => {
       }
       if (!hasUsableContent) dispatch(setItemListIsLoading(true));
       dispatch(setItemListLoadError(null));
+      let outlineDocumentRead = false;
       try {
         let response: DBItemListDetails | undefined;
         let contentSyncGeneration = serviceListSyncGenerationRef.current;
         let readWasStable = false;
         for (let attempt = 0; attempt < 5; attempt += 1) {
           contentSyncGeneration = serviceListSyncGenerationRef.current;
-          const head = await db.get(selectedListId, { conflicts: true }) as DBItemListDetails;
+          const head = await db.get(selectedListId) as DBItemListDetails;
+          outlineDocumentRead = true;
           if (!isCurrentLoad()) return;
           if (!head || typeof head !== "object") throw new Error("The selected outline document was not returned by the database");
           response = head;
@@ -1142,23 +1142,6 @@ export const useControllerPageLifecycle = () => {
           dispatch(setItemListIsLoading(false));
           dispatch(setItemListIsRetrying(false));
           return;
-        }
-        if ((accessRef.current === "full" || accessRef.current === "music") && isCurrentLoad()) {
-          try {
-            const reconciled = await reconcileConcurrentOutlineMoves(
-              db,
-              selectedListId,
-              () => isCurrentLoad() && serviceListSyncGenerationRef.current === contentSyncGeneration,
-              canReconcileOutlineMoves,
-              response,
-            );
-            if (reconciled) response = reconciled;
-          } catch (error) {
-            // Reconciliation is opportunistic. A failed read or write leaves
-            // the winning saved outline available through the normal load.
-            console.error("Could not reconcile concurrent outline moves", error);
-          }
-          if (!isCurrentLoad()) return;
         }
         if (!response || typeof response !== "object") {
           throw new Error("The selected outline document was not returned by the database");
@@ -1178,19 +1161,11 @@ export const useControllerPageLifecycle = () => {
           dispatch(updateItemListFromRemote({
             outlineId: selectedListId,
             items: formattedItems,
-            revisionToken: outlineRevisionToken(
-              (response as DBItemListDetails & { _rev?: string })._rev,
-              (response as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-            ),
           }));
         } else {
           dispatch(initiateItemList({
             items: formattedItems,
             outlineId: selectedListId,
-            revisionToken: outlineRevisionToken(
-              (response as DBItemListDetails & { _rev?: string })._rev,
-              (response as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-            ),
           }));
         }
         const hydratedItemList = (store.getState() as RootState).undoable.present.itemList;
@@ -1231,9 +1206,27 @@ export const useControllerPageLifecycle = () => {
       } catch (e) {
         if (!isCurrentLoad()) return;
         console.error(e);
-        dispatch(setItemListLoadError(
-          "Could not load this outline. Check the connection and try again.",
-        ));
+        if (isPouchNotFoundError(e) && !outlineDocumentRead) {
+          const latest = (store.getState() as RootState).undoable.present;
+          const latestItems = latest.itemList;
+          const hasLocalDraft = latestItems.hasPendingUpdate ||
+            Boolean(latestItems.remoteConflicts?.[selectedListId]);
+          if (!hasLocalDraft && latestItems.loadedOutlineId === selectedListId) {
+            dispatch(updateItemListFromRemote({ outlineId: selectedListId, items: [] }));
+          }
+          const latestOverlays = latest.overlays;
+          if (!latestOverlays.hasPendingUpdate) {
+            dispatch(updateOverlayListFromRemote([]));
+          }
+          dispatch(setServicePlanningOutlinePlanBinding(null));
+          dispatch(setItemListLoadError(hasLocalDraft
+            ? "This saved outline was deleted. Your unsaved changes are still shown on this device; select another outline to recover them."
+            : "This saved outline was deleted. Select or create another outline."));
+        } else {
+          dispatch(setItemListLoadError(
+            "Could not load this outline. Check the connection and try again.",
+          ));
+        }
       }
       if (isCurrentLoad()) {
         dispatch(setItemListIsLoading(false));
@@ -1245,7 +1238,7 @@ export const useControllerPageLifecycle = () => {
     return () => {
       cancelled = true;
     };
-  }, [dispatch, db, selectedListId, hasCloud, cloud, bootstrapReady, activeControllerId, outlineScope, outlineLoadAttempt, outlineLoadGeneration, store, canReconcileOutlineMoves, contentDatabaseSessionToken]);
+  }, [dispatch, db, selectedListId, hasCloud, cloud, bootstrapReady, activeControllerId, outlineScope, outlineLoadAttempt, outlineLoadGeneration, store, contentDatabaseSessionToken]);
 
   useEffect(() => {
     if (!updater) return;
@@ -1253,6 +1246,29 @@ export const useControllerPageLifecycle = () => {
     return () =>
       updater.removeEventListener("update", updateOutlineFromExternal);
   }, [updater, updateOutlineFromExternal]);
+
+  useEffect(() => {
+    if (!db) return;
+    const pendingOutlines = new Set<string>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribeToContentDocumentChanges(db, changes => {
+      const selected = (store.getState() as RootState).undoable.present.itemLists.selectedList?._id;
+      if (!selected || !changes.some(change => change.id === selected)) return;
+      pendingOutlines.add(selected);
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        const invalidated = [...pendingOutlines];
+        pendingOutlines.clear();
+        void updateOutlineFromExternal({ detail: invalidated.map(_id => ({ _id })) });
+      }, 0);
+    });
+    return () => {
+      unsubscribe();
+      if (timer !== undefined) clearTimeout(timer);
+      pendingOutlines.clear();
+    };
+  }, [db, store, updateOutlineFromExternal]);
 
   useEffect(() => {
     if (!updater) return;

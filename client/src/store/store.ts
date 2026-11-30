@@ -156,11 +156,11 @@ import {
   subscribeToActiveControllerPresence,
 } from "../utils/activeControllerPresence";
 import {
-  persistServiceListItems,
-  persistServiceListOverlays,
-  resolveServiceListRevisionConflict,
+  persistServiceListItemsWithResult,
+  persistServiceListOverlaysWithResult,
   ServiceListConflictError,
 } from "../utils/persistServiceListField";
+import { publishOrderedCreditsList } from "../utils/creditsPublication";
 import { ItemListsRegistryQueue } from "../utils/itemListsRegistryQueue";
 import _ from "lodash";
 import { getChurchDataPath } from "../utils/firebasePaths";
@@ -3095,20 +3095,6 @@ listenerMiddleware.startListening({
     // Don't save until initialization is complete
     if (!state.isInitialized && !savingOutgoingOutline) return false;
 
-    const excluded = isAnyOf(
-      itemListSlice.actions.initiateItemList,
-      itemListSlice.actions.setItemListIsLoading,
-      itemListSlice.actions.setActiveItemInList,
-      itemListSlice.actions.setHasPendingUpdate,
-      itemListSlice.actions.acknowledgeOutlineSave,
-      itemListSlice.actions.addToInitialItems,
-      itemListSlice.actions.setIsInitialized,
-      itemListSlice.actions.markItemListPersisted,
-      itemListSlice.actions.recordOutlineConflict,
-      itemListSlice.actions.retryItemListLoad,
-      itemListSlice.actions.setItemListLoadError,
-      itemListSlice.actions.setItemListIsRetrying,
-    );
     const itemListChanged = !_.isEqual(
       (currentState as RootState).undoable.present.itemList.list,
       (previousState as RootState).undoable.present.itemList.list,
@@ -3118,15 +3104,9 @@ listenerMiddleware.startListening({
       selectedId && state.remoteConflicts?.[selectedId] &&
       !state.remoteConflicts[selectedId].resolutionChoice,
     );
-    const restoringResolution = itemListSlice.actions.initiateItemList.match(action) &&
-      Boolean(selectedId && state.remoteConflicts?.[selectedId]?.resolutionChoice);
     const restoringDraft = itemListSlice.actions.initiateItemList.match(action) && state.hasPendingUpdate;
-    const refreshingPendingRevision = (
-      itemListSlice.actions.initiateItemList.match(action) ||
-      itemListSlice.actions.updateItemListFromRemote.match(action)
-    ) && Boolean(
-      selectedId && state.hasPendingUpdate && state.pendingRevisionResolutions?.[selectedId],
-    );
+    const rebasingPendingIntent = itemListSlice.actions.updateItemListFromRemote.match(action) &&
+      previous.hasPendingUpdate && state.hasPendingUpdate;
     const resolvingConflict = itemListSlice.actions.resolveOutlineConflict.match(action) &&
       action.payload.outlineId === selectedId &&
       state.hasPendingUpdate &&
@@ -3141,6 +3121,18 @@ listenerMiddleware.startListening({
     );
     const restoringSavedIntent = itemListSlice.actions.markItemListPersisted.match(action) &&
       state.hasPendingUpdate && !hasCurrentSaveIntent;
+    const authoredMutation = isAnyOf(
+      itemListSlice.actions.updateItemList,
+      itemListSlice.actions.moveItemListRows,
+      itemListSlice.actions.removeItemFromList,
+      itemListSlice.actions.removeItemsFromList,
+      itemListSlice.actions.removeItemFromListById,
+      itemListSlice.actions.addItemToItemList,
+      itemListSlice.actions.ensureCanvaItemInItemList,
+      itemListSlice.actions.attachCloudCopyToLocalImageInItemList,
+      itemListSlice.actions.updateLocalImageReferenceInItemList,
+    )(action) || action.type === "@@redux-undo/UNDO" || action.type === "@@redux-undo/REDO";
+    const explicitRetry = itemListSlice.actions.forceUpdate.match(action) && state.hasPendingUpdate;
     const outgoingHasConflict = Boolean(
       (previousState as RootState).undoable.present.itemLists.selectedList?._id &&
       (previousState as RootState).undoable.present.itemList.remoteConflicts?.[
@@ -3152,7 +3144,7 @@ listenerMiddleware.startListening({
     if (
       itemListChanged &&
       !outlineOwnerChanged &&
-      !excluded(action) &&
+      authoredMutation &&
       !isStoreResetAction(action)
     ) {
       const currentPresent = (currentState as RootState).undoable.present;
@@ -3165,15 +3157,11 @@ listenerMiddleware.startListening({
         currentPresent.itemList.list,
       );
     }
-    return (
-      ((itemListChanged || itemListSlice.actions.forceUpdate.match(action) || restoringSavedIntent || resolvingConflict || refreshingPendingRevision) &&
-      (!excluded(action) || restoringResolution || restoringDraft || restoringSavedIntent || refreshingPendingRevision) &&
-      !!(currentState as RootState).undoable.present.itemList
-        .hasPendingUpdate &&
-      !hasOutlineConflict &&
-      !isStoreResetAction(action)) ||
-      (savingOutgoingOutline && !outgoingHasConflict)
-    );
+    const hasPendingAuthoredIntent = state.isInitialized && state.hasPendingUpdate &&
+      !hasOutlineConflict && !isStoreResetAction(action) &&
+      (authoredMutation || explicitRetry || restoringDraft || rebasingPendingIntent ||
+        restoringSavedIntent || resolvingConflict);
+    return Boolean(hasPendingAuthoredIntent || (savingOutgoingOutline && !outgoingHasConflict));
   },
 
   effect: async (action, listenerApi) => {
@@ -3231,8 +3219,8 @@ listenerMiddleware.startListening({
     const submittedConflict = selectedList && present.itemList.remoteConflicts?.[selectedList._id];
     const conflictReviewIsCurrent = () => {
       const current = (listenerApi.getState() as RootState).undoable.present.itemList.remoteConflicts?.[selectedList!._id];
-      return !current || (_.isEqual(current.revisionConflict, submittedConflict?.revisionConflict) &&
-        _.isEqual(current.remoteItems, submittedConflict?.remoteItems) && current.resolutionChoice === submittedConflict?.resolutionChoice);
+      return !current || (_.isEqual(current.remoteItems, submittedConflict?.remoteItems) &&
+        current.resolutionChoice === submittedConflict?.resolutionChoice);
     };
 
     if (
@@ -3249,8 +3237,7 @@ listenerMiddleware.startListening({
       return;
     }
 
-    const revisionResolution = present.itemList.pendingRevisionResolutions?.[selectedList._id];
-    const submittedItems = revisionResolution?.items ?? list;
+    const submittedItems = list;
     const submittedMoveIntents = present.itemList.pendingMoveIntents ?? [];
     if (intentOwnerKey) {
       activeOutlineSaveIntents.set(intentOwnerKey, {
@@ -3262,25 +3249,21 @@ listenerMiddleware.startListening({
     const releaseOutlinePersistence = beginOutlinePersistence(dbAtStart);
     let persistenceSucceeded = false;
     try {
-      const persisted = revisionResolution?.conflict
-        ? await resolveServiceListRevisionConflict(
-            dbAtStart,
-            selectedList._id,
-            [...submittedItems],
-            revisionResolution.conflict,
-            revisionResolution.selection,
-            sessionIsCurrent,
-          )
-        : await persistServiceListItems(
-            dbAtStart,
-            selectedList._id,
-            [...submittedItems],
-            [...baseline],
-            sessionIsCurrent,
-            [...submittedMoveIntents],
-          );
+      const save = await persistServiceListItemsWithResult(
+        dbAtStart,
+        selectedList._id,
+        [...submittedItems],
+        [...baseline],
+        sessionIsCurrent,
+        [...submittedMoveIntents],
+      );
+      const persisted = save.document;
 
       persistenceSucceeded = true;
+      listenerApi.dispatch(itemListSlice.actions.setOutlineSaveError({
+        outlineId: selectedList._id,
+        failed: false,
+      }));
       if (ownerKey) listenerApi.dispatch(itemListSlice.actions.acknowledgeOutlineSave({ ownerKey, list }));
       if (!sessionIsCurrent() || (!isSavingOutgoingOutline && (db !== dbAtStart || globalFireDbInfo?.churchId !== churchAtStart))) return;
       const afterPutState = (listenerApi.getState() as RootState).undoable.present;
@@ -3290,17 +3273,9 @@ listenerMiddleware.startListening({
           outlineId: selectedList._id,
           ownerKey,
           items: [...persisted.items],
-          submittedItems: [...(revisionResolution?.draftItems ?? submittedItems)],
+          submittedItems: [...submittedItems],
           submittedMoveIntents: [...submittedMoveIntents],
         }));
-        const latest = (listenerApi.getState() as RootState).undoable.present;
-        if (revisionResolution && latest.itemList.loadedOutlineId === selectedList._id &&
-          latest.itemLists.selectedList?._id === selectedList._id && latest.itemList.hasPendingUpdate &&
-          !latest.itemList.remoteConflicts[selectedList._id]) {
-          // Save edits made after the preview as an ordinary mutation, once
-          // the reviewed choices have been acknowledged and retired safely.
-          listenerApi.dispatch(itemListSlice.actions.forceUpdate());
-        }
       }
       listenerApi.throwIfCancelled();
       if (!lifecycleAllowsPublish()) return;
@@ -3310,13 +3285,15 @@ listenerMiddleware.startListening({
         listenerApi.dispatch(itemListSlice.actions.forceUpdate());
       }
 
-      safePostMessage({
-        type: "update",
-        data: {
-          docs: persisted,
-          hostId: globalHostId,
-        },
-      });
+      if (save.didWrite) {
+        safePostMessage({
+          type: "update",
+          data: {
+            docs: persisted,
+            hostId: globalHostId,
+          },
+        });
+      }
 
     } catch (error) {
       if (!sessionIsCurrent()) return;
@@ -3329,9 +3306,6 @@ listenerMiddleware.startListening({
             baselineItems: [...baseline],
             localItems: [...list],
             remoteItems: error.remoteItems,
-            ...(error.revisionConflict
-              ? { revisionConflict: error.revisionConflict }
-              : {}),
             ...(submittedMoveIntents.length ? { moveIntents: [...submittedMoveIntents] } : {}),
           }));
           const rechecked = (listenerApi.getState() as RootState).undoable.present;
@@ -3346,7 +3320,17 @@ listenerMiddleware.startListening({
           }
         }
       } else if (db === dbAtStart) {
-        listenerApi.dispatch(itemListSlice.actions.failOutlineResolution(selectedList._id));
+        const conflict = (listenerApi.getState() as RootState).undoable.present.itemList.remoteConflicts[
+          selectedList._id
+        ];
+        if (conflict?.resolutionChoice) {
+          listenerApi.dispatch(itemListSlice.actions.failOutlineResolution(selectedList._id));
+        } else {
+          listenerApi.dispatch(itemListSlice.actions.setOutlineSaveError({
+            outlineId: selectedList._id,
+            failed: true,
+          }));
+        }
       }
       console.error("Failed to persist item list outline:", error);
     } finally {
@@ -3722,7 +3706,7 @@ listenerMiddleware.startListening({
     const listId = selectedList._id;
     const releaseOutlinePersistence = beginOutlinePersistence(dbAtStart);
     try {
-      const saving = persistServiceListOverlays(
+      const saving = persistServiceListOverlaysWithResult(
         dbAtStart,
         listId,
         list.map((overlay) => overlay.id),
@@ -3731,7 +3715,8 @@ listenerMiddleware.startListening({
       if (isSavingOutgoingOutline && (listenerApi.getState() as RootState).undoable.present.overlays.hasPendingUpdate) {
         listenerApi.dispatch(overlaysSlice.actions.forceUpdate());
       }
-      const persisted = await saving;
+      const saved = await saving;
+      const persisted = saved.document;
       if (!persisted) return;
 
       if (ownerKey) listenerApi.dispatch(overlaysSlice.actions.acknowledgeOutlineSave({ ownerKey, list }));
@@ -3740,10 +3725,12 @@ listenerMiddleware.startListening({
       if (latest.overlays.outlineOwnerKey !== ownerKey || latest.overlays.list !== list) return;
       listenerApi.throwIfCancelled();
       if (!lifecycleAllowsPublish()) return;
-      safePostMessage({
-        type: "update",
-        data: { docs: persisted, hostId: globalHostId },
-      });
+      if (saved.didWrite) {
+        safePostMessage({
+          type: "update",
+          data: { docs: persisted, hostId: globalHostId },
+        });
+      }
     } catch (error) {
       if (!sessionIsCurrent()) return;
       if (isListenerCancelledTaskError(error)) return;
@@ -4065,8 +4052,24 @@ listenerMiddleware.startListening({
     if (!outline) {
       listenerApi.dispatch(creditsSlice.actions.updateLiveCreditsFromRemote([]));
       const firebase = globalFireDbInfo?.db;
-      if (firebase && church && globalFireDbInfo.writeCapabilities?.presentation) {
-        void set(ref(firebase, getChurchDataPath(church, "credits", "publishedList")), [])
+      const databaseAtStart = db;
+      const sessionToken = databaseAtStart
+        ? getContentDatabaseSessionToken(databaseAtStart.name)
+        : undefined;
+      const isCurrentClear = () => firebase !== undefined &&
+        globalFireDbInfo.db === firebase &&
+        globalFireDbInfo.churchId === church &&
+        globalFireDbInfo.writeCapabilities?.presentation === true &&
+        db === databaseAtStart &&
+        (!databaseAtStart || getContentDatabaseSessionToken(databaseAtStart.name) === sessionToken) &&
+        !(listenerApi.getState() as RootState).undoable.present.itemLists.activeList?._id;
+      if (firebase && church && isCurrentClear()) {
+        void publishOrderedCreditsList(firebase, church, [], isCurrentClear)
+          .then((committed) => {
+            if (!committed && isCurrentClear()) {
+              console.error("Could not clear published credits because the publication was superseded");
+            }
+          })
           .catch(error => console.error("Could not clear published credits", error));
       }
       return;
@@ -6139,7 +6142,7 @@ const combinedReducers = combineReducers({
   controllerProfiles: controllerProfilesSlice.reducer,
 });
 
-type RetainedOutlineState = Pick<RootState["undoable"]["present"]["itemList"], "remoteConflicts" | "pendingRevisionResolutions">;
+type RetainedOutlineState = Pick<RootState["undoable"]["present"]["itemList"], "remoteConflicts" | "saveErrorsByOutline">;
 const outlineDraftsByDb = new Map<object | string, RetainedOutlineState>();
 const outlineDraftDatabaseKey = (database: NonNullable<typeof db>) => database.name || database;
 let outlineStateDatabase = db;
@@ -6160,9 +6163,11 @@ const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAction) =
     outlineDraftsByDb.clear();
     outlineAccountSession += 1;
   } else if (outlineStateDatabase && state?.undoable?.present.itemList) {
-    const { remoteConflicts, pendingRevisionResolutions } = state.undoable.present.itemList;
+    const { remoteConflicts, saveErrorsByOutline } = state.undoable.present.itemList;
     const key = outlineDraftDatabaseKey(outlineStateDatabase);
-    if (Object.keys(remoteConflicts).length) outlineDraftsByDb.set(key, { remoteConflicts, pendingRevisionResolutions });
+    if (Object.keys(remoteConflicts).length || Object.keys(saveErrorsByOutline ?? {}).length) {
+      outlineDraftsByDb.set(key, { remoteConflicts, saveErrorsByOutline: saveErrorsByOutline ?? {} });
+    }
     else outlineDraftsByDb.delete(key);
   }
   outlineStateDatabase = db;
@@ -6246,9 +6251,11 @@ const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAction) =
   }
   const retained = action.type === "RESET" ? undefined : historyOutline ? {
     remoteConflicts: historyOutline.remoteConflicts,
-    pendingRevisionResolutions: historyOutline.pendingRevisionResolutions,
+    saveErrorsByOutline: historyOutline.saveErrorsByOutline ?? {},
   } : db && (isStoreResetAction(action) || databaseChanged)
-    ? outlineDraftsByDb.get(outlineDraftDatabaseKey(db)) ?? (databaseChanged ? { remoteConflicts: {}, pendingRevisionResolutions: {} } : undefined)
+    ? outlineDraftsByDb.get(outlineDraftDatabaseKey(db)) ?? (databaseChanged
+      ? { remoteConflicts: {}, saveErrorsByOutline: {} }
+      : undefined)
     : undefined;
   let next = historyRestored;
   if (retained) {

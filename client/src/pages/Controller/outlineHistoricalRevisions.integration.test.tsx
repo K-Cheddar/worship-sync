@@ -137,28 +137,43 @@ it("keeps genuine unsaved work visible through failed focused decisions, retry a
     await screen.findByText("Base 2");
     const baseline = state().list;
     const draft = [{ ...baseline[0], name: "My edit" }, baseline[1]];
-    act(() => { store.dispatch(itemListSlice.actions.updateItemList(draft)); });
+    const originalPut = a.put.bind(a);
     const current = await a.get<DBItemListDetails>("outline");
     const remote = [{ ...baseline[0], name: "Saved edit" }, { ...baseline[1], name: "Compatible edit" }];
-    const result = await a.put({ ...current, items: remote });
-    await act(async () => { context.updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: "outline", _rev: result.rev }] })); });
+    await originalPut({ ...current, items: remote });
+    act(() => {
+      store.dispatch(itemListSlice.actions.initiateItemList({ outlineId: "outline", items: draft }));
+      store.dispatch(itemListSlice.actions.recordOutlineConflict({
+        outlineId: "outline", baselineItems: baseline, localItems: draft, remoteItems: remote,
+      }));
+    });
+    expect(state().remoteConflicts.outline).toBeDefined();
     await user.click(await screen.findByRole("button", { name: "Review changes" }));
     await screen.findByRole("region", { name: "Outline conflict decisions" });
     expect(screen.getByText("My edit")).toBeVisible();
     expect(screen.getByText("Compatible edit")).toBeVisible();
-    const originalPut = a.put.bind(a);
-    const put = jest.spyOn(a, "put").mockRejectedValueOnce(new Error("offline"));
-    await user.click(screen.getByRole("button", { name: "Saved edit: Saved edit" }));
+    let rejectFailedSave!: (error: Error) => void;
+    let signalFailedSave!: () => void;
+    const failingSave = new Promise<never>((_resolve, reject) => { rejectFailedSave = reject; });
+    const failedSaveStarted = new Promise<void>((resolve) => { signalFailedSave = resolve; });
+    const put = jest.spyOn(a, "put").mockImplementationOnce(() => {
+      signalFailedSave();
+      return failingSave;
+    });
+    await user.click(screen.getByRole("button", { name: "My edit: My edit" }));
     await user.click(screen.getByRole("button", { name: "Save choices" }));
+    await failedSaveStarted;
     expect(screen.getByRole("button", { name: "Saving choices" })).toBeDisabled();
     expect(state().list[0].name).toBe("My edit");
+    rejectFailedSave(new Error("offline"));
     await screen.findByText("Could not save your choice. Review the changes and try again.", {}, { timeout: 5000 });
     expect(state().list[0].name).toBe("My edit");
     put.mockImplementation(originalPut);
     await user.click(screen.getByRole("button", { name: "Save choices" }));
     await waitFor(() => expect(state().remoteConflicts).toEqual({}), { timeout: 5000 });
-    expect(state().list).toEqual(remote);
-    expect((await a.get<DBItemListDetails>("outline")).items).toEqual(remote);
+    const retainedResult = [{ ...baseline[0], name: "My edit" }, { ...baseline[1], name: "Compatible edit" }];
+    expect(state().list).toEqual(retainedResult);
+    expect((await a.get<DBItemListDetails>("outline")).items).toEqual(retainedResult);
     expect(state().hasPendingUpdate).toBe(false);
   } finally { cleanup(); mockDatabase = undefined; log.mockRestore(); await a.destroy(); }
 });

@@ -1,10 +1,9 @@
 import { flushItemCacheChanges, startItemCacheSync } from "../store/itemCacheSync";
 import { startCreditsProjection } from "../store/creditsProjection";
 import { updateLiveCreditsFromRemote } from "../store/creditsSlice";
-import { ref, runTransaction } from "firebase/database";
-import { getChurchDataPath } from "../utils/firebasePaths";
 import {
-  creditsPublicationTransactionValue,
+  allocateCreditsPublicationSequence,
+  commitCreditsPublication,
   isCreditsPublicationFresh,
 } from "../utils/creditsPublication";
 import { resetItemCache } from "../store/allDocsSlice";
@@ -723,21 +722,22 @@ const ControllerInfoProvider = ({ children }: any) => {
           remoteDbRef.current === remote;
         if (!isCurrentPublication()) return;
         const published = JSON.parse(JSON.stringify(visible));
-        void isCreditsPublicationFresh(db, remote, outlineId, visible)
-          .then((isFresh) => {
-            if (!isFresh || !isCurrentPublication()) return;
-            const fence = getLiveContentReplicationFence(db.name, sessionToken);
-            if (!fence) return;
-            const isCurrentTransaction = () => isCurrentPublication() &&
-              isLiveContentReplicationFenceCurrent(db.name, fence);
-            if (!isCurrentTransaction()) return;
-            return runTransaction(
-              ref(firebase, getChurchDataPath(churchId, "credits", "publishedList")),
-              (current: unknown) => creditsPublicationTransactionValue(
-                current,
-                published,
-                isCurrentTransaction,
-              ),
+        const fence = getLiveContentReplicationFence(db.name, sessionToken);
+        if (!fence) return;
+        const isCurrentTransaction = () => isCurrentPublication() &&
+          isLiveContentReplicationFenceCurrent(db.name, fence);
+        if (!isCurrentTransaction()) return;
+        void allocateCreditsPublicationSequence(firebase, churchId, isCurrentTransaction)
+          .then(async (sequence) => {
+            if (!sequence || !isCurrentTransaction()) return;
+            const isFresh = await isCreditsPublicationFresh(db, remote, outlineId, visible);
+            if (!isFresh || !isCurrentTransaction()) return;
+            await commitCreditsPublication(
+              firebase,
+              churchId,
+              sequence,
+              published,
+              isCurrentTransaction,
             );
           })
           .catch(error => console.error("Could not publish saved credits", error));

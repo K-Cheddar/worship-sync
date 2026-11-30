@@ -9597,7 +9597,6 @@ describe("item list outline persistence", () => {
       expect(env.store.getState().undoable.present.itemList.syncBaseline).toEqual([first, second, added]);
       expect(env.store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
       expect(env.store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-      expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions).toEqual({});
 
       const deletedSecond = [first, added];
       env.store.dispatch(env.itemListSlice.actions.updateItemList(deletedSecond));
@@ -9798,8 +9797,6 @@ describe("item list outline persistence", () => {
       expect(controllerB.store.getState().undoable.present.itemList.hasPendingUpdate).toBe(true);
       expect(controllerB.store.getState().undoable.present.itemList.remoteConflicts["outline-a"])
         .toMatchObject({ localItems: editB, remoteItems: editA });
-      expect(controllerB.store.getState().undoable.present.itemList.pendingRevisionResolutions["outline-a"])
-        .toBeUndefined();
     } finally {
       jest.useRealTimers();
       await database.destroy();
@@ -9920,7 +9917,7 @@ describe("item list outline persistence", () => {
     jest.useRealTimers();
   });
 
-  it("clears all retained databases, pending revision choices and undo history on full account RESET", () => {
+  it("clears retained outline conflicts and undo history on full account RESET", () => {
     const env = loadStoreWithItemListPersistence();
     const firstDb = env.db;
     const secondDb = { name: "another-church", get: jest.fn(), put: jest.fn() };
@@ -9932,16 +9929,13 @@ describe("item list outline persistence", () => {
       env.store.dispatch(env.itemListSlice.actions.updateItemList([row]));
       env.store.dispatch(env.itemListSlice.actions.recordOutlineConflict({
         outlineId: "outline-a", baselineItems: [], localItems: [row], remoteItems: [{ ...row, name: "Saved" }],
-        revisionConflict: { graph: { winningRevision: "2-a", conflictRevisions: ["2-b"], histories: {} }, versions: [] },
       }));
       env.store.dispatch(env.itemListSlice.actions.resolveOutlineConflict({ outlineId: "outline-a", choice: "keep-local" }));
     }
-    expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions["outline-a"]).toBeDefined();
     env.store.dispatch({ type: "RESET" });
     expect(env.store.getState().undoable.past).toEqual([]);
     expect(env.store.getState().undoable.future).toEqual([]);
     expect(env.store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-    expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions).toEqual({});
     for (const database of [secondDb, firstDb]) {
       env.setGlobalDb(database);
       // Simulate the next authenticated account reopening the same databases.
@@ -9950,7 +9944,6 @@ describe("item list outline persistence", () => {
       env.store.dispatch({ type: "@@redux-undo/UNDO" });
       env.store.dispatch({ type: "@@redux-undo/REDO" });
       expect(env.store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-      expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions).toEqual({});
       expect(env.store.getState().undoable.present.itemList.list[0].name).toBe("Current");
     }
     expect(env.db.put).not.toHaveBeenCalled();
@@ -10041,135 +10034,37 @@ describe("item list outline persistence", () => {
     expect(env.store.getState().undoable.present.itemList.list).toEqual([row]);
   });
 
-  it.each(["debounce", "write"])("saves the reviewed rows before edits during %s and then autosaves the newer draft", async (stage) => {
+  it("retains a failed authored outline edit and retries it against the current winner", async () => {
     jest.useFakeTimers();
     const env = loadStoreWithItemListPersistence();
-    const base = [createServiceItem({ _id: "welcome", listId: "a", name: "Welcome" })];
-    const first = [{ ...base[0], name: "Welcome A" }];
-    const second = [{ ...base[0], name: "Welcome B" }, createServiceItem({ _id: "closing", listId: "c", name: "Closing Song" })];
-    const later = createServiceItem({ _id: "later", listId: "later", name: "Added while saving" });
-    const common = { _id: "outline-a", name: "Sunday", overlays: ["overlay"] };
-    let current: Record<string, any> = { ...common, items: first, _rev: "2-first", _revisions: { start: 2, ids: ["first", "base"] } };
-    let conflicts = ["2-second"];
-    let acknowledge!: () => void;
-    const acknowledgement = new Promise<void>((resolve) => { acknowledge = resolve; });
-    const other = { ...common, items: second, _rev: "2-second", _revisions: { start: 2, ids: ["second", "base"] } };
-    env.db.get.mockImplementation(async (_id: string, options?: { rev?: string }) => {
-      if (options?.rev === "1-base") return { ...common, items: base, _rev: "1-base" };
-      if (options?.rev === "2-second") return other;
-      return { ...current, _conflicts: conflicts };
-    });
-    env.db.put.mockImplementation(async (doc: Record<string, any>) => {
-      current = { ...doc, _rev: "3-saved", _revisions: { start: 3, ids: ["saved", "first", "base"] } };
-      if (stage === "write" && env.db.put.mock.calls.length === 1) await acknowledgement;
-      return { rev: current._rev };
-    });
-    const remove = jest.fn(async () => { conflicts = []; });
-    Object.assign(env.db, { remove });
+    const baseline = createServiceItem({ name: "Current", _id: "song-1", listId: "l1" });
+    const authored = { ...baseline, name: "Authored change" };
+    env.db.get.mockResolvedValue({ _id: "outline-a", _rev: "1-current", name: "Sunday", items: [baseline], overlays: [] });
+    env.db.put.mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ rev: "2-saved" });
     hydrateOutline(env.store, env.itemListSlice, env.itemListsSlice);
-    env.store.dispatch(env.itemListSlice.actions.initiateItemList({ outlineId: "outline-a", items: first }));
-    const review = { baselineItems: base, localItems: first, remoteItems: second };
-    env.store.dispatch(env.itemListSlice.actions.recordOutlineConflict({
-      outlineId: "outline-a", baselineItems: first, localItems: first, remoteItems: first,
-      revisionConflict: { graph: { winningRevision: "2-first", conflictRevisions: ["2-second"], histories: { "2-first": ["2-first", "1-base"], "2-second": ["2-second", "1-base"] } },
-        versions: [{ revision: "2-first", items: first }, { revision: "2-second", items: second }], itemReview: review,
-        remoteDocument: { ...common, _rev: "2-first", items: [first[0], second[1]] },
-      },
-    }));
-    env.store.dispatch(env.itemListSlice.actions.resolveOutlineConflict({
-      outlineId: "outline-a", choice: "keep-local", draftItems: first, reviewedItems: second,
-      revisionSelection: { kind: "rows", review, choices: { '["a","name"]': "remote" } },
-      reviewedRevisionConflict: env.store.getState().undoable.present.itemList.remoteConflicts["outline-a"].revisionConflict,
-    }));
-    // An identical winner refresh must not retire the explicit leaf choice or
-    // turn its persistence into an ordinary row save.
-    env.store.dispatch(env.itemListSlice.actions.updateItemListFromRemote({ outlineId: "outline-a", items: first }));
-    expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions["outline-a"]).toBeDefined();
-    // Editing during debounce must not change the previewed commit or prevent
-    // the subsequent ordinary autosave of newer work.
-    if (stage === "write") await jest.advanceTimersByTimeAsync(1500);
-    env.store.dispatch(env.itemListSlice.actions.updateItemList([...second, later]));
-    if (stage === "debounce") await jest.advanceTimersByTimeAsync(1500);
-    else acknowledge();
-    await flushListenerEffects();
-    expect(env.db.put.mock.calls[0][0].items).toEqual(second);
-    expect(remove).toHaveBeenCalledTimes(1);
-    expect({ stage: "after resolution", items: env.store.getState().undoable.present.itemList.list }).toEqual({ stage: "after resolution", items: [...second, later] });
-    await jest.advanceTimersByTimeAsync(1500);
-    await flushListenerEffects();
-    expect({ stage: "after autosave", items: current.items, pending: env.store.getState().undoable.present.itemList.hasPendingUpdate }).toEqual({ stage: "after autosave", items: [...second, later], pending: false });
-    expect(env.store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
-    expect(env.store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-    jest.useRealTimers();
-  });
-
-  it("retains a failed explicit revision choice and retries that same operation", async () => {
-    jest.useFakeTimers();
-    const env = loadStoreWithItemListPersistence();
-    const base = [createServiceItem({ _id: "welcome", listId: "a", name: "Welcome" })];
-    const winnerItems = [{ ...base[0], name: "Welcome winner" }];
-    const losingItems = [{ ...base[0], name: "Welcome other" }];
-    const common = { _id: "outline-a", name: "Sunday", overlays: ["overlay"] };
-    const winner = { ...common, items: winnerItems, _rev: "2-winner", _revisions: { start: 2, ids: ["winner", "base"] } };
-    const loser = { ...common, items: losingItems, _rev: "2-loser", _revisions: { start: 2, ids: ["loser", "base"] } };
-    let current: Record<string, any> = winner;
-    let conflicts = ["2-loser"];
-    env.db.get.mockImplementation(async (_id: string, options?: { rev?: string }) => {
-      if (options?.rev === "1-base") return { ...common, items: base, _rev: "1-base" };
-      if (options?.rev === "2-loser") return loser;
-      return { ...current, _conflicts: conflicts };
-    });
-    let putCount = 0;
-    env.db.put.mockImplementation(async (doc: Record<string, any>) => {
-      putCount += 1;
-      if (putCount === 1) throw new Error("offline");
-      current = { ...doc, _rev: "3-resolved", _revisions: { start: 3, ids: ["resolved", "winner", "base"] } };
-      return { rev: "3-resolved" };
-    });
-    const remove = jest.fn(async () => { conflicts = []; });
-    Object.assign(env.db, { remove });
-    hydrateOutline(env.store, env.itemListSlice, env.itemListsSlice);
-    env.store.dispatch(env.itemListSlice.actions.initiateItemList({ outlineId: "outline-a", items: winnerItems }));
-    const revisionConflict = {
-      graph: {
-        winningRevision: "2-winner",
-        conflictRevisions: ["2-loser"],
-        histories: { "2-winner": ["2-winner", "1-base"], "2-loser": ["2-loser", "1-base"] },
-      },
-      versions: [
-        { revision: "2-winner", items: winnerItems },
-        { revision: "2-loser", items: losingItems },
-      ],
-    };
-    env.store.dispatch(env.itemListSlice.actions.recordOutlineConflict({
-      outlineId: "outline-a", baselineItems: base, localItems: winnerItems,
-      remoteItems: winnerItems, revisionConflict,
-    }));
-    env.store.dispatch(env.itemListSlice.actions.resolveOutlineConflict({
-      outlineId: "outline-a", choice: "keep-local", draftItems: winnerItems,
-      reviewedItems: winnerItems, revisionSelection: { kind: "whole", revision: "2-winner" },
-      reviewedRevisionConflict: revisionConflict,
-    }));
+    env.store.dispatch(env.itemListSlice.actions.updateItemList([authored]));
 
     await jest.advanceTimersByTimeAsync(1500);
     await flushListenerEffects();
-    expect(env.db.put).toHaveBeenCalledTimes(1);
-    expect(env.store.getState().undoable.present.itemList.remoteConflicts["outline-a"].saveError).toBe(true);
-    expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions["outline-a"]).toMatchObject({
-      items: winnerItems,
-      selection: { kind: "whole", revision: "2-winner" },
-    });
+    let state = env.store.getState().undoable.present.itemList;
+    expect(state.list).toEqual([authored]);
+    expect(state.hasPendingUpdate).toBe(true);
+    expect(state.remoteConflicts).toEqual({});
+    expect(state.saveErrorsByOutline).toEqual({ "outline-a": true });
 
     env.store.dispatch(env.itemListSlice.actions.forceUpdate());
     await jest.advanceTimersByTimeAsync(1500);
     await flushListenerEffects();
+    state = env.store.getState().undoable.present.itemList;
     expect(env.db.put).toHaveBeenCalledTimes(2);
-    expect(remove).toHaveBeenCalledTimes(1);
-    expect(env.store.getState().undoable.present.itemList.pendingRevisionResolutions["outline-a"]).toBeUndefined();
-    expect(env.store.getState().undoable.present.itemList.remoteConflicts["outline-a"]).toBeUndefined();
+    expect(env.db.get.mock.calls.every((call: unknown[]) => call.length === 1 && call[0] === "outline-a"))
+      .toBe(true);
+    expect(state.list).toEqual([authored]);
+    expect(state.hasPendingUpdate).toBe(false);
+    expect(state.saveErrorsByOutline).toEqual({});
+    expect(state.remoteConflicts).toEqual({});
     jest.useRealTimers();
   });
-
   it("allows registry Retry save after the creating controller session has unmounted", async () => {
     jest.useFakeTimers();
     const env = loadStoreWithItemListPersistence();

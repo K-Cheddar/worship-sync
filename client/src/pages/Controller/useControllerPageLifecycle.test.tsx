@@ -11,10 +11,7 @@ import { ControllerInfoContext, setGlobalContentDatabase } from "../../context/c
 import { GlobalInfoContext, globalFireDbInfo } from "../../context/globalInfo";
 import { itemListsSlice } from "../../store/itemListsSlice";
 import {
-  acknowledgeOutlineSave,
   initiateItemList,
-  markItemListPersisted,
-  moveItemListRows,
   retryItemListLoad,
   setItemListIsLoading,
   updateItemList,
@@ -32,12 +29,11 @@ import { useControllerPageLifecycle } from "./useControllerPageLifecycle";
 import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
 import { upsertMediaItemFromRemote } from "../../store/mediaSlice";
 import { getOverlaysByIds } from "../../utils/dbUtils";
+import { startItemCacheSync } from "../../store/itemCacheSync";
 import { getOutlineDatabaseKey, setOutlineContentDatabase } from "../../store/outlineContent";
 import { setActiveContentDatabase } from "../../store/deferredItemMutations";
 import Overlays from "../../containers/Overlays/Overlays";
 import type { ItemContentOwner, OverlayInfo } from "../../types";
-import { createOutlineMoveIntent } from "../../utils/outlineSync";
-import { persistServiceListItems } from "../../utils/persistServiceListField";
 import {
   beginContentDatabaseSession,
   recordVerifiedInitialContentReplication,
@@ -189,7 +185,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
         </Provider>
       ),
     });
-    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline", { conflicts: true }));
+    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline"));
     dbProgress = 100;
     rerender();
     await Promise.resolve();
@@ -302,7 +298,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
     expect(getOverlaysByIds).not.toHaveBeenCalled();
   });
 
-  it("saves a retained local draft when a realtime update makes its conflict compatible", async () => {
+  it("keeps a genuine current collision unresolved while a peer deletes an unrelated insertion", async () => {
     const base = [
       { _id: "song-a", listId: "a", name: "Base A", type: "song" },
       { _id: "song-b", listId: "b", name: "Base B", type: "song" },
@@ -349,12 +345,14 @@ describe("useControllerPageLifecycle selected outline loading", () => {
 
       current = { ...current, _rev: "3-delete", items: [remoteEdit, base[1]] };
       act(() => updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: "outline", _rev: "3-delete" }] })));
-      await waitFor(() => expect(store.getState().undoable.present.itemList.remoteConflicts.outline).toBeUndefined());
-      await waitFor(() => expect(db.put).toHaveBeenCalledTimes(1), { timeout: 4000 });
+      await waitFor(() => expect(store.getState().undoable.present.itemList.remoteConflicts.outline.remoteItems)
+        .toEqual([remoteEdit, base[1]]));
 
-      expect(db.put.mock.calls[0][0].items).toEqual([localEdit, base[1], localAddition]);
-      expect(db.put.mock.calls[0][0].items.map((item: { listId: string }) => item.listId)).not.toContain("remote");
-      expect(store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
+      const conflict = store.getState().undoable.present.itemList.remoteConflicts.outline;
+      expect(conflict.localItems.map((item: { listId: string }) => item.listId)).toEqual(["a", "b", "local"]);
+      expect(conflict.localItems.find((item: { listId: string }) => item.listId === "a").name).toBe("Local A");
+      expect(store.getState().undoable.present.itemList.hasPendingUpdate).toBe(true);
+      expect(db.put).not.toHaveBeenCalled();
     } finally {
       unmount?.();
       setGlobalContentDatabase(undefined);
@@ -387,7 +385,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       ),
     });
 
-    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline", { conflicts: true }));
+    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline"));
     await waitFor(() =>
       expect(store.getState().undoable.present.itemList.isLoading).toBe(false),
     );
@@ -539,7 +537,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
     { compatible: false, onUpdate: false, viewOnly: false }, { compatible: true, onUpdate: false, viewOnly: false },
     { compatible: false, onUpdate: true, viewOnly: false }, { compatible: true, onUpdate: true, viewOnly: false },
     { compatible: true, onUpdate: false, viewOnly: true }, { compatible: true, onUpdate: true, viewOnly: true },
-  ])("displays the winner without reviewing or reconciling offline saved revisions (compatible: $compatible, on update: $onUpdate, view-only: $viewOnly)", async ({ compatible, onUpdate, viewOnly }) => {
+  ])("displays the PouchDB winner without reading or reconciling historical revisions (compatible: $compatible, on update: $onUpdate, view-only: $viewOnly)", async ({ compatible, onUpdate, viewOnly }) => {
     const id = `lifecycle-branches-${Date.now()}-${Math.random()}`;
     const a = new PouchDB(`${id}-a`);
     const b = new PouchDB(`${id}-b`);
@@ -561,9 +559,11 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       ) });
       unmount = view.unmount;
       await waitFor(() => expect(store.getState().undoable.present.itemList.isLoading).toBe(false));
+      const lifecycleReads = reads.mock.calls.slice();
+      expect(lifecycleReads.every(([, options]) => options === undefined)).toBe(true);
       if (onUpdate) await b.replicate.from(a);
-      // For the update case, replication introduced the graph only after the
-      // initial conflict-free outline was already open on the controller.
+      // For the update case, replication introduced the retained branch only
+      // after the winning outline was already open on the controller.
       const head = await b.get<{ items: typeof rows }>("outline", { conflicts: true });
       const eventRevision = head._conflicts?.[0] ?? head._rev;
       if (onUpdate) {
@@ -575,298 +575,74 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       expect(store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
       expect(store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
       const state: RootState["undoable"]["present"]["itemList"] = store.getState().undoable.present.itemList;
-      const inspections = reads.mock.calls.filter(([, options]) => options && "revs" in options).length;
+      const ordinaryReadCount = reads.mock.calls.filter(([, options]) => options === undefined).length;
       await act(async () => {
         updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: "outline", _rev: eventRevision }] }));
       });
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-      const afterFirstEvent = reads.mock.calls.length;
       await act(async () => {
         updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: "outline", _rev: eventRevision }] }));
       });
-      expect(reads).toHaveBeenCalledTimes(afterFirstEvent);
+      await waitFor(() => expect(store.getState().undoable.present.itemList.list).toEqual(head.items));
       const saved = await b.get("outline", { conflicts: true });
       const outcome = {
-        hasConflict: Boolean(state.remoteConflicts.outline?.revisionConflict),
+        hasConflict: Boolean(state.remoteConflicts.outline),
         savedBranches: saved._conflicts?.length ?? 0,
         names: state.list.map((item) => item.name),
       };
       expect(outcome).toEqual({ hasConflict: false, savedBranches: 1, names: head.items.map((item: { name: string }) => item.name) });
       expect(writes.mock.calls.filter(([document]) => document._id === "outline")).toHaveLength(0);
-      // Repeated unresolved graphs use cached branch review, with only metadata
-      // checked for the first new replication event.
-      const branchReadsAfter = reads.mock.calls.filter(([, options]) => options && "revs" in options).length;
-      expect(branchReadsAfter).toBe(inspections);
+      expect(ordinaryReadCount).toBeGreaterThan(0);
+      expect(reads.mock.calls.some(([, options]) => options &&
+        ("rev" in options || "revs" in options))).toBe(false);
     } finally {
       unmount?.();
       await Promise.all([a.destroy(), b.destroy()]);
     }
   });
 
-  it("merges acknowledged independent Controller moves from the replication refresh and stays editable", async () => {
-    const suffix = `lifecycle-move-convergence-${Date.now()}-${Math.random()}`;
-    const shared = new PouchDB(`${suffix}-shared`);
-    const clientA = new PouchDB(`${suffix}-a`);
-    const clientB = new PouchDB(`${suffix}-b`);
-    const updater = new EventTarget();
-    const baseline = ["a", "b", "c", "d", "e"].map(id => ({
-      _id: `song-${id}`, listId: id, name: id.toUpperCase(), type: "song",
-    }));
-    const outlineId = "outline";
+  it("refreshes the selected outline from the existing local changes feed", async () => {
+    const db = new PouchDB(`outline-shared-feed-${Date.now()}-${Math.random()}`);
+    const initial = { _id: "outline", docType: "itemListDetails", name: "Sunday", items: [
+      { _id: "song-a", listId: "a", name: "Before", type: "song" },
+    ], overlays: [] };
+    let stopFeed: (() => void) | undefined;
     let unmount: (() => void) | undefined;
     try {
-      await shared.put({ _id: outlineId, docType: "itemListDetails", name: "Sunday", items: baseline, overlays: [] });
-      for (let revision = 0; revision < 10; revision += 1) {
-        const current = await shared.get<{ items: typeof baseline; updatedAt?: string }>(outlineId);
-        await shared.put({ ...current, updatedAt: `saved-revision-${revision}` });
-      }
-      const established = await shared.get<{ _rev: string }>(outlineId);
-      await Promise.all([clientA.replicate.from(shared), clientB.replicate.from(shared)]);
-      const intentA = createOutlineMoveIntent({
-        outlineId, ownerKey: "controller-a", movedIds: ["b"],
-        resultingItems: [baseline[1], baseline[0], baseline[2], baseline[3], baseline[4]],
-      })!;
-      const intentB = createOutlineMoveIntent({
-        outlineId, ownerKey: "controller-b", movedIds: ["e"],
-        resultingItems: [baseline[0], baseline[1], baseline[2], baseline[4], baseline[3]],
-      })!;
-      const moveA = [baseline[1], baseline[0], baseline[2], baseline[3], baseline[4]];
-      const moveB = [baseline[0], baseline[1], baseline[2], baseline[4], baseline[3]];
-      const persistedA = await persistServiceListItems(clientA as never, outlineId, moveA, baseline, undefined, [intentA]);
-      expect((await clientA.get<{ outlineMoveIntent?: { baseRevision: string } }>(outlineId))
-        .outlineMoveIntent?.baseRevision).toBe(established._rev);
-
-      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: outlineId, name: "Sunday" }]));
+      await db.put(initial);
+      const changes = jest.spyOn(db, "changes");
+      const writes = jest.spyOn(db, "put");
+      stopFeed = startItemCacheSync(db, store.dispatch);
+      await waitFor(() => expect(changes).toHaveBeenCalled());
+      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: "outline", name: "Sunday" }]));
+      const updater = new EventTarget();
       const view = renderHook(() => useControllerPageLifecycle(), { wrapper: ({ children }) => (
         <Provider store={store}>
           <GlobalInfoContext.Provider value={{ access: "full" } as any}>
-            <ControllerInfoContext.Provider value={{ db: clientB, cloud: {}, updater } as any}>
+            <ControllerInfoContext.Provider value={{ db, cloud: {}, updater } as any}>
               {children}
             </ControllerInfoContext.Provider>
           </GlobalInfoContext.Provider>
         </Provider>
       ) });
       unmount = view.unmount;
-      await waitFor(() => expect(store.getState().undoable.present.itemList.isLoading).toBe(false));
-
-      const ownerKey = store.getState().undoable.present.itemList.outlineOwnerKey!;
-      const intentBForController = { ...intentB, ownerKey };
-      act(() => store.dispatch(moveItemListRows({ items: moveB, intent: intentBForController })));
-      const submittedB = store.getState().undoable.present.itemList.list;
-      const persistedB = await persistServiceListItems(
-        clientB as never, outlineId, submittedB, baseline, undefined, [intentBForController],
-      );
-      expect((await clientB.get<{ outlineMoveIntent?: { baseRevision: string } }>(outlineId))
-        .outlineMoveIntent?.baseRevision).toBe(established._rev);
-      act(() => {
-        store.dispatch(acknowledgeOutlineSave({ ownerKey, list: submittedB }));
-        store.dispatch(markItemListPersisted({
-          outlineId, ownerKey, items: persistedB.items, submittedItems: submittedB,
-          submittedMoveIntents: [intentBForController],
-        }));
-      });
-      const acknowledged = store.getState().undoable.present.itemList;
-      expect(acknowledged.hasPendingUpdate).toBe(false);
-      expect(acknowledged.pendingMoveIntents).toEqual([]);
-      expect((await clientA.get<{ outlineMoveIntent?: { baseRevision: string } }>(outlineId)).outlineMoveIntent?.baseRevision)
-        .toBe((await shared.get<{ _rev: string }>(outlineId))._rev);
-
-      await clientA.replicate.to(shared);
-      await clientB.replicate.to(shared);
-      await clientB.replicate.from(shared);
-      const competing = await clientB.get<{ _rev: string; _conflicts?: string[] }>(outlineId, { conflicts: true });
-      expect(competing._conflicts).toHaveLength(1);
-      const writes = jest.spyOn(clientB, "put");
-      await act(async () => {
-        updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: outlineId, _rev: competing._conflicts![0] }] }));
-      });
-
-      await waitFor(() => expect(store.getState().undoable.present.itemList.list.map((item: { listId: string }) => item.listId))
-        .toEqual(["b", "a", "c", "e", "d"]));
-      const converged = store.getState().undoable.present.itemList;
-      expect(converged.syncBaseline?.map((item: { listId: string }) => item.listId)).toEqual(["b", "a", "c", "e", "d"]);
-      expect(converged.hasPendingUpdate).toBe(false);
-      expect(converged.remoteConflicts).toEqual({});
+      await waitFor(() => expect(store.getState().undoable.present.itemList.list[0]?.name).toBe("Before"));
+      const current = await db.get<typeof initial>("outline");
+      await db.put({ ...current, items: [{ ...current.items[0], name: "Saved remotely" }] });
+      await waitFor(() => expect(store.getState().undoable.present.itemList.list[0]?.name).toBe("Saved remotely"));
+      expect(changes.mock.calls.filter(([options]) => options?.live === true)).toHaveLength(1);
       expect(writes).toHaveBeenCalledTimes(1);
-      expect((await clientB.get<{ _conflicts?: string[] }>(outlineId, { conflicts: true }))._conflicts).toBeUndefined();
-
-      // A second event for the merge revision and a duplicate event for the
-      // original branch cannot repeat the write.
-      const mergedHead = await clientB.get<{ _rev: string }>(outlineId);
-      await act(async () => {
-        updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: outlineId, _rev: mergedHead._rev }] }));
-        updater.dispatchEvent(new CustomEvent("update", { detail: [{ _id: outlineId, _rev: competing._conflicts![0] }] }));
-      });
-      expect(writes).toHaveBeenCalledTimes(1);
-
-      const continuedItems = [converged.list[2], ...converged.list.slice(0, 2), ...converged.list.slice(3)];
-      const continuedIntent = createOutlineMoveIntent({
-        outlineId, ownerKey, movedIds: ["c"], resultingItems: continuedItems,
-      })!;
-      act(() => store.dispatch(moveItemListRows({ items: continuedItems, intent: continuedIntent })));
-      const continuedDraft = store.getState().undoable.present.itemList.list;
-      const continuedSave = await persistServiceListItems(
-        clientB as never, outlineId, continuedDraft, converged.syncBaseline, undefined, [continuedIntent],
-      );
-      act(() => {
-        store.dispatch(acknowledgeOutlineSave({ ownerKey, list: continuedDraft }));
-        store.dispatch(markItemListPersisted({
-          outlineId, ownerKey, items: continuedSave.items, submittedItems: continuedDraft,
-          submittedMoveIntents: [continuedIntent],
-        }));
-      });
-      expect((await clientB.get<{ items: typeof baseline }>(outlineId)).items.map(item => item.listId))
-        .toEqual(["c", "b", "a", "e", "d"]);
-      expect(persistedA.items.map(item => item.listId)).toEqual(["b", "a", "c", "d", "e"]);
-
-      await clientB.replicate.to(shared);
-      await clientA.replicate.from(shared);
-      unmount?.();
-      unmount = undefined;
-      store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
-      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: outlineId, name: "Sunday" }]));
-      const updaterA = new EventTarget();
-      const { unmount: unmountControllerA } = renderHook(() => useControllerPageLifecycle(), { wrapper: ({ children }) => (
-        <Provider store={store}>
-          <GlobalInfoContext.Provider value={{ access: "full" } as any}>
-            <ControllerInfoContext.Provider value={{ db: clientA, cloud: {}, updater: updaterA } as any}>
-              {children}
-            </ControllerInfoContext.Provider>
-          </GlobalInfoContext.Provider>
-        </Provider>
-      ) });
-      unmount = unmountControllerA;
-      await waitFor(() => expect(store.getState().undoable.present.itemList.list.map((item: { listId: string }) => item.listId))
-        .toEqual(["c", "b", "a", "e", "d"]));
-      const receivedByA = await clientA.get<{ _rev: string }>(outlineId);
-      await act(async () => {
-        updaterA.dispatchEvent(new CustomEvent("update", { detail: [{ _id: outlineId, _rev: receivedByA._rev }] }));
-      });
-      expect(store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
       expect(store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
+
+      await db.remove(await db.get("outline"));
+      await waitFor(() => expect(store.getState().undoable.present.itemList.list).toEqual([]));
+      expect(store.getState().undoable.present.itemList.loadError)
+        .toMatch(/saved outline was deleted/i);
+      expect(writes).toHaveBeenCalledTimes(1);
     } finally {
       unmount?.();
-      await Promise.all([shared.destroy(), clientA.destroy(), clientB.destroy()]);
-    }
-  });
-
-  it("reconciles after the original Controllers close and lets a read-only Controller load the result", async () => {
-    const suffix = `third-controller-outline-${Date.now()}-${Math.random()}`;
-    const shared = new PouchDB(`${suffix}-shared`);
-    const clientA = new PouchDB(`${suffix}-a`);
-    const clientB = new PouchDB(`${suffix}-b`);
-    const thirdController = new PouchDB(`${suffix}-third`);
-    const readOnlyController = new PouchDB(`${suffix}-view`);
-    const baseline = ["a", "b", "c", "d", "e"].map(id => ({
-      _id: `song-${id}`, listId: id, name: id.toUpperCase(), type: "song",
-    }));
-    const outlineId = "outline";
-    let unmount: (() => void) | undefined;
-    let originalsClosed = false;
-    try {
-      await shared.put({ _id: outlineId, docType: "itemListDetails", name: "Sunday", items: baseline, overlays: [] });
-      for (let revision = 0; revision < 10; revision += 1) {
-        const current = await shared.get<{ items: typeof baseline; updatedAt?: string }>(outlineId);
-        await shared.put({ ...current, updatedAt: `saved-revision-${revision}` });
-      }
-      const established = await shared.get<{ _rev: string }>(outlineId);
-      await Promise.all([clientA.replicate.from(shared), clientB.replicate.from(shared)]);
-      const moveA = [baseline[1], baseline[0], baseline[2], baseline[3], baseline[4]];
-      const moveB = [baseline[0], baseline[1], baseline[2], baseline[4], baseline[3]];
-      const intentA = createOutlineMoveIntent({
-        outlineId, ownerKey: "closed-controller-a", movedIds: ["b"], resultingItems: moveA,
-      })!;
-      const intentB = createOutlineMoveIntent({
-        outlineId, ownerKey: "closed-controller-b", movedIds: ["e"], resultingItems: moveB,
-      })!;
-      await Promise.all([
-        persistServiceListItems(clientA as never, outlineId, moveA, baseline, undefined, [intentA]),
-        persistServiceListItems(clientB as never, outlineId, moveB, baseline, undefined, [intentB]),
-      ]);
-      expect((await clientA.get<{ outlineMoveIntent?: { baseRevision: string } }>(outlineId))
-        .outlineMoveIntent?.baseRevision).toBe(established._rev);
-      expect((await clientB.get<{ outlineMoveIntent?: { baseRevision: string } }>(outlineId))
-        .outlineMoveIntent?.baseRevision).toBe(established._rev);
-      await clientA.replicate.to(shared);
-      await clientB.replicate.to(shared);
-      expect((await shared.get<{ _conflicts?: string[] }>(outlineId, { conflicts: true }))._conflicts)
-        .toHaveLength(1);
-      await Promise.all([clientA.destroy(), clientB.destroy()]);
-      originalsClosed = true;
-
-      await readOnlyController.replicate.from(shared);
-      const readOnlyWrites = jest.spyOn(readOnlyController, "put");
-      const initialReadOnlyUpdater = new EventTarget();
-      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: outlineId, name: "Sunday" }]));
-      const { unmount: unmountInitialReadOnly } = renderHook(() => useControllerPageLifecycle(), { wrapper: ({ children }) => (
-        <Provider store={store}>
-          <GlobalInfoContext.Provider value={{ access: "view" } as any}>
-            <ControllerInfoContext.Provider value={{ db: readOnlyController, cloud: {}, updater: initialReadOnlyUpdater } as any}>
-              {children}
-            </ControllerInfoContext.Provider>
-          </GlobalInfoContext.Provider>
-        </Provider>
-      ) });
-      unmount = unmountInitialReadOnly;
-      await waitFor(() => expect([
-        JSON.stringify(moveA.map(item => item.listId)),
-        JSON.stringify(moveB.map(item => item.listId)),
-      ]).toContain(JSON.stringify(store.getState().undoable.present.itemList.list.map((item: { listId: string }) => item.listId))));
-      expect(readOnlyWrites.mock.calls.some(([document]) => document._id === outlineId)).toBe(false);
-      expect((await readOnlyController.get<{ _conflicts?: string[] }>(outlineId, { conflicts: true }))._conflicts)
-        .toHaveLength(1);
-      unmount();
-      unmount = undefined;
-      store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
-
-      await thirdController.replicate.from(shared);
-      const authorizedUpdater = new EventTarget();
-      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: outlineId, name: "Sunday" }]));
-      const { unmount: unmountThirdController } = renderHook(() => useControllerPageLifecycle(), { wrapper: ({ children }) => (
-        <Provider store={store}>
-          <GlobalInfoContext.Provider value={{ access: "full" } as any}>
-            <ControllerInfoContext.Provider value={{ db: thirdController, cloud: {}, updater: authorizedUpdater } as any}>
-              {children}
-            </ControllerInfoContext.Provider>
-          </GlobalInfoContext.Provider>
-        </Provider>
-      ) });
-      unmount = unmountThirdController;
-      await waitFor(() => expect(store.getState().undoable.present.itemList.list.map((item: { listId: string }) => item.listId))
-        .toEqual(["b", "a", "c", "e", "d"]));
-      expect(store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-      expect(store.getState().undoable.present.itemList.hasPendingUpdate).toBe(false);
-      expect((await thirdController.get<{ _conflicts?: string[] }>(outlineId, { conflicts: true }))._conflicts)
-        .toBeUndefined();
-
-      await thirdController.replicate.to(shared);
-      unmount();
-      unmount = undefined;
-      store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
-
-      await readOnlyController.replicate.from(shared);
-      const readOnlyUpdater = new EventTarget();
-      store.dispatch(itemListsSlice.actions.initiateItemLists([{ _id: outlineId, name: "Sunday" }]));
-      const { unmount: unmountReadOnly } = renderHook(() => useControllerPageLifecycle(), { wrapper: ({ children }) => (
-        <Provider store={store}>
-          <GlobalInfoContext.Provider value={{ access: "view" } as any}>
-            <ControllerInfoContext.Provider value={{ db: readOnlyController, cloud: {}, updater: readOnlyUpdater } as any}>
-              {children}
-            </ControllerInfoContext.Provider>
-          </GlobalInfoContext.Provider>
-        </Provider>
-      ) });
-      unmount = unmountReadOnly;
-      await waitFor(() => expect(store.getState().undoable.present.itemList.list.map((item: { listId: string }) => item.listId))
-        .toEqual(["b", "a", "c", "e", "d"]));
-      expect(readOnlyWrites.mock.calls.some(([document]) => document._id === outlineId)).toBe(false);
-      expect(store.getState().undoable.present.itemList.remoteConflicts).toEqual({});
-      expect((await readOnlyController.get<{ _conflicts?: string[] }>(outlineId, { conflicts: true }))._conflicts)
-        .toBeUndefined();
-    } finally {
-      unmount?.();
-      if (!originalsClosed) await Promise.all([clientA.destroy(), clientB.destroy()]);
-      await Promise.all([shared.destroy(), thirdController.destroy(), readOnlyController.destroy()]);
+      stopFeed?.();
+      await db.destroy();
     }
   });
 
@@ -898,6 +674,35 @@ describe("useControllerPageLifecycle selected outline loading", () => {
     expect(store.getState().undoable.present.itemList.list).toEqual([]);
   });
 
+  it("reports a deleted selected outline without creating a replacement document", async () => {
+    const missing = Object.assign(new Error("missing"), { status: 404, name: "not_found" });
+    const db = {
+      get: jest.fn((id: string) => id === "outline"
+        ? Promise.reject(missing)
+        : Promise.resolve(undefined)),
+      put: jest.fn().mockResolvedValue({ ok: true, rev: "1-saved" }),
+    } as any;
+    store.dispatch(itemListsSlice.actions.initiateItemLists([
+      { _id: "outline", name: "Sunday" },
+    ]));
+
+    renderHook(() => useControllerPageLifecycle(), {
+      wrapper: ({ children }) => (
+        <Provider store={store}>
+          <ControllerInfoContext.Provider value={{ db, cloud: {} } as any}>
+            {children}
+          </ControllerInfoContext.Provider>
+        </Provider>
+      ),
+    });
+
+    await waitFor(() => expect(store.getState().undoable.present.itemList.isLoading).toBe(false));
+    expect(store.getState().undoable.present.itemList.isInitialized).toBe(false);
+    expect(store.getState().undoable.present.itemList.loadError)
+      .toMatch(/saved outline was deleted/i);
+    expect(db.put).not.toHaveBeenCalled();
+  });
+
   it("ignores an outline response after switching to another outline", async () => {
     const oldRead = deferred<ReturnType<typeof details>>();
     const db = {
@@ -919,7 +724,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
         </Provider>
       ),
     });
-    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline-a", { conflicts: true }));
+    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline-a"));
 
     act(() => store.dispatch(itemListsSlice.actions.selectItemList("outline-b")));
     rerender();
@@ -1445,7 +1250,7 @@ describe("useControllerPageLifecycle selected outline loading", () => {
       ),
     });
 
-    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline", { conflicts: true }));
+    await waitFor(() => expect(db.get).toHaveBeenCalledWith("outline"));
     await act(async () => {
       outlineRead.resolve({ ...details("Loaded outline"), serviceOutline: storedOutline });
       await outlineRead.promise;

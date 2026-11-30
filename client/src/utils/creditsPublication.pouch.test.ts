@@ -9,6 +9,7 @@ import {
   isLiveContentReplicationFenceCurrent,
 } from "./contentReplicationActivity";
 import {
+  creditsPublicationSequenceTransactionValue,
   creditsPublicationTransactionValue,
   isCreditsPublicationFresh,
 } from "./creditsPublication";
@@ -50,53 +51,84 @@ it("publishes only when the projected list matches both current PouchDB winners"
   await seed(local);
   await local.replicate.to(remote);
   const snapshot = await readCreditsPublicationSnapshot(local, outline);
-  expect(await isCreditsPublicationFresh(
-    local,
-    remote,
-    outline,
-    snapshot.list.filter((credit) => !credit.hidden),
-  )).toBe(true);
+  const original = snapshot.list.filter((credit) => !credit.hidden);
+  expect(await isCreditsPublicationFresh(local, remote, outline, original)).toBe(true);
 
   const row = await remote.get<DBCredit>(rowId);
   await putCreditDoc(remote, outline, { id: "band", text: "Controller B" }, { baseline: row });
   const current = await readCreditsPublicationSnapshot(remote, outline);
   const published = current.list.filter((credit) => !credit.hidden);
-  const staleTransactionValue = async () => {
-    if (!await isCreditsPublicationFresh(
-      local,
-      remote,
-      outline,
-      snapshot.list.filter((credit) => !credit.hidden),
-    )) return undefined;
-    return creditsPublicationTransactionValue(published, snapshot.list.filter((credit) => !credit.hidden), () => true);
-  };
-
-  expect(await staleTransactionValue()).toBeUndefined();
+  expect(await isCreditsPublicationFresh(local, remote, outline, original)).toBe(false);
   expect(published[0].text).toBe("Controller B");
 
   await local.sync(remote);
-  expect(await isCreditsPublicationFresh(
-    local,
-    remote,
-    outline,
-    snapshot.list.filter((credit) => !credit.hidden),
-  )).toBe(false);
+  expect(await isCreditsPublicationFresh(local, remote, outline, original)).toBe(false);
 });
 
-it("allows matching empty and deleted indexes, and makes repeated idle publications no-ops", async () => {
+it("orders publications across independent Controllers when an older verified snapshot commits late", async () => {
+  const controllerA = database("credits-controller-a");
+  const controllerB = database("credits-controller-b");
+  const remote = database("credits-shared-remote");
+  await seed(controllerA);
+  await controllerA.replicate.to(controllerB);
+  await controllerA.replicate.to(remote);
+
+  const original = (await readCreditsPublicationSnapshot(controllerA, outline)).list
+    .filter((credit) => !credit.hidden);
+  let firebaseState: unknown;
+  const allocate = () => {
+    const next = creditsPublicationSequenceTransactionValue(firebaseState, () => true);
+    expect(next).toBeDefined();
+    firebaseState = next;
+    return (next as { publicationSequence: number }).publicationSequence;
+  };
+  const commit = (sequence: number, published: typeof original) => {
+    const next = creditsPublicationTransactionValue(firebaseState, published, sequence, () => true);
+    firebaseState = next ?? firebaseState;
+    return next !== undefined;
+  };
+
+  // Controller A validates and reserves its turn, then pauses before RTDB commit.
+  const sequenceA = allocate();
+  expect(await isCreditsPublicationFresh(controllerA, remote, outline, original)).toBe(true);
+
+  // Controller B saves and replicates a newer value, then publishes and wins.
+  const rowB = await controllerB.get<DBCredit>(rowId);
+  await putCreditDoc(controllerB, outline, { id: "band", text: "Controller B" }, { baseline: rowB });
+  await controllerB.replicate.to(remote);
+  const newer = (await readCreditsPublicationSnapshot(controllerB, outline)).list
+    .filter((credit) => !credit.hidden);
+  const sequenceB = allocate();
+  expect(sequenceB).toBeGreaterThan(sequenceA);
+  expect(await isCreditsPublicationFresh(controllerB, remote, outline, newer)).toBe(true);
+  expect(commit(sequenceB, newer)).toBe(true);
+
+  // A's earlier freshness check was true, but its lower sequence cannot overwrite B.
+  expect(commit(sequenceA, original)).toBe(false);
+  expect((firebaseState as { publishedList: typeof original }).publishedList[0].text)
+    .toBe("Controller B");
+  await controllerA.sync(remote);
+  expect(await isCreditsPublicationFresh(controllerA, remote, outline, newer)).toBe(true);
+});
+
+it("allows matching empty and deleted indexes, and reserves a sequence for a clear", async () => {
   const local = database("credits-empty-local");
   const remote = database("credits-empty-remote");
   await local.put({ _id: indexId, docType: "credits", creditIds: [] });
   await local.replicate.to(remote);
   expect(await isCreditsPublicationFresh(local, remote, outline, [])).toBe(true);
-  expect(creditsPublicationTransactionValue([], [], () => true)).toBeUndefined();
+
+  const sequence = creditsPublicationSequenceTransactionValue(undefined, () => true);
+  expect(sequence).toEqual({ publicationSequence: 1 });
+  expect(creditsPublicationTransactionValue(sequence, [], 1, () => true)).toEqual({
+    publicationSequence: 1,
+    publishedList: [],
+    publishedSequence: 1,
+  });
 
   await local.remove(await local.get(indexId));
   await local.replicate.to(remote);
-  const deletedSnapshot = await readCreditsPublicationSnapshot(local, outline);
-  expect(deletedSnapshot.list).toEqual([]);
   expect(await isCreditsPublicationFresh(local, remote, outline, [])).toBe(true);
-  expect(creditsPublicationTransactionValue([], [], () => true)).toBeUndefined();
 });
 
 it("rejects a Firebase transaction callback retained across disconnect and synchronization", () => {
@@ -107,13 +139,14 @@ it("rejects a Firebase transaction callback retained across disconnect and synch
   const update = (current: unknown) => creditsPublicationTransactionValue(
     current,
     published,
+    1,
     () => isLiveContentReplicationFenceCurrent("credits-publication-reconnect", fence),
   );
-  expect(update(undefined)).toEqual(published);
+  expect(update(undefined)).toEqual({ publishedList: published, publishedSequence: 1 });
 
   session.invalidateLiveReplication();
   session.markLiveReplicationComplete();
-  expect(update([{ id: "band", heading: "Band", text: "New" }])).toBeUndefined();
+  expect(update({ publishedSequence: 1 })).toBeUndefined();
   session.release();
 });
 
@@ -127,13 +160,17 @@ it("invalidates a queued publication when its outline, session, or permission ow
   const isCurrent = () => outlineId === capturedOutline &&
     authorityRevision === capturedAuthority && sessionCurrent;
 
-  expect(creditsPublicationTransactionValue(undefined, published, isCurrent)).toEqual(published);
+  expect(creditsPublicationSequenceTransactionValue(undefined, isCurrent))
+    .toEqual({ publicationSequence: 1 });
+  expect(creditsPublicationTransactionValue(undefined, published, 1, isCurrent))
+    .toEqual({ publishedList: published, publishedSequence: 1 });
   outlineId = "service-b";
-  expect(creditsPublicationTransactionValue(undefined, published, isCurrent)).toBeUndefined();
+  expect(creditsPublicationSequenceTransactionValue(undefined, isCurrent)).toBeUndefined();
+  expect(creditsPublicationTransactionValue(undefined, published, 1, isCurrent)).toBeUndefined();
   outlineId = capturedOutline;
   authorityRevision += 1;
-  expect(creditsPublicationTransactionValue(undefined, published, isCurrent)).toBeUndefined();
+  expect(creditsPublicationTransactionValue(undefined, published, 1, isCurrent)).toBeUndefined();
   authorityRevision = capturedAuthority;
   sessionCurrent = false;
-  expect(creditsPublicationTransactionValue(undefined, published, isCurrent)).toBeUndefined();
+  expect(creditsPublicationTransactionValue(undefined, published, 1, isCurrent)).toBeUndefined();
 });
