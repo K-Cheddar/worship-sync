@@ -37,6 +37,7 @@ describe("WebUpdateCoordinator", () => {
     mockGetServerVersionInfo.mockResolvedValue({
       version: "2.23.0",
       minSupportedWebVersion: null,
+        couchDbAuthMode: "legacy",
     });
     mockCheckForUpdate.mockResolvedValue("updated");
   });
@@ -55,6 +56,7 @@ describe("WebUpdateCoordinator", () => {
     mockGetServerVersionInfo.mockResolvedValue({
       version: "2.24.0",
       minSupportedWebVersion: "2.24.0",
+        couchDbAuthMode: "legacy",
     });
     mockCheckForUpdate.mockResolvedValue("unavailable");
 
@@ -75,6 +77,7 @@ describe("WebUpdateCoordinator", () => {
     mockGetServerVersionInfo.mockResolvedValue({
       version: "2.24.0",
       minSupportedWebVersion: "2.24.0",
+        couchDbAuthMode: "legacy",
     });
     mockCheckForUpdate.mockResolvedValue("unavailable");
 

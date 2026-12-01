@@ -48,6 +48,8 @@ export const ensureWorshipSyncContentDatabase = async (
         Authorization: couchAuthHeader({ user, password }),
         "Content-Type": "application/json",
       },
+      maxRedirects: 0,
+      timeout: 10000,
       // Empty body is fine for CouchDB create-db.
       data: {},
       validateStatus: (status) =>
@@ -96,14 +98,22 @@ const normalizeSecurity = (value) => ({
   },
 });
 
-const getProvisioningConfig = ({
-  host = process.env.COUCHDB_HOST,
-  baseUrl,
-  user = process.env.COUCHDB_PROVISIONER_USER,
-  password = process.env.COUCHDB_PROVISIONER_PASSWORD,
-  request = axios,
-} = {}) => {
-  if (!host || !user || !password) {
+const getProvisioningConfig = (options = {}) => {
+  const explicitBaseUrl = Object.prototype.hasOwnProperty.call(options, "baseUrl");
+  const explicitHost = Object.prototype.hasOwnProperty.call(options, "host");
+  // An explicit test endpoint is a complete, isolated connection target. Never
+  // combine it with production endpoint or credentials from the process env.
+  const host = explicitHost
+    ? options.host
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_HOST;
+  const user = Object.prototype.hasOwnProperty.call(options, "user")
+    ? options.user
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_PROVISIONER_USER;
+  const password = Object.prototype.hasOwnProperty.call(options, "password")
+    ? options.password
+    : explicitBaseUrl ? undefined : process.env.COUCHDB_PROVISIONER_PASSWORD;
+  const { baseUrl, request = axios } = options;
+  if ((!explicitBaseUrl && !host) || !user || !password) {
     const error = new Error("Scoped CouchDB provisioning is not configured.");
     error.statusCode = 503;
     throw error;
@@ -113,32 +123,34 @@ const getProvisioningConfig = ({
     "Content-Type": "application/json",
     Accept: "application/json",
   };
-  if (!baseUrl && /[\/?#@]/.test(String(host || ""))) {
+  if (!explicitBaseUrl && /[\/?#@]/.test(String(host || ""))) {
     const error = new Error("Scoped CouchDB provisioning host must be a hostname and optional port.");
     error.statusCode = 503;
     throw error;
   }
-  const origin = baseUrl || (host ? `https://${host}` : "");
   let parsedOrigin;
   try {
-    parsedOrigin = new URL(origin);
+    if (explicitBaseUrl && typeof baseUrl !== "string") throw new TypeError("baseUrl must be a string");
+    parsedOrigin = new URL(explicitBaseUrl ? baseUrl : `https://${host}`);
   } catch {
     const error = new Error("Scoped CouchDB provisioning has an invalid host.");
     error.statusCode = 503;
     throw error;
   }
   const localHttp =
+    explicitBaseUrl &&
     parsedOrigin.protocol === "http:" &&
     ["127.0.0.1", "localhost", "::1"].includes(parsedOrigin.hostname.replace(/^\[|\]$/g, ""));
   if (
     (parsedOrigin.protocol !== "https:" && !localHttp) ||
+    !parsedOrigin.hostname ||
     parsedOrigin.username ||
     parsedOrigin.password ||
     (parsedOrigin.pathname !== "/" && parsedOrigin.pathname !== "") ||
     parsedOrigin.search ||
     parsedOrigin.hash
   ) {
-    const error = new Error("Scoped CouchDB provisioning requires HTTPS.");
+    const error = new Error("Scoped CouchDB provisioning requires HTTPS or an explicit loopback test URL.");
     error.statusCode = 503;
     throw error;
   }

@@ -10,10 +10,49 @@ import { fileURLToPath } from "node:url";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const composeFile = path.join(scriptDirectory, "couchdb-test", "docker-compose.yml");
+const dockerCommand = process.env.DOCKER_PATH || (process.platform === "win32" ? "docker.exe" : "docker");
 const version = process.env.COUCHDB_TEST_VERSION || "3.5.3";
 if (!/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(version)) {
   throw new Error("COUCHDB_TEST_VERSION must be a version tag such as 3.5.3.");
 }
+
+const composeEnvironment = () => {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^(COUCHDB_|VITE_COUCHDB_)/i.test(key)) delete env[key];
+  }
+  return env;
+};
+
+const runDockerProbe = (args, description) => {
+  const result = spawnSync(dockerCommand, args, {
+    encoding: "utf8",
+    windowsHide: true,
+    env: composeEnvironment(),
+  });
+  if (result.error) {
+    throw new Error(`Docker is unavailable (${description}): ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(`Docker is unavailable (${description}, exit ${result.status}).`);
+  }
+  return result.stdout.trim();
+};
+
+const requireLocalDockerEngine = () => {
+  runDockerProbe(["version", "--format", "{{.Server.Version}}"], "Docker Engine");
+  runDockerProbe(["compose", "version", "--short"], "Docker Compose plugin");
+  const endpoint = process.env.DOCKER_HOST?.trim() || runDockerProbe(
+    ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+    "Docker context",
+  );
+  const localEndpoint = process.platform === "win32"
+    ? /^npipe:\/\//i.test(endpoint)
+    : /^unix:\/\//i.test(endpoint);
+  if (!localEndpoint) {
+    throw new Error("The CouchDB integration harness only runs against a local Docker Desktop/Engine context.");
+  }
+};
 
 const reserveLoopbackPort = async () => new Promise((resolve, reject) => {
   const server = net.createServer();
@@ -27,11 +66,11 @@ const reserveLoopbackPort = async () => new Promise((resolve, reject) => {
 
 const runCompose = (tempDirectory, projectName, envFile, args) => {
   const result = spawnSync(
-    "docker",
+    dockerCommand,
     ["compose", "--project-name", projectName, "--project-directory", tempDirectory, "--env-file", envFile, "-f", composeFile, ...args],
-    { cwd: tempDirectory, encoding: "utf8", stdio: "inherit", windowsHide: true },
+    { cwd: tempDirectory, encoding: "utf8", stdio: "inherit", windowsHide: true, env: composeEnvironment() },
   );
-  if (result.error) throw result.error;
+  if (result.error) throw new Error(`Docker Compose could not start: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`docker compose ${args[0]} failed with exit ${result.status}.`);
 };
 
@@ -59,6 +98,8 @@ const run = async () => {
     throw new Error("The isolated integration harness refuses NODE_ENV=production.");
   }
 
+  requireLocalDockerEngine();
+
   const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "worshipsync-couchdb-test-"));
   const projectName = `worshipsync-couchdb-${randomUUID().slice(0, 8)}`;
   const port = await reserveLoopbackPort();
@@ -82,6 +123,7 @@ const run = async () => {
       "authentication_handlers = jwt, default",
       "",
       "[couchdb]",
+      "single_node = true",
       "default_security = admin_only",
       "",
       "[jwt_auth]",

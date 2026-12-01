@@ -410,10 +410,18 @@ describe("controller replication 413 batch policy", () => {
     const newChurchSession = new Promise((resolve) => { resolveNewChurchSession = resolve; });
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
+      .mockResolvedValueOnce({
         headers: { get: () => "application/json" },
         json: async () => ({ success: true }),
       })
       .mockReturnValueOnce(oldRenewal)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
       .mockReturnValueOnce(newChurchSession)
       .mockResolvedValue({
         headers: { get: () => "application/json" },
@@ -432,9 +440,9 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
 
     act(() => liveSyncHandles[0].emit("denied", { status: 401, name: "unauthorized" }));
-    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
-    view.rerender(renderForChurch("church-b"));
     await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
+    view.rerender(renderForChurch("church-b"));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(5));
 
     resolveOldRenewal({
       headers: { get: () => "application/json" },
@@ -523,6 +531,10 @@ describe("controller replication 413 batch policy", () => {
     const renewal = new Promise((resolve) => { resolveRenewal = resolve; });
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
+      .mockResolvedValueOnce({
         headers: { get: () => "application/json" },
         json: async () => ({ success: true }),
       })
@@ -538,7 +550,7 @@ describe("controller replication 413 batch policy", () => {
     );
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
     act(() => liveSyncHandles[0].emit("denied", { status: 401, name: "unauthorized" }));
-    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
     view.unmount();
 
     resolveRenewal({

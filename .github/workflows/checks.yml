@@ -16,6 +16,10 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  # Phase 2B is not deployed; CI builds the explicit compatibility client.
+  VITE_COUCHDB_AUTH_MODE: legacy
+
 jobs:
   client_tests:
     name: Client Jest (shard ${{ matrix.shard }}/4)

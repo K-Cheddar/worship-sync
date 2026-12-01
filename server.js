@@ -131,16 +131,14 @@ import {
 } from "./server/chatImageUploadGuard.js";
 import { resolveMinimumSupportedWebVersion } from "./server/webUpdatePolicy.js";
 import { readReleaseNotes } from "./server/releaseNotes.js";
+import { resolveCouchDbAuthMode } from "./server/couchDbAuthMode.js";
 
 const packageJson = JSON.parse(readFileSync("./package.json", "utf8"));
 
 dotenv.config();
 
 // Compatibility mode is intentionally opt-in and is not a remediated state.
-const couchDbAuthMode = String(process.env.COUCHDB_AUTH_MODE || "").trim().toLowerCase();
-if (!["legacy", "scoped"].includes(couchDbAuthMode)) {
-  throw new Error("COUCHDB_AUTH_MODE must be explicitly set to either legacy or scoped.");
-}
+const couchDbAuthMode = resolveCouchDbAuthMode(process.env.COUCHDB_AUTH_MODE);
 
 const minimumSupportedWebVersion = resolveMinimumSupportedWebVersion(
   process.env.MIN_SUPPORTED_WEB_VERSION,
@@ -3638,6 +3636,7 @@ app.get("/api/version", (req, res) => {
   res.json({
     version: packageJson.version,
     minSupportedWebVersion: minimumSupportedWebVersion,
+    couchDbAuthMode,
   });
 });
 

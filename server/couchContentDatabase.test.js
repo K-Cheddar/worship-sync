@@ -120,7 +120,6 @@ test("new church creation uses scoped provisioning when scoped auth is selected"
 
   const result = await ensureWorshipSyncContentDatabaseForAuthMode("church_scoped-create", {
     authMode: "SCOPED",
-    host: "127.0.0.1:5984",
     baseUrl: "http://127.0.0.1:5984",
     user: "synthetic-provisioner",
     password: "synthetic-test-secret",
@@ -132,6 +131,101 @@ test("new church creation uses scoped provisioning when scoped auth is selected"
   assert.deepEqual(security.members.roles, [roles.member]);
   assert.ok(calls.some((call) => call.url.endsWith("/_design/worshipsync_security")));
   assert.match(calls[0].headers.Authorization, /^Basic /);
+});
+
+test("explicit baseUrl provisions without host or inherited production CouchDB settings", async (t) => {
+  const previous = {
+    host: process.env.COUCHDB_HOST,
+    user: process.env.COUCHDB_PROVISIONER_USER,
+    password: process.env.COUCHDB_PROVISIONER_PASSWORD,
+  };
+  t.after(() => {
+    for (const [key, value] of Object.entries({
+      COUCHDB_HOST: previous.host,
+      COUCHDB_PROVISIONER_USER: previous.user,
+      COUCHDB_PROVISIONER_PASSWORD: previous.password,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.COUCHDB_HOST = "production.example.invalid";
+  process.env.COUCHDB_PROVISIONER_USER = "production-user";
+  process.env.COUCHDB_PROVISIONER_PASSWORD = "production-password";
+
+  const calls = [];
+  const request = async (options) => {
+    calls.push(options);
+    if (options.method === "HEAD") return { status: 404 };
+    if (options.url.endsWith("/_node/_local/_config/couchdb/default_security")) {
+      return { status: 200, data: "admin_only" };
+    }
+    if (options.method === "PUT" && options.url.endsWith("/worship-sync-isolated")) return { status: 201 };
+    if (options.method === "PUT" && options.url.endsWith("/_security")) return { status: 200 };
+    if (options.method === "GET" && options.url.endsWith("/_security")) {
+      return { status: 200, data: { admins: { names: [], roles: ["_admin"] }, members: { names: [], roles: [getCouchDbTenantRoles("isolated").member] } } };
+    }
+    if (options.method === "GET" && options.url.endsWith("/_design/worshipsync_security")) {
+      return { status: 200, data: createCouchContentValidatorDesignDoc("worship-sync-isolated") };
+    }
+    if (options.method === "PUT" && options.url.endsWith("/_design/worshipsync_security")) return { status: 201 };
+    throw new Error(`Unexpected test request: ${options.method} ${options.url}`);
+  };
+  const result = await ensureNewWorshipSyncContentDatabaseSecure("isolated", {
+    baseUrl: "http://127.0.0.1:5984",
+    user: "synthetic-provisioner",
+    password: "synthetic-test-secret",
+    request,
+  });
+
+  assert.equal(result.created, true);
+  assert.ok(calls.every(({ url }) => url.startsWith("http://127.0.0.1:5984/")));
+  assert.ok(calls.every(({ headers }) => headers.Authorization === `Basic ${Buffer.from("synthetic-provisioner:synthetic-test-secret").toString("base64")}`));
+});
+
+test("explicit baseUrl rejects malformed, credential-bearing, non-HTTPS, and non-loopback HTTP URLs", async () => {
+  for (const baseUrl of [
+    "not a URL",
+    "https://user:pass@db.example.com",
+    "https://db.example.com/prefix",
+    "http://db.example.com:5984",
+    "ftp://127.0.0.1:5984",
+  ]) {
+    let requests = 0;
+    await assert.rejects(
+      ensureNewWorshipSyncContentDatabaseSecure("invalid-url", {
+        baseUrl,
+        user: "synthetic-provisioner",
+        password: "synthetic-test-secret",
+        request: async () => { requests += 1; return { status: 404 }; },
+      }),
+      /invalid host|requires HTTPS/i,
+      baseUrl,
+    );
+    assert.equal(requests, 0, `no request should be sent for ${baseUrl}`);
+  }
+});
+
+test("provisioning stops on redirects before sending later security writes", async () => {
+  const calls = [];
+  await assert.rejects(
+    ensureNewWorshipSyncContentDatabaseSecure("church_redirect", {
+      host: "couch.example.com",
+      user: "provisioner",
+      password: "synthetic-test-secret",
+      request: async (options) => {
+        calls.push(options);
+        return options.method === "HEAD"
+          ? { status: 404 }
+          : { status: 302, headers: { location: "https://attacker.example/" } };
+      },
+    }),
+    /default_security must be verified/,
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].maxRedirects, 0);
+  assert.equal(calls[1].maxRedirects, 0);
+  assert.equal(calls.some((call) => call.method === "PUT"), false);
 });
 
 test("secure creation requires CouchDB default_security=admin_only before database creation", async () => {

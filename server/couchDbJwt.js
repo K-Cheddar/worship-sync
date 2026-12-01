@@ -45,9 +45,20 @@ export const resolveCouchDbCapabilities = (bootstrap) => {
     throw error;
   }
 
-  const access = bootstrap.sessionKind === "human" && bootstrap.role === "admin"
+  const hasControllerAccessClaim = bootstrap.controllerAccess !== undefined && bootstrap.controllerAccess !== null;
+  const requestedAccess = cleanTokenValue(
+    hasControllerAccessClaim ? bootstrap.controllerAccess : bootstrap.appAccess,
+  );
+  const isHumanChurchAdmin = bootstrap.sessionKind === "human" && bootstrap.role === "admin";
+  const hasServicePlanningAccess = bootstrap.sessionKind === "human" &&
+    ["view", "edit"].includes(cleanTokenValue(bootstrap.permissions?.services));
+  const access = isHumanChurchAdmin
     ? "full"
-    : cleanTokenValue(bootstrap.controllerAccess || bootstrap.appAccess);
+    : ["full", "music", "view"].includes(requestedAccess)
+      ? requestedAccess
+      : hasServicePlanningAccess && ["none", "member"].includes(requestedAccess)
+        ? "view"
+        : "";
   if (!["full", "music", "view"].includes(access)) {
     const error = new Error("CouchDB content access is not available for this session.");
     error.statusCode = 403;

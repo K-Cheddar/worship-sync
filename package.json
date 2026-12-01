@@ -9,6 +9,7 @@
     "test:e2e:all": "node scripts/run-test-aggregate.mjs e2e",
     "test:all": "node scripts/run-test-aggregate.mjs all",
     "test:aggregate-runner": "node --test scripts/run-test-aggregate.test.mjs",
+    "security:couchdb:preflight": "node scripts/security/couchdb-config-preflight.mjs",
     "test:e2e:controller": "playwright test --project=chromium",
     "test:e2e:controller:headed": "playwright test --project=chromium --headed",
     "test:e2e:smoke": "playwright test --project=smoke",

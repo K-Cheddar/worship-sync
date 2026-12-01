@@ -1,10 +1,10 @@
 # P0: CouchDB tenant isolation and credential cutover
 
-**Status:** Scoped implementation and isolated test harness are in this repository; production cutover has not been applied.
+**Status:** Scoped implementation and isolated test harness are in this repository. Phase 2B remains **INCOMPLETE** until the real CouchDB/PouchDB integration suite runs successfully against the production-matched CouchDB patch.
 **Severity:** P0 production security vulnerability, confirmed by the current request.
 **Authorization:** Current user request. No production configuration, credential, database, or client changes have been made.
 
-The deployment files in this repository do not identify the production CouchDB version. The isolated harness defaults to CouchDB 3.5.3 and accepts `COUCHDB_TEST_VERSION`; operators must establish the actual cluster version and run the entire harness against that exact patch before cutover.
+The deployment files in this repository do not identify the production CouchDB version. The isolated harness defaults to CouchDB 3.5.3 and accepts `COUCHDB_TEST_VERSION`; operators must establish the actual cluster version and run the entire harness against that exact patch before cutover. The read-only `GET /` command below returns the running CouchDB version without exposing credentials.
 
 ## Confirmed finding
 
@@ -28,11 +28,17 @@ Keep CouchDB, PouchDB, and direct client-to-CouchDB replication. CouchDB must au
 
 1. WorshipSync authenticates the user and resolves the active church, account, and current permissions from the server-side session. The client cannot choose its CouchDB `sub`, tenant role, write roles, or target database.
 2. The server signs a short-lived CouchDB JWT with an asymmetric key. The private key stays in the server secret store; CouchDB nodes receive only the matching public key. A token has `sub`, `iss`, `aud`, `iat`, `exp`, `jti`, and the CouchDB roles claim `"_couchdb.roles"`.
-3. A token contains roles for one currently authorized church only. Use a tenant membership role derived server-side from the canonical content database key, for example `ws:tenant:<sha256(canonical-db-name)>:member`. Never include CouchDB's `_admin` role or any database-admin role in a client token.
-4. Each church content database has an explicit `_security` object whose `members.roles` contains only that tenant's membership role. Keep `admins.names` and `admins.roles` empty for clients. CouchDB database members can read all documents and write regular documents, so install and test a server-owned `validate_doc_update` design document before granting the tenant membership role. That validator checks capability roles for each document type and rejects unauthorized create, update, and delete operations. The exact mapping must be derived from WorshipSync's existing Full/Music/View and workstation permissions; default to no write role when permission is unclear.
+3. A token contains roles for one currently authorized church only. The implementation derives `ws:content:<sha256(canonical-db-name)>:member`, plus a capability role when applicable. Never include CouchDB's `_admin` role or any database-admin role in a client token.
+4. Each church content database has an explicit `_security` object whose `members.roles` contains only that tenant's membership role. Keep `admins.names` empty and `admins.roles` set to CouchDB's reserved `_admin` role so server provisioning remains possible. CouchDB database members can read all documents and write regular documents, so install and test a server-owned `validate_doc_update` design document before granting the tenant membership role. The validator rejects unauthorized creates, updates, and deletes based on validated document shape and capability role.
 5. Existing church database names remain unchanged. This allows current PouchDB local stores, revisions, and checkpoints to survive the transport and `_security` change. New database provisioning must create the database, set restrictive security, install the validator, and only then issue a tenant token. Failure at any step fails closed.
 6. Removed or suspended memberships stop token issuance immediately. Set the normal access revocation window to the maximum token lifetime (recommended five minutes plus documented clock tolerance). For an urgent revocation, remove the affected authorization path or rotate the signing key and remove the previous `kid` from every CouchDB node. Test expiry and urgent revocation against the deployed CouchDB version.
 7. A read-only WorshipSync role cannot be enforced by `_security.members` alone. The document validator must reject writes from a token with only the membership role. If a document permission cannot be faithfully represented in the validator, keep that write on an authenticated server API instead of granting broad direct-write access.
+
+The server maps a current human church administrator to `full`, honors explicit `controllerAccess` before legacy `appAccess`, and issues `full`, `music`, or `view` capability roles from the server bootstrap. A human whose Controller access is `none`/legacy `member` but whose current `permissions.services` is `view` or `edit` receives content `view` only, so service planning can read the song library without presentation editing rights. Workstation sessions must carry a server-authorized access claim and do not inherit the human service-planning exception. Volunteers with no Controller or service access receive no content token. A token is for the one church selected by the current server bootstrap; multi-church membership does not add roles for other churches. Removed members and suspended churches are rejected when credentials are requested.
+
+The installed content validator is version 2. It preserves legacy songs without `docType`, validates the canonical ID/schema pairing for song-v2 roots, arrangements, slides, and cleanup records, and reserves application/system document IDs. The validator can check internal song/arrangement IDs but cannot query other documents to prove that a referenced root, arrangement, or slide exists. More importantly, CouchDB replication inserts revision trees with `new_edits=false`; ordinary PUT tests do not prove how every branch and missing-ancestor case is validated. The integration harness includes restricted Music replication and conflict/revision attacks, but until it runs against real CouchDB, no claim is made that revision insertion cannot bypass the validator. If that actual-version test reveals a bypass, remove direct Music write capability and route those edits through a server-authorized write API before cutover.
+
+PouchDB 9 source inspection also shows a denied per-document push can still advance the replication checkpoint for that batch. The client now saves denied document IDs in a local-only PouchDB record and retries just those documents with a `doc_ids` replication after the next successful session start; denied IDs remain queued and surfaced in the UI, while successful retries are removed from the queue. The real harness checks that a normal checkpoint-based retry skips a denied document after permissions change and that the targeted retry resends the preserved revision. This recovery behavior also needs the real harness run before it is treated as verified.
 
 CouchDB 3.1 introduced built-in JWT authentication. The deployment must first confirm the actual production version and test it. Use an asymmetric key where supported: CouchDB documents RSA and EC public keys in `[jwt_keys]`, requires an algorithm on each configured key, requires `sub`, and defaults the roles claim to `_couchdb.roles`. Require and test short token expiry. Include `iss` and `aud` for token clarity, but do not treat those claims as tenant controls; the trusted signing key and server-side role issuance are the authorization boundary. See the official [JWT authentication docs](https://docs.couchdb.org/en/stable/api/server/authn.html), [database security API](https://docs.couchdb.org/en/stable/api/database/security.html), [authentication config](https://docs.couchdb.org/en/stable/config/auth.html), and [document update validation docs](https://docs.couchdb.org/en/stable/ddocs/ddocs.html#validate-document-update-functions).
 
@@ -49,7 +55,7 @@ authentication_handlers = jwt, default
 default_security = admin_only
 
 [jwt_auth]
-required_claims = exp,iat
+required_claims = exp,iat,iss,aud
 
 [jwt_keys]
 ; Public key only. Private key is held by the WorshipSync server.
@@ -223,13 +229,23 @@ The harness creates a fresh RSA key pair, random CouchDB administrator, random p
 
 ```sh
 node scripts/security/run-couchdb-tenant-integration.mjs
-# Optional production-matched image after its exact version is known:
+# POSIX: set the exact production-matched image after its version is known.
 COUCHDB_TEST_VERSION=3.5.3 node scripts/security/run-couchdb-tenant-integration.mjs
-node --test server/couchContentDatabase.test.js server/couchDbJwt.test.js server/couchDbCredentialApi.test.js
+node --test server/couchDbAuthMode.test.js server/couchContentDatabase.test.js server/couchContentValidator.test.js server/couchDbJwt.test.js server/couchDbCredentialApi.test.js
 npm run test:cap:network --prefix client
 ```
 
-Docker Engine with the Compose plugin is required for the first command. If unavailable, report the missing service; the Node unit tests remain runnable. The harness verifies CouchDB auth and real PouchDB pull, push, denied per-document writes, bulk replication, attachments, conflicts, tombstones, checkpoints, expiry renewal, and synthetic legacy credential revocation. No production database is a test target.
+In PowerShell, set `$env:COUCHDB_TEST_VERSION = "3.5.3"` before running the Node command. The default is 3.5.3 only for local harness reproducibility; it is not evidence of the production version.
+
+Docker Engine with the Compose plugin is required for the first command. Windows uses `docker.exe` from `PATH`; `DOCKER_PATH` can select another Docker Desktop CLI. The runner rejects non-local Docker contexts, checks both Engine and Compose availability before creating temporary files, strips inherited `COUCHDB_*` and `VITE_COUCHDB_*` variables from Compose, binds the published port to loopback, and only passes the isolated harness's explicit loopback URL to provisioning. No command-line override can direct its destructive database tests to a remote CouchDB host. Generated credentials and data are removed in `finally` after success or failure.
+
+To identify the production server version, use the existing `COUCHDB_BASE_URL` and an authorized read-only inspection account. `curl` prompts for that account's password; the response contains CouchDB metadata, not the password:
+
+```sh
+curl --fail --silent --show-error --user "$COUCHDB_INSPECT_USERNAME" "$COUCHDB_BASE_URL/"
+```
+
+The harness verifies CouchDB JWT auth and real PouchDB pull, push, denied per-document writes, bulk replication results, attachments, conflicts, tombstones, checkpoints, expiry renewal, and synthetic legacy credential revocation. It uses the production client credential transport with actual PouchDB requests. No production database is a test target. Passing unit tests do not prove CouchDB authorization or revision-tree validation.
 
 ### Version-specific production containment commands (prepare only)
 
@@ -283,6 +299,28 @@ For a production database backfill, use the same inspected key list and require 
 
 After a staged backfill, enable `COUCHDB_AUTH_MODE=scoped` on the application server and `VITE_COUCHDB_AUTH_MODE=scoped` in the web/Electron client build. Keep `COUCHDB_PROVISIONER_USER/PASSWORD` separate from the old shared identity. Confirm browser CORS allows `Authorization` and the exact client origins; CORS is not an authorization control. `/api/getDbSession` and `/db` return 410 in scoped mode, and Bible/board replication reports unavailable until its separate migration is complete.
 
+### Deployment configuration and preflight
+
+Server startup requires `COUCHDB_AUTH_MODE=legacy` or `COUCHDB_AUTH_MODE=scoped`; an unset or invalid value stops startup. Client builds must set `VITE_COUCHDB_AUTH_MODE` to the same value. `/api/version` advertises the server's mode. On controller startup the client compares it with the build mode and stops content sync with an actionable configuration error when they differ or when a responding server does not advertise the mode. There is no runtime fallback from scoped to legacy.
+
+Use these settings for each environment:
+
+| Environment | Required mode configuration |
+| --- | --- |
+| Local server/client | `npm run dev:safe` explicitly sets server legacy mode when not already selected and now passes the same mode to the Vite client. Keep `VITE_COUCHDB_AUTH_MODE` and `COUCHDB_AUTH_MODE` equal. Legacy is a compatibility mode, not a security fix. |
+| Automated CI builds | Until the separate cutover, set both mode variables explicitly to `legacy` in web, Electron, and Capacitor build jobs. |
+| Staging | Set both to `scoped` only after CouchDB JWT config and every staging content DB's security/validator backfill are complete. Provide `COUCHDB_PROVISIONER_USER`, `COUCHDB_PROVISIONER_PASSWORD`, `COUCHDB_JWT_PRIVATE_KEY`, `COUCHDB_JWT_KEY_ID`, `COUCHDB_JWT_ISSUER`, and `COUCHDB_JWT_AUDIENCE` to the server secret store. Keep `COUCHDB_USER/PASSWORD` separate for remaining server-only legacy callers until their retirement phase. |
+| Heroku server and web build | The Heroku app environment must explicitly set `COUCHDB_AUTH_MODE`; its client build environment must set matching `VITE_COUCHDB_AUTH_MODE` and `VITE_COUCHDB_HOST`. Keep the provisioner and signing values in server-only Heroku config. This Phase 2B work did not inspect or change live Heroku config. |
+| Electron and Capacitor packages | Set matching `VITE_COUCHDB_AUTH_MODE` and `VITE_COUCHDB_HOST` in the build environment. Do not put private keys or provisioner credentials in the package. Until cutover, current release workflows build explicit legacy compatibility clients. |
+
+Run `npm run security:couchdb:preflight` from the repository root before a deployment or client build. It checks explicit/matching modes, required server and client settings, scoped signing/provisioning configuration, RSA private-key parsing, and JWT lifetime. It reads the local client `.env.local` / `.env` without overriding shell values, never prints secret values, and makes no network or database changes. For an existing database's actual ACL and validator, use the provisioner's read-only inspection mode separately; a configuration preflight cannot prove CouchDB state. Credential issuance itself rechecks the target database and fails closed when the tenant ACL or validator does not match.
+
+### Credential issuance overhead
+
+Every initial scoped credential request and every proactive renewal performs one authenticated app request, resolves current server-side membership/permissions again, then makes three sequential privileged CouchDB requests for an existing content DB: `HEAD /<db>`, `GET /<db>/_security`, and `GET /<db>/_design/worshipsync_security`. It does not cache readiness because an out-of-band ACL/validator change has no safe invalidation signal. New DB creation uses additional one-time requests to check `default_security`, create and lock the DB, install the validator, grant membership, and inspect the final state.
+
+With the current 300-second credential lifetime and 45-second early-renewal margin, one continuously open app session renews about every 255 seconds: approximately 14 authenticated app requests and 42 privileged CouchDB inspection requests per hour. The browser transport caches one in-memory credential per active session scope and deduplicates concurrent acquisition and 401 refreshes, so PouchDB requests do not each call the server. Separate browser tabs/devices are separate scopes. A temporary renewal failure is retried with a 30-second cap until the current credential is near expiry; each request gets at most one authentication recovery retry. Firestore reads depend on the bootstrap/session path and must be measured in staging; the code intentionally resolves current authorization on every renewal rather than trusting cached permissions.
+
 `node scripts/security/check-couchdb-tenant-isolation.mjs` now takes `COUCHDB_INSPECT_USERNAME` and `COUCHDB_INSPECT_PASSWORD` for a GET-only preflight of each representative database. It reports a missing DB as `UNAVAILABLE` and stops before calling that condition an authorization denial. The script still checks only two representative church DBs: it is not a substitute for auditing every production database's `_security`, validator, and ownership mapping.
 
 ### Go/no-go gates
@@ -292,4 +330,4 @@ After a staged backfill, enable `COUCHDB_AUTH_MODE=scoped` on the application se
 
 ## Current implementation status and follow-up
 
-Scoped credential issuance, tenant security provisioning, validators, in-memory content credential refresh, content replication integration, legacy retirement gates, and the isolated CouchDB/PouchDB harness are implemented locally. This branch has not been deployed, production settings and databases have not been changed, and the real CouchDB/PouchDB harness has not passed until it is run against an available Docker engine and the production-matched CouchDB version. Shared board and Bible authorization/migration remain follow-up phases. The production vulnerability remains open until the approved cutover is performed and verified.
+Scoped credential issuance, tenant security provisioning, validator version 2, in-memory content credential transport, Music permission mapping, mode compatibility detection, deployment preflight, and the isolated CouchDB/PouchDB harness are implemented locally. The exact integration command was attempted on 2026-12-01 and stopped before creating test files or containers because Windows could not find `docker.exe` (`spawnSync docker.exe ENOENT`). Docker Desktop was not installed in the checked paths and `wsl --status` returned `Wsl/E_ACCESSDENIED`; no usable host Docker engine was found. The real CouchDB/PouchDB suite has therefore **not run**, and actual revision-tree authorization remains unverified. The production CouchDB version also remains unknown; an operator must run the read-only `GET /` command above and repeat the harness against that exact patch before Phase 2B can be marked complete. This branch has not been deployed, and no production configuration, credentials, databases, or app settings have been changed. Shared board and Bible authorization/migration remain follow-up phases. The production vulnerability remains open until the approved cutover is performed and verified.

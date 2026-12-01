@@ -52,6 +52,64 @@ test("capability resolution accepts only current active human/workstation sessio
   assert.equal(workstation.access, "music");
 });
 
+test("church admin and full user roles remain bound to the bootstrap-selected church", () => {
+  const admin = resolveCouchDbCapabilities(humanBootstrap({
+    role: "admin",
+    churchId: "church-a",
+    database: "church-a",
+    controllerAccess: "none",
+    appAccess: "full",
+  }));
+  assert.equal(admin.access, "full");
+  assert.equal(admin.database, "worship-sync-church-a");
+  assert.equal(resolveCouchDbCapabilities(humanBootstrap({
+    role: "member",
+    churchId: "church-b",
+    database: "church-b",
+    controllerAccess: "full",
+  })).database, "worship-sync-church-b");
+});
+
+test("service planners receive content read access without Controller edit capabilities", () => {
+  const serviceEditor = resolveCouchDbCapabilities(humanBootstrap({
+    role: "member",
+    controllerAccess: "none",
+    appAccess: "member",
+    permissions: { services: "edit" },
+  }));
+  assert.equal(serviceEditor.access, "view");
+  const serviceViewer = resolveCouchDbCapabilities(humanBootstrap({
+    role: "member",
+    controllerAccess: "none",
+    appAccess: "member",
+    permissions: { services: "view" },
+  }));
+  assert.equal(serviceViewer.access, "view");
+  assert.throws(() => resolveCouchDbCapabilities(humanBootstrap({
+    role: "member",
+    controllerAccess: "none",
+    appAccess: "member",
+    permissions: { services: "none" },
+  })), { statusCode: 403 });
+  assert.throws(() => resolveCouchDbCapabilities(humanBootstrap({
+    role: "member",
+    controllerAccess: "",
+    appAccess: "full",
+    permissions: { services: "none" },
+  })), { statusCode: 403 });
+  const workstation = resolveCouchDbCapabilities({
+    authenticated: true,
+    sessionKind: "workstation",
+    churchId: "church-a",
+    churchStatus: "active",
+    database: "church-a",
+    appAccess: "view",
+    permissions: { services: "edit" },
+    device: { deviceId: "device-1" },
+  });
+  assert.equal(workstation.access, "view");
+});
+
 test("JWT issuer creates a short-lived RS256 tenant token without admin roles", () => {
   const { privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -83,6 +141,34 @@ test("JWT issuer creates a short-lived RS256 tenant token without admin roles", 
   assert.equal(result.database, "worship-sync-church-a");
   assert.equal(Date.parse(result.expiresAt), payload.exp * 1000);
   assert.equal(signaturePart.length > 0, true);
+});
+
+test("service planner JWT contains only the tenant membership role", () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const result = issueCouchDbJwt({
+    bootstrap: humanBootstrap({
+      role: "member",
+      controllerAccess: "none",
+      appAccess: "member",
+      permissions: { services: "edit" },
+    }),
+    privateKey,
+    keyId: "service-planner",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+    now: 1_800_000_000_000,
+    lifetimeSeconds: 300,
+    id: () => "service-planner-jti",
+  });
+  const payload = JSON.parse(Buffer.from(result.token.split(".")[1], "base64url").toString("utf8"));
+  const tenantRoles = getCouchDbTenantRoles("church-a");
+  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member]);
+  assert.equal(payload["_couchdb.roles"].includes(tenantRoles.full), false);
+  assert.equal(payload["_couchdb.roles"].includes(tenantRoles.music), false);
 });
 
 test("JWT issuer refuses long lifetimes and unrecognized permissions", () => {

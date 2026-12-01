@@ -80,3 +80,37 @@ test("credential handler refuses database mismatch and does not expose upstream 
     console.error = originalError;
   }
 });
+
+test("credential handler fails closed when database security provisioning is incomplete", async () => {
+  let issued = false;
+  const handler = createCouchDbCredentialsHandler({
+    resolveRequestBootstrap: async () => ({
+      authenticated: true,
+      sessionKind: "human",
+      churchId: "church-a",
+      churchStatus: "active",
+      database: "church-a",
+      role: "member",
+      controllerAccess: "full",
+      user: { uid: "user-a" },
+    }),
+    ensureDatabaseSecure: async () => {
+      throw Object.assign(new Error("validator is missing"), { statusCode: 503 });
+    },
+    issueCredential: () => {
+      issued = true;
+      return { database: "worship-sync-church-a", token: "should-not-exist", expiresAt: "2030-01-01T00:00:00.000Z" };
+    },
+  });
+  const response = createResponse();
+  const originalError = console.error;
+  console.error = () => undefined;
+  try {
+    await handler({}, response);
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(response.statusCode, 503);
+  assert.deepEqual(response.body, { error: "Scoped content synchronization is unavailable." });
+  assert.equal(issued, false);
+});

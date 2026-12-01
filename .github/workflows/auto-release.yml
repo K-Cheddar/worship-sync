@@ -4,6 +4,9 @@ permissions:
   contents: write
   id-token: write
 
+env:
+  VITE_COUCHDB_AUTH_MODE: legacy
+
 on:
   push:
     branches: [master]

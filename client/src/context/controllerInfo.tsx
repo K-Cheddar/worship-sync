@@ -46,6 +46,12 @@ import {
 } from "../utils/contentReplicationActivity";
 import { cancelBibleItemCleanupRetry } from "../utils/bibleItemCleanup";
 import {
+  clearDeniedContentDocuments,
+  getDeniedContentDocumentIds,
+  recordDeniedContentDocuments,
+} from "../utils/deniedContentReplication";
+import { getCouchDbAuthModeMismatch, getServerVersionInfo } from "../utils/versionUtils";
+import {
   clearCouchDbCredentialScope,
   createScopedCouchDbFetch,
   ensureScopedCouchDbCredential,
@@ -56,7 +62,7 @@ import {
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
   retryCount: number;
-  failureReason?: "push-too-large" | "replication";
+  failureReason?: "push-too-large" | "replication" | "auth-mode";
   message?: string;
 };
 
@@ -454,21 +460,64 @@ const ControllerInfoProvider = ({ children }: any) => {
       syncRef.current = null;
       const generation = ++syncGenerationRef.current;
       let authRecovery: Promise<void> | null = null;
+      let startAttempt: Promise<void> | null = null;
 
       const startLiveSync = () => {
         if (
           generation !== syncGenerationRef.current ||
           activeDatabaseKeyRef.current !== churchKey
         ) return;
-        const liveSync = localDb.sync(remoteDb, {
-          retry: true,
-          live: true,
-          selector: { _id: { $ne: "media" } },
-          batch_size: syncBatchSizeRef.current,
-          batches_limit: 5,
-        });
-        syncRef.current = liveSync;
-        liveSync
+        if (startAttempt) return;
+        startAttempt = (async () => {
+          const pendingIds = await getDeniedContentDocumentIds(localDb);
+          if (pendingIds.length) {
+            const deniedIds = new Set<string>();
+            let unscopedFailure = false;
+            const rememberDeniedId = (error: any) => {
+              const documentId = error?.id || error?.doc?._id;
+              if (typeof documentId === "string" && documentId) deniedIds.add(documentId);
+              else unscopedFailure = true;
+            };
+            const targetedRetry = localDb.replicate.to(remoteDb, {
+              retry: false,
+              doc_ids: pendingIds,
+              batch_size: 50,
+            }).on("denied", (error: any) => {
+              rememberDeniedId(error);
+            });
+            const retryResult: any = await targetedRetry;
+            for (const error of retryResult?.errors || []) {
+              rememberDeniedId(error);
+            }
+            await clearDeniedContentDocuments(
+              localDb,
+              pendingIds.filter((documentId) => !unscopedFailure && !deniedIds.has(documentId)),
+            );
+            if (deniedIds.size) {
+              const documentId = deniedIds.values().next().value;
+              setConnectionStatus({
+                status: "failed",
+                retryCount: syncRetryRef.current,
+                failureReason: "replication",
+                message: `CouchDB still denies a local content change${documentId ? ` (${documentId})` : ""}. It remains saved on this device and will be retried when content permission is available.`,
+              });
+              syncActivity.release();
+              return;
+            }
+          }
+          if (
+            generation !== syncGenerationRef.current ||
+            activeDatabaseKeyRef.current !== churchKey
+          ) return;
+          const liveSync = localDb.sync(remoteDb, {
+            retry: true,
+            live: true,
+            selector: { _id: { $ne: "media" } },
+            batch_size: syncBatchSizeRef.current,
+            batches_limit: 5,
+          });
+          syncRef.current = liveSync;
+          liveSync
           .on("change", (event) => {
             if (event.direction === "pull") {
               updater.current.dispatchEvent(
@@ -505,15 +554,20 @@ const ControllerInfoProvider = ({ children }: any) => {
               void handleSyncError(error, liveSync);
               return;
             }
+            const documentId = error?.id || error?.doc?._id;
+            if (typeof documentId === "string" && documentId) {
+              void recordDeniedContentDocuments(localDb, [documentId]).catch((queueError) => {
+                console.error("Could not queue a denied local content change for retry:", describeControllerSyncError(queueError));
+              });
+            }
             if (syncRef.current === liveSync) {
               syncRef.current = null;
               liveSync.cancel();
-              const documentId = error?.id || error?.doc?._id;
               setConnectionStatus({
                 status: "failed",
                 retryCount: syncRetryRef.current,
                 failureReason: "replication",
-                message: `CouchDB denied a local content change${documentId ? ` (${documentId})` : ""}. The change is still saved on this device and has not synchronized.`,
+                message: `CouchDB denied a local content change${documentId ? ` (${documentId})` : ""}. The change is still saved on this device and queued for retry when content permission is available.`,
               });
             }
           })
@@ -524,6 +578,22 @@ const ControllerInfoProvider = ({ children }: any) => {
           .on("complete", () => {
             syncActivity.release();
           });
+        })().catch((error) => {
+          if (
+            generation === syncGenerationRef.current &&
+            activeDatabaseKeyRef.current === churchKey
+          ) {
+            syncActivity.release();
+            setConnectionStatus({
+              status: "failed",
+              retryCount: syncRetryRef.current,
+              failureReason: "replication",
+              message: `Sync stopped while retrying a saved content change: ${describeControllerSyncError(error)}. Local data was kept.`,
+            });
+          }
+        }).finally(() => {
+          startAttempt = null;
+        });
       };
 
       const handleSyncError = async (error: any, failedSync: any) => {
@@ -693,6 +763,23 @@ const ControllerInfoProvider = ({ children }: any) => {
 
       if (shouldInitializeControllerData && !hasCheckedSession && !isGuestSession) {
         setConnectionStatus({ status: "connecting", retryCount: 0 });
+        const sessionAtCheck = databaseSessionKey;
+        const serverVersion = await getServerVersionInfo();
+        if (databaseSessionRef.current !== sessionAtCheck) return;
+        if (serverVersion) {
+          const expectedMode = scopedCouchDbAuthEnabled ? "scoped" : "legacy";
+          const mismatch = getCouchDbAuthModeMismatch(expectedMode, serverVersion.couchDbAuthMode);
+          if (mismatch) {
+            setConnectionStatus({
+              status: "failed",
+              retryCount: 0,
+              failureReason: "auth-mode",
+              message: mismatch,
+            });
+            setHasCheckedSession(true);
+            return;
+          }
+        }
         const success = await getCouchSession();
 
         if (!success) {
@@ -728,7 +815,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     attemptSession();
   }, [
     connectionStatus.status,
+    databaseSessionKey,
     getCouchSession,
+    scopedCouchDbAuthEnabled,
     hasCheckedSession,
     hasCouchSession,
     isGuestSession,
