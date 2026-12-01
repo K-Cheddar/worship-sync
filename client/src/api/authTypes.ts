@@ -386,6 +386,8 @@ export type SchedulingAutomationSettings = {
   preparationDay: number;
   availabilityRequestLeadDays: number;
   followUpAfterDays: number;
+  /** Calendar days after provider acceptance of the initial schedule email. */
+  assignmentConfirmationFollowUpAfterDays?: number;
   leaderSummaryAfterDays: number;
   /** Calendar days before preparation by which volunteers should respond; default is three. */
   availabilityResponseLeadDays: number;
@@ -414,6 +416,11 @@ export type SchedulingSettingsRecord = {
   automaticPublishedScheduleNotificationsActivatedAt?: string | null;
   automaticPublishedScheduleNotificationsDisabledAt?: string | null;
   automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+  automaticAssignmentConfirmationFollowUpsEnabled?: boolean;
+  automaticAssignmentConfirmationFollowUpsActivatedAt?: string | null;
+  automaticAssignmentConfirmationFollowUpsDisabledAt?: string | null;
+  automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
+  automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
   automaticDraftPreparationEnabled?: boolean;
   automaticDraftPreparationActivatedAt?: string | null;
   automaticDraftPreparationDisabledAt?: string | null;
@@ -942,6 +949,7 @@ export type NotificationIntentType =
   | "replacement_request"
   | "schedule_initial_notification"
   | "schedule_assignment_email_notification"
+  | "assignment_confirmation_follow_up"
   | "custom_message";
 
 export type NotificationIntentStatus =
@@ -1020,6 +1028,22 @@ export type PublishedScheduleNotificationStatus = {
     lifecycle?: string;
     reason?: string;
   } | null;
+  confirmationFollowUps?: {
+    enabled: boolean;
+    eligibleAfterDays: number;
+    unansweredRecipientCount: number;
+    unansweredAssignmentCount: number;
+    queuedRecipientCount: number;
+    queuedAssignmentCount: number;
+    acceptedRecipientCount: number;
+    acceptedAssignmentCount: number;
+    suppressedRecipientCount: number;
+    suppressedAssignmentCount: number;
+    reviewRecipientCount: number;
+    reviewAssignmentCount: number;
+    nextEligibleAt?: string;
+    reviewRequired?: boolean;
+  };
 };
 
 export type NotificationBatchRecipient = {

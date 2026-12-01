@@ -10,6 +10,8 @@ import {
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
   setAutomaticPublishedScheduleNotifications,
+  saveTeamSchedulingOverride,
+  setAssignmentConfirmationFollowUps,
   type SchedulingAutomationResponse,
 } from "../../../api/auth";
 import type {
@@ -26,6 +28,8 @@ jest.mock("../../../api/auth", () => ({
   setAvailabilityAutomation: jest.fn(),
   setAvailabilityEmailDelivery: jest.fn(),
   setAutomaticPublishedScheduleNotifications: jest.fn(),
+  saveTeamSchedulingOverride: jest.fn(),
+  setAssignmentConfirmationFollowUps: jest.fn(),
   authorizeSchedulingEmailCatchUp: jest.fn(),
   authorizeSchedulingDraftPreparation: jest.fn(),
 }));
@@ -153,6 +157,10 @@ const renderPanel = (data: SchedulingAutomationResponse = response()) => {
     defaults: { ...data.defaults, automaticPublishedScheduleNotificationsEnabled: true },
     availabilitySmsDeliveryEnabled: false,
   });
+  jest.mocked(setAssignmentConfirmationFollowUps).mockResolvedValue({ success: true,
+    defaults: { ...data.defaults, automaticAssignmentConfirmationFollowUpsEnabled: true } });
+  jest.mocked(saveTeamSchedulingOverride).mockResolvedValue({ success: true,
+    override: { ...data.override!, revision: (data.override?.revision || 0) + 1 } });
   jest.mocked(authorizeSchedulingEmailCatchUp).mockResolvedValue({ success: true, action: actions[0] });
   jest.mocked(authorizeSchedulingDraftPreparation).mockResolvedValue({ success: true, action: actions[0] });
   return render(
@@ -217,6 +225,41 @@ it("requires explicit church confirmation to enable email for newly published sc
     enabled: true, revision: 1, confirmed: true,
   }));
   expect(screen.getByText(/Each eligible volunteer receives one email/)).toBeInTheDocument();
+  confirm.mockRestore();
+});
+
+it("requires church confirmation and saves customized team follow-up timing", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const current = response();
+  const enabledDefaults = {
+    ...current.defaults,
+    availabilityAutomationEnabled: true,
+    availabilityEmailDeliveryEnabled: true,
+  };
+  renderPanel({ ...current, defaults: enabledDefaults });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(await screen.findByRole("button", { name: "Enable follow-ups" }));
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("new eligible deliveries"));
+  await waitFor(() => expect(setAssignmentConfirmationFollowUps).toHaveBeenCalledWith("church-1", {
+    enabled: true, revision: 1, confirmed: true,
+  }));
+
+  const scopeSelectors = await screen.findAllByRole("combobox");
+  await interaction.click(scopeSelectors[0]);
+  await interaction.click(await screen.findByRole("option", { name: "This team" }));
+  const teamSelectors = await screen.findAllByRole("combobox");
+  await interaction.click(teamSelectors[4]);
+  await interaction.click(await screen.findByRole("option", { name: "Customize timing" }));
+  const days = await screen.findByRole("spinbutton", { name: "Team assignment confirmation follow-up days" });
+  await interaction.clear(days);
+  await interaction.type(days, "7");
+  await interaction.click(screen.getByRole("button", { name: "Save team settings" }));
+  await waitFor(() => expect(saveTeamSchedulingOverride).toHaveBeenCalledWith("church-1", "team-1",
+    expect.objectContaining({
+      automaticAssignmentConfirmationFollowUpsMode: "customize",
+      automaticAssignmentConfirmationFollowUpAfterDays: 7,
+    })));
   confirm.mockRestore();
 });
 

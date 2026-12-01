@@ -476,6 +476,9 @@ type ScheduleAssignmentEmailProps = {
   /** One click = the answer. Both cover every service listed. */
   acceptUrl: string;
   declineUrl: string;
+  /** A single response-page action for a confirmation follow-up. */
+  reviewUrl?: string;
+  confirmationFollowUp?: boolean;
   /** Where to see everything, for anyone who does have an account. */
   scheduleUrl: string;
 };
@@ -503,28 +506,33 @@ export function ScheduleAssignmentEmail({
   assignments,
   acceptUrl,
   declineUrl,
+  reviewUrl,
+  confirmationFollowUp = false,
   scheduleUrl,
 }: ScheduleAssignmentEmailProps) {
   const churchDisplay = churchName.trim() || "your church";
   const greeting = memberFirstName.trim() ? `Hi ${memberFirstName.trim()},` : "Hi,";
   const count = assignments.length;
-  const summary =
-    count === 1
+  const summary = confirmationFollowUp
+    ? "Your confirmation is still needed for the assignments below."
+    : count === 1
       ? "You are scheduled for one service."
       : `You are scheduled for ${count} services.`;
 
   return (
     <WorshipSyncEmailLayout
       previewText={summary}
-      title="You are on the schedule"
+      title={confirmationFollowUp ? "Please confirm your assignments" : "You are on the schedule"}
     >
       <Text style={bodyText}>{greeting}</Text>
       <Text style={bodyText}>
-        {summary} Let{" "}
+        {confirmationFollowUp ? summary : <>{summary} Let{" "}</>}{" "}
         <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>
           {churchDisplay}
         </strong>{" "}
-        know if you can make it.
+        {confirmationFollowUp
+          ? " needs to know whether you can serve. Review the current assignments and respond below."
+          : "know if you can make it."}
       </Text>
       {assignments.map((assignment, index) => (
         <Section
@@ -552,17 +560,21 @@ export function ScheduleAssignmentEmail({
         </Section>
       ))}
       <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
-        <Button href={acceptUrl} style={ctaButtonStyle}>
-          {count === 1 ? "Accept" : "Accept all"}
-        </Button>
-        <Button
-          href={declineUrl}
-          style={{ ...ctaButtonStyle, ...declineButtonStyle }}
-        >
-          {count === 1 ? "Decline" : "Decline all"}
-        </Button>
+        {confirmationFollowUp ? (
+          <Button href={reviewUrl || scheduleUrl} style={ctaButtonStyle}>Review &amp; Respond</Button>
+        ) : <>
+          <Button href={acceptUrl} style={ctaButtonStyle}>
+            {count === 1 ? "Accept" : "Accept all"}
+          </Button>
+          <Button
+            href={declineUrl}
+            style={{ ...ctaButtonStyle, ...declineButtonStyle }}
+          >
+            {count === 1 ? "Decline" : "Decline all"}
+          </Button>
+        </>}
       </Section>
-      {count > 1 ? (
+      {!confirmationFollowUp && count > 1 ? (
         <Text style={{ ...finePrint, margin: "0 0 8px", textAlign: "center" }}>
           You can answer services separately on the next page.
         </Text>

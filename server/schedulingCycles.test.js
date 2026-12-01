@@ -123,6 +123,11 @@ test("planner reports a local execution time that falls in a spring-forward gap"
 });
 
 test("settings validation rejects contradictory timing and unsupported publication policies", () => {
+  assert.equal(normalizeSchedulingAutomationSettings({}).assignmentConfirmationFollowUpAfterDays, 3);
+  assert.equal(normalizeSchedulingAutomationSettings({ assignmentConfirmationFollowUpAfterDays: 14 })
+    .assignmentConfirmationFollowUpAfterDays, 14);
+  assert.throws(() => normalizeSchedulingAutomationSettings({ assignmentConfirmationFollowUpAfterDays: 0 }), /whole number from 1 to 14/);
+  assert.throws(() => normalizeSchedulingAutomationSettings({ assignmentConfirmationFollowUpAfterDays: 15 }), /whole number from 1 to 14/);
   assert.throws(() => normalizeSchedulingAutomationSettings({
     ...DEFAULT_SCHEDULING_AUTOMATION_SETTINGS,
     availabilityRequestLeadDays: 8,

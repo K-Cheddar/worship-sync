@@ -92,6 +92,8 @@ export async function renderScheduleAssignmentEmail(props: {
   }[];
   acceptUrl: string;
   declineUrl: string;
+  reviewUrl?: string;
+  confirmationFollowUp?: boolean;
   scheduleUrl: string;
 }) {
   return renderEmailHtmlAndText(<ScheduleAssignmentEmail {...props} />);

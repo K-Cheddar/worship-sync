@@ -1744,6 +1744,10 @@ app.post(
   authHandlers.setAutomaticPublishedScheduleNotifications,
 );
 app.post(
+  "/api/churches/:churchId/scheduling-automation/assignment-confirmation-follow-ups",
+  authHandlers.setAssignmentConfirmationFollowUps,
+);
+app.post(
   "/api/churches/:churchId/scheduling-automation/draft-preparation",
   authHandlers.setAutomaticDraftPreparation,
 );

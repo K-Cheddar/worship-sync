@@ -165,4 +165,49 @@ describe("ScheduleMessagesPanel", () => {
     expect(screen.getByText(/Guest assignments are not included in automatic schedule email/)).toBeInTheDocument();
     expect(screen.getByText(/Delivery checks current eligibility again before sending/)).toBeInTheDocument();
   });
+
+  it("shows follow-up volunteer and assignment counts with their schedule status", () => {
+    render(
+      <ScheduleMessagesPanel
+        open
+        onOpenChange={jest.fn()}
+        publishedScheduleNotification={{
+          enabled: true,
+          published: true,
+          actionState: "completed",
+          confirmationFollowUps: {
+            enabled: true,
+            eligibleAfterDays: 3,
+            unansweredRecipientCount: 2,
+            unansweredAssignmentCount: 4,
+            queuedRecipientCount: 1,
+            queuedAssignmentCount: 2,
+            acceptedRecipientCount: 1,
+            acceptedAssignmentCount: 2,
+            suppressedRecipientCount: 1,
+            suppressedAssignmentCount: 1,
+            reviewRecipientCount: 0,
+            reviewAssignmentCount: 0,
+            nextEligibleAt: "2026-12-04T05:00:00.000Z",
+          },
+        }}
+        intents={[]}
+        members={[]}
+        duplicateFirstNames={new Set()}
+        counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0,
+          waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
+        loading={false}
+        nextCursor=""
+        sendingIntentId=""
+        getVolunteerResponse={() => "waiting"}
+        onSend={jest.fn()}
+        onCloseInvitation={jest.fn()}
+        onLoadOlder={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Confirmation follow-ups are enabled: 2 volunteers have 4 unanswered assignments/)).toBeInTheDocument();
+    expect(screen.getByText(/1 volunteer queued \(2 assignments\); 1 email accepted by provider \(2 assignments\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Next follow-up eligible/)).toBeInTheDocument();
+  });
 });

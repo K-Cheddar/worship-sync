@@ -13020,6 +13020,77 @@ test("published schedule email is explicitly activated, team opt-out is honored,
     "republishing cannot revive unsent work from the prior publication");
 });
 
+test("assignment confirmation follow-ups require explicit activation and support bounded team timing", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("assignment_confirmation_follow_ups_settings");
+  const activatedAt = "2026-01-01T00:00:00.000Z";
+  const defaultsId = schedulingSettingsIdFor({ churchId: context.churchId });
+  const freshSettings = await callHandler(authHandlers.getSchedulingAutomation, {
+    context, params: { churchId: context.churchId }, query: {},
+  });
+  assert.equal(freshSettings.statusCode, 200);
+  assert.equal(freshSettings.payload.defaults.automaticAssignmentConfirmationFollowUpsEnabled, false);
+  assert.equal(freshSettings.payload.defaults.settings.assignmentConfirmationFollowUpAfterDays, 3);
+  const blockedByMaster = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(blockedByMaster.statusCode, 409);
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, defaultsId, {
+    settingsId: defaultsId, churchId: context.churchId, teamId: null, scopeType: "church_defaults",
+    availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: activatedAt,
+    availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: activatedAt,
+    availabilitySmsDeliveryEnabled: false,
+  }, { merge: true });
+
+  const missingConfirmation = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: false },
+  });
+  assert.equal(missingConfirmation.statusCode, 409);
+  const enabled = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(enabled.statusCode, 200, JSON.stringify(enabled.payload));
+  assert.equal(enabled.payload.defaults.automaticAssignmentConfirmationFollowUpsEnabled, true);
+  assert.equal(enabled.payload.defaults.settings.assignmentConfirmationFollowUpAfterDays, 3);
+  const firstBoundary = enabled.payload.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt;
+
+  const { media } = await seedAssignedSchedule(context, "assignment_confirmation_follow_up_team_timing");
+  const override = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticAssignmentConfirmationFollowUpsMode: "customize",
+      automaticAssignmentConfirmationFollowUpAfterDays: 7, revision: 0 },
+  });
+  assert.equal(override.statusCode, 200, JSON.stringify(override.payload));
+  assert.equal(override.payload.override.automaticAssignmentConfirmationFollowUpsMode, "customize");
+  assert.equal(override.payload.override.automaticAssignmentConfirmationFollowUpAfterDays, 7);
+  const teamDisabled = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticAssignmentConfirmationFollowUpsMode: "disabled",
+      revision: override.payload.override.revision },
+  });
+  assert.equal(teamDisabled.statusCode, 200, JSON.stringify(teamDisabled.payload));
+  assert.ok(teamDisabled.payload.override.automaticAssignmentConfirmationFollowUpsDisabledAt);
+  const teamReenabled = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticAssignmentConfirmationFollowUpsMode: "inherit",
+      revision: teamDisabled.payload.override.revision },
+  });
+  assert.equal(teamReenabled.statusCode, 200, JSON.stringify(teamReenabled.payload));
+  assert.ok(teamReenabled.payload.override.automaticAssignmentConfirmationFollowUpsActivatedAt);
+
+  const disabled = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
+    context, params: { churchId: context.churchId }, body: { enabled: false, revision: enabled.payload.defaults.revision },
+  });
+  assert.equal(disabled.statusCode, 200, JSON.stringify(disabled.payload));
+  assert.equal(disabled.payload.defaults.automaticAssignmentConfirmationFollowUpsEnabled, false);
+  const reenabled = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: disabled.payload.defaults.revision, confirmed: true },
+  });
+  assert.equal(reenabled.statusCode, 200, JSON.stringify(reenabled.payload));
+  assert.notEqual(reenabled.payload.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt, firstBoundary);
+});
+
 test("failed publication follow-ups stay durable and recover after the HTTP request", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("schedule_publication_outbox");

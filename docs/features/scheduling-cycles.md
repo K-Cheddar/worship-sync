@@ -1,8 +1,10 @@
 # Scheduling Cycles Contract
 
-**Contract status:** Availability email delivery, automated draft preparation, and opt-in email notifications after manual schedule publication are implemented behind independent settings and existing server/environment gates. Production activation, index deployment, and a real-church demo remain separate steps.
+**Contract status:** Availability email delivery, automated draft preparation, opt-in email notifications after manual schedule publication, and disabled-by-default assignment confirmation follow-ups are implemented behind independent settings and existing server/environment gates. Phase 5B emulator verification, production activation, index deployment, and a real-church demo remain separate steps.
 
 **Approval source:** Product-owner request, “WorshipSync — Phase 2: Scheduling Cycles and Automation Settings,” supplied 2026-11-23.
+
+**Phase 5B approval:** Product-owner request, “WorshipSync — Phase 5B: Automated Assignment Confirmation Follow-ups,” supplied 2026-11-30.
 
 **Last reviewed:** 2026-11-30
 
@@ -28,6 +30,10 @@ Saving timing settings or viewing a preview does not activate processing. The ch
 - Draft preparation creates or reuses the existing `teamSchedules` document, adds only empty assignment cells, and leaves existing assignments untouched. Multiple owners, ambiguous occurrence identity, changed staffing shape, and unsafe overlaps are held for review. A transactional action fence and assignment-batch checks prevent a stale worker from writing after claim recovery or publication. A completed partial draft is successful and reports open positions.
 - A separate draft-ready notification action can retry delivery without rerunning preparation. It rechecks team authorization, account status, contact, preference, cycle, and unpublished schedule before dispatch. Uncertain provider outcomes are held for review. The email says the schedule is a draft and links to its authenticated workspace. Publication remains manual; draft preparation does not expose assignments to volunteers or trigger assignment confirmations or reminders.
 - Automatic SMS remains disabled. Phase 5A adds a separate opt-in email action only after a leader manually publishes a schedule; it does not publish schedules, send automatic SMS, send confirmation follow-ups, or send service reminders.
+- Phase 5B adds a separate, explicitly enabled one-time email follow-up for assignments whose initial schedule email was accepted by the provider. Follow-ups remain off for new and existing churches until an administrator enables them; the church automation master, automatic email switch, server environment gate, and team inheritance/custom timing/opt-out still apply. Enabling any other scheduling automation does not enable follow-ups.
+- The follow-up delay defaults to three church-local calendar days after the provider’s initial acceptance time, configurable from one to fourteen days. The due instant is the first instant of the target local calendar date, including across DST. Work is created atomically with the accepted receipt, only when the schedule publication, initial provider acceptance, and follow-up configuration fall within the current activation boundaries. Previews, prepared intents, `sentAt`, and uncertain provider outcomes create no follow-up work; historical deliveries are not backfilled.
+- Follow-ups group only a volunteer’s currently assigned, unanswered, upcoming primary slots for one schedule. Current assignment ownership, accepted/declined answers, contact, account, preferences, publication, settings, and provider gates are checked again before dispatch. The existing signed assignment response page is the single “Review & Respond” action. Sending never changes an assignment response; the email is distinct from `assignment_confirmation`, which remains the existing post-response message.
+- Follow-up actions and email intents use separate stable purpose identities, per-volunteer assignment coverage, the existing email claim/retry/receipt ledger, and the existing scheduling processor. Dry run is read-only, execute prepares durable work without provider calls, and live dispatches only after current revalidation. Uncertain outcomes and expired claims remain visible for review. No automatic SMS, service reminder sequence, or extra worker is added.
 - The server is authoritative for validation, timezone conversion, authorization, persistence, and configuration revisions. Browser Firestore access remains denied by the existing rules.
 - If cycle settings or preview data cannot load, the ordinary Teams scheduling workflow remains available.
 
@@ -41,7 +47,7 @@ The local execution-time default is 9:00 AM in the church timezone. Relative off
 
 | Scenario | Confirmed expected behavior | Current implementation or test evidence | Status / open question |
 | --- | --- | --- | --- |
-| Existing church with no new configuration | Manual scheduling continues; automation is opt-in. | Current schedule workflow and team schedules are independent of this contract. | Confirmed by current request. |
+| Existing church with no new configuration | Manual scheduling continues; all automation is opt-in, including assignment confirmation follow-ups. | Current schedule workflow and team schedules are independent of this contract. | Confirmed by current request. |
 | Team without an override | Effective settings inherit church defaults. | Revisioned team settings resolve to the latest church defaults. | Implemented. |
 | Team manager changes an override | Server verifies team-scoped edit authority and church ownership. | Existing `requireTeamsEditForTeamSession` authorization helper guards team settings writes. | Implemented. |
 | Church defaults change | Future cycles use new settings; existing cycle snapshots remain unchanged. | Cycle ensure snapshots the effective settings and revision; deterministic existing cycle IDs are reused without recalculation. | Implemented. |

@@ -10,6 +10,7 @@ export const DEFAULT_SCHEDULING_AUTOMATION_SETTINGS = Object.freeze({
   preparationDay: 24,
   availabilityRequestLeadDays: 14,
   followUpAfterDays: 3,
+  assignmentConfirmationFollowUpAfterDays: 3,
   leaderSummaryAfterDays: 3,
   availabilityResponseLeadDays: DEFAULT_AVAILABILITY_RESPONSE_LEAD_DAYS,
   localExecutionTime: "09:00",
@@ -60,6 +61,12 @@ export const normalizeSchedulingAutomationSettings = (input = {}) => {
     1,
     14,
   );
+  const assignmentConfirmationFollowUpAfterDays = boundedInteger(
+    input.assignmentConfirmationFollowUpAfterDays ?? DEFAULT_SCHEDULING_AUTOMATION_SETTINGS.assignmentConfirmationFollowUpAfterDays,
+    "Assignment confirmation follow-up timing",
+    1,
+    14,
+  );
   const leaderSummaryAfterDays = boundedInteger(
     input.leaderSummaryAfterDays ?? DEFAULT_SCHEDULING_AUTOMATION_SETTINGS.leaderSummaryAfterDays,
     "Leader summary timing",
@@ -93,6 +100,7 @@ export const normalizeSchedulingAutomationSettings = (input = {}) => {
     preparationDay,
     availabilityRequestLeadDays,
     followUpAfterDays,
+    assignmentConfirmationFollowUpAfterDays,
     leaderSummaryAfterDays,
     availabilityResponseLeadDays,
     localExecutionTime,

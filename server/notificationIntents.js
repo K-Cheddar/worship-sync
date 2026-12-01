@@ -23,6 +23,7 @@ import {
   scheduleInitialSmsIdempotencyKey,
 } from "./scheduleInitialSms.js";
 import { schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { hasPersonalizedIntakeResponseFields, intakeFormCollectsServiceAvailability } from "./teamIntakeFields.js";
 
 export const NOTIFICATION_INTENT_TYPES = Object.freeze([
@@ -34,6 +35,7 @@ export const NOTIFICATION_INTENT_TYPES = Object.freeze([
   "replacement_request",
   "schedule_initial_notification",
   "schedule_assignment_email_notification",
+  "assignment_confirmation_follow_up",
   "custom_message",
 ]);
 
@@ -925,6 +927,84 @@ export const createNotificationIntentHandlers = ({
           defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
           defaults?.availabilityEmailDeliveryEnabled === true &&
           (override?.automaticPublishedScheduleNotificationsMode || "inherit") !== "disabled";
+        const followUpActive = defaults?.availabilityAutomationEnabled === true &&
+          defaults?.availabilityEmailDeliveryEnabled === true &&
+          defaults?.automaticAssignmentConfirmationFollowUpsEnabled === true &&
+          (override?.automaticAssignmentConfirmationFollowUpsMode || "inherit") !== "disabled";
+        const followUpDelayDays = override?.automaticAssignmentConfirmationFollowUpsMode === "customize"
+          ? Number(override.automaticAssignmentConfirmationFollowUpAfterDays || 3)
+          : Number(defaults?.settings?.assignmentConfirmationFollowUpAfterDays || 3);
+        const actionQuery = requireFirestore()?.collection(COLLECTIONS.teamSchedulingActions)
+          .where("churchId", "==", churchId).where("scheduleId", "==", scheduleId)
+          .where("actionType", "==", "assignment_confirmation_follow_up").limit(501);
+        const followUpActionSnapshot = actionQuery ? await actionQuery.get() : null;
+        const followUpActions = (followUpActionSnapshot?.docs || []).map((doc) => ({ actionId: doc.id, ...doc.data() }));
+        const unansweredAssignments = new Map();
+        const queuedAssignments = new Map();
+        let acceptedAssignmentCount = 0;
+        let suppressedAssignmentCount = 0;
+        let reviewAssignmentCount = 0;
+        const reviewAssignments = new Map();
+        const queuedRecipients = new Set();
+        const acceptedRecipients = new Set();
+        const suppressedRecipients = new Set();
+        const reviewRecipients = new Set();
+        let nextEligibleAt = "";
+        for (const followUpAction of followUpActions.slice(0, 500)) {
+          const memberId = followUpAction.recipientId || "";
+          const sourceCoverage = Array.isArray(followUpAction.initialAssignmentCoverage)
+            ? followUpAction.initialAssignmentCoverage : [];
+          for (const coverage of sourceCoverage) {
+            const key = `${memberId}|${coverage.occurrenceId}|${coverage.cellKey}`;
+            const cell = scheduleAccess.schedule.assignments?.[coverage.occurrenceId]?.[coverage.cellKey];
+            const occurrence = (scheduleAccess.schedule.occurrences || []).find((row) => row?.occurrenceId === coverage.occurrenceId);
+            const startsAt = Date.parse(occurrence?.startsAt || "");
+            const response = readAssignmentResponse(scheduleAccess.schedule.responses?.[coverage.occurrenceId]?.[coverage.cellKey], memberId).response;
+            if (readAssignmentCellHolderId(cell) !== memberId || !Number.isFinite(startsAt) || startsAt <= Date.now() || response !== "pending") continue;
+            unansweredAssignments.set(key, memberId);
+            if (followUpActive && ["pending", "claimed", "retryable_failure"].includes(followUpAction.state)) {
+              queuedAssignments.set(key, memberId);
+              queuedRecipients.add(memberId);
+            }
+          }
+          if (followUpActive && ["pending", "claimed", "retryable_failure"].includes(followUpAction.state) &&
+              Date.parse(followUpAction.dueAt || "") > Date.now() &&
+              (!nextEligibleAt || Date.parse(followUpAction.dueAt) < Date.parse(nextEligibleAt))) {
+            nextEligibleAt = followUpAction.dueAt;
+          }
+          if (followUpAction.state === "completed" && Number(followUpAction.result?.acceptedCount || 0) > 0) {
+            acceptedRecipients.add(memberId);
+            acceptedAssignmentCount += Number(followUpAction.result?.acceptedAssignmentCount || 0);
+          } else if (["skipped", "canceled"].includes(followUpAction.state)) {
+            suppressedRecipients.add(memberId);
+            suppressedAssignmentCount += Number(followUpAction.result?.suppressedAssignmentCount ||
+              followUpAction.initialAssignmentCoverage?.length || 0);
+          } else if (followUpAction.state === "review_required") {
+            reviewRecipients.add(memberId);
+            reviewAssignmentCount += Number(followUpAction.result?.assignmentCount ||
+              followUpAction.initialAssignmentCoverage?.length || 0);
+            for (const coverage of followUpAction.initialAssignmentCoverage || []) {
+              reviewAssignments.set(`${memberId}|${coverage.occurrenceId}|${coverage.cellKey}`, memberId);
+            }
+          }
+        }
+        const distinctRecipients = (map) => new Set(map.values()).size;
+        const followUpSummary = {
+          enabled: followUpActive,
+          eligibleAfterDays: followUpDelayDays,
+          unansweredRecipientCount: distinctRecipients(unansweredAssignments),
+          unansweredAssignmentCount: unansweredAssignments.size,
+          queuedRecipientCount: queuedRecipients.size,
+          queuedAssignmentCount: queuedAssignments.size,
+          acceptedRecipientCount: acceptedRecipients.size,
+          acceptedAssignmentCount,
+          suppressedRecipientCount: suppressedRecipients.size,
+          suppressedAssignmentCount,
+          reviewRecipientCount: reviewRecipients.size,
+          reviewAssignmentCount: Math.max(reviewAssignmentCount, reviewAssignments.size),
+          ...(nextEligibleAt ? { nextEligibleAt } : {}),
+          ...(followUpActionSnapshot?.size > 500 ? { reviewRequired: true } : {}),
+        };
         publishedScheduleNotification = {
           enabled: active,
           published: scheduleAccess.schedule.published !== false,
@@ -933,6 +1013,7 @@ export const createNotificationIntentHandlers = ({
           lastError: action?.lastError || "",
           result: action?.result || null,
           cancelRequestedAt: action?.cancelRequestedAt || "",
+          confirmationFollowUps: followUpSummary,
         };
       }
       return res.json({ success: true, intents: enriched, nextCursor: page.nextCursor, limit,

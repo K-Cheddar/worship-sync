@@ -63,6 +63,7 @@ export const createSchedulingAutomationProcessor = ({
   deliverAvailabilityEmails = async () => ({ blocked: true, reason: "Email delivery is unavailable." }),
   deliverDraftReadyNotification = async () => ({ blocked: true, reason: "Draft notification delivery is unavailable." }),
   deliverPublishedScheduleNotification = async () => ({ blocked: true, reason: "Published schedule notification delivery is unavailable." }),
+  deliverAssignmentConfirmationFollowUp = async () => ({ blocked: true, reason: "Assignment confirmation follow-up delivery is unavailable." }),
   previewAvailabilityEmails = async () => ({ eligible: false, reason: "Email delivery preview is unavailable." }),
   prepareScheduleDraft = async ({ dryRun } = {}) => {
     if (dryRun) return { eligible: false, reason: "Automatic draft preparation preview is unavailable." };
@@ -758,6 +759,9 @@ const hasPreparationAuthorization = (action, activationAt) =>
   };
 
   const revalidate = async (action) => {
+    if (action.actionType === "assignment_confirmation_follow_up") {
+      return { eligible: true, assignmentConfirmationFollowUp: true };
+    }
     if (action.actionType === "published_schedule_assignment_notification") {
       return { eligible: true, publishedScheduleNotification: true };
     }
@@ -1337,6 +1341,62 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 uncertainCount: Number(delivery?.uncertainCount || 0),
                 intentCount: Number(delivery?.intentCount || 0),
                 ...(delivery?.reason ? { reason: delivery.reason } : {}) },
+              retryAt: delivery?.retryAt || (pending ? now().toISOString() : null),
+              releaseAttempt: pending,
+            });
+            if (!finalized) counts.staleClaims += 1;
+            else if (delivery?.reviewRequired) counts.reviewRequired += 1;
+            else if (delivery?.skipped) counts.skipped += 1;
+            else if (complete) counts.completed += 1;
+            else if (delivery?.retryAt) counts.retryableFailures += 1;
+            else counts.waitingForDelivery += 1;
+            continue;
+          }
+          if (action.actionType === "assignment_confirmation_follow_up") {
+            if (!await renewClaim({ action, claimToken: runClaimToken })) {
+              heartbeatLost = true;
+              counts.staleClaims += 1;
+              continue;
+            }
+            const delivery = await deliverAssignmentConfirmationFollowUp({
+              churchId: action.churchId,
+              teamId: action.teamId,
+              action,
+              claimToken: runClaimToken,
+              mode,
+              runId,
+              now,
+            });
+            if (heartbeatLost) {
+              counts.staleClaims += 1;
+              continue;
+            }
+            const complete = Boolean(delivery?.completed);
+            const preparedOnly = Boolean(delivery?.preparedOnly);
+            const pending = Boolean(delivery?.blocked || delivery?.retryAt || preparedOnly);
+            const state = delivery?.reviewRequired ? "review_required" : delivery?.skipped ? "skipped" :
+              complete ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending";
+            const result = {
+              lifecycle: delivery?.lifecycle || (preparedOnly ? "assignment_confirmation_follow_up_prepared" :
+                delivery?.reviewRequired ? "assignment_confirmation_follow_up_review_required" :
+                  complete ? "assignment_confirmation_follow_up_complete" :
+                    delivery?.skipped ? "assignment_confirmation_follow_up_suppressed" : "assignment_confirmation_follow_up_pending"),
+              recipientCount: Number(delivery?.recipientCount || 0),
+              assignmentCount: Number(delivery?.assignmentCount || 0),
+              unansweredRecipientCount: Number(delivery?.unansweredRecipientCount || 0),
+              unansweredAssignmentCount: Number(delivery?.unansweredAssignmentCount || 0),
+              acceptedCount: Number(delivery?.acceptedCount || 0),
+              acceptedAssignmentCount: Number(delivery?.acceptedAssignmentCount || 0),
+              suppressedAssignmentCount: Number(delivery?.suppressedAssignmentCount || 0),
+              failedCount: Number(delivery?.failedCount || 0),
+              uncertainCount: Number(delivery?.uncertainCount || 0),
+              retryableFailureCount: Number(delivery?.retryableFailureCount || 0),
+              ...(delivery?.reason ? { reason: delivery.reason } : {}),
+            };
+            const finalized = await finalizeAction({ action, claimToken: runClaimToken, state,
+              enabledOverride: pending || state === "retryable_failure",
+              error: delivery?.reason || null,
+              result,
               retryAt: delivery?.retryAt || (pending ? now().toISOString() : null),
               releaseAttempt: pending,
             });

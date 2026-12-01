@@ -20,6 +20,7 @@ import {
   scheduleSlotMemberId,
 } from "./scheduleInitialSms.js";
 import { schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 
 const MAX_RECIPIENTS = 200;
 const MAX_SLOTS = 400;
@@ -427,7 +428,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
 
   const finalizeAcceptedWithLedger = ({ db, ref, claimToken, recipient, coverageRows, now, providerMessageId }) =>
     acceptScheduleAssignmentEmail({ db, ref, claimToken, recipientId: recipient.memberId, coverageRows,
-      providerMessageId, timestamp: () => stamp(now) });
+      providerMessageId, timestamp: () => stamp(now),
+      buildConfirmationFollowUpWork: (args) => buildAcceptedAssignmentConfirmationFollowUpWork({
+        ...args, collections: COLLECTIONS, hashValue,
+      }) });
 
   const deliverOne = async ({ db, action, context, recipient, intentRow, runId, now }) => {
     const ref = intentRow.ref;

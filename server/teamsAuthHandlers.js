@@ -94,6 +94,10 @@ import {
   scheduleAssignmentEmailIdentity,
 } from "./scheduleAssignmentEmailDelivery.js";
 import {
+  buildAcceptedAssignmentConfirmationFollowUpWork,
+  createSchedulingAssignmentConfirmationFollowUpOperation,
+} from "./schedulingAssignmentConfirmationFollowUp.js";
+import {
   availabilityOccurrenceScopesOverlap,
   canonicalizeAvailabilityOccurrenceScope,
 } from "./teamAvailabilityOccurrenceScope.js";
@@ -815,7 +819,10 @@ export const createTeamsAuthHandlers = ({
       }
       try {
         const accepted = await acceptScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows,
-          recipientId: memberId, claimToken, providerMessageId, timestamp: nowIso });
+          recipientId: memberId, claimToken, providerMessageId, timestamp: nowIso,
+          buildConfirmationFollowUpWork: (args) => buildAcceptedAssignmentConfirmationFollowUpWork({
+            ...args, collections: COLLECTIONS, hashValue,
+          }) });
         return accepted ? { accepted: true } : { review: true };
       } catch (error) {
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
@@ -14702,7 +14709,8 @@ export const createTeamsAuthHandlers = ({
     const admin = await requireTeamsEditForTeam(req, churchId, existing.teamId);
     const actorUid = sessionActorUid(admin);
     const updatedAt = nowIso();
-    const update = { published, updatedAt, updatedByUid: actorUid };
+    const update = { published, updatedAt, updatedByUid: actorUid,
+      ...(published ? { publishedAt: updatedAt, unpublishedAt: null } : { unpublishedAt: updatedAt }) };
     const publicationId = createId("teamSchedulePublication");
     const securityEvent = {
       eventId: createId("event"),
@@ -15399,11 +15407,32 @@ export const createTeamsAuthHandlers = ({
     appBaseUrl: APP_BASE_URL,
   });
 
+  const automatedAssignmentConfirmationFollowUp = createSchedulingAssignmentConfirmationFollowUpOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    appBaseUrl: APP_BASE_URL,
+  });
+
   return {
     createAutomatedAvailabilityRequest,
     prepareAutomatedDraftSchedule,
     deliverAutomatedDraftReadyNotification: (options = {}) => automatedDraftReadyNotification.deliver(options),
     deliverAutomatedPublishedScheduleNotification: (options = {}) => automatedPublishedScheduleNotification.deliver(options),
+    deliverAutomatedAssignmentConfirmationFollowUp: (options = {}) => automatedAssignmentConfirmationFollowUp.deliver(options),
     deliverAutomatedAvailabilityEmails,
     previewAutomatedAvailabilityEmails,
     ...createSchedulingCycleHandlers({

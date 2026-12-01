@@ -14,6 +14,7 @@ import {
   setAvailabilityEmailDelivery,
   setAutomaticDraftPreparation,
   setAutomaticPublishedScheduleNotifications,
+  setAssignmentConfirmationFollowUps,
   authorizeSchedulingDraftPreparation,
   authorizeSchedulingEmailCatchUp,
   type SchedulingAutomationResponse,
@@ -27,6 +28,7 @@ import type {
 type OverrideMode = "inherit" | "customize" | "disabled";
 type DraftPreparationMode = "inherit" | "disabled";
 type PublishedNotificationsMode = "inherit" | "disabled";
+type ConfirmationFollowUpsMode = "inherit" | "customize" | "disabled";
 type SettingsScope = "church" | "team";
 type PlannedCycle = {
   cycle: SchedulingCycleRecord;
@@ -304,6 +306,8 @@ export const SchedulingAutomationPanel = ({
   const [overrideMode, setOverrideMode] = useState<OverrideMode>("inherit");
   const [draftPreparationMode, setDraftPreparationMode] = useState<DraftPreparationMode>("inherit");
   const [publishedNotificationsMode, setPublishedNotificationsMode] = useState<PublishedNotificationsMode>("inherit");
+  const [confirmationFollowUpsMode, setConfirmationFollowUpsMode] = useState<ConfirmationFollowUpsMode>("inherit");
+  const [confirmationFollowUpAfterDays, setConfirmationFollowUpAfterDays] = useState(3);
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -313,6 +317,7 @@ export const SchedulingAutomationPanel = ({
   const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
   const [draftPreparationSaving, setDraftPreparationSaving] = useState(false);
   const [publishedNotificationsSaving, setPublishedNotificationsSaving] = useState(false);
+  const [confirmationFollowUpsSaving, setConfirmationFollowUpsSaving] = useState(false);
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -342,6 +347,9 @@ export const SchedulingAutomationPanel = ({
       setOverrideMode(mode);
       setDraftPreparationMode(result.override?.automaticDraftPreparationMode || "inherit");
       setPublishedNotificationsMode(result.override?.automaticPublishedScheduleNotificationsMode || "inherit");
+      setConfirmationFollowUpsMode(result.override?.automaticAssignmentConfirmationFollowUpsMode || "inherit");
+      setConfirmationFollowUpAfterDays(Number(result.override?.automaticAssignmentConfirmationFollowUpAfterDays ||
+        result.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3));
       setOverrideDraft(cloneSettings(result.override?.settings || result.defaults.settings!));
     } catch (error) {
       if (requestId === settingsRequestRef.current && ownerKeyRef.current === requestedOwner) {
@@ -360,6 +368,8 @@ export const SchedulingAutomationPanel = ({
     setOverrideMode("inherit");
     setDraftPreparationMode("inherit");
     setPublishedNotificationsMode("inherit");
+    setConfirmationFollowUpsMode("inherit");
+    setConfirmationFollowUpAfterDays(3);
     setSnapshot(null);
     setSavedActions([]);
     setPreview(null);
@@ -415,11 +425,17 @@ export const SchedulingAutomationPanel = ({
     const originalMode = currentData.override?.mode || "inherit";
     const originalDraftPreparationMode = currentData.override?.automaticDraftPreparationMode || "inherit";
     const originalPublishedNotificationsMode = currentData.override?.automaticPublishedScheduleNotificationsMode || "inherit";
+    const originalConfirmationMode = currentData.override?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
+    const originalConfirmationDays = Number(currentData.override?.automaticAssignmentConfirmationFollowUpAfterDays ||
+      currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3);
     const overrideDirty = overrideMode !== originalMode || draftPreparationMode !== originalDraftPreparationMode ||
-      publishedNotificationsMode !== originalPublishedNotificationsMode || (overrideMode === "customize" &&
+      publishedNotificationsMode !== originalPublishedNotificationsMode ||
+      confirmationFollowUpsMode !== originalConfirmationMode ||
+      (confirmationFollowUpsMode === "customize" && confirmationFollowUpAfterDays !== originalConfirmationDays) || (overrideMode === "customize" &&
       JSON.stringify(overrideDraft) !== JSON.stringify(currentData.override?.settings));
     return Boolean((scope === "church" && defaultsDirty) || (scope === "team" && overrideDirty));
-  }, [canManageDefaults, currentData, defaultsDraft, draftPreparationMode, overrideDraft, overrideMode, publishedNotificationsMode, scope]);
+  }, [canManageDefaults, confirmationFollowUpAfterDays, confirmationFollowUpsMode, currentData, defaultsDraft,
+    draftPreparationMode, overrideDraft, overrideMode, publishedNotificationsMode, scope]);
 
   useEffect(() => {
     if (!isOpen || !currentData || !effectiveForDraft) return undefined;
@@ -525,6 +541,9 @@ export const SchedulingAutomationPanel = ({
           settings: overrideMode === "customize" ? overrideDraft : null,
           automaticDraftPreparationMode: draftPreparationMode,
           automaticPublishedScheduleNotificationsMode: publishedNotificationsMode,
+          automaticAssignmentConfirmationFollowUpsMode: confirmationFollowUpsMode,
+          automaticAssignmentConfirmationFollowUpAfterDays: confirmationFollowUpsMode === "customize"
+            ? confirmationFollowUpAfterDays : null,
           revision: currentData.override?.revision || 0,
         });
       }
@@ -658,6 +677,35 @@ export const SchedulingAutomationPanel = ({
       }
     } finally {
       setDraftPreparationSaving(false);
+    }
+  };
+
+  const changeAssignmentConfirmationFollowUps = async () => {
+    if (!currentData || !canManageDefaults) return;
+    const enabled = currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true;
+    if (enabled && !window.confirm(
+      `Enable one automatic confirmation email ${Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} calendar days after each eligible initial schedule email is accepted? This applies only to new eligible deliveries. Follow-ups require church automation and automatic email delivery, and never send SMS. Continue?`,
+    )) return;
+    const requestedOwner = ownerKey;
+    setConfirmationFollowUpsSaving(true);
+    setSaveError("");
+    try {
+      const result = await setAssignmentConfirmationFollowUps(churchId, {
+        enabled,
+        revision: currentData.defaults.revision,
+        confirmed: enabled,
+      });
+      if (ownerKeyRef.current === requestedOwner) {
+        setData((previous) => previous && dataOwnerKey === requestedOwner
+          ? { ...previous, defaults: result.defaults }
+          : previous);
+      }
+    } catch (error) {
+      if (ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not update assignment confirmation follow-ups.");
+      }
+    } finally {
+      setConfirmationFollowUpsSaving(false);
     }
   };
 
@@ -808,6 +856,30 @@ export const SchedulingAutomationPanel = ({
                 </div>
               </div>
             ) : null}
+            {scope === "team" && canManageTeam ? (
+              <div className="w-full sm:max-w-sm">
+                <Select
+                  label="Assignment confirmation follow-ups"
+                  value={confirmationFollowUpsMode}
+                  onChange={(value) => setConfirmationFollowUpsMode(value as ConfirmationFollowUpsMode)}
+                  options={[
+                    { label: "Inherit church setting", value: "inherit" },
+                    { label: "Customize timing", value: "customize" },
+                    { label: "Disable for this team", value: "disabled" },
+                  ]}
+                />
+                {confirmationFollowUpsMode === "customize" ? (
+                  <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
+                    <span>Follow up after</span>
+                    <input aria-label="Team assignment confirmation follow-up days" type="number" min={1} max={14}
+                      value={confirmationFollowUpAfterDays} disabled={saving}
+                      onChange={(event) => setConfirmationFollowUpAfterDays(Number(event.target.value))}
+                      className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100" />
+                    <span>calendar days</span>
+                  </label>
+                ) : null}
+              </div>
+            ) : null}
 
             {scope === "church" && canManageDefaults ? (
               <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
@@ -825,6 +897,44 @@ export const SchedulingAutomationPanel = ({
                     onClick={() => void changeDraftPreparation()} isLoading={draftPreparationSaving}
                     disabled={saving || activationSaving || draftPreparationSaving || !currentData.defaults.availabilityAutomationEnabled}>
                     {currentData.defaults.automaticDraftPreparationEnabled ? "Disable draft preparation" : "Enable draft preparation"}
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
+            {scope === "church" && canManageDefaults ? (
+              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h3 className="font-semibold text-gray-100">Assignment confirmation follow-ups</h3>
+                    <p className="mt-1 text-sm text-gray-300">
+                      {currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled
+                        ? "Enabled for eligible new initial assignment emails. Each assignment can receive one follow-up."
+                        : "Disabled. Volunteers will not receive automatic confirmation follow-ups."}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-400">Eligible after provider acceptance, using the church calendar and timezone. Existing deliveries are not caught up. Automatic SMS stays disabled.</p>
+                    <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
+                      <span>Follow up after</span>
+                      <input aria-label="Assignment confirmation follow-up days" type="number" min={1} max={14}
+                        value={defaultsDraft?.assignmentConfirmationFollowUpAfterDays ?? 3}
+                        disabled={!defaultsDraft || saving || confirmationFollowUpsSaving}
+                        onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
+                          assignmentConfirmationFollowUpAfterDays: Number(event.target.value) })}
+                        className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
+                      <span>calendar days · default 3</span>
+                    </label>
+                    {currentData.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt ? (
+                      <p className="mt-1 text-xs text-gray-400">Active since {new Date(currentData.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt).toLocaleString()}.</p>
+                    ) : null}
+                  </div>
+                  <Button
+                    variant={currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "tertiary" : "primary"}
+                    onClick={() => void changeAssignmentConfirmationFollowUps()}
+                    isLoading={confirmationFollowUpsSaving}
+                    disabled={saving || confirmationFollowUpsSaving || (!currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled &&
+                      (!currentData.defaults.availabilityAutomationEnabled || !currentData.defaults.availabilityEmailDeliveryEnabled))}
+                  >
+                    {currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "Disable follow-ups" : "Enable follow-ups"}
                   </Button>
                 </div>
               </div>

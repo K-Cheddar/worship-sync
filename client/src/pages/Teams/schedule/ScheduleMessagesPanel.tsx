@@ -109,9 +109,16 @@ const ScheduleMessagesPanel = ({
         Text messages stay in draft until you review and send them. Published schedule email follows the church and team settings.
       </p>
       {publishedScheduleNotification ? (
-        <p role="status" className="text-sm text-gray-300">
-          {publishedScheduleStatusText(publishedScheduleNotification)}
-        </p>
+        <>
+          <p role="status" className="text-sm text-gray-300">
+            {publishedScheduleStatusText(publishedScheduleNotification)}
+          </p>
+          {publishedScheduleNotification.confirmationFollowUps ? (
+            <p role="status" className="text-sm text-gray-300">
+              {confirmationFollowUpStatusText(publishedScheduleNotification.confirmationFollowUps)}
+            </p>
+          ) : null}
+        </>
       ) : null}
       <div
         className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-400"
@@ -142,7 +149,7 @@ const ScheduleMessagesPanel = ({
       <div className="space-y-2">
         {intents.map((intent) => {
           const member = members.find((item) => item.memberId === intent.memberId);
-          const assignmentResponse = intent.intentType === "schedule_initial_notification"
+          const assignmentResponse = ["schedule_initial_notification", "assignment_confirmation_follow_up"].includes(intent.intentType)
             ? "per assignment"
             : intent.intentType === "replacement_request"
             ? intent.replacementResolvedAt
@@ -157,6 +164,8 @@ const ScheduleMessagesPanel = ({
             ? "Assignment text message"
             : intent.intentType === "assignment_confirmation"
               ? "Assignment response message"
+              : intent.intentType === "assignment_confirmation_follow_up"
+                ? "Assignment confirmation follow-up email"
               : intent.intentType === "schedule_change"
                 ? "Schedule change"
                 : "Replacement invitation";
@@ -284,4 +293,14 @@ const publishedScheduleStatusText = (status: PublishedScheduleNotificationStatus
   return status.published === false
     ? "Eligible volunteers will be queued for email when this schedule is published."
     : "No automatic email was queued when this schedule was published. Enabling notifications does not catch up earlier publications.";
+};
+
+const confirmationFollowUpStatusText = (summary: NonNullable<PublishedScheduleNotificationStatus["confirmationFollowUps"]>) => {
+  const countLabel = (count: number, singular: string, plural = `${singular}s`) => `${count} ${count === 1 ? singular : plural}`;
+  const due = summary.nextEligibleAt
+    ? ` Next follow-up eligible ${new Date(summary.nextEligibleAt).toLocaleString()}.`
+    : "";
+  const unansweredVerb = summary.unansweredRecipientCount === 1 ? "has" : "have";
+  const overflow = summary.reviewRequired ? " Some follow-up history needs review because the status limit was reached." : "";
+  return `Confirmation follow-ups are ${summary.enabled ? "enabled" : "disabled"}: ${countLabel(summary.unansweredRecipientCount, "volunteer")} ${unansweredVerb} ${countLabel(summary.unansweredAssignmentCount, "unanswered assignment")}; ${countLabel(summary.queuedRecipientCount, "volunteer")} queued (${countLabel(summary.queuedAssignmentCount, "assignment")}); ${countLabel(summary.acceptedRecipientCount, "email")} accepted by provider (${countLabel(summary.acceptedAssignmentCount, "assignment")}); ${countLabel(summary.suppressedRecipientCount, "volunteer")} suppressed (${countLabel(summary.suppressedAssignmentCount, "assignment")}); ${countLabel(summary.reviewRecipientCount, "volunteer")} need review (${countLabel(summary.reviewAssignmentCount, "assignment")}).${due}${overflow}`;
 };

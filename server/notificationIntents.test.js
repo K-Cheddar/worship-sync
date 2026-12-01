@@ -1762,6 +1762,20 @@ test("schedule message history includes published email status without exposing 
     lastError: "",
     result: { emailEligibleCount: 1, acceptedCount: 0, pendingCount: 1 },
     cancelRequestedAt: "",
+    confirmationFollowUps: {
+      enabled: false,
+      eligibleAfterDays: 3,
+      unansweredRecipientCount: 0,
+      unansweredAssignmentCount: 0,
+      queuedRecipientCount: 0,
+      queuedAssignmentCount: 0,
+      acceptedRecipientCount: 0,
+      acceptedAssignmentCount: 0,
+      suppressedRecipientCount: 0,
+      suppressedAssignmentCount: 0,
+      reviewRecipientCount: 0,
+      reviewAssignmentCount: 0,
+    },
   });
 });
 

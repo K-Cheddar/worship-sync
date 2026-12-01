@@ -1,10 +1,11 @@
 import { deliveryKey } from "./notificationLedger.js";
 
-export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots, hashValue }) => {
+export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots,
+  purpose = "schedule_assignment_email_notification", hashValue }) => {
   const slotKeys = [...new Set((slots || []).map((slot) => `${slot.occurrenceId}#${slot.cellKey}`))].sort();
   const coverageHash = hashValue(JSON.stringify(slotKeys));
   const recipientHash = hashValue(String(email || "").trim().toLowerCase());
-  const logical = [churchId, scheduleId, memberId, "schedule_assignment_email_notification", "email", recipientHash, coverageHash].join("|");
+  const logical = [churchId, scheduleId, memberId, purpose, "email", recipientHash, coverageHash].join("|");
   const idempotencyKey = hashValue(logical);
   return {
     intentId: hashValue(`${churchId}|notification-intent|${idempotencyKey}`),
@@ -15,13 +16,14 @@ export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId
 };
 
 export const scheduleAssignmentCoverageRows = ({ churchId, scheduleId, recipientEmail, memberId, slots, hashValue,
-  collections, db }) => (slots || []).map((slot) => {
-  const key = deliveryKey({ recipient: recipientEmail, event: "schedule.assigned", subject: scheduleId,
+  collections, db, event = "schedule.assigned", coverageRecipient = recipientEmail }) => (slots || []).map((slot) => {
+  const key = deliveryKey({ recipient: coverageRecipient, event, subject: scheduleId,
     occurrence: `${slot.occurrenceId}#${slot.cellKey}` });
   const id = hashValue(`${churchId}|${key}`);
   return {
     ref: db.collection(collections.notificationDeliveries).doc(id), id, deliveryKey: key,
     recipientId: memberId, occurrenceId: slot.occurrenceId, cellKey: slot.cellKey,
+    event, deliveryRecipient: coverageRecipient,
   };
 });
 
@@ -157,7 +159,8 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
       : (previouslyAcceptedMember && isScheduleAssignmentCoverageAccepted(snapshot, previouslyAcceptedMember)
         ? [previouslyAcceptedMember] : null);
     transaction.set(row.ref, { churchId: intent.churchId, deliveryKey: row.deliveryKey,
-      recipient: intent.recipientEmail, recipientId, event: "schedule.assigned", subject: intent.scheduleId,
+      recipient: row.deliveryRecipient || intent.recipientEmail, recipientId,
+      event: row.event || intent.coverageEvent || "schedule.assigned", subject: intent.scheduleId,
       occurrence: `${row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
       intentId: ref.id, sendLeaseExpiresAt: leaseExpiresAt, updatedAt: timestamp(),
       ...(acceptedMembers ? { acceptedMembers } : {}),
@@ -172,7 +175,7 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
 
 /** Record provider evidence and all covered assignment identities in one transaction. */
 export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, recipientId, claimToken,
-  providerMessageId, timestamp }) => db.runTransaction(async (transaction) => {
+  providerMessageId, timestamp, buildConfirmationFollowUpWork = null }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref), ...coverageRows.map((row) => transaction.get(row.ref)),
   ]);
@@ -182,6 +185,10 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
     intent.failureClassification === "interrupted_after_dispatch_claim";
   if (intent.claimToken !== claimToken || (intent.status !== "sending" && !lateAcceptance)) return false;
   const acceptedAt = timestamp();
+  const followUpWork = typeof buildConfirmationFollowUpWork === "function"
+    ? await buildConfirmationFollowUpWork({ transaction, db, intent, coverageRows, recipientId, acceptedAt, providerMessageId })
+    : null;
+  const existingFollowUp = followUpWork?.ref ? await transaction.get(followUpWork.ref) : null;
   transaction.set(ref, { status: "sent", providerMessageId, providerAcceptedAt: acceptedAt, sentAt: acceptedAt,
     failureClassification: null, reviewReason: null, claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt },
   { merge: true });
@@ -190,14 +197,18 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
     const acceptedMembers = [...new Set([...(current.acceptedMembers || []),
       ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])];
     transaction.set(coverageRows[index].ref, { status: "sent", acceptedMembers, recipientId,
+      event: coverageRows[index].event || "schedule.assigned",
       providerMessageId, providerAcceptedAt: acceptedAt, claimToken: null, sendLeaseExpiresAt: null,
       updatedAt: acceptedAt }, { merge: true });
+  }
+  if (followUpWork?.ref && followUpWork.data && !existingFollowUp?.exists) {
+    transaction.create(followUpWork.ref, followUpWork.data);
   }
   return true;
 });
 
 export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverageRows, actionRef = null, actionClaimToken = null,
-  claimToken, allowManualFence = false, now = () => new Date() }) => db.runTransaction(async (transaction) => {
+  claimToken, allowManualFence = false, validateDispatch = null, now = () => new Date() }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
     ...coverageRows.map((row) => transaction.get(row.ref)),
@@ -222,6 +233,7 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
       Number.isFinite(leaseExpiresAt) && leaseExpiresAt > dispatchClaimedAtMs &&
       coverage.providerDispatchClaimToken !== claimToken;
   })) return false;
+  if (typeof validateDispatch === "function" && !await validateDispatch({ transaction, intent })) return false;
   const timestamp = dispatchClaimedAt.toISOString();
   transaction.set(ref, { providerDispatchClaimToken: claimToken,
     providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });

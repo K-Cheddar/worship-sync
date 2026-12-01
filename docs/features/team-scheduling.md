@@ -67,6 +67,16 @@ The bounded operation accepts at most 200 recipients, 400 actual assignment slot
 
 Unpublishing cancels queued unsent work while active sends retain authoritative provider receipts. An expired or interrupted send transitions to review even if the schedule is unpublished, archived, or its recipient is now ineligible. If publication occurs between processor runs, the persisted action remains discoverable on the next run; no schedule scan, extra worker, or Heroku Scheduler is added. See the [Phase 5A verification report](../testing/phase5a-published-notifications.md) for read behavior, limits, indexes, test status, demo steps, and rollout gates.
 
+## Phase 5B assignment confirmation follow-ups
+
+The Phase 5B request supplied 2026-11-30 authorizes one automatic follow-up email for each eligible initial assignment email. This setting is off by default for every church. An administrator must explicitly enable it after the church scheduling master and automatic email delivery are enabled. Teams inherit the church setting, may customize the one-to-fourteen-day delay, or may opt out. The default delay is three church-local calendar days. These settings are independent from published-schedule notifications, draft preparation, and SMS.
+
+Eligibility starts from the initial email's provider-accepted receipt and the accepted per-assignment coverage written in the shared delivery transaction. Publication time, `sentAt`, previews, prepared intents, and uncertain outcomes are not evidence. Follow-up work is created atomically with that receipt only when the publication, initial acceptance, and enabled settings are inside their activation boundaries. Enabling or re-enabling the setting never backfills older schedules or deliveries. The follow-up action is standalone and does not require an availability cycle or form.
+
+At preparation and immediately before dispatch, the processor checks active publication, current ownership, canonical response state, upcoming occurrence, linked account, contact, notification preference, settings, timezone, and accepted initial coverage. Accepted and declined assignments are excluded; stale answers from former holders remain pending under the canonical response rules. One email groups a volunteer's currently unanswered assignments for a schedule. Shared email addresses do not merge volunteer identities. The message uses one signed “Review & Respond” link and never edits responses. Its `assignment_confirmation_follow_up` intent has a separate identity from the existing post-response `assignment_confirmation` message.
+
+The existing processor, email intents, per-assignment delivery ledger, provider idempotency, and retry/review safeguards are reused. Dry run is read-only; execute prepares the durable intent; live sends only after fresh checks. Response changes or reassignment after preparation suppress the unsent message. A provider receipt already in flight remains recorded without modifying the volunteer's answer. No recurring reminder sequence, automatic SMS, production send, or separate worker is included. See the [Phase 5B verification report](../testing/phase5b-assignment-confirmation-followups.md) for the matrix, required checks, demo instructions, and rollout gates.
+
 ### Public view-only schedule links
 
 **Approval source:** Current product-owner request, 2026-11-04.

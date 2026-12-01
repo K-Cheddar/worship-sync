@@ -2809,12 +2809,25 @@ export const saveTeamSchedulingOverride = async (
     settings?: SchedulingAutomationSettings | null;
     automaticDraftPreparationMode?: "inherit" | "disabled";
     automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+    automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
+    automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
     revision: number;
   },
 ) => apiFetch<{ success: boolean; override: SchedulingSettingsRecord }>(
   `api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}`,
   { method: "POST", body: JSON.stringify(body) },
 );
+
+export const setAssignmentConfirmationFollowUps = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/assignment-confirmation-follow-ups`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
 
 export const ensureSchedulingCycle = async (
   churchId: string,

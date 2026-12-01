@@ -149,6 +149,24 @@ test("expired intent or assignment leases cannot authorize provider dispatch", a
   }
 });
 
+test("a failed transactional authorization check fences provider dispatch", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("authorization-fence");
+  const coverageRows = makeCoverage(db, "authorization-fence-slot");
+  await ref.set(makeIntent({ status: "sending", claimToken: "authorization-claim",
+    sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" }));
+  await coverageRows[0].ref.set({ status: "sending", claimToken: "authorization-claim",
+    sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" });
+
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "authorization-claim", validateDispatch: async ({ transaction }) => {
+      assert.ok(transaction);
+      return false;
+    } }), false);
+  assert.equal((await ref.get()).data().providerDispatchClaimedAt, undefined);
+  assert.equal((await coverageRows[0].ref.get()).data().providerDispatchClaimedAt, undefined);
+});
+
 test("each claim authorizes one provider dispatch while safe retries keep stable idempotency", async () => {
   const db = createMemoryFirestore();
   const ref = db.collection("notificationIntents").doc("retryable-intent");

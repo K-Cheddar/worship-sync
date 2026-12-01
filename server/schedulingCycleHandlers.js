@@ -104,6 +104,9 @@ export const createSchedulingCycleHandlers = ({
       automaticPublishedScheduleNotificationsEnabled: false,
       automaticPublishedScheduleNotificationsActivatedAt: null,
       automaticPublishedScheduleNotificationsDisabledAt: null,
+      automaticAssignmentConfirmationFollowUpsEnabled: false,
+      automaticAssignmentConfirmationFollowUpsActivatedAt: null,
+      automaticAssignmentConfirmationFollowUpsDisabledAt: null,
       automaticDraftPreparationEnabled: false,
       automaticDraftPreparationActivatedAt: null,
       automaticDraftPreparationDisabledAt: null,
@@ -124,6 +127,8 @@ export const createSchedulingCycleHandlers = ({
       settings: null,
       automaticDraftPreparationMode: "inherit",
       automaticPublishedScheduleNotificationsMode: "inherit",
+      automaticAssignmentConfirmationFollowUpsMode: "inherit",
+      automaticAssignmentConfirmationFollowUpAfterDays: null,
       createdAt: null,
       updatedAt: null,
     } : null;
@@ -311,6 +316,9 @@ export const createSchedulingCycleHandlers = ({
           automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
           automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
           automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
+          automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
+          automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+          automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -351,6 +359,15 @@ export const createSchedulingCycleHandlers = ({
       if (publishedNotificationsMode !== undefined && !["inherit", "disabled"].includes(publishedNotificationsMode)) {
         throw httpError(400, "Choose inherited published schedule notifications or disable them for this team.");
       }
+      const confirmationFollowUpsMode = req.body?.automaticAssignmentConfirmationFollowUpsMode;
+      if (confirmationFollowUpsMode !== undefined && !["inherit", "customize", "disabled"].includes(confirmationFollowUpsMode)) {
+        throw httpError(400, "Choose inherited, customized, or disabled assignment confirmation follow-ups.");
+      }
+      const confirmationFollowUpAfterDays = req.body?.automaticAssignmentConfirmationFollowUpAfterDays;
+      if (confirmationFollowUpsMode === "customize" &&
+          (!Number.isInteger(Number(confirmationFollowUpAfterDays)) || Number(confirmationFollowUpAfterDays) < 1 || Number(confirmationFollowUpAfterDays) > 14)) {
+        throw httpError(400, "Team confirmation follow-up timing must be a whole number from 1 to 14 days.");
+      }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = overrideId(churchId, teamId);
       const saved = await saveRevisionedSettings({
@@ -359,7 +376,12 @@ export const createSchedulingCycleHandlers = ({
         churchId,
         teamId,
         expectedRevision,
-        buildNext: (current, revision, timestamp) => ({
+        buildNext: (current, revision, timestamp) => {
+          const nextConfirmationMode = confirmationFollowUpsMode || current?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
+          const previousConfirmationMode = current?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
+          const wasConfirmationEnabled = previousConfirmationMode !== "disabled";
+          const isConfirmationEnabled = nextConfirmationMode !== "disabled";
+          return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
           churchId,
@@ -369,12 +391,24 @@ export const createSchedulingCycleHandlers = ({
           settings,
           automaticDraftPreparationMode: draftPreparationMode || current?.automaticDraftPreparationMode || "inherit",
           automaticPublishedScheduleNotificationsMode: publishedNotificationsMode || current?.automaticPublishedScheduleNotificationsMode || "inherit",
+          automaticAssignmentConfirmationFollowUpsMode: nextConfirmationMode,
+          automaticAssignmentConfirmationFollowUpAfterDays: nextConfirmationMode === "customize"
+            ? Number(confirmationFollowUpAfterDays ?? current?.automaticAssignmentConfirmationFollowUpAfterDays ?? 3)
+            : null,
+          automaticAssignmentConfirmationFollowUpsActivatedAt: isConfirmationEnabled
+            ? (!wasConfirmationEnabled ? timestamp : current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null)
+            : current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+          automaticAssignmentConfirmationFollowUpsDisabledAt: isConfirmationEnabled
+            ? null : (wasConfirmationEnabled ? timestamp : current?.automaticAssignmentConfirmationFollowUpsDisabledAt || timestamp),
           revision,
           updatedAt: timestamp,
           audit: { updatedBy: actorUid(actor) },
-        }),
+        });
+        },
       });
-      await recordSettingsAudit({ actor, churchId, teamId, revision: saved.revision });
+      await recordSettingsAudit({ actor, churchId, teamId, revision: saved.revision,
+        details: { automaticAssignmentConfirmationFollowUpsMode: saved.automaticAssignmentConfirmationFollowUpsMode,
+          automaticAssignmentConfirmationFollowUpAfterDays: saved.automaticAssignmentConfirmationFollowUpAfterDays } });
       return res.json({ success: true, override: saved });
     } catch (error) {
       return sendError(res, error, "Could not save team scheduling settings.");
@@ -464,6 +498,9 @@ export const createSchedulingCycleHandlers = ({
           automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
           automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
           automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
+          automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
+          automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+          automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -539,6 +576,9 @@ export const createSchedulingCycleHandlers = ({
             automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
             automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
             automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
+            automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
+            automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+            automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
             automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
             automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
             automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -599,6 +639,9 @@ export const createSchedulingCycleHandlers = ({
           automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
           automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
           automaticPublishedScheduleNotificationsDisabledAt: current?.automaticPublishedScheduleNotificationsDisabledAt || null,
+            automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
+            automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+            automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
           automaticDraftPreparationEnabled: enabled,
           automaticDraftPreparationActivatedAt: enabled
             ? (current?.automaticDraftPreparationEnabled ? current.automaticDraftPreparationActivatedAt || timestamp : timestamp)
@@ -673,6 +716,9 @@ export const createSchedulingCycleHandlers = ({
                 : timestamp)
               : null,
             automaticPublishedScheduleNotificationsDisabledAt: enabled ? null : timestamp,
+            automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
+            automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
+            automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
             automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
             automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
             automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -702,6 +748,62 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, defaults: saved, availabilitySmsDeliveryEnabled: false });
     } catch (error) {
       return sendError(res, error, "Could not update published schedule notifications.");
+    }
+  };
+
+  const setAssignmentConfirmationFollowUps = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const actor = await requireAdminSession(req, churchId);
+      await readChurch(churchId);
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean") throw httpError(400, "Choose whether assignment confirmation follow-ups are enabled.");
+      if (enabled && req.body?.confirmed !== true) {
+        throw httpError(409, "Confirm that volunteers with unanswered assignments should receive follow-up email.");
+      }
+      const expectedRevision = revisionNumber(req.body?.revision);
+      const id = defaultsId(churchId);
+      const saved = await saveRevisionedSettings({
+        collection: COLLECTIONS.teamSchedulingAutomationSettings,
+        id,
+        churchId,
+        expectedRevision,
+        buildNext: (current, revision, timestamp) => {
+          if (enabled && current?.availabilityAutomationEnabled !== true) {
+            throw httpError(409, "Enable church scheduling automation before enabling assignment confirmation follow-ups.");
+          }
+          if (enabled && current?.availabilityEmailDeliveryEnabled !== true) {
+            throw httpError(409, "Enable automatic email delivery before enabling assignment confirmation follow-ups.");
+          }
+          return {
+            ...(current || {}),
+            settingsId: id,
+            churchId,
+            teamId: null,
+            scopeType: "church_defaults",
+            settings: normalizeSchedulingAutomationSettings(current?.settings || {}),
+            automaticAssignmentConfirmationFollowUpsEnabled: enabled,
+            automaticAssignmentConfirmationFollowUpsActivatedAt: enabled
+              ? (current?.automaticAssignmentConfirmationFollowUpsEnabled
+                ? current.automaticAssignmentConfirmationFollowUpsActivatedAt || timestamp
+                : timestamp)
+              : null,
+            automaticAssignmentConfirmationFollowUpsDisabledAt: enabled ? null : timestamp,
+            revision,
+            updatedAt: timestamp,
+            audit: { ...(current?.audit || {}), updatedBy: actorUid(actor) },
+          };
+        },
+      });
+      await recordSettingsAudit({ actor, churchId, revision: saved.revision,
+        type: enabled ? "assignment_confirmation_follow_ups_enabled" : "assignment_confirmation_follow_ups_disabled",
+        details: { automaticAssignmentConfirmationFollowUpsEnabled: enabled,
+          automaticAssignmentConfirmationFollowUpsActivatedAt: saved.automaticAssignmentConfirmationFollowUpsActivatedAt,
+          assignmentConfirmationFollowUpAfterDays: saved.settings.assignmentConfirmationFollowUpAfterDays } });
+      return res.json({ success: true, defaults: saved });
+    } catch (error) {
+      return sendError(res, error, "Could not update assignment confirmation follow-ups.");
     }
   };
 
@@ -1068,6 +1170,7 @@ export const createSchedulingCycleHandlers = ({
     setAvailabilityEmailDelivery,
     setAutomaticDraftPreparation,
     setAutomaticPublishedScheduleNotifications,
+    setAssignmentConfirmationFollowUps,
     authorizeSchedulingEmailCatchUp,
     authorizeSchedulingDraftPreparation,
     ensureSchedulingCycle,
