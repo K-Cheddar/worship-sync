@@ -101,6 +101,11 @@ jobs:
         run: npm run test:e2e:schedule-quick-member --prefix client
 
       - name: Build client for server browser integration
+        env:
+          # The fixture serves the API and built client from one HTTPS origin.
+          # Pin the API base so developer-specific .env.local files cannot
+          # redirect the browser bootstrap outside the fixture.
+          VITE_API_BASE_PATH: /
         run: npm run build:heroku --prefix client
 
       - name: Generate temporary TLS certificate for browser integration
