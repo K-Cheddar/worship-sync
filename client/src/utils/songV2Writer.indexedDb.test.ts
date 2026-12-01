@@ -387,7 +387,7 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
-  it("retries cleanup of an unchanged physical child after its manifest was removed", async () => {
+  it("retains an unchanged child after its manifest was removed from a live root", async () => {
     await createSongV2(db, source());
     const baseline = await loadSongV2Snapshot(db, "real-song");
     const desired = copy(baseline.hydrated);
@@ -410,9 +410,9 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     remove.mockClear();
 
     const retry = await saveSongV2FromBaseline(db, baseline.hydrated, desired);
-    expect(remove.mock.calls.map(([id]) => id)).toEqual([baseline.arrangements[0]._id]);
+    expect(remove).not.toHaveBeenCalled();
+    expect(await db.get(baseline.arrangements[0]._id)).toMatchObject({ _rev: baseline.arrangements[0]._rev });
     expect(retry.snapshot.arrangements).toEqual([]);
-    await expect(db.get(baseline.arrangements[0]._id)).rejects.toMatchObject({ status: 404 });
   });
 
   it("routes the normal repository save API through the baseline-aware writer", async () => {
@@ -614,7 +614,7 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     await expect(db.get(persisted._id)).rejects.toMatchObject({ status: 404 });
   });
 
-  it("persists failed cleanup and retries it through the bounded durable queue", async () => {
+  it("does not tombstone a removed child while the song root is still live", async () => {
     await createSongV2(db, source());
     const baseline = await loadSongV2Snapshot(db, "real-song");
     const removedDraft = {
@@ -622,27 +622,45 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
       arrangements: [{ ...baseline.hydrated.arrangements[0], slides: baseline.hydrated.arrangements[0].slides.slice(1) }],
     };
     const candidate = baseline.slides[0]._id;
-    const remove = db.remove.bind(db);
-    let failCleanup = true;
-    jest.spyOn(db, "remove").mockImplementation(async (id, rev) => {
-      if (id === candidate && failCleanup) throw new Error("temporary cleanup failure");
-      return remove(id, rev);
-    });
+    const remove = jest.spyOn(db, "remove");
     const onCleanupErrors = jest.fn();
     await expect(saveSong(db, removedDraft, baseline.hydrated, { onCleanupErrors })).resolves.toEqual(expect.objectContaining({
       docType: "song-v2-root",
     }));
-    expect(onCleanupErrors.mock.calls[0][0].map((error: { documentId: string }) => error.documentId)).toContain(candidate);
-    expect((await db.allDocs({ include_docs: true })).rows.some(row => (row.doc as any)?.docType === "song-v2-cleanup")).toBe(true);
-    failCleanup = false;
-
-    await reconcilePendingSongV2Cleanup(db, 20);
-    await expect(db.get(candidate)).rejects.toMatchObject({ status: 404 });
+    expect(onCleanupErrors).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalledWith(candidate, expect.anything());
+    expect(await db.get(candidate)).toMatchObject({ docType: "song-v2-slide", id: "s1" });
     expect((await db.allDocs({ include_docs: true })).rows.some(row => (row.doc as any)?.docType === "song-v2-cleanup")).toBe(false);
+    expect((await loadSongV2Snapshot(db, "real-song")).slides.map(slide => slide.id)).toEqual(["s2", "s3"]);
+  });
+
+  it("retires an old cleanup token without deleting an unreferenced child of a live song", async () => {
+    await createSongV2(db, source());
+    const baseline = await loadSongV2Snapshot(db, "real-song");
+    const desired = copy(baseline.hydrated);
+    desired.arrangements[0].slides.shift();
+    const target = baseline.slides[0];
+    const originalRemove = db.remove.bind(db);
+    const remove = jest.spyOn(db, "remove").mockImplementation(async (id, rev) => {
+      if (id === target._id) throw new Error("temporary cleanup failure");
+      return originalRemove(id, rev);
+    });
+    const failedCleanup = await saveSongV2(db, baseline, desired);
+    remove.mockRestore();
+    await persistSongV2CleanupErrors(db, "real-song", failedCleanup.cleanupErrors);
+
+    const maintenance = await reconcilePendingSongV2Cleanup(db, 20);
+
+    expect(maintenance.deleted).not.toContain(target._id);
+    expect(maintenance.retired).toContain(target._id);
+    expect(await db.get(target._id)).toMatchObject({ id: target.id, docType: "song-v2-slide" });
+    expect((await loadSongV2Snapshot(db, "real-song")).slides.map(slide => slide.id)).toEqual(["s2", "s3"]);
   });
 
   it("quarantines stale entries so a bounded queue can reach later cleanup work", async () => {
     await createSongV2(db, source());
+    const root = await db.get<any>("song-v2:root:real-song");
+    await db.put({ ...root, arrangementIds: [], deletedAt: new Date().toISOString() });
     const errors: { documentId: string; revision: string; cause: Error }[] = [];
     for (let index = 0; index < 21; index += 1) {
       const documentId = `song-v2:slide:real-song:a:orphan-${index}`;
@@ -670,7 +688,7 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     expect((await db.allDocs({ include_docs: true })).rows.filter(row => (row.doc as any)?.docType === "song-v2-cleanup-quarantine")).toHaveLength(21);
   });
 
-  it("prevents reconciliation from deleting an orphan adopted during its manifest check", async () => {
+  it("preserves unreferenced child documents while the song root remains live", async () => {
     await createSongV2(db, source());
     const baseline = await loadSongV2Snapshot(db, "real-song");
     const removedDraft = copy(baseline.hydrated);
@@ -689,20 +707,10 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     const afterRemoval = await loadSongV2Snapshot(db, "real-song");
     const republish = copy(afterRemoval.hydrated);
     republish.arrangements[0].slides.unshift(copy(baseline.hydrated.arrangements[0].slides[0]));
-    const originalGet = db.get.bind(db);
-    let adopted = false;
-    jest.spyOn(db, "get").mockImplementation((async (id: string) => {
-      if (id === candidate && !adopted) {
-        adopted = true;
-        const staleRevision = await originalGet(id);
-        await saveSongV2FromBaseline(db, afterRemoval.hydrated, republish);
-        return staleRevision;
-      }
-      return originalGet(id);
-    }) as any);
+    await saveSongV2FromBaseline(db, afterRemoval.hydrated, republish);
 
     await expect(reconcileSongV2Orphans(db, "real-song", [{ documentId: candidate, revision: failedRevision }])).resolves.toEqual({
-      deleted: [], skipped: [], cleanupErrors: [expect.objectContaining({ documentId: candidate })],
+      deleted: [], skipped: [candidate], cleanupErrors: [],
     });
     expect((await loadSongV2Snapshot(db, "real-song")).slides.map(doc => doc._id)).toContain(candidate);
   });

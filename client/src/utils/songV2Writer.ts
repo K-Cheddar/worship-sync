@@ -234,15 +234,15 @@ async function execute(
   return { ...state.progress, snapshot, song: snapshot.hydrated };
 }
 
-function buildSteps(plan: SongV2ChangePlan): WriteStep[] {
+function buildSteps(plan: SongV2ChangePlan, removeUnreferencedChildren = true): WriteStep[] {
   return [
     ...plan.slides.create.map(doc => putStep(doc)),
     ...plan.slides.update.map(({ current: before, next }) => putStep(next, before)),
     ...plan.arrangements.create.map(doc => putStep(doc)),
     ...plan.arrangements.update.map(({ current: before, next }) => putStep(next, before)),
     ...(plan.root ? [putStep(plan.root.next, plan.root.current)] : []),
-    ...plan.arrangements.delete.map(removeStep),
-    ...plan.slides.delete.map(removeStep),
+    ...(removeUnreferencedChildren ? plan.arrangements.delete.map(removeStep) : []),
+    ...(removeUnreferencedChildren ? plan.slides.delete.map(removeStep) : []),
   ];
 }
 
@@ -394,7 +394,14 @@ export async function saveSongV2FromBaseline(
   };
   return execute(
     db,
-    { documents: { ...current, arrangements: currentArrangementDocs, slides: currentSlideDocs }, steps: buildSteps(plan), progress: emptyProgress() },
+    {
+      documents: { ...current, arrangements: currentArrangementDocs, slides: currentSlideDocs },
+      // PouchDB replicates each document independently. A stale peer manifest
+      // can still win after this manifest stops referencing a child, so a
+      // child tombstone here could make that winning snapshot unreadable.
+      steps: buildSteps(plan, false),
+      progress: emptyProgress(),
+    },
     mutationGuard,
   );
 }
@@ -447,6 +454,12 @@ export async function reconcileSongV2Orphans(
   for (const candidate of candidates) {
     const item = typeof candidate === "string" ? { documentId: candidate } : candidate;
     uniqueCandidates.set(item.documentId, item);
+  }
+  // An active song can still have an offline manifest that references any
+  // unreferenced child. Preserve those documents until the whole song is
+  // deleted; the winning manifest alone cannot prove all replicas moved on.
+  if (!snapshot.root.deletedAt) {
+    return { deleted, skipped: [...uniqueCandidates.keys()], cleanupErrors };
   }
   for (const { documentId, revision } of uniqueCandidates.values()) {
     if (referenced.has(documentId)) { skipped.push(documentId); continue; }
@@ -733,6 +746,15 @@ export async function reconcileSongV2CleanupQueue(
     const queueDoc = row.doc;
     if (!queueDoc) continue;
     try {
+      if (root && !root.deletedAt && !referenced.has(queueDoc.documentId)) {
+        // A local winning manifest cannot prove that an offline replica no
+        // longer references this child. Retire the obsolete cleanup token but
+        // keep the document available to any manifest that later wins.
+        assertCleanupActive(signal);
+        await db.remove(queueDoc._id, queueDoc._rev!);
+        retired.push(queueDoc.documentId);
+        continue;
+      }
       if (referenced.has(queueDoc.documentId)) {
         assertCleanupActive(signal);
         await db.remove(queueDoc._id, queueDoc._rev!);

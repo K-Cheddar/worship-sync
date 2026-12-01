@@ -116,8 +116,8 @@ For song `song-1`, arrangements `a/b/c`, and slides `a1/a2/a3` in `a`:
 | Reorder a1/a2/a3 | PUT arrangement a only |
 | Add slide new to a | PUT `song-v2:slide:song-1:a:new`, then PUT arrangement a |
 | Add arrangement new with n1/n2 | PUT both new slides, PUT new arrangement, then PUT root |
-| Remove a2 | PUT arrangement a without a2, then REMOVE a2 |
-| Remove b | PUT root without b, then REMOVE b and its slides |
+| Remove a2 from a live song | PUT arrangement a without a2; retain a2 as an unreferenced document |
+| Remove b from a live song | PUT root without b; retain b and its slides as unreferenced documents |
 | Create v2 song | PUT all slides, then all arrangements, then root last |
 
 Stable IDs do not change on rename/reorder. Existing slides, arrangements,
@@ -132,12 +132,15 @@ manifest is not written. A successfully written child whose later manifest
 write fails is an orphan; the engine leaves it in place. Hydration follows
 manifest references and ignores it.
 
-Removals drop references before cleanup. The engine completes all required
-PUTs before any cleanup REMOVE. A failed manifest write prevents cleanup.
-For arrangement removal, root publication precedes arrangement cleanup,
-which precedes slide cleanup. Cleanup failures are returned separately in
-`cleanupErrors`; they do not undo or fail the logical removal. Even a cleanup
-409 is reported there, and never retried with a reloaded revision.
+Normal interactive edits drop references but retain the removed arrangement or
+slide documents while the song root remains live. PouchDB replicates documents
+independently; an offline peer can still win with a manifest that references a
+child another peer deleted. Keeping the child body makes that winning snapshot
+readable without merging branches or inspecting historical leaves. Hydration
+continues to follow only the winning manifest, so retained unreferenced
+documents are not visible in the current song. Active-song cleanup records are
+retired without deleting their child targets. Physical child cleanup remains
+part of the separate whole-song deletion path after the root tombstone.
 
 ### Conflicts, partial commits, and retries
 
@@ -184,7 +187,8 @@ physical revision and audit fields. Different content at that ID remains an
 `already-exists` conflict; the writer does not adopt or merge unknown content.
 
 The successful result contains `song`, `snapshot`, `written`, `created`,
-`deleted` (physical IDs), and `cleanupErrors`. The returned snapshot carries
+`deleted` (physical IDs, normally empty for live-song edits), and
+`cleanupErrors`. The returned snapshot carries
 the acknowledged revisions for subsequent editing. It is an operation-local
 snapshot, not a fresh read of concurrent changes to untouched documents.
 Reload before beginning a new draft when a fresh view is required.
@@ -193,10 +197,13 @@ Couch/Pouch provides **no multi-document transaction** here. An edit to three
 existing slides may commit the first and fail on the second, leaving a partial
 edit visible. Manifest ordering prevents intentionally publishing missing
 children, but does not provide whole-song atomicity, rollback, or a consistent
-cross-document read transaction. Hydration checks that every current manifest
-reference resolves to a valid child; it cannot prove that separately replicated
-documents were part of one atomic commit. Stable independent slide identities
-are preserved; no generations or versioned slide identities are introduced.
+cross-document read transaction. Independent structural edits may retain
+unreferenced child documents for as long as the song is live; this increases
+database storage and future replication volume. Hydration checks that every
+current manifest reference resolves to a valid child; it cannot prove that
+separately replicated documents were part of one atomic commit. Stable
+independent slide identities are preserved; no generations or versioned slide
+identities are introduced.
 
 The low-level explicit resume uses captured payloads and original revisions for
 pending steps, skipping acknowledged writes. Baseline-aware interactive retries

@@ -2,7 +2,7 @@
 
 ## Current contract
 
-This document reflects the Phase 6 policy authorized on November 30, 2026. It
+This document reflects the Phase 7 policy authorized on November 30, 2026. It
 replaces the older Song V2 saved-revision review and automatic merge behavior.
 
 - Audio attach/remove writes the audio pointer and audit fields while preserving
@@ -27,6 +27,13 @@ replaces the older Song V2 saved-revision review and automatic merge behavior.
 - The writer checks baseline-to-draft authored intent per document, preserves
   untouched documents, skips already-applied intentions, rejects incompatible
   same-document changes, and uses bounded retries for local 409 races.
+- While a Song V2 root is live, normal authored edits update arrangement and
+  slide references but retain removed child documents as unreferenced data.
+  An offline replica can still win with a manifest that references an old
+  child; retaining that child keeps the selected snapshot readable. Hydration
+  continues to follow only current winning references. Active-song cleanup
+  tokens are retired without deleting their child documents. Whole-song
+  deletion remains a separate operation.
 - Song V2 autosave recovery remains durable and owner-scoped. It checkpoints
   intent and baseline in IndexedDB before the first physical write, serializes
   writes for the same song across same-origin windows, retries after the
@@ -59,6 +66,28 @@ manifest writes atomic. Root-last ordering and the durable local recovery record
 remain necessary for interrupted authored saves; neither promises an atomic
 remote snapshot during arbitrary replication timing.
 
+### Confirmed Phase 7 persistence decision
+
+- **Problem:** A disposable two-replica test reproduced a winning arrangement
+  that still referenced a slide whose independently replicated winner was a
+  tombstone. The final hydrated song failed validation after both peers had
+  committed offline edits.
+- **Approved behavior:** Normal saves keep removed arrangement and slide
+  documents while the root remains live. The active winning root and
+  arrangement manifests continue to define visible content. No branch merge or
+  historical conflict inspection is added.
+- **Reason:** A local multi-document write order cannot make independent remote
+  revisions atomic, and the winning reference graph must remain resolvable
+  under native PouchDB winner selection.
+- **Tradeoff:** Unreferenced children increase stored document count and future
+  replication volume until whole-song deletion. Safe active-song collection
+  would require knowing that no offline replica can still publish an older
+  manifest.
+- **Authorization:** Current Phase 7 request, November 30, 2026, to correct a
+  reproduced structural data-integrity defect using the smallest approach
+  consistent with the existing storage contract and without a new generation
+  schema or branch reconciliation engine.
+
 ## Verification pointers
 
 - Legacy and Song V2 persistence: `client/src/utils/songPersistence.test.ts`,
@@ -74,5 +103,7 @@ remote snapshot during arbitrary replication timing.
   `client/src/store/store.test.ts`, and
   `client/src/components/SongSections/ViewSongSectionsDrawer.test.tsx`.
 
-The Phase 6 operation counts and untested replica/interruption scenarios are in
-[`phase-6-implementation-report.md`](../phase-6-implementation-report.md).
+The Phase 6 operation counts and earlier verification gaps are in
+[`phase-6-implementation-report.md`](../phase-6-implementation-report.md). The
+Phase 7 replication and recovery evidence is in
+[`phase-7-release-readiness-report.md`](../phase-7-release-readiness-report.md).
