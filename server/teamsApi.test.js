@@ -145,10 +145,10 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
 
   const preview = await callHandler(authHandlers.previewSchedulingCycle, {
     context: admin,
-    body: { teamId, periodId: "2026-12", draftDefaults: { ...settings, preparationDay: 20 } },
+    body: { teamId, periodId: "2099-12", draftDefaults: { ...settings, preparationDay: 20 } },
   });
   assert.equal(preview.statusCode, 200, JSON.stringify(preview.payload));
-  assert.equal(preview.payload.preview.cycle.deadlines.preparation.localDate, "2026-11-20");
+  assert.equal(preview.payload.preview.cycle.deadlines.preparation.localDate, "2099-11-20");
   assert.equal(await getDoc(COLLECTIONS.teamSchedulingCycles, preview.payload.preview.cycle.cycleId), null);
 
   const savedDefaults = await callHandler(authHandlers.saveChurchSchedulingDefaults, {
@@ -174,8 +174,8 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   assert.equal(staleDefaults.statusCode, 409);
 
   const [firstEnsure, duplicateEnsure] = await Promise.all([
-    callHandler(authHandlers.ensureSchedulingCycle, { context: admin, params: { teamId }, body: { periodId: "2026-12" } }),
-    callHandler(authHandlers.ensureSchedulingCycle, { context: admin, params: { teamId }, body: { periodId: "2026-12" } }),
+    callHandler(authHandlers.ensureSchedulingCycle, { context: admin, params: { teamId }, body: { periodId: "2099-12" } }),
+    callHandler(authHandlers.ensureSchedulingCycle, { context: admin, params: { teamId }, body: { periodId: "2099-12" } }),
   ]);
   assert.equal(firstEnsure.statusCode, 200, JSON.stringify(firstEnsure.payload));
   assert.equal(duplicateEnsure.statusCode, 200, JSON.stringify(duplicateEnsure.payload));
@@ -184,7 +184,7 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
     [firstEnsure.payload.actionsCreated, duplicateEnsure.payload.actionsCreated].sort(),
     [false, true],
   );
-  assert.equal(firstEnsure.payload.cycle.deadlines.preparation.localDate, "2026-11-24");
+  assert.equal(firstEnsure.payload.cycle.deadlines.preparation.localDate, "2099-11-24");
 
   const manager = await createHumanContext("scheduling_cycles_manager", {
     churchId: admin.churchId,
@@ -194,7 +194,7 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   });
   const deniedActivation = await callHandler(authHandlers.setAvailabilityAutomation, {
     context: manager,
-    body: { enabled: true, formCreationEnabled: true, revision: 1, teamId, periodId: "2026-12", confirmAlreadyStarted: true },
+    body: { enabled: true, formCreationEnabled: true, revision: 1, teamId, periodId: "2099-12", confirmAlreadyStarted: true },
   });
   assert.equal(deniedActivation.statusCode, 403);
   const refusedStartedCycleActivation = await callHandler(authHandlers.setAvailabilityAutomation, {
@@ -204,7 +204,7 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   assert.equal(refusedStartedCycleActivation.statusCode, 409);
   const activated = await callHandler(authHandlers.setAvailabilityAutomation, {
     context: admin,
-    body: { enabled: true, formCreationEnabled: true, revision: 1, teamId, periodId: "2026-12", confirmAlreadyStarted: false },
+    body: { enabled: true, formCreationEnabled: true, revision: 1, teamId, periodId: "2099-12", confirmAlreadyStarted: false },
   });
   assert.equal(activated.statusCode, 200, JSON.stringify(activated.payload));
   assert.equal(activated.payload.defaults.availabilityAutomationEnabled, true);
@@ -247,7 +247,7 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   assert.equal(custom.statusCode, 200, JSON.stringify(custom.payload));
   const teamSettings = await callHandler(authHandlers.getSchedulingAutomation, {
     context: manager,
-    query: { teamId, period: "2026-12" },
+    query: { teamId, period: "2099-12" },
   });
   assert.equal(teamSettings.payload.effective.source, "team");
   assert.equal(teamSettings.payload.effective.settings.preparationDay, 20);
@@ -301,7 +301,7 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   const nextCycle = await callHandler(authHandlers.ensureSchedulingCycle, {
     context: admin,
     params: { teamId },
-    body: { periodId: "2027-01" },
+    body: { periodId: "2100-01" },
   });
   assert.equal(nextCycle.statusCode, 200, JSON.stringify(nextCycle.payload));
   assert.equal(nextCycle.payload.cycle.effectiveConfiguration.preparationDay, 22);

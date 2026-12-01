@@ -1706,8 +1706,8 @@ test("shared intents cover every requested volunteer notification event", () => 
   assert.deepEqual(NOTIFICATION_INTENT_TYPES, [
     "availability_request", "availability_reminder", "assignment_notification",
     "assignment_confirmation", "schedule_change", "replacement_request",
-    "schedule_initial_notification",
-    "schedule_assignment_email_notification",
+    "schedule_initial_notification", "schedule_assignment_email_notification",
+    "assignment_confirmation_follow_up",
     "custom_message",
   ]);
   for (const intentType of NOTIFICATION_INTENT_TYPES) {

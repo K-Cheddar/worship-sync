@@ -7,6 +7,7 @@ import {
   claimScheduleAssignmentEmail,
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
+  isScheduleAssignmentCoverageAccepted,
   scheduleAssignmentCoverageRows,
   scheduleAssignmentEmailIdentity,
 } from "./scheduleAssignmentEmailDelivery.js";
@@ -207,6 +208,27 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       recipientEmail: recipient.email, memberId: action.recipientId, slots, hashValue,
       collections: COLLECTIONS, db, event: COVERAGE_EVENT, coverageRecipient: action.recipientId });
 
+  const messageSourceFingerprint = ({ church, team, member, email, slots }) => hashValue(JSON.stringify(stableValue({
+    churchName: clean(church?.name) || "WorshipSync",
+    serviceTimeZone: church?.serviceTimeZone || "",
+    teamName: clean(team?.name || ""),
+    firstName: clean(member?.firstName || "").split(/\s+/)[0],
+    recipientEmail: validEmail(normalizeEmail(email || "")),
+    assignments: slots.map((slot) => ({
+      occurrenceId: slot.occurrenceId,
+      cellKey: slot.cellKey,
+      serviceName: clean(slot.occurrence?.name) || "Service",
+      serviceDate: slot.occurrence?.serviceDate || "",
+      startsAt: slot.occurrence?.startsAt || "",
+      positionName: clean(slot.position?.name || slot.position?.label) || "Volunteer position",
+      positionLabel: clean(slot.position?.label || ""),
+      response: readAssignmentResponse(
+        slot.responseRecord,
+        slot.memberId,
+      ).response,
+    })),
+  })));
+
   const readAuthorization = async ({ db, action, claimToken, now }) => {
     const [savedAction, church, team, schedule, defaults, override, initialIntent] = await Promise.all([
       getDoc(COLLECTIONS.teamSchedulingActions, action.actionId),
@@ -294,18 +316,21 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     for (let index = 0; index < sourceRows.length; index += 1) {
       const source = sourceRows[index];
       const evidence = sourceSnapshots[index].exists ? sourceSnapshots[index].data() : null;
-      if (!evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
-          !evidence.providerMessageId || evidence.providerMessageId !== action.initialProviderMessageId ||
-          Date.parse(evidence.providerAcceptedAt || "") !== Date.parse(action.initialAcceptedAt || "") ||
-          !(Array.isArray(evidence.acceptedMembers) && evidence.acceptedMembers.includes(memberId))) continue;
+      const intentCoverage = Array.isArray(initialIntent.assignmentCoverage)
+        ? initialIntent.assignmentCoverage.some((row) => row?.id === source.id &&
+          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey)
+        : true;
+      if (!intentCoverage || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+          !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       if (readAssignmentCellHolderId(cell) !== memberId) continue;
-      if (readAssignmentResponse(schedule.responses?.[source.occurrenceId]?.[source.cellKey], memberId).response !== "pending") continue;
+      const responseRecord = schedule.responses?.[source.occurrenceId]?.[source.cellKey];
+      if (readAssignmentResponse(responseRecord, memberId).response !== "pending") continue;
       const occurrence = occurrenceById.get(source.occurrenceId);
       const startsAt = Date.parse(occurrence?.startsAt || "");
       if (!Number.isFinite(startsAt) || startsAt <= now().getTime()) continue;
       pending.push({ occurrenceId: source.occurrenceId, cellKey: source.cellKey, occurrence,
-        positionId: String(source.cellKey || "").split("::")[0] });
+        responseRecord, memberId, positionId: String(source.cellKey || "").split("::")[0] });
     }
     if (!pending.length) return { eligible: false, obsolete: true,
       reason: "No upcoming assignments remain unanswered." };
@@ -313,20 +338,31 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const positions = await Promise.all(positionIds.map((positionId) => getDoc(COLLECTIONS.teamPositions, positionId)));
     const positionById = new Map(positionIds.map((positionId, index) => [positionId, positions[index]])
       .filter(([, row]) => Boolean(row)));
-    const slots = pending.filter((slot) => {
+    const eligibleSlots = pending.filter((slot) => {
       const position = positionById.get(slot.positionId);
       return position && position.churchId === action.churchId && position.teamId === action.teamId && !position.archivedAt;
     }).map((slot) => ({ ...slot, position: positionById.get(slot.positionId) }));
-    if (!slots.length) return { eligible: false, obsolete: true,
+    if (!eligibleSlots.length) return { eligible: false, obsolete: true,
       reason: "No current assignment positions remain eligible." };
+    const priorFollowUpCoverage = followUpCoverageRows({ db, action, recipient: { email }, slots: eligibleSlots });
+    const priorFollowUpSnapshots = await Promise.all(priorFollowUpCoverage.map((row) => row.ref.get()));
+    const slots = eligibleSlots.filter((_slot, index) => !isScheduleAssignmentCoverageAccepted(
+      priorFollowUpSnapshots[index].exists ? priorFollowUpSnapshots[index].data() : null,
+      memberId,
+    ));
+    if (!slots.length) return { eligible: false, obsolete: true,
+      reason: "No unanswered assignments remain outside accepted follow-up coverage." };
+    const firstName = clean(member.firstName || "").split(/\s+/)[0];
     return { eligible: true, action: savedAction, church, team, schedule, defaults, override, member, email,
-      firstName: clean(member.firstName || "").split(/\s+/)[0], slots };
+      firstName, slots,
+      messageSourceFingerprint: messageSourceFingerprint({ church, team, member, email, slots }) };
   };
 
   // Re-read every authorization boundary in the dispatch transaction. The
   // preflight above prepares a useful message, while this transaction closes
   // the gap between that read and the irreversible provider call.
-  const validateDispatch = async ({ transaction, action, recipientEmail, expectedSlotKeys, now }) => {
+  const validateDispatch = async ({ db, transaction, action, recipientEmail, expectedSlotKeys,
+    expectedMessageSourceFingerprint, now }) => {
     const sourceRows = Array.isArray(action.initialAssignmentCoverage) ? action.initialAssignmentCoverage : [];
     if (!sourceRows.length || sourceRows.length > MAX_FOLLOW_UP_SLOTS) return false;
     const memberId = action.recipientId;
@@ -343,6 +379,9 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       memberRef,
       ...sourceRows.map(({ id }) => db.collection(COLLECTIONS.notificationDeliveries).doc(id)),
     ];
+    const followUpRows = followUpCoverageRows({ db, action, recipient: { email: recipientEmail },
+      slots: sourceRows.map(({ occurrenceId, cellKey }) => ({ occurrenceId, cellKey })) });
+    refs.push(...followUpRows.map((row) => row.ref));
     const sourcePositionIds = [...new Set(sourceRows.map(({ cellKey }) => String(cellKey || "").split("::")[0]).filter(Boolean))];
     refs.push(...sourcePositionIds.map((id) => db.collection(COLLECTIONS.teamPositions).doc(id)));
     const savedMember = (await transaction.get(memberRef));
@@ -366,6 +405,8 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const override = read(COLLECTIONS.teamSchedulingAutomationSettings,
       schedulingSettingsIdFor({ churchId: action.churchId, teamId: action.teamId }));
     const initialIntent = read(COLLECTIONS.notificationIntents, action.initialIntentId);
+    const followUpCoverageBySlot = new Map(followUpRows.map((row) =>
+      [`${row.occurrenceId}#${row.cellKey}`, read(COLLECTIONS.notificationDeliveries, row.id)]));
     const teamMode = override?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
     const teamBoundary = override?.automaticAssignmentConfirmationFollowUpsActivatedAt ||
       defaults?.automaticAssignmentConfirmationFollowUpsActivatedAt || "";
@@ -408,10 +449,12 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const currentSlots = [];
     for (const source of sourceRows) {
       const evidence = read(COLLECTIONS.notificationDeliveries, source.id);
-      if (!evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
-          evidence.providerMessageId !== action.initialProviderMessageId ||
-          Date.parse(evidence.providerAcceptedAt || "") !== Date.parse(action.initialAcceptedAt || "") ||
-          !Array.isArray(evidence.acceptedMembers) || !evidence.acceptedMembers.includes(memberId)) continue;
+      const intentCoverage = Array.isArray(initialIntent?.assignmentCoverage)
+        ? initialIntent.assignmentCoverage.some((row) => row?.id === source.id &&
+          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey)
+        : true;
+      if (!intentCoverage || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+          !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       const occurrence = occurrenceById.get(source.occurrenceId);
       if (readAssignmentCellHolderId(cell) !== memberId ||
@@ -420,9 +463,17 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       const positionId = String(source.cellKey || "").split("::")[0];
       const position = read(COLLECTIONS.teamPositions, positionId);
       if (!position || position.churchId !== action.churchId || position.teamId !== action.teamId || position.archivedAt) continue;
-      currentSlots.push(`${source.occurrenceId}#${source.cellKey}`);
+      const followUpCoverage = followUpCoverageBySlot.get(`${source.occurrenceId}#${source.cellKey}`);
+      if (isScheduleAssignmentCoverageAccepted(followUpCoverage, memberId)) continue;
+      currentSlots.push({ occurrenceId: source.occurrenceId, cellKey: source.cellKey,
+        occurrence, position, responseRecord: schedule.responses?.[source.occurrenceId]?.[source.cellKey], memberId });
     }
-    return JSON.stringify(currentSlots.sort()) === JSON.stringify([...expectedSlotKeys].sort());
+    const currentSlotKeys = currentSlots.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort();
+    const savedSlotKeys = [...expectedSlotKeys].sort();
+    const currentMessageSourceFingerprint = messageSourceFingerprint({ church, team, member,
+      email: recipientEmail, slots: currentSlots });
+    return JSON.stringify(currentSlotKeys) === JSON.stringify(savedSlotKeys) &&
+      currentMessageSourceFingerprint === expectedMessageSourceFingerprint;
   };
 
   const buildMessage = async ({ context, slots, now, intent }) => {
@@ -596,7 +647,7 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const slots = current.slots.map(({ occurrenceId, cellKey }) => ({ occurrenceId, cellKey }));
     const identity = operationIdentity({ action, recipient: { email: current.email }, slots });
     if (priorIntent && current.action.followUpIntentId !== identity.intentId) {
-      if (priorIntent.providerDispatchClaimedAt || Number(priorIntent.attemptCount || 0) > 0) {
+      if (priorIntent.providerDispatchClaimedAt) {
         const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(current.action.followUpIntentId);
         await db.runTransaction(async (transaction) => {
           const [actionSnapshot, intentSnapshot] = await Promise.all([transaction.get(actionRef), transaction.get(intentRef)]);
@@ -626,42 +677,58 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       reason: intentRow.reviewReason || "The provider outcome needs review.", uncertainCount: 1 };
     if (intentRow.status === "sent") return { completed: true, acceptedCount: 1, acceptedAssignmentCount: intentRow.assignmentCoverage?.length || 0 };
 
-    const rendered = await buildMessage({ context: { action, church: current.church, team: current.team },
-      slots: current.slots, now, intent: intentRow });
-    if (!rendered) {
-      return { reviewRequired: true, reason: "The response link could not be prepared safely.", uncertainCount: 1 };
-    }
-    const fingerprint = hashValue(JSON.stringify([rendered.subject, rendered.text, rendered.html]));
-    if (intentRow.messageFingerprint && intentRow.messageFingerprint !== fingerprint) {
-      if (intentRow.providerDispatchClaimedAt || Number(intentRow.attemptCount || 0) > 0) {
-        return { reviewRequired: true, reason: "The follow-up email changed after a provider attempt.", uncertainCount: 1 };
+    const renderFor = (authorization, slots) => buildMessage({
+      context: { action, church: authorization.church, team: authorization.team,
+        firstName: authorization.firstName },
+      slots, now, intent: intentRow,
+    });
+    const persistFingerprint = async ({ fingerprint, slots, sendClaimToken = null }) => db.runTransaction(async (transaction) => {
+      const [actionSnapshot, savedIntent] = await Promise.all([transaction.get(actionRef), transaction.get(prepared.ref)]);
+      const saved = savedIntent.exists ? savedIntent.data() : null;
+      if (!actionSnapshot.exists || actionSnapshot.data().state !== "claimed" || actionSnapshot.data().claimToken !== claimToken ||
+          !saved || saved.providerDispatchClaimedAt ||
+          (sendClaimToken
+            ? saved.status !== "sending" || saved.claimToken !== sendClaimToken
+            : saved.status !== "ready")) return false;
+      transaction.set(prepared.ref, {
+        messageFingerprint: fingerprint,
+        assignmentSnapshotHash: hashValue(JSON.stringify(stableValue(slots.map((slot) => [
+          slot.occurrenceId, slot.cellKey, slot.occurrence.name || "", slot.occurrence.startsAt || "",
+          slot.position.name || slot.position.label || "",
+        ])))),
+        assignedSlotSnapshotHash: hashValue(JSON.stringify(stableValue(slots.map((slot) => [
+          slot.occurrenceId, slot.cellKey,
+        ])))),
+        updatedAt: stamp(now),
+      }, { merge: true });
+      return true;
+    });
+    const fingerprintFor = async (authorization, slots, sendClaimToken = null) => {
+      const renderedMessage = await renderFor(authorization, slots);
+      if (!renderedMessage) return { unsafe: true };
+      const fingerprint = hashValue(JSON.stringify([renderedMessage.subject, renderedMessage.text, renderedMessage.html]));
+      if (intentRow.messageFingerprint && intentRow.messageFingerprint !== fingerprint && intentRow.providerDispatchClaimedAt) {
+        return { attemptedPayloadChanged: true };
       }
-      const refreshed = await db.runTransaction(async (transaction) => {
-        const [actionSnapshot, savedIntent] = await Promise.all([transaction.get(actionRef), transaction.get(prepared.ref)]);
-        if (!actionSnapshot.exists || actionSnapshot.data().state !== "claimed" || actionSnapshot.data().claimToken !== claimToken ||
-            !savedIntent.exists || savedIntent.data().status !== "ready" || savedIntent.data().providerDispatchClaimedAt ||
-            Number(savedIntent.data().attemptCount || 0) > 0) return false;
-        transaction.set(prepared.ref, { messageFingerprint: fingerprint,
-          assignmentSnapshotHash: prepared.assignmentSnapshotHash,
-          assignedSlotSnapshotHash: prepared.assignedSlotSnapshotHash,
-          updatedAt: stamp(now) }, { merge: true });
-        return true;
-      });
-      if (!refreshed) return { blocked: true, reason: "The follow-up changed while it was being refreshed." };
-      intentRow.messageFingerprint = fingerprint;
+      if (!intentRow.messageFingerprint || intentRow.messageFingerprint !== fingerprint) {
+        const saved = await persistFingerprint({ fingerprint, slots, sendClaimToken });
+        if (!saved) return { changed: true };
+        intentRow.messageFingerprint = fingerprint;
+      }
+      return { rendered: renderedMessage, fingerprint };
+    };
+
+    if (mode !== "live") {
+      const preparedMessage = await fingerprintFor(current, current.slots);
+      if (preparedMessage.unsafe) return { reviewRequired: true,
+        reason: "The response link could not be prepared safely.", uncertainCount: 1 };
+      if (preparedMessage.attemptedPayloadChanged) return { reviewRequired: true,
+        reason: "The follow-up email changed after a provider attempt.", uncertainCount: 1 };
+      if (preparedMessage.changed) return { blocked: true, reason: "The follow-up changed while it was being refreshed." };
+      return { preparedOnly: true, recipientCount: 1,
+        assignmentCount: current.slots.length, unansweredRecipientCount: 1,
+        unansweredAssignmentCount: current.slots.length, lifecycle: "assignment_confirmation_follow_up_prepared" };
     }
-    if (!intentRow.messageFingerprint) {
-      await db.runTransaction(async (transaction) => {
-        const [actionSnapshot, savedIntent] = await Promise.all([transaction.get(actionRef), transaction.get(prepared.ref)]);
-        if (!actionSnapshot.exists || actionSnapshot.data().state !== "claimed" || actionSnapshot.data().claimToken !== claimToken ||
-            !savedIntent.exists || savedIntent.data().status !== "ready") return;
-        transaction.set(prepared.ref, { messageFingerprint: fingerprint, updatedAt: stamp(now) }, { merge: true });
-      });
-      intentRow.messageFingerprint = fingerprint;
-    }
-    if (mode !== "live") return { preparedOnly: true, recipientCount: 1,
-      assignmentCount: current.slots.length, unansweredRecipientCount: 1,
-      unansweredAssignmentCount: current.slots.length, lifecycle: "assignment_confirmation_follow_up_prepared" };
     const providerReady = automaticEmailDeliveryEnabled &&
       (typeof emailDeliveryConfigured === "function" ? emailDeliveryConfigured() : emailDeliveryConfigured) &&
       typeof sendEmail === "function";
@@ -680,9 +747,19 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       reviewRequired: claimed.terminal === "review", reason: `Follow-up delivery is ${claimed.terminal}.`,
       retryAt: claimed.nextAttemptAt };
 
+    if (claimed.toSendRows.length !== current.slots.length) {
+      await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
+        claimToken: claimTokenForSend, actionRef, actionClaimToken: claimToken, now,
+        status: "ready", failureClassification: "shared_coverage_changed_before_dispatch",
+        reviewReason: null, nextAttemptAt: null, timestamp: () => stamp(now) });
+      return { retryAt: new Date(now().getTime() + 1000).toISOString(), recipientCount: 1,
+        assignmentCount: current.slots.length,
+        reason: "Accepted assignment coverage changed while preparing the follow-up. Rechecking before dispatch." };
+    }
+
     const latest = await readAuthorization({ db, action, claimToken, now });
     const latestSlotKeys = latest.eligible ? latest.slots.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort() : [];
-    const expectedSlotKeys = current.slots.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort();
+    const expectedSlotKeys = claimed.toSendRows.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort();
     if (!latest.eligible || latest.email !== current.email || JSON.stringify(latestSlotKeys) !== JSON.stringify(expectedSlotKeys)) {
       await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
         claimToken: claimTokenForSend, actionRef, actionClaimToken: claimToken, now,
@@ -693,11 +770,31 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       return latest.claimLost ? { blocked: true, reason: latest.reason } : { skipped: true,
         suppressedAssignmentCount: current.slots.length, recipientCount: 1, assignmentCount: current.slots.length };
     }
+    const latestSlotsByKey = new Map(latest.slots.map((slot) => [`${slot.occurrenceId}#${slot.cellKey}`, slot]));
+    const dispatchSlots = claimed.toSendRows.map(({ occurrenceId, cellKey }) =>
+      latestSlotsByKey.get(`${occurrenceId}#${cellKey}`));
+    const dispatchMessage = await fingerprintFor(latest, dispatchSlots, claimTokenForSend);
+    if (dispatchMessage.unsafe || dispatchMessage.attemptedPayloadChanged || dispatchMessage.changed) {
+      await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
+        claimToken: claimTokenForSend, actionRef, actionClaimToken: claimToken, now,
+        status: dispatchMessage.attemptedPayloadChanged ? "review_required" : "ready",
+        failureClassification: dispatchMessage.attemptedPayloadChanged ? "payload_changed_after_provider_attempt" :
+          "message_refresh_failed_before_dispatch",
+        reviewReason: dispatchMessage.attemptedPayloadChanged
+          ? "The follow-up email changed after a provider attempt. Review before sending again."
+          : "The follow-up message could not be refreshed before provider dispatch.",
+        nextAttemptAt: null, timestamp: () => stamp(now) });
+      return dispatchMessage.attemptedPayloadChanged
+        ? { reviewRequired: true, reason: "The follow-up email changed after a provider attempt.", uncertainCount: 1 }
+        : { blocked: true, retryAt: new Date(now().getTime() + 1000).toISOString(),
+          reason: "The follow-up message could not be refreshed before dispatch." };
+    }
     const dispatchConfirmed = await confirmScheduleAssignmentEmailDispatch({ db, ref: prepared.ref,
       coverageRows: claimed.toSendRows, actionRef, actionClaimToken: claimToken,
       claimToken: claimTokenForSend, now,
-      validateDispatch: ({ transaction }) => validateDispatch({ transaction, action,
-        recipientEmail: latest.email, expectedSlotKeys: latestSlotKeys, now }) });
+      validateDispatch: ({ transaction }) => validateDispatch({ db, transaction, action,
+        recipientEmail: latest.email, expectedSlotKeys,
+        expectedMessageSourceFingerprint: latest.messageSourceFingerprint, now }) });
     if (!dispatchConfirmed) {
       await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
         claimToken: claimTokenForSend, actionRef, actionClaimToken: claimToken, now,
@@ -708,8 +805,9 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
         recipientCount: 1, assignmentCount: current.slots.length };
     }
     try {
-      const response = await sendEmail({ to: latest.email, subject: rendered.subject, textBody: rendered.text,
-        htmlBody: rendered.html, tags: { type: PURPOSE, source: "scheduling_automation" },
+      const response = await sendEmail({ to: latest.email, subject: dispatchMessage.rendered.subject,
+        textBody: dispatchMessage.rendered.text, htmlBody: dispatchMessage.rendered.html,
+        tags: { type: PURPOSE, source: "scheduling_automation" },
         idempotencyKey: identity.providerIdempotencyKey, requireProviderAcceptance: true, timeoutMs: 25_000 });
       const providerMessageId = String(response?.id || "").trim();
       if (!providerMessageId) {

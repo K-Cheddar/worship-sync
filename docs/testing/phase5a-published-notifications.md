@@ -25,8 +25,11 @@ $env:CI = '1'
 $env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 Remove-Item Env:DEBUG -ErrorAction SilentlyContinue
+java -version
 firebase.cmd emulators:exec --only firestore --project demo-worshipsync "node --import tsx --test --test-concurrency=1 server/schedulingAvailabilityEmailIntegration.firestore.test.js server/schedulingAutomationProcessor.firestore.test.js server/schedulingCycles.firestore.test.js server/notificationBatches.firestore.test.js"
 ```
+
+The Android Studio JBR path above was verified during Phase 5B and is also used by the Phase 5B matrix. If `java -version` fails, check that `C:\Program Files\Android\Android Studio\jbr\bin\java.exe` exists before changing the emulator setup or installing another runtime.
 
 The full server command used the same environment:
 

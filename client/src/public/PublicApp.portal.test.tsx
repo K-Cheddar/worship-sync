@@ -4,6 +4,21 @@ import PublicApp from "./PublicApp";
 import { clearVolunteerIngress, scrubVolunteerIngress } from "./volunteerIngress";
 import type { VolunteerAvailabilityRequest } from "../pages/myScheduleOperations";
 
+jest.mock("../firebase/apps", () => ({
+  getHumanAuth: jest.fn(() => ({ currentUser: null })),
+  getSharedDataAuth: jest.fn(() => ({ currentUser: null })),
+  getSharedDataDatabase: jest.fn(() => ({})),
+}));
+
+jest.mock("firebase/auth", () => ({
+  ...jest.requireActual("firebase/auth"),
+  onAuthStateChanged: jest.fn((_auth: unknown, callback: (user: null) => void) => {
+    Promise.resolve().then(() => callback(null));
+    return jest.fn();
+  }),
+  signOut: jest.fn(async () => undefined),
+}));
+
 const slot = { memberId: "member", name: "Alex Volunteer", isMe: true, scheduleId: "schedule", teamId: "team", teamName: "Media",
   positionId: "camera", positionName: "Camera", columnKey: "camera::0", isPrimary: true, response: "pending" };
 const assignment = { occurrenceId: "service@2099-11-01", serviceIds: ["service"], name: "Sunday Gathering", date: "2099-11-01",
@@ -15,11 +30,32 @@ let accepted: boolean;
 let recovered: boolean;
 let assignmentResponse: "pending" | "accepted" | "declined";
 let availabilityRequest: VolunteerAvailabilityRequest | null;
+let assignmentResponseSlots: Array<{
+  occurrenceId: string;
+  cellKey: string;
+  serviceName: string;
+  startsAt: string;
+  positionName: string;
+  response: "pending" | "accepted" | "declined";
+}>;
 beforeEach(() => {
   clearVolunteerIngress(); accepted = false; recovered = false; assignmentResponse = "pending"; availabilityRequest = null;
+  assignmentResponseSlots = [
+    { occurrenceId: "service-a", cellKey: "camera::0", serviceName: "Sunday Gathering",
+      startsAt: "2099-09-06T15:00:00.000Z", positionName: "Camera", response: "pending" },
+    { occurrenceId: "service-b", cellKey: "audio::0", serviceName: "Evening Gathering",
+      startsAt: "2099-09-13T15:00:00.000Z", positionName: "Audio", response: "pending" },
+    { occurrenceId: "service-c", cellKey: "lighting::0", serviceName: "Youth Gathering",
+      startsAt: "2099-09-20T15:00:00.000Z", positionName: "Lighting", response: "pending" },
+    { occurrenceId: "service-d", cellKey: "sound::0", serviceName: "Prayer Gathering",
+      startsAt: "2099-09-27T15:00:00.000Z", positionName: "Sound", response: "pending" },
+  ];
   window.history.replaceState({}, "", "/s");
   fetchMock = jest.fn(async (path: string, options: RequestInit = {}) => {
     let result: unknown = { success: true };
+    let status = 200;
+    let ok = true;
+    const pathString = String(path);
     if (path.endsWith("/session")) result = { success: true, csrfToken: "csrf", churchId: "church", memberId: "member", expiresAt: 9e12 };
     if (path.endsWith("/schedule")) result = { success: true, churchName: "Grace Chapel", serviceTimeZone: "America/New_York",
       member: { memberId: "member", firstName: "Alex", lastName: "Volunteer", updatedAt: "stamp", blockoutDates: [] },
@@ -75,7 +111,37 @@ beforeEach(() => {
     if (path.endsWith("/accept-unanswered")) { accepted = true; result = { success: true, newlyAccepted: 1, alreadyAccepted: 0, alreadyDeclined: 0, skipped: 0, failedScheduleCount: 0, schedules: [], authorizationChanged: false, hasMore: false, nextCursor: null }; }
     if (path.endsWith("/recovery/start")) result = { success: true, challengeId: "challenge" };
     if (path.endsWith("/recovery/verify")) recovered = true;
-    return { ok: true, status: 200, json: async () => result };
+    if (pathString.includes("/api/team-schedule-response?") && options.method !== "POST") {
+      const token = new URL(pathString, "http://localhost").searchParams.get("token");
+      if (token === "expired-token" || token === "invalid-token") {
+        status = token === "expired-token" ? 410 : 404;
+        ok = false;
+        result = { errorMessage: token === "expired-token"
+          ? "This link has expired. Ask your team lead."
+          : "This link is invalid. Ask your team lead to resend it." };
+      } else {
+        result = { success: true, churchName: "Grace Chapel", serviceTimeZone: "America/New_York",
+          firstName: "Alex", assignments: assignmentResponseSlots };
+      }
+    }
+    if (pathString.endsWith("/api/team-schedule-response") && options.method === "POST") {
+      const body = JSON.parse(String(options.body || "{}")) as {
+        response: "accepted" | "declined";
+        occurrenceId?: string;
+        cellKey?: string;
+      };
+      let applied = 0;
+      assignmentResponseSlots = assignmentResponseSlots.map((slot) => {
+        const isTarget = body.occurrenceId
+          ? slot.occurrenceId === body.occurrenceId && slot.cellKey === body.cellKey
+          : slot.response === "pending";
+        if (!isTarget) return slot;
+        applied += 1;
+        return { ...slot, response: body.response };
+      });
+      result = { success: true, response: body.response, applied, assignments: assignmentResponseSlots };
+    }
+    return { ok, status, json: async () => result };
   });
   global.fetch = fetchMock;
 });
@@ -127,6 +193,50 @@ it("opens a direct accountless availability link without loading the schedule ov
     .toEqual(["personal-recipient"]);
   expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/schedule"))).toBe(false);
   expect(screen.queryByRole("region", { name: "Scheduling preferences" })).not.toBeInTheDocument();
+});
+
+it("opens the signed schedule-response route in the production public shell and persists individual and bulk answers", async () => {
+  const user = userEvent.setup();
+  const token = "controlled-signed-response-token";
+  window.history.replaceState({}, "", `/schedule-response/${token}`);
+  const view = render(<PublicApp />);
+
+  expect(await screen.findByRole("heading", { name: "Can you serve at these services?" })).toBeInTheDocument();
+  expect(screen.getByText(/Hi Alex,/)).toBeInTheDocument();
+  expect(screen.getByText(/Grace Chapel has you on the schedule/)).toBeInTheDocument();
+  expect(screen.getByText("Sunday Gathering")).toBeInTheDocument();
+  expect(screen.getByText("Camera")).toBeInTheDocument();
+  expect(screen.queryByText(/Blair|PRIVATE-|Admin tools/i)).not.toBeInTheDocument();
+  expect(fetchMock.mock.calls.some(([path]) => String(path).includes(encodeURIComponent(token)))).toBe(true);
+
+  await user.click(screen.getByRole("button", { name: "Accept Sunday Gathering" }));
+  await screen.findAllByText("You said: Accepted");
+  await user.click(screen.getByRole("button", { name: "Decline Evening Gathering" }));
+  expect(await screen.findByText("You said: Declined")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Accept all" }));
+  await waitFor(() => expect(screen.getAllByText("You said: Accepted")).toHaveLength(3));
+  expect(screen.getAllByText("You said: Declined")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Email me an invite" })).toBeInTheDocument();
+
+  view.unmount();
+  render(<PublicApp />);
+  await screen.findAllByText("You said: Accepted");
+  expect(screen.getAllByText("You said: Accepted")).toHaveLength(3);
+  expect(screen.getAllByText("You said: Declined")).toHaveLength(1);
+  expect(screen.queryByText(/Blair|PRIVATE-|Admin tools/i)).not.toBeInTheDocument();
+});
+
+it.each([
+  ["invalid-token", "This link is invalid. Ask your team lead to resend it."],
+  ["expired-token", "This link has expired. Ask your team lead."],
+])("shows the scoped error for a %s", async (token, message) => {
+  window.history.replaceState({}, "", `/schedule-response/${token}`);
+  render(<PublicApp />);
+
+  expect(await screen.findByRole("heading", { name: "This link cannot be opened" })).toBeInTheDocument();
+  expect(screen.getByText(message)).toBeInTheDocument();
+  expect(screen.queryByText("Sunday Gathering")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Blair|PRIVATE-|Admin tools/i)).not.toBeInTheDocument();
 });
 
 it("submits a confirmed checkbox response through the accountless availability API", async () => {

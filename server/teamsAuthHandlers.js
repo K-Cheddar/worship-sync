@@ -21371,20 +21371,21 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           form,
         );
-        if (
-          form.purpose === "team_availability" &&
-          !assertMemberWithinIntakeFormScope({
+        if (form.purpose === "team_availability") {
+          const member = await getDoc(
+            COLLECTIONS.teamRosterMembers,
+            recipient.memberId,
+          );
+          if (!member || member.churchId !== req.params.churchId || member.archivedAt) {
+            throw httpError(404, "Individual request not found.");
+          }
+          const { teams, positions } = await getTeamAvailabilityScopeRecords({
             form,
-            member: { memberId: recipient.memberId },
-            positions: [],
-            teams: await listTeamCollectionForChurch(
-              COLLECTIONS.teams,
-              "teamId",
-              req.params.churchId,
-            ),
-          })
-        ) {
-          throw httpError(404, "Individual request not found.");
+            members: [member],
+          });
+          if (!assertMemberWithinIntakeFormScope({ form, member, positions, teams })) {
+            throw httpError(404, "Individual request not found.");
+          }
         }
         const revokedAt = nowIso();
         await setDoc(

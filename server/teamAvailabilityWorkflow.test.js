@@ -303,7 +303,6 @@ test("selected-Team availability creation, read, SMS, and response application s
     firstName: "Outside",
     lastName: "Member",
     positionIds: [],
-    teamMemberships: { [worship.teamId]: { teamId: worship.teamId } },
   }, { merge: false });
   assert.equal((await callHandler(authHandlers.createTeamIntakeRecipients, {
     context: worshipManager,
@@ -347,6 +346,7 @@ test("selected-Team availability creation, read, SMS, and response application s
   assert.equal(detailsOnlyUpdate.payload.form.name, "Updated availability name");
   assert.equal(detailsOnlyUpdate.payload.form.responseDeadline, dateFromToday(10));
   assert.equal(detailsOnlyUpdate.payload.form.hasIssuedRecipientRequests, true);
+  await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: false }, { merge: true });
 
   const reorderForm = await callHandler(authHandlers.createTeamIntakeForm, {
     context: owner,
@@ -394,6 +394,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     body: makeAvailabilityForm([worship.teamId]),
   });
   assert.equal(revokedRequestStillLocks.statusCode, 409);
+  await setDoc(COLLECTIONS.teamIntakeForms, reorderFormId, { active: false }, { merge: true });
 
   const generalFormPayload = {
     ...makeAvailabilityForm([worship.teamId], "General intake scope"),
@@ -458,6 +459,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     params: { teamId: av.teamId },
     body: { name: "AV", memberIds: [avMemberId] },
   })).statusCode, 200);
+  await setDoc(COLLECTIONS.teamRosterMembers, worshipMemberId, { teamMemberships: {} }, { merge: true });
   const multiTeamMemberBefore = await getDoc(COLLECTIONS.teamRosterMembers, worshipMemberId);
   const outsideAllTeamsPreview = createRes();
   await authHandlers.getTeamIntakePreview(createReq({
@@ -482,6 +484,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     params: { teamId: worship.teamId },
     body: { name: "Worship", memberIds: [worshipMemberId] },
   })).statusCode, 200);
+  await setDoc(COLLECTIONS.teamIntakeForms, multiTeamFormId, { active: false }, { merge: true });
 
   const avForm = await callHandler(authHandlers.createTeamIntakeForm, {
     context: owner,
@@ -530,6 +533,7 @@ test("selected-Team availability creation, read, SMS, and response application s
   assert.equal(JSON.stringify(scopedRead.payload).includes("another Team's note"), false);
   assert.equal(JSON.stringify(scopedRead.payload).includes(recipientToken), false);
 
+  await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: true }, { merge: true });
   const provider = createFakeSmsProvider();
   setSmsProviderForServerTests(provider);
   try {
@@ -572,6 +576,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     const duplicate = await dispatch(prepared.payload.batch);
     assert.equal(duplicate.statusCode, 409);
     assert.equal(provider.calls.length, 1);
+    await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: false }, { merge: true });
 
     const scopeForm = await callHandler(authHandlers.createTeamIntakeForm, {
       context: worshipManager,
@@ -603,6 +608,7 @@ test("selected-Team availability creation, read, SMS, and response application s
       params: { teamId: worship.teamId },
       body: { name: "Worship", memberIds: [worshipMemberId] },
     })).statusCode, 200);
+    await setDoc(COLLECTIONS.teamIntakeForms, scopeForm.payload.form.formId, { active: false }, { merge: true });
 
     const permissionForm = await callHandler(authHandlers.createTeamIntakeForm, {
       context: worshipManager,
@@ -622,6 +628,8 @@ test("selected-Team availability creation, read, SMS, and response application s
     }, { merge: true });
     assert.equal((await dispatch(stalePermissionBatch.payload.batch)).statusCode, 403);
     assert.equal(provider.calls.length, 1);
+    await setDoc(COLLECTIONS.teamIntakeForms, permissionForm.payload.form.formId, { active: false }, { merge: true });
+    await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: true }, { merge: true });
   } finally {
     setSmsProviderForServerTests(null);
   }

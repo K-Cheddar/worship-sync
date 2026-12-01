@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { assignmentConfirmationFollowUpDueAt, buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 import { DEFAULT_SCHEDULING_AUTOMATION_SETTINGS, schedulingSettingsIdFor } from "./schedulingCycles.js";
-import { acceptScheduleAssignmentEmail, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
+import { createSchedulingAssignmentConfirmationFollowUpOperation } from "./schedulingAssignmentConfirmationFollowUp.js";
+import { acceptScheduleAssignmentEmail, scheduleAssignmentCoverageRows,
+  scheduleAssignmentEmailIdentity } from "./scheduleAssignmentEmailDelivery.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
@@ -46,12 +48,13 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
   const scheduleId = `assignment-follow-up-schedule-${suffix}`;
   const cameraPositionId = `assignment-follow-up-camera-${suffix}`;
   const audioPositionId = `assignment-follow-up-audio-${suffix}`;
+  const lightingPositionId = `assignment-follow-up-lighting-${suffix}`;
   const memberA = `assignment-follow-up-a-${suffix}`;
   const memberB = `assignment-follow-up-b-${suffix}`;
   const settingsId = schedulingSettingsIdFor({ churchId });
   const activationAt = "2026-03-01T00:00:00.000Z";
   const acceptedAt = "2026-03-07T15:00:00.000Z";
-  const now = new Date("2026-03-08T16:00:00.000Z");
+  const now = new Date("2026-03-10T16:00:00.000Z");
   const initialClaim = `initial-${suffix}`;
   const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.notificationDeliveries,
     COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
@@ -71,6 +74,7 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
   ];
   const keys = {
     cameraA: `${cameraPositionId}::1`, audioA: `${audioPositionId}::1`,
+    lightingA: `${lightingPositionId}::1`,
     acceptedA: `${cameraPositionId}::2`, declinedA: `${cameraPositionId}::3`,
     pastA: `${cameraPositionId}::5`, cameraB: `${cameraPositionId}::4`,
   };
@@ -90,23 +94,25 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     },
   };
 
-  const makeInitialAcceptedEvidence = async (memberId, slots, providerMessageId) => {
-    const intentId = `initial-email-${memberId}`;
-    const claimToken = `${initialClaim}-${memberId}`;
+  const makeInitialAcceptedEvidence = async (memberId, slots, providerMessageId, {
+    intentSuffix = providerMessageId, recipientEmail = "shared@example.com", acceptedAt: receiptAt = acceptedAt,
+  } = {}) => {
+    const intentId = `initial-email-${memberId}-${intentSuffix}`;
+    const claimToken = `${initialClaim}-${memberId}-${intentSuffix}`;
     const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
-    const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId, recipientEmail: "shared@example.com",
+    const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId, recipientEmail,
       memberId, slots, hashValue, collections: COLLECTIONS, db });
     await intentRef.set({ intentId, churchId, teamId, scheduleId, sourceType: "team_schedule", sourceId: scheduleId,
       intentType: "schedule_assignment_email_notification", channel: "email", recipientType: "roster_member",
-      recipientId: memberId, memberId, recipientEmail: "shared@example.com", status: "sending", claimToken,
-      sendLeaseExpiresAt: new Date(now.getTime() + 300_000).toISOString(), createdAt: acceptedAt,
-      updatedAt: acceptedAt });
+      recipientId: memberId, memberId, recipientEmail, status: "sending", claimToken,
+      sendLeaseExpiresAt: new Date(now.getTime() + 300_000).toISOString(), createdAt: receiptAt,
+      updatedAt: receiptAt });
     await Promise.all(coverageRows.map((row) => row.ref.set({ churchId, deliveryKey: row.deliveryKey,
-      recipient: "shared@example.com", recipientId: memberId, event: "schedule.assigned", subject: scheduleId,
+      recipient: recipientEmail, recipientId: memberId, event: "schedule.assigned", subject: scheduleId,
       occurrence: `${row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
-      sendLeaseExpiresAt: new Date(now.getTime() + 300_000).toISOString(), createdAt: acceptedAt, updatedAt: acceptedAt })));
+      sendLeaseExpiresAt: new Date(now.getTime() + 300_000).toISOString(), createdAt: receiptAt, updatedAt: receiptAt }, { merge: true })));
     const accepted = await acceptScheduleAssignmentEmail({ db, ref: intentRef, coverageRows, recipientId: memberId,
-      claimToken, providerMessageId, timestamp: () => acceptedAt,
+      claimToken, providerMessageId, timestamp: () => receiptAt,
       buildConfirmationFollowUpWork: (options) => buildAcceptedAssignmentConfirmationFollowUpWork({
         ...options, collections: COLLECTIONS, hashValue,
       }) });
@@ -124,6 +130,8 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
         churchId, teamId, name: "Camera", archivedAt: null }),
       db.collection(COLLECTIONS.teamPositions).doc(audioPositionId).set({ positionId: audioPositionId,
         churchId, teamId, name: "Audio", archivedAt: null }),
+      db.collection(COLLECTIONS.teamPositions).doc(lightingPositionId).set({ positionId: lightingPositionId,
+        churchId, teamId, name: "Lighting", label: "Lighting", archivedAt: null }),
       db.collection(COLLECTIONS.teamRosterMembers).doc(memberA).set({ memberId: memberA, churchId,
         firstName: "Alex", email: "shared@example.com", archivedAt: null }),
       db.collection(COLLECTIONS.teamRosterMembers).doc(memberB).set({ memberId: memberB, churchId,
@@ -147,26 +155,62 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       { occurrenceId: "past", cellKey: keys.pastA },
     ];
     const memberBSlots = [{ occurrenceId: "upcoming-1", cellKey: keys.cameraB }];
-    const [acceptedA] = await Promise.all([
-      makeInitialAcceptedEvidence(memberA, memberASlots, "initial-provider-a"),
-      makeInitialAcceptedEvidence(memberB, memberBSlots, "initial-provider-b"),
-    ]);
+    const acceptedA = await makeInitialAcceptedEvidence(memberA, memberASlots, "initial-provider-a");
+    const acceptedB = await makeInitialAcceptedEvidence(memberB, memberBSlots, "initial-provider-b");
+    const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
+
+    const assignmentsForB = (await scheduleRef.get()).data().assignments;
+    assignmentsForB["upcoming-1"][keys.cameraA] = { primaryMemberId: memberB };
+    await scheduleRef.update({ assignments: assignmentsForB });
+    const acceptedBOverlap = await makeInitialAcceptedEvidence(memberB,
+      [{ occurrenceId: "upcoming-1", cellKey: keys.cameraA }], "initial-provider-b-overlap");
+
+    const assignmentsForA = (await scheduleRef.get()).data().assignments;
+    assignmentsForA["upcoming-1"][keys.cameraA] = { primaryMemberId: memberA };
+    assignmentsForA["upcoming-1"][keys.lightingA] = { primaryMemberId: memberA };
+    await scheduleRef.update({ assignments: assignmentsForA });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(memberA).update({ email: "alex-updated@example.com" });
+    const acceptedAOverlap = await makeInitialAcceptedEvidence(memberA,
+      [{ occurrenceId: "upcoming-1", cellKey: keys.cameraA },
+        { occurrenceId: "upcoming-1", cellKey: keys.lightingA }], "initial-provider-a-overlap", {
+        intentSuffix: "overlap", recipientEmail: "alex-updated@example.com", acceptedAt: "2026-03-08T15:00:00.000Z",
+      });
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(memberA).update({ email: "shared@example.com" });
+
+    const historicalCameraCoverage = scheduleAssignmentCoverageRows({ churchId, scheduleId,
+      recipientEmail: "shared@example.com", memberId: memberA,
+      slots: [{ occurrenceId: "upcoming-1", cellKey: keys.cameraA }], hashValue, collections: COLLECTIONS, db })[0];
+    const historicalCameraEvidence = (await historicalCameraCoverage.ref.get()).data();
+    assert.equal(historicalCameraEvidence.providerMessageId, "initial-provider-b-overlap",
+      "a later holder notification may update the shared ledger receipt");
+    assert.deepEqual([...historicalCameraEvidence.acceptedMembers].sort(), [memberA, memberB].sort(),
+      "the shared ledger retains both accepted member identities");
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents).doc(acceptedA.intentId).get()).data().providerMessageId,
+      "initial-provider-a", "the original member's accepted intent receipt remains immutable");
+
     const followUpActions = await db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).get();
     const onlyFollowUpActions = followUpActions.docs
       .filter((doc) => doc.data().actionType === "assignment_confirmation_follow_up");
-    assert.equal(onlyFollowUpActions.length, 2, "separate roster identities at the same email get separate durable work");
-    const actionByMember = new Map(onlyFollowUpActions.map((doc) => [doc.data().recipientId, { actionId: doc.id, ...doc.data() }]));
-    assert.equal(actionByMember.get(memberA).dueAt, "2026-03-08T05:00:00.000Z",
+    assert.equal(onlyFollowUpActions.length, 4,
+      "overlapping initial notifications create separate durable work for their accepted assignment coverage");
+    const actionsByInitialIntent = new Map(onlyFollowUpActions.map((doc) => [doc.data().initialIntentId,
+      { actionId: doc.id, ...doc.data() }]));
+    const actionA = actionsByInitialIntent.get(acceptedA.intentId);
+    const actionAOverlap = actionsByInitialIntent.get(acceptedAOverlap.intentId);
+    const actionB = actionsByInitialIntent.get(acceptedB.intentId);
+    const actionBOverlap = actionsByInitialIntent.get(acceptedBOverlap.intentId);
+    assert.equal(actionA.dueAt, "2026-03-08T05:00:00.000Z",
       "the one-day delay lands at the start of the church-local DST transition date");
-    assert.equal(actionByMember.get(memberA).periodId, "2026-03");
-    assert.equal(actionByMember.get(memberA).initialAssignmentCoverage.length, 5);
-    assert.equal(actionByMember.get(memberA).initialIntentId, acceptedA.intentId);
+    assert.equal(actionA.periodId, "2026-03");
+    assert.equal(actionA.initialAssignmentCoverage.length, 5);
+    assert.equal(actionA.initialIntentId, acceptedA.intentId);
+    assert.equal(actionAOverlap.initialAssignmentCoverage.length, 2);
+    assert.equal(actionBOverlap.initialAssignmentCoverage.length, 1);
 
-    for (const memberId of [memberA, memberB]) {
-      const action = actionByMember.get(memberId);
+    for (const action of [actionA, actionAOverlap, actionB, actionBOverlap]) {
       await db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).update({ state: "pending",
-        enabled: true, dueAt: "2026-03-08T05:00:00.000Z", nextAttemptAt: "2026-03-08T05:00:00.000Z" });
+        enabled: true, nextAttemptAt: action.dueAt });
     }
     const dryRun = await runSchedulingAutomationProcessor({ mode: "dry-run", churchId, teamId,
       periodId: "2026-03", limit: 10, processorStateNamespace: `follow-up-${suffix}`, now: () => now });
@@ -177,25 +221,32 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     const execute = await runSchedulingAutomationProcessor({ mode: "execute", churchId, teamId,
       periodId: "2026-03", limit: 10, processorStateNamespace: `follow-up-${suffix}`, now: () => now });
     assert.equal(providerCalls.length, 0, "execute prepares work without sending email");
-    assert.ok(execute.summary.claimed >= 2);
+    assert.ok(execute.summary.claimed >= 3);
     const refreshedActions = await db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).get();
     const refreshedFollowUps = refreshedActions.docs.filter((doc) =>
       doc.data().actionType === "assignment_confirmation_follow_up");
-    const actionA = refreshedFollowUps.find((doc) => doc.data().recipientId === memberA);
-    const actionB = refreshedFollowUps.find((doc) => doc.data().recipientId === memberB);
-    assert.ok(actionA.data().followUpIntentId);
-    assert.ok(actionB.data().followUpIntentId);
-    assert.notEqual(actionA.data().followUpIntentId, actionB.data().followUpIntentId,
+    const refreshedByInitialIntent = new Map(refreshedFollowUps.map((doc) => [doc.data().initialIntentId, doc]));
+    const preparedActionA = refreshedByInitialIntent.get(acceptedA.intentId);
+    const preparedActionAOverlap = refreshedByInitialIntent.get(acceptedAOverlap.intentId);
+    const preparedActionB = refreshedByInitialIntent.get(acceptedB.intentId);
+    const preparedActionBOverlap = refreshedByInitialIntent.get(acceptedBOverlap.intentId);
+    assert.ok(preparedActionA.data().followUpIntentId);
+    assert.ok(preparedActionAOverlap.data().followUpIntentId);
+    assert.ok(preparedActionB.data().followUpIntentId);
+    assert.notEqual(preparedActionA.data().followUpIntentId, preparedActionB.data().followUpIntentId,
       "same-address recipients retain separate follow-up identities");
-    const intentARef = db.collection(COLLECTIONS.notificationIntents).doc(actionA.data().followUpIntentId);
-    const intentBRef = db.collection(COLLECTIONS.notificationIntents).doc(actionB.data().followUpIntentId);
+    const intentARef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionA.data().followUpIntentId);
+    const intentAOverlapRef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionAOverlap.data().followUpIntentId);
+    const intentBRef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionB.data().followUpIntentId);
     const intentA = (await intentARef.get()).data();
     assert.equal(intentA.intentType, "assignment_confirmation_follow_up");
     assert.equal(intentA.channel, "email");
     assert.deepEqual(intentA.assignmentCoverage.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort(),
       [`upcoming-1#${keys.audioA}`, `upcoming-1#${keys.cameraA}`].sort(),
       "only current pending upcoming assignments are grouped into the recipient's email");
+    assert.deepEqual((await intentAOverlapRef.get()).data().assignmentCoverage.map(({ occurrenceId, cellKey }) =>
+      `${occurrenceId}#${cellKey}`).sort(), [`upcoming-1#${keys.cameraA}`, `upcoming-1#${keys.lightingA}`].sort());
     assert.notEqual(intentA.idempotencyKey, (await intentBRef.get()).data().idempotencyKey,
       "different recipients sharing an email must not share a delivery identity");
 
@@ -206,30 +257,62 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     const live = await runSchedulingAutomationProcessor({ mode: "live", churchId, teamId,
       periodId: "2026-03", limit: 10, processorStateNamespace: `follow-up-${suffix}`, now: () => now });
     assert.equal(live.summary.completed >= 1, true);
-    assert.equal(providerCalls.length, 1, "the recipient who answered after preparation is suppressed before dispatch");
-    assert.equal(providerCalls[0].to, "shared@example.com");
-    assert.equal(providerCalls[0].tags.type, "assignment_confirmation_follow_up");
-    assert.match(providerCalls[0].textBody, /Review & Respond/);
-    assert.match(providerCalls[0].htmlBody, /schedule-response\//);
-    assert.match(providerCalls[0].textBody, /Sunday Gathering/);
-    assert.match(providerCalls[0].textBody, /Camera/);
-    assert.match(providerCalls[0].textBody, /Audio/);
-    assert.doesNotMatch(providerCalls[0].textBody, /Accepted Service|Declined Service|Past Service/);
+    assert.equal(providerCalls.length, 2,
+      "overlapping accepted work sends only the coverage not already accepted by another follow-up");
+    assert.ok(providerCalls.every((payload) => payload.to === "shared@example.com"));
+    assert.ok(providerCalls.every((payload) => payload.tags.type === "assignment_confirmation_follow_up"));
+    const combinedBodies = providerCalls.map((payload) => payload.textBody).join("\n");
+    for (const expected of ["Hi Alex,", "Demo Church", "Media Team", "Sunday Gathering", "Camera", "Audio", "Lighting", "Review & Respond"]) {
+      assert.ok(combinedBodies.includes(expected), `provider payload includes ${expected}`);
+    }
+    assert.equal((combinedBodies.match(/Camera/g) || []).length, 1,
+      "overlapping actions do not repeat a previously accepted assignment");
+    assert.equal((combinedBodies.match(/Audio/g) || []).length, 1);
+    assert.equal((combinedBodies.match(/Lighting/g) || []).length, 1);
+    assert.doesNotMatch(combinedBodies, /Hi Blair|Accepted Service|Declined Service|Past Service/);
+    assert.ok(providerCalls.every((payload) => /schedule-response\/[A-Za-z0-9_.%\-]+/.test(payload.textBody)),
+      "the controlled provider receives signed Review & Respond links");
     const finalSchedule = (await db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).get()).data();
     assert.deepEqual(finalSchedule.responses, respondedSchedule.responses,
       "follow-up delivery never changes assignment response state");
-    assert.equal((await intentARef.get()).data().status, "sent");
+    const finalFollowUps = await db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", churchId).get();
+    const finalByInitialIntent = new Map(finalFollowUps.docs
+      .filter((doc) => doc.data().actionType === "assignment_confirmation_follow_up")
+      .map((doc) => [doc.data().initialIntentId, doc]));
+    const finalActionA = finalByInitialIntent.get(acceptedA.intentId);
+    const finalActionAOverlap = finalByInitialIntent.get(acceptedAOverlap.intentId);
+    const finalActionB = finalByInitialIntent.get(acceptedB.intentId);
+    const finalActionBOverlap = finalByInitialIntent.get(acceptedBOverlap.intentId);
     assert.equal((await intentBRef.get()).data().status, "suppressed");
-    const finalActionA = (await actionA.ref.get()).data();
-    assert.equal(finalActionA.state, "completed");
-    assert.equal(finalActionA.result.acceptedAssignmentCount, 2);
-    assert.equal((await actionB.ref.get()).data().state, "skipped");
+    assert.equal(finalActionA.data().state, "completed");
+    assert.equal(finalActionAOverlap.data().state, "completed");
+    assert.equal(finalActionB.data().state, "skipped");
+    assert.equal(finalActionBOverlap.data().state, "skipped");
     const allCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
       .where("churchId", "==", churchId).get();
     const followUpCoverage = allCoverage.docs.filter((doc) =>
       doc.data().event === "schedule.assignment_confirmation_follow_up");
-    assert.equal(followUpCoverage.length, 2);
+    assert.equal(followUpCoverage.length, 3);
     assert.ok(followUpCoverage.every((doc) => doc.data().recipientId === memberA && doc.data().status === "sent"));
+
+    const sentFollowUpIntents = await Promise.all([finalActionA, finalActionAOverlap].map(async (actionDoc) =>
+      (await db.collection(COLLECTIONS.notificationIntents).doc(actionDoc.data().followUpIntentId).get()).data()));
+    assert.ok(sentFollowUpIntents.every((intent) => intent.status === "sent"));
+    const actualCoverageKeys = new Set(sentFollowUpIntents.flatMap((intent) =>
+      intent.assignmentCoverage.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`)));
+    assert.deepEqual([...actualCoverageKeys].sort(),
+      [`upcoming-1#${keys.audioA}`, `upcoming-1#${keys.cameraA}`, `upcoming-1#${keys.lightingA}`].sort(),
+      "accepted intent coverage is the disjoint union of assignments actually delivered");
+    for (const intent of sentFollowUpIntents) {
+      const actualIdentity = scheduleAssignmentEmailIdentity({ churchId, scheduleId, memberId: memberA,
+        email: "shared@example.com", slots: intent.assignmentCoverage, purpose: "assignment_confirmation_follow_up", hashValue });
+      assert.equal(intent.idempotencyKey, actualIdentity.idempotencyKey);
+      assert.equal(intent.providerIdempotencyKey, actualIdentity.providerIdempotencyKey);
+    }
+    assert.deepEqual(sentFollowUpIntents.map((intent) => intent.messageFingerprint).sort(),
+      providerCalls.map((payload) => hashValue(JSON.stringify([payload.subject, payload.textBody, payload.htmlBody]))).sort(),
+      "message fingerprints identify the exact controlled payloads sent");
 
     const providerCallCount = providerCalls.length;
     await runSchedulingAutomationProcessor({ mode: "live", churchId, teamId, periodId: "2026-03", limit: 10,
@@ -240,5 +323,152 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     await Promise.all(collectionNames.map((collection) => db.collection(collection)
       .where("churchId", "==", churchId).limit(1000).get()
       .then((rows) => Promise.all(rows.docs.map((row) => row.ref.delete())))));
+  }
+});
+
+test("transactional dispatch blocks content, contact, and response changes after message rendering", {
+  skip: !enabled,
+}, async () => {
+  process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
+  process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
+  process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
+  const { COLLECTIONS } = await import("../authService.js");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  const db = getFirestore();
+  const nowValue = new Date("2026-11-30T16:00:00.000Z");
+  const now = () => new Date(nowValue);
+  const suffix = randomUUID();
+  const activationAt = "2026-11-01T00:00:00.000Z";
+  const scenarioNames = ["occurrence-time", "service-details", "position-label", "recipient-contact", "response-state"];
+  const refs = [];
+  const providerCalls = [];
+  const getDoc = async (collection, id) => {
+    const snapshot = await db.collection(collection).doc(id).get();
+    return snapshot.exists ? snapshot.data() : null;
+  };
+  const makeOperation = (mutate) => createSchedulingAssignmentConfirmationFollowUpOperation({
+    COLLECTIONS,
+    requireFirestore: () => db,
+    getDoc,
+    getUserByUid: async () => null,
+    getMembershipForUser: async () => null,
+    normalizeEmail: (value) => String(value || "").trim().toLowerCase(),
+    resolveMemberAddress: (member) => ({ email: member.email, reachable: true }),
+    normalizeNotificationPreferences: () => ({ scheduleAssignments: true }),
+    isNotificationEnabled: () => true,
+    hashValue,
+    isValidPortableTimeZone: (timeZone) => {
+      try { new Intl.DateTimeFormat("en-US", { timeZone }).format(0); return true; } catch { return false; }
+    },
+    sendEmail: async (payload) => { providerCalls.push(payload); return { id: `stale-check-${providerCalls.length}` }; },
+    emailDeliveryConfigured: true,
+    automaticEmailDeliveryEnabled: true,
+    renderScheduleAssignmentEmail: async (message) => {
+      await mutate();
+      const assignmentText = message.assignments.map((assignment) =>
+        `${assignment.serviceName} ${assignment.when} ${assignment.positionName} ${assignment.teamName}`).join(" | ");
+      return { text: `Hi ${message.memberFirstName}, ${message.churchName} ${assignmentText} ${message.reviewUrl}`,
+        html: `<p>Hi ${message.memberFirstName}</p><p>${assignmentText}</p><a href="${message.reviewUrl}">Review</a>` };
+    },
+    buildAssignmentResponseUrl: () => "https://example.test/schedule-response/controlled-signed-token",
+    appBaseUrl: "https://example.test",
+  });
+
+  try {
+    for (const scenario of scenarioNames) {
+      const churchId = `dispatch-check-${scenario}-${suffix}`;
+      const teamId = `dispatch-check-team-${scenario}-${suffix}`;
+      const scheduleId = `dispatch-check-schedule-${scenario}-${suffix}`;
+      const memberId = `dispatch-check-member-${scenario}-${suffix}`;
+      const positionId = `dispatch-check-position-${scenario}-${suffix}`;
+      const actionId = `dispatch-check-action-${scenario}-${suffix}`;
+      const initialIntentId = `dispatch-check-initial-${scenario}-${suffix}`;
+      const claimToken = `dispatch-check-claim-${scenario}-${suffix}`;
+      const occurrenceId = "service@2099-12-20";
+      const cellKey = `${positionId}::0`;
+      const settingsId = schedulingSettingsIdFor({ churchId });
+      const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
+      const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(memberId);
+      const positionRef = db.collection(COLLECTIONS.teamPositions).doc(positionId);
+      const assignmentSlot = { occurrenceId, cellKey };
+      const initialCoverage = scheduleAssignmentCoverageRows({ churchId, scheduleId,
+        recipientEmail: `${memberId}@example.test`, memberId, slots: [assignmentSlot], hashValue,
+        collections: COLLECTIONS, db })[0];
+      const initialAcceptedAt = "2026-11-15T16:00:00.000Z";
+      const providerMessageId = `initial-receipt-${scenario}`;
+      const schedule = {
+        churchId, teamId, scheduleId, published: true, publishedAt: activationAt, archivedAt: null,
+        occurrences: [{ occurrenceId, name: "Sunday Gathering", serviceDate: "2099-12-20",
+          startsAt: "2099-12-20T14:00:00.000Z" }],
+        assignments: { [occurrenceId]: { [cellKey]: { primaryMemberId: memberId } } },
+        responses: {},
+      };
+      refs.push(scheduleRef, memberRef, positionRef,
+        db.collection(COLLECTIONS.churches).doc(churchId), db.collection(COLLECTIONS.teams).doc(teamId),
+        db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId),
+        db.collection(COLLECTIONS.notificationIntents).doc(initialIntentId), initialCoverage.ref,
+        db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId));
+      await Promise.all([
+        db.collection(COLLECTIONS.churches).doc(churchId).set({ churchId, name: "Dispatch Test Church",
+          serviceTimeZone: "America/New_York", archivedAt: null }),
+        db.collection(COLLECTIONS.teams).doc(teamId).set({ churchId, teamId, name: "Video Team",
+          memberIds: [memberId], archivedAt: null }),
+        memberRef.set({ churchId, memberId, firstName: "Casey", email: `${memberId}@example.test`, archivedAt: null }),
+        positionRef.set({ churchId, teamId, positionId, name: "Camera", label: "Camera", archivedAt: null }),
+        scheduleRef.set(schedule),
+        db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).set({ settingsId, churchId,
+          teamId: null, settings: { ...DEFAULT_SCHEDULING_AUTOMATION_SETTINGS },
+          availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: activationAt,
+          availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: activationAt,
+          automaticAssignmentConfirmationFollowUpsEnabled: true,
+          automaticAssignmentConfirmationFollowUpsActivatedAt: activationAt }),
+        db.collection(COLLECTIONS.notificationIntents).doc(initialIntentId).set({ intentId: initialIntentId,
+          churchId, teamId, scheduleId, recipientId: memberId, memberId, recipientType: "roster_member",
+          recipientEmail: `${memberId}@example.test`, intentType: "schedule_assignment_email_notification",
+          channel: "email", status: "sent", providerMessageId, providerAcceptedAt: initialAcceptedAt,
+          assignmentCoverage: [{ id: initialCoverage.id, occurrenceId, cellKey }] }),
+        initialCoverage.ref.set({ churchId, deliveryKey: initialCoverage.deliveryKey,
+          recipientId: memberId, memberId, recipient: `${memberId}@example.test`, event: "schedule.assigned",
+          subject: scheduleId, occurrence: `${occurrenceId}#${cellKey}`, status: "sent",
+          acceptedMembers: [memberId], providerMessageId, providerAcceptedAt: initialAcceptedAt }),
+        db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).set({ actionId, churchId, teamId,
+          scheduleId, actionType: "assignment_confirmation_follow_up", state: "claimed", enabled: true,
+          claimToken, claimExpiresAt: new Date(nowValue.getTime() + 300_000).toISOString(), recipientId: memberId,
+          initialIntentId, initialProviderMessageId: providerMessageId, initialAcceptedAt,
+          initialAssignmentCoverage: [{ id: initialCoverage.id, occurrenceId, cellKey }],
+          publicationAt: activationAt, serviceTimeZone: "America/New_York",
+          followUpActivationBoundaryAt: activationAt, teamActivationBoundaryAt: activationAt,
+          availabilityAutomationActivationBoundaryAt: activationAt, availabilityEmailActivationBoundaryAt: activationAt }),
+      ]);
+
+      let mutationApplied = false;
+      const mutate = async () => {
+        if (mutationApplied) return;
+        mutationApplied = true;
+        if (scenario === "occurrence-time") {
+          await scheduleRef.update({ occurrences: [{ ...schedule.occurrences[0], startsAt: "2099-12-20T15:00:00.000Z" }] });
+        } else if (scenario === "service-details") {
+          await scheduleRef.update({ occurrences: [{ ...schedule.occurrences[0], name: "Changed Gathering" }] });
+        } else if (scenario === "position-label") {
+          await positionRef.update({ name: "Video", label: "Video" });
+        } else if (scenario === "recipient-contact") {
+          await memberRef.update({ email: "changed-contact@example.test" });
+        } else {
+          await scheduleRef.update({ responses: { [occurrenceId]: {
+            [cellKey]: { memberId, response: "accepted", respondedAt: nowValue.toISOString() },
+          } } });
+        }
+      };
+      const action = (await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get()).data();
+      const outcome = await makeOperation(mutate).deliver({ churchId, teamId, action, claimToken,
+        mode: "live", now });
+      assert.equal(outcome.skipped, true, `${scenario} changes must invalidate the rendered payload before dispatch`);
+      const actionAfter = (await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get()).data();
+      const intentAfter = (await db.collection(COLLECTIONS.notificationIntents).doc(actionAfter.followUpIntentId).get()).data();
+      assert.equal(intentAfter.status, "suppressed", `${scenario} leaves a durable pre-dispatch suppression`);
+    }
+    assert.equal(providerCalls.length, 0, "no stale payload reaches the controlled provider");
+  } finally {
+    await Promise.all([...new Map(refs.map((ref) => [ref.path, ref])).values()].map((ref) => ref.delete().catch(() => {})));
   }
 });
