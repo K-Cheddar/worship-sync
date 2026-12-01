@@ -5,12 +5,11 @@ import PouchDB from "pouchdb-browser";
 import { Cloudinary } from "@cloudinary/url-gen";
 import React from "react";
 import { Provider } from "react-redux";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import Undo from "../containers/Toolbar/ToolbarElements/Undo";
 import { loadSongV2Snapshot } from "../utils/songPersistence";
 import { createSongV2 } from "../utils/songV2Writer";
 import { createBox, createNewSlide, createSlideFromMedia, insertSlidesAt } from "../utils/slideCreation";
-import { formatSong } from "../utils/overflow";
 import { getMonitorLayoutForSlides } from "../utils/monitorSlideFormatter";
 import { createOutlineMoveIntent } from "../utils/outlineSync";
 import { formatItemList } from "../utils/formatItemList";
@@ -265,7 +264,6 @@ const loadStoreWithItemPersistence = (
   let recoveryStorage: any;
   let deferredMutations!: typeof import("./deferredItemMutations");
   let contentReplicationActivity!: typeof import("../utils/contentReplicationActivity");
-  let replicationConflicts: any;
   let selectionModule: typeof import("./controllerItemSelection");
   const postMessage = jest.fn();
   const db = {
@@ -349,7 +347,6 @@ const loadStoreWithItemPersistence = (
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     contentReplicationActivity = require("../utils/contentReplicationActivity");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    replicationConflicts = require("../utils/songV2ReplicationConflicts");
     selectionModule = require("./controllerItemSelection");
   });
 
@@ -372,7 +369,6 @@ const loadStoreWithItemPersistence = (
     songPersistence: songPersistenceModule,
     deferredMutations,
     contentReplicationActivity,
-    replicationConflicts,
     songV2DocumentsChanged: storeModule.songV2DocumentsChanged,
   };
 };
@@ -437,214 +433,23 @@ describe("v2 remote refresh and pending-input boundaries", () => {
     jest.useRealTimers();
   });
 
-  it("reconciles independent verse and chorus saves through the active Controller refresh", async () => {
-    jest.useRealTimers();
-    const songId = `store-v2-independent-sections-${Date.now()}-${Math.random()}`;
-    const localDb = new PouchDB(`${songId}-local`, { adapter: "idb" });
-    const remoteDb = new PouchDB(`${songId}-remote`, { adapter: "idb" });
-    const source = formatSong({
-      _id: songId,
-      type: "song",
-      name: "Better (w/ Standing on the Promises)",
-      selectedArrangement: 0,
-      selectedSlide: 1,
-      selectedBox: 1,
-      shouldSendTo: { projector: true, monitor: true, stream: true },
-      arrangements: [{
-        id: "master",
-        name: "Master",
-        songOrder: [{ id: "verse-order", name: "Verse 1" }, { id: "chorus-order", name: "Chorus" }],
-        formattedLyrics: [
-          { id: "verse", name: "Verse 1", type: "Verse", words: "verse base", slideSpan: 1 },
-          { id: "chorus", name: "Chorus", type: "Chorus", words: "chorus baseline", slideSpan: 1 },
-        ],
-        slides: [
-          createNewSlide({ type: "Title", words: ["", "Better"] }),
-          createNewSlide({ type: "Verse", words: ["", "verse base"] }),
-          createNewSlide({ type: "Chorus", words: ["", "chorus baseline"] }),
-        ],
-      }],
-    } as ItemState) as DBItem;
-    let envA: ReturnType<typeof setup> | undefined;
-    let envB: ReturnType<typeof setup> | undefined;
-    let sessionA: { token: symbol; markInitialReplicationComplete: () => void; release: () => void } | undefined;
-    let sessionB: { token: symbol; markInitialReplicationComplete: () => void; release: () => void } | undefined;
-    try {
-      await createSongV2(localDb, source);
-      await localDb.replicate.to(remoteDb);
-      const baselineSnapshot = await loadSongV2Snapshot(localDb, songId);
-      const baseline = baselineSnapshot.hydrated;
-      envA = setup(undefined, {
-        useRealRecoveryStorage: true,
-        source,
-        database: localDb,
-        baseline,
-      });
-      envB = setup(undefined, {
-        useRealRecoveryStorage: true,
-        source,
-        database: remoteDb,
-        baseline,
-      });
-      await envA.recoveryStorage.clearSongV2AutosaveRecoveriesForTests();
-      await envB.recoveryStorage.clearSongV2AutosaveRecoveriesForTests();
-      const ownerA: ItemContentOwner = {
-        scopeId: `user-a:church-a:${songId}`, databaseKey: songId, churchId: "church-a", accountId: "user-a",
-      };
-      const ownerB: ItemContentOwner = {
-        scopeId: `user-b:church-a:${songId}`, databaseKey: songId, churchId: "church-a", accountId: "user-b",
-      };
-      envA.globalFireDbInfo.churchId = ownerA.churchId;
-      envB.globalFireDbInfo.churchId = ownerB.churchId;
-      sessionA = envA.contentReplicationActivity.beginContentDatabaseSession(localDb.name);
-      sessionA.markInitialReplicationComplete();
-      sessionB = envB.contentReplicationActivity.beginContentDatabaseSession(remoteDb.name);
-      sessionB.markInitialReplicationComplete();
-      envA.deferredMutations.setActiveContentDatabase(ownerA, localDb as never);
-      envB.deferredMutations.setActiveContentDatabase(ownerB, remoteDb as never);
-      envA.store.dispatch(envA.itemSlice.actions.setActiveItem({ ...baseline, contentOwner: ownerA }));
-      envA.store.dispatch(envA.itemSlice.actions.setIsLyricsEditorOpen(true));
-      envB.store.dispatch(envB.itemSlice.actions.setActiveItem({ ...baseline, contentOwner: ownerB }));
-      envB.store.dispatch(envB.itemSlice.actions.setIsLyricsEditorOpen(true));
-      const localPuts = jest.spyOn(localDb, "put");
-      const remotePuts = jest.spyOn(remoteDb, "put");
+  it("refreshes a structurally valid winning song without inspecting or retiring historical leaves", async () => {
+    const env = setup();
+    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
+    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-retained-leaf"] });
 
-      const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
-      const editSection = (song: DBItem, section: number, words: string) => {
-        const draft = clone(song);
-        const lyric = draft.arrangements[0].formattedLyrics[section];
-        lyric.words = words;
-        const slide = draft.arrangements[0].slides.find(candidate => candidate.name === lyric.name)!;
-        slide.boxes[1].words = words;
-        return draft;
-      };
-      const waitForSectionText = async (database: PouchDB.Database, section: number, words: string) => {
-        for (let attempt = 0; attempt < 30; attempt += 1) {
-          const snapshot = await loadSongV2Snapshot(database, songId, true);
-          if (snapshot.hydrated.arrangements[0].formattedLyrics[section]?.words === words) return snapshot;
-          await new Promise(resolve => setTimeout(resolve, 100));
-          await flushListenerEffects();
-        }
-        throw new Error(`Song section ${section} did not persist: ${words}`);
-      };
-      const localEdit = editSection(baseline, 0, "Verse edited on Controller A");
-      envA.store.dispatch(envA.itemSlice.actions._updateArrangements(localEdit.arrangements));
-      await waitForSectionText(localDb, 0, "Verse edited on Controller A");
-      await flushListenerEffects();
-      expect(envA.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
-      expect(localPuts.mock.calls.map(([document]) => document._id)).toEqual([
-        baselineSnapshot.slides.find(slide => slide.name === "Verse 1")!._id,
-        baselineSnapshot.arrangements[0]._id,
-      ]);
+    env.store.dispatch(env.songV2DocumentsChanged([{ songId: "song-1", libraryChanged: false, database: env.db as never }]));
+    await jest.advanceTimersByTimeAsync(50);
+    await flushListenerEffects();
 
-      const remoteEdit = editSection(baseline, 1, "Chorus edited on Controller B");
-      envB.store.dispatch(envB.itemSlice.actions._updateArrangements(remoteEdit.arrangements));
-      await waitForSectionText(remoteDb, 1, "Chorus edited on Controller B");
-      await flushListenerEffects();
-      expect(envB.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
-      expect(remotePuts.mock.calls.map(([document]) => document._id)).toEqual([
-        baselineSnapshot.slides.find(slide => slide.name === "Chorus")!._id,
-        baselineSnapshot.arrangements[0]._id,
-      ]);
-      const equivalentSlide = baselineSnapshot.slides.find(slide => slide.name === "Title")!;
-      const localEquivalentBranch = await localDb.get<typeof equivalentSlide>(equivalentSlide._id);
-      await localDb.put({ ...localEquivalentBranch, updatedAt: "2026-11-11T00:00:00.000Z" });
-      const equivalentBranch = await remoteDb.get<typeof equivalentSlide>(equivalentSlide._id);
-      await remoteDb.put({ ...equivalentBranch, updatedAt: "2026-11-12T00:00:00.000Z" });
-
-      await localDb.replicate.to(remoteDb);
-      await remoteDb.replicate.to(localDb);
-      const beforeRefresh = await loadSongV2Snapshot(localDb, songId, true);
-      expect(beforeRefresh.conflicts).toContainEqual(expect.objectContaining({
-        documentId: baselineSnapshot.arrangements[0]._id,
-      }));
-      expect(beforeRefresh.physicalConflicts).toContainEqual(expect.objectContaining({
-        documentId: equivalentSlide._id,
-      }));
-
-      envA.store.dispatch(envA.songV2DocumentsChanged([{
-        songId,
-        libraryChanged: false,
-        database: localDb as never,
-        owner: ownerA,
-        sessionToken: sessionA.token,
-      }]));
-      await waitFor(async () => {
-        await flushListenerEffects();
-        const refreshed = envA!.store.getState().undoable.present.item;
-        expect(refreshed.pendingRemoteItem?.arrangements[0].formattedLyrics.map(
-          (section: { words: string }) => section.words,
-        )).toEqual(["Verse edited on Controller A", "Chorus edited on Controller B"]);
-      }, { timeout: 4000, interval: 50 });
-
-      const offered = envA.store.getState().undoable.present.item;
-      expect(offered.pendingSongV2Conflicts).toBeUndefined();
-      envA.store.dispatch(envA.itemSlice.actions.applyPendingRemoteItem(true, true));
-      await flushListenerEffects();
-
-      const adopted = envA.store.getState().undoable.present.item;
-      expect(adopted.hasRemoteUpdate).toBe(false);
-      expect(adopted.hasPendingUpdate).toBe(false);
-      expect(adopted.pendingRemoteItem).toBeNull();
-      expect(adopted.pendingSongV2Conflicts).toBeUndefined();
-      expect(adopted.arrangements[0].formattedLyrics.map((section: { words: string }) => section.words))
-        .toEqual(["Verse edited on Controller A", "Chorus edited on Controller B"]);
-      const reconciled = await loadSongV2Snapshot(localDb, songId, true);
-      expect(reconciled.conflicts).toBeUndefined();
-      expect(reconciled.physicalConflicts).toBeUndefined();
-
-      await localDb.replicate.to(remoteDb);
-      envB.store.dispatch(envB.songV2DocumentsChanged([{
-        songId,
-        libraryChanged: false,
-        database: remoteDb as never,
-        owner: ownerB,
-        sessionToken: sessionB.token,
-      }]));
-      await waitFor(async () => {
-        await flushListenerEffects();
-        const refreshed = envB!.store.getState().undoable.present.item;
-        expect(refreshed.pendingRemoteItem?.arrangements[0].formattedLyrics.map(
-          (section: { words: string }) => section.words,
-        )).toEqual(["Verse edited on Controller A", "Chorus edited on Controller B"]);
-      }, { timeout: 4000, interval: 50 });
-      const offeredToB = envB.store.getState().undoable.present.item;
-      expect(offeredToB.pendingSongV2Conflicts).toBeUndefined();
-      envB.store.dispatch(envB.itemSlice.actions.applyPendingRemoteItem(true, true));
-      await flushListenerEffects();
-      const adoptedByB = envB.store.getState().undoable.present.item;
-      expect(adoptedByB.hasRemoteUpdate).toBe(false);
-      expect(adoptedByB.hasPendingUpdate).toBe(false);
-      expect(adoptedByB.pendingSongV2Conflicts).toBeUndefined();
-      expect(adoptedByB.arrangements[0].formattedLyrics.map((section: { words: string }) => section.words))
-        .toEqual(["Verse edited on Controller A", "Chorus edited on Controller B"]);
-      const otherController = await loadSongV2Snapshot(remoteDb, songId, true);
-      expect(otherController.conflicts).toBeUndefined();
-      expect(otherController.hydrated.arrangements[0].formattedLyrics.map(section => section.words))
-        .toEqual(["Verse edited on Controller A", "Chorus edited on Controller B"]);
-
-      const continued = editSection(adopted, 1, "Third edit after reconciliation");
-      envA.store.dispatch(envA.itemSlice.actions._updateArrangements(continued.arrangements));
-      const finalSnapshot = await waitForSectionText(localDb, 1, "Third edit after reconciliation");
-      await flushListenerEffects();
-      const finalState = envA.store.getState().undoable.present.item;
-      expect(finalState.hasPendingUpdate).toBe(false);
-      expect(finalState.hasRemoteUpdate).toBe(false);
-      expect(finalState.pendingSongV2Conflicts).toBeUndefined();
-      expect(finalSnapshot.conflicts).toBeUndefined();
-      expect(finalSnapshot.hydrated.arrangements[0].formattedLyrics[1].words)
-        .toBe("Third edit after reconciliation");
-    } finally {
-      sessionA?.release();
-      sessionB?.release();
-      envA?.deferredMutations.setActiveContentDatabase(null);
-      envB?.deferredMutations.setActiveContentDatabase(null);
-      await envA?.recoveryStorage.clearSongV2AutosaveRecoveriesForTests();
-      await envB?.recoveryStorage.clearSongV2AutosaveRecoveriesForTests();
-      await Promise.all([localDb.destroy(), remoteDb.destroy()]);
-    }
-  }, 15000);
-
+    const active = env.store.getState().undoable.present.item;
+    expect(active._id).toBe("song-1");
+    expect(active.arrangements[0].slides[0].boxes[0].words).toBe("A");
+    expect(env.db.put).not.toHaveBeenCalled();
+    expect(env.db.remove).not.toHaveBeenCalled();
+    expect(env.db.get.mock.calls.some(([, options]) => options?.rev || options?.conflicts)).toBe(false);
+    expect(env.docs.get(arrangement._id)._conflicts).toEqual(["2-retained-leaf"]);
+  });
   it("autosaves resumed edits through the restored account owner after conflict resolution", async () => {
     const env = setup();
     const owner: ItemContentOwner = {
@@ -1014,7 +819,7 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       expect(remoteSaved.root._rev).not.toBe(startingRootRevision);
       await remoteDb.replicate.to(localDb);
 
-      const replicated = await loadSongV2Snapshot(localDb, songId, true);
+      const replicated = await loadSongV2Snapshot(localDb, songId);
       expect(replicated.root._rev).toBe(remoteSaved.root._rev);
       expect(replicated.hydrated.name).toBe("Remote title");
       expect(replicated.hydrated.arrangements[0].slides[0].boxes[0].words).toBe("Local lyrics");
@@ -1047,7 +852,7 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       releaseFirstWrite();
       await remoteDecision;
 
-      const physical = await loadSongV2Snapshot(localDb, songId, true);
+      const physical = await loadSongV2Snapshot(localDb, songId);
       const editor = env.store.getState().undoable.present.item;
       expect(put?.mock.calls.map(([document]) => document._id)).toContain(physical.root._id);
       expect(physical.hydrated.name).toBe("Remote title");
@@ -1058,7 +863,6 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       expect(editor.hasPendingUpdate).toBe(false);
       expect(editor.hasRemoteUpdate).toBe(false);
       expect(editor.pendingRemoteItem).toBeNull();
-      expect(editor.pendingSongV2Conflicts).toBeUndefined();
       expect(editor.remoteUpdateReason).toBeNull();
       expect(await env.recoveryStorage.listSongV2AutosaveRecoveries(owner)).toEqual([expect.objectContaining({ status: "discarded" })]);
       expect(physical.root._rev).toBe(remoteSaved.root._rev);
@@ -1153,7 +957,7 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       expect(remoteSaved.root._rev).toBe(baseline._rev);
       await remoteDb.replicate.to(localDb);
 
-      const replicated = await loadSongV2Snapshot(localDb, songId, true);
+      const replicated = await loadSongV2Snapshot(localDb, songId);
       expect(replicated.hydrated.name).toBe(baseline.name);
       expect(replicated.hydrated.arrangements[0].slides[0].boxes[0].words).toBe("Local lyrics");
       expect(replicated.hydrated.arrangements[0].slides[1].boxes[0].words).toBe("Remote slide B");
@@ -1175,7 +979,7 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       releaseFirstWrite();
       await remoteDecision;
 
-      const physical = await loadSongV2Snapshot(localDb, songId, true);
+      const physical = await loadSongV2Snapshot(localDb, songId);
       expect(put?.mock.calls.map(([document]) => document._id)).toContain(physical.root._id);
       expect(physical.hydrated.name).toBe("Local title");
       expect(physical.hydrated.arrangements[0].slides[0].boxes[0].words).toBe("Local lyrics");
@@ -1200,7 +1004,6 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       expect(editor.hasPendingUpdate).toBe(false);
       expect(editor.hasRemoteUpdate).toBe(false);
       expect(editor.pendingRemoteItem).toBeNull();
-      expect(editor.pendingSongV2Conflicts).toBeUndefined();
       expect(await env.recoveryStorage.listSongV2AutosaveRecoveries(owner)).toEqual([]);
     } finally {
       releaseFirstWrite();
@@ -1365,7 +1168,7 @@ describe("v2 remote refresh and pending-input boundaries", () => {
       releaseSnapshotRead();
       await remoteDecision;
 
-      const physical = await loadSongV2Snapshot(localDb, songId, true);
+      const physical = await loadSongV2Snapshot(localDb, songId);
       expect(physical.root._rev).toBe(baseline._rev);
       expect(physical.hydrated.arrangements[0].slides[0].boxes[0].words).toBe("Local slide A");
       expect(physical.hydrated.arrangements[0].slides[1].boxes[0].words).toBe("Remote slide B");
@@ -1427,26 +1230,19 @@ describe("v2 remote refresh and pending-input boundaries", () => {
     expect(env.docs.get(env.physical.slides[0]._id).boxes[0].words).toBe("typed B");
   });
 
-  it("saves unrelated root changes while v2 revision leaves await review", async () => {
+  it("saves a root edit while historical child leaves remain untouched", async () => {
     const env = setup();
-    const conflict = {
-      documentId: env.physical.arrangements[0]._id,
-      winningRevision: "1-base",
-      revisions: ["2-competing"],
-    };
-    env.store.dispatch(env.itemSlice.actions.bufferSongV2RevisionConflict({
-      item: env.baseline,
-      conflicts: [conflict],
-    }));
+    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
+    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-retained-leaf"] });
     env.store.dispatch(env.itemSlice.actions._setName("Unreviewed edit"));
     await jest.advanceTimersByTimeAsync(1700);
     expect(env.store.getState().undoable.present.item.name).toBe("Unreviewed edit");
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toEqual([conflict]);
     expect(env.db.put).toHaveBeenCalledTimes(1);
     expect(env.db.put.mock.calls[0][0]).toMatchObject({
       _id: env.physical.root._id,
       name: "Unreviewed edit",
     });
+    expect(env.docs.get(arrangement._id)._conflicts).toEqual(["2-retained-leaf"]);
   });
 
   it("flushes other owned pending mutations before a broad refresh decides the editor is clean", async () => {
@@ -2002,23 +1798,6 @@ describe("v2 remote refresh and pending-input boundaries", () => {
     expect(otherDb.put).not.toHaveBeenCalled();
   });
 
-  it.each(["mine", "theirs"])("retains unresolved drafts through a late acknowledgment and resolves only displayed leaves for %s", async choice => {
-    const env = setup();
-    const approved = [{ documentId: env.physical.arrangements[0]._id, winningRevision: "1-base", revisions: ["2-displayed"] }];
-    const remote = { ...env.baseline, name: "Remote version" };
-    const prune = jest.spyOn(env.replicationConflicts, "pruneResolvedSongV2Conflicts")
-      .mockImplementation(async (_db: unknown, adopted: unknown) => adopted);
-    env.store.dispatch(env.itemSlice.actions.bufferSongV2RevisionConflict({ item: remote, conflicts: approved }));
-    env.store.dispatch(env.itemSlice.actions.markItemPersisted(env.baseline, env.baseline));
-    expect(env.store.getState().undoable.present.item.hasPendingUpdate).toBe(true);
-    expect(env.store.getState().undoable.present.item.pendingRemoteItem.name).toBe("Remote version");
-    env.store.dispatch(choice === "mine" ? env.itemSlice.actions.keepLocalItemChanges() : env.itemSlice.actions.applyPendingRemoteItem());
-    await jest.advanceTimersByTimeAsync(1500);
-    expect(prune).toHaveBeenCalledWith(env.db, expect.anything(), approved, expect.any(Function));
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toBeUndefined();
-    expect(env.store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
-    prune.mockRestore();
-  });
 });
 
 const createOverlay = (id: string, name: string) => ({
@@ -2230,20 +2009,14 @@ describe("authoritative Song V2 reads in controller and Undo/Redo paths", () => 
     expect(env.docs.get(env.physical.slides[0]._id).boxes[0].words).toBe("Component edit immediately after undo");
   });
 
-  it("hydrates a stale V1 predecessor from V2 and buffers unresolved conflicts for a view-only controller", async () => {
+  it("hydrates the active V2 song without modifying a stale V1 predecessor", async () => {
     const env = setup();
     env.globalFireDbInfo.canWriteSongContent = false;
-    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
-    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-competing"] });
 
     await env.store.dispatch(env.selectControllerItem({ _id: songId, listId: "view-outline", type: "song" }, env.db as never));
     const active = env.store.getState().undoable.present.item;
     expect(active.name).toBe("Migrated song");
     expect(active.arrangements[0].slides[0].boxes[0].words).toBe("Authoritative V2 lyrics");
-    expect(active.pendingSongV2Conflicts).toEqual([expect.objectContaining({
-      documentId: env.physical.arrangements[0]._id,
-      revisions: ["2-competing"],
-    })]);
     expect(env.db.put).not.toHaveBeenCalled();
     expect(env.db.remove).not.toHaveBeenCalled();
     expect(env.docs.get(songId)).toEqual(env.staleV1);
@@ -2267,135 +2040,23 @@ describe("authoritative Song V2 reads in controller and Undo/Redo paths", () => 
     expect(env.db.remove).not.toHaveBeenCalled();
   });
 
-  it("uses guarded automatic reconciliation when an authorized editor opens a conflicting V2 song", async () => {
+  it("opens a valid winning snapshot with retained leaves and performs no conflict cleanup", async () => {
     const env = setup();
-    const owner: ItemContentOwner = {
-      scopeId: "user-a:church-a:db-a", databaseKey: "db-a", churchId: "", accountId: "user-a",
-    };
-    env.deferredMutations.setActiveContentDatabase(owner, env.db as never);
-    env.globalFireDbInfo.canWriteSongContent = true;
     const arrangement = env.docs.get(env.physical.arrangements[0]._id);
-    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-disjoint"] });
-    const merged = clone(env.baseline);
-    merged.arrangements[0].slides[0].boxes[0].words = "Authorized disjoint merge";
-    const reconcile = jest.spyOn(env.replicationConflicts, "loadReconciledSongV2Snapshot")
-      .mockImplementation(async (...args: unknown[]) => {
-        const snapshot = args[2] as any;
-        return { ...snapshot, conflicts: undefined, hydrated: merged };
-      });
+    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-retained-leaf"] });
+    env.store.dispatch(env.itemSlice.actions.setActiveItem(env.baseline));
 
     await env.store.dispatch(env.selectControllerItem(
       { _id: songId, listId: "editor-outline", type: "song" }, env.db as never,
     ));
 
-    expect(reconcile).toHaveBeenCalledWith(env.db, songId, expect.anything(), expect.any(Function));
     expect(env.store.getState().undoable.present.item.arrangements[0].slides[0].boxes[0].words)
-      .toBe("Authorized disjoint merge");
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toBeUndefined();
-  });
-
-  it("keeps an authorized selection reconciliation valid after its first write while suppressing stale activation", async () => {
-    const env = setup();
-    const owner: ItemContentOwner = {
-      scopeId: "user-a:church-a:db-a", databaseKey: "db-a", churchId: "", accountId: "user-a",
-    };
-    env.deferredMutations.setActiveContentDatabase(owner, env.db as never);
-    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
-    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-disjoint"] });
-    const merged = clone(env.baseline);
-    merged.arrangements[0].slides[0].boxes[0].words = "Authorized disjoint merge";
-    let guardAfterSelectionChange: (() => boolean) | undefined;
-    jest.spyOn(env.replicationConflicts, "loadReconciledSongV2Snapshot")
-      .mockImplementation(async (...args: unknown[]) => {
-        const [database, , snapshot, guard] = args as [any, string, any, (() => boolean) & { onWriteCommitted?: () => void }];
-        expect(guard()).toBe(true);
-        await database.put({ ...arrangement, updatedAt: "first durable reconciliation write" });
-        guard.onWriteCommitted?.();
-        await env.store.dispatch(env.selectControllerItem(
-          { _id: "other-item", listId: "next-outline", type: "free" }, env.db as never,
-        ));
-        guardAfterSelectionChange = guard;
-        return { ...snapshot, conflicts: undefined, hydrated: merged };
-      });
-
-    await env.store.dispatch(env.selectControllerItem(
-      { _id: songId, listId: "editor-outline", type: "song" }, env.db as never,
-    ));
-
-    expect(guardAfterSelectionChange?.()).toBe(true);
-    expect(env.store.getState().undoable.present.item._id).toBe("other-item");
-    expect(env.store.getState().undoable.present.item.arrangements).toEqual([]);
-  });
-
-  it("does not reconcile or retire conflict leaves on a view-only replication refresh", async () => {
-    const env = setup();
-    const owner: ItemContentOwner = {
-      scopeId: "user-a:church-a:db-a", databaseKey: "db-a", churchId: "", accountId: "user-a",
-    };
-    env.deferredMutations.setActiveContentDatabase(owner, env.db as never);
-    env.globalFireDbInfo.canWriteSongContent = false;
-    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
-    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-competing"] });
-    env.store.dispatch(env.itemSlice.actions.setActiveItem({ ...env.baseline, contentOwner: owner }));
-
-    env.store.dispatch({
-      type: "allDocs/applyItemDocumentChange",
-      payload: { id: songId, doc: env.songPersistence.songToLibraryProjection(env.baseline) },
-    });
-    await flushListenerEffects();
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toEqual([expect.objectContaining({
-      documentId: env.physical.arrangements[0]._id,
-      revisions: ["2-competing"],
-    })]);
-
-    env.store.dispatch(env.songV2DocumentsChanged([{
-      songId, libraryChanged: false, database: env.db as never, owner,
-    }]));
-    await jest.advanceTimersByTimeAsync(50);
-    await flushListenerEffects();
-
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toEqual([expect.objectContaining({
-      documentId: env.physical.arrangements[0]._id,
-      revisions: ["2-competing"],
-    })]);
+      .toBe("Authoritative V2 lyrics");
     expect(env.db.put).not.toHaveBeenCalled();
     expect(env.db.remove).not.toHaveBeenCalled();
-    expect(env.docs.get(songId)).toEqual(env.staleV1);
-  });
-
-  it("keeps automatic reconciliation on the authorized active-song replication path", async () => {
-    const env = setup();
-    const owner: ItemContentOwner = {
-      scopeId: "user-a:church-a:db-a", databaseKey: "db-a", churchId: "", accountId: "user-a",
-    };
-    env.deferredMutations.setActiveContentDatabase(owner, env.db as never);
-    const arrangement = env.docs.get(env.physical.arrangements[0]._id);
-    env.docs.set(arrangement._id, { ...arrangement, _conflicts: ["2-disjoint"] });
-    env.store.dispatch(env.itemSlice.actions.setActiveItem({ ...env.baseline, contentOwner: owner }));
-    const merged = clone(env.baseline);
-    merged.arrangements[0].slides[0].boxes[0].words = "Safe disjoint merge";
-    const reconcile = jest.spyOn(env.replicationConflicts, "loadReconciledSongV2Snapshot")
-      .mockImplementation(async (...args: unknown[]) => {
-        const snapshot = args[2] as any;
-        return {
-          ...snapshot,
-          conflicts: undefined,
-          hydrated: merged,
-        };
-      });
-
-    env.store.dispatch(env.songV2DocumentsChanged([{
-      songId, libraryChanged: false, database: env.db as never, owner,
-    }]));
-    await jest.advanceTimersByTimeAsync(50);
-    await flushListenerEffects();
-
-    expect(reconcile).toHaveBeenCalledWith(env.db, songId, expect.anything(), expect.any(Function));
-    expect(env.store.getState().undoable.present.item.pendingRemoteItem.arrangements[0].slides[0].boxes[0].words)
-      .toBe("Safe disjoint merge");
-    expect(env.store.getState().undoable.present.item.pendingSongV2Conflicts).toBeUndefined();
-  });
-});
+    expect(env.db.get.mock.calls.some(([, options]) => options?.rev || options?.conflicts)).toBe(false);
+    expect(env.docs.get(arrangement._id)._conflicts).toEqual(["2-retained-leaf"]);
+  });});
 
 describe("song undo and redo persistence against PouchDB", () => {
   const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -2514,7 +2175,6 @@ describe("song undo and redo persistence against PouchDB", () => {
       expect(finalItem.hasPendingUpdate).toBe(false);
       expect(finalItem.hasRemoteUpdate).toBe(false);
       expect(finalItem.pendingRemoteItem).toBeNull();
-      expect(finalItem.pendingSongV2Conflicts).toBeUndefined();
       expect(await env.recoveryStorage.listSongV2AutosaveRecoveries(owner)).toEqual([]);
     } finally {
       session.release();
@@ -5738,8 +5398,11 @@ describe("store module", () => {
     await flushListenerEffects();
 
     expect(db.get).toHaveBeenCalledWith("song-1");
-    expect(db.put).toHaveBeenCalledWith(expect.objectContaining({ name: "Edited while uploading", songAudio: attachedAudio }));
+    // The audio operation already committed the same song title. The autosave
+    // acknowledges that authored intention without creating another revision.
+    expect(db.put).not.toHaveBeenCalled();
     expect(store.getState().undoable.present.item.hasPendingUpdate).toBe(false);
+    expect(store.getState().undoable.present.item.baseItem?._rev).toBe("2-song");
     expect(store.getState().undoable.present.item.songAudio).toEqual(
       attachedAudio,
     );

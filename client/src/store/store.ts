@@ -193,9 +193,6 @@ import {
   getPendingPreferenceMutations,
 } from "../utils/preferenceMutationQueue";
 import {
-  loadReconciledSongV2Snapshot, pruneResolvedSongV2Conflicts, SongV2ReplicationConflictError,
-} from "../utils/songV2ReplicationConflicts";
-import {
   sameSongV2AuthoredContent,
   SongV2MutationNotAuthorizedError,
 } from "../utils/songV2Writer";
@@ -409,7 +406,6 @@ const itemActionsThatRefreshHistoryMetadata = isAnyOf(
   itemSlice.actions.rebaseItemPersistence,
   itemSlice.actions.mergeRemoteItemUpdate,
   itemSlice.actions.bufferRemoteItemUpdate,
-  itemSlice.actions.bufferSongV2RevisionConflict,
   itemSlice.actions.applyPendingRemoteItem,
   itemSlice.actions.discardPendingRemoteItem,
   itemSlice.actions.keepLocalItemChanges,
@@ -1164,7 +1160,6 @@ const excludedActions: string[] = [
   itemSlice.actions.rebaseItemPersistence.toString(),
   itemSlice.actions.mergeRemoteItemUpdate.toString(),
   itemSlice.actions.bufferRemoteItemUpdate.toString(),
-  itemSlice.actions.bufferSongV2RevisionConflict.toString(),
   itemSlice.actions.discardPendingRemoteItem.toString(),
   itemSlice.actions.applyPendingRemoteItem.toString(),
   itemSlice.actions.applyPersistedSongAudio.toString(),
@@ -1340,7 +1335,6 @@ type PendingItemAutosave = {
   database: NonNullable<typeof db>;
   owner: ReturnType<typeof getItemMutationOwner>;
   mutationVersion: number;
-  resolveReplicationConflicts?: ItemState["pendingSongV2Conflicts"];
   recoveryRecordId?: string;
   recoveryState?: "interrupted" | "checkpoint-failed" | "needs-review" | "discard-failed" | "discarded";
   recoveryCheckpointRetryCount?: number;
@@ -1564,7 +1558,6 @@ listenerMiddleware.startListening({
       itemSlice.actions.clearTransientState,
       itemSlice.actions.markItemPersisted,
       itemSlice.actions.bufferRemoteItemUpdate,
-      itemSlice.actions.bufferSongV2RevisionConflict,
       itemSlice.actions.discardPendingRemoteItem,
       itemSlice.actions.applyPendingRemoteItem,
     );
@@ -1608,7 +1601,6 @@ listenerMiddleware.startListening({
       return;
     }
     let state = listenerApi.getState() as RootState;
-    const previousItem = (listenerApi.getOriginalState() as RootState).undoable.present.item;
     let ownedSnapshot: ItemState | undefined;
     if (itemSlice.actions.setActiveItem.match(_action)) {
       state = listenerApi.getOriginalState() as RootState;
@@ -1632,35 +1624,7 @@ listenerMiddleware.startListening({
     const explicitRemoteDecisionVersionAtStart =
       explicitRemoteDecisionByItem.get(saveKey)?.version ?? 0;
     let priorPending = pendingItemAutosaves.get(saveKey);
-    const churchIdAtStart = globalFireDbInfo.churchId;
-    const sessionTokenAtStart = dbAtStart
-      ? getContentDatabaseSessionToken(dbAtStart.name)
-      : null;
-    const mutationGuard = dbAtStart
-      ? createSongV2MutationGuard(
-        dbAtStart,
-        contentOwner,
-        churchIdAtStart,
-        sessionTokenAtStart,
-        () => sameItemMutationScope(
-          item,
-          (listenerApi.getState() as RootState).undoable.present.item,
-        ),
-      )
-      : () => false;
     if (itemSlice.actions.applyPendingRemoteItem.match(_action)) {
-      if (dbAtStart && item.docType === "song-v2-root" && previousItem.pendingSongV2Conflicts?.length) {
-        // The operator explicitly adopted the displayed revision. Retire only
-        // conflict leaves belonging to that still-current persisted content.
-        const resolved = await pruneResolvedSongV2Conflicts(dbAtStart, item, previousItem.pendingSongV2Conflicts, mutationGuard)
-          .catch(error => { console.error("Could not finish song conflict resolution", error); return undefined; });
-        const active = (listenerApi.getState() as RootState).undoable.present.item;
-        if (resolved && db === dbAtStart && !pendingItemAutosaves.has(saveKey) && sameItemMutationOwner(owner, getItemMutationOwner(active))) {
-          listenerApi.dispatch(itemSlice.actions.markItemPersisted(resolved, item));
-          const projection = songToLibraryProjection(resolved);
-          listenerApi.dispatch(allDocsSlice.actions.applyItemDocumentChange({ id: projection._id, doc: projection }));
-        }
-      }
       return;
     }
 
@@ -1697,8 +1661,6 @@ listenerMiddleware.startListening({
       database,
       owner,
       mutationVersion,
-      resolveReplicationConflicts: itemSlice.actions.keepLocalItemChanges.match(_action)
-        ? previousItem.pendingSongV2Conflicts : priorPending?.resolveReplicationConflicts,
       recoveryState: priorPending?.recoveryState === "interrupted"
         ? "interrupted" : undefined,
       recoveryRecordId: priorPending?.recoveryRecordId,
@@ -1767,49 +1729,8 @@ listenerMiddleware.startListening({
           operationIsRetained,
           operationIsNotExplicitlyDiscarded,
         );
-        let snapshot = writeBaseline.docType === "song-v2-root"
-          ? await loadSongV2Snapshot(writeDatabase, desired._id, true) : undefined;
-        if (snapshot?.conflicts?.length) {
-          const bufferRevisionConflict = (conflictSnapshot: Awaited<ReturnType<typeof loadSongV2Snapshot>>) => {
-            pauseAuthorizationAutosaveRetry(saveKey);
-            const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
-            if (
-              operationIsRetained() &&
-              sameItemMutationScope(desired, activeItem)
-            ) {
-              listenerApi.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-                item: conflictSnapshot.hydrated,
-                conflicts: conflictSnapshot.conflicts ?? [],
-              }));
-            }
-          };
-          if (!globalFireDbInfo.canWriteSongContent) {
-            bufferRevisionConflict(snapshot);
-            return;
-          }
-          try {
-            snapshot = await loadReconciledSongV2Snapshot(
-              writeDatabase,
-              desired._id,
-              snapshot,
-              writeMutationGuard,
-            );
-          } catch (error) {
-            if (error instanceof SongV2ReplicationConflictError) {
-              await retainSongV2AutosaveForReview(saveKey, currentPending);
-              pauseAuthorizationAutosaveRetry(saveKey);
-              bufferRevisionConflict(error.snapshot);
-              return;
-            }
-            if (isSongV2MutationNotAuthorizedError(error)) {
-              retainInterruptedSongV2Autosave(saveKey, currentPending, error);
-              const latest = await loadSongV2Snapshot(writeDatabase, desired._id, true).catch(() => null);
-              if (latest?.conflicts?.length) bufferRevisionConflict(latest);
-              return;
-            }
-            throw error;
-          }
-        }
+        const snapshot = writeBaseline.docType === "song-v2-root"
+          ? await loadSongV2Snapshot(writeDatabase, desired._id) : undefined;
         let db_item: DBItem = snapshot?.hydrated ?? await loadItemWithSongHydration(writeDatabase, desired._id);
         if (!operationIsRetained()) return;
         const changedFields = getItemPersistenceChanges(desired, writeBaseline);
@@ -1842,20 +1763,6 @@ listenerMiddleware.startListening({
             _.isEqual(db_item[field], desired[field]),
           );
         if (changedFields.length === 0 || alreadyCommittedGenericIntent) {
-          let conflictResolutionComplete = !currentPending.resolveReplicationConflicts?.length;
-          if (currentPending.resolveReplicationConflicts?.length) {
-            const resolved = await pruneResolvedSongV2Conflicts(
-              writeDatabase,
-              db_item,
-              currentPending.resolveReplicationConflicts,
-              writeMutationGuard,
-            );
-            if (resolved) {
-              db_item = resolved;
-              conflictResolutionComplete = true;
-            }
-            if (!operationIsRetained()) return;
-          }
           const latestState = listenerApi.getState() as RootState;
           const activeItem = latestState.undoable.present.item;
           if (
@@ -1872,7 +1779,7 @@ listenerMiddleware.startListening({
           }
           const newerPending = pendingItemAutosaves.get(saveKey);
           if (!newerPending || newerPending.mutationVersion <= mutationVersion) {
-            if (conflictResolutionComplete && currentPending.recoveryRecordId && currentPending.owner) {
+            if (currentPending.recoveryRecordId && currentPending.owner) {
               await deleteSongV2AutosaveRecovery(
                 currentPending.recoveryRecordId,
                 currentPending.owner,
@@ -1921,7 +1828,6 @@ listenerMiddleware.startListening({
               desired: currentPending.desired,
               baseline: writeBaseline,
               mutationVersion,
-              resolveReplicationConflicts: currentPending.resolveReplicationConflicts,
               status: "pending",
             });
             if (!checkpointStored) {
@@ -2138,20 +2044,6 @@ listenerMiddleware.startListening({
           throw error;
         }
         db_item = { ...db_item, _rev: result.rev };
-        let conflictResolutionComplete = !currentPending.resolveReplicationConflicts?.length;
-        if (currentPending.resolveReplicationConflicts && db_item.docType === "song-v2-root") {
-          const resolved = await pruneResolvedSongV2Conflicts(
-            writeDatabase,
-            db_item,
-            currentPending.resolveReplicationConflicts,
-            writeMutationGuard,
-          )
-            .catch(error => console.error("Could not finish song conflict resolution", error));
-          if (resolved) {
-            db_item = resolved;
-            conflictResolutionComplete = true;
-          }
-        }
 
         // Accepted input can still be in the component formatting debounce.
         // Materialize it before deciding whether this acknowledgment is current.
@@ -2180,7 +2072,6 @@ listenerMiddleware.startListening({
         }
 
         if (
-          conflictResolutionComplete &&
           pendingAfterWrite?.mutationVersion === mutationVersion &&
           currentPending.recoveryRecordId &&
           currentPending.owner
@@ -2352,38 +2243,17 @@ listenerMiddleware.startListening({
       const itemAtStart = (api.getState() as RootState).undoable.present.item;
       if (itemAtStart._id !== change.songId || itemAtStart.type !== "song") return;
       const itemOwner = getItemMutationOwner(itemAtStart);
-      const churchIdAtStart = globalFireDbInfo.churchId;
-      const mutationGuard = createSongV2MutationGuard(
-        database,
-        itemAtStart.contentOwner ?? databaseOwner,
-        churchIdAtStart,
-        sessionToken,
-        () => {
-          const current = (api.getState() as RootState).undoable.present.item;
-          return stillCurrent() && current._id === change.songId &&
-            sameItemMutationScope(itemAtStart, current) &&
-            current.baseItem === itemAtStart.baseItem;
-        },
-      );
       try {
         const pendingSnapshot = inFlightSongSnapshots.get(key);
         if (pendingSnapshot) await pendingSnapshot.catch(() => undefined);
         if (!stillCurrent()) return;
-        const snapshotPromise = loadSongV2Snapshot(database, change.songId, true);
+        const snapshotPromise = loadSongV2Snapshot(database, change.songId);
         inFlightSongSnapshots.set(key, snapshotPromise);
         let snapshot: Awaited<ReturnType<typeof loadSongV2Snapshot>>;
         try {
           snapshot = await snapshotPromise;
         } finally {
           if (inFlightSongSnapshots.get(key) === snapshotPromise) inFlightSongSnapshots.delete(key);
-        }
-        if (snapshot.conflicts?.length && globalFireDbInfo.canWriteSongContent) {
-          snapshot = await loadReconciledSongV2Snapshot(
-            database,
-            change.songId,
-            snapshot,
-            mutationGuard,
-          );
         }
         if (!stillCurrent()) return;
         const current = (api.getState() as RootState).undoable.present.item;
@@ -2393,42 +2263,12 @@ listenerMiddleware.startListening({
           return;
         }
         if (!snapshot) return;
-        if (snapshot.conflicts?.length) {
-          api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-            item: snapshot.hydrated,
-            conflicts: snapshot.conflicts,
-          }));
-          return;
-        }
         if (itemDocMatchesEditorState(snapshot.hydrated, current) ||
           (current.baseItem && itemDocMatchesEditorState(current.baseItem, snapshot.hydrated as ItemState))) return;
         // The reducer/middleware protects pending component input as well as
         // Redux drafts. Clean editors adopt through their existing UI handler.
         api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
       } catch (error) {
-        if (error instanceof SongV2ReplicationConflictError && stillCurrent()) {
-          const current = (api.getState() as RootState).undoable.present.item;
-          if (sameItemMutationOwner(itemOwner, getItemMutationOwner(current)) && current.baseItem === itemAtStart.baseItem) {
-            api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-              item: error.snapshot.hydrated, conflicts: error.snapshot.conflicts ?? [],
-            }));
-          }
-          return;
-        }
-        if (error instanceof SongV2MutationNotAuthorizedError && stillCurrent()) {
-          const latest = await loadSongV2Snapshot(database, change.songId, true).catch(() => null);
-          if (!stillCurrent()) return;
-          const current = (api.getState() as RootState).undoable.present.item;
-          if (latest?.conflicts?.length &&
-            sameItemMutationOwner(itemOwner, getItemMutationOwner(current)) &&
-            current.baseItem === itemAtStart.baseItem) {
-            api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-              item: latest.hydrated,
-              conflicts: latest.conflicts,
-            }));
-          }
-          return;
-        }
         console.error("Could not refresh changed v2 song", change.songId, error);
       } finally {
         if (songRefreshes.get(key) === request) songRefreshes.delete(key);
@@ -2507,8 +2347,6 @@ listenerMiddleware.startListening({
       (allDocsSlice.actions.applyItemDocumentChanges.match(action) &&
         action.payload.some((change) => change.id === activeId));
     const cacheHydrated = allDocsSlice.actions.hydrateItemCache.match(action);
-    let songV2Conflicts: Awaited<ReturnType<typeof loadSongV2Snapshot>>["conflicts"];
-
     if (doc) {
       if (!selectingItem && !cacheChangedActiveItem && !cacheHydrated &&
         doc.docType !== "song-v2-root" && _.isEqual(doc, previousDoc)) {
@@ -2527,9 +2365,8 @@ listenerMiddleware.startListening({
           try {
             const projection = doc;
             const database = db;
-            const snapshot = await loadSongV2Snapshot(database, activeId, true);
+            const snapshot = await loadSongV2Snapshot(database, activeId);
             doc = snapshot.hydrated;
-            songV2Conflicts = snapshot.conflicts;
             const latest = listenerApi.getState() as RootState;
             const latestItem = latest.undoable.present.item;
             if (db !== database || latestItem._id !== activeId || latestItem.listId !== listId ||
@@ -2558,9 +2395,7 @@ listenerMiddleware.startListening({
             // The cache only forwards PouchDB changes. Confirm the event's
             // revision against the current winning document; historical losing
             // leaves do not change editor eligibility.
-            const stored = currentItem.type === "song"
-              ? await database.get<DBItem & { _conflicts?: string[] }>(activeId, { conflicts: true })
-              : await database.get<DBItem>(activeId);
+            const stored = await database.get<DBItem>(activeId);
             const latestState = listenerApi.getState() as RootState;
             const latestItem = latestState.undoable.present.item;
             const cachedDoc = [
@@ -2586,18 +2421,6 @@ listenerMiddleware.startListening({
             });
           }
         }
-      }
-
-      if (songV2Conflicts?.length) {
-        // Replication owns authorized reconciliation. A read-only session must
-        // retain the leaves and surface them without adopting a partial winner.
-        if (!globalFireDbInfo.canWriteSongContent) {
-          listenerApi.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-            item: doc,
-            conflicts: songV2Conflicts,
-          }));
-        }
-        return;
       }
 
       const isSongV2Document = currentItem.docType === "song-v2-root" ||
@@ -6363,22 +6186,16 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
     : !currentItem.contentOwner ||
       currentItem.contentOwner.scopeId === "unscoped";
 
-  if (
-    (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-      itemSlice.actions.bufferSongV2RevisionConflict.match(action)) &&
-    !itemBelongsToActiveDatabase
-  ) {
+  if (itemSlice.actions.bufferRemoteItemUpdate.match(action) && !itemBelongsToActiveDatabase) {
     return action;
   }
 
   if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferSongV2RevisionConflict.match(action) ||
     itemSlice.actions.mergeRemoteItemUpdate.match(action) ||
     itemSlice.actions.markItemPersisted.match(action)) {
     flushPendingItemMutations(currentOwner);
   }
-  if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferSongV2RevisionConflict.match(action)) {
+  if (itemSlice.actions.bufferRemoteItemUpdate.match(action)) {
     const pending = pendingItemAutosaves.get(itemAutosaveKey(currentItem));
     const isSongV2Conflict = currentItem.docType === "song-v2-root" ||
       pending?.desired.docType === "song-v2-root";
@@ -6406,18 +6223,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
     const requestedRecoveryMutationVersion = recovery?.mutationVersion;
     const requestedRemoteItem = latestItem.pendingRemoteItem;
     const requestedRemoteRevision = requestedRemoteItem?._rev;
-    const songV2ConflictFingerprint = (
-      conflicts: ItemState["pendingSongV2Conflicts"],
-    ) => JSON.stringify(
-      (conflicts ?? [])
-        .map(conflict => ({
-          documentId: conflict.documentId,
-          winningRevision: conflict.winningRevision,
-          revisions: [...conflict.revisions].sort(),
-        }))
-        .sort((left, right) => left.documentId.localeCompare(right.documentId)),
-    );
-    const requestedConflicts = songV2ConflictFingerprint(latestItem.pendingSongV2Conflicts);
     const requestedMutationVersion = pendingItemAutosaves.get(saveKey)?.mutationVersion ??
       recovery?.mutationVersion;
     const beginExplicitRemoteDecision = (discarding: boolean) => {
@@ -6464,7 +6269,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
       return decisionOwnerIsCurrent() &&
         active.pendingRemoteItem?._id === requestedRemoteItem?._id &&
         active.pendingRemoteItem?._rev === requestedRemoteRevision &&
-        songV2ConflictFingerprint(active.pendingSongV2Conflicts) === requestedConflicts &&
         (!currentPending || currentPending.mutationVersion === requestedMutationVersion);
     };
     let acquiredLock = false;
@@ -6483,7 +6287,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
             currentSnapshot = await loadSongV2Snapshot(
               recovery.database,
               latestItem._id,
-              true,
             );
           } catch (error) {
             console.error("Could not verify the current song before applying the remote snapshot", error);
@@ -6501,21 +6304,13 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
             sameSongV2AuthoredContent(
               serializeSongToV2Documents(requestedRemoteItem),
               currentSnapshot,
-            ) &&
-            requestedConflicts === songV2ConflictFingerprint(currentSnapshot.conflicts);
+            );
           if (!remoteSnapshotIsCurrent) {
             // A successful save may have advanced this song after the UI
             // offered its choice. Refresh the offer and let the editor apply
             // the current snapshot after the usual clean-state checks.
-            if (currentSnapshot.conflicts?.length) {
-              api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-                item: currentSnapshot.hydrated,
-                conflicts: currentSnapshot.conflicts,
-              }));
-            } else {
-              api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(currentSnapshot.hydrated));
-              api.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
-            }
+            api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(currentSnapshot.hydrated));
+            api.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
             finishExplicitRemoteDecision();
             return action;
           }
@@ -6696,7 +6491,7 @@ const restoreSongV2RecoveryDraftInEditor = (pending: PendingItemAutosave) => {
   const loadKey = `${saveKey}:${pending.recoveryRecordId ?? pending.mutationVersion}`;
   if (queuedSongV2RecoveryReviewLoads.has(loadKey)) return;
   queuedSongV2RecoveryReviewLoads.add(loadKey);
-  void loadSongV2Snapshot(pending.database, pending.desired._id, true)
+  void loadSongV2Snapshot(pending.database, pending.desired._id)
     .then(snapshot => {
       const latestItem = store.getState().undoable.present.item;
       const currentRecovery = pendingSongV2WriteRecoveries.get(saveKey);
@@ -6706,15 +6501,8 @@ const restoreSongV2RecoveryDraftInEditor = (pending: PendingItemAutosave) => {
         !songRecoveryIsReadyForOwner(owner, pending.database) ||
         !sameItemMutationOwner(getItemMutationOwner(latestItem), owner)
       ) return;
-      if (snapshot.conflicts?.length) {
-        store.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-          item: snapshot.hydrated,
-          conflicts: snapshot.conflicts,
-        }));
-      } else {
-        store.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
-        store.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
-      }
+      store.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
+      store.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
     })
     .catch(error => console.error("Could not restore the interrupted song conflict", error))
     .finally(() => queuedSongV2RecoveryReviewLoads.delete(loadKey));
@@ -6888,7 +6676,6 @@ const loadPersistedSongV2RecoveriesForOwner = async (
         // Mutation versions are process-local. Zero makes any new edit in this
         // renderer newer while keeping this persisted predecessor first.
         mutationVersion: 0,
-        resolveReplicationConflicts: record.resolveReplicationConflicts,
         recoveryRecordId: record.id,
         recoveryState: record.status === "needs-review" ? "needs-review" : undefined,
       };

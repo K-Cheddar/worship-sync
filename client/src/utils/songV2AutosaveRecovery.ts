@@ -12,7 +12,6 @@ type PendingSongV2AutosaveRecovery = {
   desired: ItemState;
   baseline: DBItem;
   mutationVersion: number;
-  resolveReplicationConflicts?: ItemState["pendingSongV2Conflicts"];
   status: "pending" | "needs-review";
 };
 

@@ -59,8 +59,11 @@ export function creditsPublicationNeedsWrite(
   published: CreditsInfo[],
 ): boolean {
   const state = publicationState(current);
-  return !Array.isArray(state.publishedList) ||
-    !isEqual(state.publishedList, published) ||
+  const hasEquivalentEmptyList = published.length === 0 &&
+    (state.publishedList === undefined || state.publishedList === null);
+  const listMatches = hasEquivalentEmptyList ||
+    (Array.isArray(state.publishedList) && isEqual(state.publishedList, published));
+  return !listMatches ||
     sequenceNumber(state.publicationSequence) !== sequenceNumber(state.publishedSequence);
 }
 

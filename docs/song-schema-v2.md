@@ -1,4 +1,9 @@
-# Song schema v2 conflict boundaries
+# Song schema v2 storage and concurrency
+
+> The current ordinary saved-conflict policy is documented in
+> [`features/song-audio-conflicts.md`](features/song-audio-conflicts.md): use
+> PouchDB's current winner, preserve losing leaves, and do not show a review
+> prompt or automatically merge/retire historical branches.
 
 Schema v2 represents a song as a root document, arrangement documents, and
 slide documents. The root's ordered `arrangementIds` list and each arrangement's
@@ -41,6 +46,15 @@ be used when writing the legacy document with the song's original ID.
 
 Boxes remain together inside their slide document. There is no automatic
 conflict resolution in the writer.
+
+An offline replication conflict is different from an active unsaved-draft
+conflict. Ordinary snapshot reads use the winning root and manifest-referenced
+children without asking for `_conflicts` or revision bodies. If all referenced
+children validate, historical leaves do not block opening or editing. PouchDB
+retains those leaves. The next authored edit is based on the winning snapshot;
+the app does not synthesize a merge or retire branches. An actively edited
+field that changes in the current winner is still protected by the editor's
+baseline-aware draft recovery.
 
 Songs without a v2 root continue to be read from their legacy single document,
 and continue to use the v1 save path. Already-v2-backed songs use targeted
@@ -138,6 +152,13 @@ Required PUT failures throw `SongV2WriteError`, with the original `cause`,
 `remainingDocumentIds`. There is no automatic merge or overwrite. The operation
 does not report success if any required write fails.
 
+When independent offline replicas create multiple leaves for a physical
+document, normal loads and saves do not enumerate those leaves. PouchDB selects
+the current winner and retains losing revisions. A save may edit another
+physical document from that valid snapshot; editing the same changed document
+against a stale baseline remains a conflict. The application does not merge or
+retire offline branches.
+
 ### Idempotent interactive retries
 
 Interactive saves classify each intended root, arrangement, and slide update by
@@ -172,13 +193,19 @@ Couch/Pouch provides **no multi-document transaction** here. An edit to three
 existing slides may commit the first and fail on the second, leaving a partial
 edit visible. Manifest ordering prevents intentionally publishing missing
 children, but does not provide whole-song atomicity, rollback, or a consistent
-cross-document read transaction. Stable independent slide identities are
-preserved; no generations or versioned slide identities are introduced.
+cross-document read transaction. Hydration checks that every current manifest
+reference resolves to a valid child; it cannot prove that separately replicated
+documents were part of one atomic commit. Stable independent slide identities
+are preserved; no generations or versioned slide identities are introduced.
 
 The low-level explicit resume uses captured payloads and original revisions for
 pending steps, skipping acknowledged writes. Baseline-aware interactive retries
-instead reload and classify current authored content as documented above. Retry
-state is not a durable recovery journal.
+instead reload and classify current authored content as documented above. The
+store wraps interactive Song V2 autosaves in a separate owner-scoped IndexedDB
+checkpoint written before the first physical mutation. It retains partial
+progress across reload, waits for the owning database's successful initial
+replication, and serializes same-song work across same-origin windows. A genuine
+same-document authored overlap remains available through editor recovery.
 
 ### Audit and optional-field semantics
 
@@ -264,9 +291,11 @@ known does the repository load the current authoritative v2 documents. It
 validates each intended root, arrangement, or slide against the corresponding
 serialized baseline document, then rebases the intended payload onto current
 revisions and uses the existing ordered executor. Changes to the same document
-conflict; changes to different physical documents preserve each other. A slide
-being deleted is checked against its baseline too, so a concurrent slide edit
-conflicts before logical deletion.
+conflict; independent changes to different physical documents are preserved. A
+slide being deleted is checked against its baseline too, so a concurrent slide
+edit conflicts before logical deletion. A formatted lyric mutation may touch
+both a slide and its arrangement; separate Couch documents do not turn that
+multi-document edit into an atomic transaction or an automatic branch merge.
 
 This prevents stale whole-song overwrites. If the editor changed Slide A while
 the database independently changed Slide B, only Slide A is in the intent plan.

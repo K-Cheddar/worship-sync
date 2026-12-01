@@ -1,10 +1,15 @@
+﻿> Historical verification from the November 2026 disjoint-merge implementation.
+> Its merge/review/leaf-retirement behavior was superseded by Phase 6. Stable
+> formatting identities, immediate dirty-input protection, scoped cache refresh,
+> and the test results remain useful historical evidence. Current behavior and
+> current measurements are in [`phase-6-implementation-report.md`](phase-6-implementation-report.md).
 # Song v2 concurrent editing verification
 
 Branch: `in-progress-3`, baseline `93d1b7ff`.
 Test data: isolated synthetic `Better` fixtures; no live demo documents.
 
 Implementation status: **COMPLETE for the user-approved local verification scope**.
-On October 27, 2026, the user selected “Finish with local PouchDB counts only.”
+On October 27, 2026, the user selected â€œFinish with local PouchDB counts only.â€
 The implementation and required local verification are complete; authenticated
 CouchDB HTTP measurement is outside the agreed scope.
 

@@ -31,6 +31,156 @@ describe("Song v2 writer with real PouchDB over IndexedDB", () => {
     await db.destroy();
   });
 
+  it("rebases a legacy song field edit on the current winner and skips an already-saved intention", async () => {
+    const peer = new PouchDB("legacy-song-peer-" + sequence, { adapter: "idb" });
+    try {
+      await createSong(db, source());
+      await db.replicate.to(peer);
+      const baseline = await loadSong(db, "real-song");
+      const titleEdit = copy(baseline);
+      titleEdit.name = "Peer title";
+      await saveSong(db, titleEdit, baseline);
+      await db.replicate.to(peer);
+
+      const linksEdit = copy(baseline);
+      linksEdit.songLinks = [{ id: "link-1", label: "Reference", url: "https://example.com/song" }];
+      const put = jest.spyOn(peer, "put");
+      const saved = await saveSong(peer, linksEdit, baseline);
+
+      expect(saved.name).toBe("Peer title");
+      expect(saved.songLinks).toEqual(linksEdit.songLinks);
+      expect(put).toHaveBeenCalledTimes(1);
+
+      const revision = saved._rev;
+      const updatedAt = saved.updatedAt;
+      const noOp = await saveSong(peer, linksEdit, baseline);
+      expect(noOp._rev).toBe(revision);
+      expect(noOp.updatedAt).toBe(updatedAt);
+      expect(put).toHaveBeenCalledTimes(1);
+      expect((await loadSong(peer, "real-song")).name).toBe("Peer title");
+    } finally {
+      await peer.destroy();
+    }
+  });
+
+  it("retries a legacy revision race against the winner and keeps the peer's unrelated field", async () => {
+    await createSong(db, source());
+    const baseline = await loadSong(db, "real-song");
+    const desired = copy(baseline);
+    desired.songLinks = [{ id: "link-race", label: "Reference", url: "https://example.com/race" }];
+    const originalPut = db.put.bind(db);
+    let injectedRace = false;
+    const put = jest.spyOn(db, "put").mockImplementation(async next => {
+      if (!injectedRace) {
+        injectedRace = true;
+        const current = await db.get<DBItem>("real-song");
+        await originalPut({ ...current, name: "Concurrent title" });
+        throw Object.assign(new Error("revision conflict"), { status: 409 });
+      }
+      return originalPut(next);
+    });
+
+    const saved = await saveSong(db, desired, baseline);
+
+    expect(put).toHaveBeenCalledTimes(2);
+    expect(saved.name).toBe("Concurrent title");
+    expect(saved.songLinks).toEqual(desired.songLinks);
+    expect((await loadSong(db, "real-song")).name).toBe("Concurrent title");
+  });
+
+  it("uses the legacy winner without historical reads and leaves incompatible offline leaves untouched", async () => {
+    const peer = new PouchDB("legacy-song-conflict-peer-" + sequence, { adapter: "idb" });
+    try {
+      await createSong(db, source());
+      await db.replicate.to(peer);
+      const baseline = await loadSong(db, "real-song");
+      const left = copy(baseline);
+      const right = copy(baseline);
+      left.name = "Offline left";
+      right.name = "Offline right";
+      await saveSong(db, left, baseline);
+      await saveSong(peer, right, baseline);
+      await db.replicate.to(peer);
+      await peer.replicate.to(db);
+
+      const put = jest.spyOn(db, "put");
+      const get = jest.spyOn(db, "get");
+      const latest = await loadSong(db, "real-song");
+      const intended = copy(baseline);
+      intended.name = "Follow-up edit";
+
+      await expect(saveSong(db, intended, baseline)).rejects.toMatchObject({
+        code: "LEGACY_SONG_CONCURRENT_EDIT",
+        fields: ["name"],
+      });
+
+      expect(put).not.toHaveBeenCalled();
+      expect(get.mock.calls.some(([, options]) =>
+        (options as unknown as { rev?: string })?.rev,
+      )).toBe(false);
+      const physical = await db.get<DBItem & { _conflicts?: string[] }>("real-song", { conflicts: true });
+      expect(physical._conflicts).toHaveLength(1);
+      expect((await loadSong(db, "real-song"))._rev).toBe(latest._rev);
+    } finally {
+      await peer.destroy();
+    }
+  });
+
+  it("opens and edits a valid winning snapshot with retained historical leaves", async () => {
+    const peer = new PouchDB("song-v2-winning-peer-" + sequence, { adapter: "idb" });
+    try {
+      await createSongV2(db, source());
+      await db.replicate.to(peer);
+      const baseline = await loadSongV2Snapshot(db, "real-song");
+      const left = copy(baseline.hydrated);
+      const right = copy(baseline.hydrated);
+      left.arrangements[0].slides[0].boxes[0].words = "Offline left";
+      right.arrangements[0].slides[0].boxes[0].words = "Offline right";
+      await saveSong(db, left, baseline.hydrated, undefined, baseline);
+      await saveSong(peer, right, baseline.hydrated, undefined, baseline);
+      await db.replicate.to(peer);
+      await peer.replicate.to(db);
+
+      const current = await loadSongV2Snapshot(db, "real-song");
+      expect(current.hydrated.arrangements[0].slides[0].boxes[0].words)
+        .not.toBe("Words 1");
+      const firstSlideId = current.slides[0]._id;
+      const physicalBefore = await db.get<DBItem & { _conflicts?: string[] }>(firstSlideId, { conflicts: true });
+      expect(physicalBefore._conflicts).toHaveLength(1);
+
+      const edited = copy(current.hydrated);
+      edited.arrangements[0].slides[1].boxes[0].words = "Winner based edit";
+      const put = jest.spyOn(db, "put");
+      const get = jest.spyOn(db, "get");
+      const readsBefore = get.mock.calls.length;
+      const saved = await saveSong(db, edited, current.hydrated, undefined, current);
+      const readsDuringSave = get.mock.calls.slice(readsBefore);
+
+      expect(saved.arrangements[0].slides[1].boxes[0].words).toBe("Winner based edit");
+      expect(put.mock.calls.map(([document]) => document._id))
+        .toEqual(["song-v2:slide:real-song:a:s2"]);
+      expect(readsDuringSave.some(([, options]) => {
+        const requested = options as unknown as { rev?: string; conflicts?: boolean };
+        return requested?.rev || requested?.conflicts;
+      })).toBe(false);
+      const physicalAfter = await db.get<DBItem & { _conflicts?: string[] }>(firstSlideId, { conflicts: true });
+      expect(physicalAfter._conflicts).toEqual(physicalBefore._conflicts);
+    } finally {
+      await peer.destroy();
+    }
+  });
+
+  it("does not recreate a deleted legacy song from a stale edit", async () => {
+    await createSong(db, source());
+    const baseline = await loadSong(db, "real-song");
+    await deleteSong(db, "real-song");
+    const stale = copy(baseline);
+    stale.name = "Stale edit";
+
+    await expect(saveSong(db, stale, baseline)).rejects.toMatchObject({ status: 404 });
+    await expect(db.get("real-song")).rejects.toMatchObject({ status: 404 });
+  });
+
   it("independent slide writes survive the same stale baseline, but same-slide writes get a real 409", async () => {
     await createSongV2(db, source());
     const baseline = await loadSongV2Snapshot(db, "real-song");

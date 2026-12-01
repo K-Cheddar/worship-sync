@@ -7,6 +7,7 @@ import { putCreditDoc } from "./dbUtils";
 import {
   allocateCreditsPublicationSequence,
   commitCreditsPublication,
+  creditsPublicationNeedsWrite,
   publishCreditsListIfNeeded,
   isCreditsPublicationFresh,
 } from "./creditsPublication";
@@ -21,7 +22,7 @@ const mockMetrics = {
   metadataChanges: 0,
   listChanges: 0,
 };
-let mockState: Record<string, unknown> | undefined;
+let mockState: Record<string, unknown> | null | undefined;
 jest.mock("firebase/database", () => ({
   ref: (_db: unknown, path: string) => path,
   get: jest.fn(async () => {
@@ -183,5 +184,99 @@ it("uses a new ticket when a matching list has an outstanding publication sequen
   });
   expect(mockState).toEqual({
     publishedList: published, publicationSequence: 9, publishedSequence: 9,
+  });
+});
+
+it.each([
+  ["a missing list", { publicationSequence: 4, publishedSequence: 4 }],
+  ["a null list", { publishedList: null, publicationSequence: 4, publishedSequence: 4 }],
+  ["a missing Firebase value", undefined],
+  ["a null Firebase value", null],
+])("does not publish unchanged empty credits when Firebase has %s", async (_label, state) => {
+  const firebase = {} as Database;
+  mockState = state as Record<string, unknown> | null | undefined;
+  resetCounters();
+
+  await attemptPublish(firebase, []);
+
+  expect(counters()).toEqual({
+    attempts: 1, reads: 1, transactions: 0, commits: 0, sequenceAllocations: 0,
+    metadataChanges: 0, listChanges: 0,
+  });
+});
+
+it("clears nonempty credits once and treats Firebase's omitted empty value as unchanged", async () => {
+  const firebase = {} as Database;
+  const oldCredits: CreditsInfo[] = [{ id: "band", heading: "Band", text: "Serving", hidden: false }];
+  mockState = { publishedList: oldCredits, publicationSequence: 5, publishedSequence: 5 };
+  resetCounters();
+
+  await attemptPublish(firebase, []);
+
+  expect(counters()).toEqual({
+    attempts: 1, reads: 1, transactions: 2, commits: 2, sequenceAllocations: 1,
+    metadataChanges: 1, listChanges: 1,
+  });
+  expect(mockState).toEqual({ publishedList: [], publicationSequence: 6, publishedSequence: 6 });
+
+  // Model RTDB's empty-array normalization as a null/omitted child value.
+  mockState = { publicationSequence: 6, publishedSequence: 6 };
+  resetCounters();
+  await attemptPublish(firebase, []);
+  await attemptPublish(firebase, []);
+
+  expect(counters()).toEqual({
+    attempts: 2, reads: 2, transactions: 0, commits: 0, sequenceAllocations: 0,
+    metadataChanges: 0, listChanges: 0,
+  });
+});
+
+it("keeps empty-list sequence gaps fenced and rejects an older nonempty publication after a clear", async () => {
+  const firebase = {} as Database;
+  const oldCredits: CreditsInfo[] = [{ id: "band", heading: "Band", text: "Stale", hidden: false }];
+  mockState = { publishedList: null, publicationSequence: 8, publishedSequence: 7 };
+  resetCounters();
+
+  await attemptPublish(firebase, []);
+
+  expect(mockState).toEqual({ publishedList: [], publicationSequence: 9, publishedSequence: 9 });
+  expect(counters()).toEqual({
+    attempts: 1, reads: 1, transactions: 2, commits: 2, sequenceAllocations: 1,
+    metadataChanges: 1, listChanges: 1,
+  });
+
+  const olderSequence = await allocateCreditsPublicationSequence(firebase, "church", () => true);
+  const clearSequence = await allocateCreditsPublicationSequence(firebase, "church", () => true);
+  expect(olderSequence).toBe(10);
+  expect(clearSequence).toBe(11);
+  expect(await commitCreditsPublication(firebase, "church", clearSequence!, [], () => true)).toBe(true);
+  expect(await commitCreditsPublication(firebase, "church", olderSequence!, oldCredits, () => true)).toBe(false);
+  expect(mockState).toEqual({ publishedList: [], publicationSequence: 11, publishedSequence: 11 });
+});
+
+it("does not normalize malformed nonempty publication content into an intentional empty list", async () => {
+  const firebase = {} as Database;
+  mockState = { publishedList: { unexpected: "content" }, publicationSequence: 2, publishedSequence: 2 };
+  resetCounters();
+
+  expect(creditsPublicationNeedsWrite(mockState, [])).toBe(true);
+  await attemptPublish(firebase, []);
+
+  expect(mockState).toEqual({ publishedList: [], publicationSequence: 3, publishedSequence: 3 });
+});
+
+it("keeps multiple idle controllers and reconnects read-only after credits were cleared", async () => {
+  const firebase = {} as Database;
+  mockState = { publishedList: null, publicationSequence: 12, publishedSequence: 12 };
+  resetCounters();
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await attemptPublish(firebase, []);
+    await attemptPublish(firebase, []);
+  }
+
+  expect(counters()).toEqual({
+    attempts: 6, reads: 6, transactions: 0, commits: 0, sequenceAllocations: 0,
+    metadataChanges: 0, listChanges: 0,
   });
 });

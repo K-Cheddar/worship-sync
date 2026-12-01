@@ -130,10 +130,11 @@ test("provisions an initial outline and registry before controllers receive acce
   assert.ok(calls.filter(({ method }) => method === "PUT").every(({ headers }) => headers["If-None-Match"] === "*"));
 });
 
-test("finishes a partial initial provision on retry without rewriting the first document", async () => {
+test("finishes a partial initial provision after a retry generates new timestamps without rewriting completed documents", async () => {
   const docs = new Map();
   let failRegistryPut = true;
   let outlinePuts = 0;
+  let registryPuts = 0;
   const request = async (options) => {
     const id = decodeURIComponent(options.url.split("/").at(-1));
     if (options.method === "GET") {
@@ -146,22 +147,56 @@ test("finishes a partial initial provision on retry without rewriting the first 
       throw new Error("temporary CouchDB failure");
     }
     if (id === "New Outline") outlinePuts += 1;
+    if (id === "ItemLists") registryPuts += 1;
     docs.set(id, { ...options.data, _rev: "1-created" });
     return { status: 201, data: { ok: true } };
   };
 
-  const options = {
+  const firstRequest = {
     host: "db.example.com",
     user: "admin",
     password: "secret",
     request,
     createdAt: "2026-11-30T12:00:00.000Z",
   };
-  await assert.rejects(provisionInitialOutlineDocuments("church_retry", options), /temporary CouchDB failure/);
-  await provisionInitialOutlineDocuments("church_retry", options);
+  await assert.rejects(provisionInitialOutlineDocuments("church_retry", firstRequest), /temporary CouchDB failure/);
+  await provisionInitialOutlineDocuments("church_retry", {
+    ...firstRequest,
+    createdAt: "2026-11-30T12:01:00.000Z",
+  });
 
   assert.equal(outlinePuts, 1);
+  assert.equal(registryPuts, 1);
+  assert.equal(docs.get("New Outline").createdAt, "2026-11-30T12:00:00.000Z");
   assert.ok(docs.has("ItemLists"));
+});
+
+test("does not rewrite completed registry content when a retry supplies another timestamp", async () => {
+  const docs = new Map();
+  let puts = 0;
+  const request = async (options) => {
+    const id = decodeURIComponent(options.url.split("/").at(-1));
+    if (options.method === "GET") {
+      return docs.has(id)
+        ? { status: 200, data: docs.get(id) }
+        : { status: 404, data: { error: "not_found" } };
+    }
+    puts += 1;
+    docs.set(id, { ...options.data, _rev: "1-created" });
+    return { status: 201, data: { ok: true } };
+  };
+
+  await provisionInitialOutlineDocuments("church_retry", {
+    host: "db.example.com", user: "admin", password: "secret", request,
+    createdAt: "2026-11-30T12:00:00.000Z",
+  });
+  await provisionInitialOutlineDocuments("church_retry", {
+    host: "db.example.com", user: "admin", password: "secret", request,
+    createdAt: "2026-11-30T12:01:00.000Z",
+  });
+
+  assert.equal(puts, 2);
+  assert.equal(docs.get("ItemLists").createdAt, "2026-11-30T12:00:00.000Z");
 });
 
 test("does not overwrite a pre-existing initial outline with different content", async () => {

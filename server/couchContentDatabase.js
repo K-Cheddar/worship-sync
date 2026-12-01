@@ -24,6 +24,15 @@ export const toWorshipSyncContentDbName = (contentDatabaseKey) => {
 const couchAuthHeader = ({ user, password }) =>
   `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`;
 
+const initialDocumentMatches = (current, expected) =>
+  Object.entries(expected).every(([key, value]) => {
+    // A request retry may create a fresh timestamp. The initial documents are
+    // immutable defaults, so timestamps do not distinguish a completed
+    // provisioning step from the same step requested again.
+    if (key === "createdAt" || key === "updatedAt") return true;
+    return JSON.stringify(current?.[key]) === JSON.stringify(value);
+  });
+
 /**
  * PUT the church content database. Idempotent: already-exists (412) is success.
  * @returns {Promise<{ dbName: string, created: boolean }>}
@@ -133,10 +142,7 @@ export const provisionInitialOutlineDocuments = async (
       validateStatus: (status) => status === 200 || status === 404,
     });
     if (current.status === 200) {
-      const matches = Object.entries(doc).every(([key, value]) =>
-        JSON.stringify(current.data?.[key]) === JSON.stringify(value),
-      );
-      if (matches) continue;
+      if (initialDocumentMatches(current.data, doc)) continue;
       const error = new Error(`The initial outline document ${doc._id} already exists with different content.`);
       error.statusCode = 409;
       throw error;
@@ -157,9 +163,7 @@ export const provisionInitialOutlineDocuments = async (
       headers,
       validateStatus: (status) => status === 200 || status === 404,
     });
-    const matches = raced.status === 200 && Object.entries(doc).every(([key, value]) =>
-      JSON.stringify(raced.data?.[key]) === JSON.stringify(value),
-    );
+    const matches = raced.status === 200 && initialDocumentMatches(raced.data, doc);
     if (!matches) {
       const error = new Error(`Could not verify the initial outline document ${doc._id}.`);
       error.statusCode = 409;

@@ -381,7 +381,6 @@ export const itemSlice = createSlice({
       resetBackgroundTargetUi(state);
       state.baseItem = createItemSnapshot(action.payload);
       state.pendingRemoteItem = null;
-      state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
       state.itemPersistenceError = null;
@@ -402,7 +401,6 @@ export const itemSlice = createSlice({
       state.baseItem = baseline ?? current.baseItem;
       state.songAudio = current.songAudio;
       state.pendingRemoteItem = current.pendingRemoteItem;
-      state.pendingSongV2Conflicts = current.pendingSongV2Conflicts;
       state.hasRemoteUpdate = current.hasRemoteUpdate;
       state.remoteUpdateReason = current.remoteUpdateReason;
       state.itemPersistenceError = current.itemPersistenceError;
@@ -419,7 +417,7 @@ export const itemSlice = createSlice({
       const currentBaseline = baseline ?? current.baseItem;
       state.hasPendingUpdate = currentBaseline
         ? getItemPersistenceChanges(state, currentBaseline).length > 0 ||
-          !!current.pendingSongV2Conflicts?.length || !!current.remoteUpdateReason
+          !!current.remoteUpdateReason
         : !!current.hasPendingUpdate;
     },
     replaceMediaReferencesInActiveItem: (
@@ -683,13 +681,12 @@ export const itemSlice = createSlice({
         state.itemPersistenceError = null;
         state.hasPendingUpdate = getItemPersistenceChanges(
           state, persistedSnapshot ?? action.payload,
-        ).length > 0 || !!state.pendingSongV2Conflicts?.length || !!state.remoteUpdateReason;
+        ).length > 0 || !!state.remoteUpdateReason;
         if (!state.hasPendingUpdate) {
           state.pendingRemoteItem = null;
-          state.pendingSongV2Conflicts = undefined;
           state.hasRemoteUpdate = false;
           state.remoteUpdateReason = null;
-        } else if (state.pendingRemoteItem && !state.pendingSongV2Conflicts?.length && !state.remoteUpdateReason) {
+        } else if (state.pendingRemoteItem && !state.remoteUpdateReason) {
           state.pendingRemoteItem = action.payload;
         }
       },
@@ -700,7 +697,7 @@ export const itemSlice = createSlice({
       state.hasPendingUpdate = getItemPersistenceChanges(
         state,
         action.payload,
-      ).length > 0 || !!state.pendingSongV2Conflicts?.length || !!state.remoteUpdateReason;
+      ).length > 0 || !!state.remoteUpdateReason;
     },
     mergeRemoteItemUpdate: (state, action: PayloadAction<{
       document: DBItem;
@@ -720,21 +717,12 @@ export const itemSlice = createSlice({
       state.hasPendingUpdate = getItemPersistenceChanges(
         state,
         persistedSnapshot ?? action.payload.document,
-      ).length > 0 || !!state.pendingSongV2Conflicts?.length || !!state.remoteUpdateReason;
+      ).length > 0 || !!state.remoteUpdateReason;
     },
     bufferRemoteItemUpdate: (state, action: PayloadAction<DBItem>) => {
       if (state._id !== action.payload._id) return;
       state.pendingRemoteItem = action.payload;
       state.hasRemoteUpdate = true;
-    },
-    bufferSongV2RevisionConflict: (state, action: PayloadAction<{
-      item: DBItem; conflicts: NonNullable<ItemState["pendingSongV2Conflicts"]>;
-    }>) => {
-      if (state._id !== action.payload.item._id) return;
-      state.pendingRemoteItem = action.payload.item;
-      state.pendingSongV2Conflicts = action.payload.conflicts;
-      state.hasRemoteUpdate = true;
-      state.hasPendingUpdate = true;
     },
     setRemoteUpdateReason: (state, action: PayloadAction<ItemState["remoteUpdateReason"]>) => {
       state.remoteUpdateReason = action.payload ?? null;
@@ -747,7 +735,6 @@ export const itemSlice = createSlice({
     },
     discardPendingRemoteItem: (state) => {
       state.pendingRemoteItem = null;
-      state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
     },
@@ -771,7 +758,6 @@ export const itemSlice = createSlice({
       resetBackgroundTargetUi(state);
       state.baseItem = createItemSnapshot(state.pendingRemoteItem);
       state.pendingRemoteItem = null;
-      state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
       state.itemPersistenceError = null;
@@ -779,14 +765,12 @@ export const itemSlice = createSlice({
     },
     keepLocalItemChanges: (state) => {
       if (!state.pendingRemoteItem) return;
-      const hasRevisionConflicts = !!state.pendingSongV2Conflicts?.length;
       state.baseItem = createItemSnapshot(state.pendingRemoteItem);
       state.pendingRemoteItem = null;
-      state.pendingSongV2Conflicts = undefined;
       state.hasRemoteUpdate = false;
       state.remoteUpdateReason = null;
       state.itemPersistenceError = null;
-      state.hasPendingUpdate = hasRevisionConflicts || !itemDocMatchesEditorState(
+      state.hasPendingUpdate = !itemDocMatchesEditorState(
         state.baseItem!,
         state,
       );
@@ -1425,7 +1409,6 @@ export const {
   setShouldSendTo,
   forceUpdate,
   bufferRemoteItemUpdate,
-  bufferSongV2RevisionConflict,
   discardPendingRemoteItem,
   applyPendingRemoteItem,
   keepLocalItemChanges,
