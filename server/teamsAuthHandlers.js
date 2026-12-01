@@ -57,6 +57,7 @@ import {
   readAssignmentCellHolderId,
   readAssignmentResponse,
 } from "./scheduleResponses.js";
+import { primaryAssignmentCreatedAtForChange } from "./schedulingAssignmentTiming.js";
 import { createVolunteerOperations } from "./volunteerOperations.js";
 import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
 import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailabilityEmailOperations.js";
@@ -1889,9 +1890,17 @@ export const createTeamsAuthHandlers = ({
     const db = requireFirestore();
     const buildSchedule = (current) => {
       const now = nowIso();
+      const assignments = payload.assignments || current?.assignments || {};
       return {
         ...(current || {}),
         ...payload,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: current?.assignments || {},
+          assignments,
+          previousCreatedAt: current?.primaryAssignmentCreatedAt || {},
+          changedAt: now,
+          initializeMissing: !current,
+        }),
         scheduleId,
         churchId,
         archivedAt: null,
@@ -7518,7 +7527,11 @@ export const createTeamsAuthHandlers = ({
         current.assignments,
       );
       if (!changed) return;
-      const patch = { assignments: nextAssignments, ...touch };
+      const patch = { assignments: nextAssignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: current.assignments || {}, assignments: nextAssignments,
+          previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: touch.updatedAt,
+        }), ...touch };
       if (transaction) transaction.update(ref, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
     };
@@ -12009,15 +12022,20 @@ export const createTeamsAuthHandlers = ({
           allowCrossTeamConflict,
           currentSchedule: current,
         });
+        const updatedAt = nowIso();
         const nextSchedule = {
           ...current,
           assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: current.assignments || {}, assignments,
+            previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           guests,
           responses: prunedResponsesForAssignments(
             current.responses,
             assignments,
           ),
-          updatedAt: nowIso(),
+          updatedAt,
           updatedByUid: adminUserId,
         };
         await setDoc(COLLECTIONS.teamSchedules, scheduleId, nextSchedule, {
@@ -12130,8 +12148,13 @@ export const createTeamsAuthHandlers = ({
           targetOccurrenceId: serviceId,
         });
       }
+      const updatedAt = nowIso();
       const update = {
         assignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
         guests: resolvedGuest.guests,
         // Re-derived against the new map so an answer cannot outlive the slot
         // it was about. Without this, clearing someone and putting them back
@@ -12140,7 +12163,7 @@ export const createTeamsAuthHandlers = ({
           schedule.responses,
           assignments,
         ),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
       };
       // Use update (not set with merge) so the assignments map is replaced
@@ -12205,13 +12228,18 @@ export const createTeamsAuthHandlers = ({
         });
       }
 
+      const updatedAt = nowIso();
       return {
         guests,
         ...(remove ? {
           assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           responses: prunedResponsesForAssignments(schedule.responses, assignments),
         } : {}),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
       };
     };
@@ -12480,10 +12508,15 @@ export const createTeamsAuthHandlers = ({
         const team = await assertTeamEntityInChurch("team", schedule.teamId, churchId, { label: "Team" });
         const candidateSchedules = await listScheduleConflictCandidates({ churchId, schedule, occurrenceIds: [...new Set(changes.map((change) => change.serviceId))] });
         const result = await applyBatch(schedule, team, candidateSchedules);
+        const updatedAt = nowIso();
         const update = {
           assignments: result.assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments: result.assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
-          updatedAt: nowIso(),
+          updatedAt,
           updatedByUid: adminUserId,
         };
         const nextSchedule = { ...schedule, ...update };
@@ -12526,10 +12559,15 @@ export const createTeamsAuthHandlers = ({
         boundedForPreparation: Boolean(automationFence),
       });
       const result = await applyBatch(schedule, team, candidateSchedules, transaction);
+      const updatedAt = nowIso();
       const update = result.accepted.length ? {
         assignments: result.assignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments: result.assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
         responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
       } : {};
       if (result.accepted.length) transaction.update(scheduleRef, update);
@@ -12653,12 +12691,17 @@ export const createTeamsAuthHandlers = ({
         confirmedFingerprint: allowCrossTeamConflict,
         targetOccurrenceId: serviceId,
       });
+      const updatedAt = nowIso();
       await setDoc(
         COLLECTIONS.teamSchedules,
         scheduleId,
         {
           assignments,
-          updatedAt: nowIso(),
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
+          updatedAt,
           updatedByUid: adminUserId,
         },
         { merge: true },
@@ -12771,9 +12814,14 @@ export const createTeamsAuthHandlers = ({
         confirmedFingerprint: allowCrossTeamConflict,
         targetOccurrenceId: serviceId,
       });
+      const updatedAt = nowIso();
       const update = {
         assignments,
-        updatedAt: nowIso(),
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
+        updatedAt,
         updatedByUid: adminUserId,
       };
       transaction.update(scheduleRef, update);
@@ -18030,6 +18078,7 @@ export const createTeamsAuthHandlers = ({
                   importedGuests.forEach((guest) => {
                     if (!guestIds.has(guest.guestId)) guests.push(guest);
                   });
+                  const updatedAt = nowIso();
                   return {
                     ...current,
                     name: payload.name,
@@ -18048,9 +18097,13 @@ export const createTeamsAuthHandlers = ({
                       .at(-1),
                     occurrences,
                     assignments,
+                    primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+                      previousAssignments: current.assignments || {}, assignments,
+                      previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+                    }),
                     additionalPositionSlots,
                     guests,
-                    updatedAt: nowIso(),
+                    updatedAt,
                     updatedByUid: admin.user.uid,
                   };
                 };
@@ -23471,6 +23524,7 @@ export const createTeamsAuthHandlers = ({
               await updateDocFields(COLLECTIONS.churches, churchId, {
                 serviceTimeZone,
                 serviceTimeZoneRevision: revision,
+                serviceTimeZoneUpdatedAt: nowIso(),
               });
               invalidateChurchServiceTimeZone(churchId);
               emitChurchServiceTimeZoneInvalidation(churchId, revision);

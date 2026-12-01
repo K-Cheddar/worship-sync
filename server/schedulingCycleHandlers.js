@@ -354,6 +354,9 @@ export const createSchedulingCycleHandlers = ({
         churchId,
         expectedRevision,
         buildNext: (current, revision, timestamp) => {
+          const reminderTimingChanged = !current ||
+            Number(current.settings?.upcomingServiceReminderAfterDays ?? 7) !== settings.upcomingServiceReminderAfterDays ||
+            String(current.settings?.localExecutionTime || "09:00") !== settings.localExecutionTime;
           return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
@@ -378,6 +381,8 @@ export const createSchedulingCycleHandlers = ({
           automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
           automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
           automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+          upcomingServiceReminderTimingUpdatedAt: reminderTimingChanged ? timestamp :
+            current?.upcomingServiceReminderTimingUpdatedAt || current?.updatedAt || current?.createdAt || timestamp,
           automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
           automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
@@ -455,6 +460,9 @@ export const createSchedulingCycleHandlers = ({
           const previousReminderMode = current?.automaticUpcomingServiceRemindersMode || "inherit";
           const wasReminderEnabled = previousReminderMode !== "disabled";
           const isReminderEnabled = nextReminderMode !== "disabled";
+          const reminderTimingChanged = nextReminderMode !== previousReminderMode ||
+            (nextReminderMode === "customize" && Number(upcomingServiceReminderAfterDays ??
+              current?.automaticUpcomingServiceReminderAfterDays ?? 7) !== Number(current?.automaticUpcomingServiceReminderAfterDays ?? 7));
           return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
@@ -475,6 +483,8 @@ export const createSchedulingCycleHandlers = ({
           automaticAssignmentConfirmationFollowUpsDisabledAt: isConfirmationEnabled
             ? null : (wasConfirmationEnabled ? timestamp : current?.automaticAssignmentConfirmationFollowUpsDisabledAt || timestamp),
           automaticUpcomingServiceRemindersMode: nextReminderMode,
+          upcomingServiceReminderTimingUpdatedAt: reminderTimingChanged ? timestamp :
+            current?.upcomingServiceReminderTimingUpdatedAt || current?.updatedAt || current?.createdAt || timestamp,
           automaticUpcomingServiceReminderAfterDays: nextReminderMode === "customize"
             ? Number(upcomingServiceReminderAfterDays ?? current?.automaticUpcomingServiceReminderAfterDays ?? 7)
             : null,

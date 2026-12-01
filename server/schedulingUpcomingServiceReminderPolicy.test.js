@@ -5,6 +5,8 @@ import {
   addChurchCalendarDays,
   evaluateUpcomingServiceReminderSpacing,
   resolveUpcomingServiceReminderAuthorization,
+  upcomingServiceReminderDeliveryDeadlineAt,
+  upcomingServiceReminderDeliveryWindowOpen,
   upcomingServiceReminderDueAt,
 } from "./schedulingUpcomingServiceReminderPolicy.js";
 
@@ -76,4 +78,18 @@ test("related automatic email spacing waits 24 hours or suppresses within a day 
     serviceStartAt: "2026-12-05T10:00:00.000Z" }), { eligible: false, retryAt: null, suppressed: true });
   assert.equal(evaluateUpcomingServiceReminderSpacing({ acceptedAt: "2026-12-03T10:00:00.000Z", now,
     serviceStartAt: "2026-12-12T15:00:00.000Z" }).eligible, true);
+});
+
+test("reminder recovery deadline is the earlier of due plus 72 hours and service start", () => {
+  const dueAt = "2026-12-05T14:00:00.000Z";
+  assert.equal(upcomingServiceReminderDeliveryDeadlineAt({ dueAt, serviceStartAt: "2026-12-12T14:00:00.000Z" }),
+    "2026-12-08T14:00:00.000Z");
+  assert.equal(upcomingServiceReminderDeliveryDeadlineAt({ dueAt, serviceStartAt: "2026-12-06T14:00:00.000Z" }),
+    "2026-12-06T14:00:00.000Z");
+  assert.equal(upcomingServiceReminderDeliveryWindowOpen({ dueAt, serviceStartAt: "2026-12-12T14:00:00.000Z",
+    now: "2026-12-08T13:59:59.999Z" }), true);
+  assert.equal(upcomingServiceReminderDeliveryWindowOpen({ dueAt, serviceStartAt: "2026-12-12T14:00:00.000Z",
+    now: "2026-12-08T14:00:00.000Z" }), false);
+  assert.equal(upcomingServiceReminderDeliveryWindowOpen({ dueAt, serviceStartAt: "2026-12-06T14:00:00.000Z",
+    now: "2026-12-06T14:00:00.000Z" }), false);
 });

@@ -250,7 +250,7 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
 export const finishScheduleAssignmentEmail = async ({ db, ref, coverageRows, claimToken, actionRef = null,
   actionClaimToken = null, now = () => new Date(), status,
   failureClassification, reviewReason = null, nextAttemptAt = null, safeToRetryUntil = null,
-  providerMessageId = null, lastError = null, timestamp }) =>
+  providerMessageId = null, lastError = null, clearProviderDispatchClaim = false, timestamp }) =>
   db.runTransaction(async (transaction) => {
     const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
       transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
@@ -261,12 +261,14 @@ export const finishScheduleAssignmentEmail = async ({ db, ref, coverageRows, cla
     const updatedAt = timestamp();
     transaction.set(ref, { status, failureClassification, reviewReason, nextAttemptAt, safeToRetryUntil,
       ...(providerMessageId ? { providerMessageId } : {}),
+      ...(clearProviderDispatchClaim ? { providerDispatchClaimToken: null, providerDispatchClaimedAt: null } : {}),
       lastError, ...(status !== "unknown" ? { claimToken: null, sendLeaseExpiresAt: null } : {}),
       updatedAt }, { merge: true });
     for (let index = 0; index < coverageRows.length; index += 1) {
       const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
       if (current?.claimToken !== claimToken) continue;
       transaction.set(coverageRows[index].ref, { status, failureClassification, reviewReason, nextAttemptAt,
+        ...(clearProviderDispatchClaim ? { providerDispatchClaimToken: null, providerDispatchClaimedAt: null } : {}),
         ...(status !== "unknown" ? { claimToken: null, sendLeaseExpiresAt: null } : {}),
         updatedAt }, { merge: true });
     }

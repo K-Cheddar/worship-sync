@@ -11,6 +11,8 @@ import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts"
 import { renderScheduleAssignmentEmail } from "../email-templates/renderEmail.tsx";
 import { createSchedulingAutomationProcessor } from "./schedulingAutomationProcessor.js";
 import { createSchedulingUpcomingServiceReminderOperation } from "./schedulingUpcomingServiceReminder.js";
+import { scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
+import { primaryAssignmentCreatedAtForChange } from "./schedulingAssignmentTiming.js";
 import { schedulingSettingsIdFor } from "./schedulingCycles.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
@@ -27,6 +29,25 @@ const dueNow = () => new Date("2026-12-05T15:00:00.000Z");
 const activatedAt = "2026-11-20T14:00:00.000Z";
 const automationActivatedAt = "2026-11-01T13:00:00.000Z";
 const emailActivatedAt = "2026-11-15T14:00:00.000Z";
+
+test("primary assignment creation timestamps retain unchanged cells and timestamp new or reassigned holders", () => {
+  const created = "2026-11-25T15:00:00.000Z";
+  const changed = "2026-12-01T15:00:00.000Z";
+  const result = primaryAssignmentCreatedAtForChange({
+    previousAssignments: { sunday: { "sound::sunday": "member-a", "slides::sunday": "member-b", "camera::sunday": "member-c" } },
+    assignments: { sunday: { "sound::sunday": "member-d", "slides::sunday": "member-b", "new::sunday": "member-a" } },
+    previousCreatedAt: { sunday: { "sound::sunday": created, "slides::sunday": created,
+      "camera::sunday": created, "legacy::sunday": undefined } },
+    changedAt: changed,
+  });
+  assert.deepEqual(result, { sunday: { "sound::sunday": changed, "slides::sunday": created, "new::sunday": changed } });
+  assert.deepEqual(primaryAssignmentCreatedAtForChange({ assignments: { sunday: { "sound::sunday": "member-a" } },
+    changedAt: created, initializeMissing: true }), { sunday: { "sound::sunday": created } });
+  assert.deepEqual(primaryAssignmentCreatedAtForChange({
+    previousAssignments: { sunday: { "sound::sunday": "member-a" } },
+    assignments: { sunday: { "sound::sunday": "member-a" } }, changedAt: changed,
+  }), {}, "legacy assignments without metadata remain unknown instead of using a schedule edit time");
+});
 
 const createFixture = async (suffix, { startsAt = "2026-12-12T14:00:00.000Z", assignments, responses, occurrence, occurrences } = {}) => {
   const app = initializeApp({ projectId: "demo-worshipsync" }, `upcoming-reminder-${suffix}`);
@@ -54,11 +75,14 @@ const createFixture = async (suffix, { startsAt = "2026-12-12T14:00:00.000Z", as
     availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: automationActivatedAt,
     availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: emailActivatedAt,
     automaticUpcomingServiceRemindersEnabled: true, automaticUpcomingServiceRemindersActivatedAt: activatedAt,
-    revision: 2,
+    revision: 2, createdAt: "2026-11-20T14:00:00.000Z", updatedAt: "2026-11-20T14:00:00.000Z",
+    upcomingServiceReminderTimingUpdatedAt: "2026-11-20T14:00:00.000Z",
   };
+  const primaryAssignmentCreatedAt = Object.fromEntries(Object.entries(normalizedAssignments).map(([id, cells]) =>
+    [id, Object.fromEntries(Object.keys(cells || {}).map((cellKey) => [cellKey, publishedAt]))]));
   await Promise.all([
     db.collection(COLLECTIONS.churches).doc(churchId).set({ churchId, name: "Grace Church", status: "active",
-      serviceTimeZone: "America/New_York" }),
+      serviceTimeZone: "America/New_York", serviceTimeZoneRevision: "legacy", createdAt: "2026-11-01T13:00:00.000Z" }),
     db.collection(COLLECTIONS.teams).doc(teamId).set({ teamId, churchId, name: "Media", memberIds: [memberId] }),
     db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({ memberId, churchId, firstName: "Alex",
       email: "alex@example.test", status: "active" }),
@@ -67,10 +91,12 @@ const createFixture = async (suffix, { startsAt = "2026-12-12T14:00:00.000Z", as
     db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).set({ scheduleId, churchId, teamId,
       startDate: event.serviceDate || "2026-12-12", endDate: event.serviceDate || "2026-12-12",
       published: true, publishedAt, updatedAt: "2026-11-25T15:00:00.000Z", occurrences: scheduleOccurrences,
-      assignments: normalizedAssignments, responses: normalizedResponses }),
+      assignments: normalizedAssignments, primaryAssignmentCreatedAt, responses: normalizedResponses }),
     db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).set(defaults),
     db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(overrideId).set({ churchId, teamId,
-      scopeType: "team_override", mode: "disabled", automaticUpcomingServiceRemindersMode: "inherit" }),
+      scopeType: "team_override", mode: "disabled", automaticUpcomingServiceRemindersMode: "inherit",
+      createdAt: "2026-11-20T14:00:00.000Z", updatedAt: "2026-11-20T14:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-11-20T14:00:00.000Z" }),
   ]);
   const cleanup = async () => {
     for (const collection of Object.values(COLLECTIONS)) {
@@ -89,7 +115,9 @@ const createFixture = async (suffix, { startsAt = "2026-12-12T14:00:00.000Z", as
   return { app, db, churchId, teamId, scheduleId, memberId, settingsId, overrideId, publishedAt, event, defaults, cleanup };
 };
 
-const createReminderAction = async (fixture, { cellKeys = ["sound::saturday"], initialCoverageByCell = {}, recipientId = fixture.memberId } = {}) => {
+const createReminderAction = async (fixture, { cellKeys = ["sound::saturday"], initialCoverageByCell = {},
+  followUpCoverageByCell = {}, recipientId = fixture.memberId, claimAt = dueNow(),
+  dueAt = "2026-12-05T14:00:00.000Z" } = {}) => {
   const logical = resolveOccurrenceIdentity(fixture.event, "America/New_York");
   const actionId = `reminder-action-${randomUUID()}`;
   const action = {
@@ -97,13 +125,13 @@ const createReminderAction = async (fixture, { cellKeys = ["sound::saturday"], i
     actionType: "upcoming_service_reminder", scheduleId: fixture.scheduleId, recipientId,
     logicalOccurrenceId: logical.logicalOccurrenceId, occurrenceId: fixture.event.occurrenceId,
     serviceIds: logical.serviceIds, groupId: logical.groupId || null, serviceDate: logical.serviceDate,
-    serviceStartAt: fixture.event.startsAt, serviceTimeZone: "America/New_York", dueAt: "2026-12-05T14:00:00.000Z",
+    serviceStartAt: fixture.event.startsAt, serviceTimeZone: "America/New_York", dueAt,
     leadDays: 7, publicationAt: fixture.publishedAt,
     reminderActivationBoundaryAt: activatedAt, automationActivationBoundaryAt: automationActivatedAt,
     emailActivationBoundaryAt: emailActivatedAt, teamReminderMode: "inherit", teamActivationBoundaryAt: activatedAt,
     activationBoundaryAt: activatedAt, authorizedCellKeys: cellKeys, initialCoverageByCell,
-    followUpCoverageByCell: {}, state: "claimed", enabled: true, claimToken: "action-claim-token",
-    claimedAt: dueNow().toISOString(), claimExpiresAt: new Date(dueNow().getTime() + 5 * 60_000).toISOString(),
+    followUpCoverageByCell, state: "claimed", enabled: true, claimToken: "action-claim-token",
+    claimedAt: claimAt.toISOString(), claimExpiresAt: new Date(claimAt.getTime() + 5 * 60_000).toISOString(),
     attemptCount: 1,
   };
   await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).set(action);
@@ -122,7 +150,7 @@ const instrumentFirestoreReads = (db, metrics, onTransactionGet = null) => {
   const wrapQuery = (query) => new Proxy(query, { get(target, property) {
     if (property === "get") return async (...args) => {
       const snapshot = await target.get(...args);
-      metrics.queryDocumentReads += Number(snapshot.size || 0);
+      if (metrics) metrics.queryDocumentReads += Number(snapshot.size || 0);
       return snapshot;
     };
     const value = Reflect.get(target, property, target);
@@ -141,7 +169,8 @@ const instrumentFirestoreReads = (db, metrics, onTransactionGet = null) => {
       const instrumentedTransaction = new Proxy(transaction, { get(transactionTarget, transactionProperty) {
         if (transactionProperty === "get") return async (reference) => {
           const snapshot = await transactionTarget.get(reference);
-          if (metrics) metrics.transactionDocumentReads += Array.isArray(snapshot) ? snapshot.length : 1;
+          if (metrics) metrics.transactionDocumentReads += Array.isArray(snapshot) ? snapshot.length :
+            Number.isFinite(snapshot?.size) ? snapshot.size : 1;
           const replacement = onTransactionGet ? await onTransactionGet(reference, snapshot) : null;
           return replacement || snapshot;
         };
@@ -189,6 +218,21 @@ const operationFor = (fixture, { sendEmail = async () => ({ id: "provider-accept
   });
 };
 
+const processorFor = (fixture, { now = nowForProcessor, namespace = randomUUID(), deliverUpcomingServiceReminder = async () => ({ completed: true }),
+  deliverAssignmentConfirmationFollowUp = async () => ({ completed: true }), firestore = fixture.db, limits } = {}) => ({
+  namespace,
+  processor: createSchedulingAutomationProcessor({ firestore, collections: COLLECTIONS,
+    createAvailabilityRequest: async () => ({ formId: "unused" }), deliverUpcomingServiceReminder,
+    deliverAssignmentConfirmationFollowUp, now, processorStateNamespace: namespace,
+    ...(limits ? { limits } : {}), logger: { info() {}, error() {} } }),
+});
+
+const cleanupProcessorState = async (fixture, namespace) => {
+  const states = await fixture.db.collection(COLLECTIONS.teamSchedulingProcessorState)
+    .where("namespace", "==", namespace).get();
+  await Promise.all(states.docs.map((doc) => doc.ref.delete()));
+};
+
 test("reminder discovery prepares standalone durable actions without cycle, SMS, or provider work", { skip: !enabled }, async () => {
   const fixture = await createFixture(randomUUID());
   const namespace = randomUUID();
@@ -212,6 +256,300 @@ test("reminder discovery prepares standalone durable actions without cycle, SMS,
   } finally {
     const states = await fixture.db.collection(COLLECTIONS.teamSchedulingProcessorState).where("namespace", "==", namespace).get();
     await Promise.all(states.docs.map((doc) => doc.ref.delete()));
+    await fixture.cleanup();
+  }
+});
+
+test("future reminder timing refreshes church defaults, local time, and team inheritance consistently", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const { processor, namespace } = processorFor(fixture, { now: nowForProcessor });
+  try {
+    await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    let actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", fixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(actionSnapshot.size, 1);
+    const original = actionSnapshot.docs[0].data();
+    assert.equal(original.dueAt, "2026-12-05T14:00:00.000Z");
+
+    const retryIntentId = `${original.actionId}-retry-intent`;
+    await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(original.actionId).set({
+      state: "retryable_failure", nextAttemptAt: original.dueAt, reminderIntentId: retryIntentId,
+    }, { merge: true });
+    await fixture.db.collection(COLLECTIONS.notificationIntents).doc(retryIntentId).set({
+      churchId: fixture.churchId, scheduleId: fixture.scheduleId, recipientId: fixture.memberId,
+      intentType: "upcoming_service_reminder", channel: "email", status: "retryable_failure",
+      createdAt: "2026-12-01T15:00:00.000Z", updatedAt: "2026-12-01T15:00:00.000Z",
+    });
+
+    let defaultsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(fixture.settingsId);
+    let defaultsSnapshot = await defaultsRef.get();
+    let defaults = defaultsSnapshot.data();
+    await defaultsRef.set({ ...defaults,
+      settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 3, localExecutionTime: "10:30" },
+      revision: 3, updatedAt: "2026-12-01T17:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-12-01T17:00:00.000Z",
+    });
+    await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(original.actionId).get();
+    assert.equal(actionSnapshot.data().dueAt, "2026-12-09T15:30:00.000Z");
+    assert.equal(actionSnapshot.data().nextAttemptAt, "2026-12-09T15:30:00.000Z");
+    assert.equal(actionSnapshot.data().leadDays, 3);
+    assert.equal(actionSnapshot.data().reminderLocalExecutionTime, "10:30");
+    assert.equal(actionSnapshot.data().defaultsRevision, 3);
+
+    defaultsSnapshot = await defaultsRef.get();
+    defaults = defaultsSnapshot.data();
+    await defaultsRef.set({ ...defaults,
+      settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 7, localExecutionTime: "09:00" },
+      revision: 4, updatedAt: "2026-12-01T18:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-12-01T18:00:00.000Z",
+    });
+    await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(original.actionId).get();
+    assert.equal(actionSnapshot.data().dueAt, "2026-12-05T14:00:00.000Z");
+    assert.equal(actionSnapshot.data().nextAttemptAt, "2026-12-05T14:00:00.000Z");
+    assert.equal(actionSnapshot.data().leadDays, 7);
+    assert.equal(actionSnapshot.data().reminderLocalExecutionTime, "09:00");
+
+    const overrideRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(fixture.overrideId);
+    const overrideSnapshot = await overrideRef.get();
+    const override = overrideSnapshot.data();
+    await overrideRef.set({ ...override,
+      automaticUpcomingServiceRemindersMode: "customize", automaticUpcomingServiceReminderAfterDays: 3,
+      revision: 1, updatedAt: "2026-12-01T19:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-12-01T19:00:00.000Z",
+    });
+    await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(original.actionId).get();
+    assert.equal(actionSnapshot.data().dueAt, "2026-12-09T14:00:00.000Z");
+    assert.equal(actionSnapshot.data().leadDays, 3);
+    assert.equal(actionSnapshot.data().teamReminderMode, "customize");
+
+    await overrideRef.set({ ...override, automaticUpcomingServiceRemindersMode: "inherit",
+      revision: 2, updatedAt: "2026-12-01T20:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-12-01T20:00:00.000Z",
+    });
+    await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(original.actionId).get();
+    assert.equal(actionSnapshot.data().dueAt, "2026-12-05T14:00:00.000Z");
+    assert.equal(actionSnapshot.data().leadDays, 7);
+    assert.equal(actionSnapshot.data().teamReminderMode, "inherit");
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("already-due work keeps its due time while a future action shifted into the past is skipped", { skip: !enabled }, async () => {
+  const recoveryFixture = await createFixture(`due-${randomUUID()}`);
+  const recoveryNs = randomUUID();
+  let currentTime = new Date("2026-12-01T16:00:00.000Z");
+  const recoveryProcessor = processorFor(recoveryFixture, { now: () => new Date(currentTime), namespace: recoveryNs,
+    deliverUpcomingServiceReminder: async () => ({ preparedOnly: true }) }).processor;
+  const shiftedFixture = await createFixture(`shift-${randomUUID()}`);
+  const shiftedNs = randomUUID();
+  let shiftedTime = new Date("2026-12-01T16:00:00.000Z");
+  const shiftedProcessor = processorFor(shiftedFixture, { now: () => new Date(shiftedTime),
+    namespace: shiftedNs, deliverUpcomingServiceReminder: async () => ({ preparedOnly: true }) }).processor;
+  try {
+    await recoveryProcessor.run({ mode: "execute", limit: 10, churchId: recoveryFixture.churchId, teamId: recoveryFixture.teamId });
+    let recoveryActions = await recoveryFixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", recoveryFixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(recoveryActions.docs[0].data().dueAt, "2026-12-05T14:00:00.000Z");
+    const defaultsRef = recoveryFixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(recoveryFixture.settingsId);
+    let defaults = (await defaultsRef.get()).data();
+    await defaultsRef.set({ ...defaults, settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 3 },
+      revision: 3, updatedAt: "2026-12-07T16:00:00.000Z", upcomingServiceReminderTimingUpdatedAt: "2026-12-07T16:00:00.000Z" });
+    currentTime = new Date("2026-12-07T16:00:00.000Z");
+    await recoveryProcessor.run({ mode: "execute", limit: 10, churchId: recoveryFixture.churchId, teamId: recoveryFixture.teamId });
+    recoveryActions = await recoveryFixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", recoveryFixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(recoveryActions.docs[0].data().dueAt, "2026-12-05T14:00:00.000Z");
+    assert.equal(recoveryActions.docs[0].data().leadDays, 7);
+
+    defaults = (await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(shiftedFixture.settingsId).get()).data();
+    await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(shiftedFixture.settingsId).set({
+      ...defaults, settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 3 }, revision: 3,
+      updatedAt: "2026-12-01T17:00:00.000Z", upcomingServiceReminderTimingUpdatedAt: "2026-12-01T17:00:00.000Z",
+    });
+    await shiftedProcessor.run({ mode: "execute", limit: 10, churchId: shiftedFixture.churchId, teamId: shiftedFixture.teamId });
+    let shiftedActions = await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", shiftedFixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(shiftedActions.docs[0].data().dueAt, "2026-12-09T14:00:00.000Z");
+    defaults = (await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(shiftedFixture.settingsId).get()).data();
+    await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(shiftedFixture.settingsId).set({
+      ...defaults, settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 7 }, revision: 4,
+      updatedAt: "2026-12-07T16:00:00.000Z", upcomingServiceReminderTimingUpdatedAt: "2026-12-07T16:00:00.000Z",
+    });
+    shiftedTime = new Date("2026-12-10T16:00:00.000Z");
+    const skipped = await shiftedProcessor.run({ mode: "execute", limit: 10, churchId: shiftedFixture.churchId, teamId: shiftedFixture.teamId });
+    shiftedActions = await shiftedFixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", shiftedFixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(shiftedActions.docs[0].data().state, "skipped");
+    assert.match(shiftedActions.docs[0].data().lastError, /moved this future due time into the past/);
+    assert.equal(skipped.summary.reminderActionsLateSkipped, 1);
+  } finally {
+    await cleanupProcessorState(recoveryFixture, recoveryNs);
+    await cleanupProcessorState(shiftedFixture, shiftedNs);
+    await recoveryFixture.cleanup();
+    await shiftedFixture.cleanup();
+  }
+});
+
+test("fourteen-day lead reminders are found at the local horizon and recover within 72 hours", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const eventId = `service-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    occurrence: { occurrenceId: eventId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-15", startsAt: "2026-12-15T14:00:00.000Z", name: "Tuesday Worship" },
+  });
+  const namespace = randomUUID();
+  try {
+    const defaultsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(fixture.settingsId);
+    const defaults = (await defaultsRef.get()).data();
+    await defaultsRef.set({ ...defaults,
+      settings: { ...defaults.settings, upcomingServiceReminderAfterDays: 14 }, revision: 3,
+      upcomingServiceReminderTimingUpdatedAt: "2026-11-20T14:00:00.000Z",
+    });
+    const { processor } = processorFor(fixture, { namespace, now: nowForProcessor,
+      deliverUpcomingServiceReminder: async () => ({ preparedOnly: true }) });
+    const result = await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    const actions = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId)
+      .where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(result.summary.reminderSchedulesExamined, 1);
+    assert.equal(actions.size, 1);
+    assert.equal(actions.docs[0].data().dueAt, "2026-12-01T14:00:00.000Z");
+    assert.equal(actions.docs[0].data().leadDays, 14);
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("schedule discovery continues after a bounded 100-document page without skipping assignments", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const namespace = randomUUID();
+  try {
+    const extraSchedules = Array.from({ length: 100 }, (_value, index) => {
+      const scheduleId = `reminder-page-${String(index).padStart(3, "0")}-${randomUUID()}`;
+      return { scheduleId, churchId: fixture.churchId, teamId: fixture.teamId,
+        startDate: "2026-12-12", endDate: "2026-12-12", published: true,
+        publishedAt: fixture.publishedAt, updatedAt: "2026-11-25T15:00:00.000Z",
+        occurrences: [{ occurrenceId: `page-occurrence-${index}`, serviceId: "worship-service",
+          serviceIds: ["worship-service"], serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z" }],
+        assignments: { [`page-occurrence-${index}`]: { "sound::saturday": fixture.memberId } },
+        primaryAssignmentCreatedAt: { [`page-occurrence-${index}`]: { "sound::saturday": fixture.publishedAt } },
+      };
+    });
+    await Promise.all(extraSchedules.map((schedule) => fixture.db.collection(COLLECTIONS.teamSchedules)
+      .doc(schedule.scheduleId).set(schedule)));
+    const { processor } = processorFor(fixture, { namespace, now: nowForProcessor,
+      deliverUpcomingServiceReminder: async () => ({ preparedOnly: true }) });
+    const first = await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    assert.equal(first.summary.reminderSchedulesExamined, 100);
+    assert.equal(first.summary.reminderDiscoveryIncomplete, true);
+    assert.equal(first.summary.reminderSchedulePagesDeferred, 1);
+    let actions = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId)
+      .where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(actions.size, 100);
+
+    const second = await processor.run({ mode: "execute", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    assert.equal(second.summary.reminderSchedulesExamined, 1);
+    assert.equal(second.summary.reminderDiscoveryIncomplete, false);
+    actions = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId)
+      .where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(actions.size, 101);
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("confirmation follow-ups run before reminders when both are due in one processor invocation", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const namespace = randomUUID();
+  const order = [];
+  try {
+    await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(`follow-up-${fixture.churchId}`).set({
+      actionId: `follow-up-${fixture.churchId}`, churchId: fixture.churchId, teamId: fixture.teamId,
+      cycleId: "", periodId: "2026-12", actionType: "assignment_confirmation_follow_up",
+      dueAt: "2026-12-05T14:00:00.000Z", nextAttemptAt: null,
+      state: "pending", enabled: true, attemptCount: 0, createdAt: "2026-12-01T12:00:00.000Z",
+    });
+    const { processor } = processorFor(fixture, { namespace, now: dueNow,
+      deliverAssignmentConfirmationFollowUp: async () => { order.push("follow-up"); return { completed: true }; },
+      deliverUpcomingServiceReminder: async () => { order.push("reminder"); return { completed: true }; },
+    });
+    const result = await processor.run({ mode: "live", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    assert.deepEqual(order, ["follow-up", "reminder"]);
+    assert.equal(result.summary.completed, 2);
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("more than 200 unrelated schedule notification records do not block a current reminder", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const namespace = randomUUID();
+  const now = dueNow;
+  let calls = 0;
+  let deliveryResult = null;
+  const readMetrics = { directDocumentReads: 0, transactionDocumentReads: 0, queryDocumentReads: 0 };
+  try {
+    await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({ responses: {
+      [fixture.event.occurrenceId]: { "sound::saturday": { memberId: fixture.memberId, response: "accepted" } },
+    } }, { merge: true });
+    const historyTypes = ["schedule_assignment_email_notification", "assignment_confirmation_follow_up",
+      "upcoming_service_reminder", "manual_schedule_update"];
+    const history = Array.from({ length: 220 }, (_value, index) => fixture.db
+      .collection(COLLECTIONS.notificationIntents).doc(`history-${fixture.churchId}-${index}`).set({
+        churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
+        sourceId: fixture.scheduleId, sourceType: "team_schedule", recipientId: `historical-member-${index}`,
+        intentType: historyTypes[index % historyTypes.length], channel: "email", status: "sent",
+        createdAt: `2026-11-${String(1 + (index % 28)).padStart(2, "0")}T12:00:00.000Z`,
+      }));
+    await Promise.all(history);
+    const operation = operationFor(fixture, { readMetrics,
+      sendEmail: async () => { calls += 1; return { id: "history-test-accepted" }; } });
+    const { processor } = processorFor(fixture, { namespace, now,
+      firestore: instrumentFirestoreReads(fixture.db, readMetrics),
+      deliverUpcomingServiceReminder: async (args) => {
+        deliveryResult = await operation.deliver(args);
+        return deliveryResult;
+      } });
+    const result = await processor.run({ mode: "live", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    assert.equal(result.summary.completed, 1, JSON.stringify({ summary: result.summary, deliveryResult }));
+    assert.equal(calls, 1);
+    assert.ok(readMetrics.queryDocumentReads < 220, JSON.stringify(readMetrics));
+    const actions = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId)
+      .where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(actions.size, 1);
+    assert.equal(actions.docs[0].data().state, "completed");
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("a genuinely excessive current-holder initial-email history returns an actionable review reason", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  try {
+    await Promise.all(Array.from({ length: 101 }, (_value, index) => fixture.db
+      .collection(COLLECTIONS.notificationIntents).doc(`member-history-${fixture.churchId}-${index}`).set({
+        churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
+        sourceId: fixture.scheduleId, sourceType: "team_schedule", recipientId: fixture.memberId,
+        intentType: "schedule_assignment_email_notification", channel: "email", status: "sent",
+      })));
+    const action = await createReminderAction(fixture);
+    let calls = 0;
+    const operation = operationFor(fixture, { sendEmail: async () => { calls += 1; return { id: "unsafe" }; } });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "history-overflow", now: dueNow });
+    assert.equal(result.reviewRequired, true, JSON.stringify(result));
+    assert.match(result.reason, /more than 100 initial schedule email records/);
+    assert.equal(calls, 0);
+  } finally {
     await fixture.cleanup();
   }
 });
@@ -258,24 +596,34 @@ test("discovery deduplicates combined occurrences and includes upcoming services
   }
 });
 
-test("late publication and late assignment creation are not backfilled", { skip: !enabled }, async () => {
-  for (const scenario of ["published-after-due", "assignment-after-due"]) {
+test("late recovery uses primary assignment creation metadata, not unrelated schedule edits", { skip: !enabled }, async () => {
+  for (const scenario of ["published-after-due", "assignment-after-due", "unrelated-schedule-edit"]) {
     const fixture = await createFixture(`${scenario}-${randomUUID()}`);
     const namespace = randomUUID();
     try {
-      await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set(scenario === "published-after-due"
-        ? { publishedAt: "2026-12-05T15:00:00.000Z", updatedAt: "2026-12-05T15:00:00.000Z" }
-        : { updatedAt: "2026-12-06T15:00:00.000Z" }, { merge: true });
+      if (scenario === "published-after-due") {
+        await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({
+          publishedAt: "2026-12-05T15:00:00.000Z", updatedAt: "2026-12-05T15:00:00.000Z",
+        }, { merge: true });
+      } else if (scenario === "assignment-after-due") {
+        await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({
+          primaryAssignmentCreatedAt: { [fixture.event.occurrenceId]: { "sound::saturday": "2026-12-06T15:00:00.000Z" } },
+        }, { merge: true });
+      } else {
+        await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({
+          updatedAt: "2026-12-06T15:00:00.000Z",
+        }, { merge: true });
+      }
       const processor = createSchedulingAutomationProcessor({
         firestore: fixture.db, collections: COLLECTIONS, createAvailabilityRequest: async () => ({ formId: "unused" }),
-        deliverUpcomingServiceReminder: async () => { throw new Error("Late work must not dispatch."); },
+        deliverUpcomingServiceReminder: async () => ({ preparedOnly: true }),
         now: () => new Date("2026-12-07T16:00:00.000Z"), processorStateNamespace: namespace,
         logger: { info() {}, error() {} },
       });
       const result = await processor.run({ mode: "execute", limit: 10 });
       const reminders = await fixture.db.collection(COLLECTIONS.teamSchedulingActions)
         .where("churchId", "==", fixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
-      assert.equal(reminders.size, 0, scenario);
+      assert.equal(reminders.size, scenario === "unrelated-schedule-edit" ? 1 : 0, scenario);
       if (scenario === "assignment-after-due") assert.equal(result.summary.reminderActionsLateSkipped, 1);
     } finally {
       const states = await fixture.db.collection(COLLECTIONS.teamSchedulingProcessorState).where("namespace", "==", namespace).get();
@@ -370,6 +718,8 @@ test("live reminder sends one grouped email for accepted and evidenced pending p
     const evidenceId = `initial-evidence-${suffix}`;
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({ churchId: fixture.churchId,
       status: "sent", event: "schedule.assigned", recipientId: memberId, acceptedMembers: [memberId],
+      subject: fixture.scheduleId,
+      occurrence: `${fixture.event.occurrenceId}#slides::saturday`,
       providerAcceptedAt: "2026-11-30T15:00:00.000Z" });
     const action = await createReminderAction(fixture, {
       recipientId: memberId, cellKeys: ["sound::saturday", "slides::saturday", "sound::late"],
@@ -681,6 +1031,8 @@ test("service reminders enforce spacing after related provider acceptance", { sk
     const evidenceId = `initial-evidence-${suffix}`;
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({ churchId: fixture.churchId,
       status: "sent", event: "schedule.assigned", recipientId: fixture.memberId, acceptedMembers: [fixture.memberId],
+      subject: fixture.scheduleId,
+      occurrence: `${fixture.event.occurrenceId}#sound::saturday`,
       providerAcceptedAt: "2026-12-05T09:00:00.000Z" });
     const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] } });
     let calls = 0;
@@ -690,6 +1042,245 @@ test("service reminders enforce spacing after related provider acceptance", { sk
     assert.equal(result.retryAt, "2026-12-06T09:00:00.000Z", JSON.stringify(result));
     assert.equal(result.retryAt, "2026-12-06T09:00:00.000Z");
     assert.equal(calls, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("newly accepted initial and confirmation follow-up deliveries after preparation impose current spacing", { skip: !enabled }, async () => {
+  for (const relatedEvent of ["schedule.assigned", "schedule.assignment_confirmation_follow_up"]) {
+    const suffix = `${relatedEvent.replaceAll(".", "-")}-${randomUUID()}`;
+    const occurrenceId = `service-${suffix}`;
+    const fixture = await createFixture(suffix, {
+      assignments: { [occurrenceId]: { "sound::saturday": `reminder-member-${suffix}` } },
+      responses: { [occurrenceId]: { "sound::saturday": { memberId: `reminder-member-${suffix}`, response: "accepted" } } },
+      occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+        serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+    });
+    try {
+      const action = await createReminderAction(fixture);
+      let calls = 0;
+      const operation = operationFor(fixture, { sendEmail: async () => { calls += 1; return { id: "unexpected" }; } });
+      const prepared = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+        action, claimToken: action.claimToken, mode: "execute", runId: "prepare-before-related", now: dueNow });
+      assert.equal(prepared.preparedOnly, true, JSON.stringify(prepared));
+
+      const coverage = scheduleAssignmentCoverageRows({ churchId: fixture.churchId, scheduleId: fixture.scheduleId,
+        recipientEmail: "alex@example.test", memberId: fixture.memberId,
+        slots: [{ occurrenceId, cellKey: "sound::saturday" }], hashValue, collections: COLLECTIONS, db: fixture.db,
+        event: relatedEvent, coverageRecipient: relatedEvent === "schedule.assigned" ? "alex@example.test" : fixture.memberId })[0];
+      const acceptedAt = "2026-12-05T15:00:00.000Z";
+      await coverage.ref.set({ churchId: fixture.churchId, status: "sent", event: relatedEvent,
+        recipientId: fixture.memberId, acceptedMembers: [fixture.memberId], subject: fixture.scheduleId,
+        occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: acceptedAt });
+      if (relatedEvent === "schedule.assigned") {
+        await fixture.db.collection(COLLECTIONS.notificationIntents).doc(`late-initial-${suffix}`).set({
+          churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
+          sourceId: fixture.scheduleId, sourceType: "team_schedule", recipientId: fixture.memberId,
+          intentType: "schedule_assignment_email_notification", channel: "email", status: "sent",
+          providerAcceptedAt: acceptedAt,
+          assignmentCoverage: [{ id: coverage.id, occurrenceId, coverageOccurrenceId: occurrenceId, cellKey: "sound::saturday" }],
+        });
+      }
+      const delayed = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+        action, claimToken: action.claimToken, mode: "live", runId: `live-after-${relatedEvent}`, now: dueNow });
+      assert.equal(delayed.retryAt, "2026-12-06T15:00:00.000Z", JSON.stringify(delayed));
+      assert.equal(calls, 0);
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
+test("delivery deadline suppresses queued and retryable work but preserves uncertain provider outcomes", { skip: !enabled }, async () => {
+  for (const status of ["no-intent", "ready", "retryable_failure", "unknown", "sent"]) {
+    const fixture = await createFixture(`deadline-${status}-${randomUUID()}`);
+    try {
+      const deadline = new Date("2026-12-08T14:00:00.000Z");
+      const action = await createReminderAction(fixture, { claimAt: deadline, dueAt: "2026-12-05T14:00:00.000Z" });
+      let intentId = "";
+      if (status !== "no-intent") {
+        intentId = `deadline-intent-${status}-${randomUUID()}`;
+        action.reminderIntentId = intentId;
+        await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).set({
+          reminderIntentId: intentId,
+        }, { merge: true });
+        await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).set({
+          churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
+          recipientId: fixture.memberId, intentType: "upcoming_service_reminder", channel: "email",
+          status: status === "no-intent" ? "ready" : status,
+          createdAt: "2026-12-05T14:00:00.000Z", updatedAt: "2026-12-05T14:00:00.000Z",
+          ...(status === "retryable_failure" ? { nextAttemptAt: deadline.toISOString() } : {}),
+          ...(["unknown", "sent"].includes(status) ? { providerDispatchClaimedAt: "2026-12-05T15:00:00.000Z" } : {}),
+          ...(status === "sent" ? { providerAcceptedAt: "2026-12-05T15:00:01.000Z" } : {}),
+        });
+      }
+      let calls = 0;
+      const operation = operationFor(fixture, { sendEmail: async () => { calls += 1; return { id: "late" }; } });
+      const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+        action, claimToken: action.claimToken, mode: "live", runId: `deadline-${status}`, now: () => deadline });
+      assert.equal(calls, 0, status);
+      if (status === "unknown") {
+        assert.equal(result.reviewRequired, true);
+        assert.equal((await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).get()).data().status, "unknown");
+      } else if (status === "sent") {
+        assert.equal(result.completed, true, "late provider acceptance remains authoritative");
+        assert.equal((await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).get()).data().status, "sent");
+      } else {
+        assert.equal(result.skipped, true, JSON.stringify(result));
+        if (intentId) assert.equal((await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).get()).data().status, "suppressed");
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
+test("spacing that would resume beyond the useful reminder window is suppressed", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  try {
+    const occurrenceId = fixture.event.occurrenceId;
+    await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({
+      responses: { [occurrenceId]: { "sound::saturday": { memberId: fixture.memberId, response: "accepted" } } },
+    }, { merge: true });
+    const evidenceId = `spacing-cross-deadline-${randomUUID()}`;
+    await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({
+      churchId: fixture.churchId, subject: fixture.scheduleId, event: "schedule.assigned", status: "sent",
+      recipientId: fixture.memberId, acceptedMembers: [fixture.memberId],
+      occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: "2026-12-07T20:00:00.000Z",
+    });
+    const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] },
+      claimAt: new Date("2026-12-08T12:00:00.000Z") });
+    let calls = 0;
+    const operation = operationFor(fixture, { sendEmail: async () => { calls += 1; return { id: "too-late" }; } });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "spacing-window", now: () => new Date("2026-12-08T12:00:00.000Z") });
+    assert.equal(result.skipped, true, JSON.stringify(result));
+    assert.match(result.reason, /spacing extends beyond the reminder delivery deadline/);
+    assert.equal(calls, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("the final transactional dispatch fence rejects a reminder when its window closes", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  let currentTime = dueNow();
+  const deadline = new Date("2026-12-08T14:00:00.000Z");
+  let calls = 0;
+  try {
+    await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({ responses: {
+      [fixture.event.occurrenceId]: { "sound::saturday": { memberId: fixture.memberId, response: "accepted" } },
+    } }, { merge: true });
+    const action = await createReminderAction(fixture, { claimAt: currentTime });
+    await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).set({
+      claimExpiresAt: new Date(deadline.getTime() + 5 * 60_000).toISOString(),
+    }, { merge: true });
+    const schedulePath = fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).path;
+    const operation = operationFor(fixture, {
+      onTransactionGet: (reference) => {
+        if (reference.path === schedulePath) currentTime = deadline;
+        return null;
+      },
+      sendEmail: async () => { calls += 1; return { id: "must-not-start" }; },
+    });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "deadline-at-final-fence",
+      now: () => new Date(currentTime) });
+    assert.equal(result.skipped, true, JSON.stringify(result));
+    assert.equal(calls, 0);
+    const intentSnapshot = await fixture.db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", fixture.churchId).get();
+    assert.equal(intentSnapshot.size, 1);
+    assert.equal(intentSnapshot.docs[0].data().status, "suppressed");
+    assert.equal(intentSnapshot.docs[0].data().providerDispatchClaimedAt || null, null);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("a timing update between discovery and final dispatch defers the provider call to the refreshed due time", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const namespace = randomUUID();
+  let updateSettingsAtFence = false;
+  let settingsChanged = false;
+  let providerCalls = 0;
+  try {
+    await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).set({ responses: {
+      [fixture.event.occurrenceId]: { "sound::saturday": { memberId: fixture.memberId, response: "accepted" } },
+    } }, { merge: true });
+    const defaultsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(fixture.settingsId);
+    const operation = operationFor(fixture, {
+      onTransactionGet: async (reference) => {
+        if (updateSettingsAtFence && !settingsChanged && reference.path === defaultsRef.path) {
+          settingsChanged = true;
+          const current = (await defaultsRef.get()).data();
+          return { exists: true, data: () => ({ ...current,
+            settings: { ...current.settings, upcomingServiceReminderAfterDays: 3 }, revision: 3,
+            updatedAt: "2026-12-04T15:00:00.000Z",
+            upcomingServiceReminderTimingUpdatedAt: "2026-12-04T15:00:00.000Z",
+          }) };
+        }
+        return null;
+      },
+      sendEmail: async () => { providerCalls += 1; return { id: "must-wait-for-new-due" }; },
+    });
+    const { processor } = processorFor(fixture, { namespace, now: dueNow,
+      deliverUpcomingServiceReminder: async (args) => {
+        updateSettingsAtFence = true;
+        return operation.deliver(args);
+      } });
+    const result = await processor.run({ mode: "live", limit: 10, churchId: fixture.churchId, teamId: fixture.teamId });
+    const current = (await defaultsRef.get()).data();
+    await defaultsRef.set({ ...current,
+      settings: { ...current.settings, upcomingServiceReminderAfterDays: 3 }, revision: 3,
+      updatedAt: "2026-12-04T15:00:00.000Z",
+      upcomingServiceReminderTimingUpdatedAt: "2026-12-04T15:00:00.000Z",
+    });
+    assert.equal(settingsChanged, true);
+    assert.equal(providerCalls, 0);
+    assert.equal(result.summary.retryableFailures, 1, JSON.stringify(result.summary));
+    const actionSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", fixture.churchId).where("actionType", "==", "upcoming_service_reminder").get();
+    assert.equal(actionSnapshot.size, 1);
+    assert.equal(actionSnapshot.docs[0].data().state, "retryable_failure");
+    assert.equal(actionSnapshot.docs[0].data().nextAttemptAt, "2026-12-09T14:00:00.000Z");
+    const intentSnapshot = await fixture.db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", fixture.churchId).get();
+    assert.equal(intentSnapshot.size, 1);
+    assert.equal(intentSnapshot.docs[0].data().status, "ready");
+  } finally {
+    await cleanupProcessorState(fixture, namespace);
+    await fixture.cleanup();
+  }
+});
+
+test("immutable initial acceptance survives a later failed attempt and reassignment", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const occurrenceId = `service-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    assignments: { [occurrenceId]: { "sound::saturday": `reminder-member-${suffix}` } },
+    responses: { [occurrenceId]: { "sound::saturday": { memberId: `reminder-member-${suffix}`, response: "pending" } } },
+    occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+  });
+  try {
+    const evidenceId = `immutable-acceptance-${suffix}`;
+    await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({
+      churchId: fixture.churchId, subject: fixture.scheduleId, event: "schedule.assigned", status: "failed",
+      recipientId: "previous-holder", acceptedMembers: [fixture.memberId],
+      occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: "2026-11-30T15:00:00.000Z",
+      failureClassification: "later_attempt_failed",
+    });
+    const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] } });
+    const sent = [];
+    const operation = operationFor(fixture, { sendEmail: async (payload) => { sent.push(payload); return { id: "accepted-current-holder" }; } });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "immutable-evidence", now: dueNow });
+    assert.equal(result.completed, true, JSON.stringify(result));
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, "alex@example.test");
+    assert.match(sent[0].textBody, /Confirmation needed/);
   } finally {
     await fixture.cleanup();
   }

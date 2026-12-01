@@ -12,7 +12,9 @@ import {
   scheduleAssignmentEmailIdentity,
 } from "./scheduleAssignmentEmailDelivery.js";
 import { recoverExpiredSchedulingEmailLease, suppressUnclaimedSchedulingEmail } from "./schedulingEmailIntentLifecycle.js";
-import { evaluateUpcomingServiceReminderSpacing, resolveUpcomingServiceReminderAuthorization } from "./schedulingUpcomingServiceReminderPolicy.js";
+import { evaluateUpcomingServiceReminderSpacing, resolveUpcomingServiceReminderAuthorization,
+  upcomingServiceReminderDeliveryDeadlineAt, upcomingServiceReminderDeliveryWindowOpen,
+  upcomingServiceReminderDueAt } from "./schedulingUpcomingServiceReminderPolicy.js";
 
 const PURPOSE = "upcoming_service_reminder";
 const COVERAGE_EVENT = "schedule.upcoming_service_reminder";
@@ -20,6 +22,10 @@ const MAX_SLOTS = 80;
 const SEND_LEASE_MS = 5 * 60_000;
 const SAFE_RETRY_WINDOW_MS = 23 * 60 * 60_000;
 const SPACING_MS = 24 * 60 * 60_000;
+const MAX_RELATED_INITIAL_INTENTS = 100;
+const MAX_RELATED_COVERAGE_READS = 200;
+const INITIAL_ASSIGNMENT_EVENT = "schedule.assigned";
+const CONFIRMATION_FOLLOW_UP_EVENT = "schedule.assignment_confirmation_follow_up";
 const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 const validEmail = (value) => {
   const email = String(value || "").trim().toLowerCase();
@@ -30,6 +36,29 @@ const stableValue = (value) => Array.isArray(value) ? value.map(stableValue) : v
 const coverageIdsFor = (coverageByCell, cellKey) => {
   const value = coverageByCell?.[cellKey];
   return [...new Set((Array.isArray(value) ? value : [value]).filter(Boolean).map(String))];
+};
+
+const resolveTimingChange = ({ action, defaults, override, church, now }) => {
+  const dueMs = Date.parse(action.dueAt || "");
+  if (!Number.isFinite(dueMs) || !action.currentAuthorizedDueAt) return null;
+  const defaultsTimingAt = defaults.upcomingServiceReminderTimingUpdatedAt || defaults.updatedAt || defaults.createdAt || "";
+  const teamTimingAt = override?.upcomingServiceReminderTimingUpdatedAt || override?.updatedAt || override?.createdAt || "";
+  const changedSinceDiscovery = (current, previous) => {
+    const currentMs = Date.parse(current || "");
+    const previousMs = Date.parse(previous || "");
+    return Number.isFinite(currentMs) && Number.isFinite(previousMs) && currentMs > previousMs && currentMs <= dueMs;
+  };
+  if (!changedSinceDiscovery(defaultsTimingAt, action.settingsTimingUpdatedAt) &&
+      !changedSinceDiscovery(teamTimingAt, action.teamSettingsTimingUpdatedAt)) return null;
+  const authorization = resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: action.currentAuthorizedDueAt });
+  const currentDueAt = upcomingServiceReminderDueAt({ serviceDate: action.serviceDate, leadDays: authorization.leadDays,
+    localTime: defaults.settings?.localExecutionTime || "09:00", timeZone: church.serviceTimeZone || "UTC" });
+  if (!currentDueAt) return { reviewRequired: true,
+    reason: "The updated reminder timing does not resolve to a valid local delivery instant." };
+  if (currentDueAt === action.currentAuthorizedDueAt) return null;
+  return Date.parse(currentDueAt) > now().getTime()
+    ? { retryAt: currentDueAt, reason: "Reminder timing changed before dispatch; the action will be refreshed for its new due time." }
+    : { movedIntoPast: true, reason: "Reminder timing changed before dispatch and moved the due time into the past; automatic catch-up is not authorized." };
 };
 
 /** One action covers one volunteer and one canonical logical service occurrence. */
@@ -57,7 +86,104 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
   const actionClaimIsCurrent = (saved, claimToken, now) => saved?.state === "claimed" &&
     saved.claimToken === claimToken && Date.parse(saved.claimExpiresAt || "") > now().getTime();
 
-  const readAuthorization = async ({ db, action, claimToken, now }) => {
+  const readRelatedCoverage = async ({ db, action, schedule, memberId, slots, email, transaction = null }) => {
+    const activeCellKeys = new Set(slots.map((slot) => slot.cellKey));
+    const allowedOccurrencesByCell = new Map([...activeCellKeys].map((key) => [key, new Set()]));
+    const occurrences = (schedule.occurrences || []).filter((occurrence) => {
+      const identity = resolveOccurrenceIdentity(occurrence, action.serviceTimeZone);
+      return identity?.logicalOccurrenceId === action.logicalOccurrenceId &&
+        JSON.stringify(identity.serviceIds) === JSON.stringify(action.serviceIds || []) &&
+        (identity.groupId || null) === (action.groupId || null);
+    });
+    for (const occurrence of occurrences) {
+      for (const cellKey of activeCellKeys) {
+        if (readAssignmentCellHolderId(schedule.assignments?.[occurrence.occurrenceId]?.[cellKey]) === memberId) {
+          allowedOccurrencesByCell.get(cellKey).add(occurrence.occurrenceId);
+        }
+      }
+    }
+    const candidateById = new Map();
+    const addCandidate = (id, event, cellKey, occurrenceId = "", acceptedAt = "") => {
+      if (!id || !activeCellKeys.has(cellKey)) return;
+      const allowed = allowedOccurrencesByCell.get(cellKey);
+      if (occurrenceId && !allowed?.has(occurrenceId)) return;
+      const current = candidateById.get(String(id)) || { id: String(id), event, cellKey, acceptedAt: "" };
+      if (current.event !== event || current.cellKey !== cellKey) return;
+      if (acceptedAt && (!current.acceptedAt || Date.parse(acceptedAt) > Date.parse(current.acceptedAt))) current.acceptedAt = acceptedAt;
+      candidateById.set(String(id), current);
+    };
+    for (const [cellKey] of Object.entries(action.initialCoverageByCell || {})) {
+      if (!activeCellKeys.has(cellKey)) continue;
+      for (const id of coverageIdsFor(action.initialCoverageByCell, cellKey)) addCandidate(id, INITIAL_ASSIGNMENT_EVENT, cellKey);
+    }
+    for (const [cellKey] of Object.entries(action.followUpCoverageByCell || {})) {
+      if (!activeCellKeys.has(cellKey)) continue;
+      for (const id of coverageIdsFor(action.followUpCoverageByCell, cellKey)) addCandidate(id, CONFIRMATION_FOLLOW_UP_EVENT, cellKey);
+    }
+
+    const initialIntentQuery = db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", action.churchId)
+      .where("sourceId", "==", action.scheduleId)
+      .where("sourceType", "==", "team_schedule")
+      .where("recipientId", "==", memberId)
+      .where("intentType", "==", "schedule_assignment_email_notification")
+      .where("channel", "==", "email")
+      .limit(MAX_RELATED_INITIAL_INTENTS + 1);
+    const initialIntentSnapshot = transaction
+      ? await transaction.get(initialIntentQuery)
+      : await initialIntentQuery.get();
+    if (initialIntentSnapshot.size > MAX_RELATED_INITIAL_INTENTS) return {
+      overflow: true,
+      reason: "This volunteer has more than 100 initial schedule email records for this schedule; review notification history before preparing a reminder.",
+    };
+    for (const document of initialIntentSnapshot.docs) {
+      const intent = document.data();
+      if (intent.churchId !== action.churchId || intent.scheduleId !== action.scheduleId ||
+          intent.recipientId !== memberId || intent.intentType !== "schedule_assignment_email_notification" ||
+          intent.channel !== "email") continue;
+      for (const coverage of intent.assignmentCoverage || []) {
+        const cellKey = String(coverage?.cellKey || "");
+        const occurrenceId = String(coverage?.coverageOccurrenceId || coverage?.occurrenceId || "");
+        if (intent.coverageEvent && intent.coverageEvent !== INITIAL_ASSIGNMENT_EVENT) continue;
+        addCandidate(coverage?.id, INITIAL_ASSIGNMENT_EVENT, cellKey, occurrenceId,
+          intent.status === "sent" ? intent.providerAcceptedAt || intent.sentAt || "" : "");
+      }
+    }
+    const followUpRows = [];
+    for (const [cellKey, occurrenceIds] of allowedOccurrencesByCell) {
+      for (const occurrenceId of occurrenceIds) followUpRows.push({ occurrenceId, cellKey, coverageOccurrenceId: occurrenceId });
+    }
+    const derivedFollowUpRows = scheduleAssignmentCoverageRows({ db, collections: COLLECTIONS,
+      churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: email, memberId,
+      slots: followUpRows, hashValue, event: CONFIRMATION_FOLLOW_UP_EVENT, coverageRecipient: memberId });
+    for (const row of derivedFollowUpRows) addCandidate(row.id, CONFIRMATION_FOLLOW_UP_EVENT, row.cellKey, row.coverageOccurrenceId);
+    if (candidateById.size > MAX_RELATED_COVERAGE_READS) return {
+      overflow: true,
+      reason: "Related delivery history for this volunteer exceeds the 200-record safe reminder check; review the schedule email history.",
+    };
+    const evidenceRows = [...candidateById.values()];
+    const snapshots = await Promise.all(evidenceRows.map(({ id }) => {
+      const ref = db.collection(COLLECTIONS.notificationDeliveries).doc(id);
+      return transaction ? transaction.get(ref) : ref.get();
+    }));
+    const byCell = new Map([...activeCellKeys].map((key) => [key, []]));
+    evidenceRows.forEach((candidate, index) => {
+      const snapshot = snapshots[index];
+      if (!snapshot.exists) return;
+      const row = snapshot.data();
+      const expectedOccurrences = allowedOccurrencesByCell.get(candidate.cellKey);
+      const exactCoverage = [...(expectedOccurrences || [])].some((occurrenceId) =>
+        row.occurrence === `${occurrenceId}#${candidate.cellKey}`);
+      if (row.churchId !== action.churchId || row.subject !== action.scheduleId || row.event !== candidate.event || !exactCoverage ||
+          !isScheduleAssignmentCoverageAccepted(row, memberId)) return;
+      const timestamp = candidate.acceptedAt ||
+        ((row.recipientId || row.memberId) === memberId ? row.providerAcceptedAt || row.sentAt || "" : "");
+      byCell.get(candidate.cellKey).push({ event: candidate.event, acceptedAt: timestamp, row });
+    });
+    return { byCell, overflow: false };
+  };
+
+  const readAuthorization = async ({ db, action, claimToken, now, knownIntent = null }) => {
     const [church, defaults, team, override, savedAction, schedule, member] = await Promise.all([
       get(COLLECTIONS.churches, action.churchId),
       get(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId: action.churchId })),
@@ -85,6 +211,16 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     }
     if (!isValidPortableTimeZone(church.serviceTimeZone) || church.serviceTimeZone !== action.serviceTimeZone) {
       return { eligible: false, reviewRequired: true, reason: "The church timezone changed or is invalid." };
+    }
+    const knownIntentId = knownIntent?.id || knownIntent?.intentId || "";
+    const reminderIntent = knownIntentId === savedAction.reminderIntentId ? knownIntent :
+      savedAction.reminderIntentId ? await get(COLLECTIONS.notificationIntents, savedAction.reminderIntentId) : null;
+    if (!reminderIntent?.providerDispatchClaimedAt) {
+      const timingChange = resolveTimingChange({ action: savedAction, defaults, override, church, now });
+      if (timingChange?.reviewRequired) return { eligible: false, reviewRequired: true, reason: timingChange.reason };
+      if (timingChange?.retryAt) return { eligible: false, waitingForTimingRefresh: true,
+        retryAt: timingChange.retryAt, reason: timingChange.reason };
+      if (timingChange?.movedIntoPast) return { eligible: false, timingMovedIntoPast: true, reason: timingChange.reason };
     }
     const memberId = action.recipientId;
     if (!member || member.churchId !== action.churchId || member.archivedAt ||
@@ -120,6 +256,15 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       (identity.groupId || null) === (action.groupId || null));
     if (!occurrenceRows.length) return { eligible: false, obsolete: true,
       reason: "The service occurrence was removed or changed." };
+    const validServiceStarts = occurrenceRows.map(({ occurrence }) => Date.parse(occurrence.startsAt || "")).filter(Number.isFinite);
+    if (!validServiceStarts.length) return { eligible: false, obsolete: true,
+      reason: "The service occurrence has no valid start time." };
+    const serviceStartAt = new Date(Math.min(...validServiceStarts)).toISOString();
+    const deliveryDeadlineAt = upcomingServiceReminderDeliveryDeadlineAt({ dueAt: action.dueAt, serviceStartAt });
+    if (!upcomingServiceReminderDeliveryWindowOpen({ dueAt: action.dueAt, serviceStartAt, now: now() })) {
+      return { eligible: false, expired: true, deliveryDeadlineAt,
+        reason: "The reminder delivery window has closed; no new provider request may be started." };
+    }
     const occurrenceById = new Map(occurrenceRows.map(({ occurrence }) => [occurrence.occurrenceId, occurrence]));
     const candidates = [];
     for (const [occurrenceId, cells] of Object.entries(schedule.assignments || {})) {
@@ -159,17 +304,12 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       reason: "The service reminder contains too many assignment positions." };
 
     const rows = reminderRows({ db, action, email, slots: uniqueSlots });
-    const initialIds = action.initialCoverageByCell || {};
-    const followUpIds = action.followUpCoverageByCell || {};
-    const evidenceIds = uniqueSlots.flatMap((slot) => [
-      ...coverageIdsFor(initialIds, slot.cellKey), ...coverageIdsFor(followUpIds, slot.cellKey),
-    ]);
-    const [reminderSnapshots, evidenceSnapshots] = await Promise.all([
+    const [reminderSnapshots, relatedCoverage] = await Promise.all([
       Promise.all(rows.map((row) => row.ref.get())),
-      Promise.all(evidenceIds.map((id) => db.collection(COLLECTIONS.notificationDeliveries).doc(id).get())),
+      readRelatedCoverage({ db, action, schedule, memberId, slots: uniqueSlots, email }),
     ]);
-    const evidenceById = new Map(evidenceIds.map((id, index) => [id,
-      evidenceSnapshots[index].exists ? evidenceSnapshots[index].data() : null]));
+    if (relatedCoverage.overflow) return { eligible: false, reviewRequired: true,
+      reason: relatedCoverage.reason };
     const covered = [];
     let retryAt = "";
     let spacingSuppressedCount = 0;
@@ -179,20 +319,14 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       const reminderAccepted = isScheduleAssignmentCoverageAccepted(
         reminderSnapshots[index].exists ? reminderSnapshots[index].data() : null, memberId);
       if (reminderAccepted) continue;
+      const relatedRows = relatedCoverage.byCell.get(slot.cellKey) || [];
       if (slot.response === "pending") {
-        const hasInitialEvidence = coverageIdsFor(initialIds, slot.cellKey).some((id) => {
-          const initial = evidenceById.get(id);
-          return initial?.status === "sent" && initial.event === "schedule.assigned" &&
-            isScheduleAssignmentCoverageAccepted(initial, memberId);
-        });
+        const hasInitialEvidence = relatedRows.some((row) => row.event === INITIAL_ASSIGNMENT_EVENT);
         if (!hasInitialEvidence) continue;
       }
-      const latestRelated = [...coverageIdsFor(initialIds, slot.cellKey), ...coverageIdsFor(followUpIds, slot.cellKey)]
-        .map((id) => evidenceById.get(id))
-        .filter((row) => row?.status === "sent" && Number.isFinite(Date.parse(row.providerAcceptedAt || row.sentAt || "")))
-        .sort((left, right) => Date.parse(right.providerAcceptedAt || right.sentAt) - Date.parse(left.providerAcceptedAt || left.sentAt))[0];
-      const acceptedAt = Date.parse(latestRelated?.providerAcceptedAt || latestRelated?.sentAt || "");
-      const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.providerAcceptedAt || latestRelated?.sentAt,
+      const latestRelated = relatedRows.filter((row) => Number.isFinite(Date.parse(row.acceptedAt || "")))
+        .sort((left, right) => Date.parse(right.acceptedAt) - Date.parse(left.acceptedAt))[0];
+      const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.acceptedAt,
         now: now(), serviceStartAt: slot.occurrence.startsAt, minimumSpacingMs: SPACING_MS });
       if (!spacing.eligible) {
         if (spacing.suppressed) spacingSuppressedCount += 1;
@@ -201,6 +335,8 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       }
       covered.push(slot);
     }
+    if (retryAt && Date.parse(retryAt) >= Date.parse(deliveryDeadlineAt)) return { eligible: false,
+      expired: true, deliveryDeadlineAt, reason: "Related delivery spacing extends beyond the reminder delivery deadline." };
     if (retryAt) return { eligible: false, waitingForSpacing: true, retryAt,
       reason: "A related automatic email was accepted within the last 24 hours." };
     if (!covered.length) return { eligible: false, obsolete: true, spacingSuppressedCount,
@@ -212,7 +348,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         churchName: church.name || "", teamName: team.name || "", firstName, email,
         slots: covered.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
           slot.occurrence.name, slot.position.name || slot.position.label, slot.response]),
-      }))), spacingRetryAt: retryAt, spacingSuppressedCount };
+      }))), spacingRetryAt: retryAt, spacingSuppressedCount, serviceStartAt, deliveryDeadlineAt };
   };
 
   const makeMessage = async ({ current, action, intent, now, slots }) => {
@@ -306,12 +442,9 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
   };
 
   const validateDispatch = async ({ db, transaction, action, claimToken, current, email, intentCreatedAt, expectedSlotKeys,
-    expectedMessageFingerprint, now, coverageRows }) => {
+    expectedMessageFingerprint, now, coverageRows, providerAttempted = false,
+    onReviewRequired = () => {}, onTimingChange = () => {} }) => {
     const actionRef = actionRefFor(db, action);
-    const evidenceIds = [...new Set([
-      ...Object.keys(action.initialCoverageByCell || {}).flatMap((key) => coverageIdsFor(action.initialCoverageByCell, key)),
-      ...Object.keys(action.followUpCoverageByCell || {}).flatMap((key) => coverageIdsFor(action.followUpCoverageByCell, key)),
-    ])];
     const refs = [
       actionRef,
       db.collection(COLLECTIONS.churches).doc(action.churchId),
@@ -321,7 +454,6 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(schedulingSettingsIdFor({ churchId: action.churchId, teamId: action.teamId })),
       db.collection(COLLECTIONS.teamRosterMembers).doc(action.recipientId),
       ...coverageRows.map((row) => row.ref),
-      ...evidenceIds.map((id) => db.collection(COLLECTIONS.notificationDeliveries).doc(id)),
     ];
     const positionIds = [...new Set(expectedSlotKeys.map((key) => key.split("#")[1]?.split("::")[0]).filter(Boolean))];
     refs.push(...positionIds.map((id) => db.collection(COLLECTIONS.teamPositions).doc(id)));
@@ -352,6 +484,13 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         (override?.automaticUpcomingServiceRemindersMode || "inherit") !== action.teamReminderMode ||
         (override?.automaticUpcomingServiceRemindersActivatedAt || defaults.automaticUpcomingServiceRemindersActivatedAt) !== action.teamActivationBoundaryAt ||
         !actionClaimIsCurrent(savedAction, claimToken, now) || savedAction.cancelRequestedAt) return false;
+    if (!providerAttempted) {
+      const timingChange = resolveTimingChange({ action, defaults, override, church, now });
+      if (timingChange) {
+        onTimingChange(timingChange);
+        return false;
+      }
+    }
     const configured = typeof emailDeliveryConfigured === "function" ? emailDeliveryConfigured() : emailDeliveryConfigured;
     if (!automaticEmailDeliveryEnabled || !configured) return false;
     if (!member || member.churchId !== action.churchId || member.archivedAt || ["inactive", "archived"].includes(member.status) ||
@@ -368,6 +507,15 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     const address = resolveMemberAddress(member, () => ({ email: user?.primaryEmail || user?.email || "" }));
     if (!address?.reachable || validEmail(normalizeEmail(address.email || "")) !== email) return false;
     const occurrences = new Map((schedule.occurrences || []).map((row) => [row.occurrenceId, row]));
+    const matchingStarts = [...occurrences.values()].filter((occurrence) => {
+      const identity = resolveOccurrenceIdentity(occurrence, church.serviceTimeZone);
+      return identity?.logicalOccurrenceId === action.logicalOccurrenceId &&
+        JSON.stringify(identity.serviceIds) === JSON.stringify(action.serviceIds || []) &&
+        (identity.groupId || null) === (action.groupId || null);
+    }).map((occurrence) => Date.parse(occurrence.startsAt || "")).filter(Number.isFinite);
+    if (!matchingStarts.length) return false;
+    const serviceStartAt = new Date(Math.min(...matchingStarts)).toISOString();
+    if (!upcomingServiceReminderDeliveryWindowOpen({ dueAt: action.dueAt, serviceStartAt, now: now() })) return false;
     const slotMap = new Map();
     for (const [occurrenceId, cells] of Object.entries(schedule.assignments || {})) {
       const occurrence = occurrences.get(occurrenceId);
@@ -391,31 +539,26 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         } else if (response === "pending") previous.response = "pending";
       }
     }
+    const relatedCoverage = await readRelatedCoverage({ db, action, schedule, memberId: action.recipientId,
+      slots: [...slotMap.values()], email, transaction });
+    if (relatedCoverage.overflow) {
+      onReviewRequired(relatedCoverage.reason);
+      return false;
+    }
     const reminderCoverageByKey = new Map(coverageRows.map((row) => [row.cellKey,
       values.get(row.ref.path)]));
     const currentSlots = [...slotMap.values()].filter((slot) => {
       if (isScheduleAssignmentCoverageAccepted(reminderCoverageByKey.get(slot.cellKey), action.recipientId)) return false;
-      const evidenceIdsForCell = [...coverageIdsFor(action.initialCoverageByCell, slot.cellKey),
-        ...coverageIdsFor(action.followUpCoverageByCell, slot.cellKey)];
-      const latestRelated = evidenceIdsForCell.map((id) => values.get(db.collection(COLLECTIONS.notificationDeliveries).doc(id).path))
-        .filter((row) => row?.status === "sent" && Number.isFinite(Date.parse(row.providerAcceptedAt || row.sentAt || "")))
-        .sort((left, right) => Date.parse(right.providerAcceptedAt || right.sentAt) - Date.parse(left.providerAcceptedAt || left.sentAt))[0];
-      const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.providerAcceptedAt || latestRelated?.sentAt,
+      const relatedRows = relatedCoverage.byCell.get(slot.cellKey) || [];
+      if (slot.response === "pending" && !relatedRows.some((row) => row.event === INITIAL_ASSIGNMENT_EVENT)) return false;
+      const latestRelated = relatedRows.filter((row) => Number.isFinite(Date.parse(row.acceptedAt || "")))
+        .sort((left, right) => Date.parse(right.acceptedAt) - Date.parse(left.acceptedAt))[0];
+      const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.acceptedAt,
         now: now(), serviceStartAt: slot.occurrence.startsAt, minimumSpacingMs: SPACING_MS });
       return spacing.eligible;
     });
     const currentKeys = currentSlots.map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort();
     if (JSON.stringify(currentKeys) !== JSON.stringify([...expectedSlotKeys].sort())) return false;
-    for (const slot of currentSlots) {
-      if (slot.response === "pending") {
-        const hasInitialEvidence = coverageIdsFor(action.initialCoverageByCell, slot.cellKey).some((id) => {
-          const evidence = values.get(db.collection(COLLECTIONS.notificationDeliveries).doc(id).path);
-          return evidence?.status === "sent" && evidence.event === "schedule.assigned" &&
-            isScheduleAssignmentCoverageAccepted(evidence, action.recipientId);
-        });
-        if (!hasInitialEvidence) return false;
-      }
-    }
     const currentFingerprint = hashValue(JSON.stringify(stableValue({
       churchName: church.name || "", teamName: team.name || "", firstName: clean(member.firstName || "").split(/\s+/)[0], email,
       slots: currentSlots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
@@ -450,11 +593,40 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     if (priorIntent && ["unknown", "review_required", "failed"].includes(priorIntent.status)) return {
       reviewRequired: true, reason: priorIntent.reviewReason || priorIntent.lastError || "The provider outcome needs review.",
       uncertainCount: 1, recipientCount: 1, assignmentCount: priorIntent.assignmentCoverage?.length || 0 };
-    const current = await readAuthorization({ db, action, claimToken, now });
+    const current = await readAuthorization({ db, action, claimToken, now, knownIntent: priorIntent });
     if (!current.eligible) {
       if (current.claimLost) return { blocked: true, reason: current.reason };
       if (current.waitingForSpacing) return { retryAt: current.retryAt, recipientCount: 1,
         assignmentCount: action.authorizedCellKeys?.length || 0, reason: current.reason };
+      if (current.waitingForTimingRefresh) return { retryAt: current.retryAt, recipientCount: 1,
+        assignmentCount: action.authorizedCellKeys?.length || 0, reason: current.reason };
+      if (current.timingMovedIntoPast) {
+        if (priorIntent && ["ready", "retryable_failure"].includes(priorIntent.status)) await suppressUnclaimedSchedulingEmail({
+          db, ref: db.collection(COLLECTIONS.notificationIntents).doc(action.reminderIntentId),
+          reason: "timing_change_moved_due_into_past", timestamp: () => stamp(now), actionRef,
+          actionClaimToken: claimToken, now });
+        return { skipped: true, suppressedAssignmentCount: action.authorizedCellKeys?.length || 0,
+          recipientCount: 1, assignmentCount: action.authorizedCellKeys?.length || 0, reason: current.reason };
+      }
+      if (current.reviewRequired) {
+        if (priorIntent && ["ready", "retryable_failure"].includes(priorIntent.status) && !priorIntent.providerDispatchClaimedAt) {
+          await db.runTransaction(async (transaction) => {
+            const [actionSnapshot, intentSnapshot] = await Promise.all([
+              transaction.get(actionRef), transaction.get(db.collection(COLLECTIONS.notificationIntents).doc(action.reminderIntentId)),
+            ]);
+            if (!actionClaimIsCurrent(actionSnapshot.exists ? actionSnapshot.data() : null, claimToken, now) || !intentSnapshot.exists) return;
+            const saved = intentSnapshot.data();
+            if (["ready", "retryable_failure"].includes(saved.status) && !saved.providerDispatchClaimedAt) {
+              transaction.set(db.collection(COLLECTIONS.notificationIntents).doc(action.reminderIntentId), {
+                status: "review_required", reviewReason: current.reason,
+                failureClassification: "related_delivery_history_overflow", updatedAt: stamp(now),
+              }, { merge: true });
+            }
+          });
+        }
+        return { reviewRequired: true, reason: current.reason, recipientCount: 1,
+          assignmentCount: action.authorizedCellKeys?.length || 0 };
+      }
       if (priorIntent && ["ready", "retryable_failure"].includes(priorIntent.status)) await suppressUnclaimedSchedulingEmail({
         db, ref: db.collection(COLLECTIONS.notificationIntents).doc(action.reminderIntentId),
         reason: current.reason || "service_reminder_no_longer_eligible", timestamp: () => stamp(now),
@@ -521,16 +693,25 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     if (claimed.terminal !== "claimed") return { blocked: true, reviewRequired: claimed.terminal === "review",
       retryAt: claimed.nextAttemptAt || claimed.leaseExpiresAt, reason: `Service reminder delivery is ${claimed.terminal}.` };
     const claimedKeys = claimed.toSendRows.map((row) => `${row.occurrenceId}#${row.cellKey}`).sort();
-    const fresh = await readAuthorization({ db, action, claimToken, now });
+    const fresh = await readAuthorization({ db, action, claimToken, now, knownIntent: intent });
     const claimedKeySet = new Set(claimedKeys);
     const dispatchSlots = fresh.eligible ? fresh.slots.filter((slot) => claimedKeySet.has(`${slot.occurrenceId}#${slot.cellKey}`)) : [];
     if (!fresh.eligible || fresh.email !== current.email || !dispatchSlots.length ||
         dispatchSlots.length !== claimedKeys.length) {
       await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
         claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, now,
-        status: fresh.claimLost ? "unknown" : "suppressed", failureClassification: fresh.claimLost
-          ? "action_claim_lost_before_dispatch" : "eligibility_changed_before_dispatch",
+        status: fresh.claimLost ? "unknown" : fresh.reviewRequired ? "review_required" :
+          fresh.waitingForTimingRefresh ? "ready" : "suppressed",
+        failureClassification: fresh.claimLost ? "action_claim_lost_before_dispatch" : fresh.reviewRequired
+          ? "related_delivery_history_overflow" : fresh.waitingForTimingRefresh
+            ? "reminder_timing_changed_before_dispatch" : "eligibility_changed_before_dispatch",
         reviewReason: fresh.reason || "The assignment or recipient changed before dispatch.", timestamp: () => stamp(now) });
+      if (fresh.reviewRequired) return { reviewRequired: true, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: fresh.reason };
+      if (fresh.waitingForTimingRefresh) return { retryAt: fresh.retryAt, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: fresh.reason };
+      if (fresh.timingMovedIntoPast) return { skipped: true, suppressedAssignmentCount: current.slots.length,
+        recipientCount: 1, assignmentCount: current.slots.length, reason: fresh.reason };
       return fresh.claimLost ? { blocked: true, reason: fresh.reason } : { skipped: true,
         suppressedAssignmentCount: current.slots.length, recipientCount: 1, assignmentCount: current.slots.length };
     }
@@ -553,18 +734,43 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         reason: "The reminder changed while preparing dispatch." };
     }
     const slotKeys = dispatchSlots.map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort();
+    let dispatchReviewReason = "";
+    let dispatchTimingChange = null;
     const dispatchConfirmed = await confirmScheduleAssignmentEmailDispatch({ db, ref: prepared.ref,
       coverageRows: claimed.toSendRows, actionRef, actionClaimToken: claimToken,
       claimToken: sendClaimToken, now,
-      validateDispatch: ({ transaction }) => validateDispatch({ db, transaction, action, claimToken, current: dispatchCurrent,
+      validateDispatch: ({ transaction, intent: dispatchIntent }) => validateDispatch({ db, transaction, action, claimToken, current: dispatchCurrent,
         email: fresh.email, intentCreatedAt: intent.createdAt, expectedSlotKeys: slotKeys, expectedMessageFingerprint: refreshed.value,
-        now, coverageRows: claimed.toSendRows }) });
+        now, coverageRows: claimed.toSendRows, providerAttempted: Boolean(dispatchIntent?.providerDispatchClaimedAt),
+        onReviewRequired: (reason) => { dispatchReviewReason = reason; },
+        onTimingChange: (resolution) => { dispatchTimingChange = resolution; } }) });
     if (!dispatchConfirmed) {
       await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
-        claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, now, status: "suppressed",
-        failureClassification: "eligibility_changed_before_dispatch",
-        reviewReason: "The volunteer, schedule, assignment, or authorization changed before dispatch.", timestamp: () => stamp(now) });
+        claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, now,
+        status: dispatchReviewReason ? "review_required" : dispatchTimingChange?.retryAt ? "ready" : "suppressed",
+        failureClassification: dispatchReviewReason ? "related_delivery_history_overflow" : dispatchTimingChange
+          ? "reminder_timing_changed_before_dispatch" : "eligibility_changed_before_dispatch",
+        reviewReason: dispatchReviewReason || dispatchTimingChange?.reason ||
+          "The volunteer, schedule, assignment, or authorization changed before dispatch.", timestamp: () => stamp(now) });
+      if (dispatchReviewReason) return { reviewRequired: true, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: dispatchReviewReason };
+      if (dispatchTimingChange?.retryAt) return { retryAt: dispatchTimingChange.retryAt, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: dispatchTimingChange.reason };
+      if (dispatchTimingChange?.movedIntoPast) return { skipped: true,
+        suppressedAssignmentCount: current.slots.length, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: dispatchTimingChange.reason };
       return { skipped: true, suppressedAssignmentCount: current.slots.length, recipientCount: 1, assignmentCount: current.slots.length };
+    }
+    const dispatchServiceStartAt = fresh.serviceStartAt;
+    if (!upcomingServiceReminderDeliveryWindowOpen({ dueAt: action.dueAt,
+      serviceStartAt: dispatchServiceStartAt, now: now() })) {
+      await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
+        claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, now, status: "suppressed",
+        failureClassification: "reminder_delivery_window_closed_before_provider_call",
+        reviewReason: "The reminder delivery window closed before the provider request started.",
+        clearProviderDispatchClaim: true, timestamp: () => stamp(now) });
+      return { skipped: true, suppressedAssignmentCount: current.slots.length, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: "The reminder delivery window closed before the provider request started." };
     }
     try {
       const response = await sendEmail({ to: fresh.email, subject: refreshed.message.subject, textBody: refreshed.message.text,

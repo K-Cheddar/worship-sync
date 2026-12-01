@@ -1,5 +1,7 @@
 import { serviceDateTimeInTimeZone } from "../shared/teamScheduleOccurrences.ts";
 
+export const UPCOMING_SERVICE_REMINDER_RECOVERY_WINDOW_MS = 72 * 60 * 60 * 1000;
+
 const validDate = (value) => {
   const date = String(value || "");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
@@ -21,6 +23,23 @@ export const upcomingServiceReminderDueAt = ({ serviceDate, leadDays, localTime 
   const dueDate = addChurchCalendarDays(serviceDate, -leadDays);
   const instant = dueDate ? serviceDateTimeInTimeZone(dueDate, localTime, timeZone) : null;
   return instant && Number.isFinite(instant.getTime()) ? instant.toISOString() : null;
+};
+
+/** The last instant at which a new provider call may be authorized. */
+export const upcomingServiceReminderDeliveryDeadlineAt = ({ dueAt, serviceStartAt }) => {
+  const due = Date.parse(dueAt || "");
+  if (!Number.isFinite(due)) return "";
+  const recoveryDeadline = due + UPCOMING_SERVICE_REMINDER_RECOVERY_WINDOW_MS;
+  const serviceStart = Date.parse(serviceStartAt || "");
+  return new Date(Number.isFinite(serviceStart) ? Math.min(recoveryDeadline, serviceStart) : recoveryDeadline).toISOString();
+};
+
+/** Window boundaries are exclusive for initiating a new provider request. */
+export const upcomingServiceReminderDeliveryWindowOpen = ({ dueAt, serviceStartAt, now }) => {
+  const current = now instanceof Date ? now.getTime() : Date.parse(now || "");
+  const deadline = Date.parse(upcomingServiceReminderDeliveryDeadlineAt({ dueAt, serviceStartAt }));
+  return Number.isFinite(current) && Number.isFinite(deadline) && current < deadline &&
+    current < (Number.isFinite(Date.parse(serviceStartAt || "")) ? Date.parse(serviceStartAt) : Number.POSITIVE_INFINITY);
 };
 
 const laterBoundary = (values) => {

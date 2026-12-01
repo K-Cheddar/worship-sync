@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { FieldPath } from "firebase-admin/firestore";
 import { calendarDateInTimeZone, resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 import { canAuthorizeHistoricalEmail, evaluateAvailabilityRequestTiming } from "../shared/schedulingAutomationPolicy.ts";
 import {
@@ -9,7 +10,8 @@ import {
   schedulingSettingsIdFor,
 } from "./schedulingCycles.js";
 import { recoverExpiredSchedulingEmailLease } from "./schedulingEmailIntentLifecycle.js";
-import { addChurchCalendarDays, resolveUpcomingServiceReminderAuthorization, upcomingServiceReminderDueAt } from "./schedulingUpcomingServiceReminderPolicy.js";
+import { addChurchCalendarDays, resolveUpcomingServiceReminderAuthorization,
+  upcomingServiceReminderDeliveryDeadlineAt, upcomingServiceReminderDueAt } from "./schedulingUpcomingServiceReminderPolicy.js";
 
 export const SCHEDULING_PROCESSOR_LIMITS = Object.freeze({
   churches: 100,
@@ -39,6 +41,20 @@ const periodForOffset = (localDate, offset) => {
 };
 
 const stableUnique = (values) => [...new Set(values.filter(Boolean))];
+
+const reminderTimingChangedBeforeDue = ({ saved, defaults, override, dueAt }) => {
+  const dueMs = Date.parse(dueAt || "");
+  if (!Number.isFinite(dueMs)) return false;
+  const changedBeforeDue = (currentValue, savedValue) => {
+    const currentMs = Date.parse(currentValue || "");
+    const savedMs = Date.parse(savedValue || "");
+    return Number.isFinite(currentMs) && Number.isFinite(savedMs) && currentMs <= dueMs && currentMs > savedMs;
+  };
+  return changedBeforeDue(defaults?.upcomingServiceReminderTimingUpdatedAt || defaults?.updatedAt || defaults?.createdAt,
+    saved?.settingsTimingUpdatedAt) ||
+    changedBeforeDue(override?.upcomingServiceReminderTimingUpdatedAt || override?.updatedAt || override?.createdAt,
+      saved?.teamSettingsTimingUpdatedAt);
+};
 
 const timingForAction = ({ action, cycle, activationAt, now }) => evaluateAvailabilityRequestTiming({
   dueAt: action.dueAt,
@@ -1212,7 +1228,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
       : await readPage({ query: defaultsQuery, cursor: defaultsState.cursor || "", limit: limits.churches });
     const summary = { reminderChurchesExamined: 0, reminderTeamsExamined: 0,
       reminderSchedulesExamined: 0, reminderActionsPrepared: 0, reminderActionsEligible: 0,
-      reminderActionsLateSkipped: 0, reminderDiscoveryIncomplete: false };
+      reminderActionsLateSkipped: 0, reminderDiscoveryIncomplete: false,
+      reminderSchedulePagesDeferred: 0, reminderTeamPagesDeferred: 0 };
     const actions = [];
     let lastChurchId = "";
     const maxTeamScopes = Math.max(1, limits.maxTeamScopesPerRun);
@@ -1237,7 +1254,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
         .where("churchId", "==", currentChurchId).orderBy("teamId", "asc");
       if (teamId) teamsQuery = teamsQuery.where("teamId", "==", teamId);
       const teamStateId = `${processorStateNamespace}-reminder-team-page-${createHash("sha256").update(currentChurchId).digest("hex")}`;
-      const teamState = scoped ? { revision: 0, cursor: null } : await readState(teamStateId);
+      const teamState = await readState(teamStateId);
       const teamPage = teamId
         ? (await teamsQuery.limit(1).get()).docs
         : await readPage({ query: teamsQuery, cursor: teamState.cursor || "", limit: limits.teamsPerChurch });
@@ -1254,14 +1271,15 @@ const hasPreparationAuthorization = (action, activationAt) =>
         summary.reminderTeamsExamined += 1;
         const override = await getData(collections.teamSchedulingAutomationSettings, settingsId(currentChurchId, team.teamId));
         const scheduleCursorId = `${processorStateNamespace}-reminder-schedule-page-${createHash("sha256").update(`${currentChurchId}|${team.teamId}`).digest("hex")}`;
-        const scheduleState = scoped ? { revision: 0, cursor: null } : await readState(scheduleCursorId);
+        const scheduleState = await readState(scheduleCursorId);
         let schedulesQuery = firestore.collection(collections.teamSchedules)
           .where("churchId", "==", currentChurchId)
           .where("teamId", "==", team.teamId)
           .where("endDate", ">=", localToday)
           .where("startDate", "<=", horizon)
           .orderBy("endDate", "asc")
-          .orderBy("startDate", "asc");
+          .orderBy("startDate", "asc")
+          .orderBy(FieldPath.documentId(), "asc");
         const schedulePageLimit = 100;
         let schedulePage = scheduleState.cursor
           ? await schedulesQuery.startAfter(scheduleState.cursor.endDate, scheduleState.cursor.startDate,
@@ -1281,45 +1299,6 @@ const hasPreparationAuthorization = (action, activationAt) =>
               schedule.churchId !== currentChurchId || schedule.teamId !== team.teamId) continue;
           const publishedAtMs = Date.parse(schedule.publishedAt || "");
           if (!Number.isFinite(publishedAtMs)) continue;
-          const scheduleIntentQuery = await firestore.collection(collections.notificationIntents)
-            .where("churchId", "==", currentChurchId)
-            .where("sourceId", "==", schedule.scheduleId)
-            .where("sourceType", "==", "team_schedule")
-            .limit(201).get();
-          if (scheduleIntentQuery.size > 200) {
-            summary.reminderDiscoveryIncomplete = true;
-            logger.error({ event: "scheduling_processor.reminder_schedule_limit", churchId: currentChurchId,
-              teamId: team.teamId, scheduleId: schedule.scheduleId, reason: "schedule_notification_history_limit" });
-            continue;
-          }
-          const sentReminderCoverage = new Set();
-          const initialCoverageByMember = new Map();
-          const followUpCoverageByMember = new Map();
-          const intentRows = scheduleIntentQuery.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
-          for (const intent of intentRows) {
-            const isInitial = intent.intentType === "schedule_assignment_email_notification" && intent.channel === "email";
-            const isFollowUp = intent.intentType === "assignment_confirmation_follow_up" && intent.channel === "email";
-            const isReminder = intent.intentType === "upcoming_service_reminder" && intent.channel === "email";
-            for (const coverage of intent.assignmentCoverage || []) {
-              const member = String(intent.recipientId || intent.memberId || "");
-              const cellKey = String(coverage.cellKey || "");
-              if (!member || !cellKey) continue;
-              if (isReminder && intent.status === "sent") sentReminderCoverage.add(`${member}|${coverage.occurrenceId}|${cellKey}`);
-              if (intent.status !== "sent" || !coverage.id) continue;
-              if (isInitial && (intent.coverageEvent || "schedule.assigned") === "schedule.assigned") {
-                const byMember = initialCoverageByMember.get(member) || new Map();
-                const coverageKey = `${coverage.occurrenceId}#${cellKey}`;
-                byMember.set(coverageKey, byMember.get(coverageKey) || coverage.id);
-                initialCoverageByMember.set(member, byMember);
-              }
-              if (isFollowUp && (intent.coverageEvent || "schedule.assignment_confirmation_follow_up") === "schedule.assignment_confirmation_follow_up") {
-                const byMember = followUpCoverageByMember.get(member) || new Map();
-                const coverageKey = `${coverage.occurrenceId}#${cellKey}`;
-                byMember.set(coverageKey, byMember.get(coverageKey) || coverage.id);
-                followUpCoverageByMember.set(member, byMember);
-              }
-            }
-          }
           const groups = new Map();
           for (const occurrence of schedule.occurrences || []) {
             const identity = resolveOccurrenceIdentity(occurrence, church.serviceTimeZone || "UTC");
@@ -1338,9 +1317,11 @@ const hasPreparationAuthorization = (action, activationAt) =>
             logicalGroup.occurrences.push(occurrence);
             for (const [cellKey, cell] of Object.entries(schedule.assignments?.[occurrence.occurrenceId] || {})) {
               const memberId = typeof cell === "string" ? cell : cell?.primaryMemberId || "";
-              if (!memberId || sentReminderCoverage.has(`${memberId}|${occurrence.occurrenceId}|${cellKey}`)) continue;
-              const recipient = logicalGroup.members.get(memberId) || new Set();
-              recipient.add(cellKey);
+              if (!memberId) continue;
+              const recipient = logicalGroup.members.get(memberId) || new Map();
+              const times = recipient.get(cellKey) || [];
+              times.push(String(schedule.primaryAssignmentCreatedAt?.[occurrence.occurrenceId]?.[cellKey] || ""));
+              recipient.set(cellKey, times);
               logicalGroup.members.set(memberId, recipient);
             }
             groups.set(identity.logicalOccurrenceId, logicalGroup);
@@ -1350,20 +1331,48 @@ const hasPreparationAuthorization = (action, activationAt) =>
             if (!Number.isFinite(serviceStart) || serviceStart <= now().getTime()) continue;
             const groupAuthorization = resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: group.dueAt });
             const sample = group.occurrences.sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt))[0];
-            for (const [memberId, cellKeySet] of group.members) {
-              const cellKeys = [...cellKeySet].sort();
+            for (const [memberId, cellTimesByKey] of group.members) {
+              let cellKeys = [...cellTimesByKey.keys()].sort();
               if (!cellKeys.length) continue;
               const actionId = createHash("sha256").update(`${currentChurchId}|upcoming_service_reminder|${schedule.scheduleId}|${logicalOccurrenceId}|${memberId}`).digest("hex");
               const existingAction = await getData(collections.teamSchedulingActions, actionId);
               if (Date.parse(group.dueAt) <= now().getTime() && !existingAction) {
-                const changedAt = Date.parse(schedule.updatedAt || schedule.createdAt || schedule.publishedAt || "");
-                if (!Number.isFinite(changedAt) || changedAt > Date.parse(group.dueAt) ||
-                    now().getTime() - Date.parse(group.dueAt) > 72 * 60 * 60 * 1000) {
-                  summary.reminderActionsLateSkipped += 1;
+                const dueMs = Date.parse(group.dueAt);
+                const defaultsChangedAt = Date.parse(defaults.upcomingServiceReminderTimingUpdatedAt || defaults.updatedAt || defaults.createdAt || "");
+                const teamChangedAt = Date.parse(override?.upcomingServiceReminderTimingUpdatedAt || override?.updatedAt || override?.createdAt || "");
+                const timeZoneChangedAt = Date.parse(church.serviceTimeZoneUpdatedAt ||
+                  (church.serviceTimeZoneRevision && church.serviceTimeZoneRevision !== "legacy" ? "" : church.createdAt || ""));
+                const timingAuthorizedAtDue = [defaultsChangedAt, teamChangedAt, timeZoneChangedAt]
+                  .every((changedAt) => Number.isFinite(changedAt) && changedAt <= dueMs);
+                const eligibleCellKeys = cellKeys.filter((key) => cellTimesByKey.get(key)
+                  .some((createdAt) => Number.isFinite(Date.parse(createdAt)) && Date.parse(createdAt) <= dueMs));
+                const skippedCells = cellKeys.length - eligibleCellKeys.length;
+                if (skippedCells) {
+                  summary.reminderActionsLateSkipped += skippedCells;
+                  logger.info({ event: "scheduling_processor.reminder_assignment_late_skipped", churchId: currentChurchId,
+                    teamId: team.teamId, scheduleId: schedule.scheduleId,
+                    reason: "assignment_creation_time_missing_or_after_due" });
+                }
+                cellKeys = eligibleCellKeys;
+                if (!timingAuthorizedAtDue || !cellKeys.length || !Number.isFinite(dueMs) ||
+                    now().getTime() - dueMs > 72 * 60 * 60 * 1000) {
+                  if (timingAuthorizedAtDue && cellKeys.length && Number.isFinite(dueMs)) summary.reminderActionsLateSkipped += 1;
                   continue;
                 }
               }
-              const effectiveDueAt = existingAction?.dueAt || group.dueAt;
+              const existingIntent = existingAction?.reminderIntentId
+                ? await getData(collections.notificationIntents, existingAction.reminderIntentId) : null;
+              const existingDueMs = Date.parse(existingAction?.dueAt || "");
+              const actionWasFuture = Number.isFinite(existingDueMs) && existingDueMs > now().getTime();
+              const providerAttempted = Boolean(existingIntent?.providerDispatchClaimedAt ||
+                ["sent", "sending", "unknown", "review_required"].includes(existingIntent?.status));
+              const timingChangedBeforeSavedDue = Boolean(existingAction && group.dueAt !== existingAction.currentAuthorizedDueAt &&
+                reminderTimingChangedBeforeDue({ saved: existingAction, defaults, override, dueAt: existingAction.dueAt }));
+              const refreshTiming = Boolean(existingAction && !providerAttempted && (actionWasFuture || timingChangedBeforeSavedDue));
+              const effectiveDueAt = existingAction && !refreshTiming ? existingAction.dueAt : group.dueAt;
+              const effectiveLeadDays = existingAction && !refreshTiming ? existingAction.leadDays :
+                resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: group.dueAt }).leadDays;
+              const localExecutionTime = defaults.settings?.localExecutionTime || "09:00";
               const action = {
                 actionId, churchId: currentChurchId, teamId: team.teamId, cycleId: "",
                 periodId: group.identity.serviceDate.slice(0, 7), actionType: "upcoming_service_reminder",
@@ -1372,7 +1381,13 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 serviceIds: group.identity.serviceIds, groupId: group.identity.groupId || null,
                 serviceDate: group.identity.serviceDate, serviceStartAt: new Date(serviceStart).toISOString(),
                 serviceTimeZone: church.serviceTimeZone || "UTC", dueAt: effectiveDueAt,
-                leadDays: existingAction?.leadDays ?? resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: group.dueAt }).leadDays,
+                leadDays: effectiveLeadDays,
+                reminderLocalExecutionTime: refreshTiming || !existingAction ? localExecutionTime :
+                  existingAction.reminderLocalExecutionTime || localExecutionTime,
+                defaultsRevision: Number(defaults.revision || 0),
+                teamOverrideRevision: Number(override?.revision || 0),
+                deliveryDeadlineAt: upcomingServiceReminderDeliveryDeadlineAt({ dueAt: effectiveDueAt,
+                  serviceStartAt: new Date(serviceStart).toISOString() }),
                 publicationAt: schedule.publishedAt,
                 reminderActivationBoundaryAt: defaults.automaticUpcomingServiceRemindersActivatedAt,
                 automationActivationBoundaryAt: defaults.availabilityAutomationActivatedAt,
@@ -1380,14 +1395,15 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 teamReminderMode: override?.automaticUpcomingServiceRemindersMode || "inherit",
                 teamActivationBoundaryAt: override?.automaticUpcomingServiceRemindersActivatedAt || defaults.automaticUpcomingServiceRemindersActivatedAt,
                 activationBoundaryAt: groupAuthorization.activationBoundaryAt,
-                authorizedCellKeys: existingAction && Date.parse(existingAction.dueAt || "") <= now().getTime()
+                authorizedCellKeys: existingAction && !refreshTiming
                   ? existingAction.authorizedCellKeys || cellKeys : cellKeys,
-                initialCoverageByCell: Object.fromEntries(cellKeys.map((key) => [key, [...new Set(group.occurrences
-                  .map((row) => initialCoverageByMember.get(memberId)?.get(`${row.occurrenceId}#${key}`))
-                  .filter(Boolean))]]).filter(([, value]) => value.length)),
-                followUpCoverageByCell: Object.fromEntries(cellKeys.map((key) => [key, [...new Set(group.occurrences
-                  .map((row) => followUpCoverageByMember.get(memberId)?.get(`${row.occurrenceId}#${key}`))
-                  .filter(Boolean))]]).filter(([, value]) => value.length)),
+                initialCoverageByCell: existingAction?.initialCoverageByCell || {},
+                followUpCoverageByCell: existingAction?.followUpCoverageByCell || {},
+                currentAuthorizedDueAt: group.dueAt,
+                scheduleUpdatedAt: schedule.updatedAt || "",
+                settingsTimingUpdatedAt: defaults.upcomingServiceReminderTimingUpdatedAt || defaults.updatedAt || defaults.createdAt || "",
+                teamSettingsTimingUpdatedAt: override?.upcomingServiceReminderTimingUpdatedAt || override?.updatedAt || override?.createdAt || "",
+                timeZoneUpdatedAt: church.serviceTimeZoneUpdatedAt || church.createdAt || "",
               };
               if (dryRun) {
                 summary.reminderActionsEligible += 1;
@@ -1397,33 +1413,82 @@ const hasPreparationAuthorization = (action, activationAt) =>
               }
               const actionRef = firestore.collection(collections.teamSchedulingActions).doc(actionId);
               const writeResult = await firestore.runTransaction(async (transaction) => {
-                const [actionSnapshot, scheduleSnapshot, defaultsSnapshot, overrideSnapshot] = await Promise.all([
+                const [actionSnapshot, scheduleSnapshot, defaultsSnapshot, overrideSnapshot, churchSnapshot] = await Promise.all([
                   transaction.get(actionRef),
                   transaction.get(firestore.collection(collections.teamSchedules).doc(schedule.scheduleId)),
                   transaction.get(firestore.collection(collections.teamSchedulingAutomationSettings).doc(settingsId(currentChurchId))),
                   transaction.get(firestore.collection(collections.teamSchedulingAutomationSettings).doc(settingsId(currentChurchId, team.teamId))),
+                  transaction.get(firestore.collection(collections.churches).doc(currentChurchId)),
                 ]);
                 const latestSchedule = scheduleSnapshot.exists ? scheduleSnapshot.data() : null;
                 const latestDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
                 const latestOverride = overrideSnapshot.exists ? overrideSnapshot.data() : null;
+                const latestChurch = churchSnapshot.exists ? churchSnapshot.data() : null;
                 if (!latestSchedule || latestSchedule.published !== true || latestSchedule.archivedAt ||
                     latestSchedule.churchId !== currentChurchId || latestSchedule.teamId !== team.teamId ||
                     latestSchedule.publishedAt !== action.publicationAt ||
-                    !resolveUpcomingServiceReminderAuthorization({ defaults: latestDefaults, override: latestOverride,
-                      dueAt: action.dueAt }).eligible ||
+                    (latestSchedule.updatedAt || "") !== action.scheduleUpdatedAt ||
+                    !latestChurch || latestChurch.serviceTimeZone !== church.serviceTimeZone ||
+                    (latestChurch.serviceTimeZoneUpdatedAt || latestChurch.createdAt || "") !== action.timeZoneUpdatedAt ||
                     latestDefaults?.automaticUpcomingServiceRemindersActivatedAt !== action.reminderActivationBoundaryAt ||
                     latestDefaults?.availabilityAutomationActivatedAt !== action.automationActivationBoundaryAt ||
                     latestDefaults?.availabilityEmailDeliveryActivatedAt !== action.emailActivationBoundaryAt ||
                     (latestOverride?.automaticUpcomingServiceRemindersMode || "inherit") !== action.teamReminderMode ||
                     (latestOverride?.automaticUpcomingServiceRemindersActivatedAt || latestDefaults?.automaticUpcomingServiceRemindersActivatedAt) !== action.teamActivationBoundaryAt) return "obsolete";
+                const latestAuthorization = resolveUpcomingServiceReminderAuthorization({ defaults: latestDefaults,
+                  override: latestOverride, dueAt: action.currentAuthorizedDueAt });
+                const latestDueAt = upcomingServiceReminderDueAt({ serviceDate: action.serviceDate,
+                  leadDays: latestAuthorization.leadDays,
+                  localTime: latestDefaults.settings?.localExecutionTime || "09:00",
+                  timeZone: latestChurch.serviceTimeZone || "UTC" });
+                if (!latestAuthorization.eligible || !latestDueAt || latestDueAt !== action.currentAuthorizedDueAt ||
+                    Number(latestDefaults.revision || 0) !== action.defaultsRevision ||
+                    Number(latestOverride?.revision || 0) !== action.teamOverrideRevision) return "obsolete";
                 if (actionSnapshot.exists) {
                   const saved = actionSnapshot.data();
                   if (!["pending", "retryable_failure"].includes(saved.state) || saved.enabled !== true) return "retained";
-                  const dueIsFuture = Date.parse(saved.dueAt || "") > now().getTime();
+                  const savedDueMs = Date.parse(saved.dueAt || "");
+                  const dueIsFuture = Number.isFinite(savedDueMs) && savedDueMs > now().getTime();
+                  const intentRef = saved.reminderIntentId
+                    ? firestore.collection(collections.notificationIntents).doc(saved.reminderIntentId) : null;
+                  const intentSnapshot = intentRef ? await transaction.get(intentRef) : null;
+                  const savedIntent = intentSnapshot?.exists ? intentSnapshot.data() : null;
+                  const providerWasAttempted = Boolean(savedIntent?.providerDispatchClaimedAt ||
+                    ["sent", "sending", "unknown", "review_required"].includes(savedIntent?.status));
+                  const timingChangedBeforeSavedDue = action.currentAuthorizedDueAt !== saved.currentAuthorizedDueAt &&
+                    reminderTimingChangedBeforeDue({ saved, defaults: latestDefaults, override: latestOverride,
+                      dueAt: saved.dueAt });
+                  const refreshSavedTiming = !providerWasAttempted && (dueIsFuture || timingChangedBeforeSavedDue);
+                  if (refreshSavedTiming && Date.parse(latestDueAt) <= now().getTime()) {
+                    const timestamp = now().toISOString();
+                    transaction.set(actionRef, { state: "skipped", enabled: false, nextAttemptAt: null,
+                      claimToken: null, claimOwner: null, claimedAt: null, claimExpiresAt: null,
+                      lastError: "A reminder timing change moved this future due time into the past; automatic catch-up is not authorized.",
+                      result: { lifecycle: "upcoming_service_reminder_suppressed", reason: "timing_change_moved_due_into_past" },
+                      updatedAt: timestamp }, { merge: true });
+                    if (intentRef && savedIntent && !providerWasAttempted) transaction.set(intentRef, {
+                      status: "suppressed", suppressionReason: "timing_change_moved_due_into_past",
+                      failureClassification: "timing_change_moved_due_into_past",
+                      reviewReason: null, updatedAt: timestamp,
+                    }, { merge: true });
+                    return "timing-change-skipped";
+                  }
                   const sameOccurrence = saved.logicalOccurrenceId === action.logicalOccurrenceId &&
                     JSON.stringify(saved.serviceIds || []) === JSON.stringify(action.serviceIds || []) &&
                     (saved.groupId || null) === (action.groupId || null);
-                  transaction.set(actionRef, { ...(dueIsFuture ? {
+                  const refreshedDueAt = refreshSavedTiming ? latestDueAt : saved.dueAt;
+                  const refreshedDeadline = upcomingServiceReminderDeliveryDeadlineAt({ dueAt: refreshedDueAt,
+                    serviceStartAt: action.serviceStartAt });
+                  const schedulingMetadata = refreshSavedTiming ? {
+                    dueAt: refreshedDueAt,
+                    nextAttemptAt: saved.state === "retryable_failure" ? refreshedDueAt : null,
+                    leadDays: latestAuthorization.leadDays,
+                    reminderLocalExecutionTime: latestDefaults.settings?.localExecutionTime || "09:00",
+                    defaultsRevision: Number(latestDefaults.revision || 0),
+                    teamOverrideRevision: Number(latestOverride?.revision || 0),
+                    deliveryDeadlineAt: refreshedDeadline,
+                  } : {};
+                  transaction.set(actionRef, { ...schedulingMetadata, ...(refreshSavedTiming ? {
                     authorizedCellKeys: action.authorizedCellKeys,
                     publicationAt: action.publicationAt,
                     serviceIds: action.serviceIds,
@@ -1439,8 +1504,12 @@ const hasPreparationAuthorization = (action, activationAt) =>
                     teamActivationBoundaryAt: action.teamActivationBoundaryAt,
                     activationBoundaryAt: action.activationBoundaryAt,
                   } : {}),
-                    initialCoverageByCell: action.initialCoverageByCell,
-                    followUpCoverageByCell: action.followUpCoverageByCell,
+                    serviceTimeZone: church.serviceTimeZone || "UTC",
+                    ...(refreshSavedTiming ? { currentAuthorizedDueAt: action.currentAuthorizedDueAt,
+                      scheduleUpdatedAt: action.scheduleUpdatedAt,
+                      settingsTimingUpdatedAt: action.settingsTimingUpdatedAt,
+                      teamSettingsTimingUpdatedAt: action.teamSettingsTimingUpdatedAt,
+                      timeZoneUpdatedAt: action.timeZoneUpdatedAt } : {}),
                     updatedAt: now().toISOString() }, { merge: true });
                   return "refreshed";
                 }
@@ -1450,24 +1519,39 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 return "created";
               });
               if (["created", "refreshed"].includes(writeResult)) summary.reminderActionsPrepared += 1;
+              if (writeResult === "timing-change-skipped") {
+                summary.reminderActionsLateSkipped += 1;
+                logger.info({ event: "scheduling_processor.reminder_timing_change_late_skipped", churchId: currentChurchId,
+                  teamId: team.teamId, scheduleId: schedule.scheduleId, reason: "timing_change_moved_due_into_past" });
+              }
               if (writeResult !== "obsolete") actions.push({ ...action, existing: writeResult !== "created",
-                projectedState: writeResult === "obsolete" ? "obsolete" : "pending",
-                why: writeResult === "obsolete" ? "Authorization or publication changed during discovery." :
+                projectedState: writeResult === "timing-change-skipped" ? "skipped" :
+                  writeResult === "obsolete" ? "obsolete" : "pending",
+                why: writeResult === "timing-change-skipped" ? "A settings change moved a future reminder into the past, so automatic catch-up was withheld." :
+                  writeResult === "obsolete" ? "Authorization or publication changed during discovery." :
                   writeResult === "created" ? "Durable reminder action prepared." : "Existing queued reminder retained or refreshed." });
             }
           }
         }
-        if (!dryRun && !teamId && schedulePage.length === schedulePageLimit && lastScheduleCursor) {
+        if (!dryRun && schedulePage.length === schedulePageLimit && lastScheduleCursor) {
           const after = await schedulesQuery.startAfter(lastScheduleCursor.endDate, lastScheduleCursor.startDate,
             lastScheduleCursor.scheduleId).limit(1).get();
           await saveState(scheduleCursorId, scheduleState, after.empty ? null : lastScheduleCursor);
-        } else if (!dryRun && !teamId && schedulePage.length < schedulePageLimit && scheduleState.cursor) {
+          if (!after.empty) {
+            summary.reminderDiscoveryIncomplete = true;
+            summary.reminderSchedulePagesDeferred += 1;
+          }
+        } else if (!dryRun && schedulePage.length < schedulePageLimit && scheduleState.cursor) {
           await saveState(scheduleCursorId, scheduleState, null);
         }
       }
       if (!dryRun && !teamId && teamPage.length === limits.teamsPerChurch && lastTeamId) {
         const after = await teamsQuery.startAfter(lastTeamId).limit(1).get();
         await saveState(teamStateId, teamState, after.empty ? null : lastTeamId);
+        if (!after.empty) {
+          summary.reminderDiscoveryIncomplete = true;
+          summary.reminderTeamPagesDeferred += 1;
+        }
       } else if (!dryRun && !teamId && teamPage.length < limits.teamsPerChurch && teamState.cursor) {
         await saveState(teamStateId, teamState, null);
       }
@@ -2024,7 +2108,10 @@ const hasPreparationAuthorization = (action, activationAt) =>
       ]);
     }
     const unique = [...new Map(candidates.map((action) => [action.actionId, action])).values()];
-    return unique.sort((left, right) => Date.parse(left.dueAt || "") - Date.parse(right.dueAt || ""));
+    const priority = (action) => action.actionType === "assignment_confirmation_follow_up" ? 0 :
+      action.actionType === "upcoming_service_reminder" ? 2 : 1;
+    return unique.sort((left, right) => priority(left) - priority(right) ||
+      Date.parse(left.dueAt || "") - Date.parse(right.dueAt || "") || left.actionId.localeCompare(right.actionId));
   };
 
   const validateScope = ({ churchId, teamId, periodId, requestedCycleId, limit }) => {
