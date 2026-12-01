@@ -89,7 +89,7 @@ const VolunteerPersonalAccessControls = ({ churchId, memberId }: { churchId: str
         <Select label="Recovery contact" value={channel} options={[{ value: "email", label: "Saved email" }, { value: "sms", label: "Saved mobile number" }]}
           onChange={(value) => { setChannel(value); setChallenge(""); requestKey.current = ""; completionKey.current = ""; }} />
         {challenge ? <>
-          <Input label="Contact verification code" value={code} onChange={(value) => setCode(String(value))} />
+          <Input label="Contact verification code" value={code} onChange={(value) => setCode(String(value))} autoComplete="one-time-code" inputMode="numeric" maxLength={6} />
           <Button disabled={unavailable || !code} onClick={() => void act("verify-contact/complete")}>Verify recovery contact</Button>
           <Button variant="secondary" disabled={unavailable} onClick={() => { setChallenge(""); requestKey.current = ""; completionKey.current = ""; }}>Request another code</Button>
         </> : <Button variant="secondary" disabled={unavailable} onClick={() => void act("verify-contact/start")}>Send contact verification code</Button>}

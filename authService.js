@@ -129,6 +129,16 @@ const APP_BASE_URL =
 const EMAIL_CODE_TTL_MS = Number(
   process.env.AUTH_EMAIL_CODE_TTL_MS || 10 * 60 * 1000,
 );
+const formatEmailCodeExpiry = (ttlMs) => {
+  const totalSeconds = Math.max(0, Math.ceil(ttlMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const minuteText = `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const secondText = `${seconds} second${seconds === 1 ? "" : "s"}`;
+  if (minutes && seconds) return `${minuteText} and ${secondText}`;
+  if (minutes) return minuteText;
+  return secondText;
+};
 const EMAIL_CODE_MAX_ATTEMPTS = Number(
   process.env.AUTH_EMAIL_CODE_MAX_ATTEMPTS || 5,
 );
@@ -4101,10 +4111,13 @@ const createEmailChallenge = async ({
   const loginWithCodeUrl = `${APP_BASE_URL}/#/login?code=${encodeURIComponent(
     code,
   )}&pendingAuthId=${encodeURIComponent(pendingAuthId)}`;
-  const signInEmail = await renderSignInCodeEmail(code, { loginWithCodeUrl });
+  const signInEmail = await renderSignInCodeEmail(code, {
+    loginWithCodeUrl,
+    expiresIn: formatEmailCodeExpiry(EMAIL_CODE_TTL_MS),
+  });
   await sendEmail({
     to: user.email,
-    subject: "Your WorshipSync sign-in code",
+    subject: "Your WorshipSync verification code",
     textBody: signInEmail.text,
     htmlBody: signInEmail.html,
     fromEmail: resendFromEmail,
