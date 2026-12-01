@@ -15,6 +15,7 @@ import {
   setAutomaticDraftPreparation,
   setAutomaticPublishedScheduleNotifications,
   setAssignmentConfirmationFollowUps,
+  setUpcomingServiceReminders,
   authorizeSchedulingDraftPreparation,
   authorizeSchedulingEmailCatchUp,
   type SchedulingAutomationResponse,
@@ -29,6 +30,7 @@ type OverrideMode = "inherit" | "customize" | "disabled";
 type DraftPreparationMode = "inherit" | "disabled";
 type PublishedNotificationsMode = "inherit" | "disabled";
 type ConfirmationFollowUpsMode = "inherit" | "customize" | "disabled";
+type UpcomingServiceRemindersMode = "inherit" | "customize" | "disabled";
 type SettingsScope = "church" | "team";
 type PlannedCycle = {
   cycle: SchedulingCycleRecord;
@@ -177,6 +179,20 @@ const SettingsFields = ({
   </div>
 );
 
+const UpcomingServiceReminderSummary = ({ summary }: {
+  summary?: NonNullable<SchedulingAutomationResponse["upcomingServiceReminderSummary"]>;
+}) => summary ? (
+  <p className="mt-3 text-xs leading-5 text-gray-400" aria-label="Upcoming service reminder activity">
+    Past and next {summary.windowDays} days: {summary.queuedMessageCount} queued messages for {summary.queuedRecipientCount} recipients
+    ({summary.queuedAssignmentCount} positions); provider accepted {summary.providerAcceptedMessageCount} messages
+    ({summary.providerAcceptedAssignmentCount} positions); {summary.suppressedMessageCount} suppressed or skipped messages
+    ({summary.suppressedAssignmentCount} positions); {summary.retryableMessageCount} retryable; {summary.uncertainMessageCount} need review.
+    {summary.nextDueAt ? ` Next due ${new Date(summary.nextDueAt).toLocaleString()}.` : " No reminders are queued."}
+    {summary.commonReasons.length ? ` Common reasons: ${summary.commonReasons.map((row) => `${row.reason} (${row.count})`).join("; ")}.` : ""}
+    {summary.truncated ? " Activity is capped at 500 actions." : " Provider acceptance does not confirm inbox delivery."}
+  </p>
+) : null;
+
 const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePreparation, catchUpActionId = "" }: {
   plan: PlannedCycle;
   serviceTimeZone: string | null;
@@ -308,6 +324,8 @@ export const SchedulingAutomationPanel = ({
   const [publishedNotificationsMode, setPublishedNotificationsMode] = useState<PublishedNotificationsMode>("inherit");
   const [confirmationFollowUpsMode, setConfirmationFollowUpsMode] = useState<ConfirmationFollowUpsMode>("inherit");
   const [confirmationFollowUpAfterDays, setConfirmationFollowUpAfterDays] = useState(3);
+  const [upcomingServiceRemindersMode, setUpcomingServiceRemindersMode] = useState<UpcomingServiceRemindersMode>("inherit");
+  const [upcomingServiceReminderAfterDays, setUpcomingServiceReminderAfterDays] = useState(7);
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -318,6 +336,7 @@ export const SchedulingAutomationPanel = ({
   const [draftPreparationSaving, setDraftPreparationSaving] = useState(false);
   const [publishedNotificationsSaving, setPublishedNotificationsSaving] = useState(false);
   const [confirmationFollowUpsSaving, setConfirmationFollowUpsSaving] = useState(false);
+  const [upcomingServiceRemindersSaving, setUpcomingServiceRemindersSaving] = useState(false);
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -350,6 +369,9 @@ export const SchedulingAutomationPanel = ({
       setConfirmationFollowUpsMode(result.override?.automaticAssignmentConfirmationFollowUpsMode || "inherit");
       setConfirmationFollowUpAfterDays(Number(result.override?.automaticAssignmentConfirmationFollowUpAfterDays ||
         result.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3));
+      setUpcomingServiceRemindersMode(result.override?.automaticUpcomingServiceRemindersMode || "inherit");
+      setUpcomingServiceReminderAfterDays(Number(result.override?.automaticUpcomingServiceReminderAfterDays ||
+        result.defaults.settings?.upcomingServiceReminderAfterDays || 7));
       setOverrideDraft(cloneSettings(result.override?.settings || result.defaults.settings!));
     } catch (error) {
       if (requestId === settingsRequestRef.current && ownerKeyRef.current === requestedOwner) {
@@ -368,6 +390,8 @@ export const SchedulingAutomationPanel = ({
     setOverrideMode("inherit");
     setDraftPreparationMode("inherit");
     setPublishedNotificationsMode("inherit");
+    setUpcomingServiceRemindersMode("inherit");
+    setUpcomingServiceReminderAfterDays(7);
     setConfirmationFollowUpsMode("inherit");
     setConfirmationFollowUpAfterDays(3);
     setSnapshot(null);
@@ -428,14 +452,20 @@ export const SchedulingAutomationPanel = ({
     const originalConfirmationMode = currentData.override?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
     const originalConfirmationDays = Number(currentData.override?.automaticAssignmentConfirmationFollowUpAfterDays ||
       currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3);
+    const originalReminderMode = currentData.override?.automaticUpcomingServiceRemindersMode || "inherit";
+    const originalReminderDays = Number(currentData.override?.automaticUpcomingServiceReminderAfterDays ||
+      currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7);
     const overrideDirty = overrideMode !== originalMode || draftPreparationMode !== originalDraftPreparationMode ||
       publishedNotificationsMode !== originalPublishedNotificationsMode ||
       confirmationFollowUpsMode !== originalConfirmationMode ||
-      (confirmationFollowUpsMode === "customize" && confirmationFollowUpAfterDays !== originalConfirmationDays) || (overrideMode === "customize" &&
+      (confirmationFollowUpsMode === "customize" && confirmationFollowUpAfterDays !== originalConfirmationDays) ||
+      upcomingServiceRemindersMode !== originalReminderMode ||
+      (upcomingServiceRemindersMode === "customize" && upcomingServiceReminderAfterDays !== originalReminderDays) || (overrideMode === "customize" &&
       JSON.stringify(overrideDraft) !== JSON.stringify(currentData.override?.settings));
     return Boolean((scope === "church" && defaultsDirty) || (scope === "team" && overrideDirty));
   }, [canManageDefaults, confirmationFollowUpAfterDays, confirmationFollowUpsMode, currentData, defaultsDraft,
-    draftPreparationMode, overrideDraft, overrideMode, publishedNotificationsMode, scope]);
+    draftPreparationMode, overrideDraft, overrideMode, publishedNotificationsMode, scope,
+    upcomingServiceReminderAfterDays, upcomingServiceRemindersMode]);
 
   useEffect(() => {
     if (!isOpen || !currentData || !effectiveForDraft) return undefined;
@@ -544,6 +574,9 @@ export const SchedulingAutomationPanel = ({
           automaticAssignmentConfirmationFollowUpsMode: confirmationFollowUpsMode,
           automaticAssignmentConfirmationFollowUpAfterDays: confirmationFollowUpsMode === "customize"
             ? confirmationFollowUpAfterDays : null,
+          automaticUpcomingServiceRemindersMode: upcomingServiceRemindersMode,
+          automaticUpcomingServiceReminderAfterDays: upcomingServiceRemindersMode === "customize"
+            ? upcomingServiceReminderAfterDays : null,
           revision: currentData.override?.revision || 0,
         });
       }
@@ -706,6 +739,35 @@ export const SchedulingAutomationPanel = ({
       }
     } finally {
       setConfirmationFollowUpsSaving(false);
+    }
+  };
+
+  const changeUpcomingServiceReminders = async () => {
+    if (!currentData || !canManageDefaults) return;
+    const enabled = currentData.defaults.automaticUpcomingServiceRemindersEnabled !== true;
+    if (enabled && !window.confirm(
+      `Enable one upcoming service reminder ${Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)} calendar days before each eligible service? Only currently eligible volunteers will receive it. Late schedules are not caught up. Provider acceptance will be recorded; inbox delivery cannot be confirmed. Continue?`,
+    )) return;
+    const requestedOwner = ownerKey;
+    setUpcomingServiceRemindersSaving(true);
+    setSaveError("");
+    try {
+      const result = await setUpcomingServiceReminders(churchId, {
+        enabled,
+        revision: currentData.defaults.revision,
+        confirmed: enabled,
+      });
+      if (ownerKeyRef.current === requestedOwner) {
+        setData((previous) => previous && dataOwnerKey === requestedOwner
+          ? { ...previous, defaults: result.defaults }
+          : previous);
+      }
+    } catch (error) {
+      if (ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not update upcoming service reminders.");
+      }
+    } finally {
+      setUpcomingServiceRemindersSaving(false);
     }
   };
 
@@ -878,6 +940,70 @@ export const SchedulingAutomationPanel = ({
                     <span>calendar days</span>
                   </label>
                 ) : null}
+                <UpcomingServiceReminderSummary summary={currentData.upcomingServiceReminderSummary} />
+              </div>
+            ) : null}
+            {scope === "team" && canManageTeam ? (
+              <div className="w-full sm:max-w-sm">
+                <Select
+                  label="Upcoming service reminders"
+                  value={upcomingServiceRemindersMode}
+                  onChange={(value) => setUpcomingServiceRemindersMode(value as UpcomingServiceRemindersMode)}
+                  options={[
+                    { label: "Inherit church setting", value: "inherit" },
+                    { label: "Customize timing", value: "customize" },
+                    { label: "Disable for this team", value: "disabled" },
+                  ]}
+                />
+                {upcomingServiceRemindersMode === "customize" ? (
+                  <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
+                    <span>Remind volunteers</span>
+                    <input aria-label="Team upcoming service reminder days" type="number" min={1} max={14}
+                      value={upcomingServiceReminderAfterDays} disabled={saving}
+                      onChange={(event) => setUpcomingServiceReminderAfterDays(Number(event.target.value))}
+                      className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100" />
+                    <span>days before service</span>
+                  </label>
+                ) : null}
+              </div>
+            ) : null}
+
+            {scope === "church" && canManageDefaults ? (
+              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div>
+                    <h3 className="font-semibold text-gray-100">Upcoming service reminders</h3>
+                    <p className="mt-1 text-sm text-gray-300">
+                      {currentData.defaults.automaticUpcomingServiceRemindersEnabled
+                        ? "Enabled for eligible upcoming assignments. Existing due times are not sent retroactively."
+                        : "Disabled. Volunteers will not receive automatic upcoming service reminders."}
+                    </p>
+                    <p className="mt-1 text-xs text-gray-400">Uses the lead time above and church timezone. Late schedules use their initial assignment email instead. Requires church automation and automatic email delivery.</p>
+                    <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
+                      <span>Remind volunteers</span>
+                      <input aria-label="Upcoming service reminder lead days" type="number" min={1} max={14}
+                        value={defaultsDraft?.upcomingServiceReminderAfterDays ?? 7}
+                        disabled={!defaultsDraft || saving || upcomingServiceRemindersSaving}
+                        onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
+                          upcomingServiceReminderAfterDays: Number(event.target.value) })}
+                        className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
+                      <span>calendar days before service · default 7</span>
+                    </label>
+                    {currentData.defaults.automaticUpcomingServiceRemindersActivatedAt ? (
+                      <p className="mt-1 text-xs text-gray-400">Active since {new Date(currentData.defaults.automaticUpcomingServiceRemindersActivatedAt).toLocaleString()}.</p>
+                    ) : null}
+                    <UpcomingServiceReminderSummary summary={currentData.upcomingServiceReminderSummary} />
+                  </div>
+                  <Button
+                    variant={currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "tertiary" : "primary"}
+                    onClick={() => void changeUpcomingServiceReminders()}
+                    isLoading={upcomingServiceRemindersSaving}
+                    disabled={saving || upcomingServiceRemindersSaving || (!currentData.defaults.automaticUpcomingServiceRemindersEnabled &&
+                      (!currentData.defaults.availabilityAutomationEnabled || !currentData.defaults.availabilityEmailDeliveryEnabled))}
+                  >
+                    {currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "Disable reminders" : "Enable reminders"}
+                  </Button>
+                </div>
               </div>
             ) : null}
 

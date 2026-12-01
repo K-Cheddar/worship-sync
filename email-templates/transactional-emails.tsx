@@ -472,6 +472,7 @@ type ScheduleAssignmentEmailProps = {
     when: string;
     positionName: string;
     teamName: string;
+    responseStatus?: "accepted" | "pending";
   }[];
   /** One click = the answer. Both cover every service listed. */
   acceptUrl: string;
@@ -479,6 +480,7 @@ type ScheduleAssignmentEmailProps = {
   /** A single response-page action for a confirmation follow-up. */
   reviewUrl?: string;
   confirmationFollowUp?: boolean;
+  serviceReminder?: boolean;
   /** Where to see everything, for anyone who does have an account. */
   scheduleUrl: string;
 };
@@ -508,12 +510,18 @@ export function ScheduleAssignmentEmail({
   declineUrl,
   reviewUrl,
   confirmationFollowUp = false,
+  serviceReminder = false,
   scheduleUrl,
 }: ScheduleAssignmentEmailProps) {
   const churchDisplay = churchName.trim() || "your church";
   const greeting = memberFirstName.trim() ? `Hi ${memberFirstName.trim()},` : "Hi,";
   const count = assignments.length;
-  const summary = confirmationFollowUp
+  const hasPendingReminderAssignments = serviceReminder && assignments.some((assignment) => assignment.responseStatus === "pending");
+  const summary = serviceReminder
+    ? hasPendingReminderAssignments
+      ? `Some assignments below still need your confirmation for the upcoming service at ${churchDisplay}.`
+      : `A reminder for your upcoming service at ${churchDisplay}.`
+    : confirmationFollowUp
     ? "Your confirmation is still needed for the assignments below."
     : count === 1
       ? "You are scheduled for one service."
@@ -522,15 +530,17 @@ export function ScheduleAssignmentEmail({
   return (
     <WorshipSyncEmailLayout
       previewText={summary}
-      title={confirmationFollowUp ? "Please confirm your assignments" : "You are on the schedule"}
+      title={serviceReminder ? "Upcoming service reminder" : confirmationFollowUp ? "Please confirm your assignments" : "You are on the schedule"}
     >
       <Text style={bodyText}>{greeting}</Text>
       <Text style={bodyText}>
-        {confirmationFollowUp ? summary : <>{summary} Let{" "}</>}{" "}
-        <strong style={{ color: worshipSyncEmailBrand.textPrimary }}>
+        {serviceReminder ? summary : confirmationFollowUp ? summary : <>{summary} Let{" "}</>}{" "}
+        {!serviceReminder ? <><strong style={{ color: worshipSyncEmailBrand.textPrimary }}>
           {churchDisplay}
-        </strong>{" "}
-        {confirmationFollowUp
+        </strong>{" "}</> : null}
+        {serviceReminder
+          ? "Review the service details and your response status below."
+          : confirmationFollowUp
           ? " needs to know whether you can serve. Review the current assignments and respond below."
           : "know if you can make it."}
       </Text>
@@ -557,10 +567,19 @@ export function ScheduleAssignmentEmail({
               .filter(Boolean)
               .join(" · ")}
           </Text>
+          {serviceReminder ? (
+            <Text style={{ ...digestListItemStyle, margin: "0 0 10px" }}>
+              {assignment.responseStatus === "accepted" ? "Confirmed" : "Confirmation needed"}
+            </Text>
+          ) : null}
         </Section>
       ))}
       <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
-        {confirmationFollowUp ? (
+        {serviceReminder ? (
+          <Button href={reviewUrl || scheduleUrl} style={ctaButtonStyle}>
+            {hasPendingReminderAssignments ? "Review & Respond" : "View Assignment"}
+          </Button>
+        ) : confirmationFollowUp ? (
           <Button href={reviewUrl || scheduleUrl} style={ctaButtonStyle}>Review &amp; Respond</Button>
         ) : <>
           <Button href={acceptUrl} style={ctaButtonStyle}>
@@ -574,17 +593,17 @@ export function ScheduleAssignmentEmail({
           </Button>
         </>}
       </Section>
-      {!confirmationFollowUp && count > 1 ? (
+      {!confirmationFollowUp && !serviceReminder && count > 1 ? (
         <Text style={{ ...finePrint, margin: "0 0 8px", textAlign: "center" }}>
           You can answer services separately on the next page.
         </Text>
       ) : null}
       <Text style={finePrint}>
-        You can also see everything at{" "}
+        {serviceReminder ? "See your schedule at " : "You can also see everything at "}
         <Link href={scheduleUrl} style={{ color: worshipSyncEmailBrand.accent }}>
           My schedule
         </Link>
-        . Turn these emails off anytime from your account menu in WorshipSync.
+        .{serviceReminder ? "" : " Turn these emails off anytime from your account menu in WorshipSync."}
       </Text>
     </WorshipSyncEmailLayout>
   );

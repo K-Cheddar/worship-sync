@@ -36,6 +36,7 @@ export const NOTIFICATION_INTENT_TYPES = Object.freeze([
   "schedule_initial_notification",
   "schedule_assignment_email_notification",
   "assignment_confirmation_follow_up",
+  "upcoming_service_reminder",
   "custom_message",
 ]);
 

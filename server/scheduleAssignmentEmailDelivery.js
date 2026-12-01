@@ -17,13 +17,14 @@ export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId
 
 export const scheduleAssignmentCoverageRows = ({ churchId, scheduleId, recipientEmail, memberId, slots, hashValue,
   collections, db, event = "schedule.assigned", coverageRecipient = recipientEmail }) => (slots || []).map((slot) => {
+  const coverageOccurrenceId = String(slot.coverageOccurrenceId || slot.occurrenceId || "");
   const key = deliveryKey({ recipient: coverageRecipient, event, subject: scheduleId,
-    occurrence: `${slot.occurrenceId}#${slot.cellKey}` });
+    occurrence: `${coverageOccurrenceId}#${slot.cellKey}` });
   const id = hashValue(`${churchId}|${key}`);
   return {
     ref: db.collection(collections.notificationDeliveries).doc(id), id, deliveryKey: key,
     recipientId: memberId, occurrenceId: slot.occurrenceId, cellKey: slot.cellKey,
-    event, deliveryRecipient: coverageRecipient,
+    coverageOccurrenceId, event, deliveryRecipient: coverageRecipient,
   };
 });
 
@@ -161,14 +162,15 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
     transaction.set(row.ref, { churchId: intent.churchId, deliveryKey: row.deliveryKey,
       recipient: row.deliveryRecipient || intent.recipientEmail, recipientId,
       event: row.event || intent.coverageEvent || "schedule.assigned", subject: intent.scheduleId,
-      occurrence: `${row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
+      occurrence: `${row.coverageOccurrenceId || row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
       intentId: ref.id, sendLeaseExpiresAt: leaseExpiresAt, updatedAt: timestamp(),
       ...(acceptedMembers ? { acceptedMembers } : {}),
       ...(snapshot ? {} : { createdAt: timestamp() }) }, { merge: true });
   }
   transaction.set(ref, { status: "sending", claimToken, sendLeaseExpiresAt: leaseExpiresAt,
     attemptCount, firstAttemptAt: intent.firstAttemptAt || timestamp(),
-    assignmentCoverage: sendRows.map(({ row }) => ({ id: row.id, occurrenceId: row.occurrenceId, cellKey: row.cellKey })),
+    assignmentCoverage: sendRows.map(({ row }) => ({ id: row.id, occurrenceId: row.occurrenceId,
+      coverageOccurrenceId: row.coverageOccurrenceId || row.occurrenceId, cellKey: row.cellKey })),
     updatedAt: timestamp() }, { merge: true });
   return { terminal: "claimed", leaseExpiresAt, toSendRows: sendRows.map(({ row }) => row) };
 });

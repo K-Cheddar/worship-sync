@@ -24,6 +24,25 @@ const intent = (overrides: Partial<NotificationIntent>): NotificationIntent => (
 });
 
 describe("ScheduleMessagesPanel", () => {
+  it("labels upcoming service reminders separately from assignment notifications and follow-ups", () => {
+    const reminder = intent({
+      intentId: "intent-upcoming-service-reminder",
+      intentType: "upcoming_service_reminder",
+      channel: "email",
+      status: "sent",
+      messagePreview: "Your upcoming service reminder",
+    });
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} intents={[reminder]} members={[]}
+      publishedScheduleNotification={null} duplicateFirstNames={new Set()}
+      counts={{ requested: 1, accepted: 1, delivered: 1, failed: 0, uncertain: 0, responded: 0,
+        waiting: 0, optedOut: 0, emailAccepted: 1, emailPending: 0, emailNeedsReview: 0 }}
+      loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "accepted"}
+      onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} />);
+
+    expect(screen.getByText(/Upcoming service reminder email/)).toBeInTheDocument();
+    expect(screen.getByText("Your upcoming service reminder")).toBeInTheDocument();
+  });
+
   it("prepares a selected replacement for review and exposes permission failures", async () => {
     const user = userEvent.setup();
     let rejectPreparation: (error: Error) => void = () => undefined;

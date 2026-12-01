@@ -107,6 +107,9 @@ export const createSchedulingCycleHandlers = ({
       automaticAssignmentConfirmationFollowUpsEnabled: false,
       automaticAssignmentConfirmationFollowUpsActivatedAt: null,
       automaticAssignmentConfirmationFollowUpsDisabledAt: null,
+      automaticUpcomingServiceRemindersEnabled: false,
+      automaticUpcomingServiceRemindersActivatedAt: null,
+      automaticUpcomingServiceRemindersDisabledAt: null,
       automaticDraftPreparationEnabled: false,
       automaticDraftPreparationActivatedAt: null,
       automaticDraftPreparationDisabledAt: null,
@@ -129,6 +132,10 @@ export const createSchedulingCycleHandlers = ({
       automaticPublishedScheduleNotificationsMode: "inherit",
       automaticAssignmentConfirmationFollowUpsMode: "inherit",
       automaticAssignmentConfirmationFollowUpAfterDays: null,
+      automaticUpcomingServiceRemindersMode: "inherit",
+      automaticUpcomingServiceReminderAfterDays: null,
+      automaticUpcomingServiceRemindersActivatedAt: null,
+      automaticUpcomingServiceRemindersDisabledAt: null,
       createdAt: null,
       updatedAt: null,
     } : null;
@@ -195,6 +202,56 @@ export const createSchedulingCycleHandlers = ({
       const savedActions = savedCycle?.plannedActionIds?.length
         ? (await Promise.all(savedCycle.plannedActionIds.map((id) => getDoc(COLLECTIONS.teamSchedulingActions, id)))).filter(Boolean)
         : [];
+      const db = requireFirestore?.();
+      const summaryNow = Date.parse(nowIso());
+      const summaryStart = new Date(summaryNow - 30 * 24 * 60 * 60 * 1000).toISOString();
+      const summaryEnd = new Date(summaryNow + 30 * 24 * 60 * 60 * 1000).toISOString();
+      let reminderRows = [];
+      let reminderSummaryTruncated = false;
+      if (db) {
+        let reminderQuery = db.collection(COLLECTIONS.teamSchedulingActions)
+          .where("churchId", "==", churchId)
+          .where("actionType", "==", "upcoming_service_reminder")
+          .where("dueAt", ">=", summaryStart)
+          .where("dueAt", "<=", summaryEnd)
+          .orderBy("dueAt", "asc");
+        if (teamId) reminderQuery = reminderQuery.where("teamId", "==", teamId);
+        const reminderSnapshot = await reminderQuery.limit(501).get();
+        reminderRows = reminderSnapshot.docs.slice(0, 500).map((doc) => doc.data());
+        reminderSummaryTruncated = reminderSnapshot.size > 500;
+      }
+      const queuedRows = reminderRows.filter((row) => row.enabled === true &&
+        ["pending", "retryable_failure", "claimed"].includes(row.state));
+      const sumAssignments = (rows, field = "authorizedCellKeys") => rows.reduce((sum, row) =>
+        sum + (field === "authorizedCellKeys" ? (Array.isArray(row.authorizedCellKeys) ? row.authorizedCellKeys.length : 0)
+          : Number(row.result?.[field] || 0)), 0);
+      const completedRows = reminderRows.filter((row) => row.state === "completed");
+      const skippedRows = reminderRows.filter((row) => row.state === "skipped");
+      const retryableRows = reminderRows.filter((row) => row.state === "retryable_failure");
+      const uncertainRows = reminderRows.filter((row) => row.state === "review_required" || Number(row.result?.uncertainCount || 0) > 0);
+      const reasonCounts = new Map();
+      for (const row of reminderRows) {
+        const reason = String(row.result?.reason || row.lastError || "").trim();
+        if (reason) reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1);
+      }
+      const upcomingServiceReminderSummary = {
+        windowDays: 30,
+        truncated: reminderSummaryTruncated,
+        nextDueAt: queuedRows.map((row) => row.dueAt).filter((value) => Number.isFinite(Date.parse(value || "")))
+          .sort((left, right) => Date.parse(left) - Date.parse(right))[0] || null,
+        queuedMessageCount: queuedRows.length,
+        queuedRecipientCount: queuedRows.length,
+        queuedAssignmentCount: sumAssignments(queuedRows),
+        providerAcceptedMessageCount: completedRows.reduce((sum, row) => sum + Number(row.result?.messageCount || 0), 0),
+        providerAcceptedAssignmentCount: sumAssignments(completedRows, "acceptedAssignmentCount"),
+        suppressedMessageCount: skippedRows.length,
+        suppressedAssignmentCount: skippedRows.reduce((sum, row) => sum +
+          Number(row.result?.suppressedAssignmentCount || row.authorizedCellKeys?.length || 0), 0),
+        retryableMessageCount: retryableRows.length,
+        uncertainMessageCount: uncertainRows.length,
+        commonReasons: [...reasonCounts].map(([reason, count]) => ({ reason, count }))
+          .sort((left, right) => right.count - left.count).slice(0, 3),
+      };
       return res.json({
         success: true,
         churchId,
@@ -205,6 +262,7 @@ export const createSchedulingCycleHandlers = ({
         effective,
         savedCycle,
         savedActions,
+        upcomingServiceReminderSummary,
       });
     } catch (error) {
       return sendError(res, error, "Could not load scheduling settings.");
@@ -319,6 +377,9 @@ export const createSchedulingCycleHandlers = ({
           automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
           automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
           automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
+          automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+          automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
+          automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -368,6 +429,15 @@ export const createSchedulingCycleHandlers = ({
           (!Number.isInteger(Number(confirmationFollowUpAfterDays)) || Number(confirmationFollowUpAfterDays) < 1 || Number(confirmationFollowUpAfterDays) > 14)) {
         throw httpError(400, "Team confirmation follow-up timing must be a whole number from 1 to 14 days.");
       }
+      const upcomingServiceRemindersMode = req.body?.automaticUpcomingServiceRemindersMode;
+      if (upcomingServiceRemindersMode !== undefined && !["inherit", "customize", "disabled"].includes(upcomingServiceRemindersMode)) {
+        throw httpError(400, "Choose inherited, customized, or disabled upcoming service reminders.");
+      }
+      const upcomingServiceReminderAfterDays = req.body?.automaticUpcomingServiceReminderAfterDays;
+      if (upcomingServiceRemindersMode === "customize" &&
+          (!Number.isInteger(Number(upcomingServiceReminderAfterDays)) || Number(upcomingServiceReminderAfterDays) < 1 || Number(upcomingServiceReminderAfterDays) > 14)) {
+        throw httpError(400, "Team service reminder timing must be a whole number from 1 to 14 days.");
+      }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = overrideId(churchId, teamId);
       const saved = await saveRevisionedSettings({
@@ -381,6 +451,10 @@ export const createSchedulingCycleHandlers = ({
           const previousConfirmationMode = current?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
           const wasConfirmationEnabled = previousConfirmationMode !== "disabled";
           const isConfirmationEnabled = nextConfirmationMode !== "disabled";
+          const nextReminderMode = upcomingServiceRemindersMode || current?.automaticUpcomingServiceRemindersMode || "inherit";
+          const previousReminderMode = current?.automaticUpcomingServiceRemindersMode || "inherit";
+          const wasReminderEnabled = previousReminderMode !== "disabled";
+          const isReminderEnabled = nextReminderMode !== "disabled";
           return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
@@ -400,6 +474,15 @@ export const createSchedulingCycleHandlers = ({
             : current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
           automaticAssignmentConfirmationFollowUpsDisabledAt: isConfirmationEnabled
             ? null : (wasConfirmationEnabled ? timestamp : current?.automaticAssignmentConfirmationFollowUpsDisabledAt || timestamp),
+          automaticUpcomingServiceRemindersMode: nextReminderMode,
+          automaticUpcomingServiceReminderAfterDays: nextReminderMode === "customize"
+            ? Number(upcomingServiceReminderAfterDays ?? current?.automaticUpcomingServiceReminderAfterDays ?? 7)
+            : null,
+          automaticUpcomingServiceRemindersActivatedAt: isReminderEnabled
+            ? (!wasReminderEnabled ? timestamp : current?.automaticUpcomingServiceRemindersActivatedAt || null)
+            : current?.automaticUpcomingServiceRemindersActivatedAt || null,
+          automaticUpcomingServiceRemindersDisabledAt: isReminderEnabled
+            ? null : (wasReminderEnabled ? timestamp : current?.automaticUpcomingServiceRemindersDisabledAt || timestamp),
           revision,
           updatedAt: timestamp,
           audit: { updatedBy: actorUid(actor) },
@@ -408,7 +491,9 @@ export const createSchedulingCycleHandlers = ({
       });
       await recordSettingsAudit({ actor, churchId, teamId, revision: saved.revision,
         details: { automaticAssignmentConfirmationFollowUpsMode: saved.automaticAssignmentConfirmationFollowUpsMode,
-          automaticAssignmentConfirmationFollowUpAfterDays: saved.automaticAssignmentConfirmationFollowUpAfterDays } });
+          automaticAssignmentConfirmationFollowUpAfterDays: saved.automaticAssignmentConfirmationFollowUpAfterDays,
+          automaticUpcomingServiceRemindersMode: saved.automaticUpcomingServiceRemindersMode,
+          automaticUpcomingServiceReminderAfterDays: saved.automaticUpcomingServiceReminderAfterDays } });
       return res.json({ success: true, override: saved });
     } catch (error) {
       return sendError(res, error, "Could not save team scheduling settings.");
@@ -501,6 +586,9 @@ export const createSchedulingCycleHandlers = ({
           automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
           automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
           automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
+          automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+          automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
+          automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
           automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
           automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
           automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -579,6 +667,9 @@ export const createSchedulingCycleHandlers = ({
             automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
             automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
             automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
+            automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+            automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
+            automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
             automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
             automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
             automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -642,6 +733,9 @@ export const createSchedulingCycleHandlers = ({
             automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
             automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
             automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
+            automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+            automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
+            automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
           automaticDraftPreparationEnabled: enabled,
           automaticDraftPreparationActivatedAt: enabled
             ? (current?.automaticDraftPreparationEnabled ? current.automaticDraftPreparationActivatedAt || timestamp : timestamp)
@@ -719,6 +813,9 @@ export const createSchedulingCycleHandlers = ({
             automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
             automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
             automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
+            automaticUpcomingServiceRemindersEnabled: current?.automaticUpcomingServiceRemindersEnabled === true,
+            automaticUpcomingServiceRemindersActivatedAt: current?.automaticUpcomingServiceRemindersActivatedAt || null,
+            automaticUpcomingServiceRemindersDisabledAt: current?.automaticUpcomingServiceRemindersDisabledAt || null,
             automaticDraftPreparationEnabled: current?.automaticDraftPreparationEnabled === true,
             automaticDraftPreparationActivatedAt: current?.automaticDraftPreparationActivatedAt || null,
             automaticDraftPreparationDisabledAt: current?.automaticDraftPreparationDisabledAt || null,
@@ -804,6 +901,62 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, defaults: saved });
     } catch (error) {
       return sendError(res, error, "Could not update assignment confirmation follow-ups.");
+    }
+  };
+
+  const setUpcomingServiceReminders = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const actor = await requireAdminSession(req, churchId);
+      await readChurch(churchId);
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean") throw httpError(400, "Choose whether upcoming service reminders are enabled.");
+      if (enabled && req.body?.confirmed !== true) {
+        throw httpError(409, "Confirm that eligible volunteers should receive upcoming service reminder email.");
+      }
+      const expectedRevision = revisionNumber(req.body?.revision);
+      const id = defaultsId(churchId);
+      const saved = await saveRevisionedSettings({
+        collection: COLLECTIONS.teamSchedulingAutomationSettings,
+        id,
+        churchId,
+        expectedRevision,
+        buildNext: (current, revision, timestamp) => {
+          if (enabled && current?.availabilityAutomationEnabled !== true) {
+            throw httpError(409, "Enable church scheduling automation before enabling upcoming service reminders.");
+          }
+          if (enabled && current?.availabilityEmailDeliveryEnabled !== true) {
+            throw httpError(409, "Enable automatic email delivery before enabling upcoming service reminders.");
+          }
+          return {
+            ...(current || {}),
+            settingsId: id,
+            churchId,
+            teamId: null,
+            scopeType: "church_defaults",
+            settings: normalizeSchedulingAutomationSettings(current?.settings || {}),
+            automaticUpcomingServiceRemindersEnabled: enabled,
+            automaticUpcomingServiceRemindersActivatedAt: enabled
+              ? (current?.automaticUpcomingServiceRemindersEnabled
+                ? current.automaticUpcomingServiceRemindersActivatedAt || timestamp
+                : timestamp)
+              : null,
+            automaticUpcomingServiceRemindersDisabledAt: enabled ? null : timestamp,
+            revision,
+            updatedAt: timestamp,
+            audit: { ...(current?.audit || {}), updatedBy: actorUid(actor) },
+          };
+        },
+      });
+      await recordSettingsAudit({ actor, churchId, revision: saved.revision,
+        type: enabled ? "upcoming_service_reminders_enabled" : "upcoming_service_reminders_disabled",
+        details: { automaticUpcomingServiceRemindersEnabled: enabled,
+          automaticUpcomingServiceRemindersActivatedAt: saved.automaticUpcomingServiceRemindersActivatedAt,
+          upcomingServiceReminderAfterDays: saved.settings.upcomingServiceReminderAfterDays } });
+      return res.json({ success: true, defaults: saved });
+    } catch (error) {
+      return sendError(res, error, "Could not update upcoming service reminders.");
     }
   };
 
@@ -1171,6 +1324,7 @@ export const createSchedulingCycleHandlers = ({
     setAutomaticDraftPreparation,
     setAutomaticPublishedScheduleNotifications,
     setAssignmentConfirmationFollowUps,
+    setUpcomingServiceReminders,
     authorizeSchedulingEmailCatchUp,
     authorizeSchedulingDraftPreparation,
     ensureSchedulingCycle,

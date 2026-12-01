@@ -2661,6 +2661,21 @@ export type SchedulingAutomationResponse = {
   effective: SchedulingEffectiveSettings;
   savedCycle: SchedulingCycleRecord | null;
   savedActions: SchedulingCycleAction[];
+  upcomingServiceReminderSummary?: {
+    windowDays: number;
+    truncated: boolean;
+    nextDueAt: string | null;
+    queuedMessageCount: number;
+    queuedRecipientCount: number;
+    queuedAssignmentCount: number;
+    providerAcceptedMessageCount: number;
+    providerAcceptedAssignmentCount: number;
+    suppressedMessageCount: number;
+    suppressedAssignmentCount: number;
+    retryableMessageCount: number;
+    uncertainMessageCount: number;
+    commonReasons: { reason: string; count: number }[];
+  };
 };
 
 export const getSchedulingAutomation = async (
@@ -2811,6 +2826,8 @@ export const saveTeamSchedulingOverride = async (
     automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
     automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
     automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
+    automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";
+    automaticUpcomingServiceReminderAfterDays?: number | null;
     revision: number;
   },
 ) => apiFetch<{ success: boolean; override: SchedulingSettingsRecord }>(
@@ -2825,6 +2842,17 @@ export const setAssignmentConfirmationFollowUps = async (
   success: boolean;
   defaults: import("./authTypes").SchedulingSettingsRecord;
 }>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/assignment-confirmation-follow-ups`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setUpcomingServiceReminders = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/upcoming-service-reminders`, {
   method: "POST",
   body: JSON.stringify(body),
 });

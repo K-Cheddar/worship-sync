@@ -388,6 +388,8 @@ export type SchedulingAutomationSettings = {
   followUpAfterDays: number;
   /** Calendar days after provider acceptance of the initial schedule email. */
   assignmentConfirmationFollowUpAfterDays?: number;
+  /** Church-local calendar days before each scheduled occurrence; default is seven. */
+  upcomingServiceReminderAfterDays?: number;
   leaderSummaryAfterDays: number;
   /** Calendar days before preparation by which volunteers should respond; default is three. */
   availabilityResponseLeadDays: number;
@@ -421,6 +423,11 @@ export type SchedulingSettingsRecord = {
   automaticAssignmentConfirmationFollowUpsDisabledAt?: string | null;
   automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
   automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
+  automaticUpcomingServiceRemindersEnabled?: boolean;
+  automaticUpcomingServiceRemindersActivatedAt?: string | null;
+  automaticUpcomingServiceRemindersDisabledAt?: string | null;
+  automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";
+  automaticUpcomingServiceReminderAfterDays?: number | null;
   automaticDraftPreparationEnabled?: boolean;
   automaticDraftPreparationActivatedAt?: string | null;
   automaticDraftPreparationDisabledAt?: string | null;
@@ -950,6 +957,7 @@ export type NotificationIntentType =
   | "schedule_initial_notification"
   | "schedule_assignment_email_notification"
   | "assignment_confirmation_follow_up"
+  | "upcoming_service_reminder"
   | "custom_message";
 
 export type NotificationIntentStatus =

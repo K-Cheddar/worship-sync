@@ -97,6 +97,7 @@ import {
   buildAcceptedAssignmentConfirmationFollowUpWork,
   createSchedulingAssignmentConfirmationFollowUpOperation,
 } from "./schedulingAssignmentConfirmationFollowUp.js";
+import { createSchedulingUpcomingServiceReminderOperation } from "./schedulingUpcomingServiceReminder.js";
 import {
   availabilityOccurrenceScopesOverlap,
   canonicalizeAvailabilityOccurrenceScope,
@@ -15427,12 +15428,33 @@ export const createTeamsAuthHandlers = ({
     appBaseUrl: APP_BASE_URL,
   });
 
+  const automatedUpcomingServiceReminder = createSchedulingUpcomingServiceReminderOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    appBaseUrl: APP_BASE_URL,
+  });
+
   return {
     createAutomatedAvailabilityRequest,
     prepareAutomatedDraftSchedule,
     deliverAutomatedDraftReadyNotification: (options = {}) => automatedDraftReadyNotification.deliver(options),
     deliverAutomatedPublishedScheduleNotification: (options = {}) => automatedPublishedScheduleNotification.deliver(options),
     deliverAutomatedAssignmentConfirmationFollowUp: (options = {}) => automatedAssignmentConfirmationFollowUp.deliver(options),
+    deliverAutomatedUpcomingServiceReminder: (options = {}) => automatedUpcomingServiceReminder.deliver(options),
     deliverAutomatedAvailabilityEmails,
     previewAutomatedAvailabilityEmails,
     ...createSchedulingCycleHandlers({

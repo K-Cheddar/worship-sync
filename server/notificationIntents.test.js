@@ -1708,6 +1708,7 @@ test("shared intents cover every requested volunteer notification event", () => 
     "assignment_confirmation", "schedule_change", "replacement_request",
     "schedule_initial_notification", "schedule_assignment_email_notification",
     "assignment_confirmation_follow_up",
+    "upcoming_service_reminder",
     "custom_message",
   ]);
   for (const intentType of NOTIFICATION_INTENT_TYPES) {

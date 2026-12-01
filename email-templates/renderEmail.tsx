@@ -89,11 +89,13 @@ export async function renderScheduleAssignmentEmail(props: {
     when: string;
     positionName: string;
     teamName: string;
+    responseStatus?: "accepted" | "pending";
   }[];
   acceptUrl: string;
   declineUrl: string;
   reviewUrl?: string;
   confirmationFollowUp?: boolean;
+  serviceReminder?: boolean;
   scheduleUrl: string;
 }) {
   return renderEmailHtmlAndText(<ScheduleAssignmentEmail {...props} />);

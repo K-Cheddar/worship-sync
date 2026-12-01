@@ -41,7 +41,7 @@ Preparing or opening a review never calls the SMS provider. Direct individual-in
 
 Before dispatch is enabled, resolve or implement the approved execution direction with durable per-recipient progress, dispatcher fencing, provider deadlines, monotonic accepted/unknown handling, authorized discovery, restart recovery and safe process-capacity limits. Confirm how current permissions and the ten-minute review expiry apply to already-approved work. Verify representative Firestore concurrency and Heroku interruption behavior.
 
-Future product decisions remain open and are deliberately out of scope: which assignment changes justify another SMS, whether removed volunteers receive an update, whether an accepted initial message can ever be resent, how mixed assignment responses are summarized, and reminder timing and eligibility. Automatic publishing/edit sends and scheduled reminders are not implemented.
+Phase 5C now defines a separate opt-in upcoming service reminder email, including eligibility, timing and delivery recovery; see the [Phase 5C verification report](testing/phase5c-upcoming-service-reminders.md). It does not change the grouped SMS identity or enable automatic SMS, schedule-change messages, replacement invitations, or publication-triggered email. Decisions about which assignment changes should justify another SMS and whether removed volunteers should receive one remain open.
 
 ## Verification record
 

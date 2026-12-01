@@ -12,6 +12,7 @@ import {
   setAutomaticPublishedScheduleNotifications,
   saveTeamSchedulingOverride,
   setAssignmentConfirmationFollowUps,
+  setUpcomingServiceReminders,
   type SchedulingAutomationResponse,
 } from "../../../api/auth";
 import type {
@@ -30,6 +31,7 @@ jest.mock("../../../api/auth", () => ({
   setAutomaticPublishedScheduleNotifications: jest.fn(),
   saveTeamSchedulingOverride: jest.fn(),
   setAssignmentConfirmationFollowUps: jest.fn(),
+  setUpcomingServiceReminders: jest.fn(),
   authorizeSchedulingEmailCatchUp: jest.fn(),
   authorizeSchedulingDraftPreparation: jest.fn(),
 }));
@@ -41,6 +43,7 @@ const settings = {
   followUpAfterDays: 3,
   leaderSummaryAfterDays: 3,
   availabilityResponseLeadDays: 3 as const,
+  upcomingServiceReminderAfterDays: 7,
   localExecutionTime: "09:00",
   publicationPolicy: "manual" as const,
 };
@@ -118,6 +121,7 @@ const response = (savedCycle: SchedulingCycleRecord | null = null): SchedulingAu
     availabilityFormCreationEnabled: false,
     availabilityEmailDeliveryEnabled: false,
     automaticPublishedScheduleNotificationsEnabled: false,
+    automaticUpcomingServiceRemindersEnabled: false,
   },
   override: {
     settingsId: "override-1", churchId: "church-1", teamId: "team-1",
@@ -159,6 +163,9 @@ const renderPanel = (data: SchedulingAutomationResponse = response()) => {
   });
   jest.mocked(setAssignmentConfirmationFollowUps).mockResolvedValue({ success: true,
     defaults: { ...data.defaults, automaticAssignmentConfirmationFollowUpsEnabled: true } });
+  jest.mocked(setUpcomingServiceReminders).mockResolvedValue({ success: true,
+    defaults: { ...data.defaults, automaticUpcomingServiceRemindersEnabled: true,
+      automaticUpcomingServiceRemindersActivatedAt: "2026-12-01T14:00:00.000Z" } });
   jest.mocked(saveTeamSchedulingOverride).mockResolvedValue({ success: true,
     override: { ...data.override!, revision: (data.override?.revision || 0) + 1 } });
   jest.mocked(authorizeSchedulingEmailCatchUp).mockResolvedValue({ success: true, action: actions[0] });
@@ -261,6 +268,70 @@ it("requires church confirmation and saves customized team follow-up timing", as
       automaticAssignmentConfirmationFollowUpAfterDays: 7,
     })));
   confirm.mockRestore();
+});
+
+it("requires church confirmation and enables only upcoming service reminders", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const current = response();
+  const enabledDefaults = { ...current.defaults, availabilityAutomationEnabled: true,
+    availabilityEmailDeliveryEnabled: true, settings: { ...settings, upcomingServiceReminderAfterDays: 7 } };
+  const updatedDefaults = { ...enabledDefaults, settings: { ...settings, upcomingServiceReminderAfterDays: 5 } };
+  renderPanel({ ...current, defaults: enabledDefaults });
+  jest.mocked(getSchedulingAutomation).mockResolvedValueOnce({ ...current, defaults: enabledDefaults })
+    .mockResolvedValue({ ...current, defaults: updatedDefaults });
+  jest.mocked(saveChurchSchedulingDefaults).mockResolvedValue({ success: true, defaults: updatedDefaults });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  const leadDays = await screen.findByRole("spinbutton", { name: "Upcoming service reminder lead days" });
+  await interaction.clear(leadDays);
+  await interaction.type(leadDays, "5");
+  await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
+  await waitFor(() => expect(saveChurchSchedulingDefaults).toHaveBeenCalledWith("church-1", {
+    settings: updatedDefaults.settings, revision: 1,
+  }));
+  await interaction.click(await screen.findByRole("button", { name: "Enable reminders" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("5 calendar days before each eligible service"));
+  await waitFor(() => expect(setUpcomingServiceReminders).toHaveBeenCalledWith("church-1", {
+    enabled: true, revision: 1, confirmed: true,
+  }));
+  expect(setAutomaticPublishedScheduleNotifications).not.toHaveBeenCalled();
+  expect(setAssignmentConfirmationFollowUps).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+it("saves team reminder timing independently and shows reminder delivery counts", async () => {
+  const interaction = userEvent.setup();
+  const current = response();
+  renderPanel({ ...current, upcomingServiceReminderSummary: {
+    windowDays: 30, truncated: false, nextDueAt: "2026-12-05T14:00:00.000Z",
+    queuedMessageCount: 3, queuedRecipientCount: 3, queuedAssignmentCount: 5,
+    providerAcceptedMessageCount: 2, providerAcceptedAssignmentCount: 4,
+    suppressedMessageCount: 1, suppressedAssignmentCount: 2,
+    retryableMessageCount: 1, uncertainMessageCount: 0,
+    commonReasons: [{ reason: "The volunteer responded before dispatch.", count: 1 }],
+  } });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  const scopes = await screen.findAllByRole("combobox");
+  await interaction.click(scopes[0]);
+  await interaction.click(await screen.findByRole("option", { name: "This team" }));
+  const teamSelectors = await screen.findAllByRole("combobox");
+  await interaction.click(teamSelectors[5]);
+  await interaction.click(await screen.findByRole("option", { name: "Customize timing" }));
+  const leadDays = await screen.findByRole("spinbutton", { name: "Team upcoming service reminder days" });
+  await interaction.clear(leadDays);
+  await interaction.type(leadDays, "4");
+  expect(await screen.findByLabelText("Upcoming service reminder activity")).toHaveTextContent(
+    "3 queued messages for 3 recipients (5 positions); provider accepted 2 messages (4 positions)",
+  );
+  expect(screen.getByLabelText("Upcoming service reminder activity")).toHaveTextContent(
+    "Provider acceptance does not confirm inbox delivery.",
+  );
+  await interaction.click(screen.getByRole("button", { name: "Save team settings" }));
+  await waitFor(() => expect(saveTeamSchedulingOverride).toHaveBeenCalledWith("church-1", "team-1",
+    expect.objectContaining({ automaticUpcomingServiceRemindersMode: "customize",
+      automaticUpcomingServiceReminderAfterDays: 4 })));
+  expect(setUpcomingServiceReminders).not.toHaveBeenCalled();
 });
 
 it("keeps church automation and automatic form creation as independent controls", async () => {

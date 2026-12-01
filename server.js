@@ -1748,6 +1748,10 @@ app.post(
   authHandlers.setAssignmentConfirmationFollowUps,
 );
 app.post(
+  "/api/churches/:churchId/scheduling-automation/upcoming-service-reminders",
+  authHandlers.setUpcomingServiceReminders,
+);
+app.post(
   "/api/churches/:churchId/scheduling-automation/draft-preparation",
   authHandlers.setAutomaticDraftPreparation,
 );

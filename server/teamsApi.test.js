@@ -13091,6 +13091,88 @@ test("assignment confirmation follow-ups require explicit activation and support
   assert.notEqual(reenabled.payload.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt, firstBoundary);
 });
 
+test("upcoming service reminders require explicit activation and preserve independent team timing boundaries", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("upcoming_service_reminders_settings");
+  const defaultsId = schedulingSettingsIdFor({ churchId: context.churchId });
+  const initial = await callHandler(authHandlers.getSchedulingAutomation, {
+    context, params: { churchId: context.churchId }, query: {},
+  });
+  assert.equal(initial.statusCode, 200);
+  assert.equal(initial.payload.defaults.automaticUpcomingServiceRemindersEnabled, false);
+  assert.equal(initial.payload.defaults.settings.upcomingServiceReminderAfterDays, 7);
+
+  const blockedByMaster = await callHandler(authHandlers.setUpcomingServiceReminders, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(blockedByMaster.statusCode, 409);
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, defaultsId, {
+    settingsId: defaultsId, churchId: context.churchId, teamId: null, scopeType: "church_defaults",
+    settings: { upcomingServiceReminderAfterDays: 7 },
+    availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: "2026-01-01T00:00:00.000Z",
+    availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: "2026-01-02T00:00:00.000Z",
+    availabilitySmsDeliveryEnabled: false,
+    automaticPublishedScheduleNotificationsEnabled: false,
+    automaticAssignmentConfirmationFollowUpsEnabled: false,
+  }, { merge: true });
+  const missingConfirmation = await callHandler(authHandlers.setUpcomingServiceReminders, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: false },
+  });
+  assert.equal(missingConfirmation.statusCode, 409);
+  const enabled = await callHandler(authHandlers.setUpcomingServiceReminders, {
+    context, params: { churchId: context.churchId }, body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(enabled.statusCode, 200, JSON.stringify(enabled.payload));
+  assert.equal(enabled.payload.defaults.automaticUpcomingServiceRemindersEnabled, true);
+  assert.ok(enabled.payload.defaults.automaticUpcomingServiceRemindersActivatedAt);
+  assert.equal(enabled.payload.defaults.automaticPublishedScheduleNotificationsEnabled, false);
+  assert.equal(enabled.payload.defaults.automaticAssignmentConfirmationFollowUpsEnabled, false);
+  const firstBoundary = enabled.payload.defaults.automaticUpcomingServiceRemindersActivatedAt;
+
+  const { media } = await seedAssignedSchedule(context, "upcoming_service_reminders_team_timing");
+  const customized = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticUpcomingServiceRemindersMode: "customize",
+      automaticUpcomingServiceReminderAfterDays: 4, revision: 0 },
+  });
+  assert.equal(customized.statusCode, 200, JSON.stringify(customized.payload));
+  assert.equal(customized.payload.override.automaticUpcomingServiceRemindersMode, "customize");
+  assert.equal(customized.payload.override.automaticUpcomingServiceReminderAfterDays, 4);
+  const invalidTiming = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticUpcomingServiceRemindersMode: "customize",
+      automaticUpcomingServiceReminderAfterDays: 15, revision: customized.payload.override.revision },
+  });
+  assert.equal(invalidTiming.statusCode, 400);
+  const teamDisabled = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticUpcomingServiceRemindersMode: "disabled",
+      revision: customized.payload.override.revision },
+  });
+  assert.equal(teamDisabled.statusCode, 200, JSON.stringify(teamDisabled.payload));
+  assert.ok(teamDisabled.payload.override.automaticUpcomingServiceRemindersDisabledAt);
+  const teamReenabled = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { teamId: media.teamId },
+    body: { mode: "inherit", automaticUpcomingServiceRemindersMode: "inherit",
+      revision: teamDisabled.payload.override.revision },
+  });
+  assert.equal(teamReenabled.statusCode, 200, JSON.stringify(teamReenabled.payload));
+  assert.ok(teamReenabled.payload.override.automaticUpcomingServiceRemindersActivatedAt);
+
+  const disabled = await callHandler(authHandlers.setUpcomingServiceReminders, {
+    context, params: { churchId: context.churchId }, body: { enabled: false, revision: enabled.payload.defaults.revision },
+  });
+  assert.equal(disabled.statusCode, 200, JSON.stringify(disabled.payload));
+  assert.equal(disabled.payload.defaults.automaticUpcomingServiceRemindersEnabled, false);
+  assert.ok(disabled.payload.defaults.automaticUpcomingServiceRemindersDisabledAt);
+  const reenabled = await callHandler(authHandlers.setUpcomingServiceReminders, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: disabled.payload.defaults.revision, confirmed: true },
+  });
+  assert.equal(reenabled.statusCode, 200, JSON.stringify(reenabled.payload));
+  assert.notEqual(reenabled.payload.defaults.automaticUpcomingServiceRemindersActivatedAt, firstBoundary);
+});
+
 test("failed publication follow-ups stay durable and recover after the HTTP request", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("schedule_publication_outbox");

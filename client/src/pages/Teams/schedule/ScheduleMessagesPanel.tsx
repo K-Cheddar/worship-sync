@@ -149,7 +149,7 @@ const ScheduleMessagesPanel = ({
       <div className="space-y-2">
         {intents.map((intent) => {
           const member = members.find((item) => item.memberId === intent.memberId);
-          const assignmentResponse = ["schedule_initial_notification", "assignment_confirmation_follow_up"].includes(intent.intentType)
+          const assignmentResponse = ["schedule_initial_notification", "assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(intent.intentType)
             ? "per assignment"
             : intent.intentType === "replacement_request"
             ? intent.replacementResolvedAt
@@ -166,6 +166,8 @@ const ScheduleMessagesPanel = ({
               ? "Assignment response message"
               : intent.intentType === "assignment_confirmation_follow_up"
                 ? "Assignment confirmation follow-up email"
+                : intent.intentType === "upcoming_service_reminder"
+                  ? "Upcoming service reminder email"
               : intent.intentType === "schedule_change"
                 ? "Schedule change"
                 : "Replacement invitation";
