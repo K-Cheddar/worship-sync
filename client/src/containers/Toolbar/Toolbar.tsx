@@ -116,7 +116,6 @@ const Toolbar = ({
     (state) =>
       state.undoable.present.preferences.lastControllerConfigurationRoute,
   );
-  const [section, setSection] = useState<sections>("configurations");
   const [allToolsOpen, setAllToolsOpen] = useState(false);
   const [editingScope, setEditingScope] = useState<SlideEditingScope>(
     readSlideEditingScope,
@@ -179,6 +178,13 @@ const Toolbar = ({
         (itemType === "song" || itemType === "free")),
     [access, itemType]
   );
+  const section: sections =
+    onItemPage &&
+    !isViewOnlyAccess(access) &&
+    canShowSlideAndBoxTools &&
+    (mode === "present" || Boolean(itemType))
+      ? "editing"
+      : "configurations";
   const activeControllerConfigurationRoute = useMemo(
     () => getControllerConfigurationRoute(location.pathname),
     [location.pathname],
@@ -190,18 +196,6 @@ const Toolbar = ({
     controllerBasePath,
   );
   const showStreamFormat = variant !== "aux";
-
-  useEffect(() => {
-    if (onItemPage) {
-      setSection(
-        isViewOnlyAccess(access) || !canShowSlideAndBoxTools
-          ? "configurations"
-          : "editing"
-      );
-    } else {
-      setSection("configurations");
-    }
-  }, [onItemPage, access, canShowSlideAndBoxTools]);
 
   useEffect(() => {
     if (
@@ -254,7 +248,7 @@ const Toolbar = ({
         ) : (
           <ToolbarButton
             svg={Settings}
-            onClick={() => setSection("configurations")}
+            onClick={() => setAllToolsOpen(false)}
             isActive={section === "configurations"}
           >
             Configurations
@@ -269,10 +263,7 @@ const Toolbar = ({
       className={cn(
         "flex min-h-0 w-full min-w-0 flex-1 items-center px-2",
         "[&_[data-slot=input]]:!h-8 [&_[data-slot=input]]:!min-h-8 [&_[data-slot=select-trigger]]:!h-8 [&_[data-slot=select-trigger]]:!min-h-8",
-        (mode === "present" ||
-          isLyricsEditorOpen ||
-          (section === "editing" && !itemType)) &&
-          "hidden",
+        (mode === "present" || isLyricsEditorOpen) && "hidden",
       )}
     >
       {section === "configurations" && mode === "edit" ? (
@@ -439,7 +430,7 @@ const Toolbar = ({
                 access === "full" &&
                 Boolean(itemType))) && (
               <>
-                <div className={cn("w-full border-t border-gray-600", mode === "present" && "hidden", section === "editing" && !itemType && "hidden")} />
+                <div className={cn("w-full border-t border-gray-600", mode === "present" && "hidden")} />
                 {renderContextualToolbar()}
               </>
             )}
