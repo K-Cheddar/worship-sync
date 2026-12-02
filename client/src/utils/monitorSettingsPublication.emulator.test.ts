@@ -27,6 +27,7 @@ import {
 import { getChurchDataPath } from "./firebasePaths";
 
 const emulatorHost = process.env.FIREBASE_DATABASE_EMULATOR_HOST;
+const emulatorRequired = process.env.FIREBASE_DATABASE_EMULATOR_REQUIRED === "true";
 const databases: PouchDB.Database[] = [];
 let firebaseApp: ReturnType<typeof initializeApp> | undefined;
 let firebase: Database | undefined;
@@ -44,16 +45,26 @@ const runEmulatorTests = Boolean(parts);
 
 const connectToEmulator = () => {
   if (!parts) return;
-  const projectId = `demo-worship-sync-monitor-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const projectId = process.env.GCLOUD_PROJECT ?? "demo-worshipsync";
   firebaseApp = initializeApp({
     projectId,
-    databaseURL: `http://${parts[1]}:${parts[2]}?ns=${projectId}`,
+    databaseURL: `http://${parts[1]}:${parts[2]}?ns=${projectId}-default-rtdb`,
   }, projectId);
   firebase = getDatabase(firebaseApp);
   connectDatabaseEmulator(firebase, parts[1], Number(parts[2]));
 };
 
-(runEmulatorTests ? describe : describe.skip)("monitor settings publication against the RTDB emulator", () => {
+(runEmulatorTests || emulatorRequired ? describe : describe.skip)("monitor settings publication against the RTDB emulator", () => {
+  if (emulatorRequired) {
+    it("has a configured Realtime Database emulator endpoint when required", () => {
+      expect(parts).toBeDefined();
+    });
+  }
+  // Keep the integration cases registered as skipped in ordinary Jest runs;
+  // only the explicitly required job should fail with the missing-endpoint
+  // sentinel instead of silently skipping them.
+  if (!runEmulatorTests && emulatorRequired) return;
+
   beforeAll(connectToEmulator);
 
   afterAll(async () => {
@@ -134,13 +145,31 @@ const connectToEmulator = () => {
     expect(firebaseValue.showClock).toBe(false);
     expect(firebaseValue.unrelatedDisplayField).toEqual({ keep: true });
 
-    // A later independent null patch is retained as a real value.
+    // A new Pouch revision with a nullable field is published as a meaningful
+    // change even though RTDB represents the null child as a missing key.
+    await persistPreferenceDocMutation<MonitorSettingsType>(
+      controllerB,
+      MONITOR_SETTINGS_POUCH_ID,
+      (current) => mergeSettingsFields(current, { timerId: "timer-before-null" }),
+      defaultMonitorSettingsValue,
+    );
+    await controllerB.replicate.to(couch);
     const sequenceNull = await allocateMonitorSettingsPublicationSequence(rtdb, churchId, isCurrent);
+    await persistPreferenceDocMutation<MonitorSettingsType>(
+      controllerB,
+      MONITOR_SETTINGS_POUCH_ID,
+      (current) => mergeSettingsFields(current, { timerId: null }),
+      defaultMonitorSettingsValue,
+    );
+    await controllerB.replicate.to(couch);
+    const savedNull = await readFreshSavedMonitorSettings(controllerB, couch, isCurrent);
+    expect(savedNull?.settings.timerId).toBeNull();
+    expect(savedNull?.revision).not.toBe(savedB?.revision);
     expect(await publishMonitorSettingsIfCurrent(
       rtdb,
       churchId,
       sequenceNull!,
-      savedB!,
+      savedNull!,
       { timerId: null },
       isCurrent,
     )).toBe("published");
@@ -152,9 +181,79 @@ const connectToEmulator = () => {
       rtdb,
       churchId,
       sequenceNull!,
-      savedB!,
+      savedNull!,
       { timerId: null },
       isCurrent,
     )).toBe("already-synchronized");
+  });
+
+  it("commits independent controller fields without replacing the other Firebase fields", async () => {
+    const rtdb = firebase!;
+    const churchId = `monitor-emulator-independent-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+    const monitorRef = ref(rtdb, getChurchDataPath(churchId, "monitorSettings"));
+    await set(monitorRef, { showClock: false, unrelatedDisplayField: { keep: true } });
+
+    const controllerA = database("monitor-emulator-independent-a");
+    const controllerB = database("monitor-emulator-independent-b");
+    const couch = database("monitor-emulator-independent-couch");
+    await controllerA.put({
+      _id: MONITOR_SETTINGS_POUCH_ID,
+      monitorSettings: defaultMonitorSettingsValue,
+      docType: "monitorSettings",
+    });
+    await controllerA.replicate.to(controllerB);
+    await controllerA.replicate.to(couch);
+
+    const isCurrent = () => true;
+    const sequenceA = await allocateMonitorSettingsPublicationSequence(rtdb, churchId, isCurrent);
+    await persistPreferenceDocMutation<MonitorSettingsType>(
+      controllerA,
+      MONITOR_SETTINGS_POUCH_ID,
+      (current) => mergeSettingsFields(current, { timerFontSize: 90 }),
+      defaultMonitorSettingsValue,
+    );
+    await controllerA.replicate.to(controllerB);
+    await controllerA.replicate.to(couch);
+    const savedA = await readFreshSavedMonitorSettings(controllerA, couch, isCurrent);
+    expect(savedA?.settings.timerFontSize).toBe(90);
+    expect(await publishMonitorSettingsIfCurrent(
+      rtdb,
+      churchId,
+      sequenceA!,
+      savedA!,
+      { timerFontSize: 90 },
+      isCurrent,
+    )).toBe("published");
+
+    const sequenceB = await allocateMonitorSettingsPublicationSequence(rtdb, churchId, isCurrent);
+    await persistPreferenceDocMutation<MonitorSettingsType>(
+      controllerB,
+      MONITOR_SETTINGS_POUCH_ID,
+      (current) => mergeSettingsFields(current, { clockFontSize: 55 }),
+      defaultMonitorSettingsValue,
+    );
+    await controllerB.replicate.to(couch);
+    await controllerA.replicate.from(couch);
+    const savedB = await readFreshSavedMonitorSettings(controllerB, couch, isCurrent);
+    expect(savedB?.settings).toMatchObject({ timerFontSize: 90, clockFontSize: 55 });
+    expect(await publishMonitorSettingsIfCurrent(
+      rtdb,
+      churchId,
+      sequenceB!,
+      savedB!,
+      { clockFontSize: 55 },
+      isCurrent,
+    )).toBe("published");
+
+    const finalValue = (await get(monitorRef)).val() as Record<string, unknown>;
+    expect(finalValue).toMatchObject({
+      timerFontSize: 90,
+      clockFontSize: 55,
+      showClock: false,
+      unrelatedDisplayField: { keep: true },
+      __worshipSyncPublicationSequence: sequenceB,
+      __worshipSyncPublishedSequence: sequenceB,
+      __worshipSyncPouchRevision: savedB?.revision,
+    });
   });
 });

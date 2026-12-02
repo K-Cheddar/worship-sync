@@ -15,7 +15,9 @@ import { createOutlineMoveIntent } from "../utils/outlineSync";
 import { formatItemList } from "../utils/formatItemList";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
+  MONITOR_SETTINGS_POUCH_ID,
   PREFERENCES_POUCH_ID,
+  QUICK_LINKS_POUCH_ID,
 } from "../types";
 
 const mockedCrossWindowLocks = new Map<string, Promise<void>>();
@@ -11537,7 +11539,7 @@ describe("document cache and library controls", () => {
 
   it("does not persist library controls or cached documents as an index", async () => {
     jest.useFakeTimers();
-    const { store, db } = loadStoreWithControllerMediaFolders();
+    const { store, db } = loadStoreWithMockControllerDb();
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const ui = require("./itemLibraryUiSlice");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -11553,9 +11555,10 @@ describe("document cache and library controls", () => {
 });
 
 let mockActiveControllerDb: any;
-const loadStoreWithControllerMediaFolders = () => {
+const loadStoreWithMockControllerDb = () => {
   let storeModule: any;
   let preferencesModule: any;
+  let preferenceMutationQueueModule: any;
   let rev = 1;
   const docs = new Map<string, Record<string, unknown>>();
   const postMessage = jest.fn();
@@ -11581,14 +11584,24 @@ const loadStoreWithControllerMediaFolders = () => {
     storeModule = require("./store");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     preferencesModule = require("./preferencesSlice");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    preferenceMutationQueueModule = require("../utils/preferenceMutationQueue");
   });
-  return { store: storeModule.default, preferences: preferencesModule, docs, db, postMessage, setGlobalDb: (next: unknown) => { mockActiveControllerDb = next; } };
+  return {
+    store: storeModule.default,
+    preferences: preferencesModule,
+    preferenceMutationQueue: preferenceMutationQueueModule,
+    docs,
+    db,
+    postMessage,
+    setGlobalDb: (next: unknown) => { mockActiveControllerDb = next; },
+  };
 };
 
 describe("controller media folder persistence", () => {
   it("writes and broadcasts only the scoped folder doc", async () => {
     jest.useFakeTimers();
-    const { store, preferences, docs, db, postMessage } = loadStoreWithControllerMediaFolders();
+    const { store, preferences, docs, db, postMessage } = loadStoreWithMockControllerDb();
     store.dispatch(preferences.setIsInitialized(true));
     store.dispatch(preferences.initiateMediaRouteFolders({ controllerProfileId: "aux-1", mediaRouteFolders: {} }));
     store.dispatch(preferences.setMediaRouteFolder({ controllerProfileId: "aux-1", key: "controller-item-image", folderId: "videos" }));
@@ -11611,7 +11624,7 @@ describe("controller media folder persistence", () => {
     jest.useFakeTimers();
     let releaseFirst!: () => void;
     let firstPut = true;
-    const { store, preferences, docs, db, postMessage, setGlobalDb } = loadStoreWithControllerMediaFolders();
+    const { store, preferences, docs, db, postMessage, setGlobalDb } = loadStoreWithMockControllerDb();
     const dbBdocs = new Map<string, Record<string, unknown>>();
     const dbB = {
       get: jest.fn(async (id: string) => {
@@ -11668,7 +11681,7 @@ describe("preference persistence ordering", () => {
   it("retains a failed authored save for the next explicit preference edit without looping", async () => {
     jest.useFakeTimers();
     const log = jest.spyOn(console, "error").mockImplementation(() => {});
-    const { store, preferences, docs, db } = loadStoreWithControllerMediaFolders();
+    const { store, preferences, docs, db } = loadStoreWithMockControllerDb();
     db.put.mockRejectedValueOnce(new Error("local write failed"));
     store.dispatch(preferences.setIsInitialized(true));
     store.dispatch(preferences.setDefaultPreferences({ defaultSlidesPerRow: 9 }));
@@ -11696,7 +11709,7 @@ describe("preference persistence ordering", () => {
     jest.useFakeTimers();
     let releaseFirstPut!: () => void;
     let firstPutStarted!: () => void;
-    const { store, preferences, docs, db } = loadStoreWithControllerMediaFolders();
+    const { store, preferences, docs, db } = loadStoreWithMockControllerDb();
     const originalPut = db.put.getMockImplementation()!;
     const originalGet = db.get.getMockImplementation()!;
     const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
@@ -11737,5 +11750,121 @@ describe("preference persistence ordering", () => {
     expect((docs.get(PREFERENCES_POUCH_ID)?.preferences as { defaultSlidesPerRow: number })
       .defaultSlidesPerRow).toBe(12);
     jest.useRealTimers();
+  });
+
+  it("re-reads unacknowledged sections before a queued save can replay them", async () => {
+    jest.useFakeTimers();
+    let releaseFirstPut!: () => void;
+    let firstPutStarted!: () => void;
+    let firstSequence: number | undefined;
+    let pendingAfterFirstAcknowledgment: any[] | undefined;
+    const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
+    const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
+    const { store, preferences, docs, db, postMessage, preferenceMutationQueue } =
+      loadStoreWithMockControllerDb();
+    const initialLinks = [
+      { id: "link-a", label: "A" },
+      { id: "link-b", label: "B" },
+      { id: "link-c", label: "C" },
+    ];
+    docs.set(MONITOR_SETTINGS_POUCH_ID, {
+      _id: MONITOR_SETTINGS_POUCH_ID,
+      _rev: "1-seed",
+      docType: "monitorSettings",
+      monitorSettings: {
+        showClock: true,
+        showTimer: true,
+        showNextSlide: false,
+        clockFontSize: 75,
+        timerFontSize: 75,
+        timerId: null,
+      },
+    });
+    docs.set(QUICK_LINKS_POUCH_ID, {
+      _id: QUICK_LINKS_POUCH_ID,
+      _rev: "1-seed",
+      docType: "quickLinks",
+      quickLinks: initialLinks,
+    });
+
+    const originalPut = db.put.getMockImplementation()!;
+    let pauseFirstMonitorPut = true;
+    db.put.mockImplementation(async (doc) => {
+      if (doc._id === MONITOR_SETTINGS_POUCH_ID && pauseFirstMonitorPut) {
+        pauseFirstMonitorPut = false;
+        firstPutStarted();
+        await firstPutGate;
+      }
+      return originalPut(doc);
+    });
+    postMessage.mockImplementation((message) => {
+      if (pendingAfterFirstAcknowledgment ||
+          !message.data.docs.some((doc: { _id: string }) => doc._id === MONITOR_SETTINGS_POUCH_ID)) return;
+      pendingAfterFirstAcknowledgment = preferenceMutationQueue.getPendingPreferenceMutations(
+        db as never,
+        null,
+        undefined,
+      );
+      const current = docs.get(MONITOR_SETTINGS_POUCH_ID)!;
+      docs.set(MONITOR_SETTINGS_POUCH_ID, {
+        ...current,
+        _rev: "2-peer",
+        monitorSettings: {
+          ...(current.monitorSettings as Record<string, unknown>),
+          clockFontSize: 120,
+        },
+      });
+    });
+
+    try {
+      store.dispatch(preferences.setIsInitialized(true));
+      store.dispatch(preferences.initiateQuickLinks(initialLinks));
+      store.dispatch(preferences.setMonitorClockFontSize(90));
+      await jest.advanceTimersByTimeAsync(1500);
+      await firstPut;
+      firstSequence = preferenceMutationQueue.getPendingPreferenceMutations(
+        db as never,
+        null,
+        undefined,
+      )[0].sequence;
+
+      store.dispatch(preferences.setMonitorTimerFontSize(110));
+      await flushListenerEffects();
+      store.dispatch(preferences.setQuickLinks([
+        { id: "link-b", label: "B" },
+        { id: "link-c", label: "C" },
+        { id: "link-d", label: "D" },
+      ]));
+      await jest.advanceTimersByTimeAsync(1500);
+      await flushListenerEffects();
+      expect(db.put).toHaveBeenCalledTimes(1);
+
+      releaseFirstPut();
+      for (let attempt = 0; attempt < 60 && db.put.mock.calls.length < 3; attempt += 1) {
+        await Promise.resolve();
+      }
+      await flushListenerEffects();
+
+      expect(pendingAfterFirstAcknowledgment?.some(({ sequence }) => sequence === firstSequence)).toBe(false);
+      expect(pendingAfterFirstAcknowledgment).toHaveLength(2);
+      expect(db.put.mock.calls.map(([doc]) => doc._id)).toEqual([
+        MONITOR_SETTINGS_POUCH_ID,
+        QUICK_LINKS_POUCH_ID,
+        MONITOR_SETTINGS_POUCH_ID,
+      ]);
+      expect(docs.get(MONITOR_SETTINGS_POUCH_ID)?.monitorSettings).toMatchObject({
+        clockFontSize: 120,
+        timerFontSize: 110,
+      });
+      expect((docs.get(QUICK_LINKS_POUCH_ID)?.quickLinks as Array<{ id: string }>).map(({ id }) => id))
+        .toEqual(["link-b", "link-c", "link-d"]);
+      expect(docs.get(MONITOR_SETTINGS_POUCH_ID)?._rev).toBe("3-test");
+      expect(docs.get(QUICK_LINKS_POUCH_ID)?._rev).toBe("2-test");
+      expect(preferenceMutationQueue.getPendingPreferenceMutations(db as never, null, undefined)).toEqual([]);
+    } finally {
+      releaseFirstPut();
+      await flushListenerEffects();
+      jest.useRealTimers();
+    }
   });
 });

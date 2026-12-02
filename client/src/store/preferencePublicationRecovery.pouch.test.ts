@@ -2,9 +2,67 @@ import "core-js/stable/structured-clone";
 import "fake-indexeddb/auto";
 import PouchDB from "pouchdb-browser";
 import { waitFor } from "@testing-library/react";
-import { MONITOR_SETTINGS_POUCH_ID, PREFERENCES_POUCH_ID } from "../types";
+import type { PendingPreferenceMutation } from "../utils/preferenceMutationQueue";
+import {
+  MONITOR_SETTINGS_POUCH_ID,
+  PREFERENCES_POUCH_ID,
+} from "../types";
 
 jest.setTimeout(30_000);
+
+const loadPreferenceStore = (
+  local: PouchDB.Database,
+  remote: PouchDB.Database,
+  firebaseInfo: Record<string, unknown>,
+  firebaseMocks: {
+    ref: jest.Mock;
+    get: jest.Mock;
+    runTransaction: jest.Mock;
+  },
+  postMessage = jest.fn(),
+) => {
+  let store: any;
+  let actions: any;
+  let contentSession: any;
+  let sessionToken: symbol | null = null;
+  let firebaseWriteSession: any;
+  let preferenceQueue: any;
+
+  jest.isolateModules(() => {
+    jest.doMock("../context/controllerInfo", () => ({
+      get globalDb() { return local; },
+      get globalRemoteContentDb() { return remote; },
+      globalBroadcastRef: { postMessage },
+    }));
+    jest.doMock("../context/globalInfo", () => ({
+      globalFireDbInfo: firebaseInfo,
+      globalHostId: "host-preference-recovery-test",
+      getWriteAuthorityRevision: () => 1,
+    }));
+    jest.doMock("firebase/database", () => ({
+      ref: firebaseMocks.ref,
+      get: firebaseMocks.get,
+      runTransaction: firebaseMocks.runTransaction,
+      set: jest.fn(),
+      update: jest.fn(),
+    }));
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const contentActivity = require("../utils/contentReplicationActivity");
+    contentSession = contentActivity.beginContentDatabaseSession(local.name);
+    contentSession.markLiveReplicationComplete();
+    sessionToken = contentActivity.getContentDatabaseSessionToken(local.name);
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    firebaseWriteSession = require("../utils/firebaseWriteSession");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    preferenceQueue = require("../utils/preferenceMutationQueue");
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    store = require("./store").default;
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    actions = require("./preferencesSlice").preferencesSlice.actions;
+  });
+
+  return { store, actions, contentSession, sessionToken, firebaseWriteSession, preferenceQueue, postMessage };
+};
 
 it.each([
   { failureCount: 1, recovery: "Firebase reconnects", hangs: false },
@@ -133,6 +191,7 @@ it.each([
     }, { timeout: 5_000 });
     await local.replicate.to(remote);
     const durableUpdateSequence = (await local.info()).update_seq;
+    const durableMonitorRevision = (await local.get(MONITOR_SETTINGS_POUCH_ID))._rev;
 
     // A failed publication remains visibly pending without a successful UI
     // acknowledgement.
@@ -194,6 +253,7 @@ it.each([
       __worshipSyncPublishedSequence: 1,
     });
     expect((await local.info()).update_seq).toBe(durableUpdateSequence);
+    expect((await local.get(MONITOR_SETTINGS_POUCH_ID))._rev).toBe(durableMonitorRevision);
     expect(controllerPosts).toHaveBeenCalledTimes(2);
 
     // Repeated connection notifications after acknowledgement do not replay
@@ -206,6 +266,307 @@ it.each([
     errors.mockRestore();
   } finally {
     contentSession?.release();
+    await Promise.all([local.destroy(), remote.destroy()]);
+  }
+});
+
+it("retries failed local monitor persistence when the unchanged setting is repeated", async () => {
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const local = new PouchDB(`preference-local-retry-${suffix}`);
+  const remote = new PouchDB(`preference-local-retry-remote-${suffix}`);
+  let firebaseValue: Record<string, unknown> | undefined;
+  let failFirstPut = true;
+  let releaseRetryPut!: () => void;
+  let announceRetryPut!: () => void;
+  const retryPutStarted = new Promise<void>((resolve) => { announceRetryPut = resolve; });
+  const retryPutGate = new Promise<void>((resolve) => { releaseRetryPut = resolve; });
+  let holdRetryPut = true;
+  const refMock = jest.fn((_database: unknown, path: string) => path);
+  const getMock = jest.fn(async () => ({ val: () => firebaseValue ?? null }));
+  const transactionMock = jest.fn(async (_reference: unknown, update: (current: unknown) => unknown) => {
+    const next = update(firebaseValue ?? null);
+    if (next === undefined) return { committed: false, snapshot: { val: () => firebaseValue ?? null } };
+    firebaseValue = structuredClone(next as Record<string, unknown>);
+    return { committed: true, snapshot: { val: () => firebaseValue } };
+  });
+  const firebaseInfo = {
+    db: { name: `preference-local-retry-firebase-${suffix}` },
+    isConnected: false,
+    churchId: `preference-local-retry-church-${suffix}`,
+    writeCapabilities: { presentation: true },
+  };
+  const harness = loadPreferenceStore(local, remote, firebaseInfo, {
+    ref: refMock,
+    get: getMock,
+    runTransaction: transactionMock,
+  });
+  const originalPut = local.put.bind(local);
+  const putSpy = jest.spyOn(local, "put").mockImplementation((async (doc: any) => {
+    if (doc._id === MONITOR_SETTINGS_POUCH_ID && failFirstPut) {
+      failFirstPut = false;
+      throw new Error("temporary PouchDB failure");
+    }
+    if (doc._id === MONITOR_SETTINGS_POUCH_ID && holdRetryPut) {
+      holdRetryPut = false;
+      announceRetryPut();
+      await retryPutGate;
+    }
+    return originalPut(doc);
+  }) as typeof local.put);
+  const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+
+  try {
+    harness.store.dispatch(harness.actions.setIsInitialized(true));
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+    await waitFor(() => expect(errors).toHaveBeenCalled(), { timeout: 5_000 });
+    expect((await local.info()).update_seq).toBe(0);
+
+    // Another authored setting joins the same retained queue. An unchanged
+    // repeat of the first value retries both local sections without adding a
+    // third authored mutation.
+    harness.store.dispatch(harness.actions.setMonitorClockFontSize(80));
+    await Promise.resolve();
+    firebaseInfo.writeCapabilities.presentation = false;
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await retryPutStarted;
+    expect(harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    )).toHaveLength(2);
+
+    // Repeating again while PouchDB is already writing must coalesce at the
+    // serialized boundary. The queued recovery sees the exact acknowledgments
+    // and performs no second successful local write.
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await Promise.resolve();
+    releaseRetryPut();
+    await waitFor(async () => {
+      await expect(local.get(MONITOR_SETTINGS_POUCH_ID)).resolves.toMatchObject({
+        monitorSettings: { timerFontSize: 90, clockFontSize: 80 },
+      });
+    }, { timeout: 5_000 });
+    await waitFor(() => expect(
+      harness.store.getState().autosaveIndicator.debouncedSaveDepth["debounced/preferences"],
+    ).toBeUndefined(), { timeout: 5_000 });
+
+    const afterLocalSave = await local.get<Record<string, unknown>>(MONITOR_SETTINGS_POUCH_ID);
+    expect(afterLocalSave._rev?.split("-")[0]).toBe("1");
+    expect((await local.info()).update_seq).toBe(1);
+    const pendingAfterLocalAck: PendingPreferenceMutation[] = harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    );
+    expect(pendingAfterLocalAck).toHaveLength(2);
+    expect(pendingAfterLocalAck.every(({ pendingSections }) =>
+      pendingSections.length === 1 && pendingSections[0] === "monitorSettingsFirebase",
+    )).toBe(true);
+    expect(transactionMock).not.toHaveBeenCalled();
+
+    await local.replicate.to(remote);
+    firebaseInfo.isConnected = true;
+    firebaseInfo.writeCapabilities.presentation = true;
+    harness.firebaseWriteSession.notifyFirebaseWriteSessionChanged();
+    await waitFor(() => expect(firebaseValue).toMatchObject({
+      timerFontSize: 90,
+      clockFontSize: 80,
+      __worshipSyncPublishedSequence: 1,
+    }), { timeout: 5_000 });
+    expect(transactionMock).toHaveBeenCalledTimes(2);
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    )).toEqual([]);
+
+    const syncedRevision = (await local.get(MONITOR_SETTINGS_POUCH_ID))._rev;
+    const syncedUpdateSequence = (await local.info()).update_seq;
+    const syncedPutAttemptCount = putSpy.mock.calls.length;
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(putSpy).toHaveBeenCalledTimes(syncedPutAttemptCount);
+    expect((await local.info()).update_seq).toBe(syncedUpdateSequence);
+    expect((await local.get(MONITOR_SETTINGS_POUCH_ID))._rev).toBe(syncedRevision);
+    expect(transactionMock).toHaveBeenCalledTimes(2);
+  } finally {
+    releaseRetryPut();
+    errors.mockRestore();
+    harness.contentSession.release();
+    await Promise.all([local.destroy(), remote.destroy()]);
+  }
+});
+
+it.each([false, true])(
+  "recovers after both immediate publication attempts are superseded (reconnect while retry is pending: %s)",
+  async (reconnectWhilePending) => {
+    const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+    const local = new PouchDB(`preference-supersession-local-${suffix}`);
+    const peer = new PouchDB(local.name);
+    const remote = new PouchDB(`preference-supersession-remote-${suffix}`);
+    const churchId = `preference-supersession-church-${suffix}`;
+    let firebaseValue: Record<string, unknown> | undefined;
+    let remainingSupersessions = 2;
+    let publicationAttempts = 0;
+    const refMock = jest.fn((_database: unknown, path: string) => path);
+    const getMock = jest.fn(async () => ({ val: () => firebaseValue ?? null }));
+    const transactionMock = jest.fn(async (_reference: unknown, update: (current: unknown) => unknown) => {
+      const next = update(firebaseValue ?? null);
+      if (next === undefined) return { committed: false, snapshot: { val: () => firebaseValue ?? null } };
+      const candidate = next as Record<string, unknown>;
+      if (Object.hasOwn(candidate, "__worshipSyncPublishedSequence")) {
+        publicationAttempts += 1;
+        if (remainingSupersessions > 0) {
+          const competitorValue = remainingSupersessions === 2 ? 100 : 110;
+          remainingSupersessions -= 1;
+          firebaseValue = {
+            ...(firebaseValue ?? {}),
+            timerFontSize: competitorValue,
+            __worshipSyncPublicationSequence:
+              Number(firebaseValue?.__worshipSyncPublicationSequence ?? 0) + 1,
+          };
+
+          // Model the competing controller's committed PouchDB winner too.
+          // The worker must re-read both local and remote winners on retry.
+          const current = await peer.get<any>(MONITOR_SETTINGS_POUCH_ID);
+          await peer.put({
+            ...current,
+            monitorSettings: { ...current.monitorSettings, timerFontSize: competitorValue },
+          });
+          await peer.replicate.to(remote);
+
+          // Re-run the transaction update against the winner that arrived
+          // after the freshness read. Its ticket must now be rejected.
+          if (update(firebaseValue) !== undefined) {
+            throw new Error("A superseded publication transaction must not commit.");
+          }
+          return { committed: false, snapshot: { val: () => firebaseValue } };
+        }
+      }
+      firebaseValue = structuredClone(candidate);
+      return { committed: true, snapshot: { val: () => firebaseValue } };
+    });
+    const firebaseInfo = {
+      db: { name: `preference-supersession-firebase-${suffix}` },
+      isConnected: false,
+      churchId,
+      writeCapabilities: { presentation: true },
+    };
+    const harness = loadPreferenceStore(local, remote, firebaseInfo, {
+      ref: refMock,
+      get: getMock,
+      runTransaction: transactionMock,
+    });
+    const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      harness.store.dispatch(harness.actions.setIsInitialized(true));
+      harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+      await waitFor(async () => {
+        await expect(local.get(MONITOR_SETTINGS_POUCH_ID)).resolves.toBeDefined();
+      }, { timeout: 5_000 });
+      await local.replicate.to(remote);
+
+      firebaseInfo.isConnected = true;
+      harness.firebaseWriteSession.notifyFirebaseWriteSessionChanged();
+      await waitFor(() => expect(transactionMock).toHaveBeenCalledTimes(5), { timeout: 5_000 });
+      expect(publicationAttempts).toBe(2);
+      expect(firebaseValue?.__worshipSyncPublishedSequence).toBeUndefined();
+      expect(harness.preferenceQueue.getPendingPreferenceMutations(
+        local,
+        harness.sessionToken,
+        churchId,
+      )).toHaveLength(1);
+
+      if (reconnectWhilePending) {
+        firebaseInfo.isConnected = false;
+        harness.firebaseWriteSession.notifyFirebaseWriteSessionChanged();
+        firebaseInfo.isConnected = true;
+        harness.firebaseWriteSession.notifyFirebaseWriteSessionChanged();
+      }
+
+      await waitFor(() => expect(firebaseValue).toMatchObject({
+        timerFontSize: 110,
+        __worshipSyncPublicationSequence: 5,
+        __worshipSyncPublishedSequence: 5,
+      }), { timeout: 5_000 });
+      await waitFor(() => expect(harness.store.getState().autosaveIndicator.debouncedSaveDepth[
+        "debounced/preference-publication"
+      ]).toBeUndefined(), { timeout: 5_000 });
+
+      expect(publicationAttempts).toBe(3);
+      expect(transactionMock).toHaveBeenCalledTimes(6);
+      expect(getMock).toHaveBeenCalledTimes(3);
+      expect(harness.preferenceQueue.getPendingPreferenceMutations(
+        local,
+        harness.sessionToken,
+        churchId,
+      )).toEqual([]);
+      const finalMonitor = await local.get<any>(MONITOR_SETTINGS_POUCH_ID);
+      expect(finalMonitor.monitorSettings.timerFontSize).toBe(110);
+      // One local save and the two competing controllers' saved winners; the
+      // Firebase recovery itself does not create another PouchDB revision.
+      expect(finalMonitor._rev?.split("-")[0]).toBe("3");
+      expect((await local.info()).update_seq).toBe(3);
+    } finally {
+      errors.mockRestore();
+      harness.contentSession.release();
+      await Promise.all([local.destroy(), peer.destroy(), remote.destroy()]);
+    }
+  },
+);
+
+it("does not recover local preference work after its database session is retired", async () => {
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const local = new PouchDB(`preference-retired-local-${suffix}`);
+  const remote = new PouchDB(`preference-retired-remote-${suffix}`);
+  let firebaseValue: Record<string, unknown> | undefined;
+  const refMock = jest.fn((_database: unknown, path: string) => path);
+  const getMock = jest.fn(async () => ({ val: () => firebaseValue ?? null }));
+  const transactionMock = jest.fn(async () => ({ committed: false, snapshot: { val: () => null } }));
+  const firebaseInfo = {
+    db: { name: `preference-retired-firebase-${suffix}` },
+    isConnected: false,
+    churchId: `preference-retired-church-${suffix}`,
+    writeCapabilities: { presentation: true },
+  };
+  const harness = loadPreferenceStore(local, remote, firebaseInfo, {
+    ref: refMock,
+    get: getMock,
+    runTransaction: transactionMock,
+  });
+  const putSpy = jest.spyOn(local, "put").mockRejectedValue(new Error("temporary PouchDB failure"));
+  const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+
+  try {
+    harness.store.dispatch(harness.actions.setIsInitialized(true));
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await waitFor(() => expect(errors).toHaveBeenCalled(), { timeout: 5_000 });
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    )).toHaveLength(1);
+
+    harness.contentSession.release();
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    )).toEqual([]);
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(transactionMock).not.toHaveBeenCalled();
+  } finally {
+    errors.mockRestore();
+    harness.contentSession.release();
     await Promise.all([local.destroy(), remote.destroy()]);
   }
 });

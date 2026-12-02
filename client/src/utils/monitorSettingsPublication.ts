@@ -160,10 +160,21 @@ export async function publishMonitorSettingsIfCurrent(
   }
 
   let superseded = false;
+  let firstTransactionUpdate = true;
   const result = await runTransaction(ref(firebase, path), (current: unknown) => {
+    // RTDB may invoke a transaction updater with its local cache (null) before
+    // reconciling that value with the server. Seed only that first null call
+    // from the preflight read; RTDB will retry against any newer server value.
+    const initialCall = firstTransactionUpdate;
+    firstTransactionUpdate = false;
+    const transactionValue = initialCall && current === null && currentValue !== null
+      ? currentValue
+      : current;
     if (!isCurrent()) return undefined;
-    if (current !== null && current !== undefined && !isRecord(current)) return undefined;
-    const state = isRecord(current) ? current : {};
+    if (transactionValue !== null && transactionValue !== undefined && !isRecord(transactionValue)) {
+      return undefined;
+    }
+    const state = isRecord(transactionValue) ? transactionValue : {};
     if (sequenceNumber(state[PUBLICATION_SEQUENCE]) !== sequence ||
         sequence <= sequenceNumber(state[PUBLISHED_SEQUENCE])) {
       superseded = true;

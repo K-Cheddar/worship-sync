@@ -5054,7 +5054,14 @@ const requestMonitorSettingsPublication = (
             owner.churchId!,
             isCurrentAttempt,
           );
-          if (!sequence || !isCurrentAttempt()) return;
+          if (!sequence) {
+            // A transaction can be declined without throwing when it cannot
+            // reserve against the current RTDB value. Keep eligible work on
+            // the bounded retry path while this owner remains authorized.
+            retryableFailure = isCurrentAttempt();
+            break;
+          }
+          if (!isCurrentAttempt()) return;
           setPreferenceFirebasePublicationSequence(
             owner.database,
             owner.sessionToken,
@@ -5117,6 +5124,13 @@ const requestMonitorSettingsPublication = (
               latestSequence,
               nextSequence,
             );
+            if (attempt === 1) {
+              // Keep the latest ticket for the bounded retry timer. Without
+              // this transition, loop exhaustion strands pending work until
+              // an unrelated reconnect or operator edit arrives.
+              retryableFailure = true;
+              break;
+            }
             continue;
           }
         }
@@ -5188,22 +5202,37 @@ listenerMiddleware.startListening({
       sessionToken,
       churchId: fireChurchIdAtStart,
     };
-    if (!mutation) {
-      if (monitorFieldByAction[action.type] !== undefined) {
-        requestMonitorSettingsPublication(owner, true);
-      }
-      return;
-    }
-    const queuedMutation = fireChurchIdAtStart && mutation.monitorSettings
-      ? { ...mutation, monitorSettingsFirebase: mutation.monitorSettings }
-      : mutation;
-    enqueuePreferenceMutation(
+    const hasPendingLocalPersistence = getPendingPreferenceMutations(
       dbAtStart,
       sessionToken,
       fireChurchIdAtStart,
-      queuedMutation,
+    ).some(({ pendingSections }) =>
+      pendingSections.some((section) => section !== "monitorSettingsFirebase"),
     );
-    if (queuedMutation.monitorSettingsFirebase) {
+    if (!mutation && !hasPendingLocalPersistence) {
+      if (monitorFieldByAction[action.type] !== undefined) {
+        const publicationRun = getPreferencePublicationRun(owner, false);
+        // An explicit repeat should release a pending retry timer. If a
+        // publication is already running, let it finish and coalesce one
+        // follow-up instead of opening a duplicate transaction concurrently.
+        requestMonitorSettingsPublication(owner, !publicationRun?.running);
+      }
+      return;
+    }
+    if (!mutation && monitorFieldByAction[action.type] === undefined) return;
+
+    const queuedMutation = mutation && fireChurchIdAtStart && mutation.monitorSettings
+      ? { ...mutation, monitorSettingsFirebase: mutation.monitorSettings }
+      : mutation;
+    if (queuedMutation) {
+      enqueuePreferenceMutation(
+        dbAtStart,
+        sessionToken,
+        fireChurchIdAtStart,
+        queuedMutation,
+      );
+    }
+    if (queuedMutation?.monitorSettingsFirebase) {
       const publicationRun = getPreferencePublicationRun(owner, true)!;
       setPreferencePublicationPending(owner, publicationRun, true);
     }
@@ -5276,18 +5305,23 @@ listenerMiddleware.startListening({
         listenerApi.throwIfCancelled();
       }
 
-      const pendingToSave = getPendingPreferenceMutations(
-        dbAtStart,
-        sessionToken,
-        fireChurchIdAtStart,
-      );
-
       try {
         await serializePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, async () => {
         if (!isCurrentScope()) return;
-        const pending = pendingToSave;
+        // Earlier serialized writes may have acknowledged some of the
+        // mutations observed before this callback was queued. Read the queue
+        // only once this callback owns the persistence boundary so an old
+        // snapshot cannot replay acknowledged values over a peer's edit.
+        const pending = getPendingPreferenceMutations(
+          dbAtStart,
+          sessionToken,
+          fireChurchIdAtStart,
+        );
         if (!pending.length) return;
-        const sequences = pending.map(({ sequence }) => sequence);
+        const sequencesFor = (section: "preferences" | "quickLinks" | "monitorSettings") =>
+          pending
+            .filter(({ pendingSections }) => pendingSections.includes(section))
+            .map(({ sequence }) => sequence);
 
         const saved: Array<Record<string, unknown>> = [];
 
@@ -5307,7 +5341,7 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("preferences"),
             "preferences",
           );
           if (savedPreferences) saved.push(savedPreferences);
@@ -5326,7 +5360,7 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("quickLinks"),
             "quickLinks",
           );
           if (savedQuickLinks) saved.push(savedQuickLinks);
@@ -5349,7 +5383,7 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("monitorSettings"),
             "monitorSettings",
           );
           if (savedMonitorSettings) saved.push(savedMonitorSettings);
@@ -5358,7 +5392,7 @@ listenerMiddleware.startListening({
         if (saved.length && isCurrentScope()) {
           safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
         }
-        requestMonitorSettingsPublication(owner, Boolean(queuedMutation.monitorSettingsFirebase));
+        requestMonitorSettingsPublication(owner, Boolean(queuedMutation?.monitorSettingsFirebase));
         });
       } catch (error) {
         console.error(error);
