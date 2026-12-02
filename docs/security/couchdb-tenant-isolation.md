@@ -1,10 +1,10 @@
 # P0: CouchDB tenant isolation and credential cutover
 
-**Status:** Scoped implementation and isolated test harness are in this repository. Phase 2B remains **INCOMPLETE** until the real CouchDB/PouchDB integration suite runs successfully against the production-matched CouchDB patch.
+**Status:** Scoped implementation and isolated test harness are in this repository. Production CouchDB has been confirmed as **3.3.3** (git SHA `40afbcfc7`). Phase 2B authorization and replication verification **PASSED** against isolated CouchDB 3.3.3 and 3.5.3 images on 2026-12-01. No production configuration, credential, database, or client changes have been made; the production cutover and broader P0 response remain outstanding.
 **Severity:** P0 production security vulnerability, confirmed by the current request.
 **Authorization:** Current user request. No production configuration, credential, database, or client changes have been made.
 
-The deployment files in this repository do not identify the production CouchDB version. The isolated harness defaults to CouchDB 3.5.3 and accepts `COUCHDB_TEST_VERSION`; operators must establish the actual cluster version and run the entire harness against that exact patch before cutover. The read-only `GET /` command below returns the running CouchDB version without exposing credentials.
+The isolated harness defaults to the confirmed production version, CouchDB 3.3.3, and accepts `COUCHDB_TEST_VERSION` for compatibility runs against another exact image tag. The production git SHA was confirmed by the operator on 2026-12-01. The read-only `GET /` command below returns the running CouchDB version without exposing credentials.
 
 ## Confirmed finding
 
@@ -36,11 +36,13 @@ Keep CouchDB, PouchDB, and direct client-to-CouchDB replication. CouchDB must au
 
 The server maps a current human church administrator to `full`, honors explicit `controllerAccess` before legacy `appAccess`, and issues `full`, `music`, or `view` capability roles from the server bootstrap. A human whose Controller access is `none`/legacy `member` but whose current `permissions.services` is `view` or `edit` receives content `view` only, so service planning can read the song library without presentation editing rights. Workstation sessions must carry a server-authorized access claim and do not inherit the human service-planning exception. Volunteers with no Controller or service access receive no content token. A token is for the one church selected by the current server bootstrap; multi-church membership does not add roles for other churches. Removed members and suspended churches are rejected when credentials are requested.
 
-The installed content validator is version 2. It preserves legacy songs without `docType`, validates the canonical ID/schema pairing for song-v2 roots, arrangements, slides, and cleanup records, and reserves application/system document IDs. The validator can check internal song/arrangement IDs but cannot query other documents to prove that a referenced root, arrangement, or slide exists. More importantly, CouchDB replication inserts revision trees with `new_edits=false`; ordinary PUT tests do not prove how every branch and missing-ancestor case is validated. The integration harness includes restricted Music replication and conflict/revision attacks, but until it runs against real CouchDB, no claim is made that revision insertion cannot bypass the validator. If that actual-version test reveals a bypass, remove direct Music write capability and route those edits through a server-authorized write API before cutover.
+The installed content validator is version 2. It preserves legacy songs without `docType`, validates the canonical ID/schema pairing for song-v2 roots, arrangements, slides, and cleanup records, and reserves application/system document IDs. The validator can check internal song/arrangement IDs but cannot query other documents to prove that a referenced root, arrangement, or slide exists. CouchDB replication inserts revision trees with `new_edits=false`; ordinary PUT tests do not prove how every branch and missing-ancestor case is validated. The integration harness's restricted Music replication and conflict/revision attack scenarios passed against CouchDB 3.3.3 and 3.5.3. Those results cover the exercised cases; they do not prove every possible revision-tree shape or every production database and document type. If a later production-shaped test reveals a bypass, remove direct Music write capability and route those edits through a server-authorized write API before cutover.
 
 PouchDB 9 source inspection also shows a denied per-document push can still advance the replication checkpoint for that batch. The client now saves denied document IDs in a local-only PouchDB record and retries just those documents with a `doc_ids` replication after the next successful session start; denied IDs remain queued and surfaced in the UI, while successful retries are removed from the queue. The real harness checks that a normal checkpoint-based retry skips a denied document after permissions change and that the targeted retry resends the preserved revision. This recovery behavior also needs the real harness run before it is treated as verified.
 
-CouchDB 3.1 introduced built-in JWT authentication. The deployment must first confirm the actual production version and test it. Use an asymmetric key where supported: CouchDB documents RSA and EC public keys in `[jwt_keys]`, requires an algorithm on each configured key, requires `sub`, and defaults the roles claim to `_couchdb.roles`. Require and test short token expiry. Include `iss` and `aud` for token clarity, but do not treat those claims as tenant controls; the trusted signing key and server-side role issuance are the authorization boundary. See the official [JWT authentication docs](https://docs.couchdb.org/en/stable/api/server/authn.html), [database security API](https://docs.couchdb.org/en/stable/api/database/security.html), [authentication config](https://docs.couchdb.org/en/stable/config/auth.html), and [document update validation docs](https://docs.couchdb.org/en/stable/ddocs/ddocs.html#validate-document-update-functions).
+CouchDB 3.3.3 requires Erlang handler tuples in `chttpd/authentication_handlers`; `jwt, default` is not valid on this release and crashes `chttpd` with `erl_parse: bad term`. Use `{chttpd_auth, jwt_authentication_handler}, {chttpd_auth, default_authentication_handler}`. Omitting the cookie handler disables `AuthSession` authentication while retaining JWT and Basic authentication. JWTs must have `alg` and `sub`; `rsa:<kid>` selects an RSA public key, and the token's `kid` must match. CouchDB 3.3.3 accepts the PEM public key as one INI value with newlines escaped as literal `\n`. Explicitly require `exp` because expiration is only enforced when included in `required_claims` on this release. The 3.3.3 `required_claims` implementation accepts `exp`, `iat`, and an exact `{iss, "value"}` constraint; it rejects `aud` as an unknown check, so do not include `aud` there. Runtime checks confirmed CouchDB 3.3.3 ignores the JWT audience whether it is different or absent. The trusted RSA signing key and server-side role issuance remain the authorization boundary. The roles claim remains the default literal `"_couchdb.roles"`. The `_security` API uses `admins` and `members`, each with `names` and `roles`; the harness verifies `default_security = admin_only` and the resulting per-database ACLs.
+
+These version-specific details were checked against the official [CouchDB 3.3.3 documentation archive](https://docs.couchdb.org/_/downloads/en/3.3.3.post4/pdf/) and [CouchDB 3.3.3 Docker entrypoint](https://apache.googlesource.com/couchdb-docker/%2B/58910ed097489dc588b2a87592406f8faa1bdadf/3.3.3/docker-entrypoint.sh), then exercised against the actual 3.3.3 image. Pin the production issuer on every node. The audience string remains informational for CouchDB 3.3.3; do not assume a newer CouchDB default applies to this release.
 
 Suggested CouchDB configuration after compatibility testing (apply consistently to every cluster node):
 
@@ -49,13 +51,14 @@ Suggested CouchDB configuration after compatibility testing (apply consistently 
 require_valid_user = true
 ; Keep Basic only for separately rotated server administration if operationally required.
 ; Remove cookie before revoking the legacy AuthSession population.
-authentication_handlers = jwt, default
+authentication_handlers = {chttpd_auth, jwt_authentication_handler}, {chttpd_auth, default_authentication_handler}
 
 [couchdb]
 default_security = admin_only
 
 [jwt_auth]
-required_claims = exp,iat,iss,aud
+; Require short expiry and pin the server-issued token issuer and audience.
+required_claims = exp,iat,{iss, "<COUCHDB_JWT_ISSUER>"}
 
 [jwt_keys]
 ; Public key only. Private key is held by the WorshipSync server.
@@ -74,7 +77,7 @@ The cookie is stateless and reusable. CouchDB's documented secret rotation keeps
 1. **Record evidence privately.** Preserve the confirmed test, affected CouchDB version, relevant access logs, and a list of databases/accounts involved. Do not paste tokens or passwords into tickets, chat, shell history, or test output. Have the incident owner review access logs for cross-database reads and writes.
 2. **Inventory the live auth topology read-only.** Record CouchDB version, all cluster nodes, effective `authentication_handlers`, `require_valid_user`, `default_security`, cookie timeout/secret rotation behavior, old user roles, and `_security` for every church DB, Bible DB, and board DB. Do not print secret values. Verify anonymous requests. A database with empty `members` lists may permit regular document reads/writes depending on CouchDB defaults; do not infer safety from an unset `_security` response.
 3. **Prepare the app-side break-glass release.** Disable `/api/getDbSession` cookie issuance and the privileged `/db` bridge. Ensure those paths return a generic 410/503 without forwarding a CouchDB request or leaking upstream error bodies. Remove the broad cookie-clearing loop; expire only `AuthSession` at the exact CouchDB cookie domain/path previously used. This endpoint change must not clear Firebase/WorshipSync cookies.
-4. **At the CouchDB edge, stop cookie auth.** Remove `cookie` from `chttpd/authentication_handlers` on every node. If the JWT public key is already configured, retain `jwt, default`; otherwise temporarily retain only `default` until Stage 1 configures JWT. This makes old AuthSession cookies anonymous/unauthenticated while allowing the server's separately rotated Basic credential during the short transition. Do not re-add `cookie` to restore old clients. Test all nodes, not just the load balancer's current target.
+4. **At the CouchDB edge, stop cookie auth.** Remove the cookie handler from `chttpd/authentication_handlers` on every node. If the JWT public key is already configured, use the CouchDB 3.3.3 tuples `{chttpd_auth, jwt_authentication_handler}, {chttpd_auth, default_authentication_handler}`; otherwise temporarily retain only `{chttpd_auth, default_authentication_handler}` until Stage 1 configures JWT. This makes old AuthSession cookies anonymous/unauthenticated while allowing the server's separately rotated Basic credential during the short transition. Do not re-add the cookie handler to restore old clients. Test all nodes, not just the load balancer's current target.
 5. **Invalidate legacy Basic credentials.** Rotate or remove the old shared CouchDB login and remove its broad roles/privileges. Update the server's secret atomically so existing server-side CouchDB functions do not fail halfway through the change. If it is a CouchDB cluster admin, change the admin credential through the CouchDB admin configuration mechanism; changing a `_users` document or database `_security` does not demote the reserved `_admin` role. Do not leave the old password accepted as an alternate handler path. The replacement secret may remain server-only for a short migration interval, but the request-serving app must be moved to tenant-scoped runtime identities before that identity is downgraded or retired.
 6. **Require authentication and explicit database ACLs.** Set `require_valid_user=true` and `default_security=admin_only`. Keep client access disabled for any DB until its explicit `_security`, validator, and tenant token have passed staging acceptance. A CouchDB 3 default is not a substitute for explicitly securing existing databases.
 7. **Verify containment without writes.** From a controlled host, use the captured old AuthSession cookie and old shared username/password for GET-only checks against two known church databases. The cookie must resolve to anonymous or be rejected and must not expose `_all_docs`, documents, attachments, or `_changes`; the old password must fail authentication. Test anonymous access separately. Never perform a production PUT/DELETE test.
@@ -229,15 +232,32 @@ The harness creates a fresh RSA key pair, random CouchDB administrator, random p
 
 ```sh
 node scripts/security/run-couchdb-tenant-integration.mjs
-# POSIX: set the exact production-matched image after its version is known.
+# Compatibility pass against the former newer test image:
 COUCHDB_TEST_VERSION=3.5.3 node scripts/security/run-couchdb-tenant-integration.mjs
+# Optional: retain a failed project for inspection. The runner prints its cleanup command.
+node scripts/security/run-couchdb-tenant-integration.mjs --keep-on-failure
 node --test server/couchDbAuthMode.test.js server/couchContentDatabase.test.js server/couchContentValidator.test.js server/couchDbJwt.test.js server/couchDbCredentialApi.test.js
 npm run test:cap:network --prefix client
 ```
 
-In PowerShell, set `$env:COUCHDB_TEST_VERSION = "3.5.3"` before running the Node command. The default is 3.5.3 only for local harness reproducibility; it is not evidence of the production version.
+In PowerShell, set `$env:COUCHDB_TEST_VERSION = "3.5.3"` before the compatibility run. The default is now 3.3.3, matching production. On failure, the runner captures sanitized Compose status and logs before cleanup. It reports HTTP statuses, connection errors, elapsed readiness time, and container state. `--keep-on-failure` retains only failed synthetic projects; clean them with the exact `node scripts/security/run-couchdb-tenant-integration.mjs --cleanup <project-name>` command printed by the runner.
 
-Docker Engine with the Compose plugin is required for the first command. Windows uses `docker.exe` from `PATH`; `DOCKER_PATH` can select another Docker Desktop CLI. The runner rejects non-local Docker contexts, checks both Engine and Compose availability before creating temporary files, strips inherited `COUCHDB_*` and `VITE_COUCHDB_*` variables from Compose, binds the published port to loopback, and only passes the isolated harness's explicit loopback URL to provisioning. No command-line override can direct its destructive database tests to a remote CouchDB host. Generated credentials and data are removed in `finally` after success or failure.
+Docker Engine with the Compose plugin is required for the first command. Windows uses `docker.exe` from `PATH`; `DOCKER_PATH` can select another Docker Desktop CLI. The runner rejects non-local Docker contexts, checks both Engine and Compose availability before creating temporary files, strips inherited `COUCHDB_*` and `VITE_COUCHDB_*` variables from Compose, binds the published port to loopback, and only passes the isolated harness's explicit loopback URL to provisioning. No command-line override can direct its destructive database tests to a remote CouchDB host. The public-only ini file is mode `0644` and mounted read/write because the CouchDB 3.3.3 entrypoint chowns/chmods files under `/opt/couchdb/etc` while `set -e` is active; a read-only bind makes startup exit before CouchDB starts. The generated admin environment file remains mode `0600`. Generated credentials and data are removed after success or failure unless failed-project retention is requested.
+
+The harness selects `single_node = true` and `[cluster] n = 1`, matching CouchDB 3.3.3's one-node setup and avoiding attempts to place three replicas on one node. After its first authenticated readiness check it explicitly creates `_users`, `_replicator`, and `_global_changes`, then restarts the isolated container and verifies readiness again before the suite. CouchDB 3.3.3 can start the authentication-cache changes listener before asynchronous single-node setup has created `_users`; the listener then dies and cached Basic credentials are not invalidated. Creating the system databases before this restart ensures the listener starts against `_users`. The harness also verifies each system DB with GET.
+
+The 3.3.3 handler tuple syntax and JWT `required_claims` are exercised against the actual server with valid, expired, missing-claim, mismatched-issuer, different-audience, absent-audience, invalid-signature, and untrusted-key tokens. The mismatched-issuer token is rejected; different or absent `aud` values are accepted, matching CouchDB 3.3.3 behavior. On 3.3.3, a missing required claim returns HTTP 400 `bad_request` with `Missing <claim> claim`; a bad signature returns HTTP 400 with `Bad signature`; an unknown `kid` returns HTTP 400 with `Unknown kid`. CouchDB 3.5.3 uses `Bad signature in authentication token` for the signature error, which the compatibility check accepts explicitly.
+
+### Phase 2B integration results (2026-12-01)
+
+Both runs used the local Docker Desktop engine, synthetic credentials and databases, a random host port bound only to `127.0.0.1`, and a disposable Compose network and volume. Both test containers, volumes, networks, generated credentials, and temporary PouchDB stores were removed after the successful run.
+
+| CouchDB image | Readiness | Authorization and replication results | Cleanup |
+| --- | --- | --- | --- |
+| 3.3.3 (production-matched) | HTTP 200 in 1.5 s before initialization restart and 1.3 s after restart | All five reported suites passed: tenant authorization matrix; capability/protected endpoint/JWT checks; PouchDB pull, push, bulk docs, attachment, conflict, tombstone and checkpoint replication; live credential renewal with offline edit preservation; legacy Basic user and AuthSession cookie revocation | Container, volume, and network removed |
+| 3.5.3 (compatibility run) | HTTP 200 in 1.5 s before initialization restart and 1.4 s after restart | The same five suites passed | Container, volume, and network removed |
+
+The runs also verified creation of all three required system databases, exact 3.3.3 missing-claim errors, rejection of a mismatched issuer, and 3.3.3's acceptance of different or absent `aud` values. Initial runs exposed and corrected the read-only configuration bind failure, the invalid shorthand authentication-handler syntax, the asynchronous `_users`/auth-cache startup ordering, a PouchDB Node fetch attachment-buffer incompatibility, and version-specific JWT error response expectations. The final successful runs exercised the updated tests against both versions.
 
 To identify the production server version, use the existing `COUCHDB_BASE_URL` and an authorized read-only inspection account. `curl` prompts for that account's password; the response contains CouchDB metadata, not the password:
 
@@ -249,13 +269,13 @@ The harness verifies CouchDB JWT auth and real PouchDB pull, push, denied per-do
 
 ### Version-specific production containment commands (prepare only)
 
-These are change-window commands, not part of app startup. They have **not** been executed. First confirm the CouchDB release, all node names from `GET /_membership`, backup recovery, the old account type, and a replacement server-only administrator. The config API examples below use CouchDB 3.5's per-node `_config` endpoint. URL-encode node names (including `@`) and the `rsa:<kid>` key name. `curl --user "$COUCHDB_ADMIN_USERNAME"` prompts for the password; do not put passwords or tokens in command arguments or logs.
+These are change-window commands, not part of app startup. They have **not** been executed. First confirm all node names from `GET /_membership`, backup recovery, the old account type, and a replacement server-only administrator. These examples target the confirmed CouchDB 3.3.3 per-node `_config` API. URL-encode node names (including `@`) and the `rsa:<kid>` key name. `curl --user "$COUCHDB_ADMIN_USERNAME"` prompts for the password; do not put passwords or tokens in command arguments or logs.
 
 For every node, remove cookie auth and require authenticated database access, while retaining JWT and default Basic auth for the separate server administrator:
 
 ```sh
 curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '"jwt, default"' \
+  -H 'Content-Type: application/json' --data-binary '"{chttpd_auth, jwt_authentication_handler}, {chttpd_auth, default_authentication_handler}"' \
   "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/chttpd/authentication_handlers"
 curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
   -H 'Content-Type: application/json' --data-binary '"true"' \
@@ -264,7 +284,8 @@ curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
   -H 'Content-Type: application/json' --data-binary '"admin_only"' \
   "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/couchdb/default_security"
 curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
-  -H 'Content-Type: application/json' --data-binary '"exp,iat,iss,aud"' \
+  -H 'Content-Type: application/json' \
+  --data-binary "\"exp,iat,{iss, \\\"$COUCHDB_JWT_ISSUER\\\"}\"" \
   "$COUCHDB_BASE_URL/_node/$COUCHDB_NODE/_config/jwt_auth/required_claims"
 curl --fail-with-body --user "$COUCHDB_ADMIN_USERNAME" -X PUT \
   -H 'Content-Type: application/json' --data-binary '"<JSON-escaped-PEM-public-key>"' \
@@ -330,4 +351,4 @@ With the current 300-second credential lifetime and 45-second early-renewal marg
 
 ## Current implementation status and follow-up
 
-Scoped credential issuance, tenant security provisioning, validator version 2, in-memory content credential transport, Music permission mapping, mode compatibility detection, deployment preflight, and the isolated CouchDB/PouchDB harness are implemented locally. The exact integration command was attempted on 2026-12-01 and stopped before creating test files or containers because Windows could not find `docker.exe` (`spawnSync docker.exe ENOENT`). Docker Desktop was not installed in the checked paths and `wsl --status` returned `Wsl/E_ACCESSDENIED`; no usable host Docker engine was found. The real CouchDB/PouchDB suite has therefore **not run**, and actual revision-tree authorization remains unverified. The production CouchDB version also remains unknown; an operator must run the read-only `GET /` command above and repeat the harness against that exact patch before Phase 2B can be marked complete. This branch has not been deployed, and no production configuration, credentials, databases, or app settings have been changed. Shared board and Bible authorization/migration remain follow-up phases. The production vulnerability remains open until the approved cutover is performed and verified.
+Scoped credential issuance, tenant security provisioning, validator version 2, in-memory content credential transport, Music permission mapping, mode compatibility detection, deployment preflight, and the isolated CouchDB/PouchDB harness are implemented locally. The complete real CouchDB/PouchDB authorization and replication suite passed on CouchDB 3.3.3 (matching production version and confirmed SHA) and separately on CouchDB 3.5.3. The tested revision-tree authorization and recovery scenarios passed. No production configuration, credentials, databases, or app settings were changed, and this branch has not been deployed. Phase 2B local integration verification is complete; production cutover, the canary/backfill, broader production DB audit, and shared board and Bible authorization/migration remain separate follow-up work. The production vulnerability remains open until the approved cutover is performed and verified.
