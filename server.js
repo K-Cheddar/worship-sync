@@ -1474,6 +1474,14 @@ app.post(
   authHandlers.prepareReplacementInvitation,
 );
 app.post(
+  "/api/churches/:churchId/notification-intents/:intentId/replacement-email-preview",
+  authHandlers.getReplacementInvitationEmailPreview,
+);
+app.post(
+  "/api/churches/:churchId/notification-intents/:intentId/replacement-email",
+  authHandlers.sendReplacementInvitationEmail,
+);
+app.post(
   "/api/churches/:churchId/notification-intents/:intentId/resolve-replacement",
   authHandlers.resolveReplacementInvitation,
 );
@@ -1588,6 +1596,14 @@ app.post(
 app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/unpublish",
   authHandlers.unpublishTeamSchedule,
+);
+app.get(
+  "/api/replacement-invitation-response",
+  authHandlers.getReplacementInvitationResponseContext,
+);
+app.post(
+  "/api/replacement-invitation-response",
+  authHandlers.respondToReplacementInvitationByToken,
 );
 app.get(
   "/api/team-schedule-response",

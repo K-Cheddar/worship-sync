@@ -16,6 +16,7 @@ import {
   renderInviteEmail,
   renderIntakeSubmissionsDigestEmail,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
   renderScheduleResponsesDigestEmail,
   renderServicePlanShareEmail,
   renderPairingSetupCodeEmail,
@@ -86,6 +87,7 @@ import {
   scheduleDigestSubject,
 } from "./server/scheduleDigestEntries.js";
 import { readAssignmentCellHolderId } from "./server/scheduleResponses.js";
+import { acceptLateReplacementInvitationEmailReceipt } from "./server/scheduleAssignmentEmailDelivery.js";
 import { isValidPortableTimeZone } from "./server/dataTransfer/time.js";
 import {
   getChurchBrandingPath,
@@ -2776,6 +2778,29 @@ const addWebhookDeliveryEvent = async (deliveryId, event) => {
   }
   logAuthEvent("log", event.type || "security_event", payload);
   return payload;
+};
+
+const acceptReplacementEmailProviderReceipt = async ({ tags, providerMessageId }) => {
+  const churchId = String(tags?.churchId || "").trim();
+  const intentId = String(tags?.intentId || "").trim();
+  if (!churchId || !intentId || !providerMessageId) return false;
+  const db = requireFirestore();
+  if (!db) return false;
+  const ref = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
+  const snapshot = await ref.get();
+  if (!snapshot.exists) return false;
+  const intent = snapshot.data();
+  if (intent.churchId !== churchId || intent.intentType !== "replacement_request" || intent.channel !== "email") return false;
+
+  const coverageRows = (intent.assignmentCoverage || []).map((coverage) => ({
+    ...coverage,
+    ref: db.collection(COLLECTIONS.notificationDeliveries).doc(coverage.id),
+    event: "schedule.replacement_invited",
+  }));
+  return acceptLateReplacementInvitationEmailReceipt({
+    db, ref, coverageRows, recipientId: intent.memberId, providerMessageId, timestamp: nowIso,
+    collections: COLLECTIONS, hashValue,
+  });
 };
 
 const getUserByUid = async (uid, read = getDoc) => {
@@ -7357,6 +7382,7 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   renderAvailabilitySummaryEmail,
   renderDraftReadyNotificationEmail,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
   renderScheduleResponsesDigestEmail,
   renderServicePlanShareEmail,
   // Takes the member record rather than an address, so the public endpoint that
@@ -7572,7 +7598,16 @@ export const authHandlers = {
       const recipient = Array.isArray(event.data?.to)
         ? event.data.to[0] || ""
         : "";
-      const tags = event.data?.tags || {};
+      const rawTags = event.data?.tags || {};
+      const tags = Array.isArray(rawTags)
+        ? Object.fromEntries(rawTags.filter((tag) => tag?.name).map((tag) => [tag.name, tag.value]))
+        : rawTags;
+      if (["email.sent", "email.delivered"].includes(event.type)) {
+        await acceptReplacementEmailProviderReceipt({
+          tags,
+          providerMessageId: String(event.data?.email_id || "").trim(),
+        });
+      }
 
       const recordedEvent = await addWebhookDeliveryEvent(deliveryId, {
         type: "email_webhook_received",

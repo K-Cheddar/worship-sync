@@ -144,6 +144,16 @@ export const createSmsDeliveryReconciler = ({
         status: neverStarted ? "preview" : "failed", outcome,
         ...(!neverStarted ? { approvalSnapshot: null } : {}),
       } : { status: "unknown", outcome: "unknown" };
+      if (intent.intentType === "replacement_request") {
+        const resolvedReplacementStates = new Set(["accepted", "declined", "expired", "canceled", "obsolete"]);
+        if (confirmed && !resolvedReplacementStates.has(intent.replacementState)) {
+          patch.replacementState = "awaiting_response";
+          patch.replacementStateReason = "sms_provider_accepted";
+        } else if (!confirmed && outcome === "unknown" && !resolvedReplacementStates.has(intent.replacementState)) {
+          patch.replacementState = "delivery_review_required";
+          patch.replacementStateReason = "sms_provider_outcome_uncertain";
+        }
+      }
       if (Object.entries(patch).some(([key, value]) => intent[key] !== value)) {
         nextIntent = { ...intent, ...patch, updatedAt: now };
         await write(COLLECTIONS.notificationIntents, relatedId, { ...patch, updatedAt: now });

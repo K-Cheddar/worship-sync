@@ -1609,11 +1609,35 @@ export const prepareReplacementNotificationIntent = async (
     occurrenceId: string;
     cellKey: string;
     memberId: string;
+    channel?: "sms" | "email";
   },
 ) =>
   apiFetch<{ success: boolean; intent: NotificationIntent }>(
     `api/churches/${churchId}/notification-intents/replacement-invitation`,
     { method: "POST", body: JSON.stringify(body) },
+  );
+
+export type ReplacementInvitationEmailPreview = {
+  intentId: string;
+  channel: "email";
+  recipientEmail: string;
+  subject: string;
+  text: string;
+  html: string;
+  previewVersion: string;
+  expiresAt: string;
+};
+
+export const getReplacementInvitationEmailPreview = async (churchId: string, intentId: string) =>
+  apiFetch<{ success: boolean; preview: ReplacementInvitationEmailPreview }>(
+    `api/churches/${churchId}/notification-intents/${encodeURIComponent(intentId)}/replacement-email-preview`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+
+export const sendReplacementInvitationEmail = async (churchId: string, intentId: string, previewVersion: string) =>
+  apiFetch<{ success: boolean; alreadySent?: boolean; intentId: string; deliveryStatus?: string; replacementState?: string; expiresAt?: string }>(
+    `api/churches/${churchId}/notification-intents/${encodeURIComponent(intentId)}/replacement-email`,
+    { method: "POST", body: JSON.stringify({ previewVersion }) },
   );
 
 export const resolveReplacementNotificationIntent = async (
@@ -2161,6 +2185,31 @@ export const getAssignmentResponseContext = async (token: string) =>
     firstName: string;
     assignments: AssignmentResponseSlot[];
   }>(`api/team-schedule-response?${new URLSearchParams({ token }).toString()}`);
+
+export type ReplacementInvitationResponseContext = {
+  success: boolean;
+  state: "preparation" | "not_sent" | "awaiting_response" | "accepted" | "declined" | "expired" | "canceled" | "obsolete" | "delivery_review_required";
+  response: "accepted" | "declined" | "";
+  expiresAt: string;
+  churchName: string;
+  teamName: string;
+  serviceName: string;
+  startsAt: string;
+  positionName: string;
+  serviceTimeZone: string;
+  firstName: string;
+};
+
+export const getReplacementInvitationResponseContext = async (token: string) =>
+  apiFetch<ReplacementInvitationResponseContext>(
+    `api/replacement-invitation-response?${new URLSearchParams({ token }).toString()}`,
+  );
+
+export const respondToReplacementInvitationByToken = async (body: { token: string; response: "accepted" | "declined" }) =>
+  apiFetch<{ success: boolean; state: string; response: "accepted" | "declined" }>(
+    "api/replacement-invitation-response",
+    { method: "POST", body: JSON.stringify(body) },
+  );
 
 /**
  * Answer from an emailed link. Omit `occurrenceId`/`cellKey` to answer every

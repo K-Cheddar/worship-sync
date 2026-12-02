@@ -52,7 +52,7 @@ describe("ScheduleMessagesPanel", () => {
       { memberId: "candidate", churchId: "church-1", firstName: "Rae", lastName: "Rivera", positionIds: ["camera"], blockoutDates: [] },
       { memberId: "unrelated", churchId: "church-1", firstName: "Other", lastName: "Team", positionIds: [], blockoutDates: [] },
     ]} publishedScheduleNotification={null} duplicateFirstNames={new Set()} counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} replacementVacancies={[vacancy]} onPrepareReplacement={onPrepare} />);
-    await user.click(screen.getByText("Invite a replacement by text message"));
+    await user.click(screen.getByText("Invite a replacement"));
     expect(screen.getByRole("button", { name: "Review replacement text message" })).toBeDisabled();
     await user.click(screen.getByRole("combobox", { name: /Vacant or declined assignment/ }));
     await user.click(screen.getByRole("option", { name: "Sunday · Camera" }));
@@ -60,7 +60,7 @@ describe("ScheduleMessagesPanel", () => {
     expect(screen.queryByRole("option", { name: "Other Team" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("option", { name: "Rae" }));
     await user.click(screen.getByRole("button", { name: "Review replacement text message" }));
-    expect(onPrepare).toHaveBeenCalledWith(vacancy, "candidate");
+    expect(onPrepare).toHaveBeenCalledWith(vacancy, "candidate", "sms");
     expect(onPrepare).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("button", { name: "Review replacement text message" })).toBeDisabled();
     await act(async () => { rejectPreparation(new Error("Teams edit access required")); });
@@ -78,7 +78,7 @@ describe("ScheduleMessagesPanel", () => {
       duplicateFirstNames: new Set<string>(), onPrepare,
     };
     const view = render(<ScheduleReplacementInvitationForm key="church-1:schedule-1" {...props} />);
-    await user.click(screen.getByText("Invite a replacement by text message"));
+    await user.click(screen.getByText("Invite a replacement"));
     await user.click(screen.getByRole("combobox", { name: /Vacant or declined assignment/ }));
     await user.click(screen.getByRole("option", { name: "Sunday · Camera" }));
     await user.click(screen.getByRole("combobox", { name: /Replacement volunteer/ }));
@@ -86,9 +86,29 @@ describe("ScheduleMessagesPanel", () => {
     await user.click(screen.getByRole("button", { name: "Review replacement text message" }));
     view.rerender(<ScheduleReplacementInvitationForm key="church-2:schedule-1" {...props} />);
     await act(async () => { rejectPreparation(new Error("Old church permission denied")); });
-    await user.click(screen.getByText("Invite a replacement by text message"));
+    await user.click(screen.getByText("Invite a replacement"));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Review replacement text message" })).toBeDisabled();
+  });
+
+  it("lets the leader prepare an email invitation with an accountless response link", async () => {
+    const user = userEvent.setup();
+    const onPrepare = jest.fn(async () => undefined);
+    const vacancy = { occurrenceId: "occ-1", cellKey: "camera::0", label: "Sunday · Camera", memberIds: ["candidate"] };
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} intents={[]} members={[
+      { memberId: "candidate", churchId: "church-1", firstName: "Rae", lastName: "Rivera", positionIds: ["camera"], blockoutDates: [] },
+    ]} publishedScheduleNotification={null} duplicateFirstNames={new Set()} counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} replacementVacancies={[vacancy]} onPrepareReplacement={onPrepare} />);
+
+    await user.click(screen.getByText("Invite a replacement"));
+    await user.click(screen.getByRole("combobox", { name: /Vacant or declined assignment/ }));
+    await user.click(screen.getByRole("option", { name: "Sunday · Camera" }));
+    await user.click(screen.getByRole("combobox", { name: /Replacement volunteer/ }));
+    await user.click(screen.getByRole("option", { name: "Rae" }));
+    await user.click(screen.getByRole("combobox", { name: /Send invitation by/ }));
+    await user.click(screen.getByRole("option", { name: "Email with response link" }));
+    await user.click(screen.getByRole("button", { name: "Review replacement email" }));
+
+    expect(onPrepare).toHaveBeenCalledWith(vacancy, "candidate", "email");
   });
 
   it("shows status detail and keeps individual review actions available", async () => {

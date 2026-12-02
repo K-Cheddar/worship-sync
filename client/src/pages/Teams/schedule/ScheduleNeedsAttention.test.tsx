@@ -72,7 +72,6 @@ describe("ScheduleNeedsAttention", () => {
         duplicateFirstNames={new Set()}
         serviceTimeZone="America/New_York"
         invitationStatusLoaded
-        invitationHistoryHasMore={false}
         onReviewCandidates={onReviewCandidates}
         onAssignCandidate={onAssignCandidate}
         onPrepareInvitation={onPrepareInvitation}
@@ -125,7 +124,6 @@ describe("ScheduleNeedsAttention", () => {
         duplicateFirstNames={new Set()}
         serviceTimeZone="UTC"
         invitationStatusLoaded
-        invitationHistoryHasMore={false}
         onReviewCandidates={jest.fn()}
         onAssignCandidate={jest.fn()}
         onPrepareInvitation={jest.fn()}
@@ -143,7 +141,6 @@ describe("ScheduleNeedsAttention", () => {
         duplicateFirstNames={new Set()}
         serviceTimeZone="UTC"
         invitationStatusLoaded
-        invitationHistoryHasMore={false}
         onReviewCandidates={jest.fn()}
         onAssignCandidate={jest.fn()}
         onPrepareInvitation={jest.fn()}
@@ -152,7 +149,7 @@ describe("ScheduleNeedsAttention", () => {
     expect(screen.getByText("No eligible replacement candidates are available for this service.", { exact: false })).toBeInTheDocument();
   });
 
-  it("does not report an older missing invitation as absent when more history is available", async () => {
+  it("uses the active invitation returned by the server rather than blocking on older history", async () => {
     const user = userEvent.setup();
     render(
       <ScheduleNeedsAttention
@@ -162,15 +159,14 @@ describe("ScheduleNeedsAttention", () => {
         duplicateFirstNames={new Set()}
         serviceTimeZone="UTC"
         invitationStatusLoaded
-        invitationHistoryHasMore
         onReviewCandidates={jest.fn()}
         onAssignCandidate={jest.fn()}
         onPrepareInvitation={jest.fn()}
       />,
     );
 
-    expect(screen.getByText(/older invitation history is still available/i)).toBeInTheDocument();
+    expect(screen.getByText(/no replacement invitation prepared/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Review candidates" }));
-    expect(screen.getByRole("button", { name: "Prepare invitation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Prepare invitation" })).toBeEnabled();
   });
 });

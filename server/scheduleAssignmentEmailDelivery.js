@@ -1,4 +1,6 @@
 import { deliveryKey } from "./notificationLedger.js";
+import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
+import { replacementVacancyClaimId, replacementVacancyGeneration } from "./replacementInvitationIdentity.js";
 
 export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots,
   purpose = "schedule_assignment_email_notification", hashValue }) => {
@@ -161,7 +163,7 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
         ? [previouslyAcceptedMember] : null);
     transaction.set(row.ref, { churchId: intent.churchId, deliveryKey: row.deliveryKey,
       recipient: row.deliveryRecipient || intent.recipientEmail, recipientId,
-      event: row.event || intent.coverageEvent || "schedule.assigned", subject: intent.scheduleId,
+      event: row.event || intent.coverageEvent || "schedule.assigned", subject: intent.scheduleId || intent.sourceId || "",
       occurrence: `${row.coverageOccurrenceId || row.occurrenceId}#${row.cellKey}`, status: "sending", claimToken,
       intentId: ref.id, sendLeaseExpiresAt: leaseExpiresAt, updatedAt: timestamp(),
       ...(acceptedMembers ? { acceptedMembers } : {}),
@@ -177,7 +179,7 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
 
 /** Record provider evidence and all covered assignment identities in one transaction. */
 export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, recipientId, claimToken,
-  providerMessageId, timestamp, buildConfirmationFollowUpWork = null }) => db.runTransaction(async (transaction) => {
+  providerMessageId, timestamp, buildConfirmationFollowUpWork = null, resolveIntentPatch = null }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref), ...coverageRows.map((row) => transaction.get(row.ref)),
   ]);
@@ -191,8 +193,12 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
     ? await buildConfirmationFollowUpWork({ transaction, db, intent, coverageRows, recipientId, acceptedAt, providerMessageId })
     : null;
   const existingFollowUp = followUpWork?.ref ? await transaction.get(followUpWork.ref) : null;
+  const intentPatch = typeof resolveIntentPatch === "function"
+    ? resolveIntentPatch({ intent, acceptedAt, providerMessageId }) || {}
+    : {};
   transaction.set(ref, { status: "sent", providerMessageId, providerAcceptedAt: acceptedAt, sentAt: acceptedAt,
-    failureClassification: null, reviewReason: null, claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt },
+    failureClassification: null, reviewReason: null, claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt,
+    ...intentPatch },
   { merge: true });
   for (let index = 0; index < coverageRows.length; index += 1) {
     const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : {};
@@ -209,8 +215,86 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
   return true;
 });
 
+/** Adopt an authenticated provider receipt that arrived after a send was marked uncertain. */
+export const acceptLateScheduleAssignmentEmailReceipt = async ({ db, ref, coverageRows, recipientId,
+  providerMessageId, timestamp, resolveIntentPatch = null }) => db.runTransaction(async (transaction) => {
+  const [intentSnapshot, ...coverageSnapshots] = await Promise.all([
+    transaction.get(ref), ...coverageRows.map((row) => transaction.get(row.ref)),
+  ]);
+  if (!intentSnapshot.exists || !providerMessageId) return false;
+  const intent = intentSnapshot.data();
+  if (intent.status === "sent") return intent.providerMessageId === providerMessageId;
+  if (!["sending", "unknown", "review_required"].includes(intent.status) || !intent.providerDispatchClaimedAt) return false;
+  if (intent.providerMessageId && intent.providerMessageId !== providerMessageId) return false;
+
+  const acceptedAt = timestamp();
+  const intentPatch = typeof resolveIntentPatch === "function"
+    ? await resolveIntentPatch({ transaction, db, intent, acceptedAt, providerMessageId }) || {}
+    : {};
+  transaction.set(ref, { status: "sent", providerMessageId, providerAcceptedAt: acceptedAt, sentAt: acceptedAt,
+    failureClassification: null, reviewReason: null, claimToken: null, sendLeaseExpiresAt: null,
+    updatedAt: acceptedAt, ...intentPatch }, { merge: true });
+  for (let index = 0; index < coverageRows.length; index += 1) {
+    const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
+    if (current?.intentId !== ref.id) continue;
+    const acceptedMembers = [...new Set([...(current.acceptedMembers || []),
+      ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])];
+    transaction.set(coverageRows[index].ref, { status: "sent", acceptedMembers, recipientId,
+      event: coverageRows[index].event || current.event || "schedule.assigned", providerMessageId,
+      providerAcceptedAt: acceptedAt, claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt }, { merge: true });
+  }
+  return true;
+});
+
+/** Adopt a late invitation receipt while keeping its current vacancy generation authoritative. */
+export const acceptLateReplacementInvitationEmailReceipt = ({ db, ref, coverageRows, recipientId,
+  providerMessageId, timestamp, collections, hashValue }) => acceptLateScheduleAssignmentEmailReceipt({
+  db, ref, coverageRows, recipientId, providerMessageId, timestamp,
+  resolveIntentPatch: async ({ transaction, intent, acceptedAt }) => {
+    const terminalStates = ["accepted", "declined", "expired", "canceled", "obsolete"];
+    if (terminalStates.includes(intent.replacementState)) return {};
+    const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
+      churchId: intent.churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId,
+      cellKey: intent.cellKey, hashValue,
+    });
+    const claimRef = db.collection(collections.notificationBatches).doc(claimId);
+    const scheduleRef = db.collection(collections.teamSchedules).doc(intent.sourceId);
+    const [latestIntentSnapshot, claimSnapshot, scheduleSnapshot] = await Promise.all([
+      transaction.get(ref), transaction.get(claimRef), transaction.get(scheduleRef),
+    ]);
+    const latestIntent = latestIntentSnapshot.exists ? latestIntentSnapshot.data() : null;
+    const claim = claimSnapshot.exists ? claimSnapshot.data() : null;
+    const schedule = scheduleSnapshot.exists ? scheduleSnapshot.data() : null;
+    if (!latestIntent || latestIntent.intentType !== "replacement_request" || latestIntent.churchId !== intent.churchId) return {};
+    if (terminalStates.includes(latestIntent.replacementState)) return {};
+    const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === latestIntent.occurrenceId);
+    const holderId = readAssignmentCellHolderId(schedule?.assignments?.[latestIntent.occurrenceId]?.[latestIntent.cellKey]);
+    const response = readAssignmentResponse(schedule?.responses?.[latestIntent.occurrenceId]?.[latestIntent.cellKey], holderId);
+    const generation = replacementVacancyGeneration({ schedule, occurrenceId: latestIntent.occurrenceId,
+      cellKey: latestIntent.cellKey, hashValue });
+    const expiresAt = Date.parse(latestIntent.expiresAt || "");
+    const serviceStartsAt = Date.parse(occurrence?.startsAt || "");
+    const acceptedAtMs = Date.parse(acceptedAt);
+    const expired = (Number.isFinite(expiresAt) && expiresAt <= acceptedAtMs) ||
+      (Number.isFinite(serviceStartsAt) && serviceStartsAt <= acceptedAtMs);
+    const current = Boolean(schedule && schedule.churchId === intent.churchId && !schedule.archivedAt && schedule.published !== false &&
+      occurrence && holderId === latestIntent.originalMemberId && response.response === "declined" &&
+      generation === latestIntent.vacancyGeneration && claim?.intentId === ref.id && claim.memberId === latestIntent.memberId &&
+      claim.status !== "released" && !claim.releasedAt);
+    if (current && !expired) {
+      return { replacementState: "awaiting_response", replacementStateReason: "email_provider_receipt" };
+    }
+    if (claim?.intentId === ref.id) transaction.set(claimRef, { status: "released", releasedAt: acceptedAt }, { merge: true });
+    return {
+      replacementState: expired ? "expired" : "obsolete",
+      replacementStateReason: expired ? "provider_receipt_after_expiry" : "provider_receipt_after_vacancy_change",
+      replacementResolvedAt: acceptedAt,
+    };
+  },
+});
+
 export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverageRows, actionRef = null, actionClaimToken = null,
-  claimToken, allowManualFence = false, validateDispatch = null, now = () => new Date() }) => db.runTransaction(async (transaction) => {
+  claimToken, allowManualFence = false, validateDispatch = null, dispatchAuthorizationPatch = {}, now = () => new Date() }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
     ...coverageRows.map((row) => transaction.get(row.ref)),
@@ -238,7 +322,7 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
   if (typeof validateDispatch === "function" && !await validateDispatch({ transaction, intent })) return false;
   const timestamp = dispatchClaimedAt.toISOString();
   transaction.set(ref, { providerDispatchClaimToken: claimToken,
-    providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });
+    providerDispatchClaimedAt: timestamp, updatedAt: timestamp, ...dispatchAuthorizationPatch }, { merge: true });
   for (const row of coverageRows) {
     transaction.set(row.ref, { providerDispatchClaimToken: claimToken,
       providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });
@@ -250,7 +334,7 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
 export const finishScheduleAssignmentEmail = async ({ db, ref, coverageRows, claimToken, actionRef = null,
   actionClaimToken = null, now = () => new Date(), status,
   failureClassification, reviewReason = null, nextAttemptAt = null, safeToRetryUntil = null,
-  providerMessageId = null, lastError = null, clearProviderDispatchClaim = false, timestamp }) =>
+  providerMessageId = null, lastError = null, clearProviderDispatchClaim = false, timestamp, resolveIntentPatch = null }) =>
   db.runTransaction(async (transaction) => {
     const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
       transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
@@ -258,12 +342,16 @@ export const finishScheduleAssignmentEmail = async ({ db, ref, coverageRows, cla
     ]);
     if (actionRef && !ownsAction(actionSnapshot, actionClaimToken, now)) return false;
     if (!intentSnapshot.exists || intentSnapshot.data().claimToken !== claimToken || intentSnapshot.data().status !== "sending") return false;
+    const currentIntent = intentSnapshot.data();
     const updatedAt = timestamp();
+    const intentPatch = typeof resolveIntentPatch === "function"
+      ? resolveIntentPatch({ intent: currentIntent, status, failureClassification, updatedAt }) || {}
+      : {};
     transaction.set(ref, { status, failureClassification, reviewReason, nextAttemptAt, safeToRetryUntil,
       ...(providerMessageId ? { providerMessageId } : {}),
       ...(clearProviderDispatchClaim ? { providerDispatchClaimToken: null, providerDispatchClaimedAt: null } : {}),
       lastError, ...(status !== "unknown" ? { claimToken: null, sendLeaseExpiresAt: null } : {}),
-      updatedAt }, { merge: true });
+      updatedAt, ...intentPatch }, { merge: true });
     for (let index = 0; index < coverageRows.length; index += 1) {
       const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
       if (current?.claimToken !== claimToken) continue;

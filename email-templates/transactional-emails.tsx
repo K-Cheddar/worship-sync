@@ -609,6 +609,65 @@ export function ScheduleAssignmentEmail({
   );
 }
 
+type ReplacementInvitationEmailProps = {
+  churchName: string;
+  teamName: string;
+  memberFirstName: string;
+  serviceName: string;
+  when: string;
+  positionName: string;
+  acceptUrl: string;
+  declineUrl: string;
+};
+
+/** A leader-approved invitation that does not add the recipient to the schedule. */
+export function ReplacementInvitationEmail({
+  churchName,
+  teamName,
+  memberFirstName,
+  serviceName,
+  when,
+  positionName,
+  acceptUrl,
+  declineUrl,
+}: ReplacementInvitationEmailProps) {
+  const churchDisplay = churchName.trim() || "your church";
+  const greeting = memberFirstName.trim() ? `Hi ${memberFirstName.trim()},` : "Hi,";
+  return (
+    <WorshipSyncEmailLayout
+      previewText={`A replacement invitation for ${serviceName} at ${churchDisplay}`}
+      title="Invitation to serve"
+    >
+      <Text style={bodyText}>{greeting}</Text>
+      <Text style={bodyText}>
+        {churchDisplay} is inviting you to serve with {teamName.trim() || "a team"}.
+        This is an invitation, not an assignment. Your schedule will change only
+        if you accept and the invitation is still available.
+      </Text>
+      <Section style={{ margin: "0 0 20px" }}>
+        <Text style={{ ...bodyText, color: worshipSyncEmailBrand.textPrimary, margin: "0 0 4px", fontWeight: 600 }}>
+          {serviceName}
+        </Text>
+        <Text style={{ ...digestListItemStyle, margin: "0 0 2px" }}>{when}</Text>
+        <Text style={{ ...digestListItemStyle, margin: 0 }}>
+          {[teamName, positionName].filter(Boolean).join(" · ")}
+        </Text>
+      </Section>
+      <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
+        <Button href={acceptUrl} style={ctaButtonStyle}>Accept invitation</Button>
+        <Button href={declineUrl} style={{ ...ctaButtonStyle, ...declineButtonStyle }}>
+          Decline
+        </Button>
+      </Section>
+      <Text style={finePrint}>
+        Opening either link will not change your schedule. Review the invitation
+        and confirm your response on the next page. It expires 48 hours after it
+        is sent or when the service starts, whichever comes first.
+      </Text>
+    </WorshipSyncEmailLayout>
+  );
+}
+
 type ScheduleResponsesDigestEmailProps = {
   churchName: string;
   scheduleName: string;

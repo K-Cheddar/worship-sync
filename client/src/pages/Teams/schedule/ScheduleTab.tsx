@@ -115,8 +115,10 @@ import {
   addTeamSchedulePositionSlot,
   removeTeamSchedulePositionSlot,
   getNotificationIntentPreview,
+  getReplacementInvitationEmailPreview,
   resolveReplacementNotificationIntent,
   prepareReplacementNotificationIntent,
+  sendReplacementInvitationEmail,
   sendNotificationIntent,
 } from "../../../api/auth";
 import { useMediaQuery } from "../../../hooks/useMediaQuery";
@@ -168,6 +170,7 @@ import {
   type TeamScheduleShadowKind,
   type NotificationIntent,
 } from "../../../api/authTypes";
+import type { ReplacementInvitationEmailPreview } from "../../../api/auth";
 import type { ServiceEquipment, ServicePlanMicrophone } from "../../../types/servicePlan";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { useToast } from "../../../context/toastContext";
@@ -1620,7 +1623,6 @@ const ScheduleTab = ({
     intents: scheduleNotificationIntents,
     publishedScheduleNotification,
     replacementInvitationsLoaded,
-    replacementInvitationsHaveMore,
     nextCursor: scheduleNotificationNextCursor,
     loading: loadingScheduleNotifications,
     refresh: refreshScheduleNotificationHistory,
@@ -1641,6 +1643,12 @@ const ScheduleTab = ({
     segmentCount: number;
     approvalVersion: string;
   } | null>(null);
+  const [replacementEmailPreview, setReplacementEmailPreview] = useState<{
+    intent: NotificationIntent;
+    preview: ReplacementInvitationEmailPreview;
+    workspaceIdentity: string;
+  } | null>(null);
+  const [sendingReplacementEmail, setSendingReplacementEmail] = useState(false);
   const [sendingScheduleSms, setSendingScheduleSms] = useState(false);
   const scheduleSmsSendLockRef = useRef(false);
   const [replacementIntentToClose, setReplacementIntentToClose] = useState<NotificationIntent | null>(null);
@@ -1737,6 +1745,63 @@ const ScheduleTab = ({
       } catch { /* Keep the last known queue visible. */ }
     } finally {
       if (!awaitingConfirmation) setSendingNotificationIntentId("");
+    }
+  };
+
+  const reviewReplacementEmail = async (intent: NotificationIntent) => {
+    if (!canEdit || sendingNotificationIntentId || intent.churchId !== churchId || intent.channel !== "email") return;
+    setSendingNotificationIntentId(intent.intentId);
+    try {
+      const result = await getReplacementInvitationEmailPreview(churchId, intent.intentId);
+      if (latestScheduleRef.current?.scheduleId !== intent.sourceId || latestScheduleRef.current?.churchId !== churchId) return;
+      setReplacementEmailPreview({
+        intent,
+        preview: result.preview,
+        workspaceIdentity: scheduleWorkspaceActionIdentityRef.current,
+      });
+    } catch (error) {
+      showApiErrorToast(showToast, error, "Could not prepare this invitation email.");
+      try { await refreshScheduleNotificationHistory(intent.sourceId); } catch { /* Keep the last known history visible. */ }
+    } finally {
+      setSendingNotificationIntentId("");
+    }
+  };
+
+  const confirmReplacementEmail = async () => {
+    const current = replacementEmailPreview;
+    if (!current || sendingReplacementEmail || current.intent.churchId !== churchId) return;
+    if (!isCurrentScheduleAction({ churchId, scheduleId: current.intent.sourceId }, current.workspaceIdentity)) {
+      showToast("The active schedule changed while the invitation was open. Review it from the selected schedule before sending.", "error");
+      return;
+    }
+    setSendingReplacementEmail(true);
+    setSendingNotificationIntentId(current.intent.intentId);
+    try {
+      const schedule = latestScheduleRef.current?.scheduleId === current.intent.sourceId && latestScheduleRef.current.churchId === churchId
+        ? latestScheduleRef.current
+        : schedulesByOwnerRef.current.get(virtualSchedulePreviewKey(churchId, current.intent.sourceId));
+      if (!schedule || !(await flushPendingScheduleSaves(schedule, "send"))) return;
+      if (!isCurrentScheduleAction(schedule, current.workspaceIdentity)) {
+        showToast("The schedule changed while assignments were saving. Review the invitation again before sending.", "error");
+        return;
+      }
+      const result = await sendReplacementInvitationEmail(churchId, current.intent.intentId, current.preview.previewVersion);
+      await refreshScheduleNotificationHistory(current.intent.sourceId);
+      setReplacementEmailPreview(null);
+      showToast(
+        result.deliveryStatus === "sent" || result.alreadySent
+          ? "The invitation email was accepted by the provider. The volunteer can respond from its link."
+          : result.replacementState === "delivery_review_required"
+            ? "The provider outcome needs review before another invitation email can be sent."
+            : "The invitation email was not sent. Review delivery history before trying again.",
+        result.deliveryStatus === "sent" || result.alreadySent ? "success" : "neutral",
+      );
+    } catch (error) {
+      showApiErrorToast(showToast, error, "Could not send this invitation email.");
+      try { await refreshScheduleNotificationHistory(current.intent.sourceId); } catch { /* Keep the last known history visible. */ }
+    } finally {
+      setSendingReplacementEmail(false);
+      setSendingNotificationIntentId("");
     }
   };
 
@@ -7433,7 +7498,6 @@ const ScheduleTab = ({
                   duplicateFirstNames={duplicateScheduleFirstNames}
                   serviceTimeZone={serviceTimeZone}
                   invitationStatusLoaded={replacementInvitationsLoaded}
-                  invitationHistoryHasMore={replacementInvitationsHaveMore}
                   onReviewCandidates={reviewReplacementCandidates}
                   onAssignCandidate={(item, memberId, anchor) => assignReplacementCandidate(item, memberId, anchor)}
                   onPrepareInvitation={prepareReplacementInvitationFromRecommendation}
@@ -8015,6 +8079,7 @@ const ScheduleTab = ({
                   }}
                   onSend={(intent) => void handleSendScheduleIntent(intent)}
                   onCloseInvitation={(intent) => void handleResolveReplacementIntent(intent)}
+                  onReviewReplacementEmail={(intent) => void reviewReplacementEmail(intent)}
                   onLoadOlder={() => void loadOlderScheduleNotifications()}
                   replacementVacancies={!scheduleMessagesOpen || selectedSchedule.scheduleId.startsWith("virtual:") ? [] : scheduleOccurrences.flatMap((occurrence) => scheduleColumns.flatMap((column) => {
                     if (!isOccurrenceStaffingSlot(column, requirementsByOccurrence.get(occurrence.occurrenceId), selectedSchedule.additionalPositionSlots?.[occurrence.occurrenceId])) return [];
@@ -8033,13 +8098,14 @@ const ScheduleTab = ({
                         memberId: replacementInvitationPrefill.memberId,
                       }
                     : undefined}
-                  onPrepareReplacement={async (vacancy, memberId) => {
+                  onPrepareReplacement={async (vacancy, memberId, channel) => {
                     const scheduleId = selectedSchedule.scheduleId;
-                    const result = await prepareReplacementNotificationIntent(churchId, { scheduleId, occurrenceId: vacancy.occurrenceId, cellKey: vacancy.cellKey, memberId });
+                    const result = await prepareReplacementNotificationIntent(churchId, { scheduleId, occurrenceId: vacancy.occurrenceId, cellKey: vacancy.cellKey, memberId, channel });
                     if (latestScheduleRef.current?.scheduleId !== scheduleId || latestScheduleRef.current?.churchId !== churchId) return;
                     setReplacementInvitationPrefill(null);
                     addScheduleNotificationIntents([result.intent]);
-                    await handleSendScheduleIntent(result.intent);
+                    if (channel === "email") await reviewReplacementEmail(result.intent);
+                    else await handleSendScheduleIntent(result.intent);
                   }}
                 />
               ) : null}
@@ -8097,6 +8163,40 @@ const ScheduleTab = ({
                 onCancel={cancelScheduleSms}
                 onSend={() => void confirmScheduleSms()}
               /> : null}
+              <Modal
+                isOpen={Boolean(replacementEmailPreview)}
+                onClose={() => {
+                  if (sendingReplacementEmail) return;
+                  setReplacementEmailPreview(null);
+                  setSendingNotificationIntentId("");
+                }}
+                title="Review replacement invitation email"
+                description="Review the personalized invitation before sending it."
+                size="lg"
+                busy={sendingReplacementEmail}
+              >
+                {replacementEmailPreview ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1 text-sm text-gray-200">
+                      <p><span className="font-medium">To:</span> {replacementEmailPreview.preview.recipientEmail}</p>
+                      <p><span className="font-medium">Subject:</span> {replacementEmailPreview.preview.subject}</p>
+                      <p className="text-xs text-gray-400">The invitation expires 48 hours after sending or when the service starts, whichever comes first.</p>
+                    </div>
+                    <pre aria-label="Invitation email preview" className="max-h-[45vh] overflow-auto whitespace-pre-wrap break-words rounded border border-gray-700 bg-gray-950 p-3 text-xs text-gray-200">
+                      {replacementEmailPreview.preview.text}
+                    </pre>
+                    <div className="flex justify-end gap-2">
+                      <Button variant="secondary" disabled={sendingReplacementEmail} onClick={() => {
+                        setReplacementEmailPreview(null);
+                        setSendingNotificationIntentId("");
+                      }}>Cancel</Button>
+                      <Button variant="cta" disabled={sendingReplacementEmail} isLoading={sendingReplacementEmail} onClick={() => void confirmReplacementEmail()}>
+                        Send invitation email
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </Modal>
               <Modal
                 isOpen={Boolean(publishAndCopyLink)}
                 onClose={() => setPublishAndCopyLink(null)}

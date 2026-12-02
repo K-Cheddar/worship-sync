@@ -11,10 +11,27 @@ export type ScheduleDeclinedSlot = {
   replacementInvitation: NotificationIntent | null;
 };
 
-export const replacementInvitationStatusLabel = (intent: NotificationIntent | null) => {
+const terminalInvitationStates = new Set(["accepted", "declined", "expired", "canceled", "obsolete"]);
+
+export const isReplacementInvitationResolved = (intent: NotificationIntent | null) =>
+  Boolean(intent && (intent.replacementResolvedAt || terminalInvitationStates.has(intent.replacementState || "")));
+
+export const replacementInvitationStatusLabel = (intent: NotificationIntent | null, timeZone = "UTC") => {
   if (!intent) return "Declined; no replacement invitation prepared";
-  if (intent.replacementResolvedAt) return "Invitation closed; the decline still needs attention";
-  if (intent.status === "sent") return "Invitation sent; awaiting a response";
+  if (intent.replacementState === "accepted") return "Volunteer accepted; assignment updated";
+  if (intent.replacementState === "declined") return "Volunteer declined; invite another candidate";
+  if (intent.replacementState === "expired") return "Invitation expired; invite another candidate";
+  if (intent.replacementState === "canceled") return "Invitation canceled; invite another candidate";
+  if (intent.replacementState === "obsolete" || intent.replacementResolvedAt) return "Vacancy changed; invite another candidate";
+  if (intent.replacementState === "delivery_review_required") return "Delivery needs review before inviting again";
+  if (intent.replacementState === "awaiting_response" && intent.replacementExpiresAt) {
+    const expiry = new Date(intent.replacementExpiresAt);
+    const when = Number.isNaN(expiry.getTime()) ? "" : expiry.toLocaleString(undefined, {
+      timeZone: timeZone || "UTC", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+    });
+    return `Awaiting volunteer response${when ? ` · expires ${when}` : ""}`;
+  }
+  if (intent.replacementState === "awaiting_response" || intent.status === "sent") return "Invitation sent; awaiting a response";
   if (intent.status === "sending") return "Invitation is sending";
   if (intent.status === "unknown" || intent.attemptOutcome === "unknown") {
     return "Invitation outcome is uncertain; review delivery history";

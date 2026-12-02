@@ -995,6 +995,13 @@ export type NotificationIntent = {
   createdAt: string;
   updatedAt: string;
   sentAt?: string;
+  replacementState?: "preparation" | "awaiting_response" | "accepted" | "declined" | "expired" | "canceled" | "obsolete" | "delivery_review_required";
+  replacementStateReason?: string;
+  replacementResponse?: "accepted" | "declined" | "";
+  replacementRespondedAt?: string;
+  replacementExpiresAt?: string;
+  vacancyGeneration?: string;
+  invitationAttempt?: number;
   previewEligible?: boolean;
   previewError?: string;
   attemptStatus?: SmsDeliveryAttemptStatus;

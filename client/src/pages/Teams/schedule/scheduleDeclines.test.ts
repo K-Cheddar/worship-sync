@@ -145,6 +145,6 @@ describe("replacement invitation status", () => {
     expect(replacementInvitationStatusLabel(replacementIntent())).toMatch(/awaiting a response/i);
     expect(replacementInvitationStatusLabel(replacementIntent({ status: "unknown" }))).toMatch(/uncertain/i);
     expect(replacementInvitationStatusLabel(replacementIntent({ status: "review_required" }))).toMatch(/needs review/i);
-    expect(replacementInvitationStatusLabel(replacementIntent({ replacementResolvedAt: "2026-12-01" }))).toMatch(/decline still needs attention/i);
+    expect(replacementInvitationStatusLabel(replacementIntent({ replacementResolvedAt: "2026-12-01" }))).toMatch(/invite another candidate/i);
   });
 });

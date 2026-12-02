@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   acceptScheduleAssignmentEmail,
+  acceptLateScheduleAssignmentEmailReceipt,
   claimScheduleAssignmentEmail,
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
@@ -127,6 +128,42 @@ test("a late provider acceptance repairs an expired uncertain intent and assignm
   assert.equal(intent.providerMessageId, "provider-123");
   assert.equal(coverage.status, "sent");
   assert.deepEqual(coverage.acceptedMembers, ["member"]);
+});
+
+test("a late authenticated email receipt resolves uncertainty without reopening a terminal invitation", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("replacement-intent");
+  const coverageRows = makeCoverage(db, "replacement-slot").map((row) => ({ ...row, event: "schedule.replacement_invited" }));
+  const write = async (replacementState) => {
+    await ref.set(makeIntent({ intentType: "replacement_request", replacementState, status: "unknown",
+      claimToken: "uncertain-claim", providerDispatchClaimedAt: timestamp(), providerDispatchClaimToken: "uncertain-claim" }));
+    await coverageRows[0].ref.set({ intentId: ref.id, status: "unknown", claimToken: "uncertain-claim", acceptedMembers: [] });
+  };
+
+  await write("delivery_review_required");
+  const adopted = await acceptLateScheduleAssignmentEmailReceipt({ db, ref, coverageRows, recipientId: "member",
+    providerMessageId: "resend-accepted-1", timestamp,
+    resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+      ? {} : { replacementState: "awaiting_response" },
+  });
+  assert.equal(adopted, true);
+  assert.equal((await ref.get()).data().status, "sent");
+  assert.equal((await ref.get()).data().replacementState, "awaiting_response");
+  assert.equal((await coverageRows[0].ref.get()).data().event, "schedule.replacement_invited");
+  assert.deepEqual((await coverageRows[0].ref.get()).data().acceptedMembers, ["member"]);
+  assert.equal(await acceptLateScheduleAssignmentEmailReceipt({ db, ref, coverageRows, recipientId: "member",
+    providerMessageId: "resend-accepted-1", timestamp }), true, "duplicate provider evidence is idempotent");
+  assert.equal(await acceptLateScheduleAssignmentEmailReceipt({ db, ref, coverageRows, recipientId: "member",
+    providerMessageId: "different-message", timestamp }), false, "a conflicting provider ID is ignored");
+
+  await write("canceled");
+  assert.equal(await acceptLateScheduleAssignmentEmailReceipt({ db, ref, coverageRows, recipientId: "member",
+    providerMessageId: "resend-accepted-late", timestamp,
+    resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+      ? {} : { replacementState: "awaiting_response" },
+  }), true);
+  assert.equal((await ref.get()).data().status, "sent", "provider acceptance remains durable evidence");
+  assert.equal((await ref.get()).data().replacementState, "canceled", "a late receipt cannot reopen a resolved invitation");
 });
 
 test("expired intent or assignment leases cannot authorize provider dispatch", async () => {

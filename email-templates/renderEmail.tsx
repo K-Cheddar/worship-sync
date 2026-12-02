@@ -11,6 +11,7 @@ import {
   InviteEmail,
   IntakeSubmissionsDigestEmail,
   ScheduleAssignmentEmail,
+  ReplacementInvitationEmail,
   ScheduleResponsesDigestEmail,
   ServicePlanShareEmail,
   PairingSetupCodeEmail,
@@ -99,6 +100,19 @@ export async function renderScheduleAssignmentEmail(props: {
   scheduleUrl: string;
 }) {
   return renderEmailHtmlAndText(<ScheduleAssignmentEmail {...props} />);
+}
+
+export async function renderReplacementInvitationEmail(props: {
+  churchName: string;
+  teamName: string;
+  memberFirstName: string;
+  serviceName: string;
+  when: string;
+  positionName: string;
+  acceptUrl: string;
+  declineUrl: string;
+}) {
+  return renderEmailHtmlAndText(<ReplacementInvitationEmail {...props} />);
 }
 
 export async function renderScheduleResponsesDigestEmail(props: {

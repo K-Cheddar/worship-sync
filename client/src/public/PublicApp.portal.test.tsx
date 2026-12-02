@@ -38,8 +38,11 @@ let assignmentResponseSlots: Array<{
   positionName: string;
   response: "pending" | "accepted" | "declined";
 }>;
+let replacementResponse: "" | "accepted" | "declined";
+let replacementResponsePosts: Array<{ token: string; response: "accepted" | "declined" }>;
 beforeEach(() => {
   clearVolunteerIngress(); accepted = false; recovered = false; assignmentResponse = "pending"; availabilityRequest = null;
+  replacementResponse = ""; replacementResponsePosts = [];
   assignmentResponseSlots = [
     { occurrenceId: "service-a", cellKey: "camera::0", serviceName: "Sunday Gathering",
       startsAt: "2099-09-06T15:00:00.000Z", positionName: "Camera", response: "pending" },
@@ -141,6 +144,18 @@ beforeEach(() => {
       });
       result = { success: true, response: body.response, applied, assignments: assignmentResponseSlots };
     }
+    if (pathString.includes("/api/replacement-invitation-response?") && options.method !== "POST") {
+      result = { success: true, state: replacementResponse || "awaiting_response", response: replacementResponse,
+        expiresAt: "2099-11-01T12:00:00.000Z", churchName: "Grace Chapel", teamName: "Media",
+        serviceName: "Sunday Gathering", startsAt: "2099-11-01T14:00:00.000Z", positionName: "Camera",
+        serviceTimeZone: "America/New_York", firstName: "Alex" };
+    }
+    if (pathString.endsWith("/api/replacement-invitation-response") && options.method === "POST") {
+      const body = JSON.parse(String(options.body || "{}")) as { token: string; response: "accepted" | "declined" };
+      replacementResponsePosts.push(body);
+      replacementResponse = body.response;
+      result = { success: true, state: body.response, response: body.response };
+    }
     return { ok, status, json: async () => result };
   });
   global.fetch = fetchMock;
@@ -224,6 +239,25 @@ it("opens the signed schedule-response route in the production public shell and 
   expect(screen.getAllByText("You said: Accepted")).toHaveLength(3);
   expect(screen.getAllByText("You said: Declined")).toHaveLength(1);
   expect(screen.queryByText(/Blair|PRIVATE-|Admin tools/i)).not.toBeInTheDocument();
+});
+
+it("opens a replacement invitation in the production public shell without responding until confirmation", async () => {
+  const user = userEvent.setup();
+  const token = "ri.replacement-invitation-v1.personal-token";
+  window.history.replaceState({}, "", `/schedule-response/${token}?choice=accepted`);
+  render(<PublicApp />);
+
+  expect(await screen.findByRole("heading", { name: "Invitation to serve" })).toBeInTheDocument();
+  expect(screen.getByText("Sunday Gathering")).toBeInTheDocument();
+  expect(screen.getByText("Camera")).toBeInTheDocument();
+  expect(screen.getByText(/This is an invitation, not an assignment/)).toBeInTheDocument();
+  expect(screen.getByText(/Confirm below to send your response/)).toBeInTheDocument();
+  expect(replacementResponsePosts).toEqual([]);
+  expect(fetchMock.mock.calls.some(([path, options]) => String(path).includes("replacement-invitation-response") && options.method === "POST")).toBe(false);
+
+  await user.click(screen.getByRole("button", { name: "Confirm acceptance" }));
+  await screen.findByText("Your acceptance is recorded and the schedule has been updated.");
+  expect(replacementResponsePosts).toEqual([{ token, response: "accepted" }]);
 });
 
 it.each([

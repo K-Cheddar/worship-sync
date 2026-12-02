@@ -5,7 +5,7 @@ import { formatOccurrenceRowLabel } from "../../../utils/teamScheduleOccurrences
 import { scheduleMemberName } from "../teamsUtils";
 import type { ReplacementCandidateRecommendation } from "./scheduleAutoFill";
 import type { ScheduleDeclinedSlot } from "./scheduleDeclines";
-import { replacementInvitationStatusLabel } from "./scheduleDeclines";
+import { isReplacementInvitationResolved, replacementInvitationStatusLabel } from "./scheduleDeclines";
 
 export type ScheduleNeedsAttentionItem = ScheduleDeclinedSlot & {
   candidates: ReplacementCandidateRecommendation[];
@@ -49,7 +49,6 @@ const ScheduleNeedsAttention = ({
   duplicateFirstNames,
   serviceTimeZone,
   invitationStatusLoaded,
-  invitationHistoryHasMore,
   onReviewCandidates,
   onAssignCandidate,
   onPrepareInvitation,
@@ -60,7 +59,6 @@ const ScheduleNeedsAttention = ({
   duplicateFirstNames: Set<string>;
   serviceTimeZone: string;
   invitationStatusLoaded: boolean;
-  invitationHistoryHasMore: boolean;
   onReviewCandidates: (item: ScheduleNeedsAttentionItem) => void;
   onAssignCandidate: (item: ScheduleNeedsAttentionItem, memberId: string, anchor: HTMLButtonElement) => void;
   onPrepareInvitation: (item: ScheduleNeedsAttentionItem, memberId: string) => void;
@@ -100,10 +98,8 @@ const ScheduleNeedsAttention = ({
                   <p className="text-xs text-amber-100">
                     Declined assignment needs replacement · {invitationStatusLoaded
                       ? item.replacementInvitation
-                        ? replacementInvitationStatusLabel(item.replacementInvitation)
-                        : invitationHistoryHasMore
-                          ? "Older invitation history is still available; review Schedule messages to confirm status"
-                          : replacementInvitationStatusLabel(null)
+                      ? replacementInvitationStatusLabel(item.replacementInvitation, serviceTimeZone)
+                        : replacementInvitationStatusLabel(null)
                       : "Replacement invitation status could not be confirmed"}
                   </p>
                 </div>
@@ -146,17 +142,15 @@ const ScheduleNeedsAttention = ({
                             <Button
                               type="button"
                               variant="tertiary"
-                              disabled={!invitationStatusLoaded || (invitationHistoryHasMore && !item.replacementInvitation) || Boolean(item.replacementInvitation && !item.replacementInvitation.replacementResolvedAt)}
+                              disabled={!invitationStatusLoaded || Boolean(item.replacementInvitation && !isReplacementInvitationResolved(item.replacementInvitation))}
                               title={!invitationStatusLoaded
                                 ? "Replacement invitation status is unavailable. Open Schedule messages and retry first."
-                                : invitationHistoryHasMore && !item.replacementInvitation
-                                  ? "Older replacement invitation history is available. Review Schedule messages before preparing another."
-                                : item.replacementInvitation && !item.replacementInvitation.replacementResolvedAt
+                                : item.replacementInvitation && !isReplacementInvitationResolved(item.replacementInvitation)
                                   ? "Review or close the existing invitation before preparing another."
                                   : undefined}
                               onClick={() => onPrepareInvitation(item, candidate.member.memberId)}
                             >
-                              Prepare invitation
+                              {isReplacementInvitationResolved(item.replacementInvitation) ? "Invite another" : "Prepare invitation"}
                             </Button>
                           </div>
                         </li>

@@ -332,6 +332,28 @@ const createHarness = ({
   return { collections, storeFor, getDoc, db, handler, makeResponse, preview, send, dispatch, abandon, seedFirestore, schedule, form, recipient, member, phoneNumber, churchId, get providerCalls() { return providerCalls; } };
 };
 
+const seedReplacementVacancy = (h, holderId = "member_c") => {
+  const schedule = h.storeFor("teamSchedules").get(h.schedule.scheduleId) || h.schedule;
+  const startsAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const respondedAt = new Date(Date.now() - 60 * 1000).toISOString();
+  if (!h.storeFor("teamRosterMembers").has(holderId)) {
+    h.storeFor("teamRosterMembers").set(holderId, {
+      memberId: holderId, churchId: h.churchId, firstName: "Jordan", lastName: "Holder", phoneNumber: h.phoneNumber,
+    });
+  }
+  const updated = {
+    ...schedule,
+    occurrences: schedule.occurrences.map((occurrence) => occurrence.occurrenceId === "occ_1"
+      ? { ...occurrence, startsAt } : occurrence),
+    assignments: { ...(schedule.assignments || {}), occ_1: { ...(schedule.assignments?.occ_1 || {}),
+      "position::0": { primaryMemberId: holderId } } },
+    responses: { ...(schedule.responses || {}), occ_1: { ...(schedule.responses?.occ_1 || {}),
+      "position::0": { memberId: holderId, response: "declined", respondedAt } } },
+  };
+  h.storeFor("teamSchedules").set(h.schedule.scheduleId, updated);
+  return updated;
+};
+
 test("reviewed batch persistence omits a missing optional exclusion reason", async () => {
   let intent = {
     intentId: "intent-legacy", churchId: "church_a", batchId: "batch-legacy", sourceType: "custom_message",
@@ -991,6 +1013,7 @@ for (const firestore of [false, true]) {
       if (!allowed) throw Object.assign(new Error("Teams edit access required"), { statusCode: 403 });
       return { admin: { user: { uid: "manager" }, permissions: { teamScopes: { team_a: "edit" } } }, scoped: true };
     } });
+    seedReplacementVacancy(h);
     const invoke = async (handler, input) => {
       const res = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { this.payload = payload; return this; } };
       await handler(input, res);
@@ -1825,6 +1848,7 @@ test("notification intent creation retains the original declining assignment hol
 
 test("replacement invitations are manually prepared, specific, and limited to one candidate per vacancy", async () => {
   const h = createHarness();
+  seedReplacementVacancy(h);
   const invoke = async (memberId) => {
     const res = h.handler.prepareReplacementInvitation
       ? { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { this.payload = payload; return this; } }
@@ -1837,7 +1861,7 @@ test("replacement invitations are manually prepared, specific, and limited to on
   };
   const first = await invoke(h.member.memberId);
   assert.equal(first.statusCode, 200, first.payload?.errorMessage);
-  assert.match(first.payload.intent.message, /Worship for Sunday service on Sun, Oct 4/);
+  assert.match(first.payload.intent.message, /Worship for Sunday service on /);
   assert.match(first.payload.intent.message, /schedule changes only after they assign you/i);
   assert.equal(h.providerCalls, 0);
   const other = await invoke("member_b");
@@ -1860,21 +1884,18 @@ test("declined assignments retain their holder, reject self-invites, and recheck
     await h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: { scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId } }, res);
     return res;
   };
-  const declinedSchedule = (h) => h.storeFor("teamSchedules").set(h.schedule.scheduleId, {
-    ...h.schedule,
-    assignments: { occ_1: { "position::0": { primaryMemberId: h.member.memberId } } },
-    responses: { occ_1: { "position::0": { memberId: h.member.memberId, response: "declined" } } },
-  });
+  const declinedSchedule = (h) => seedReplacementVacancy(h);
 
   const h = createHarness();
   declinedSchedule(h);
-  const selfInvite = await prepare(h, h.member.memberId);
+  const selfInvite = await prepare(h, "member_c");
   assert.equal(selfInvite.statusCode, 409);
   const invitation = await prepare(h, "member_b");
   assert.equal(invitation.statusCode, 200, invitation.payload?.errorMessage);
   const saved = h.storeFor("notificationIntents").get(invitation.payload.intent.intentId);
-  assert.equal(saved.originalMemberId, h.member.memberId);
-  assert.equal((await h.send(saved.intentId)).statusCode, 200);
+  assert.equal(saved.originalMemberId, "member_c");
+  const sent = await h.send(saved.intentId);
+  assert.equal(sent.statusCode, 200, JSON.stringify(sent.payload));
   assert.equal(h.providerCalls, 1);
 
   for (const changedSchedule of [
@@ -1908,6 +1929,7 @@ test("concurrent replacement preparation claims one vacancy and failed preparati
     return res;
   };
   const h = createHarness();
+  seedReplacementVacancy(h);
   const outcomes = await Promise.all([invoke(h, h.member.memberId), invoke(h, "member_b")]);
   assert.deepEqual(outcomes.map((item) => item.statusCode).sort(), [200, 409]);
   assert.equal(h.storeFor("notificationIntents").size, 1);
@@ -1916,8 +1938,10 @@ test("concurrent replacement preparation claims one vacancy and failed preparati
   const interrupted = createHarness({ validateReplacementCandidate: async () => {
     candidateChecks += 1;
     if (candidateChecks === 2) throw Object.assign(new Error("Eligibility changed during preview."), { statusCode: 409 });
-    return { schedule: interrupted.schedule, member: interrupted.member, occurrence: interrupted.schedule.occurrences[0], church: { churchId: interrupted.churchId, name: "First Church" }, position: { name: "Worship" }, holderId: "" };
+    const schedule = interrupted.storeFor("teamSchedules").get(interrupted.schedule.scheduleId);
+    return { schedule, member: interrupted.member, occurrence: schedule.occurrences[0], church: { churchId: interrupted.churchId, name: "First Church" }, position: { name: "Worship" }, holderId: "member_c" };
   } });
+  seedReplacementVacancy(interrupted);
   const failed = await invoke(interrupted, interrupted.member.memberId);
   assert.equal(failed.statusCode, 409);
   const claim = [...interrupted.storeFor("notificationBatches").values()][0];
@@ -2356,9 +2380,11 @@ for (const firestore of [false, true]) {
         signalValidation();
         await release;
       }
-      return { schedule: h.schedule, member: h.member, occurrence: h.schedule.occurrences[0],
-        church: { churchId: h.churchId, name: "First Church" }, position: { name: "Worship" }, holderId: "" };
+      const schedule = h.storeFor("teamSchedules").get(h.schedule.scheduleId);
+      return { schedule, member: h.member, occurrence: schedule.occurrences[0],
+        church: { churchId: h.churchId, name: "First Church" }, position: { name: "Worship" }, holderId: "member_c" };
     } });
+    seedReplacementVacancy(h);
     const response = () => ({ statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { this.payload = payload; return this; } });
     const res = response();
     const preparing = h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: { scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: h.member.memberId } }, res);

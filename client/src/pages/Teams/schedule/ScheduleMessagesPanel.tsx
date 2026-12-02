@@ -4,6 +4,7 @@ import Drawer from "../../../components/Drawer/Drawer";
 import { scheduleMemberName } from "../teamsUtils";
 import ScheduleReplacementInvitationForm, { type ScheduleReplacementVacancy } from "./ScheduleReplacementInvitationForm";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
+import { isReplacementInvitationResolved } from "./scheduleDeclines";
 
 type ScheduleMessageCounts = {
   requested: number;
@@ -33,9 +34,10 @@ type ScheduleMessagesPanelProps = {
   getVolunteerResponse: (intent: NotificationIntent) => string;
   onSend: (intent: NotificationIntent) => void;
   onCloseInvitation: (intent: NotificationIntent) => void;
+  onReviewReplacementEmail?: (intent: NotificationIntent) => void;
   onLoadOlder: () => void;
   replacementVacancies?: ScheduleReplacementVacancy[];
-  onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string) => Promise<void>;
+  onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string, channel: "sms" | "email") => Promise<void>;
   replacementPrefill?: { occurrenceId: string; cellKey: string; memberId: string };
 };
 
@@ -90,6 +92,7 @@ const ScheduleMessagesPanel = ({
   getVolunteerResponse,
   onSend,
   onCloseInvitation,
+  onReviewReplacementEmail,
   onLoadOlder,
   replacementVacancies = [],
   onPrepareReplacement,
@@ -154,9 +157,9 @@ const ScheduleMessagesPanel = ({
           const assignmentResponse = ["schedule_initial_notification", "assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(intent.intentType)
             ? "per assignment"
             : intent.intentType === "replacement_request"
-            ? intent.replacementResolvedAt
+            ? isReplacementInvitationResolved(intent)
               ? "invitation closed"
-              : "needs a follow-up"
+              : intent.replacementResponse || (intent.replacementState === "awaiting_response" ? "awaiting response" : "needs a follow-up")
             : getVolunteerResponse(intent);
           const label = intent.intentType === "schedule_assignment_email_notification"
             ? "Published schedule email"
@@ -174,6 +177,8 @@ const ScheduleMessagesPanel = ({
                 ? "Schedule change"
                 : "Replacement invitation";
           const actionable = intent.channel !== "email" && intent.intentType !== "schedule_initial_notification" && ["preview", "ready"].includes(intent.status) && intent.previewEligible !== false;
+          const replacementEmailReviewable = intent.channel === "email" && intent.intentType === "replacement_request" &&
+            intent.replacementState === "preparation" && ["ready", "failed", "retryable_failure"].includes(intent.status);
 
           return (
             <article key={intent.intentId} className="rounded border border-gray-700 px-3 py-2">
@@ -201,7 +206,17 @@ const ScheduleMessagesPanel = ({
                     Send text message
                   </Button>
                 ) : null}
-                {intent.intentType === "replacement_request" && !intent.replacementResolvedAt && !["sending", "unknown"].includes(intent.status) ? (
+                {replacementEmailReviewable && onReviewReplacementEmail ? (
+                  <Button
+                    variant="secondary"
+                    disabled={Boolean(sendingIntentId)}
+                    isLoading={sendingIntentId === intent.intentId}
+                    onClick={() => onReviewReplacementEmail(intent)}
+                  >
+                    Review email
+                  </Button>
+                ) : null}
+                {intent.intentType === "replacement_request" && !isReplacementInvitationResolved(intent) && !["sending", "unknown"].includes(intent.status) ? (
                   <Button
                     variant="textLink"
                     disabled={Boolean(sendingIntentId)}
@@ -212,8 +227,19 @@ const ScheduleMessagesPanel = ({
                   </Button>
                 ) : null}
               </div>
-              {intent.replacementResolvedAt ? (
-                <p className="mt-1 text-xs text-gray-400">Invitation closed · delivery history retained</p>
+              {intent.intentType === "replacement_request" ? (
+                <p className="mt-1 text-xs text-gray-300">
+                  {intent.replacementState === "awaiting_response" ? "Awaiting volunteer response" :
+                    intent.replacementState === "accepted" ? "Volunteer accepted; schedule updated" :
+                    intent.replacementState === "declined" ? "Volunteer declined" :
+                    intent.replacementState === "expired" ? "Invitation expired" :
+                    intent.replacementState === "canceled" ? "Invitation canceled" :
+                    intent.replacementState === "obsolete" ? "Vacancy changed; invitation closed" :
+                    intent.replacementState === "delivery_review_required" ? "Delivery needs review" :
+                    intent.replacementResolvedAt ? "Invitation closed" : "Invitation prepared"}
+                  {intent.replacementExpiresAt ? ` · Expires ${new Date(intent.replacementExpiresAt).toLocaleString()}` : ""}
+                  {intent.replacementResolvedAt ? " · delivery history retained" : ""}
+                </p>
               ) : null}
               {intent.messagePreview ? (
                 <p className="mt-2 break-words text-xs text-gray-300">{intent.messagePreview}</p>

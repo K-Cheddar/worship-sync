@@ -80,6 +80,15 @@ import {
   readAssignmentResponseToken,
 } from "./assignmentResponseToken.js";
 import {
+  createReplacementInvitationToken,
+  readReplacementInvitationToken,
+} from "./replacementInvitationToken.js";
+import {
+  replacementInvitationExpiry,
+  replacementVacancyClaimId,
+  replacementVacancyGeneration,
+} from "./replacementInvitationIdentity.js";
+import {
   findNewlyBlockedSlots,
   hasAddedBlockoutRanges,
   newBlockoutConflictEntries,
@@ -195,6 +204,10 @@ const withChurchSettingsWriteLock = async (churchId, operation) => {
 // leak of one must not mint the other.
 const assignmentResponseTokenSecret =
   process.env.AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET ||
+  process.env.AUTH_SESSION_SECRET ||
+  "dev-auth-secret";
+const replacementInvitationTokenSecret =
+  process.env.AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET ||
   process.env.AUTH_SESSION_SECRET ||
   "dev-auth-secret";
 
@@ -341,6 +354,7 @@ export const createTeamsAuthHandlers = ({
   automaticEmailDeliveryEnabled = false,
   getMembershipForUser = async () => null,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
   renderAvailabilityRequestEmail,
   renderAvailabilityReminderEmail,
   renderAvailabilitySummaryEmail,
@@ -13576,44 +13590,50 @@ export const createTeamsAuthHandlers = ({
     occurrenceId,
     cellKey,
   }) => {
-    const intents = await queryDocs(
-      COLLECTIONS.notificationIntents,
-      [
-        { field: "churchId", value: churchId },
-        { field: "sourceId", value: scheduleId },
-        { field: "sourceType", value: "team_schedule" },
-        { field: "intentType", value: "replacement_request" },
-        { field: "occurrenceId", value: occurrenceId },
-        { field: "cellKey", value: cellKey },
-      ],
-      { limit: 250 },
-    );
     const now = nowIso();
-    for (const intent of intents) {
-      if (
-        intent.replacementResolvedAt
-      )
-        continue;
-      await setDoc(
-        COLLECTIONS.notificationIntents,
-        intent.intentId || intent.id,
-        {
-          replacementResolvedAt: now,
-          replacementResolvedBy: "schedule_assignment",
-          updatedAt: now,
-        },
-        { merge: true },
-      );
-      const claimId = hashValue(
-        `${churchId}|replacement-vacancy|${scheduleId}|${occurrenceId}|${cellKey}`,
-      );
-      await setDoc(
-        COLLECTIONS.notificationBatches,
-        claimId,
-        { releasedAt: now, status: "released" },
-        { merge: true },
-      );
+    const claimId = replacementVacancyClaimId({ churchId, scheduleId, occurrenceId, cellKey, hashValue });
+    const db = requireFirestore();
+    if (db) {
+      await db.runTransaction(async (transaction) => {
+        const claimRef = db.collection(COLLECTIONS.notificationBatches).doc(claimId);
+        const claimSnapshot = await transaction.get(claimRef);
+        const claim = claimSnapshot.exists ? claimSnapshot.data() : null;
+        if (!claim?.intentId) return;
+        const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(claim.intentId);
+        const intentSnapshot = await transaction.get(intentRef);
+        if (!intentSnapshot.exists) {
+          transaction.set(claimRef, { status: "released", releasedAt: now }, { merge: true });
+          return;
+        }
+        const intent = intentSnapshot.data();
+        if (intent.churchId !== churchId || intent.sourceId !== scheduleId ||
+            intent.occurrenceId !== occurrenceId || intent.cellKey !== cellKey ||
+            intent.intentType !== "replacement_request") return;
+        if (!intent.replacementResolvedAt && !["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+          transaction.set(intentRef, {
+            replacementState: "obsolete",
+            replacementStateReason: "vacancy_resolved_by_schedule_assignment",
+            replacementResolvedAt: now,
+            replacementResolvedBy: "schedule_assignment",
+            updatedAt: now,
+          }, { merge: true });
+        }
+        transaction.set(claimRef, { releasedAt: now, status: "released" }, { merge: true });
+      });
+      return;
     }
+    const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+    if (!claim?.intentId) return;
+    const intent = await getDoc(COLLECTIONS.notificationIntents, claim.intentId);
+    if (!intent || intent.churchId !== churchId || intent.sourceId !== scheduleId ||
+        intent.occurrenceId !== occurrenceId || intent.cellKey !== cellKey || intent.intentType !== "replacement_request") return;
+    if (!intent.replacementResolvedAt && !["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+      await setDoc(COLLECTIONS.notificationIntents, claim.intentId, {
+        replacementState: "obsolete", replacementStateReason: "vacancy_resolved_by_schedule_assignment",
+        replacementResolvedAt: now, replacementResolvedBy: "schedule_assignment", updatedAt: now,
+      }, { merge: true });
+    }
+    await setDoc(COLLECTIONS.notificationBatches, claimId, { releasedAt: now, status: "released" }, { merge: true });
   };
 
   const validateReplacementCandidate = async ({
@@ -15591,6 +15611,80 @@ export const createTeamsAuthHandlers = ({
     buildAssignmentResponseUrl,
     appBaseUrl: APP_BASE_URL,
   });
+
+  const loadReplacementInvitationEmailContext = async (req, churchId, intentId) => {
+    const intent = await getDoc(COLLECTIONS.notificationIntents, intentId);
+    if (!intent || intent.churchId !== churchId || intent.intentType !== "replacement_request" ||
+        intent.sourceType !== "team_schedule" || intent.channel !== "email") {
+      throw httpError(404, "Replacement invitation not found.");
+    }
+    const schedule = await getDoc(COLLECTIONS.teamSchedules, intent.sourceId);
+    if (!schedule || schedule.churchId !== churchId) throw httpError(404, "Schedule not found.");
+    const { admin } = await requireTeamScheduleNotificationEdit(req, churchId, schedule, intent.cellKey);
+    const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
+      churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+    });
+    const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+    if (!claim || claim.intentId !== intentId || claim.memberId !== intent.memberId || claim.status === "released" || claim.releasedAt) {
+      throw httpError(409, "This invitation is no longer active. Refresh the schedule before sending.");
+    }
+    const context = await validateReplacementCandidate({
+      churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId,
+      cellKey: intent.cellKey, memberId: intent.memberId, originalMemberId: intent.originalMemberId,
+    });
+    const generation = replacementVacancyGeneration({
+      schedule: context.schedule, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+    });
+    if (!generation || generation !== (claim.vacancyGeneration || intent.vacancyGeneration)) {
+      throw httpError(409, "This declined assignment changed. Refresh the schedule before sending.");
+    }
+    const account = context.member.userId ? await getUserByUid(context.member.userId) : null;
+    const address = resolveMemberAddress(context.member, () => ({
+      email: account?.primaryEmail || account?.email || "",
+    }));
+    const email = normalizeEmail(address.email || "");
+    if (!address.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw httpError(409, "This volunteer has no valid email address on file.");
+    }
+    const membership = context.member.userId ? await getMembershipForUser(context.member.userId, churchId) : null;
+    if (context.member.userId && membership?.notifications && !isNotificationEnabled(
+      "scheduleAssignments", normalizeNotificationPreferences(membership.notifications).scheduleAssignments,
+    )) {
+      throw httpError(409, "This volunteer has turned off schedule assignment emails.");
+    }
+    return { intent, schedule: context.schedule, occurrence: context.occurrence, member: context.member,
+      team: context.team, position: context.position, church: context.church, claim, claimId, email, admin };
+  };
+
+  const replacementInvitationPreviewVersion = ({ intent, occurrence, member, church, team, position, email }) => hashValue(JSON.stringify({
+    intentId: intent.intentId, vacancyGeneration: intent.vacancyGeneration || "", invitationAttempt: intent.invitationAttempt || 1,
+    email, churchName: church?.name || "", teamName: team?.name || "", memberFirstName: member?.firstName || "",
+    serviceName: occurrence?.name || "Service", startsAt: occurrence?.startsAt || "", positionName: position?.name || position?.label || "",
+  }));
+
+  const renderReplacementInvitationMessage = async ({ intent, occurrence, member, church, team, position, email, expiresAt }) => {
+    const expiresAtMs = Date.parse(expiresAt || "");
+    if (!Number.isFinite(expiresAtMs)) throw httpError(409, "This service does not have a valid invitation expiry.");
+    const token = createReplacementInvitationToken(replacementInvitationTokenSecret, {
+      invitationId: intent.intentId, churchId: intent.churchId, memberId: intent.memberId,
+    }, expiresAtMs);
+    const responseUrl = `${APP_BASE_URL}/schedule-response/${encodeURIComponent(token)}`;
+    const when = formatAssignmentWhen(occurrence.startsAt, church?.serviceTimeZone || "UTC");
+    const rendered = await renderReplacementInvitationEmail({
+      churchName: clean(church?.name) || "WorshipSync",
+      teamName: clean(team?.name) || "Worship team",
+      memberFirstName: clean(member?.firstName || member?.name || "").split(/\s+/)[0],
+      serviceName: clean(occurrence?.name) || "Service",
+      when,
+      positionName: clean(position?.name || position?.label) || "Volunteer position",
+      acceptUrl: `${responseUrl}?${new URLSearchParams({ choice: "accepted" }).toString()}`,
+      declineUrl: `${responseUrl}?${new URLSearchParams({ choice: "declined" }).toString()}`,
+    });
+    const subject = `Invitation to serve at ${clean(occurrence?.name) || "a service"}`;
+    return { subject, rendered, previewVersion: replacementInvitationPreviewVersion({
+      intent, occurrence, member, church, team, position, email,
+    }), responseUrl, when };
+  };
 
   return {
     createAutomatedAvailabilityRequest,
@@ -20216,9 +20310,508 @@ export const createTeamsAuthHandlers = ({
       try {
         await assertCsrf(req);
         const schedule = await updateTeamSchedulePublication(req, false);
+        for (const [occurrenceId, row] of Object.entries(schedule.assignments || {})) {
+          for (const [cellKey, cell] of Object.entries(row || {})) {
+            const holderId = readAssignmentCellHolderId(cell);
+            if (!holderId || readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], holderId).response !== "declined") continue;
+            await closeResolvedReplacementInvitations({ churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId, occurrenceId, cellKey });
+          }
+        }
         return res.json({ success: true, schedule });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not unpublish this schedule.");
+      }
+    },
+
+    async getReplacementInvitationEmailPreview(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = String(req.params.churchId || "").trim();
+        const intentId = String(req.params.intentId || "").trim();
+        const context = await loadReplacementInvitationEmailContext(req, churchId, intentId);
+        if (context.intent.replacementState !== "preparation" || !["ready", "failed", "retryable_failure"].includes(context.intent.status)) {
+          throw httpError(409, "This invitation is no longer waiting to be sent.");
+        }
+        const projectedExpiry = replacementInvitationExpiry({
+          authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
+        });
+        if (!projectedExpiry) throw httpError(409, "This service has already started or has an invalid start time.");
+        const message = await renderReplacementInvitationMessage({ ...context, expiresAt: new Date(projectedExpiry).toISOString() });
+        return res.json({ success: true, preview: {
+          intentId, channel: "email", recipientEmail: context.email,
+          subject: message.subject, text: message.rendered.text, html: message.rendered.html,
+          previewVersion: message.previewVersion,
+          expiresAt: new Date(projectedExpiry).toISOString(),
+        } });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not prepare this invitation email preview.");
+      }
+    },
+
+    async sendReplacementInvitationEmail(req, res) {
+      let context = null;
+      let claimToken = "";
+      let coverageRows = [];
+      let ref = null;
+      try {
+        await assertCsrf(req);
+        const churchId = String(req.params.churchId || "").trim();
+        const intentId = String(req.params.intentId || "").trim();
+        if (!emailDeliveryConfigured) throw httpError(503, "Email delivery is unavailable right now.");
+        const db = requireFirestore();
+        if (!db) throw httpError(503, "Email delivery is unavailable right now.");
+        context = await loadReplacementInvitationEmailContext(req, churchId, intentId);
+        if (context.intent.replacementState !== "preparation") throw httpError(409, "This invitation is no longer waiting to be sent.");
+        if (!["ready", "failed", "retryable_failure"].includes(context.intent.status)) {
+          if (context.intent.status === "sent") return res.json({ success: true, alreadySent: true, intentId });
+          throw httpError(409, context.intent.status === "unknown" || context.intent.status === "review_required"
+            ? "The email provider outcome needs review before another send."
+            : "Review the email again before sending.");
+        }
+        const preview = await renderReplacementInvitationMessage({
+          ...context, expiresAt: new Date(replacementInvitationExpiry({
+            authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
+          }) || 0).toISOString(),
+        });
+        if (!req.body?.previewVersion || req.body.previewVersion !== preview.previewVersion) {
+          throw httpError(409, "The invitation details changed. Review the current email before sending.");
+        }
+
+        const slots = [{ occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey,
+          coverageOccurrenceId: `${context.intent.occurrenceId}|${context.intent.vacancyGeneration}|${context.intent.invitationAttempt || 1}` }];
+        const deliveryIdentity = scheduleAssignmentEmailIdentity({
+          churchId, scheduleId: context.intent.sourceId, memberId: context.intent.memberId, email: context.email,
+          slots, purpose: `replacement_request:${context.intent.vacancyGeneration}:${context.intent.invitationAttempt || 1}`, hashValue,
+        });
+        coverageRows = scheduleAssignmentCoverageRows({
+          churchId, scheduleId: context.intent.sourceId, recipientEmail: context.email, memberId: context.intent.memberId,
+          slots, hashValue, collections: COLLECTIONS, db, event: "schedule.replacement_invited",
+        });
+        ref = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
+        claimToken = crypto.randomUUID();
+        const claimed = await claimScheduleAssignmentEmail({
+          db, ref, coverageRows, recipientId: context.intent.memberId, claimToken,
+          timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, allowKnownFailedRetry: true,
+        });
+        if (claimed.terminal !== "claimed") {
+          if (claimed.terminal === "sent") return res.json({ success: true, alreadySent: true, intentId });
+          throw httpError(409, claimed.terminal === "review"
+            ? "The email provider outcome needs review before another send."
+            : "This invitation is already being sent. Refresh before trying again.");
+        }
+
+        const dispatchAuthorizedAt = new Date();
+        const expiresAtMs = replacementInvitationExpiry({
+          authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: context.occurrence.startsAt,
+        });
+        if (!expiresAtMs) {
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "failed", failureClassification: "service_already_started", lastError: "Service has started.",
+            timestamp: nowIso });
+          throw httpError(409, "This service has already started. The invitation was not sent.");
+        }
+        const expiresAt = new Date(expiresAtMs).toISOString();
+        const deliveryMessage = await renderReplacementInvitationMessage({ ...context, expiresAt });
+        const deliveryAuthorization = { kind: "manual", actorUid: context.admin.user.uid,
+          authorizedAt: dispatchAuthorizedAt.toISOString(), action: "replacement_invitation" };
+        const validateDispatch = async ({ transaction, intent }) => {
+          const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(context.intent.sourceId);
+          const claimRef = db.collection(COLLECTIONS.notificationBatches).doc(context.claimId);
+          const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(context.intent.memberId);
+          const teamRef = db.collection(COLLECTIONS.teams).doc(context.schedule.teamId);
+          const positionRef = db.collection(COLLECTIONS.teamPositions).doc(String(context.intent.cellKey).split("::")[0]);
+          const [scheduleSnapshot, claimSnapshot, memberSnapshot, teamSnapshot, positionSnapshot] = await Promise.all([
+            transaction.get(scheduleRef), transaction.get(claimRef), transaction.get(memberRef),
+            transaction.get(teamRef), transaction.get(positionRef),
+          ]);
+          const schedule = scheduleSnapshot.exists ? { scheduleId: scheduleSnapshot.id, ...scheduleSnapshot.data() } : null;
+          const claim = claimSnapshot.exists ? claimSnapshot.data() : null;
+          const member = memberSnapshot.exists ? { memberId: memberSnapshot.id, ...memberSnapshot.data() } : null;
+          const team = teamSnapshot.exists ? { teamId: teamSnapshot.id, ...teamSnapshot.data() } : null;
+          const position = positionSnapshot.exists ? { positionId: positionSnapshot.id, ...positionSnapshot.data() } : null;
+          const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const response = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
+              !claim || claim.intentId !== intentId || claim.memberId !== intent.memberId || claim.status === "released" ||
+              !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
+              replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue }) !== intent.vacancyGeneration ||
+              !member || member.churchId !== churchId || member.archivedAt || !team || team.churchId !== churchId ||
+              team.archivedAt || !team.memberIds?.includes(intent.memberId) || !position || position.churchId !== churchId ||
+              position.archivedAt || position.teamId !== team.teamId || !(member.positionIds || []).includes(position.positionId) ||
+              Date.parse(occurrence.startsAt || "") <= dispatchAuthorizedAt.getTime()) return false;
+          const assignment = await buildValidatedScheduleAssignments({
+            churchId, schedule, team, position, member, serviceId: intent.occurrenceId,
+            positionSlotKey: intent.cellKey, memberId: intent.memberId,
+            serviceDate: occurrence.serviceDate || String(occurrence.startsAt || "").slice(0, 10),
+            allowBlockout: false, allowRecurringAvailability: false, allowOccurrenceConflict: false,
+          });
+          const overlappingSchedules = await listScheduleConflictCandidates({
+            transaction, db, churchId, schedule, occurrenceId: intent.occurrenceId,
+          });
+          assertNoCrossTeamScheduleAssignmentConflicts({
+            schedule, assignments: assignment, schedules: overlappingSchedules,
+            memberIds: new Set([intent.memberId]), confirmedFingerprint: "",
+            targetCellKey: intent.cellKey, targetOccurrenceId: intent.occurrenceId,
+          });
+          return true;
+        };
+        const authorized = await confirmScheduleAssignmentEmailDispatch({
+          db, ref, coverageRows: claimed.toSendRows, claimToken, validateDispatch,
+          dispatchAuthorizationPatch: { idempotencyKey: deliveryIdentity.idempotencyKey,
+            providerIdempotencyKey: deliveryIdentity.providerIdempotencyKey, coverageHash: deliveryIdentity.coverageHash,
+            recipientEmail: context.email,
+            deliveryAuthorization, expiresAt, dispatchAuthorizationAt: dispatchAuthorizedAt.toISOString(),
+            messageFingerprint: hashValue(JSON.stringify([deliveryMessage.subject, deliveryMessage.rendered.text, deliveryMessage.rendered.html])) },
+          now: () => dispatchAuthorizedAt,
+        });
+        if (!authorized) {
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "failed", failureClassification: "vacancy_changed_before_dispatch",
+            lastError: "The invitation was no longer eligible before dispatch.", timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+              ? {} : { replacementState: "obsolete", replacementStateReason: "vacancy_changed_before_dispatch", replacementResolvedAt: nowIso() },
+          });
+          await closeResolvedReplacementInvitations({ churchId, scheduleId: context.intent.sourceId,
+            occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey });
+          throw httpError(409, "This invitation changed before it could be sent. Refresh the schedule.");
+        }
+        let providerResponse;
+        try {
+          providerResponse = await sendEmail({
+            to: context.email, subject: deliveryMessage.subject, textBody: deliveryMessage.rendered.text,
+            htmlBody: deliveryMessage.rendered.html,
+            tags: { type: "schedule_replacement_invited", source: "manual_schedule_replacement", churchId,
+              intentId, invitationAttempt: context.intent.invitationAttempt || 1 },
+            idempotencyKey: deliveryIdentity.providerIdempotencyKey,
+            requireProviderAcceptance: true, timeoutMs: 25_000,
+          });
+        } catch (error) {
+          const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
+          const definite = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
+          const retryable = statusCode === 429;
+          const retryAt = retryable ? new Date(Date.now() + 60_000).toISOString() : null;
+          const safeToRetryUntil = retryable
+            ? new Date(dispatchAuthorizedAt.getTime() + SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS).toISOString() : null;
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: retryable ? "retryable_failure" : definite ? "failed" : "unknown",
+            nextAttemptAt: retryAt, safeToRetryUntil,
+            failureClassification: retryable ? "provider_rejected_retryable" : definite ? "provider_rejected" : "provider_outcome_uncertain",
+            reviewReason: definite || retryable ? null : "The provider outcome could not be confirmed; another send is held for review.",
+            lastError: definite || retryable ? "The email provider did not accept the message." : "Email outcome could not be confirmed.",
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent, status: nextStatus }) => nextStatus === "unknown"
+              ? (["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState) ? {} : { replacementState: "delivery_review_required", replacementStateReason: "email_provider_outcome_uncertain" })
+              : {},
+          });
+          return res.status(200).json({ success: true, intentId, deliveryStatus: retryable ? "retryable_failure" : definite ? "failed" : "review_required",
+            replacementState: retryable || definite ? "preparation" : "delivery_review_required" });
+        }
+        const providerMessageId = String(providerResponse?.id || "").trim();
+        if (!providerMessageId) {
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "unknown", failureClassification: "missing_provider_receipt",
+            reviewReason: "The provider response did not include an acceptance receipt.",
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+              ? {} : { replacementState: "delivery_review_required", replacementStateReason: "missing_provider_receipt" },
+          });
+          return res.json({ success: true, intentId, deliveryStatus: "review_required", replacementState: "delivery_review_required" });
+        }
+        const accepted = await acceptScheduleAssignmentEmail({
+          db, ref, coverageRows: claimed.toSendRows, recipientId: context.intent.memberId, claimToken,
+          providerMessageId, timestamp: nowIso,
+          resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+            ? {} : { replacementState: "awaiting_response", replacementStateReason: "email_provider_accepted" },
+        });
+        if (!accepted) {
+          return res.json({ success: true, intentId, deliveryStatus: "review_required", replacementState: "delivery_review_required" });
+        }
+        return res.json({ success: true, intentId, deliveryStatus: "sent", replacementState: "awaiting_response", expiresAt });
+      } catch (error) {
+        if (ref && claimToken && coverageRows.length) {
+          try {
+            await finishScheduleAssignmentEmail({
+              db: requireFirestore(), ref, coverageRows, claimToken, status: "unknown",
+              failureClassification: "replacement_dispatch_interrupted",
+              reviewReason: "The send was interrupted after its dispatch claim; review delivery before retrying.",
+              timestamp: nowIso,
+              resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+                ? {} : { replacementState: "delivery_review_required", replacementStateReason: "replacement_dispatch_interrupted" },
+            });
+          } catch { /* Keep the durable send lease for recovery if the store is unavailable. */ }
+        }
+        return sendTeamsJsonError(res, error, "Could not send this replacement invitation.");
+      }
+    },
+
+    async getReplacementInvitationResponseContext(req, res) {
+      try {
+        const token = String(req.query?.token || "").trim();
+        await enforcePublicTokenRateLimit({ req, scope: "replacement_invitation_response_read", token,
+          limit: 40, windowMs: 10 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+        const verified = readReplacementInvitationToken(replacementInvitationTokenSecret, token, 0);
+        if (!verified.valid) throw httpError(404, "That invitation link is not valid.");
+        const { invitationId, churchId, memberId } = verified.payload;
+        const intent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
+        if (!intent || intent.churchId !== churchId || intent.memberId !== memberId ||
+            intent.intentType !== "replacement_request" || intent.channel !== "email") {
+          throw httpError(404, "That invitation is no longer available.");
+        }
+        const [schedule, member] = await Promise.all([
+          getDoc(COLLECTIONS.teamSchedules, intent.sourceId),
+          getDoc(COLLECTIONS.teamRosterMembers, memberId),
+        ]);
+        const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+        const positionId = String(intent.cellKey || "").split("::")[0];
+        const [team, position, church] = await Promise.all([
+          schedule?.teamId ? getDoc(COLLECTIONS.teams, schedule.teamId) : null,
+          positionId ? getDoc(COLLECTIONS.teamPositions, positionId) : null,
+          getChurchById(churchId),
+        ]);
+        const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
+          churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+        });
+        const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+        let state = intent.replacementState || "preparation";
+        if (["accepted", "declined", "expired", "canceled", "obsolete", "delivery_review_required"].includes(state)) {
+          // Keep the durable outcome even when the assignment later moves on.
+        } else if (verified.expiresAt <= Date.now() || Date.parse(intent.expiresAt || "") <= Date.now() ||
+            Date.parse(occurrence?.startsAt || "") <= Date.now()) {
+          state = "expired";
+        } else {
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const response = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          const generation = replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId,
+            cellKey: intent.cellKey, hashValue });
+          if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
+              !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
+              generation !== intent.vacancyGeneration || !claim || claim.intentId !== invitationId ||
+              claim.status === "released" || claim.releasedAt || !member || member.churchId !== churchId || member.archivedAt) {
+            state = "obsolete";
+          } else if (state !== "awaiting_response" || intent.status !== "sent") {
+            state = "not_sent";
+          }
+        }
+        return res.json({ success: true, state, response: intent.replacementResponse || "",
+          expiresAt: intent.expiresAt || new Date(verified.expiresAt).toISOString(),
+          churchName: String(church?.name || "").trim(), teamName: String(team?.name || "").trim(),
+          serviceName: String(occurrence?.name || "Service").trim(), startsAt: occurrence?.startsAt || "",
+          positionName: String(position?.name || position?.label || "").trim(),
+          serviceTimeZone: isValidPortableTimeZone(church?.serviceTimeZone) ? church.serviceTimeZone : "UTC",
+          firstName: String(member?.firstName || "").trim().split(/\s+/)[0] || "" });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not open this invitation. Ask your team lead for a current link.");
+      }
+    },
+
+    async respondToReplacementInvitationByToken(req, res) {
+      try {
+        const token = String(req.body?.token || "").trim();
+        await enforcePublicTokenRateLimit({ req, scope: "replacement_invitation_response", token,
+          limit: 20, windowMs: 10 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+        const response = req.body?.response === "accepted" || req.body?.response === "declined" ? req.body.response : "";
+        if (!response) throw httpError(400, "Choose Accept or Decline to continue.");
+        const verified = readReplacementInvitationToken(replacementInvitationTokenSecret, token, 0);
+        if (!verified.valid) throw httpError(404, "That invitation link is not valid.");
+        const { invitationId, churchId, memberId } = verified.payload;
+        const initialIntent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
+        if (!initialIntent || initialIntent.churchId !== churchId || initialIntent.memberId !== memberId ||
+            initialIntent.intentType !== "replacement_request" || initialIntent.channel !== "email") {
+          throw httpError(404, "That invitation is no longer available.");
+        }
+        const db = requireFirestore();
+        const intentRef = db?.collection(COLLECTIONS.notificationIntents).doc(invitationId);
+        const claimId = initialIntent.vacancyClaimId || replacementVacancyClaimId({
+          churchId, scheduleId: initialIntent.sourceId, occurrenceId: initialIntent.occurrenceId,
+          cellKey: initialIntent.cellKey, hashValue,
+        });
+        const claimRef = db?.collection(COLLECTIONS.notificationBatches).doc(claimId);
+        let updatedSchedule = null;
+        let outcome = "";
+        const apply = async (transaction = null) => {
+          const read = async (collection, id) => {
+            if (!transaction) return getDoc(collection, id);
+            const snapshot = await transaction.get(db.collection(collection).doc(id));
+            return snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null;
+          };
+          const intent = await read(COLLECTIONS.notificationIntents, invitationId);
+          if (!intent || intent.churchId !== churchId || intent.memberId !== memberId || intent.intentType !== "replacement_request" || intent.channel !== "email") {
+            throw httpError(404, "That invitation is no longer available.");
+          }
+          const [schedule, claim, member, position, church] = await Promise.all([
+            read(COLLECTIONS.teamSchedules, intent.sourceId),
+            read(COLLECTIONS.notificationBatches, claimId),
+            read(COLLECTIONS.teamRosterMembers, memberId),
+            read(COLLECTIONS.teamPositions, String(intent.cellKey || "").split("::")[0]),
+            read(COLLECTIONS.churches, churchId),
+          ]);
+          const team = schedule?.teamId ? await read(COLLECTIONS.teams, schedule.teamId) : null;
+          if (intent.replacementState === "accepted" && intent.replacementResponse === "accepted") {
+            outcome = "accepted";
+            return;
+          }
+          if (["declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+            outcome = intent.replacementState;
+            return;
+          }
+          const nowMs = Date.now();
+          const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const originalResponse = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          const currentGeneration = replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId,
+            cellKey: intent.cellKey, hashValue });
+          const tokenOrInvitationExpired = verified.expiresAt <= nowMs || Date.parse(intent.expiresAt || "") <= nowMs ||
+            Date.parse(occurrence?.startsAt || "") <= nowMs;
+          const active = Boolean(schedule && schedule.churchId === churchId && !schedule.archivedAt && schedule.published !== false &&
+            occurrence && claim?.intentId === invitationId && claim.memberId === memberId && claim.status !== "released" && !claim.releasedAt &&
+            holderId === intent.originalMemberId && originalResponse.response === "declined" &&
+            currentGeneration === intent.vacancyGeneration);
+          const terminalAt = nowIso();
+          if (tokenOrInvitationExpired || !active) {
+            outcome = tokenOrInvitationExpired ? "expired" : "obsolete";
+            if (transaction) {
+              transaction.set(intentRef, { replacementState: outcome,
+                replacementStateReason: tokenOrInvitationExpired ? "invitation_expired" : "vacancy_no_longer_current",
+                replacementResolvedAt: terminalAt, updatedAt: terminalAt }, { merge: true });
+              if (claim?.intentId === invitationId) transaction.set(claimRef, { status: "released", releasedAt: terminalAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, { replacementState: outcome,
+                replacementStateReason: tokenOrInvitationExpired ? "invitation_expired" : "vacancy_no_longer_current",
+                replacementResolvedAt: terminalAt, updatedAt: terminalAt }, { merge: true });
+              if (claim?.intentId === invitationId) await setDoc(COLLECTIONS.notificationBatches, claimId,
+                { status: "released", releasedAt: terminalAt }, { merge: true });
+            }
+            return;
+          }
+          if (intent.replacementState !== "awaiting_response" || intent.status !== "sent") {
+            throw httpError(409, intent.replacementState === "delivery_review_required"
+              ? "Your team lead is checking the email delivery. Please contact them before responding."
+              : "This invitation is not ready for a response.");
+          }
+          const obsoleteInvitation = async (reason) => {
+            const invalidatedAt = nowIso();
+            const patch = { replacementState: "obsolete", replacementStateReason: reason,
+              replacementResolvedAt: invalidatedAt, updatedAt: invalidatedAt };
+            if (transaction) {
+              transaction.set(intentRef, patch, { merge: true });
+              if (claim?.intentId === invitationId) transaction.set(claimRef,
+                { status: "released", releasedAt: invalidatedAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, patch, { merge: true });
+              if (claim?.intentId === invitationId) await setDoc(COLLECTIONS.notificationBatches, claimId,
+                { status: "released", releasedAt: invalidatedAt }, { merge: true });
+            }
+            outcome = "obsolete";
+          };
+          if (response === "declined") {
+            outcome = "declined";
+            const update = { replacementState: "declined", replacementResponse: "declined",
+              replacementRespondedAt: terminalAt, replacementStateReason: "volunteer_declined",
+              replacementResolvedAt: terminalAt, updatedAt: terminalAt };
+            if (transaction) {
+              transaction.set(intentRef, update, { merge: true });
+              transaction.set(claimRef, { status: "released", releasedAt: terminalAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, update, { merge: true });
+              await setDoc(COLLECTIONS.notificationBatches, claimId, { status: "released", releasedAt: terminalAt }, { merge: true });
+            }
+            return;
+          }
+          if (!member || member.churchId !== churchId || member.archivedAt || !team || team.churchId !== churchId || team.archivedAt ||
+              !team.memberIds?.includes(memberId) || !position || position.churchId !== churchId || position.archivedAt ||
+              position.teamId !== team.teamId || !(member.positionIds || []).includes(position.positionId) ||
+              !isValidPortableTimeZone(church?.serviceTimeZone)) {
+            await obsoleteInvitation("candidate_no_longer_eligible");
+            return;
+          }
+          if (hasUnavailableAvailabilityAnswer(member, occurrence, church.serviceTimeZone)) {
+            await obsoleteInvitation("candidate_unavailable");
+            return;
+          }
+          let assignmentResult;
+          try {
+            assignmentResult = await buildValidatedScheduleAssignments({
+              churchId, schedule, team, position, member,
+              serviceId: intent.occurrenceId, positionSlotKey: intent.cellKey, memberId,
+              serviceDate: occurrence.serviceDate || String(occurrence.startsAt || "").slice(0, 10),
+              allowBlockout: false, allowRecurringAvailability: false, allowOccurrenceConflict: false,
+            });
+            const conflictSchedules = await listScheduleConflictCandidates({
+              transaction, db, churchId, schedule, occurrenceId: intent.occurrenceId,
+            });
+            assertNoCrossTeamScheduleAssignmentConflicts({
+              schedule, assignments: assignmentResult, schedules: conflictSchedules,
+              memberIds: new Set([memberId]), confirmedFingerprint: "",
+              targetCellKey: intent.cellKey, targetOccurrenceId: intent.occurrenceId,
+            });
+          } catch (error) {
+            if ([400, 409].includes(Number(error?.statusCode || 0))) {
+              await obsoleteInvitation("candidate_no_longer_eligible");
+              return;
+            }
+            throw error;
+          }
+          const updatedAt = nowIso();
+          const previousDecline = schedule.responses?.[intent.occurrenceId]?.[intent.cellKey] || null;
+          const responses = {
+            ...(schedule.responses || {}),
+            [intent.occurrenceId]: {
+              ...(schedule.responses?.[intent.occurrenceId] || {}),
+              [intent.cellKey]: { memberId, response: "accepted", respondedAt: updatedAt },
+            },
+          };
+          const update = {
+            assignments: assignmentResult,
+            primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+              previousAssignments: schedule.assignments || {}, assignments: assignmentResult,
+              previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+            }),
+            responses, updatedAt, updatedByUid: "replacement-invitation",
+          };
+          const nextSchedule = { ...schedule, ...update };
+          const audit = {
+            originalMemberId: holderId,
+            originalResponse: previousDecline,
+            originalDeclineRespondedAt: originalResponse.respondedAt,
+            originalAssignmentCreatedAt: schedule.primaryAssignmentCreatedAt?.[intent.occurrenceId]?.[intent.cellKey] || "",
+            acceptedByMemberId: memberId,
+            acceptedAt: updatedAt,
+          };
+          if (transaction) {
+            transaction.set(db.collection(COLLECTIONS.teamSchedules).doc(intent.sourceId), update, { merge: true });
+            transaction.set(intentRef, { replacementState: "accepted", replacementResponse: "accepted",
+              replacementRespondedAt: updatedAt, replacementStateReason: "volunteer_accepted",
+              replacementResolvedAt: updatedAt, originalDeclineAudit: audit, updatedAt }, { merge: true });
+            transaction.set(claimRef, { status: "released", releasedAt: updatedAt }, { merge: true });
+          } else {
+            await setDoc(COLLECTIONS.teamSchedules, intent.sourceId, update, { merge: true });
+            await setDoc(COLLECTIONS.notificationIntents, invitationId, { replacementState: "accepted",
+              replacementResponse: "accepted", replacementRespondedAt: updatedAt,
+              replacementStateReason: "volunteer_accepted", replacementResolvedAt: updatedAt,
+              originalDeclineAudit: audit, updatedAt }, { merge: true });
+            await setDoc(COLLECTIONS.notificationBatches, claimId, { status: "released", releasedAt: updatedAt }, { merge: true });
+          }
+          updatedSchedule = nextSchedule;
+          outcome = "accepted";
+        };
+        if (db) await db.runTransaction((transaction) => apply(transaction));
+        else await enqueueInMemoryScheduleSave("replacement:" + invitationId, () => apply());
+        if (outcome === "obsolete" && initialIntent.replacementState !== "obsolete") {
+          return res.status(409).json({ success: false, state: "obsolete",
+            errorMessage: "This invitation is no longer available. Ask your team lead for another invitation." });
+        }
+        if (outcome === "accepted" && updatedSchedule) {
+          await notifyAssignmentResponse(updatedSchedule);
+          await emitPublicPlansForScheduleOccurrence({ churchId, occurrence: (updatedSchedule.occurrences || []).find(
+            (row) => row?.occurrenceId === initialIntent.occurrenceId,
+          ), revision: updatedSchedule.updatedAt });
+        }
+        const savedResponse = ["accepted", "declined"].includes(outcome) ? outcome : initialIntent.replacementResponse || "";
+        return res.json({ success: true, state: outcome || "obsolete", response: savedResponse });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not save this invitation response.");
       }
     },
 
@@ -21967,6 +22560,14 @@ export const createTeamsAuthHandlers = ({
           id: req.params.positionId,
           adminUserId: admin.user.uid,
         });
+        for (const [occurrenceId, row] of Object.entries(existing.assignments || {})) {
+          for (const [cellKey, cell] of Object.entries(row || {})) {
+            const holderId = readAssignmentCellHolderId(cell);
+            if (!holderId || readAssignmentResponse(existing.responses?.[occurrenceId]?.[cellKey], holderId).response !== "declined") continue;
+            await closeResolvedReplacementInvitations({ churchId: req.params.churchId,
+              scheduleId: existing.scheduleId, occurrenceId, cellKey });
+          }
+        }
         await addSecurityEvent({
           type: "team_position_archived",
           churchId: req.params.churchId,
