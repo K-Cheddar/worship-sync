@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Drawer from "../../components/Drawer";
 import DisplayWindow from "../../components/DisplayWindow/DisplayWindow";
 import Modal from "../../components/Modal/Modal";
-import { Plus, Trash2, Search, MoreVertical, X } from "lucide-react";
+import { Plus, Trash2, MoreVertical } from "lucide-react";
 import Menu from "../../components/Menu/Menu";
 import { getAllOverlayDocs, getOverlayUsageByList } from "../../utils/dbUtils";
 import { DBOverlay, OverlayInfo, OverlayType } from "../../types";
@@ -14,7 +14,7 @@ import {
   overlayTypeLabelMap,
 } from "../../utils/itemTypeMaps";
 import Button from "../../components/Button/Button";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import DeleteModal from "../../components/Modal/DeleteModal";
 import Select from "../../components/Select/Select";
 import { useDispatch, useSelector } from "../../hooks";
@@ -237,6 +237,7 @@ const AddExistingOverlayDrawer = ({
   );
   const [searchValue, setSearchValue] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [typeFilter, setTypeFilter] = useState<string>(TYPE_FILTER_ALL);
   const [isLoading, setIsLoading] = useState(false);
   const [overlayToDelete, setOverlayToDelete] = useState<DBOverlay | null>(null);
@@ -270,10 +271,28 @@ const AddExistingOverlayDrawer = ({
     }
   }, [isOpen, db, loadOverlays]);
 
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(searchValue), 250);
-    return () => clearTimeout(t);
-  }, [searchValue]);
+  useEffect(
+    () => () => {
+      if (searchDebounceTimerRef.current) clearTimeout(searchDebounceTimerRef.current);
+    },
+    [],
+  );
+
+  const changeSearchValue = (value: string) => {
+    setSearchValue(value);
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+    if (!value.trim()) {
+      setDebouncedSearch("");
+      return;
+    }
+    searchDebounceTimerRef.current = setTimeout(() => {
+      searchDebounceTimerRef.current = null;
+      setDebouncedSearch(value);
+    }, 250);
+  };
 
   const filteredAndSortedOverlays = useMemo(() => {
     let list = overlays;
@@ -563,16 +582,14 @@ const AddExistingOverlayDrawer = ({
       <div className="flex flex-col flex-1 min-h-0 p-4 gap-4">
         <div className="flex flex-col gap-2 shrink-0">
           <div className="flex flex-wrap items-end gap-2">
-            <Input
+            <SearchInput
               label="Search"
               className="flex-1 min-w-[120px]"
               value={searchValue}
-              onChange={(val) => setSearchValue((val as string) ?? "")}
+              onChange={changeSearchValue}
               placeholder="Search overlays..."
               hideLabel
-              svgAction={searchValue ? () => setSearchValue("") : undefined}
-              svg={searchValue ? X : Search}
-              svgActionAriaLabel={searchValue ? "Clear search" : undefined}
+              showSearchIconWhenEmpty
             />
             <Select value={typeFilter} onChange={setTypeFilter} aria-label="Overlay type" placeholder="Type"
               className="w-40" selectClassName="bg-gray-700 text-white text-sm" chevronColor="text-white"

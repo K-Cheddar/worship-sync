@@ -24,7 +24,7 @@ The tracked `client/.env` no longer has Cloudinary variables. The ignored local 
 
 ### Audit output disclosure
 
-A raw `git diff` command in this audit accidentally emitted removed legacy Cloudinary lines and unchanged context from `client/.env` to tool output. The context included values associated with `VITE_DATABASE_STRING`, `VITE_DB_URL`, `VITE_DB_USER`, and `VITE_FIREBASE_API_KEY`. No values are reproduced here, and the replacement server Cloudinary pair was not included. Review the Cloudant credentials under the organization’s exposure process; this audit did not rotate them or change unrelated client configuration. Continue treating the old Cloudinary key as exposed until manual revocation.
+A raw `git diff` command in this audit accidentally emitted removed legacy Cloudinary lines and unchanged context from `client/.env` to tool output. The context included the legacy Cloudant connection settings and public Firebase web configuration. No values are reproduced here, and the replacement server Cloudinary pair was not included. Review the exposed Cloudant credentials under the organization’s exposure process; this audit did not rotate them or change unrelated client configuration. Continue treating the old Cloudinary key as exposed until manual revocation.
 
 ## 2. Server authentication retained
 

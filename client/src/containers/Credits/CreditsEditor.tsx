@@ -20,8 +20,9 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import {
-  addSavedCredit,
+  addSavedCreditAtOrder,
   retryCreditOrderSave,
+  retryUndoRedoSave,
   applyRemoveLineFromCreditsHistoryMap,
   flattenCreditsHistoryLines,
   removeCreditsHistoryLineEverywhere,
@@ -29,22 +30,23 @@ import {
 import store, { broadcastCreditsUpdate } from "../../store/store";
 import { ControllerInfoContext, globalDb } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
-import {
-  persistStarterCreditRows,
-  putCreditHistoryDoc,
-} from "../../utils/dbUtils";
+import { putCreditHistoryDoc } from "../../utils/dbUtils";
 import { keepElementInView } from "../../utils/generalUtils";
 import { RootState } from "../../store/store";
 import generateRandomId from "../../utils/generateRandomId";
-import { getCreditDocId, type CreditsInfo, type DBCredit } from "../../types";
 import CreditsEditorSkeleton from "./CreditsEditorSkeleton";
 import ExistingCreditsDrawer from "./ExistingCreditsDrawer";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
-import { saveCreditOrder } from "../../utils/saveCreditOrder";
 import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
+import {
+  getCreditAddRequest,
+  getOrCreateCreditAddRequest,
+  persistCreditAddRequest,
+  subscribeToCreditAddRequest,
+} from "../../utils/creditAdd";
 
 const CreditsEditor = ({ className }: { className?: string }) => {
-  const { list, initialList, isLoading, selectedCreditId, creditsHistory, orderSaveFailed } =
+  const { list, initialList, isLoading, selectedCreditId, creditsHistory, orderSaveFailed, undoRedoSaveStatus } =
     useSelector((state: RootState) => state.undoable.present.credits);
   /** Pouch / UI: edit whichever outline is selected in Outlines; fall back to active. */
   const outlineId = useSelector(
@@ -60,70 +62,91 @@ const CreditsEditor = ({ className }: { className?: string }) => {
   const readOnly = isViewOnlyAccess(access);
 
   const [addStatus, setAddStatus] = useState<"saving" | "added" | "failed">();
-  const pendingAdd = useRef<{
-    database: PouchDB.Database;
-    session: symbol | null;
-    outline: string;
-    doc: DBCredit;
-    before: string[];
-    after: string[];
-    starter?: CreditsInfo[];
-    rowSaved: boolean;
-  }>(undefined);
-  const adding = useRef(false);
+  const addMounted = useRef(false);
+  const addView = useRef<{ database?: PouchDB.Database; session: symbol | null; outline?: string }>({ session: null });
+  const session = db ? getContentDatabaseSessionToken(db.name) : null;
+  addView.current = { database: db, session, outline: outlineId };
   const [isAddExistingOpen, setIsAddExistingOpen] = useState(false);
   const [, refreshDrafts] = useState(0);
   const unlistedDrafts = readOnly || isLoading ? [] : getUnlistedCreditDrafts(db, outlineId, list);
 
+  useEffect(() => {
+    addMounted.current = true;
+    return () => {
+      addMounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!db || !outlineId) {
+      setAddStatus(undefined);
+      return;
+    }
+    const request = getCreditAddRequest(db, session, outlineId);
+    setAddStatus(request?.status);
+    return request ? subscribeToCreditAddRequest(request, setAddStatus) : undefined;
+  }, [db, outlineId, session]);
+
   const addNewCredit = async () => {
-    if (!db || !outlineId || readOnly || adding.current) return;
-    const session = getContentDatabaseSessionToken(db.name);
+    if (!db || !outlineId || readOnly) return;
     const canCommit = () => globalDb === db && getContentDatabaseSessionToken(db.name) === session;
     const selectedCredits = () => (store.getState() as RootState).undoable.present.credits;
     const credits = selectedCredits();
     if (!canCommit() || credits.indexOwner?.database !== db.name || credits.indexOwner.outlineId !== outlineId) return;
-    let request = pendingAdd.current;
-    if (request?.database !== db || request.outline !== outlineId || request.session !== session) {
-      const id = generateRandomId();
-      const before = credits.list.map(credit => credit.id);
-      const after = [...before];
-      const selected = before.indexOf(credits.selectedCreditId);
-      after.splice(selected < 0 ? before.length : selected + 1, 0, id);
-      const now = new Date().toISOString();
-      request = {
-        database: db, session, outline: outlineId, before, after, rowSaved: false,
-        starter: credits.isStarterList ? credits.list : undefined,
-        doc: { _id: getCreditDocId(outlineId, id), outlineId, id, heading: "", text: "", createdAt: now, updatedAt: now, docType: "credit" },
-      };
-    }
-    pendingAdd.current = request;
-    adding.current = true;
+    const request = getOrCreateCreditAddRequest(
+      db,
+      session,
+      outlineId,
+      credits.list.map(credit => credit.id),
+      credits.selectedCreditId,
+      generateRandomId,
+      credits.isStarterList ? credits.list : undefined,
+    );
+    if (request.inFlight) return;
     setAddStatus("saving");
     try {
-      if (!request.rowSaved) {
-        const { rev } = await db.put(request.doc);
-        request.doc._rev = rev;
-        request.rowSaved = true;
-      }
-      if (request.starter) await persistStarterCreditRows(db, outlineId, request.starter, canCommit);
-      const index = await saveCreditOrder(db, outlineId, request.before, request.after, !!request.starter, canCommit);
-      if (!canCommit()) {
-        setAddStatus(undefined);
-        return;
-      }
-      broadcastCreditsUpdate(index ? [request.doc, index] : [request.doc]);
+      const latestOrder = () => {
+        const currentCredits = selectedCredits();
+        return currentCredits.indexOwner?.database === db.name && currentCredits.indexOwner.outlineId === outlineId
+          ? currentCredits.list.map(credit => credit.id)
+          : undefined;
+      };
+      const result = await persistCreditAddRequest(request, canCommit, latestOrder);
+      if (!result || !canCommit()) return;
+      broadcastCreditsUpdate(result.index ? [result.doc, result.index] : [result.doc]);
       const owner = selectedCredits().indexOwner;
-      if (owner?.database === db.name && owner.outlineId === outlineId) {
-        dispatch(addSavedCredit({ id: request.doc.id, heading: "", text: "" }));
+      const currentView = addView.current;
+      if (currentView.database === db && currentView.session === session && currentView.outline === outlineId &&
+          owner?.database === db.name && owner.outlineId === outlineId) {
+        dispatch(addSavedCreditAtOrder({
+          credit: {
+            id: result.doc.id,
+            heading: result.doc.heading ?? "",
+            text: result.doc.text ?? "",
+            hidden: result.doc.hidden,
+            generatedBaselineText: result.doc.generatedBaselineText,
+            generatedSource: result.doc.generatedSource,
+            generatedTextOverridden: result.doc.generatedTextOverridden,
+          },
+          creditIds: result.index?.creditIds,
+          select: selectedCredits().selectedCreditId === request.anchorId,
+        }));
       }
-      pendingAdd.current = undefined;
-      setAddStatus("added");
-      setTimeout(() => setAddStatus(previous => previous === "added" ? undefined : previous), 500);
+      if (currentView.database === db && currentView.session === session && currentView.outline === outlineId) {
+        if (addMounted.current) {
+          setAddStatus("added");
+          setTimeout(() => {
+            if (addMounted.current) setAddStatus(previous => previous === "added" ? undefined : previous);
+          }, 500);
+        }
+      }
     } catch (error) {
-      setAddStatus(canCommit() ? "failed" : undefined);
+      const currentView = addView.current;
+      if (addMounted.current && canCommit() && currentView.database === db && currentView.session === session &&
+          currentView.outline === outlineId) {
+        setAddStatus("failed");
+      }
       console.error("Could not add credit", error);
-    } finally {
-      adding.current = false;
     }
   };
 
@@ -287,6 +310,22 @@ const CreditsEditor = ({ className }: { className?: string }) => {
                   <div role="status">
                     Could not save the credits order.
                     <Button variant="tertiary" onClick={() => dispatch(retryCreditOrderSave())}>Try again</Button>
+                  </div>
+                )}
+                {undoRedoSaveStatus && (
+                  <div role="status">
+                    {undoRedoSaveStatus.state === "saving"
+                      ? `Saving ${undoRedoSaveStatus.savingCount} undo or redo change${undoRedoSaveStatus.savingCount === 1 ? "" : "s"}...`
+                      : undoRedoSaveStatus.state === "conflict"
+                        ? `${undoRedoSaveStatus.conflictCount} undo or redo change${undoRedoSaveStatus.conflictCount === 1 ? "" : "s"} conflict with saved values. Apply them to the latest saved values?`
+                        : undoRedoSaveStatus.state === "mixed"
+                          ? `${undoRedoSaveStatus.savingCount} saving; ${undoRedoSaveStatus.failedCount} need retry; ${undoRedoSaveStatus.conflictCount} conflict${undoRedoSaveStatus.conflictCount === 1 ? "" : "s"}.`
+                          : `Undo or redo is visible here, but ${undoRedoSaveStatus.failedCount} change${undoRedoSaveStatus.failedCount === 1 ? "" : "s"} has not been saved.`}
+                    {undoRedoSaveStatus.savingCount === 0 && (
+                      <Button variant="tertiary" onClick={() => dispatch(retryUndoRedoSave())}>
+                        {undoRedoSaveStatus.conflictCount > 0 ? "Retry / apply" : "Try again"}
+                      </Button>
+                    )}
                   </div>
                 )}
                 <ExistingCreditsDrawer

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import { searchYouTubeVideos } from "../../api/auth";
 import YouTubeVideoPicker from "./YouTubeVideoPicker";
@@ -136,6 +136,39 @@ describe("YouTubeVideoPicker", () => {
 
     await screen.findByText("Living Hope (Official Video)");
     expect(screen.getByText("Search YouTube:")).toHaveClass("text-gray-200");
+  });
+
+  it("clears visible results and ignores a pending response after search clear", async () => {
+    let resolveSearch: (result: Awaited<ReturnType<typeof searchYouTubeVideos>>) => void = () => undefined;
+    mockSearch.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSearch = resolve; }),
+    );
+
+    render(
+      <YouTubeVideoPicker
+        isOpen
+        onClose={jest.fn()}
+        title="Living Hope"
+        artist="Phil Wickham"
+        onSelect={jest.fn()}
+      />,
+    );
+
+    const queryInput = screen.getByLabelText("Search YouTube:");
+    expect(queryInput).toHaveValue("Living Hope Phil Wickham");
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(queryInput).toHaveValue("");
+
+    await act(async () => {
+      resolveSearch({
+        query: "Living Hope Phil Wickham",
+        cached: false,
+        results: [firstResult],
+      });
+    });
+
+    expect(screen.queryByText(firstResult.title)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear search" })).not.toBeInTheDocument();
   });
 
   it("previews in-app with one player, switches videos, and never saves or navigates", async () => {

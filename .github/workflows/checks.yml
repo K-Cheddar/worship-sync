@@ -164,8 +164,14 @@ jobs:
       - name: Install client dependencies
         run: npm ci --prefix client
 
+      - name: Test build artifact credential scanner
+        run: node --test client/scripts/security/scan-build-artifacts.test.mjs
+
       - name: Build Heroku production bundle
         run: npm run build:heroku --prefix client
+
+      - name: Scan Heroku build artifacts for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist
 
   electron_build:
     name: Electron production build
@@ -202,6 +208,9 @@ jobs:
 
       - name: Build Electron bundles
         run: npm run build:electron --prefix client
+
+      - name: Scan Electron bundles for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist-electron
 
   # Keep this status name stable for branch protection; it only aggregates CI.
   checks:

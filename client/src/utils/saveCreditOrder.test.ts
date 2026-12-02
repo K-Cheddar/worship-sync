@@ -1,4 +1,4 @@
-import { saveCreditOrder } from "./saveCreditOrder";
+import { saveCreditOrder, saveCreditOrderMutations } from "./saveCreditOrder";
 import { applyOrderedIdMoves } from "./applyOrderedIdMoves";
 
 const fixture = (creditIds: string[]) => {
@@ -78,6 +78,53 @@ describe("credits index persistence", () => {
     await Promise.all([add, remove]);
     expect(f.current().creditIds).toEqual(["a"]);
     expect(f.put).toHaveBeenCalledTimes(2);
+  });
+
+  it("replays a newer reversal after an uncertain write while preserving peer membership", async () => {
+    const f = fixture(["a", "b", "c"]);
+    const write = f.put.getMockImplementation()!;
+    const outcome = {} as { value?: "not_committed" | "uncertain" };
+    f.put.mockImplementationOnce(async next => {
+      await write(next);
+      throw new Error("The write committed but its response was lost");
+    });
+
+    const original = { before: ["a", "b", "c"], intended: ["b", "a", "c"], writeOutcome: outcome };
+    await expect(saveCreditOrderMutations(f.db, "a", [original]))
+      .rejects.toThrow("response was lost");
+    expect(outcome.value).toBe("uncertain");
+    expect(f.current().creditIds).toEqual(["b", "a", "c"]);
+
+    // A peer removes C and adds an independent row before the operator's newer
+    // intention is saved. The retry must replay both local actions in order.
+    await write({ ...f.current(), creditIds: ["b", "a", "peer"] });
+    const saved = await saveCreditOrderMutations(f.db, "a", [
+      original,
+      { before: ["b", "a", "c"], intended: ["a", "b", "c"], writeOutcome: {} },
+    ]);
+
+    expect(saved?.creditIds).toEqual(["a", "b", "peer"]);
+    expect(saved?.creditIds).not.toContain("c");
+  });
+
+  it("drops an inverse of a known uncommitted move without moving a peer row", async () => {
+    const f = fixture(["a", "b"]);
+    const outcome = {} as { value?: "not_committed" | "uncertain" };
+    const move = { before: ["a", "b"], intended: ["b", "a"], writeOutcome: outcome };
+    f.put.mockRejectedValueOnce(new Error("The local write did not commit"));
+    await expect(saveCreditOrderMutations(f.db, "a", [move])).rejects.toThrow("did not commit");
+    expect(outcome.value).toBe("not_committed");
+
+    await f.put({ ...f.current(), creditIds: ["a", "peer"] });
+    const beforeRetry = f.put.mock.calls.length;
+    const saved = await saveCreditOrderMutations(f.db, "a", [
+      move,
+      { before: ["b", "a"], intended: ["a", "b"], writeOutcome: {} },
+    ]);
+
+    expect(saved).toBeUndefined();
+    expect(f.current().creditIds).toEqual(["a", "peer"]);
+    expect(f.put).toHaveBeenCalledTimes(beforeRetry);
   });
 
   it("does not materialize starter credits when an empty index has no authored order change", async () => {

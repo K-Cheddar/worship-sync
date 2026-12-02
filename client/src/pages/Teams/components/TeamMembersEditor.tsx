@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import { MoreHorizontal, Plus, Trash2, UserPlus } from "lucide-react";
 import Button from "../../../components/Button/Button";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import MemberAvatar from "../../../components/MemberAvatar/MemberAvatar";
 import {
   DropdownMenu,
@@ -200,7 +200,7 @@ const TeamMembersEditor = ({
 
       {canEditMembership ? (
         <div className="min-w-0 space-y-2">
-          <Input
+          <SearchInput
             label="Add members"
             placeholder="Search members to add..."
             value={searchQuery}

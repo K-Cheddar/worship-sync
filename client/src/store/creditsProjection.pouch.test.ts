@@ -26,7 +26,11 @@ function database(name = `credits-pilot-${++nextDb}`) {
   return db;
 }
 
-function controller(db: PouchDB.Database, initial = outline) {
+function controller(
+  db: PouchDB.Database,
+  initial = outline,
+  publish = jest.fn(),
+) {
   const initialState = { present: {
     itemLists: { activeList: { _id: initial }, selectedList: { _id: initial } },
     credits: creditsSlice.getInitialState(),
@@ -43,7 +47,6 @@ function controller(db: PouchDB.Database, initial = outline) {
       undoable,
     },
   });
-  const publish = jest.fn();
   let current = true;
   const projection = startCreditsProjection(db, {
     ...store, getState: () => store.getState() as unknown as RootState,
@@ -90,6 +93,88 @@ it("re-reads the active PouchDB winner before republishing after synchronization
   await waitFor(() => expect(work.publish).toHaveBeenLastCalledWith([
     expect.objectContaining({ id: "band", text: "Pulled winner" }),
   ]));
+});
+
+it("does not let a refresh requested during an older read be consumed by that read", async () => {
+  const db = database();
+  await seed(db);
+  const allDocs = db.allDocs.bind(db);
+  let release!: () => void;
+  let started!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  const reading = new Promise<void>(resolve => { started = resolve; });
+  let delayedSnapshot = false;
+  let membershipReads = 0;
+  const held = {
+    name: db.name,
+    changes: db.changes.bind(db),
+    allDocs: async (options: PouchDB.Core.AllDocsOptions) => {
+      const snapshot = await allDocs(options);
+      if ("keys" in options && Array.isArray(options.keys) && options.keys.length === 2) {
+        membershipReads += 1;
+        if (!delayedSnapshot) {
+          delayedSnapshot = true;
+          started();
+          await delayed;
+        }
+      }
+      return snapshot;
+    },
+  } as unknown as PouchDB.Database;
+  const work = controller(held);
+  await reading;
+  work.stopFeed();
+
+  const current = await db.get<DBCredit>(rowId);
+  await db.put({ ...current, text: "Saved during the outstanding read" });
+  work.projection.republishActive();
+  work.projection.republishActive();
+  release();
+
+  await waitFor(() => expect(work.publish).toHaveBeenLastCalledWith([
+    expect.objectContaining({ id: "band", text: "Saved during the outstanding read" }),
+  ]));
+  expect(work.credits().list[0]?.text).toBe("Saved during the outstanding read");
+  // Two refreshes during one read coalesce into one fresh membership snapshot.
+  expect(membershipReads).toBe(2);
+});
+
+it("retains a rejected publication until a later authoritative refresh accepts it", async () => {
+  const db = database();
+  await seed(db);
+  const publish = jest.fn()
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(true);
+  const work = controller(db, outline, publish);
+
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(publish).toHaveBeenCalledTimes(1);
+
+  work.projection.republishActive();
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(publish).toHaveBeenCalledTimes(2);
+  expect(publish).toHaveBeenLastCalledWith([
+    expect.objectContaining({ id: "band", text: "Original" }),
+  ]);
+});
+
+it("retries transient publication failures a bounded number of times and resumes after a new refresh", async () => {
+  const db = database();
+  await seed(db);
+  const publish = jest.fn().mockReturnValue("retry");
+  const work = controller(db, outline, publish);
+
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(4), { timeout: 18000 });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  expect(publish).toHaveBeenCalledTimes(4);
+
+  publish.mockReturnValueOnce(true);
+  work.projection.republishActive();
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(5));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  expect(publish).toHaveBeenCalledTimes(5);
 });
 
 it("ignores passive navigation, unrelated content, duplicate notifications, hidden edits and inactive credits", async () => {

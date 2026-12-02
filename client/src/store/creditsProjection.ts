@@ -28,6 +28,7 @@ type Snapshot = {
 export type CreditsPublicationSource = Pick<Snapshot, "list" | "order" | "revisions" | "missingIndex">;
 
 type Change = { id: string; seq: string | number; doc?: unknown; deleted?: boolean };
+type PublicationResult = boolean | void | "retry" | "deferred" | Promise<boolean | void | "retry" | "deferred">;
 
 async function readCredits(db: PouchDB.Database, outlineId: string): Promise<Snapshot> {
   const id = getCreditsDocId(outlineId);
@@ -117,7 +118,7 @@ export function startCreditsProjection(
   db: PouchDB.Database,
   store: CreditsStore,
   isCurrentSession: () => boolean,
-  publishActive: (credits: CreditsInfo[]) => void,
+  publishActive: (credits: CreditsInfo[]) => PublicationResult,
 ) {
   const { dispatch, getState, subscribe } = store;
   let stopped = false;
@@ -133,7 +134,25 @@ export function startCreditsProjection(
   let epoch = 0;
   let reading = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let publicationRetryCount = 0;
+  let publicationRetryDelay = 0;
+  const publicationRetryDelays = [1000, 3000, 10000];
   const current = () => !stopped && isCurrentSession();
+
+  const resetPublicationRetries = () => {
+    publicationRetryCount = 0;
+    publicationRetryDelay = 0;
+  };
+
+  const retryActivePublication = () => {
+    if (publicationRetryCount >= publicationRetryDelays.length) {
+      activeDirty = false;
+      return;
+    }
+    publicationRetryDelay = publicationRetryDelays[publicationRetryCount++];
+    activeDirty = true;
+    if (!reading) schedule(publicationRetryDelay);
+  };
 
   const schedule = (delay = 0) => {
     if (!current() || reading || timer !== undefined) return;
@@ -158,9 +177,32 @@ export function startCreditsProjection(
     const previous = activeApplied;
     activeApplied = snapshot;
     const visible = snapshot.list.filter(credit => !credit.hidden);
-    if (activePublishRequired || !previous || !isEqual(previous.list.filter(credit => !credit.hidden), visible)) {
-      activePublishRequired = false;
-      publishActive(visible);
+    if (!activePublishRequired && previous &&
+        isEqual(previous.list.filter(credit => !credit.hidden), visible)) return;
+
+    // Keep the publication requirement until this exact snapshot is accepted.
+    activePublishRequired = true;
+    const publicationEpoch = epoch;
+    const acknowledge = (result: boolean | void | "retry" | "deferred") => {
+      if (!current() || publicationEpoch !== epoch) return;
+      if (result === true || result === undefined) {
+        activePublishRequired = false;
+        resetPublicationRetries();
+      } else {
+        activePublishRequired = true;
+        if (result === "retry") retryActivePublication();
+        else activeDirty = false;
+      }
+    };
+    try {
+      const result = publishActive(visible);
+      if (result && typeof result === "object" && "then" in result) {
+        void Promise.resolve(result).then(acknowledge, () => acknowledge("retry"));
+      } else {
+        acknowledge(result);
+      }
+    } catch {
+      acknowledge("retry");
     }
   };
 
@@ -203,7 +245,10 @@ export function startCreditsProjection(
       }
     } finally {
       reading = false;
-      if (selectedDirty || activeDirty || historyDirty) schedule(retry);
+      if (selectedDirty || activeDirty || historyDirty) {
+        schedule(Math.max(retry, publicationRetryDelay));
+        publicationRetryDelay = 0;
+      }
     }
   };
 
@@ -215,9 +260,15 @@ export function startCreditsProjection(
     if (nextActive === active && nextSelected === selected) return;
     epoch++;
     if (nextActive !== active) {
+      resetPublicationRetries();
       active = nextActive;
       activeApplied = undefined;
       activeDirty = !!active;
+    } else if (selected !== nextSelected && activePublishRequired) {
+      // Selection reads share an epoch with the active publication. Re-read
+      // the active winner if a selection change invalidates an outstanding
+      // publication acknowledgement.
+      activeDirty ||= !!active;
     }
     if (nextSelected !== selected) {
       selected = nextSelected;
@@ -237,8 +288,16 @@ export function startCreditsProjection(
       if (!current() || !active) return;
       // Re-read the winner before publishing after replication settles. The
       // prior snapshot may predate the pull that just completed.
+      // Supersede any read that began before this refresh request, even when
+      // activeDirty was already true for that older read.
+      epoch++;
+      resetPublicationRetries();
       activeDirty = true;
       activePublishRequired = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       schedule();
     },
     onDocumentChanges(changes: readonly Change[]) {
@@ -259,6 +318,8 @@ export function startCreditsProjection(
       const historyChanged = !!selected && changes.some(change => change.id.startsWith(CREDIT_HISTORY_ID_PREFIX));
       if (!selectionChanges.length && !liveChanges.length && !historyChanged) return;
       epoch++;
+      if (!liveChanges.length && activePublishRequired) activeDirty ||= !!active;
+      if (liveChanges.length) resetPublicationRetries();
       if (selectionChanges.length) {
         const next = !selectedDirty && selected && selectedApplied && applyRowChanges(selectedApplied, selected, selectionChanges);
         if (next && selected) applySelected(next, selected);

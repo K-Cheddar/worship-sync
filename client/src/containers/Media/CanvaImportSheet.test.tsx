@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -1012,6 +1012,36 @@ const setCanvaDesignList = (pageCount = 4) => {
     continuation: "",
   });
 };
+
+test("a stale Canva search response cannot replace the results returned by clearing search", async () => {
+  setCanvaDesignList(1);
+  render(<MemoryRouter><GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
+    <CanvaImportSheet open onOpenChange={jest.fn()} onImageComplete={jest.fn()} onVideoComplete={jest.fn()} onImageRefresh={jest.fn()} onVideoRefresh={jest.fn()} existingMedia={[]} />
+  </GlobalInfoContext.Provider></MemoryRouter>);
+  expect(await screen.findByRole("button", { name: /Progress Deck/ })).toBeInTheDocument();
+
+  const pending = new Map<string, (value: { items: { id: string; title: string; thumbnailUrl: string; pageCount: number; updatedAt: number; editUrl: string; viewUrl: string }[]; continuation: string }) => void>();
+  jest.mocked(listCanvaDesigns).mockReset().mockImplementation((_church, search = "") =>
+    new Promise(resolve => pending.set(search, resolve)) as never);
+  const searchInput = screen.getByLabelText(/Search Canva/);
+  fireEvent.change(searchInput, { target: { value: "stale" } });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await waitFor(() => expect(pending.has("stale")).toBe(true));
+
+  fireEvent.change(searchInput, { target: { value: "" } });
+  await waitFor(() => expect(pending.has("")).toBe(true));
+  const design = (id: string, title: string) => ({
+    id, title, thumbnailUrl: "https://example.test/design.png", pageCount: 1, updatedAt: 100,
+    editUrl: `https://www.canva.com/design/${id}/edit`,
+    viewUrl: `https://www.canva.com/design/${id}/view`,
+  });
+  await act(async () => pending.get("")?.({ items: [design("clear", "Cleared Results")], continuation: "" }));
+  expect(await screen.findByRole("button", { name: /Cleared Results/ })).toBeInTheDocument();
+
+  await act(async () => pending.get("stale")?.({ items: [design("stale", "Stale Results")], continuation: "" }));
+  expect(screen.queryByText("Stale Results")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: /Cleared Results/ })).toBeInTheDocument();
+});
 
 const makeProgressAssets = (count: number) => Array.from({ length: count }, (_, index) => {
   const page = index + 1;

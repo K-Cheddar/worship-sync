@@ -96,8 +96,11 @@ import {
 } from "../types";
 import { allDocsSlice } from "./allDocsSlice";
 import { selectSongLibrary } from "./songLibrarySelectors";
-import { saveCreditOrder } from "../utils/saveCreditOrder";
-import { creditsSlice } from "./creditsSlice";
+import {
+  saveCreditOrderMutations,
+  type CreditOrderMutation,
+} from "../utils/saveCreditOrder";
+import { creditsSlice, type CreditSetting } from "./creditsSlice";
 import {
   timersSlice,
   reconcileTimersFromDocs,
@@ -174,6 +177,7 @@ import { recordStartupAggregate } from "../utils/startupDiagnostics";
 import {
   putCreditDoc,
   persistStarterCreditRows,
+  CreditDraftConflict,
   migrateLegacyCreditsToActiveOutlineIfNeeded,
 } from "../utils/dbUtils";
 import { applyPouchAudit } from "@/utils/pouchAudit";
@@ -1197,6 +1201,8 @@ const excludedActions: string[] = [
   creditsSlice.actions.restoreCreditsAfterUndo.toString(),
   creditsSlice.actions.setOrderSaveFailed.toString(),
   creditsSlice.actions.retryCreditOrderSave.toString(),
+  creditsSlice.actions.setUndoRedoSaveStatus.toString(),
+  creditsSlice.actions.retryUndoRedoSave.toString(),
   creditsSlice.actions.initiateLiveCredits.toString(),
   creditsSlice.actions.updateCreditsListFromRemote.toString(),
   creditsSlice.actions.markStarterCreditsPersisted.toString(),
@@ -3697,24 +3703,330 @@ type CreditOrderIntent = {
   before: string[];
   after: string[];
   starterRows?: CreditsInfo[];
+  writeOutcome: { value?: "not_committed" | "uncertain" };
 };
 
-const failedCreditOrders = new WeakMap<PouchDB.Database, Map<string, CreditOrderIntent[]>>();
+type PendingCreditOrderRecovery = {
+  session: symbol | null;
+  version: number;
+  intents: CreditOrderIntent[];
+};
+
+const pendingCreditOrders = new WeakMap<PouchDB.Database, Map<string, PendingCreditOrderRecovery>>();
+const creditOrderVersions = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Map<string, number>>
+>();
+const creditOrderRetries = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Set<string>>
+>();
+
+function nextCreditOrderVersion(database: PouchDB.Database, session: symbol | null, outline: string) {
+  let sessions = creditOrderVersions.get(database);
+  if (!sessions) {
+    sessions = new Map();
+    creditOrderVersions.set(database, sessions);
+  }
+  let versions = sessions.get(session);
+  if (!versions) {
+    versions = new Map();
+    sessions.set(session, versions);
+  }
+  const next = (versions.get(outline) ?? 0) + 1;
+  versions.set(outline, next);
+  return next;
+}
+
+function creditOrderRecoveryMap(database: PouchDB.Database) {
+  let recoveries = pendingCreditOrders.get(database);
+  if (!recoveries) {
+    recoveries = new Map();
+    pendingCreditOrders.set(database, recoveries);
+  }
+  return recoveries;
+}
 
 function currentCreditsOutline(state: RootState) {
   return state.undoable.present.itemLists.selectedList?._id ?? state.undoable.present.itemLists.activeList?._id;
 }
 
+type CreditUndoRedoField = "heading" | "text" | "hidden";
+type PendingCreditUndoRedo =
+  | {
+      key: string;
+      kind: "row";
+      id: string;
+      field: CreditUndoRedoField;
+      baseline: CreditsInfo;
+      desired: CreditsInfo;
+      projected: CreditsInfo;
+      state: "saving" | "failed" | "conflict";
+      version: number;
+    }
+  | {
+      key: string;
+      kind: "setting";
+      field: CreditSetting;
+      baseline: string;
+      desired: string;
+      state: "saving" | "failed" | "conflict";
+      version: number;
+    };
+
+const pendingCreditUndoRedo = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Map<string, Map<string, PendingCreditUndoRedo>>>
+>();
+const creditUndoRedoVersions = new WeakMap<PouchDB.Database, Map<string, number>>();
+const CREDIT_SETTINGS_RECOVERY_SCOPE = "__credits-settings__";
+
+function getCreditUndoRedoEntries(
+  database: PouchDB.Database,
+  session: symbol | null,
+  outline: string,
+  create = false,
+) {
+  let sessions = pendingCreditUndoRedo.get(database);
+  if (!sessions && create) {
+    sessions = new Map();
+    pendingCreditUndoRedo.set(database, sessions);
+  }
+  let outlines = sessions?.get(session);
+  if (!outlines && create) {
+    outlines = new Map();
+    sessions?.set(session, outlines);
+  }
+  let entries = outlines?.get(outline);
+  if (!entries && create) {
+    entries = new Map();
+    outlines?.set(outline, entries);
+  }
+  return entries;
+}
+
+function nextCreditUndoRedoVersion(database: PouchDB.Database, scope: string) {
+  const versions = creditUndoRedoVersions.get(database) ?? new Map<string, number>();
+  const next = (versions.get(scope) ?? 0) + 1;
+  versions.set(scope, next);
+  creditUndoRedoVersions.set(database, versions);
+  return next;
+}
+
+function creditUndoRedoStatus(entries?: Map<string, PendingCreditUndoRedo>) {
+  if (!entries?.size) return undefined;
+  const values = [...entries.values()];
+  const savingCount = values.filter(entry => entry.state === "saving").length;
+  const failedCount = values.filter(entry => entry.state === "failed").length;
+  const conflictCount = values.filter(entry => entry.state === "conflict").length;
+  const categories = [savingCount, failedCount, conflictCount].filter(Boolean).length;
+  return {
+    state: categories > 1 ? "mixed" as const
+      : savingCount ? "saving" as const
+        : conflictCount ? "conflict" as const : "failed" as const,
+    count: values.length,
+    savingCount,
+    failedCount,
+    conflictCount,
+  };
+}
+
+function refreshCreditUndoRedoStatus(
+  database: PouchDB.Database,
+  session: symbol | null,
+  outline: string,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+) {
+  const root = listenerApi.getState() as RootState;
+  const credits = root.undoable.present.credits;
+  if (currentCreditsOutline(root) !== outline || credits.indexOwner?.database !== database.name ||
+      credits.indexOwner.outlineId !== outline ||
+      getContentDatabaseSessionToken(database.name) !== session || db !== database) return;
+  const entries = new Map([
+    ...(getCreditUndoRedoEntries(database, session, outline) ?? []),
+    ...(getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE) ?? []),
+  ]);
+  listenerApi.dispatch(creditsSlice.actions.setUndoRedoSaveStatus(creditUndoRedoStatus(entries)));
+}
+
+function creditUndoRedoEntryScope(outline: string, entry: PendingCreditUndoRedo) {
+  return entry.kind === "setting" ? CREDIT_SETTINGS_RECOVERY_SCOPE : outline;
+}
+
+function refreshCurrentCreditUndoRedoStatus(
+  database: PouchDB.Database,
+  session: symbol | null,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+) {
+  const outline = currentCreditsOutline(listenerApi.getState() as RootState);
+  if (outline) refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+}
+
+function undoRedoEntryMatchesProjection(
+  entry: PendingCreditUndoRedo,
+  outline: string,
+  database: PouchDB.Database,
+  listenerApi: { getState: () => unknown },
+) {
+  const credits = (listenerApi.getState() as RootState).undoable.present.credits;
+  if (entry.kind === "setting") return credits[entry.field] === entry.desired;
+  if (credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return false;
+  const row = credits.list.find(credit => credit.id === entry.id);
+  return Boolean(row && row[entry.field] === entry.projected[entry.field]);
+}
+
+listenerMiddleware.startListening({
+  matcher: creditsSlice.actions.initiateCreditsList.match,
+  effect: (_action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const credits = root.undoable.present.credits;
+    if (!database || !outline || credits.indexOwner?.database !== database.name ||
+        credits.indexOwner.outlineId !== outline) return;
+    refreshCreditUndoRedoStatus(
+      database,
+      getContentDatabaseSessionToken(database.name),
+      outline,
+      listenerApi,
+    );
+  },
+});
+
+async function persistCreditUndoRedoEntry(
+  database: PouchDB.Database,
+  outline: string,
+  session: symbol | null,
+  entry: PendingCreditUndoRedo,
+  isCurrent: () => boolean,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+  applyConflict = false,
+  canBroadcast: () => boolean = isCurrent,
+) {
+  const entryOutline = creditUndoRedoEntryScope(outline, entry);
+  const entries = getCreditUndoRedoEntries(database, session, entryOutline);
+  const isLatest = () => entries?.get(entry.key)?.version === entry.version;
+  const isTargetCurrent = () => isCurrent() && isLatest() &&
+    undoRedoEntryMatchesProjection(entry, outline, database, listenerApi);
+  try {
+    if (entry.kind === "row") {
+      const fieldValue = entry.desired[entry.field];
+      const patch = { id: entry.id, [entry.field]: fieldValue } as
+        Pick<CreditsInfo, "id"> & Partial<Omit<CreditsInfo, "id">>;
+      const baseline = { id: entry.id, [entry.field]: entry.baseline[entry.field] } as CreditsInfo;
+      const saved = await putCreditDoc(database, outline, patch, {
+        baseline: applyConflict ? undefined : baseline,
+        canCommit: isTargetCurrent,
+      });
+      if (!isCurrent() || !isLatest()) return;
+      if (!saved) throw new Error("The credit is no longer available in this outline.");
+      if (isLatest() && canBroadcast()) broadcastCreditsUpdate([saved]);
+    } else {
+      const firebase = globalFireDbInfo?.db;
+      const church = globalFireDbInfo?.churchId;
+      if (!firebase || !church) throw new Error("The credits settings connection is unavailable.");
+      const canWrite = () => isCurrent() && globalFireDbInfo?.db === firebase &&
+        globalFireDbInfo?.churchId === church && globalFireDbInfo.writeCapabilities?.presentation &&
+        isTargetCurrent();
+      let conflict = false;
+      let initialNullSeen = false;
+      const result = await runTransaction(
+        ref(firebase, getChurchDataPath(church, "credits", entry.field)),
+        (currentValue: unknown) => {
+          conflict = false;
+          if (!canWrite() || !isLatest()) return;
+          if (_.isEqual(currentValue, entry.desired)) return;
+          // Firebase first calls the updater with its local null cache, then
+          // calls again with the authoritative server value.
+          if (currentValue === null && !initialNullSeen) {
+            initialNullSeen = true;
+            return entry.baseline;
+          }
+          if (!applyConflict && !_.isEqual(currentValue, entry.baseline)) {
+            conflict = true;
+            return;
+          }
+          return entry.desired;
+        },
+      );
+      if (!isCurrent() || !isLatest()) return;
+      if (conflict) throw new CreditDraftConflict("The credits setting changed elsewhere.");
+      if (!result.committed && !_.isEqual(result.snapshot.val(), entry.desired)) {
+        throw new Error("The credits setting was not saved.");
+      }
+    }
+
+    if (!isCurrent() || !isLatest()) return;
+    if (!isTargetCurrent()) {
+      entries?.delete(entry.key);
+      if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+      else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      return;
+    }
+    entries?.delete(entry.key);
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+  } catch (error) {
+    if (!isCurrent() || !isLatest()) return;
+    entry.state = error instanceof CreditDraftConflict ? "conflict" : "failed";
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    console.error("Could not undo or redo a credits edit", error);
+  }
+}
+
 async function runCreditOrder(
   database: PouchDB.Database,
   outline: string,
-  intent: CreditOrderIntent,
+  intents: readonly CreditOrderIntent[],
   canCommit?: () => boolean,
 ) {
-  if (intent.starterRows) {
-    await persistStarterCreditRows(database, outline, intent.starterRows, canCommit ?? (() => true));
+  const starterRows = [...new Map(
+    intents.flatMap(intent => intent.starterRows ?? []).map(credit => [credit.id, credit]),
+  ).values()];
+  if (starterRows.length) {
+    await persistStarterCreditRows(database, outline, starterRows, canCommit ?? (() => true));
   }
-  return saveCreditOrder(database, outline, intent.before, intent.after, !!intent.starterRows, canCommit);
+  const mutations: CreditOrderMutation[] = intents.map(intent => ({
+    before: intent.before,
+    intended: intent.after,
+    baselineWasStarter: Boolean(intent.starterRows),
+    writeOutcome: intent.writeOutcome,
+  }));
+  return saveCreditOrderMutations(database, outline, mutations, canCommit);
+}
+
+async function persistCreditOrderIntent(
+  database: PouchDB.Database,
+  outline: string,
+  intent: CreditOrderIntent,
+  session: symbol | null,
+  isCurrent: () => boolean,
+  indicateFailure: (failed: boolean) => void,
+  onSaved: (saved: DBCredits) => void,
+) {
+  const recoveries = creditOrderRecoveryMap(database);
+  const previous = recoveries.get(outline);
+  const pending: PendingCreditOrderRecovery = {
+    session,
+    version: nextCreditOrderVersion(database, session, outline),
+    intents: [...(previous?.session === session ? previous.intents : []), intent],
+  };
+  recoveries.set(outline, pending);
+  const isLatest = () => recoveries.get(outline) === pending;
+
+  try {
+    const saved = await runCreditOrder(database, outline, pending.intents,
+      () => isCurrent() && isLatest());
+    if (!isCurrent() || !isLatest()) return;
+    recoveries.delete(outline);
+    indicateFailure(false);
+    if (saved) onSaved(saved);
+  } catch (error) {
+    if (!isCurrent() || !isLatest()) return;
+    indicateFailure(true);
+    console.error("Could not save credits order", error);
+  }
 }
 
 // The index has one writer per explicit intent. Successful direct writes use
@@ -3737,35 +4049,57 @@ listenerMiddleware.startListening({
         credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return;
     const session = getContentDatabaseSessionToken(database.name);
     const church = globalFireDbInfo?.churchId;
-    const sameSession = () => db === database && globalFireDbInfo?.churchId === church &&
-      getContentDatabaseSessionToken(database.name) === session;
+    const sameSession = () => getContentDatabaseSessionToken(database.name) === session;
+    const sameView = () => sameSession() && db === database && globalFireDbInfo?.churchId === church;
     const indicate = (failed: boolean) => {
-      if (sameSession() && currentCreditsOutline(listenerApi.getState() as RootState) === outline) {
+      if (sameView() && currentCreditsOutline(listenerApi.getState() as RootState) === outline) {
         listenerApi.dispatch(creditsSlice.actions.setOrderSaveFailed(failed));
       }
     };
-    const failuresByOutline = failedCreditOrders.get(database) ?? new Map<string, CreditOrderIntent[]>();
+    const recoveries = creditOrderRecoveryMap(database);
     if (creditsSlice.actions.initiateCreditsList.match(action)) {
-      indicate(Boolean(failuresByOutline.get(outline)?.length));
+      const recovery = recoveries.get(outline);
+      indicate(recovery?.session === session && recovery.intents.length > 0);
       return;
     }
 
     if (creditsSlice.actions.retryCreditOrderSave.match(action)) {
-      const failures = failuresByOutline.get(outline);
-      if (!failures?.length) return;
-      failuresByOutline.delete(outline);
-      indicate(false);
-      for (const intent of failures) {
-        if (!sameSession()) return;
-        try {
-          const saved = await runCreditOrder(database, outline, intent, sameSession);
-          if (saved && sameSession()) broadcastCreditsUpdate([saved]);
-        } catch (error) {
-          failuresByOutline.set(outline, [...(failuresByOutline.get(outline) ?? []), intent]);
+      const existing = recoveries.get(outline);
+      if (existing?.session !== session || !existing.intents.length) return;
+      let sessions = creditOrderRetries.get(database);
+      if (!sessions) {
+        sessions = new Map();
+        creditOrderRetries.set(database, sessions);
+      }
+      let retrying = sessions.get(session);
+      if (!retrying) {
+        retrying = new Set();
+        sessions.set(session, retrying);
+      }
+      if (retrying.has(outline)) return;
+      retrying.add(outline);
+      const recovery: PendingCreditOrderRecovery = {
+        ...existing,
+        version: nextCreditOrderVersion(database, session, outline),
+      };
+      recoveries.set(outline, recovery);
+      const isLatest = () => recoveries.get(outline) === recovery;
+      try {
+        const saved = await runCreditOrder(database, outline, recovery.intents,
+          () => sameSession() && isLatest());
+        if (sameSession() && isLatest()) {
+          recoveries.delete(outline);
+          indicate(false);
+          if (saved) broadcastCreditsUpdate([saved]);
+        }
+      } catch (error) {
+        if (sameSession() && isLatest()) {
+          indicate(true);
           console.error("Could not save credits order", error);
         }
+      } finally {
+        retrying.delete(outline);
       }
-      indicate(Boolean(failuresByOutline.get(outline)?.length));
       return;
     }
 
@@ -3775,18 +4109,12 @@ listenerMiddleware.startListening({
       before: edit.before,
       after: edit.after,
       starterRows: edit.starter ? credits.list.filter(credit => edit.before.includes(credit.id)) : undefined,
+      writeOutcome: {},
     };
-    try {
-      // An accepted local write stays on this captured database and outline.
-      const saved = await runCreditOrder(database, outline, intent);
-      if (saved && sameSession()) broadcastCreditsUpdate([saved]);
-    } catch (error) {
-      if (!sameSession()) return;
-      failuresByOutline.set(outline, [...(failuresByOutline.get(outline) ?? []), intent]);
-      failedCreditOrders.set(database, failuresByOutline);
-      indicate(true);
-      console.error("Could not save credits order", error);
-    }
+    // The captured database and outline remain the mutation owner. A later
+    // order edit is folded into this retained intention before one final put.
+    await persistCreditOrderIntent(database, outline, intent, session, sameSession,
+      indicate, saved => { if (sameView()) broadcastCreditsUpdate([saved]); });
   },
 });
 
@@ -3812,30 +4140,143 @@ listenerMiddleware.startListening({
     if (!edit || !database || !outline || owner?.database !== database.name || owner.outlineId !== outline) return;
     const session = getContentDatabaseSessionToken(database.name);
     const church = globalFireDbInfo?.churchId;
-    const canCommit = () => db === database && globalFireDbInfo?.churchId === church &&
-      getContentDatabaseSessionToken(database.name) === session;
-    try {
-      if (edit.kind === "order") {
-        const saved = await saveCreditOrder(database, outline, undo ? edit.after : edit.before,
-          undo ? edit.before : edit.after, false, canCommit);
-        if (saved && canCommit()) broadcastCreditsUpdate([saved]);
-      } else if (edit.kind === "row") {
-        const baseline = undo ? edit.after : edit.before;
-        const desired = undo ? edit.before : edit.after;
-        const patch = {
+    const canCommit = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
+    const canBroadcast = () => canCommit() && db === database && globalFireDbInfo?.churchId === church &&
+      currentCreditsOutline(listenerApi.getState() as RootState) === outline;
+
+    if (edit.kind === "order") {
+      const indicate = (failed: boolean) => {
+        if (canBroadcast()) {
+          listenerApi.dispatch(creditsSlice.actions.setOrderSaveFailed(failed));
+        }
+      };
+      const intent: CreditOrderIntent = {
+        before: undo ? edit.after : edit.before,
+        after: undo ? edit.before : edit.after,
+        writeOutcome: {},
+      };
+      await persistCreditOrderIntent(database, outline, intent, session, canCommit,
+        indicate, saved => { if (canBroadcast()) broadcastCreditsUpdate([saved]); });
+      return;
+    }
+
+    const entries = getCreditUndoRedoEntries(
+      database,
+      session,
+      edit.kind === "setting" ? CREDIT_SETTINGS_RECOVERY_SCOPE : outline,
+      true,
+    )!;
+    if (edit.kind === "row") {
+      const baseline = undo ? edit.after : edit.before;
+      const desired = undo ? edit.before : edit.after;
+      const fields: CreditUndoRedoField[] = (["heading", "text", "hidden"] as const)
+        .filter(field => baseline[field] !== desired[field]);
+      const pending: PendingCreditUndoRedo[] = [];
+      for (const field of fields) {
+        const key = JSON.stringify(["row", desired.id, field]);
+        const entry: PendingCreditUndoRedo = {
+          key,
+          kind: "row",
           id: desired.id,
-          ...(baseline.heading !== desired.heading ? { heading: desired.heading } : {}),
-          ...(baseline.text !== desired.text ? { text: desired.text } : {}),
-          ...(baseline.hidden !== desired.hidden ? { hidden: desired.hidden } : {}),
+          field,
+          baseline,
+          desired,
+          projected: restored.list.find(credit => credit.id === desired.id) ?? desired,
+          state: "saving",
+          version: nextCreditUndoRedoVersion(database, JSON.stringify([outline, key])),
         };
-        const saved = await putCreditDoc(database, outline, patch, { baseline, canCommit });
-        if (saved && canCommit()) broadcastCreditsUpdate([saved]);
-      } else if (canCommit() && church && globalFireDbInfo?.db && globalFireDbInfo.writeCapabilities?.presentation) {
-        const firebase = globalFireDbInfo.db;
-        await set(ref(firebase, getChurchDataPath(church, "credits", edit.field)), restored[edit.field]);
+        entries.set(key, entry);
+        pending.push(entry);
       }
-    } catch (error) {
-      console.error("Could not undo or redo a credits edit", error);
+      refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      for (const entry of pending) {
+        if (!entries.has(entry.key) || entries.get(entry.key)?.version !== entry.version) continue;
+        if (!undoRedoEntryMatchesProjection(entry, outline, database, listenerApi)) {
+          entries.delete(entry.key);
+          refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+          continue;
+        }
+        await persistCreditUndoRedoEntry(database, outline, session, entry, canCommit, listenerApi, false, canBroadcast);
+      }
+      return;
+    }
+
+    const desired = undo ? edit.before : edit.after;
+    const baseline = undo ? edit.after : edit.before;
+    const key = JSON.stringify(["setting", edit.field]);
+    const entry: PendingCreditUndoRedo = {
+      key,
+      kind: "setting",
+      field: edit.field,
+      baseline,
+      desired,
+      state: "saving",
+      version: nextCreditUndoRedoVersion(database, JSON.stringify([CREDIT_SETTINGS_RECOVERY_SCOPE, key])),
+    };
+    entries.set(key, entry);
+    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    await persistCreditUndoRedoEntry(database, outline, session, entry, canCommit, listenerApi, false, canBroadcast);
+  },
+});
+
+listenerMiddleware.startListening({
+  matcher: isAnyOf(creditsSlice.actions.updateCredit, creditsSlice.actions.updateCreditFromGeneration),
+  effect: (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const original = listenerApi.getOriginalState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    if (!database || !outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const id = creditsSlice.actions.updateCredit.match(action)
+      ? action.payload.id
+      : creditsSlice.actions.updateCreditFromGeneration.match(action)
+        ? action.payload.id
+        : undefined;
+    if (!id) return;
+    const before = original.undoable.present.credits.list.find(credit => credit.id === id);
+    const after = root.undoable.present.credits.list.find(credit => credit.id === id);
+    if (!before || !after) return;
+    const changedFields: CreditUndoRedoField[] = (["heading", "text", "hidden"] as const)
+      .filter(field => before[field] !== after[field]);
+    if (!changedFields.length) return;
+    const entries = getCreditUndoRedoEntries(database, session, outline);
+    for (const field of changedFields) entries?.delete(JSON.stringify(["row", id, field]));
+    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+  },
+});
+
+listenerMiddleware.startListening({
+  matcher: creditsSlice.actions.retryUndoRedoSave.match,
+  effect: async (_action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const credits = root.undoable.present.credits;
+    if (!database || !outline || credits.indexOwner?.database !== database.name ||
+        credits.indexOwner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const isCurrent = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
+    const canBroadcast = () => isCurrent() && db === database && globalFireDbInfo?.churchId === church &&
+      currentCreditsOutline(listenerApi.getState() as RootState) === outline;
+    const entries = new Map([
+      ...(getCreditUndoRedoEntries(database, session, outline) ?? []),
+      ...(getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE) ?? []),
+    ]);
+    if (!entries.size || [...entries.values()].some(entry => entry.state === "saving")) return;
+    for (const entry of entries.values()) {
+      if (!isCurrent()) return;
+      const applyConflict = entry.state === "conflict";
+      entry.state = "saving";
+      refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      await persistCreditUndoRedoEntry(
+        database, outline, session, entry, isCurrent, listenerApi, applyConflict, canBroadcast,
+      );
     }
   },
 });
@@ -3853,6 +4294,14 @@ for (const [field, author] of [
       const firebase = globalFireDbInfo?.db;
       const church = globalFireDbInfo?.churchId;
       const database = db;
+      const previousValue = (listenerApi.getOriginalState() as RootState).undoable.present.credits[field];
+      if (previousValue !== val && database) {
+        const session = getContentDatabaseSessionToken(database.name);
+        getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE)
+          ?.delete(JSON.stringify(["setting", field]));
+        const outline = currentCreditsOutline(listenerApi.getState() as RootState);
+        if (outline) refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      }
       if (!firebase || !church || !database || !globalFireDbInfo.writeCapabilities?.presentation) return;
       const session = getContentDatabaseSessionToken(database.name);
       listenerApi.cancelActiveListeners();

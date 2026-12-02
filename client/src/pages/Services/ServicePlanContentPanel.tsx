@@ -25,6 +25,7 @@ import Icon from "../../components/Icon/Icon";
 import ContentPreviewDialog from "../../components/ContentPreview/ContentPreviewDialog";
 import { createSongAudioPreview } from "../../components/ContentPreview/contentPreview";
 import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import DebouncedInput from "../../components/DebouncedInput/DebouncedInput";
 import RichTextEditor from "../../components/RichTextEditor/RichTextEditor";
 import ServiceFlowRichText from "../../components/ServiceFlowRichText/ServiceFlowRichText";
@@ -879,7 +880,7 @@ const ServicePlanContentPanel = ({
       {churchResourcePickerOpen ? (
         <Modal isOpen onClose={() => { setChurchResourcePickerOpen(false); setChurchResourceSearch(""); }} title="Choose a file" ariaLabel="Choose a file" description="Choose a library resource to attach to this plan." size="sm" surfaceClassName="rounded-lg border border-gray-700 bg-gray-900" contentPadding="p-3">
 
-            <Input
+            <SearchInput
               label="Search files"
               hideLabel
               value={churchResourceSearch}

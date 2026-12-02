@@ -37,6 +37,10 @@ import { Instance, ServiceTime, TimerInfo } from "../types";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useDispatch } from "../hooks";
 import generateRandomId from "../utils/generateRandomId";
+import {
+  clearChurchCreationAttemptId,
+  getOrCreateChurchCreationAttemptId,
+} from "../utils/churchCreationAttempt";
 import { syncTimers } from "../store/timersSlice";
 import { syncServicesFromRemote } from "../store/serviceTimesSlice";
 import {
@@ -3362,21 +3366,33 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }) => {
     setLoginState("loading");
     setAuthError("");
-    let createdPasswordUser = false;
     const auth = getHumanAuth();
     try {
       const authResult =
         method === "password"
-          ? {
-            status: "success" as const,
-            user: (
-              await createUserWithEmailAndPassword(
+          ? await (async () => {
+            const email = String(adminEmail || "").trim();
+            const signedInUser = auth.currentUser;
+            if (signedInUser?.email?.trim().toLowerCase() === email.toLowerCase()) {
+              return { status: "success" as const, user: signedInUser };
+            }
+            try {
+              const credential = await createUserWithEmailAndPassword(
                 auth,
-                String(adminEmail || "").trim(),
+                email,
                 String(password || ""),
-              )
-            ).user,
-          }
+              );
+              return { status: "success" as const, user: credential.user };
+            } catch (error) {
+              if ((error as { code?: string })?.code !== "auth/email-already-in-use") throw error;
+              const credential = await signInWithEmailAndPassword(
+                auth,
+                email,
+                String(password || ""),
+              );
+              return { status: "success" as const, user: credential.user };
+            }
+          })()
           : await authenticateHumanWithFirebase({
             method,
             email: adminEmail,
@@ -3386,19 +3402,23 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         setLoginState("error");
         return {};
       }
-      if (method === "password") {
-        createdPasswordUser = true;
-      }
       const idToken = await authResult.user.getIdToken(true);
+      const attemptEmail = authResult.user.email || adminEmail || "";
+      const provisioningAttemptId = getOrCreateChurchCreationAttemptId(
+        authResult.user.uid,
+        attemptEmail,
+      );
       const response = await createChurchAccount({
         idToken,
         churchName,
         adminName,
+        provisioningAttemptId,
         deviceId: getOrCreateDeviceId(),
         userAgent: navigator.userAgent,
         platform: navigator.platform,
         deviceLabel: getTrustedDeviceLabel(),
       });
+      clearChurchCreationAttemptId(authResult.user.uid, attemptEmail);
       if (response.requiresEmailCode && response.pendingAuthId) {
         setPendingEmailCodeSignInMethod(method);
       }
@@ -3409,12 +3429,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         verificationEmail: response.verificationEmail,
       };
     } catch (error) {
-      if (createdPasswordUser && auth.currentUser) {
-        await settleFirebaseWrite(auth.currentUser.delete());
-        await signOutFirebaseAuth(auth);
-      } else if (method !== "password") {
-        await signOutFirebaseAuth(auth);
-      }
+      // The server may already have committed the church and membership even
+      // when this request failed or its response was lost. Keep the Firebase
+      // identity so a retry can resume as the same authorized owner.
+      await signOutFirebaseAuth(auth);
       console.error("Create church error:", error);
       setAuthError(error instanceof Error ? error.message : "Could not create church");
       setLoginState("error");

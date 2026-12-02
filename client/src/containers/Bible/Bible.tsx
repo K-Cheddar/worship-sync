@@ -45,7 +45,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { formatBible } from "../../utils/overflow";
 import { setActiveItem } from "../../store/itemSlice";
 import { addItemToItemList } from "../../store/itemListSlice";
-import { ArrowLeft, Check, FileInput, Plus, X } from "lucide-react";
+import { ArrowLeft, Check, FileInput, Plus } from "lucide-react";
 import {
   selectOutputSlot,
   updateBibleDisplayInfo,
@@ -63,7 +63,7 @@ import { RootState } from "../../store/store";
 import useDebouncedEffect from "../../hooks/useDebouncedEffect";
 import Spinner from "../../components/Spinner/Spinner";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import TextArea from "../../components/TextArea/TextArea";
 import {
   Popover,
@@ -980,10 +980,7 @@ const Bible = () => {
             options={bibleVersions}
           />
           <div className="flex min-w-0 flex-1 gap-2 items-center">
-            <Input
-              svg={search ? X : undefined}
-              svgAction={() => handleSearch("")}
-              svgActionAriaLabel="Clear search"
+            <SearchInput
               value={search}
               onChange={(val) => handleSearch(val as string)}
               onKeyDown={(e) => {
@@ -995,7 +992,6 @@ const Bible = () => {
               label="Search"
               className="min-w-0 flex-1 max-lg:w-full flex justify-center gap-2 items-center"
               placeholder="Gen 3:15"
-              svgPadding="max-lg:p-1 lg:p-0"
             />
             <Popover open={bulkImportOpen} onOpenChange={setBulkImportOpen}>
               <PopoverTrigger asChild>

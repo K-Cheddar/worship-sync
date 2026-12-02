@@ -533,6 +533,21 @@ const isPouchRevisionConflict = (error: unknown) =>
 
 export class CreditDraftConflict extends Error {}
 
+export class CreditDocumentIdentityConflict extends Error {}
+
+/** A scoped credit row can be adopted only when both its key and owner fields agree. */
+export function assertCreditDocumentIdentity(
+  document: DBCredit,
+  outlineId: string,
+  creditId: string,
+) {
+  if (document._id !== getCreditDocId(outlineId, creditId) ||
+      document.id !== creditId || document.outlineId !== outlineId ||
+      (document.docType !== undefined && document.docType !== "credit")) {
+    throw new CreditDocumentIdentityConflict("The saved credit belongs to a different document or outline.");
+  }
+}
+
 /** Starter rows stay virtual until an operator explicitly edits that list. */
 export async function persistStarterCreditRows(
   db: PouchDB.Database,
@@ -542,15 +557,28 @@ export async function persistStarterCreditRows(
 ): Promise<void> {
   if (!credits.length || !canCommit()) return;
   const keys = credits.map(credit => getCreditDocId(outlineId, credit.id));
-  const { rows } = await db.allDocs({ keys });
-  const missing = new Set(rows.filter(row => "error" in row).map(row => row.key));
+  const { rows } = await db.allDocs({ keys, include_docs: true }) as {
+    rows: Array<{ key: string; doc?: DBCredit; error?: string; value?: { deleted?: boolean } }>;
+  };
+  const missing = new Set<string>();
+  rows.forEach((row, index) => {
+    if (row.doc) assertCreditDocumentIdentity(row.doc, outlineId, credits[index].id);
+    else if (row.error) missing.add(row.key);
+  });
   const now = new Date().toISOString();
   const docs = credits.flatMap((credit, index) => missing.has(keys[index]) ? [{
     ...credit, _id: keys[index], outlineId, docType: "credit", createdAt: now, updatedAt: now,
   }] : []);
   if (!docs.length || !canCommit()) return;
-  for (const result of await db.bulkDocs(docs)) {
-    if (!("ok" in result) && result.name !== "conflict") throw result;
+  const results = await db.bulkDocs(docs);
+  for (const [index, result] of results.entries()) {
+    if ("ok" in result) continue;
+    if (result.name !== "conflict") throw result;
+
+    // A competing create can win after the membership snapshot. Adopt it only
+    // after verifying that the deterministic row still belongs to this outline.
+    const existing = await db.get<DBCredit>(docs[index]._id);
+    assertCreditDocumentIdentity(existing, outlineId, docs[index].id);
   }
 }
 
@@ -668,6 +696,10 @@ export const putGeneratedCreditDoc = async (
           docType: "credit",
         } as DBCredit;
         createdDoc = true;
+      }
+
+      if (credit.createIfMissing) {
+        assertCreditDocumentIdentity(existing, outlineId, credit.id);
       }
 
       const textChanged = existing.text !== credit.text;

@@ -1,7 +1,7 @@
 import { Fragment, useState } from "react";
 import { Check, ChevronDown, CircleMinus, MoreHorizontal, UserRound, X } from "lucide-react";
 import Button from "../../../components/Button/Button";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import Select from "../../../components/Select/Select";
 import ResponsiveDataTable, { ResponsiveDataTableSkeleton } from "../../../components/ResponsiveDataTable";
 import { useResponsiveTableLayout } from "../../../hooks/useResponsiveTableLayout";
@@ -229,7 +229,7 @@ const AvailabilityVolunteersList = ({
       </div>
 
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)]" aria-label="Volunteer filters">
-        <Input
+        <SearchInput
           className="col-span-2 sm:col-span-1"
           label="Search volunteers"
           labelStyle="compactLight"
