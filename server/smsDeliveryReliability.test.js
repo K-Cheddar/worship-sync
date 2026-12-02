@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import twilio from "twilio";
 import { createSmsDeliveryReconciler } from "./smsDeliveryAttempts.js";
 import { createSmsStatusWebhookHandler } from "./smsStatusWebhook.js";
 import { normalizeTwilioStatus, validateTwilioWebhookSignature, twilioStatusCallbackUrlForRequest } from "./smsProvider.js";
+import { replacementVacancyClaimId, replacementVacancyGeneration } from "./replacementInvitationIdentity.js";
 
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const copy = (value) => value ? structuredClone(value) : null;
@@ -73,6 +75,57 @@ const fixture = (transactional) => {
 
 for (const transactional of [false, true]) {
   const mode = transactional ? "optimistic transactions" : "memory";
+  test(`late SMS receipts preserve expired and canceled replacement invitation states (${mode})`, async () => {
+    const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
+    const makeReplacement = (replacementState, expiresAt) => {
+      const h = fixture(transactional);
+      const scheduleId = "replacement-schedule";
+      const occurrenceId = "replacement-occurrence";
+      const cellKey = "position::0";
+      const schedule = {
+        scheduleId, churchId: "c", published: true,
+        occurrences: [{ occurrenceId, startsAt: "2027-01-01T12:00:00.000Z" }],
+        assignments: { [occurrenceId]: { [cellKey]: { primaryMemberId: "original-member" } } },
+        responses: { [occurrenceId]: { [cellKey]: {
+          memberId: "original-member", response: "declined", respondedAt: "2026-10-01T12:00:00.000Z",
+        } } },
+      };
+      const vacancyGeneration = replacementVacancyGeneration({ schedule, occurrenceId, cellKey, hashValue });
+      const claimId = replacementVacancyClaimId({ churchId: "c", scheduleId, occurrenceId, cellKey, hashValue });
+      const intent = {
+        ...h.intent, intentType: "replacement_request", sourceId: scheduleId,
+        occurrenceId, cellKey, originalMemberId: "original-member", vacancyGeneration,
+        vacancyClaimId: claimId, expiresAt, replacementState,
+      };
+      h.put("notificationIntents/i", intent);
+      h.put("smsDeliveryAttempts/a", { ...h.attempt, sourceId: scheduleId,
+        scheduleId, occurrenceId, cellKey, intentType: "replacement_request" });
+      h.put(`teamSchedules/${scheduleId}`, schedule);
+      h.put(`notificationBatches/${claimId}`, {
+        churchId: "c", scheduleId, occurrenceId, cellKey, memberId: "m", intentId: "i",
+        vacancyGeneration, status: "active",
+      });
+      return { h, claimId };
+    };
+
+    const expired = makeReplacement("preparation", "2026-10-12T11:59:00.000Z");
+    assert.equal((await expired.h.callback("delivered")).statusCode, 200);
+    assert.equal(expired.h.docs.get("notificationIntents/i").status, "sent",
+      "the provider receipt remains durable even after the invitation expires");
+    assert.equal(expired.h.docs.get("notificationIntents/i").replacementState, "expired");
+    assert.equal(expired.h.docs.get("notificationIntents/i").replacementStateReason, "sms_provider_receipt_after_expiry");
+    assert.equal(expired.h.docs.get(`notificationBatches/${expired.claimId}`).status, "released");
+
+    const canceled = makeReplacement("canceled", "2026-10-13T12:00:00.000Z");
+    canceled.h.put(`notificationBatches/${canceled.claimId}`, {
+      ...canceled.h.docs.get(`notificationBatches/${canceled.claimId}`), status: "released", releasedAt: "2026-10-12T11:59:00.000Z",
+    });
+    assert.equal((await canceled.h.callback("delivered")).statusCode, 200);
+    assert.equal(canceled.h.docs.get("notificationIntents/i").status, "sent");
+    assert.equal(canceled.h.docs.get("notificationIntents/i").replacementState, "canceled",
+      "a late provider receipt cannot reopen a leader-canceled invitation");
+  });
+
   test(`confirmed evidence repairs intent and survives later exceptions (${mode})`, async () => {
     const h = fixture(transactional);
     h.put("smsDeliveryAttempts/a", { ...h.attempt, providerMessageId: "SM1", outcome: "confirmed", status: "delivered", deliveredAt: "earlier" });

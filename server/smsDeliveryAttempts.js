@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { replacementVacancyClaimId } from "./replacementInvitationIdentity.js";
+
 export const SMS_DELIVERY_STATUSES = [
   "pending",
   "accepted",
@@ -55,14 +58,31 @@ export const hasConfirmedSmsEvidence = (attempt) => Boolean(attempt && (
 
 /** All delivery writers read inside this boundary. Twilio is outside it. */
 export const createSmsDeliveryReconciler = ({
-  COLLECTIONS = { smsDeliveryAttempts: "smsDeliveryAttempts", notificationIntents: "notificationIntents" },
+  COLLECTIONS = {
+    smsDeliveryAttempts: "smsDeliveryAttempts", notificationIntents: "notificationIntents",
+    notificationBatches: "notificationBatches", teamSchedules: "teamSchedules",
+  },
   getDoc, setDoc, requireFirestore = () => null, nowIso,
+  hashValue = (value) => createHash("sha256").update(String(value)).digest("hex"),
 }) => async ({ attemptId, churchId, intentId, expectedIntent, update = {}, recovery = false, isStaleSending, callbackToken, callbackPhone, callbackAccount, requireProviderMessageId = false }) => {
   const db = requireFirestore();
   const apply = async (read, write) => {
     const attempt = attemptId ? await read(COLLECTIONS.smsDeliveryAttempts, attemptId) : null;
     const relatedId = intentId || attempt?.notificationIntentId;
     const intent = relatedId ? await read(COLLECTIONS.notificationIntents, relatedId) : null;
+    let replacementClaim = null;
+    let replacementSchedule = null;
+    let replacementClaimId = "";
+    if (intent?.intentType === "replacement_request") {
+      replacementClaimId = intent.vacancyClaimId || replacementVacancyClaimId({
+        churchId: intent.churchId, scheduleId: intent.sourceId,
+        occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+      });
+      [replacementClaim, replacementSchedule] = await Promise.all([
+        read(COLLECTIONS.notificationBatches, replacementClaimId),
+        read(COLLECTIONS.teamSchedules, intent.sourceId),
+      ]);
+    }
     const ignored = { ignored: true, updated: false, intent, attempt };
     // A matching intent pointer lets recovery fence a missing attempt as unknown.
     const recoveryOwnsMissingAttempt = (recovery || update.outcome === "not_sent") && attemptId && !attempt &&
@@ -146,7 +166,17 @@ export const createSmsDeliveryReconciler = ({
       } : { status: "unknown", outcome: "unknown" };
       if (intent.intentType === "replacement_request") {
         const resolvedReplacementStates = new Set(["accepted", "declined", "expired", "canceled", "obsolete"]);
-        if (confirmed && !resolvedReplacementStates.has(intent.replacementState)) {
+        const effectiveExpiry = Date.parse(intent.expiresAt || "");
+        const occurrence = (replacementSchedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+        const serviceStartsAt = Date.parse(occurrence?.startsAt || "");
+        const acceptedAt = Date.parse(now);
+        const invitationExpired = (Number.isFinite(effectiveExpiry) && effectiveExpiry <= acceptedAt) ||
+          (Number.isFinite(serviceStartsAt) && serviceStartsAt <= acceptedAt);
+        if (confirmed && invitationExpired && !resolvedReplacementStates.has(intent.replacementState)) {
+          patch.replacementState = "expired";
+          patch.replacementStateReason = "sms_provider_receipt_after_expiry";
+          patch.replacementResolvedAt = intent.replacementResolvedAt || now;
+        } else if (confirmed && !resolvedReplacementStates.has(intent.replacementState)) {
           patch.replacementState = "awaiting_response";
           patch.replacementStateReason = "sms_provider_accepted";
         } else if (!confirmed && outcome === "unknown" && !resolvedReplacementStates.has(intent.replacementState)) {
@@ -157,6 +187,12 @@ export const createSmsDeliveryReconciler = ({
       if (Object.entries(patch).some(([key, value]) => intent[key] !== value)) {
         nextIntent = { ...intent, ...patch, updatedAt: now };
         await write(COLLECTIONS.notificationIntents, relatedId, { ...patch, updatedAt: now });
+      }
+      if (intent.intentType === "replacement_request" && nextIntent.replacementState === "expired" &&
+          replacementClaim?.intentId === relatedId) {
+        await write(COLLECTIONS.notificationBatches, replacementClaimId, {
+          status: "released", releasedAt: replacementClaim.releasedAt || now,
+        });
       }
     }
     // A late callback belongs to its original attempt. Keep the newer attempt

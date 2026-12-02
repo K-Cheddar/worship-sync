@@ -80,8 +80,9 @@ import {
   readAssignmentResponseToken,
 } from "./assignmentResponseToken.js";
 import {
-  createReplacementInvitationToken,
+  createReplacementInvitationResponseUrl,
   readReplacementInvitationToken,
+  replacementInvitationTokenSecret,
 } from "./replacementInvitationToken.js";
 import {
   replacementInvitationExpiry,
@@ -206,11 +207,6 @@ const assignmentResponseTokenSecret =
   process.env.AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET ||
   process.env.AUTH_SESSION_SECRET ||
   "dev-auth-secret";
-const replacementInvitationTokenSecret =
-  process.env.AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET ||
-  process.env.AUTH_SESSION_SECRET ||
-  "dev-auth-secret";
-
 const teamIntakeTokenSecret =
   process.env.AUTH_TEAM_INTAKE_TOKEN_SECRET ||
   process.env.AUTH_SESSION_SECRET ||
@@ -16140,7 +16136,10 @@ export const createTeamsAuthHandlers = ({
       churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
     });
     const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
-    if (!claim || claim.intentId !== intentId || claim.memberId !== intent.memberId || claim.status === "released" || claim.releasedAt) {
+    if (!claim || claim.churchId !== churchId || claim.scheduleId !== intent.sourceId ||
+        claim.occurrenceId !== intent.occurrenceId || claim.cellKey !== intent.cellKey ||
+        claim.intentId !== intentId || claim.memberId !== intent.memberId ||
+        claim.vacancyGeneration !== intent.vacancyGeneration || claim.status !== "active" || claim.releasedAt) {
       throw httpError(409, "This invitation is no longer active. Refresh the schedule before sending.");
     }
     const context = await validateReplacementCandidate({
@@ -16177,13 +16176,27 @@ export const createTeamsAuthHandlers = ({
     serviceName: occurrence?.name || "Service", startsAt: occurrence?.startsAt || "", positionName: position?.name || position?.label || "",
   }));
 
+  const replacementInvitationExpiryForDelivery = ({ intent, serviceStartsAt, authorizedAtMs }) => {
+    const storedExpiry = Date.parse(intent?.expiresAt || "");
+    if (Number.isFinite(storedExpiry)) return storedExpiry > authorizedAtMs ? storedExpiry : null;
+    return replacementInvitationExpiry({ authorizedAtMs, serviceStartsAt });
+  };
+
+  const replacementInvitationClaimMatchesIntent = ({ claim, intent, churchId, invitationId }) => Boolean(
+    claim && claim.churchId === churchId && claim.scheduleId === intent.sourceId &&
+    claim.occurrenceId === intent.occurrenceId && claim.cellKey === intent.cellKey &&
+    claim.intentId === invitationId && claim.memberId === intent.memberId &&
+    claim.vacancyGeneration === intent.vacancyGeneration && claim.status === "active" && !claim.releasedAt,
+  );
+
   const renderReplacementInvitationMessage = async ({ intent, occurrence, member, church, team, position, email, expiresAt }) => {
     const expiresAtMs = Date.parse(expiresAt || "");
     if (!Number.isFinite(expiresAtMs)) throw httpError(409, "This service does not have a valid invitation expiry.");
-    const token = createReplacementInvitationToken(replacementInvitationTokenSecret, {
-      invitationId: intent.intentId, churchId: intent.churchId, memberId: intent.memberId,
-    }, expiresAtMs);
-    const responseUrl = `${APP_BASE_URL}/schedule-response/${encodeURIComponent(token)}`;
+    const responseUrl = createReplacementInvitationResponseUrl({
+      payload: { invitationId: intent.intentId, churchId: intent.churchId, memberId: intent.memberId },
+      expiresAtMs,
+      appBaseUrl: APP_BASE_URL,
+    });
     const when = formatAssignmentWhen(occurrence.startsAt, church?.serviceTimeZone || "UTC");
     const rendered = await renderReplacementInvitationEmail({
       churchName: clean(church?.name) || "WorshipSync",
@@ -20904,8 +20917,8 @@ export const createTeamsAuthHandlers = ({
         if (context.intent.replacementState !== "preparation" || !["ready", "failed", "retryable_failure"].includes(context.intent.status)) {
           throw httpError(409, "This invitation is no longer waiting to be sent.");
         }
-        const projectedExpiry = replacementInvitationExpiry({
-          authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
+        const projectedExpiry = replacementInvitationExpiryForDelivery({
+          intent: context.intent, authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
         });
         if (!projectedExpiry) throw httpError(409, "This service has already started or has an invalid start time.");
         const message = await renderReplacementInvitationMessage({ ...context, expiresAt: new Date(projectedExpiry).toISOString() });
@@ -20972,21 +20985,42 @@ export const createTeamsAuthHandlers = ({
             : "This invitation is already being sent. Refresh before trying again.");
         }
 
+        const latestIntent = await getDoc(COLLECTIONS.notificationIntents, intentId);
+        if (!latestIntent || latestIntent.churchId !== churchId || latestIntent.attemptCount < 1) {
+          throw httpError(409, "This invitation changed before it could be sent. Refresh the schedule.");
+        }
+        context = { ...context, intent: latestIntent };
+
         const dispatchAuthorizedAt = new Date();
-        const expiresAtMs = replacementInvitationExpiry({
-          authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: context.occurrence.startsAt,
+        const expiresAtMs = replacementInvitationExpiryForDelivery({
+          intent: context.intent, authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: context.occurrence.startsAt,
         });
         if (!expiresAtMs) {
           await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
             status: "failed", failureClassification: "service_already_started", lastError: "Service has started.",
-            timestamp: nowIso });
-          throw httpError(409, "This service has already started. The invitation was not sent.");
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ({ replacementState: "expired",
+              replacementStateReason: "invitation_expired_before_retry", replacementResolvedAt: intent.replacementResolvedAt || nowIso() }),
+          });
+          await closeResolvedReplacementInvitations({ churchId, scheduleId: context.intent.sourceId,
+            occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey });
+          throw httpError(409, "This invitation has expired. Prepare a new invitation.");
         }
         const expiresAt = new Date(expiresAtMs).toISOString();
         const deliveryMessage = await renderReplacementInvitationMessage({ ...context, expiresAt });
-        const deliveryAuthorization = { kind: "manual", actorUid: context.admin.user.uid,
-          authorizedAt: dispatchAuthorizedAt.toISOString(), action: "replacement_invitation" };
+        const deliveryAuthorization = context.intent.deliveryAuthorization?.kind === "manual"
+          ? context.intent.deliveryAuthorization
+          : { kind: "manual", actorUid: context.admin.user.uid,
+              authorizedAt: dispatchAuthorizedAt.toISOString(), action: "replacement_invitation" };
+        const messageFingerprint = hashValue(JSON.stringify([
+          deliveryMessage.subject, deliveryMessage.rendered.text, deliveryMessage.rendered.html,
+        ]));
+        let attemptedPayloadChanged = false;
         const validateDispatch = async ({ transaction, intent }) => {
+          if (intent.messageFingerprint && intent.messageFingerprint !== messageFingerprint) {
+            attemptedPayloadChanged = true;
+            return false;
+          }
           const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(context.intent.sourceId);
           const claimRef = db.collection(COLLECTIONS.notificationBatches).doc(context.claimId);
           const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(context.intent.memberId);
@@ -21005,13 +21039,20 @@ export const createTeamsAuthHandlers = ({
           const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
           const response = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
           if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
-              !claim || claim.intentId !== intentId || claim.memberId !== intent.memberId || claim.status === "released" ||
+              !claim || claim.churchId !== churchId || claim.scheduleId !== intent.sourceId ||
+              claim.occurrenceId !== intent.occurrenceId || claim.cellKey !== intent.cellKey ||
+              claim.intentId !== intentId || claim.memberId !== intent.memberId ||
+              (claim.vacancyGeneration && claim.vacancyGeneration !== intent.vacancyGeneration) ||
+              claim.status !== "active" || claim.releasedAt ||
               !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
               replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue }) !== intent.vacancyGeneration ||
               !member || member.churchId !== churchId || member.archivedAt || !team || team.churchId !== churchId ||
               team.archivedAt || !team.memberIds?.includes(intent.memberId) || !position || position.churchId !== churchId ||
               position.archivedAt || position.teamId !== team.teamId || !(member.positionIds || []).includes(position.positionId) ||
+              !Number.isFinite(Date.parse(occurrence.startsAt || "")) ||
               Date.parse(occurrence.startsAt || "") <= dispatchAuthorizedAt.getTime()) return false;
+          const savedExpiry = Date.parse(intent.expiresAt || "");
+          if (Number.isFinite(savedExpiry) && savedExpiry !== expiresAtMs) return false;
           const assignment = await buildValidatedScheduleAssignments({
             churchId, schedule, team, position, member, serviceId: intent.occurrenceId,
             positionSlotKey: intent.cellKey, memberId: intent.memberId,
@@ -21033,11 +21074,20 @@ export const createTeamsAuthHandlers = ({
           dispatchAuthorizationPatch: { idempotencyKey: deliveryIdentity.idempotencyKey,
             providerIdempotencyKey: deliveryIdentity.providerIdempotencyKey, coverageHash: deliveryIdentity.coverageHash,
             recipientEmail: context.email,
-            deliveryAuthorization, expiresAt, dispatchAuthorizationAt: dispatchAuthorizedAt.toISOString(),
-            messageFingerprint: hashValue(JSON.stringify([deliveryMessage.subject, deliveryMessage.rendered.text, deliveryMessage.rendered.html])) },
+            deliveryAuthorization, expiresAt,
+            dispatchAuthorizationAt: context.intent.dispatchAuthorizationAt || dispatchAuthorizedAt.toISOString(),
+            messageFingerprint },
           now: () => dispatchAuthorizedAt,
         });
         if (!authorized) {
+          if (attemptedPayloadChanged) {
+            await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+              status: "review_required", failureClassification: "replacement_payload_changed",
+              reviewReason: "The attempted email content changed. Close this invitation and prepare a new one before sending.",
+              lastError: "The attempted email content changed.", timestamp: nowIso });
+            return res.json({ success: true, intentId, deliveryStatus: "review_required",
+              replacementState: context.intent.replacementState || "preparation" });
+          }
           await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
             status: "failed", failureClassification: "vacancy_changed_before_dispatch",
             lastError: "The invitation was no longer eligible before dispatch.", timestamp: nowIso,
@@ -21127,7 +21177,7 @@ export const createTeamsAuthHandlers = ({
         const { invitationId, churchId, memberId } = verified.payload;
         const intent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
         if (!intent || intent.churchId !== churchId || intent.memberId !== memberId ||
-            intent.intentType !== "replacement_request" || intent.channel !== "email") {
+            intent.intentType !== "replacement_request" || !["email", "sms"].includes(intent.channel)) {
           throw httpError(404, "That invitation is no longer available.");
         }
         const [schedule, member] = await Promise.all([
@@ -21158,8 +21208,9 @@ export const createTeamsAuthHandlers = ({
             cellKey: intent.cellKey, hashValue });
           if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
               !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
-              generation !== intent.vacancyGeneration || !claim || claim.intentId !== invitationId ||
-              claim.status === "released" || claim.releasedAt || !member || member.churchId !== churchId || member.archivedAt) {
+              generation !== intent.vacancyGeneration ||
+              !replacementInvitationClaimMatchesIntent({ claim, intent, churchId, invitationId }) ||
+              !member || member.churchId !== churchId || member.archivedAt) {
             state = "obsolete";
           } else if (state !== "awaiting_response" || intent.status !== "sent") {
             state = "not_sent";
@@ -21189,7 +21240,7 @@ export const createTeamsAuthHandlers = ({
         const { invitationId, churchId, memberId } = verified.payload;
         const initialIntent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
         if (!initialIntent || initialIntent.churchId !== churchId || initialIntent.memberId !== memberId ||
-            initialIntent.intentType !== "replacement_request" || initialIntent.channel !== "email") {
+            initialIntent.intentType !== "replacement_request" || !["email", "sms"].includes(initialIntent.channel)) {
           throw httpError(404, "That invitation is no longer available.");
         }
         const db = requireFirestore();
@@ -21208,7 +21259,8 @@ export const createTeamsAuthHandlers = ({
             return snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null;
           };
           const intent = await read(COLLECTIONS.notificationIntents, invitationId);
-          if (!intent || intent.churchId !== churchId || intent.memberId !== memberId || intent.intentType !== "replacement_request" || intent.channel !== "email") {
+          if (!intent || intent.churchId !== churchId || intent.memberId !== memberId ||
+              intent.intentType !== "replacement_request" || !["email", "sms"].includes(intent.channel)) {
             throw httpError(404, "That invitation is no longer available.");
           }
           const [schedule, claim, member, position, church] = await Promise.all([
@@ -21236,7 +21288,7 @@ export const createTeamsAuthHandlers = ({
           const tokenOrInvitationExpired = verified.expiresAt <= nowMs || Date.parse(intent.expiresAt || "") <= nowMs ||
             Date.parse(occurrence?.startsAt || "") <= nowMs;
           const active = Boolean(schedule && schedule.churchId === churchId && !schedule.archivedAt && schedule.published !== false &&
-            occurrence && claim?.intentId === invitationId && claim.memberId === memberId && claim.status !== "released" && !claim.releasedAt &&
+            occurrence && replacementInvitationClaimMatchesIntent({ claim, intent, churchId, invitationId }) &&
             holderId === intent.originalMemberId && originalResponse.response === "declined" &&
             currentGeneration === intent.vacancyGeneration);
           const terminalAt = nowIso();
@@ -21258,7 +21310,7 @@ export const createTeamsAuthHandlers = ({
           }
           if (intent.replacementState !== "awaiting_response" || intent.status !== "sent") {
             throw httpError(409, intent.replacementState === "delivery_review_required"
-              ? "Your team lead is checking the email delivery. Please contact them before responding."
+              ? "Your team lead is checking the message delivery. Please contact them before responding."
               : "This invitation is not ready for a response.");
           }
           const obsoleteInvitation = async (reason) => {

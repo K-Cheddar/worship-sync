@@ -5,6 +5,7 @@ import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import {
   AUTOMATIC_NOTIFICATION_SENDS_DISABLED,
+  AUTOMATIC_SMS_DELIVERY_ENABLED,
   createNotificationIntentHandlers,
   createNotificationIntent,
   NOTIFICATION_SEND_STALE_AFTER_MS,
@@ -1713,6 +1714,7 @@ test("interrupted bulk dispatch marks in-flight attempts uncertain and can resum
 test("automatic dispatch is blocked globally and event adapters only record previews", async () => {
   const h = createHarness();
   assert.equal(AUTOMATIC_NOTIFICATION_SENDS_DISABLED, true);
+  assert.equal(AUTOMATIC_SMS_DELIVERY_ENABLED, false);
   await assert.rejects(h.handler.dispatchAutomatically(), /disabled by the server/);
   const { intent } = await h.preview();
   await h.handler.saveEventIntents({
@@ -1862,7 +1864,10 @@ test("replacement invitations are manually prepared, specific, and limited to on
   const first = await invoke(h.member.memberId);
   assert.equal(first.statusCode, 200, first.payload?.errorMessage);
   assert.match(first.payload.intent.message, /Worship for Sunday service on /);
-  assert.match(first.payload.intent.message, /schedule changes only after they assign you/i);
+  assert.match(first.payload.intent.message, /Replacement invitation/i);
+  assert.match(first.payload.intent.message, /Review & Respond: https:\/\/www\.worshipsync\.net\/schedule-response\//i);
+  assert.match(first.payload.intent.message, /This is an invitation, not an assignment/i);
+  assert.match(first.payload.intent.message, /Reply STOP to opt out/i);
   assert.equal(h.providerCalls, 0);
   const other = await invoke("member_b");
   assert.equal(other.statusCode, 409);
@@ -1921,6 +1926,148 @@ test("declined assignments retain their holder, reject self-invites, and recheck
   assert.equal((await unavailable.send(draft.payload.intent.intentId)).statusCode, 409);
   assert.equal(unavailable.providerCalls, 0);
 });
+
+test("replacement SMS safe retry preserves its reviewed body, credential, and original expiry", async () => {
+  const providerPayloads = [];
+  let rejectFirstAttempt = true;
+  const h = createHarness({ providerSend: async (payload) => {
+    providerPayloads.push(payload);
+    if (rejectFirstAttempt) {
+      rejectFirstAttempt = false;
+      throw Object.assign(new Error("Twilio definitively rejected the request."), { definitiveRejection: true, code: "21614" });
+    }
+    return { providerMessageId: "SM_replacement_safe_retry", status: "accepted" };
+  } });
+  seedReplacementVacancy(h);
+  const prepared = h.makeResponse();
+  await h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: {
+    scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+  } }, prepared);
+  assert.equal(prepared.statusCode, 200, JSON.stringify(prepared.payload));
+  const intentId = prepared.payload.intent.intentId;
+  assert.equal((await h.send(intentId)).statusCode, 502);
+  assert.equal(providerPayloads.length, 1);
+  const firstSaved = await h.getDoc("notificationIntents", intentId);
+  const firstAttemptId = firstSaved.attemptId;
+  const expiresAt = firstSaved.expiresAt;
+  const dispatchAuthorizationAt = firstSaved.dispatchAuthorizationAt;
+  assert.equal(firstSaved.status, "failed");
+  assert.ok(expiresAt);
+
+  const freshPreview = h.makeResponse();
+  await h.handler.getIntentPreview({ params: { churchId: h.churchId, intentId } }, freshPreview);
+  assert.equal(freshPreview.statusCode, 200, JSON.stringify(freshPreview.payload));
+  const retried = await h.send(intentId);
+  assert.equal(retried.statusCode, 200, JSON.stringify(retried.payload));
+  assert.equal(providerPayloads.length, 2);
+  assert.equal(providerPayloads[1].to, providerPayloads[0].to);
+  assert.equal(providerPayloads[1].body, providerPayloads[0].body,
+    "the same reviewed response credential and SMS content are used on the safe retry");
+  const secondSaved = await h.getDoc("notificationIntents", intentId);
+  assert.equal(secondSaved.expiresAt, expiresAt);
+  assert.equal(secondSaved.dispatchAuthorizationAt, dispatchAuthorizationAt);
+  assert.notEqual(secondSaved.attemptId, firstAttemptId, "each provider call keeps its own durable attempt identity");
+  assert.equal((await h.getDoc("smsDeliveryAttempts", firstAttemptId)).outcome, "failed");
+  assert.equal((await h.getDoc("smsDeliveryAttempts", secondSaved.attemptId)).providerMessageId, "SM_replacement_safe_retry");
+
+  const uncertain = createHarness({ providerSend: async () => { throw new Error("Provider timed out after receiving the request."); } });
+  seedReplacementVacancy(uncertain);
+  const uncertainPrepared = uncertain.makeResponse();
+  await uncertain.handler.prepareReplacementInvitation({ params: { churchId: uncertain.churchId }, body: {
+    scheduleId: uncertain.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+  } }, uncertainPrepared);
+  const uncertainIntentId = uncertainPrepared.payload.intent.intentId;
+  assert.equal((await uncertain.send(uncertainIntentId)).statusCode, 202);
+  assert.equal((await uncertain.getDoc("notificationIntents", uncertainIntentId)).replacementState, "delivery_review_required");
+  assert.equal((await uncertain.send(uncertainIntentId)).statusCode, 409);
+  assert.equal(uncertain.providerCalls, 1, "uncertain SMS acceptance is never automatically retried");
+});
+
+test("replacement SMS dispatch rechecks church-specific consent, phone, and messaging identity", async () => {
+  const mutations = [
+    ["missing consent", (h) => h.storeFor("smsConsents").delete(smsConsentIdForChurchPhone(h.churchId, h.phoneNumber))],
+    ["opted-out consent", (h) => { h.storeFor("smsConsents").get(smsConsentIdForChurchPhone(h.churchId, h.phoneNumber)).status = "opted_out"; }],
+    ["changed phone", (h) => { h.storeFor("teamRosterMembers").set("member_b", {
+      ...h.storeFor("teamRosterMembers").get("member_b"), phoneNumber: "+14155550987",
+    }); }],
+    ["consent at another church only", (h) => {
+      h.storeFor("smsConsents").delete(smsConsentIdForChurchPhone(h.churchId, h.phoneNumber));
+      const consentId = smsConsentIdForChurchPhone("church_b", h.phoneNumber);
+      h.storeFor("smsConsents").set(consentId, { consentId, churchId: "church_b", phoneNumber: h.phoneNumber, status: "opted_in" });
+    }],
+    ["foreign church configuration", (h) => { h.storeFor("churchMessagingConfigs").set(h.churchId, {
+      ...h.storeFor("churchMessagingConfigs").get(h.churchId), churchId: "church_b",
+    }); }],
+  ];
+  for (const [label, mutate] of mutations) {
+    const h = createHarness();
+    seedReplacementVacancy(h);
+    const prepared = h.makeResponse();
+    await h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: {
+      scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+    } }, prepared);
+    assert.equal(prepared.statusCode, 200, `${label}: ${prepared.payload?.errorMessage || "preparation"}`);
+    mutate(h);
+    const result = await h.send(prepared.payload.intent.intentId);
+    assert.ok(result.statusCode >= 400, `${label} must block the provider call`);
+    assert.equal(h.providerCalls, 0, `${label} must not reach Twilio`);
+    assert.notEqual((await h.getDoc("notificationIntents", prepared.payload.intent.intentId)).status, "sent");
+  }
+});
+
+for (const firestore of [false, true]) {
+  test(`late replacement SMS provider acceptance cannot reopen cancellation or expiry (${firestore ? "transaction fake" : "memory"})`, async () => {
+    const run = async (terminal) => {
+      let signalProviderStarted;
+      let releaseProvider;
+      const providerStarted = new Promise((resolve) => { signalProviderStarted = resolve; });
+      const providerGate = new Promise((resolve) => { releaseProvider = resolve; });
+      const h = createHarness({ firestore, providerSend: async () => {
+        signalProviderStarted();
+        await providerGate;
+        return { providerMessageId: `SM_late_${terminal}`, status: "accepted" };
+      } });
+      seedReplacementVacancy(h);
+      const prepared = h.makeResponse();
+      await h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: {
+        scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+      } }, prepared);
+      const intentId = prepared.payload.intent.intentId;
+      const sending = h.send(intentId);
+      await providerStarted;
+      const current = await h.getDoc("notificationIntents", intentId);
+      assert.equal(current.status, "sending");
+      assert.equal((await h.getDoc("smsDeliveryAttempts", current.attemptId)).providerCallStarted, true);
+      if (terminal === "canceled") {
+        const closed = h.makeResponse();
+        await h.handler.resolveReplacementInvitation({ params: { churchId: h.churchId, intentId }, body: {} }, closed);
+        assert.equal(closed.statusCode, 409, "an active provider outcome must be reviewed before closing the invitation");
+      } else {
+        const schedule = await h.getDoc("teamSchedules", h.schedule.scheduleId);
+        h.storeFor("teamSchedules").set(h.schedule.scheduleId, {
+          ...schedule,
+          occurrences: schedule.occurrences.map((occurrence) => occurrence.occurrenceId === "occ_1"
+            ? { ...occurrence, startsAt: new Date(Date.now() - 1_000).toISOString() } : occurrence),
+        });
+      }
+      releaseProvider();
+      const result = await sending;
+      assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+      if (terminal === "canceled") {
+        const closed = h.makeResponse();
+        await h.handler.resolveReplacementInvitation({ params: { churchId: h.churchId, intentId }, body: {} }, closed);
+        assert.equal(closed.statusCode, 200, JSON.stringify(closed.payload));
+      }
+      const reconciled = await h.getDoc("notificationIntents", intentId);
+      assert.equal(reconciled.status, "sent", "provider evidence is retained");
+      assert.equal(reconciled.replacementState, terminal);
+      assert.equal((await h.getDoc("notificationBatches", reconciled.vacancyClaimId)).status, "released");
+      assert.equal(h.providerCalls, 1);
+    };
+    await run("canceled");
+    await run("expired");
+  });
+}
 
 test("concurrent replacement preparation claims one vacancy and failed preparation releases its claim", async () => {
   const invoke = async (h, memberId) => {

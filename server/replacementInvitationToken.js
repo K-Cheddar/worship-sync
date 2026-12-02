@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 
 const PURPOSE = "replacement-invitation-v1";
 const FIELDS = ["invitationId", "churchId", "memberId"];
+export const replacementInvitationTokenSecret =
+  process.env.AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET ||
+  process.env.AUTH_SESSION_SECRET ||
+  "dev-auth-secret";
 const encode = (value) => Buffer.from(String(value ?? "")).toString("base64url");
 const decode = (value) => Buffer.from(value, "base64url").toString();
 const canonical = (payload, expiresAtMs) =>
@@ -15,6 +19,15 @@ export const createReplacementInvitationToken = (secret, payload, expiresAtMs) =
   }
   const body = canonical(payload, expiresAtMs);
   return `${body}.${sign(secret, body)}`;
+};
+
+export const createReplacementInvitationResponseUrl = ({
+  payload,
+  expiresAtMs,
+  appBaseUrl = process.env.AUTH_APP_BASE_URL?.replace(/\/$/, "") || "https://www.worshipsync.net",
+}) => {
+  const token = createReplacementInvitationToken(replacementInvitationTokenSecret, payload, expiresAtMs);
+  return String(appBaseUrl).replace(/\/$/, "") + "/schedule-response/" + encodeURIComponent(token);
 };
 
 export const readReplacementInvitationToken = (secret, token, nowMs = Date.now()) => {
