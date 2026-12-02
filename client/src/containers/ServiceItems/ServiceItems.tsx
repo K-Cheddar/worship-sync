@@ -82,11 +82,11 @@ const ServiceItems = () => {
       ? itemList.remoteConflicts?.[itemList.loadedOutlineId]
       : undefined;
   });
-  const pendingRevisionResolution = useSelector((state) => {
+  const outlineSaveError = useSelector((state) => {
     const itemList = state.undoable.present.itemList;
     return itemList.loadedOutlineId
-      ? itemList.pendingRevisionResolutions?.[itemList.loadedOutlineId]
-      : undefined;
+      ? itemList.saveErrorsByOutline?.[itemList.loadedOutlineId]
+      : false;
   });
   const [outlineReviewOwner, setOutlineReviewOwner] = useState<string>();
   let conflictMessage = "Some outline changes need a decision before they can be saved.";
@@ -854,7 +854,7 @@ const ServiceItems = () => {
               variant="secondary"
               onClick={() => setOutlineReviewOwner(outlineReviewIdentity)}
             >Review changes</Button>}
-            {!isViewOnlyAccess(access) && remoteOutlineConflict.saveError && pendingRevisionResolution && <Button
+            {!isViewOnlyAccess(access) && remoteOutlineConflict.saveError && remoteOutlineConflict.resolutionChoice && <Button
               variant="secondary"
               onClick={() => dispatch(forceItemListUpdate())}
             >Retry save</Button>}
@@ -866,6 +866,13 @@ const ServiceItems = () => {
                 outlineId: loadedOutlineId, choice: "keep-local", reviewedItems: items,
                 draftItems: serviceItems, reviewedRemoteItems: remoteOutlineConflict.remoteItems,
               }))} />}
+          </div>
+        )}
+        {outlineSaveError && !remoteOutlineConflict && loadedOutlineId &&
+          loadedOutlineId === selectedList?._id && !isViewOnlyAccess(access) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/40 bg-amber-950/40 px-3 py-2 text-sm" role="alert">
+            <p className="min-w-0 flex-1">Could not save these outline changes. Your edits are still here.</p>
+            <Button variant="secondary" onClick={() => dispatch(forceItemListUpdate())}>Retry save</Button>
           </div>
         )}
         {visibleActionBarItemDefs.length > 0 && (

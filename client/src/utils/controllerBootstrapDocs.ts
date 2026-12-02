@@ -5,7 +5,6 @@ import type {
   DBMonitorSettingsDoc,
   DBPreferences,
   DBQuickLinksDoc,
-  ItemList,
   PreferencesType,
 } from "../types";
 import {
@@ -14,6 +13,7 @@ import {
   QUICK_LINKS_POUCH_ID,
 } from "../types";
 import { loadPreferencesBundle, type PreferencesBundle } from "./dbUtils";
+import { isPouchConflict } from "./persistOverlayDoc";
 
 type PouchDocumentError = {
   status?: number | string;
@@ -29,95 +29,18 @@ const isPouchNotFound = (error: unknown) => {
   );
 };
 
-const isPouchConflict = (error: unknown) => {
-  const pouchError = error as PouchDocumentError;
-  return pouchError?.status === 409 || pouchError?.name === "conflict";
-};
-
-const nowIso = () => new Date().toISOString();
-
-/** Matches the label used when operators click “Add New Service”. */
-export const DEFAULT_BOOTSTRAP_OUTLINE: ItemList = {
-  _id: "New Outline",
-  name: "New Outline",
-};
-
-export type ItemListsBootstrapDocument = DBItemLists & { _conflicts?: string[] };
-
-async function ensureEmptyOutlineDetailDoc(
+/** Read the PouchDB winner. Empty or missing registries stay read-only during
+ * Controller hydration; new churches receive initial docs from server-side
+ * provisioning before the church is exposed to clients. */
+export async function loadItemListsDoc(
   db: PouchDB.Database,
-  outline: ItemList,
-  canCreate: () => boolean,
-) {
-  await putIfMissing(db, outline._id, () => {
-    const now = nowIso();
-    return {
-      _id: outline._id,
-      name: outline.name,
-      items: [],
-      overlays: [],
-      createdAt: now,
-      updatedAt: now,
-      docType: "itemListDetails",
-    };
-  }, canCreate);
-}
-
-/**
- * Outline registry. Brand-new churches get one named empty outline so the
- * service plan column is usable immediately (not stuck on skeleton loaders).
- * Also heals registries that were previously seeded with zero outlines.
- * Unverified local absence returns undefined; it never authorizes defaults.
- */
-export async function loadOrCreateItemListsDoc(
-  db: PouchDB.Database,
-  canCreate: () => boolean = () => false,
-): Promise<ItemListsBootstrapDocument | undefined> {
-  let existing: ItemListsBootstrapDocument | undefined;
+): Promise<DBItemLists | undefined> {
   try {
-    existing = (await db.get("ItemLists", { conflicts: true })) as ItemListsBootstrapDocument;
+    return await db.get("ItemLists") as DBItemLists;
   } catch (error) {
     if (!isPouchNotFound(error)) throw error;
+    return undefined;
   }
-
-  if (existing && ((existing.itemLists?.length ?? 0) > 0 || existing._conflicts?.length)) {
-    return existing;
-  }
-  if (!canCreate()) return existing;
-
-  const outline = DEFAULT_BOOTSTRAP_OUTLINE;
-  await ensureEmptyOutlineDetailDoc(db, outline, canCreate);
-  if (!canCreate()) return existing;
-
-  const now = nowIso();
-  if (!existing) {
-    try {
-      await db.put({
-        _id: "ItemLists",
-        itemLists: [outline],
-        activeList: outline,
-        createdAt: now,
-        updatedAt: now,
-        docType: "itemLists",
-      } satisfies Omit<DBItemLists, "_rev">);
-    } catch (error) {
-      if (!isPouchConflict(error)) throw error;
-    }
-  } else {
-    try {
-      await db.put({
-        ...existing,
-        itemLists: [outline],
-        activeList: outline,
-        updatedAt: now,
-        docType: existing.docType ?? "itemLists",
-      });
-    } catch (error) {
-      if (!isPouchConflict(error)) throw error;
-    }
-  }
-
-  return (await db.get("ItemLists", { conflicts: true })) as ItemListsBootstrapDocument;
 }
 
 const putIfMissing = async (
@@ -134,7 +57,9 @@ const putIfMissing = async (
     try {
       await db.put(factory());
     } catch (putError) {
-      if (!isPouchConflict(putError)) throw putError;
+      const pouchError = putError as PouchDocumentError;
+      const conflict = pouchError?.status === 409 || pouchError?.name === "conflict";
+      if (!conflict) throw putError;
     }
   }
 };
@@ -159,7 +84,7 @@ export async function loadOrCreatePreferencesBundle(
 
   if (preferencesMissing) {
     if (!canCreate()) return;
-    const now = nowIso();
+    const now = new Date().toISOString();
     const defaults = preferencesClusterLoadFallback;
     const preferences = {
       ...defaults.preferences,

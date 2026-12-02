@@ -28,14 +28,13 @@ import {
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import generateRandomId from "../../utils/generateRandomId";
-import { applyPouchAudit } from "../../utils/pouchAudit";
 import { persistExistingOverlayDoc } from "../../utils/persistOverlayDoc";
+import isEqual from "lodash/isEqual";
 import { keepElementInView } from "../../utils/generalUtils";
 import { RootState } from "../../store/store";
 import Drawer from "../../components/Drawer";
 import StyleEditor from "../../components/StyleEditor";
 import {
-  DBOverlay,
   OverlayFormatting,
   OverlayInfo,
   OverlayType,
@@ -50,8 +49,6 @@ import {
   setIsOverlayLoading,
   updateOverlay,
 } from "../../store/overlaySlice";
-import { updateTemplatesFromRemote } from "../../store/overlayTemplatesSlice";
-import { useGlobalBroadcast } from "../../hooks/useGlobalBroadcast";
 import OverlayEditor from "./OverlayEditor";
 import OverlaysListSkeleton from "./OverlaysListSkeleton";
 import {
@@ -60,7 +57,6 @@ import {
   loadOverlayForSelection,
 } from "../../utils/overlayUtils";
 import { putOverlayHistoryDocs } from "../../utils/dbUtils";
-import { DBOverlayTemplates } from "../../types";
 import { createPortal } from "react-dom";
 import cn from "classnames";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
@@ -199,30 +195,6 @@ const Overlays = ({
     }
   }, [selectedOverlay.id]);
 
-  const updateTemplatesFromExternal = useCallback(
-    async (event: CustomEventInit) => {
-      try {
-        const updates = event.detail;
-        for (const _update of updates) {
-          if (_update._id === "overlay-templates") {
-            const update = _update as DBOverlayTemplates;
-            dispatch(
-              updateTemplatesFromRemote({
-                templatesByType: update.templatesByType,
-                defaultTemplateIdsByType: update.defaultTemplateIdsByType,
-              }),
-            );
-          }
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [dispatch],
-  );
-
-  useGlobalBroadcast(updateTemplatesFromExternal);
-
   const { setNodeRef } = useDroppable({
     id: "overlays-list",
   });
@@ -282,24 +254,34 @@ const Overlays = ({
   }, [dispatch]);
 
   const handleOverlayUpdate = useCallback(
-    async (overlay: OverlayInfo) => {
+    async (overlay: OverlayInfo, changedFields?: Partial<OverlayInfo>) => {
       if (!overlay.id || !draftOwner.isSessionCurrent()) return;
       const currentSelection = store.getState().undoable.present.overlay.selectedOverlay;
+      const baseline = currentSelection?.id === overlay.id
+        ? currentSelection
+        : list.find((candidate) => candidate.id === overlay.id);
+      const patch = changedFields ?? Object.fromEntries(
+        Object.entries(overlay).filter(([key, value]) =>
+          key !== "id" && !isEqual((baseline as unknown as Record<string, unknown> | undefined)?.[key], value),
+        ),
+      ) as Partial<OverlayInfo>;
+      if (Object.keys(patch).length === 0) return;
+      const update = { id: overlay.id, ...patch };
       if (!draftOwner.isCurrent() || overlay.id !== currentSelection?.id) {
-        if (draftOwner.isCurrent()) dispatch(updateOverlayInList(overlay));
+        if (draftOwner.isCurrent()) dispatch(updateOverlayInList(update));
         if (!draftOwner.database) return;
         try {
-          await persistExistingOverlayDoc(draftOwner.database, overlay, draftOwner.isSessionCurrent);
+          await persistExistingOverlayDoc(draftOwner.database, update, draftOwner.isSessionCurrent);
         } catch (error) {
           if (draftOwner.isSessionCurrent()) console.error("Error persisting outgoing overlay", error);
         }
         return;
       }
 
-      dispatch(updateOverlay(overlay));
-      dispatch(updateOverlayInList(overlay));
+      dispatch(updateOverlay(update));
+      dispatch(updateOverlayInList(update));
     },
-    [dispatch, draftOwner, store],
+    [dispatch, draftOwner, list, store],
   );
 
   const handleApplyFormattingToAll = async (formatting: OverlayFormatting) => {
@@ -317,17 +299,14 @@ const Overlays = ({
     for (const overlay of overlaysOfType) {
       dispatch(updateOverlayInList({ id: overlay.id, formatting }));
     }
-    if (db) {
+    if (draftOwner.database && draftOwner.isCurrent()) {
       for (const overlay of overlaysOfType) {
         try {
-          const db_overlay: DBOverlay = await db.get(`overlay-${overlay.id}`);
-          const updatedAt = new Date().toISOString();
-          const toSave = applyPouchAudit(
-            db_overlay,
-            { ...db_overlay, formatting, updatedAt },
-            { isNew: false },
+          await persistExistingOverlayDoc(
+            draftOwner.database,
+            { id: overlay.id, formatting },
+            draftOwner.isSessionCurrent,
           );
-          await db.put(toSave);
         } catch (e) {
           console.error("Failed to update overlay in db", overlay.id, e);
         }

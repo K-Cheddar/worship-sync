@@ -28,7 +28,7 @@ import {
   putCreditDoc,
   putGeneratedCreditDoc,
   putCreditHistoryDoc,
-  putCreditHistoryDocs,
+  appendCreditHistoryLines,
   putOverlayHistoryDoc,
   putOverlayHistoryDocs,
   removeCreditHistoryDoc,
@@ -300,6 +300,69 @@ describe("dbUtils", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["credit history batch writer", getCreditHistoryDocId("race-credit-batch"),
+      (db: PouchDB.Database, values: string[]) => appendCreditHistoryLines(db, { "race-credit-batch": values }, ["race-credit-batch"]),
+      { heading: "race-credit-batch", lines: ["initial"], docType: "credit-history" }, ["initial", "newest", "older"]],
+    ["credit history single writer", getCreditHistoryDocId("race-credit-single"),
+      (db: PouchDB.Database, values: string[]) => putCreditHistoryDoc(db, "race-credit-single", values),
+      { heading: "race-credit-single", lines: ["initial"], docType: "credit-history" }, ["newest"]],
+    ["overlay history batch writer", getOverlayHistoryDocId("race-overlay-batch" as never),
+      (db: PouchDB.Database, values: string[]) => putOverlayHistoryDocs(db, { "race-overlay-batch": values }, ["race-overlay-batch"]),
+      { key: "race-overlay-batch", values: ["initial"], docType: "overlay-history" }, ["newest"]],
+    ["overlay history single writer", getOverlayHistoryDocId("race-overlay-single" as never),
+      (db: PouchDB.Database, values: string[]) => putOverlayHistoryDoc(db, "race-overlay-single", values),
+      { key: "race-overlay-single", values: ["initial"], docType: "overlay-history" }, ["newest"]],
+  ])("serializes overlapping saves in the %s", async (_label, id, write, fields, expected) => {
+    let stored: Record<string, any> = { _id: id, _rev: "1-initial", ...fields };
+    let getCount = 0;
+    let putCount = 0;
+    let releaseFirstPut!: () => void;
+    let releaseSecondRead!: () => void;
+    let firstPutStarted!: () => void;
+    let secondReadStarted!: () => void;
+    const firstPutGate = new Promise<void>((resolve) => { releaseFirstPut = resolve; });
+    const secondReadGate = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
+    const firstPut = new Promise<void>((resolve) => { firstPutStarted = resolve; });
+    const secondRead = new Promise<void>((resolve) => { secondReadStarted = resolve; });
+    const db = {
+      get: jest.fn(async () => {
+        getCount += 1;
+        const snapshot = { ...stored };
+        if (getCount === 2) {
+          secondReadStarted();
+          await secondReadGate;
+        }
+        return snapshot;
+      }),
+      put: jest.fn(async (doc: Record<string, any>) => {
+        const currentPut = putCount++;
+        if (currentPut === 0) {
+          firstPutStarted();
+          await firstPutGate;
+        }
+        if (stored._rev !== doc._rev) {
+          throw Object.assign(new Error("Document update conflict"), { status: 409 });
+        }
+        stored = { ...doc, _rev: `${currentPut + 2}-saved` };
+        return { rev: stored._rev };
+      }),
+    } as unknown as PouchDB.Database;
+
+    const olderSave = write(db, ["older"]);
+    await firstPut;
+    const newestSave = write(db, ["newest"]);
+    await Promise.resolve();
+    releaseFirstPut();
+    await olderSave;
+    await secondRead;
+    releaseSecondRead();
+    await newestSave;
+
+    const latestField = "lines" in stored ? stored.lines : stored.values;
+    expect(latestField).toEqual(expected);
+  });
+
   it("replaces stale V2 activation only after a complete library scan", async () => {
     const db = createDb();
     const legacy = { _id: "song-rollback", type: "song", name: "Restored legacy" };
@@ -449,7 +512,7 @@ describe("dbUtils", () => {
     });
   });
 
-  it("creates and updates credit history docs and skips empty lines", async () => {
+  it("appends to existing history, creates missing headings, and skips empty additions", async () => {
     const db = createDb();
     db.get.mockImplementation(async (id: string) => {
       if (id === getCreditHistoryDocId("Existing")) {
@@ -458,7 +521,7 @@ describe("dbUtils", () => {
       throw createNotFoundError();
     });
 
-    await putCreditHistoryDocs(
+    await appendCreditHistoryLines(
       db as unknown as PouchDB.Database,
       {
         Existing: ["new line"],
@@ -474,7 +537,7 @@ describe("dbUtils", () => {
         _id: getCreditHistoryDocId("Existing"),
         _rev: "1-a",
         heading: "Existing",
-        lines: ["new line"],
+        lines: ["new line", "old"],
       }),
     );
     expect(db.put.mock.calls[1][0]).toEqual(
@@ -485,6 +548,29 @@ describe("dbUtils", () => {
         docType: "credit-history",
       }),
     );
+  });
+
+  it("skips credit history writes when heading and ordered lines already match", async () => {
+    const db = createDb();
+    db.get.mockResolvedValue({
+      _id: getCreditHistoryDocId("Speakers"),
+      _rev: "7-current",
+      heading: "Speakers",
+      lines: ["Alice", "Bob"],
+    });
+
+    await appendCreditHistoryLines(
+      db as unknown as PouchDB.Database,
+      { Speakers: ["Alice", "Bob"] },
+      ["Speakers"],
+    );
+    await putCreditHistoryDoc(
+      db as unknown as PouchDB.Database,
+      "Speakers",
+      ["Alice", "Bob"],
+    );
+
+    expect(db.put).not.toHaveBeenCalled();
   });
 
   it("removes credit history docs and ignores 404", async () => {
@@ -1731,6 +1817,27 @@ describe("dbUtils", () => {
     expect(db.put).toHaveBeenCalledWith(
       expect.objectContaining({ values: ["https://example.com"] }),
     );
+  });
+
+  it("skips overlay history writes when key and ordered values already match", async () => {
+    const db = createDb();
+    const key = "participant.name";
+    const id = getOverlayHistoryDocId(key as any);
+    db.get.mockResolvedValue({
+      _id: id,
+      _rev: "4-current",
+      key,
+      values: ["Alice", "Bob"],
+    });
+
+    await putOverlayHistoryDocs(
+      db as unknown as PouchDB.Database,
+      { [key]: ["Alice", "Bob"] },
+      [key],
+    );
+    await putOverlayHistoryDoc(db as unknown as PouchDB.Database, key, ["Alice", "Bob"]);
+
+    expect(db.put).not.toHaveBeenCalled();
   });
 
   it("getAllCreditDocsForOutline includes docs with no docType (legacy)", async () => {

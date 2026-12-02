@@ -1,8 +1,10 @@
 import type { DBOverlay, OverlayInfo } from "../types";
+import isEqual from "lodash/isEqual";
 import { applyPouchAudit } from "./pouchAudit";
 
 const POUCH_CONFLICT_STATUS = 409;
 const OVERLAY_PUT_MAX_ATTEMPTS = 4;
+const overlaySaveQueues = new WeakMap<object, Map<string, Promise<DBOverlay>>>();
 
 export type OverlayDocDb = {
   get: (id: string) => Promise<unknown>;
@@ -15,9 +17,9 @@ export const isPouchConflict = (e: unknown): boolean =>
   "status" in e &&
   (e as { status?: number }).status === POUCH_CONFLICT_STATUS;
 
-export const persistExistingOverlayDoc = async (
+const persistOverlayMutation = async (
   db: OverlayDocDb,
-  overlay: OverlayInfo,
+  overlay: Pick<OverlayInfo, "id"> & Partial<OverlayInfo>,
   canCommit: () => boolean = () => true,
 ): Promise<DBOverlay> => {
   let lastError: unknown;
@@ -29,8 +31,16 @@ export const persistExistingOverlayDoc = async (
       _id: _ignoredId,
       _rev: _ignoredRev,
       docType: _ignoredDocType,
+      createdAt: _ignoredCreatedAt,
+      createdBy: _ignoredCreatedBy,
+      updatedAt: _ignoredUpdatedAt,
+      updatedBy: _ignoredUpdatedBy,
       ...overlayFields
     } = overlay as OverlayInfo & Partial<DBOverlay>;
+    if (!canCommit()) throw new Error("Overlay save is no longer active.");
+    if (Object.entries(overlayFields).every(([key, value]) =>
+      isEqual((dbOverlay as unknown as Record<string, unknown>)[key], value),
+    )) return dbOverlay;
     const merged = applyPouchAudit(
       dbOverlay,
       {
@@ -64,4 +74,26 @@ export const persistExistingOverlayDoc = async (
   throw lastError instanceof Error
     ? lastError
     : new Error("Overlay save failed");
+};
+
+/** Keep same-document authored saves in invocation order on one local handle. */
+export const persistExistingOverlayDoc = (
+  db: OverlayDocDb,
+  overlay: Pick<OverlayInfo, "id"> & Partial<OverlayInfo>,
+  canCommit: () => boolean = () => true,
+): Promise<DBOverlay> => {
+  const database = db as object;
+  const id = `overlay-${overlay.id}`;
+  const queue = overlaySaveQueues.get(database) ?? new Map<string, Promise<DBOverlay>>();
+  const previous = queue.get(id);
+  const save = (previous ? previous.catch(() => undefined) : Promise.resolve())
+    .then(() => persistOverlayMutation(db, overlay, canCommit));
+  queue.set(id, save);
+  overlaySaveQueues.set(database, queue);
+  void save.finally(() => {
+    if (queue.get(id) !== save) return;
+    queue.delete(id);
+    if (queue.size === 0) overlaySaveQueues.delete(database);
+  }).catch(() => undefined);
+  return save;
 };

@@ -4,7 +4,7 @@ import { OverlayInfo } from "../types";
 import { normalizeOverlayForSync } from "../utils/overlayUtils";
 import { activateOutlineContent } from "./outlineContent";
 
-type OverlayDraftIdentity = { overlayId: string; draftId: string };
+type OverlayDraftIdentity = { overlayId: string; draftId: string; fields?: string[] };
 const getOverlayDraftIdentity = (payload: string | OverlayDraftIdentity): OverlayDraftIdentity =>
   typeof payload === "string"
     ? { overlayId: payload, draftId: `legacy:${payload}` }
@@ -24,6 +24,8 @@ export type OverlayState = {
   pendingDraftOverlayId: string | null;
   /** Exact draft owning the pending marker, so stale callbacks cannot clear a replacement. */
   pendingDraftId: string | null;
+  /** Fields still being edited in the local component draft. */
+  pendingDraftFields: string[];
 };
 
 const initialState: OverlayState = {
@@ -35,6 +37,7 @@ const initialState: OverlayState = {
   hasRemoteUpdate: false,
   pendingDraftOverlayId: null,
   pendingDraftId: null,
+  pendingDraftFields: [],
 };
 
 export const overlaySlice = createSlice({
@@ -50,6 +53,7 @@ export const overlaySlice = createSlice({
         state.hasRemoteUpdate = false;
         state.pendingDraftOverlayId = null;
         state.pendingDraftId = null;
+        state.pendingDraftFields = [];
         return;
       }
       const normalized = normalizeOverlayForSync(action.payload);
@@ -59,6 +63,7 @@ export const overlaySlice = createSlice({
       state.hasRemoteUpdate = false;
       state.pendingDraftOverlayId = null;
       state.pendingDraftId = null;
+      state.pendingDraftFields = [];
     },
     setIsOverlayLoading: (state, action: PayloadAction<boolean>) => {
       state.isOverlayLoading = action.payload;
@@ -67,10 +72,11 @@ export const overlaySlice = createSlice({
       state.hasPendingUpdate = action.payload;
     },
     markOverlayDraftPending: (state, action: PayloadAction<string | OverlayDraftIdentity>) => {
-      const { overlayId, draftId } = getOverlayDraftIdentity(action.payload);
+      const { overlayId, draftId, fields = [] } = getOverlayDraftIdentity(action.payload);
       if (state.selectedOverlay?.id === overlayId) {
         state.pendingDraftOverlayId = overlayId;
         state.pendingDraftId = draftId;
+        state.pendingDraftFields = [...new Set([...state.pendingDraftFields, ...fields])];
       }
     },
     clearOverlayDraftPending: (state, action: PayloadAction<string | OverlayDraftIdentity>) => {
@@ -78,6 +84,8 @@ export const overlaySlice = createSlice({
       if (state.pendingDraftOverlayId === overlayId && state.pendingDraftId === draftId) {
         state.pendingDraftOverlayId = null;
         state.pendingDraftId = null;
+        state.pendingDraftFields = [];
+        state.pendingDraftFields = [];
       }
     },
     forceUpdate: (state) => {
@@ -131,6 +139,16 @@ export const overlaySlice = createSlice({
         ...committed,
       };
     },
+    rebaseOverlayFromRemote: (
+      state,
+      action: PayloadAction<{ remote: OverlayInfo; selected: OverlayInfo }>,
+    ) => {
+      if (state.selectedOverlay?.id !== action.payload.remote.id) return;
+      state.baseOverlay = normalizeOverlayForSync(action.payload.remote);
+      state.selectedOverlay = normalizeOverlayForSync(action.payload.selected);
+      state.pendingRemoteOverlay = null;
+      state.hasRemoteUpdate = false;
+    },
     bufferRemoteOverlayUpdate: (state, action: PayloadAction<OverlayInfo>) => {
       if (
         !state.selectedOverlay ||
@@ -155,6 +173,7 @@ export const overlaySlice = createSlice({
       state.hasRemoteUpdate = false;
       state.pendingDraftOverlayId = null;
       state.pendingDraftId = null;
+      state.pendingDraftFields = [];
       /** Must persist their version to local DB + replication; overlay listener keys off this. */
       state.hasPendingUpdate = true;
     },
@@ -165,6 +184,7 @@ export const overlaySlice = createSlice({
     // new database cannot make the old selection look current.
     state.pendingDraftOverlayId = null;
     state.pendingDraftId = null;
+    state.pendingDraftFields = [];
   }),
 });
 
@@ -178,6 +198,7 @@ export const {
   clearOverlayDraftPending,
   forceUpdate,
   markOverlayPersisted,
+  rebaseOverlayFromRemote,
   bufferRemoteOverlayUpdate,
   discardPendingRemoteOverlay,
   applyPendingRemoteOverlay,

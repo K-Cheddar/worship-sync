@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type CSSProperties, type MouseEvent, type
 import { Check } from "lucide-react";
 import type { ScrollbarWidth } from "../types";
 import Button from "./Button/Button";
-import Input from "./Input/Input";
+import SearchInput from "./Input/SearchInput";
 
 /**
  * Do not preventDefault on pointerdown here: role rows fill the scrollable list,
@@ -169,7 +169,7 @@ const ServicePlanRolePickerContent = (props: ServicePlanRolePickerContentProps) 
 
   return (
     <div className="w-72 space-y-2 p-1">
-      <Input
+      <SearchInput
         value={query}
         onChange={(next) => setQuery(String(next))}
         placeholder="Search roles"

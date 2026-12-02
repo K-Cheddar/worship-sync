@@ -107,3 +107,24 @@ it("keeps configuration failures visible instead of hiding administrator control
   expect(await screen.findByRole("alert")).toHaveTextContent("Check the server configuration");
   expect(screen.getByRole("button", { name: "Prepare personal link" })).toBeDisabled();
 });
+
+it("offers one-time-code autofill for contact verification", async () => {
+  const api = jest.mocked(manageVolunteerPersonalAccess);
+  api.mockResolvedValueOnce({ success: true, status: "none" });
+  api.mockResolvedValueOnce({ success: true, challengeId: "challenge" });
+  jest.mocked(volunteerRequestKey).mockReturnValueOnce("verification-request-key")
+    .mockReturnValueOnce("verification-completion-key");
+  const user = userEvent.setup();
+
+  render(<VolunteerPersonalAccessControls churchId="church" memberId="member" />);
+  await user.click(await screen.findByText("Personal My Schedule access"));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Send contact verification code" })).toBeEnabled(),
+  );
+  await user.click(screen.getByRole("button", { name: "Send contact verification code" }));
+
+  const codeInput = await screen.findByLabelText(/Contact verification code/);
+  expect(codeInput).toHaveAttribute("autocomplete", "one-time-code");
+  expect(codeInput).toHaveAttribute("inputmode", "numeric");
+  expect(codeInput).toHaveAttribute("maxlength", "6");
+});

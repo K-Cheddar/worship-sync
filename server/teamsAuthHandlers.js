@@ -4090,6 +4090,25 @@ export const createTeamsAuthHandlers = ({
     }
   };
 
+  const normalizeTeamIntakeAvailabilityRevision = ({
+    value,
+    form,
+    submittedAvailability,
+    mergePartial,
+  }) => {
+    const formOccurrenceIds = getFormAvailabilityOccurrenceIds(form);
+    const allowedOccurrenceIds = new Set(formOccurrenceIds);
+    const submittedOccurrenceIds = Object.keys(submittedAvailability || {}).filter((id) =>
+      allowedOccurrenceIds.has(id),
+    );
+    const revisionIds = value === undefined && mergePartial
+      ? submittedOccurrenceIds
+      : formOccurrenceIds;
+    const revisions = normalizeSubmittedServiceAvailabilityRevision(value, revisionIds);
+    const checkedIds = mergePartial ? submittedOccurrenceIds : formOccurrenceIds;
+    return Object.fromEntries(checkedIds.map((id) => [id, revisions[id]]));
+  };
+
   const nextServiceAvailabilityRevision = (revisions, member, occurrenceId) => {
     const next = getServiceAvailabilityRevision(member, occurrenceId) + 1;
     if (!Number.isSafeInteger(next)) {
@@ -4191,6 +4210,31 @@ export const createTeamsAuthHandlers = ({
       // A submitted map is a complete write of this occurrence scope. Advancing
       // even unchanged answers also gives the development fallback a durable
       // marker for recovering a response after the member write succeeds.
+      nextServiceAvailabilityRevision(revisions, member, occurrenceId);
+    }
+    return { serviceAvailability, serviceAvailabilityRevisions: revisions };
+  };
+
+  const mergeServiceAvailabilityForFormWithRevisions = ({
+    member,
+    submittedAvailability,
+    form,
+  }) => {
+    const allowedOccurrenceIds = new Set(getFormAvailabilityOccurrenceIds(form));
+    const serviceAvailability = {
+      ...(member?.serviceAvailability || {}),
+      ...Object.fromEntries(
+        Object.entries(submittedAvailability || {}).filter(([occurrenceId]) =>
+          allowedOccurrenceIds.has(occurrenceId),
+        ),
+      ),
+    };
+    const revisions = normalizeServiceAvailabilityRevisions(
+      member?.serviceAvailabilityRevisions,
+    );
+    for (const occurrenceId of Object.keys(submittedAvailability || {})) {
+      if (!allowedOccurrenceIds.has(occurrenceId)) continue;
+      // Legacy partial answers only advance the dates they actually change.
       nextServiceAvailabilityRevision(revisions, member, occurrenceId);
     }
     return { serviceAvailability, serviceAvailabilityRevisions: revisions };
@@ -8570,6 +8614,8 @@ export const createTeamsAuthHandlers = ({
     const enabledFields = new Set(
       normalizeTeamIntakeFields(undefined, form?.enabledFields),
     );
+    const generalAvailabilityIdentity =
+      form?.purpose === "team_availability" && !personalizedMember;
     const missingPersonalFields = new Set(
       personalizedMember
         ? getMissingTeamIntakeMemberDetailFields(personalizedMember)
@@ -8579,20 +8625,20 @@ export const createTeamsAuthHandlers = ({
       ? enabledFields.has("firstName") && missingPersonalFields.has("firstName")
         ? normalizeShortText(body?.firstName, { max: 80 })
         : normalizeShortText(personalizedMember.firstName, { max: 80 })
-      : enabledFields.has("firstName")
+      : enabledFields.has("firstName") || generalAvailabilityIdentity
         ? normalizeShortText(body?.firstName, { max: 80 })
         : "";
     const lastName = personalizedMember
       ? enabledFields.has("lastName") && missingPersonalFields.has("lastName")
         ? normalizeShortText(body?.lastName, { max: 80 })
         : normalizeShortText(personalizedMember.lastName, { max: 80 })
-      : enabledFields.has("lastName")
+      : enabledFields.has("lastName") || generalAvailabilityIdentity
         ? normalizeShortText(body?.lastName, { max: 80 })
         : "";
-    if (enabledFields.has("firstName") && !firstName) {
+    if ((enabledFields.has("firstName") || generalAvailabilityIdentity) && !firstName) {
       throw httpError(400, "First name is required.");
     }
-    if (enabledFields.has("lastName") && !lastName) {
+    if ((enabledFields.has("lastName") || generalAvailabilityIdentity) && !lastName) {
       throw httpError(400, "Last name is required.");
     }
     // Intake is the only scalable way to collect member addresses — nothing in
@@ -8607,7 +8653,7 @@ export const createTeamsAuthHandlers = ({
       ? enabledFields.has("email") && missingPersonalFields.has("email")
         ? normalizeMemberEmail(body?.email)
         : ""
-      : enabledFields.has("email")
+      : enabledFields.has("email") || generalAvailabilityIdentity
         ? normalizeMemberEmail(body?.email)
         : "";
     if (
@@ -8683,16 +8729,73 @@ export const createTeamsAuthHandlers = ({
     const occurrenceIds = new Set(
       (form.availabilityOccurrences || []).map(
         (occurrence) => String(occurrence?.occurrenceId || "").trim(),
-      ),
+      ).filter(Boolean),
     );
     const collects = (field, key) => enabledFields.has(field) && Object.hasOwn(body || {}, key);
     const occurrenceAvailability = {};
+    const rawAvailability = body?.occurrenceAvailability;
+    if (
+      rawAvailability !== undefined &&
+      (!rawAvailability || typeof rawAvailability !== "object" || Array.isArray(rawAvailability))
+    ) {
+      throw httpError(400, "Availability answers must be a date response map.");
+    }
+    const availabilityEntries = Object.entries(rawAvailability || {});
+    if (!enabledFields.has("availability") && availabilityEntries.length) {
+      throw httpError(400, "This form does not collect service-date availability.");
+    }
+    const unknownOccurrence = availabilityEntries.find(
+      ([occurrenceId]) => !occurrenceIds.has(occurrenceId),
+    );
+    if (unknownOccurrence) {
+      throw httpError(409, "The service dates changed. Reload this form before submitting.");
+    }
+    const malformedAnswer = availabilityEntries.find(
+      ([, availability]) =>
+        availability !== "available" && availability !== "unavailable",
+    );
+    if (malformedAnswer) {
+      throw httpError(400, "Choose available or unavailable for each service date.");
+    }
     if (collects("availability", "occurrenceAvailability")) {
-      const rawAvailability = normalizeServiceAvailability(body.occurrenceAvailability);
-      Object.entries(rawAvailability).forEach(([occurrenceId, availability]) => {
-        if (!occurrenceIds.has(occurrenceId)) return;
+      availabilityEntries.forEach(([occurrenceId, availability]) => {
         occurrenceAvailability[occurrenceId] = availability;
       });
+    }
+    if (body?.availabilityOccurrenceIds !== undefined) {
+      const rawCoverageIds = body.availabilityOccurrenceIds;
+      if (
+        !enabledFields.has("availability") ||
+        !Array.isArray(rawCoverageIds) ||
+        rawCoverageIds.some((id) => typeof id !== "string" || !id) ||
+        new Set(rawCoverageIds).size !== rawCoverageIds.length
+      ) {
+        throw httpError(400, "The service-date list is invalid. Reload this form and try again.");
+      }
+      const submittedCoverage = new Set(rawCoverageIds);
+      if (
+        submittedCoverage.size !== occurrenceIds.size ||
+        [...occurrenceIds].some((occurrenceId) => !submittedCoverage.has(occurrenceId))
+      ) {
+        throw httpError(409, "The service dates changed. Reload this form before submitting.");
+      }
+      if (
+        availabilityEntries.length !== occurrenceIds.size ||
+        [...occurrenceIds].some((occurrenceId) =>
+          !Object.hasOwn(occurrenceAvailability, occurrenceId),
+        )
+      ) {
+        throw httpError(400, "Answer every service date before submitting.");
+      }
+    } else if (
+      form?.purpose === "team_availability" &&
+      enabledFields.has("availability") &&
+      occurrenceIds.size &&
+      !availabilityEntries.length
+    ) {
+      // Legacy clients may submit partial maps, but an empty map cannot
+      // distinguish an untouched form from an explicit all-unavailable answer.
+      throw httpError(400, "Select at least one service date or indicate that none work.");
     }
     return {
       firstName,
@@ -10266,14 +10369,32 @@ export const createTeamsAuthHandlers = ({
       }
       const updateMember = async (transaction) => {
         const member = await readMember(transaction);
+        const teamIds = teamAvailabilityFormTeamIds(form);
+        const teams = transaction
+          ? (await Promise.all(teamIds.map((teamId) =>
+              transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+            )))
+              .filter((snapshot) => snapshot.exists)
+              .map((snapshot) => ({ ...snapshot.data(), teamId: snapshot.id }))
+          : await listTeamCollectionForChurch(
+              COLLECTIONS.teams,
+              "teamId",
+              churchId,
+            );
+        if (
+          member.archivedAt ||
+          !isMemberWithinTeamAvailabilityScope({ form, member, teams })
+        ) {
+          throw httpError(409, "This member is outside the form's current Team scope.");
+        }
         let availabilityMutation = {};
         if (collects("availability", "occurrenceAvailability")) {
           if (expectedAvailabilityRevision) {
             assertServiceAvailabilityRevisionCurrent(member, expectedAvailabilityRevision);
           }
-          availabilityMutation = replaceServiceAvailabilityForFormWithRevisions({
+          availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
             member,
-            replacementAvailability: normalizeServiceAvailability(submission.occurrenceAvailability),
+            submittedAvailability: normalizeServiceAvailability(submission.occurrenceAvailability),
             form,
           });
         }
@@ -10477,6 +10598,7 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
+
   const projectCommittedAvailabilityRequestSummary = ({ recipient, form, submissionId, submittedAt }) => ({
     recipientId: recipient.recipientId,
     formId: form.formId,
@@ -10488,6 +10610,314 @@ export const createTeamsAuthHandlers = ({
     // the same transaction that committed this accepted response.
     editable: true,
   });
+  const getValidatedAvailabilitySubmissionAnswers = (submission, form) => {
+    const allowedOccurrenceIds = new Set(
+      (form.availabilityOccurrences || [])
+        .map((occurrence) => occurrence?.occurrenceId)
+        .filter((occurrenceId) => typeof occurrenceId === "string" && occurrenceId),
+    );
+    const rawAnswers = submission.occurrenceAvailability;
+    if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+      throw httpError(409, "This response has no service-date answers to apply.");
+    }
+    const answers = {};
+    for (const [occurrenceId, answer] of Object.entries(rawAnswers)) {
+      if (!allowedOccurrenceIds.has(occurrenceId)) {
+        throw httpError(409, "This response includes service dates outside the form.");
+      }
+      if (answer !== "available" && answer !== "unavailable") {
+        throw httpError(409, "This response includes an invalid service-date answer.");
+      }
+      answers[occurrenceId] = answer;
+    }
+    if (!Object.keys(answers).length) {
+      throw httpError(409, "This response has no service-date answers to apply.");
+    }
+    return answers;
+  };
+
+  const applyGeneralTeamAvailabilitySubmission = async ({
+    churchId,
+    submissionId,
+    memberId,
+    createMember = false,
+    adminUserId,
+  }) => {
+    if (createMember) {
+      throw httpError(400, "Availability responses can only be applied to an existing Team member.");
+    }
+    const normalizedMemberId = normalizeShortText(memberId, { max: 160 });
+    if (!normalizedMemberId) {
+      throw httpError(400, "Choose an existing member for this response.");
+    }
+    const db = requireFirestore?.();
+    const now = nowIso();
+    const applyInFirestore = async () => db.runTransaction(async (transaction) => {
+      const submissionRef = db.collection(COLLECTIONS.teamIntakeSubmissions).doc(submissionId);
+      const submissionSnapshot = await transaction.get(submissionRef);
+      if (!submissionSnapshot.exists) throw httpError(404, "Submission not found.");
+      const currentSubmission = {
+        submissionId: submissionSnapshot.id,
+        ...submissionSnapshot.data(),
+      };
+      if (currentSubmission.churchId !== churchId) {
+        throw httpError(404, "Submission not found.");
+      }
+      const formRef = db.collection(COLLECTIONS.teamIntakeForms).doc(currentSubmission.formId);
+      const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(normalizedMemberId);
+      const recipientRef = db
+        .collection(COLLECTIONS.teamIntakeRecipients)
+        .doc(createTeamIntakeRecipientId(currentSubmission.formId, normalizedMemberId));
+      const [formSnapshot, memberSnapshot, recipientSnapshot] = await Promise.all([
+        transaction.get(formRef),
+        transaction.get(memberRef),
+        transaction.get(recipientRef),
+      ]);
+      if (!formSnapshot.exists || !memberSnapshot.exists) {
+        throw httpError(404, "The form or selected member is no longer available.");
+      }
+      const form = { formId: formSnapshot.id, ...formSnapshot.data() };
+      const member = { memberId: memberSnapshot.id, ...memberSnapshot.data() };
+      if (form.churchId !== churchId || form.purpose !== "team_availability") {
+        throw httpError(409, "This response is not for an availability form.");
+      }
+      const teamIds = teamAvailabilityFormTeamIds(form);
+      if (!teamIds.length) {
+        throw httpError(409, "This availability form no longer has a valid Team scope.");
+      }
+      const teamSnapshots = await Promise.all(
+        teamIds.map((teamId) =>
+          transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+        ),
+      );
+      const teams = teamSnapshots
+        .filter((snapshot) => snapshot.exists)
+        .map((snapshot) => ({ ...snapshot.data(), teamId: snapshot.id }));
+      if (
+        member.churchId !== churchId ||
+        member.archivedAt ||
+        !isMemberWithinTeamAvailabilityScope({ form, member, teams })
+      ) {
+        throw httpError(409, "Choose an active member in this form's Team scope.");
+      }
+      if (
+        currentSubmission.status === "applied" &&
+        currentSubmission.appliedMemberId === normalizedMemberId &&
+        !currentSubmission.appliedMemberCreated
+      ) {
+        return {
+          submission: currentSubmission,
+          member,
+          alreadyApplied: true,
+        };
+      }
+      if (currentSubmission.status !== "new") {
+        throw httpError(409, "This response has already been reviewed.");
+      }
+      if (recipientSnapshot.exists && recipientSnapshot.data()?.respondedAt) {
+        throw httpError(
+          409,
+          "This member already responded through a personal link. Review that response before applying this one.",
+        );
+      }
+      const formSubmissionsQuery = db
+        .collection(COLLECTIONS.teamIntakeSubmissions)
+        .where("formId", "==", form.formId);
+      const formRecipientsQuery = db
+        .collection(COLLECTIONS.teamIntakeRecipients)
+        .where("formId", "==", form.formId);
+      const [formSubmissionsSnapshot, formRecipientsSnapshot] = await Promise.all([
+        transaction.get(formSubmissionsQuery),
+        transaction.get(formRecipientsQuery),
+      ]);
+      const personalSubmissionIds = new Set(
+        formRecipientsSnapshot.docs
+          .map((document) => document.data()?.submissionId)
+          .filter(Boolean),
+      );
+      if (
+        currentSubmission.availabilityResponseSource === "personalized" ||
+        personalSubmissionIds.has(currentSubmission.submissionId)
+      ) {
+        throw httpError(409, "Personalized responses are applied only through their private link.");
+      }
+      const otherAppliedResponse = formSubmissionsSnapshot.docs.some((document) => {
+        if (document.id === currentSubmission.submissionId) return false;
+        const other = document.data();
+        return other.status === "applied" &&
+          other.appliedMemberId === normalizedMemberId &&
+          !other.appliedMemberCreated &&
+          !personalSubmissionIds.has(document.id);
+      });
+      if (otherAppliedResponse) {
+        throw httpError(
+          409,
+          "This member already has another availability response for this form. Review both responses before applying one.",
+        );
+      }
+      const answers = getValidatedAvailabilitySubmissionAnswers(currentSubmission, form);
+      const availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
+        member,
+        submittedAvailability: answers,
+        form,
+      });
+      const { serviceAvailability } = availabilityMutation;
+      const application = {
+        status: "applied",
+        reviewedAt: now,
+        reviewedByUid: adminUserId,
+        appliedAt: now,
+        appliedByUid: adminUserId,
+        appliedMemberId: normalizedMemberId,
+        appliedMemberCreated: false,
+        updatedAt: now,
+        updatedByUid: adminUserId,
+      };
+      const updatedSubmission = { ...currentSubmission, ...application };
+      transaction.set(memberRef, {
+        ...availabilityMutation,
+        updatedAt: now,
+        updatedByUid: adminUserId,
+      }, { merge: true });
+      transaction.set(submissionRef, application, { merge: true });
+      return {
+        submission: updatedSubmission,
+        member: { ...member, serviceAvailability, updatedAt: now, updatedByUid: adminUserId },
+        alreadyApplied: false,
+      };
+    });
+
+    const applyInMemory = async () => {
+      const initialSubmission = await getDoc(
+        COLLECTIONS.teamIntakeSubmissions,
+        submissionId,
+      );
+      if (!initialSubmission || initialSubmission.churchId !== churchId) {
+        throw httpError(404, "Submission not found.");
+      }
+      const initialForm = await getDoc(
+        COLLECTIONS.teamIntakeForms,
+        initialSubmission.formId,
+      );
+      if (!initialForm || initialForm.churchId !== churchId || initialForm.purpose !== "team_availability") {
+        throw httpError(409, "This response is not for an availability form.");
+      }
+      return withTeamAvailabilityFormLock(initialForm.formId, () =>
+        enqueueInMemoryRosterMemberMutation(normalizedMemberId, async () => {
+          const currentSubmission = await getDoc(
+            COLLECTIONS.teamIntakeSubmissions,
+            submissionId,
+          );
+          if (!currentSubmission || currentSubmission.churchId !== churchId) {
+            throw httpError(404, "Submission not found.");
+          }
+          const currentForm = await getDoc(
+            COLLECTIONS.teamIntakeForms,
+            currentSubmission.formId,
+          );
+          if (!currentForm || currentForm.churchId !== churchId || currentForm.purpose !== "team_availability") {
+            throw httpError(409, "This response is not for an availability form.");
+          }
+          const [member, recipient, formSubmissions, teams, recipients] = await Promise.all([
+            getDoc(COLLECTIONS.teamRosterMembers, normalizedMemberId),
+            getDoc(
+              COLLECTIONS.teamIntakeRecipients,
+              createTeamIntakeRecipientId(currentForm.formId, normalizedMemberId),
+            ),
+            queryDocs(
+              COLLECTIONS.teamIntakeSubmissions,
+              [{ field: "formId", value: currentForm.formId }],
+              { limit: TEAM_COLLECTION_QUERY_LIMIT },
+            ),
+            listTeamCollectionForChurch(COLLECTIONS.teams, "teamId", churchId),
+            queryDocs(
+              COLLECTIONS.teamIntakeRecipients,
+              [{ field: "formId", value: currentForm.formId }],
+              { limit: TEAM_COLLECTION_QUERY_LIMIT },
+            ),
+          ]);
+          if (
+            !member ||
+            member.churchId !== churchId ||
+            member.archivedAt ||
+            !isMemberWithinTeamAvailabilityScope({ form: currentForm, member, teams })
+          ) {
+            throw httpError(409, "Choose an active member in this form's Team scope.");
+          }
+          if (
+            currentSubmission.status === "applied" &&
+            currentSubmission.appliedMemberId === normalizedMemberId &&
+            !currentSubmission.appliedMemberCreated
+          ) {
+            return { submission: currentSubmission, member, alreadyApplied: true };
+          }
+          if (currentSubmission.status !== "new") {
+            throw httpError(409, "This response has already been reviewed.");
+          }
+          if (recipient?.respondedAt) {
+            throw httpError(
+              409,
+              "This member already responded through a personal link. Review that response before applying this one.",
+            );
+          }
+          const personalSubmissionIds = new Set(
+            recipients.map((item) => item.submissionId).filter(Boolean),
+          );
+          if (
+            currentSubmission.availabilityResponseSource === "personalized" ||
+            personalSubmissionIds.has(currentSubmission.submissionId)
+          ) {
+            throw httpError(409, "Personalized responses are applied only through their private link.");
+          }
+          if (formSubmissions.some((other) =>
+            other.submissionId !== currentSubmission.submissionId &&
+            other.status === "applied" &&
+            other.appliedMemberId === normalizedMemberId &&
+            !other.appliedMemberCreated &&
+            !personalSubmissionIds.has(other.submissionId)
+          )) {
+            throw httpError(
+              409,
+              "This member already has another availability response for this form. Review both responses before applying one.",
+            );
+          }
+          const answers = getValidatedAvailabilitySubmissionAnswers(currentSubmission, currentForm);
+          const availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
+            member,
+            submittedAvailability: answers,
+            form: currentForm,
+          });
+          const { serviceAvailability } = availabilityMutation;
+          const application = {
+            status: "applied",
+            availabilityResponseSource: "general",
+            reviewedAt: now,
+            reviewedByUid: adminUserId,
+            appliedAt: now,
+            appliedByUid: adminUserId,
+            appliedMemberId: normalizedMemberId,
+            appliedMemberCreated: false,
+            updatedAt: now,
+            updatedByUid: adminUserId,
+          };
+          await setDoc(COLLECTIONS.teamRosterMembers, normalizedMemberId, {
+            ...availabilityMutation,
+            updatedAt: now,
+            updatedByUid: adminUserId,
+          }, { merge: true });
+          await setDoc(COLLECTIONS.teamIntakeSubmissions, submissionId, application, { merge: true });
+          return {
+            submission: { ...currentSubmission, ...application },
+            member: { ...member, serviceAvailability, updatedAt: now, updatedByUid: adminUserId },
+            alreadyApplied: false,
+          };
+        }),
+      );
+    };
+
+    return db?.runTransaction ? applyInFirestore() : applyInMemory();
+  };
+
 
   const submitTeamIntakeRecipientWithFirestoreTransaction = async ({
     token,
@@ -10586,6 +11016,40 @@ export const createTeamsAuthHandlers = ({
       const previousSubmission = previousSubmissionSnapshot.exists ? previousSubmissionSnapshot.data() : null;
       const responseDigest = hashValue(stablePortableJson(body || {}));
 
+      if (availabilityOnly) {
+        const [formSubmissionsSnapshot, formRecipientsSnapshot] = await Promise.all([
+          transaction.get(
+            db.collection(COLLECTIONS.teamIntakeSubmissions)
+              .where("formId", "==", form.formId),
+          ),
+          transaction.get(
+            db.collection(COLLECTIONS.teamIntakeRecipients)
+              .where("formId", "==", form.formId),
+          ),
+        ]);
+        const personalSubmissionIds = new Set(
+          formRecipientsSnapshot.docs
+            .map((document) => document.data()?.submissionId)
+            .filter(Boolean),
+        );
+        const hasAppliedGeneralResponse = formSubmissionsSnapshot.docs.some(
+          (document) => {
+            if (document.id === submissionId) return false;
+            const other = document.data();
+            return other.status === "applied" &&
+              other.appliedMemberId === member.memberId &&
+              !other.appliedMemberCreated &&
+              !personalSubmissionIds.has(document.id);
+          },
+        );
+        if (hasAppliedGeneralResponse) {
+          throw httpError(
+            409,
+            "This member already has an applied general availability response for this form. Review both responses before submitting another.",
+          );
+        }
+      }
+
       const desiredPositionIds = normalizeIdArray(currentPayload.positionIds);
       const currentPositionIds = normalizeIdArray(member.positionIds || []);
       const scopePositionIds = normalizeIdArray([...desiredPositionIds, ...currentPositionIds]);
@@ -10659,17 +11123,24 @@ export const createTeamsAuthHandlers = ({
 
       const availabilityMutation = Object.hasOwn(currentPayload, "occurrenceAvailability")
         ? (() => {
-            const occurrenceIds = getFormAvailabilityOccurrenceIds(form);
-            const expectedRevisions = normalizeSubmittedServiceAvailabilityRevision(
-              body?.availabilityRevision,
-              occurrenceIds,
-            );
-            assertServiceAvailabilityRevisionCurrent(member, expectedRevisions);
-            return replaceServiceAvailabilityForFormWithRevisions({
-              member,
-              replacementAvailability: currentPayload.occurrenceAvailability,
+            const expectedRevisions = normalizeTeamIntakeAvailabilityRevision({
+              value: body?.availabilityRevision,
               form,
+              submittedAvailability: currentPayload.occurrenceAvailability,
+              mergePartial: availabilityOnly,
             });
+            assertServiceAvailabilityRevisionCurrent(member, expectedRevisions);
+            return availabilityOnly
+              ? mergeServiceAvailabilityForFormWithRevisions({
+                  member,
+                  submittedAvailability: currentPayload.occurrenceAvailability,
+                  form,
+                })
+              : replaceServiceAvailabilityForFormWithRevisions({
+                  member,
+                  replacementAvailability: currentPayload.occurrenceAvailability,
+                  form,
+                });
           })()
         : null;
 
@@ -10716,6 +11187,7 @@ export const createTeamsAuthHandlers = ({
       };
       const application = {
         status: "applied",
+        ...(availabilityOnly ? { availabilityResponseSource: "personalized" } : {}),
         appliedAt: submittedAt,
         appliedByUid: adminUserId,
         appliedMemberId: member.memberId,
@@ -10862,6 +11334,7 @@ export const createTeamsAuthHandlers = ({
             includeAvailabilitySummary,
           });
         if (transactionalResult) return transactionalResult;
+
         const commitFallback = async (memberMutationAlreadyQueued = false) => {
           if (form.purpose === "team_availability" || Object.hasOwn(payload, "occurrenceAvailability")) {
             // The in-memory store has no transaction. Serialize the current
@@ -10880,12 +11353,14 @@ export const createTeamsAuthHandlers = ({
             );
           }
           const expectedAvailabilityRevision = Object.hasOwn(payload, "occurrenceAvailability")
-            ? normalizeSubmittedServiceAvailabilityRevision(
-                req.body?.availabilityRevision,
-                getFormAvailabilityOccurrenceIds(form),
-              )
+            ? normalizeTeamIntakeAvailabilityRevision({
+                value: req.body?.availabilityRevision,
+                form,
+                submittedAvailability: payload.occurrenceAvailability,
+                mergePartial: form.purpose === "team_availability",
+              })
             : undefined;
-        const submittedAt = nowIso();
+          const submittedAt = nowIso();
         const {
           submittedMemberDetails = {},
           ...submissionPayload
@@ -10919,7 +11394,36 @@ export const createTeamsAuthHandlers = ({
             } : {}),
           };
         }
-        if (expectedAvailabilityRevision) {
+          if (form.purpose === "team_availability") {
+            const [formSubmissions, formRecipients] = await Promise.all([
+              queryDocs(
+                COLLECTIONS.teamIntakeSubmissions,
+                [{ field: "formId", value: form.formId }],
+                { limit: TEAM_COLLECTION_QUERY_LIMIT },
+              ),
+              queryDocs(
+                COLLECTIONS.teamIntakeRecipients,
+                [{ field: "formId", value: form.formId }],
+                { limit: TEAM_COLLECTION_QUERY_LIMIT },
+              ),
+            ]);
+            const personalSubmissionIds = new Set(
+              formRecipients.map((item) => item.submissionId).filter(Boolean),
+            );
+            if (formSubmissions.some((other) =>
+              other.submissionId !== submissionId &&
+              other.status === "applied" &&
+              other.appliedMemberId === member.memberId &&
+              !other.appliedMemberCreated &&
+              !personalSubmissionIds.has(other.submissionId)
+            )) {
+              throw httpError(
+                409,
+                "This member already has an applied general availability response for this form. Review both responses before submitting another.",
+              );
+            }
+          }
+          if (expectedAvailabilityRevision) {
           assertServiceAvailabilityRevisionCurrent(member, expectedAvailabilityRevision);
         }
         const submission = {
@@ -10960,6 +11464,9 @@ export const createTeamsAuthHandlers = ({
         });
         const applicationUpdate = {
           ...application.application,
+          ...(form.purpose === "team_availability"
+            ? { availabilityResponseSource: "personalized" }
+            : {}),
           reviewedAt: submittedAt,
           reviewedByUid: `recipient:${recipient.recipientId}`,
           updatedAt: submittedAt,
@@ -10998,9 +11505,16 @@ export const createTeamsAuthHandlers = ({
           form.purpose === "team_availability" ||
           Object.hasOwn(payload, "occurrenceAvailability"),
         );
-        return serializesAvailability
-          ? enqueueInMemoryRosterMemberMutation(member.memberId, () => commitFallback(true))
-          : commitFallback();
+        if (!serializesAvailability) return commitFallback();
+        if (form.purpose === "team_availability") {
+          return withTeamAvailabilityFormLock(form.formId, () =>
+            enqueueInMemoryRosterMemberMutation(member.memberId, () => commitFallback(true)),
+          );
+        }
+        return enqueueInMemoryRosterMemberMutation(
+          member.memberId,
+          () => commitFallback(true),
+        );
       },
     );
     // Both the Firestore transaction and the fallback have committed all
@@ -11022,6 +11536,7 @@ export const createTeamsAuthHandlers = ({
     const recipientId = normalizeShortText(body?.recipientId, { max: 160 });
     if (!recipientId) throw httpError(404, "This availability request is no longer available.");
     const result = await submitTeamIntakeRecipient({ body: {
+
       ...(Object.hasOwn(body || {}, "occurrenceAvailability")
         ? { occurrenceAvailability: body.occurrenceAvailability }
         : {}),
@@ -14534,7 +15049,7 @@ export const createTeamsAuthHandlers = ({
           return sendSmsConsentVerificationCode({ phoneNumber: address, code, challengeId, config });
         }
         if (!emailDeliveryConfigured) throw Object.assign(new Error("Email verification is unavailable."), { definitiveRejection: true });
-        const textBody = `Your WorshipSync verification code is ${code}. It expires in 10 minutes.`;
+        const textBody = `Your WorshipSync verification code is: ${code}. It expires in 10 minutes.`;
         await sendEmail({ to: address, subject: "Your WorshipSync verification code", textBody,
           htmlBody: `<p>${textBody}</p>`, idempotencyKey: `volunteer-verification:${challengeId}` });
       },
@@ -19092,6 +19607,9 @@ export const createTeamsAuthHandlers = ({
             form.teamIds.some((teamId) => memberTeamIds.has(teamId)),
           );
         });
+        const recipientSubmissionIds = new Set(
+          recipients.map((recipient) => recipient.submissionId).filter(Boolean),
+        );
         const submissionIds = [...new Set(
           scopedRecipients.map((recipient) => recipient.submissionId).filter(Boolean),
         )];
@@ -19167,6 +19685,7 @@ export const createTeamsAuthHandlers = ({
           purpose: "team_availability",
           active: Boolean(form.active),
           enabledFields: ["availability"],
+          welcomeMessage: form.welcomeMessage || "",
           availabilityMessage: form.availabilityMessage || "",
           archivedAt: form.archivedAt || null,
           createdAt: form.createdAt || "",
@@ -19178,7 +19697,7 @@ export const createTeamsAuthHandlers = ({
             (recipient) => recipient.formId === form.formId,
           ),
         }));
-        const availabilityResponses = scopedRecipients.flatMap((recipient) => {
+        const personalAvailabilityResponses = scopedRecipients.flatMap((recipient) => {
           if (!recipient.respondedAt || !recipient.submissionId) return [];
           const submission = submissionById.get(recipient.submissionId);
           const form = formById.get(recipient.formId);
@@ -19203,6 +19722,7 @@ export const createTeamsAuthHandlers = ({
           );
           return [{
             formId: recipient.formId,
+            source: "recipient",
             recipientId: recipient.recipientId,
             memberId: recipient.memberId,
             respondedAt: recipient.respondedAt,
@@ -19210,6 +19730,57 @@ export const createTeamsAuthHandlers = ({
             occurrenceAvailability: availability,
           }];
         });
+        const formSubmissions = (
+          await Promise.all(forms.map((form) =>
+            queryDocs(
+              COLLECTIONS.teamIntakeSubmissions,
+              [{ field: "formId", value: form.formId }],
+              { limit: TEAM_COLLECTION_QUERY_LIMIT },
+            ),
+          ))
+        ).flat();
+        const generalAvailabilityResponses = formSubmissions.flatMap((submission) => {
+          const form = formById.get(submission.formId);
+          const memberId = submission.appliedMemberId;
+          if (
+            submission.churchId !== churchId ||
+            submission.status !== "applied" ||
+            submission.appliedMemberCreated ||
+            !memberId ||
+            !form ||
+            recipientSubmissionIds.has(submission.submissionId) ||
+            !memberIds.has(memberId) ||
+            !isMemberWithinTeamAvailabilityScope({
+              form,
+              member: memberById.get(memberId),
+              teams: activeTeams,
+            })
+          ) return [];
+          const allowedIds = new Set(
+            (form.availabilityOccurrences || [])
+              .map((occurrence) => occurrence?.occurrenceId)
+              .filter(Boolean),
+          );
+          const availability = Object.fromEntries(
+            Object.entries(submission.occurrenceAvailability || {}).filter(
+              ([occurrenceId, value]) =>
+                allowedIds.has(occurrenceId) &&
+                (value === "available" || value === "unavailable"),
+            ),
+          );
+          return [{
+            formId: form.formId,
+            source: "general",
+            memberId,
+            respondedAt: submission.appliedAt || submission.submittedAt || "",
+            submittedAt: submission.submittedAt || submission.appliedAt || "",
+            occurrenceAvailability: availability,
+          }];
+        });
+        const availabilityResponses = [
+          ...personalAvailabilityResponses,
+          ...generalAvailabilityResponses,
+        ];
         const smsEligibilityByMemberId = Object.fromEntries(
           [...memberIds].map((memberId) => [memberId, {
             eligible: Boolean(eligibility[memberId]?.eligible),
@@ -22269,6 +22840,7 @@ export const createTeamsAuthHandlers = ({
             name: form.name,
             startDate: form.startDate,
             endDate: form.endDate,
+            purpose: form.purpose || "general_intake",
             enabledFields: normalizeTeamIntakeFields(
               undefined,
               form.enabledFields,
@@ -25606,6 +26178,29 @@ export const createTeamsAuthHandlers = ({
             COLLECTIONS.teamIntakeForms,
             submission.formId,
           );
+          if (intakeForm?.purpose === "team_availability") {
+            const application = await applyGeneralTeamAvailabilitySubmission({
+              churchId: req.params.churchId,
+              submissionId: req.params.submissionId,
+              memberId: normalizeShortText(req.body?.memberId, { max: 160 }),
+              createMember: Boolean(req.body?.createMember),
+              adminUserId: admin.user.uid,
+            });
+            if (!application.alreadyApplied) {
+              await addSecurityEvent({
+                type: "team_intake_submission_applied",
+                churchId: req.params.churchId,
+                userId: admin.user.uid,
+                submissionId: req.params.submissionId,
+                memberId: application.member.memberId,
+              });
+            }
+            return res.json({
+              success: true,
+              submission: application.submission,
+              member: application.member,
+            });
+          }
           const application = await applyTeamIntakeSubmissionToMember({
             submission,
             form: intakeForm,

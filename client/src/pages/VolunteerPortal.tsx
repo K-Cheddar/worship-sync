@@ -81,7 +81,7 @@ const VolunteerPortal = () => {
           <p>{status === "expired" ? "Verify your identity to open your schedule." : "Open your personal link, or verify your contact information to recover access."}</p>
           {!readVolunteerIngress() ? <Input label="Email or mobile number" value={contact} onChange={(value) => { setContact(String(value)); requestKey.current = ""; }} /> : null}
           {challengeId ? <>
-            <Input label="Verification code" value={code} onChange={(value) => setCode(String(value))} />
+            <Input label="Verification code" value={code} onChange={(value) => setCode(String(value))} autoComplete="one-time-code" inputMode="numeric" maxLength={6} />
             <Button disabled={pending || !code} onClick={() => void verify()}>{pending ? "Verifying…" : "Verify and open My Schedule"}</Button>
             <Button variant="secondary" disabled={pending || cooldown > 0} onClick={() => void start(true)}>
               {cooldown > 0 ? `Request another code in ${cooldown}s` : "Request another code"}

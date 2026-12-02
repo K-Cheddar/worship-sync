@@ -5,7 +5,7 @@ import {
 } from "../types";
 import {
   broadcastControllerMediaRouteFoldersUpdate,
-  loadOrCreateControllerMediaRouteFolders,
+  loadControllerMediaRouteFolders,
   patchControllerMediaRouteFolder,
   repairPersistedMediaRouteFolders,
 } from "./controllerMediaRouteFolders";
@@ -37,14 +37,14 @@ function makeDb(seed: Record<string, Record<string, unknown>> = {}) {
 }
 
 describe("controller media route folder documents", () => {
-  it("waits for verification before seeding scoped routes from a delayed legacy map", async () => {
+  it("uses a delayed legacy map as a virtual fallback without creating a scoped document", async () => {
     const { db, docs, put } = makeDb();
-    await expect(loadOrCreateControllerMediaRouteFolders(db, "presentation")).resolves.toMatchObject({ mediaRouteFolders: {} });
+    await expect(loadControllerMediaRouteFolders(db, "presentation")).resolves.toMatchObject({ mediaRouteFolders: {} });
     expect(put).not.toHaveBeenCalled();
     docs.set(MEDIA_ROUTE_FOLDERS_POUCH_ID, { _id: MEDIA_ROUTE_FOLDERS_POUCH_ID, mediaRouteFolders: { "controller-default": "remote-folder" } });
-    const loaded = await loadOrCreateControllerMediaRouteFolders(db, "presentation", () => true);
+    const loaded = await loadControllerMediaRouteFolders(db, "presentation");
     expect(loaded.mediaRouteFolders).toEqual({ "controller-default": "remote-folder" });
-    expect(put).toHaveBeenCalledTimes(1);
+    expect(put).not.toHaveBeenCalled();
   });
   it("does not broadcast an original owner's docs after the UI scope changes", () => {
     const churchBBroadcast = { postMessage: jest.fn() };
@@ -58,7 +58,7 @@ describe("controller media route folder documents", () => {
     expect(churchBBroadcast.postMessage).not.toHaveBeenCalled();
   });
 
-  it("seeds independent profile docs from the legacy map once", async () => {
+  it("uses the legacy map until an explicit route choice creates independent profile docs", async () => {
     const legacyMap = {
       "controller-item": "legacy-image",
       "controller-settings": "settings",
@@ -67,8 +67,8 @@ describe("controller media route folder documents", () => {
     const { db, docs } = makeDb({
       [MEDIA_ROUTE_FOLDERS_POUCH_ID]: { _id: MEDIA_ROUTE_FOLDERS_POUCH_ID, mediaRouteFolders: legacyMap },
     });
-    const presentation = await loadOrCreateControllerMediaRouteFolders(db, "presentation", () => true);
-    const aux = await loadOrCreateControllerMediaRouteFolders(db, "aux/1", () => true);
+    const presentation = await loadControllerMediaRouteFolders(db, "presentation");
+    const aux = await loadControllerMediaRouteFolders(db, "aux/1");
     expect(presentation.mediaRouteFolders["controller-item-image"]).toBe("legacy-image-override");
     expect(presentation.mediaRouteFolders["controller-item-song"]).toBe("legacy-image");
     expect(aux.mediaRouteFolders).toEqual(presentation.mediaRouteFolders);
@@ -86,25 +86,24 @@ describe("controller media route folder documents", () => {
     await patchControllerMediaRouteFolder(db, "aux:1", "controller-item-image", "announcements");
     await patchControllerMediaRouteFolder(db, "overlay", "overlay-controller", "overlays");
     await patchControllerMediaRouteFolder(db, "aux 1", "controller-item-song", "songs");
-    const aux = await loadOrCreateControllerMediaRouteFolders(db, "aux 1", () => true);
+    const aux = await loadControllerMediaRouteFolders(db, "aux 1");
     expect(aux.mediaRouteFolders).toEqual({ "controller-item-image": "videos", "controller-item-song": "songs" });
-    expect((await loadOrCreateControllerMediaRouteFolders(db, "aux:1", () => true)).mediaRouteFolders["controller-item-image"]).toBe("announcements");
-    expect((await loadOrCreateControllerMediaRouteFolders(db, "overlay", () => true)).mediaRouteFolders["overlay-controller"]).toBe("overlays");
+    expect((await loadControllerMediaRouteFolders(db, "aux:1")).mediaRouteFolders["controller-item-image"]).toBe("announcements");
+    expect((await loadControllerMediaRouteFolders(db, "overlay")).mediaRouteFolders["overlay-controller"]).toBe("overlays");
     expect(getControllerMediaRouteFoldersDocId("aux 1")).toBe("mediaRouteFolders:aux%201");
   });
 
-  it("creates an empty profile doc and adopts a creation race winner", async () => {
+  it("does not write a missing profile until an explicit non-default route choice", async () => {
     const { db, docs, put } = makeDb();
     const id = getControllerMediaRouteFoldersDocId("presentation");
-    put.mockImplementationOnce(async () => {
-      docs.set(id, { _id: id, controllerProfileId: "presentation", mediaRouteFolders: { "controller-default": "race-folder" }, _rev: "1-race" });
-      throw Object.assign(new Error("conflict"), { status: 409, name: "conflict" });
-    });
-    const loaded = await loadOrCreateControllerMediaRouteFolders(db, "presentation", () => true);
-    expect(loaded.mediaRouteFolders).toEqual({ "controller-default": "race-folder" });
+    const loaded = await loadControllerMediaRouteFolders(db, "presentation");
+    expect(loaded.mediaRouteFolders).toEqual({});
+    expect(put).not.toHaveBeenCalled();
+    await patchControllerMediaRouteFolder(db, "presentation", "controller-default", "parent");
+    expect(docs.get(id)?.mediaRouteFolders).toEqual({ "controller-default": "parent" });
     const fresh = makeDb();
-    expect((await loadOrCreateControllerMediaRouteFolders(fresh.db, "brand-new", () => true)).mediaRouteFolders).toEqual({});
-    expect(fresh.put).toHaveBeenCalledTimes(1);
+    expect((await loadControllerMediaRouteFolders(fresh.db, "brand-new")).mediaRouteFolders).toEqual({});
+    expect(fresh.put).not.toHaveBeenCalled();
   });
 
   it("re-reads route patches after conflict and preserves the other client's route", async () => {

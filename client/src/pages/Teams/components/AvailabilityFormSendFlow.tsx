@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
 import Modal from "../../../components/Modal/Modal";
 import Checkbox from "../../../components/Checkbox/Checkbox";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import Select from "../../../components/Select/Select";
 import { RadioGroup } from "../../../components/RadioButton/RadioButton";
 import RadioButton from "../../../components/RadioButton/RadioButton";
@@ -694,7 +694,7 @@ const AvailabilityFormSendFlow = ({
           <p className="text-sm text-gray-300">{audienceLabel}: {audienceDescription}</p>
           <div className="grid gap-2 sm:grid-cols-2">
             {teamOptions.length > 2 ? <Select label="Team" size="sm" labelFontSize="text-xs" labelClassName="text-gray-300" value={teamFilter} onChange={(value) => { setTeamFilter(value); setShowSelectedOnly(false); }} disabled={busy || dispatchOutcomeUncertain || !historyLoaded} options={teamOptions} /> : null}
-            <Input label="Search volunteers" labelFontSize="text-xs" labelClassName="text-gray-300" value={search} onChange={(value) => { setSearch(String(value)); setShowSelectedOnly(false); }} placeholder="Search by name" disabled={busy || dispatchOutcomeUncertain || !historyLoaded} />
+            <SearchInput label="Search volunteers" labelFontSize="text-xs" labelClassName="text-gray-300" value={search} onChange={(value) => { setSearch(String(value)); setShowSelectedOnly(false); }} placeholder="Search by name" disabled={busy || dispatchOutcomeUncertain || !historyLoaded} />
           </div>
           {hiddenSelectedCount > 0 ? <p className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
             <span>{hiddenSelectedCount} selected volunteer{hiddenSelectedCount === 1 ? " is" : "s are"} hidden by these filters.</span>

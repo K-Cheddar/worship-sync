@@ -36,7 +36,7 @@ jest.mock("../../utils/controllerBootstrapDocs", () => ({
   loadOrCreatePreferencesBundle: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock("../../utils/controllerMediaRouteFolders", () => ({
-  loadOrCreateControllerMediaRouteFolders: jest.fn().mockResolvedValue({ mediaRouteFolders: {} }),
+  loadControllerMediaRouteFolders: jest.fn().mockResolvedValue({ mediaRouteFolders: {} }),
 }));
 jest.mock("../../utils/mediaDocUtils", () => ({
   ...jest.requireActual("../../utils/mediaDocUtils"),

@@ -3,7 +3,7 @@ import { Check } from "lucide-react";
 
 import { cn } from "@/utils/cnHelper";
 import Button from "../../components/Button/Button";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import SelectAllButton from "../../components/SelectAllButton";
 import PositionIconBadge from "../../components/icons/PositionIconBadge";
 import type { PositionIcon } from "../../components/icons/iconTypes";
@@ -300,7 +300,7 @@ const EntityMultiSelect = ({
         </div>
       ) : null}
       {showSearch && options.length >= searchThreshold ? (
-        <Input
+        <SearchInput
           className="mb-2"
           label={`Search ${label}`}
           hideLabel

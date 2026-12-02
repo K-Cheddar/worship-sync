@@ -1,0 +1,7 @@
+{
+  "id": "credits-sync-draft-recovery",
+  "date": "2026-11-29",
+  "type": "improved",
+  "title": "More reliable credits syncing",
+  "description": "Credits, overlays, and outline changes stay in sync across controllers, while overlapping saved edits remain available to retry."
+}

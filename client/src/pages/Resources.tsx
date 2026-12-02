@@ -11,7 +11,7 @@ import AppWorkspaceShell from "../components/AppPageShell/AppWorkspaceShell";
 import Button from "../components/Button/Button";
 import Checkbox from "../components/Checkbox/Checkbox";
 import SortableColumnButton from "../components/SortableColumnButton";
-import Input from "../components/Input/Input";
+import SearchInput from "../components/Input/SearchInput";
 import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import { resolvePreviewSource } from "../components/ContentPreview/contentPreview";
 import { createPreviewSourceCache } from "../components/ContentPreview/previewSourceCache";
@@ -300,7 +300,7 @@ const ResourcesPage = () => {
               className="mx-4 mt-3"
             />
             <div className="flex flex-wrap items-end gap-3 border-b border-gray-700 p-4">
-              <div className="min-w-0 basis-48 flex-1"><Input label="Search resources" hideLabel value={query} onChange={(value) => setQuery(String(value))} placeholder="Search..." /></div>
+              <div className="min-w-0 basis-48 flex-1"><SearchInput label="Search resources" hideLabel value={query} onChange={(value) => setQuery(String(value))} placeholder="Search..." /></div>
               {!compact && canEdit && selectedEntries.length ? <Button type="button" variant="destructive" svg={Trash2} onClick={requestDeleteSelected}>Delete selected ({selectedEntries.length})</Button> : null}
               {canEdit && churchId ? <>
                 <DropdownMenu>

@@ -8,14 +8,10 @@ import {
   DBItemListDetails,
   DBOverlay,
   DBOverlayTemplates,
-  isControllerMediaRouteFoldersDocId,
+  OverlayInfo,
   getControllerMediaRouteFoldersDocId,
-  MONITOR_SETTINGS_POUCH_ID,
   MediaFolder,
   MediaType,
-  PREFERENCES_POUCH_ID,
-  PreferencesClusterRemoteDoc,
-  QUICK_LINKS_POUCH_ID,
   TemplatesByType,
 } from "../../types";
 import {
@@ -32,6 +28,7 @@ import {
   mergeOverlayHistoryFromDb,
   updateOverlayListFromRemote,
   updateOverlaysByIdFromRemote,
+  removeOverlayFromListFromRemote,
 } from "../../store/overlaysSlice";
 import { formatItemList } from "../../utils/formatItemList";
 import { outlineItemsEqual } from "../../utils/outlineSync";
@@ -42,9 +39,6 @@ import {
   getOverlaysByIds,
 } from "../../utils/dbUtils";
 import {
-  loadOrCreatePreferencesBundle,
-} from "../../utils/controllerBootstrapDocs";
-import {
   mergeRemoteOverlayListWithLocalBuffer,
   shouldKeepLocalListRowForRemoteOverlay,
   syncSelectedOverlayFromRemote,
@@ -53,14 +47,8 @@ import {
 import { normalizeOverlayForSync } from "../../utils/overlayUtils";
 import { getMediaUrlsFromMediaDoc } from "../../utils/mediaCacheUtils";
 import {
-  initiateMonitorSettings,
-  initiatePreferences,
-  initiateQuickLinks,
   initiateMediaRouteFolders,
   updateControllerMediaRouteFoldersFromRemote,
-  preferencesClusterLoadFallback,
-  setIsLoading,
-  updatePreferencesFromRemote,
   setIsInitialized as setPreferencesIsInitialized,
 } from "../../store/preferencesSlice";
 import {
@@ -85,6 +73,7 @@ import {
 } from "../../utils/mediaDocUtils";
 import { setIsInitialized as setOverlaysIsInitialized } from "../../store/overlaysSlice";
 import { forceUpdate as forceOverlaysUpdate } from "../../store/overlaysSlice";
+import { selectOverlay as selectControllerOverlay } from "../../store/overlaySlice";
 import { setIsInitialized as setItemListsIsInitialized } from "../../store/itemListsSlice";
 import { initiateServices } from "../../store/serviceTimesSlice";
 import { ServiceTime } from "../../types";
@@ -103,16 +92,19 @@ import {
   useActiveControllerProfile,
 } from "../../context/activeController";
 import { ActionCreators } from "redux-undo";
-import { loadOrCreateControllerMediaRouteFolders } from "../../utils/controllerMediaRouteFolders";
+import { loadControllerMediaRouteFolders } from "../../utils/controllerMediaRouteFolders";
+import { startPreferencesProjection } from "../../store/preferencesProjection";
+import { getPendingPreferenceMutations } from "../../utils/preferenceMutationQueue";
+import { subscribeToContentDocumentChanges } from "../../store/itemCacheSync";
 import { beginOutlineContentLifecycle, getOutlineDatabaseKey, getOutlineOwnerKey, setOutlineContentDatabase } from "../../store/outlineContent";
 import type { ItemContentOwner } from "../../types";
+import { isPouchNotFoundError } from "../../utils/songPersistence";
 import { getActiveContentDatabaseOwner, getContentDatabaseForOwner } from "../../store/deferredItemMutations";
 import {
   getContentDatabaseSessionToken,
   hasVerifiedInitialContentReplication,
   subscribeToContentActivity,
 } from "../../utils/contentReplicationActivity";
-import { outlineRevisionToken, reconcileConcurrentOutlineMoves } from "../../utils/persistServiceListField";
 
 type PendingMediaReplicationChange = {
   revision: number;
@@ -120,6 +112,15 @@ type PendingMediaReplicationChange = {
 };
 
 const MAX_MEDIA_SNAPSHOT_REREADS = 2;
+
+const documentIdsFromInvalidation = (value: unknown): string[] => {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((doc) =>
+    doc && typeof doc === "object" && "_id" in doc && typeof doc._id === "string"
+      ? [doc._id]
+      : [],
+  );
+};
 
 const mergePendingMediaReplicationChanges = (
   snapshot: { list: MediaType[]; folders: MediaFolder[] },
@@ -154,7 +155,7 @@ export const useControllerPageLifecycle = () => {
   const activeControllerId = useActiveControllerId();
   const activeControllerProfile = useActiveControllerProfile();
   const { showToast } = useToast();
-  const { db, cloud, updater, setIsMobile, setIsPhone, pullFromRemote, bootstrapReady = true, canCreateBootstrapDocuments } =
+  const { db, cloud, updater, setIsMobile, setIsPhone, pullFromRemote, bootstrapReady = true } =
     useContext(ControllerInfoContext) || {};
   const contentDatabaseSessionToken = useSyncExternalStore(
     subscribeToContentActivity,
@@ -173,13 +174,6 @@ export const useControllerPageLifecycle = () => {
   } = useContext(GlobalInfoContext) || {};
   const accessRef = useRef(access);
   accessRef.current = access;
-  const canReconcileOutlineMoves = useCallback((movedRows: DBItemListDetails["items"]) => {
-    const currentAccess = accessRef.current;
-    return currentAccess === "full" || (currentAccess === "music" && movedRows.every(row =>
-      row.type === "song" || row.type === "free",
-    ));
-  }, []);
-
   const selectedListId = useSelector(
     (state) => state.undoable.present.itemLists.selectedList?._id,
   );
@@ -199,6 +193,14 @@ export const useControllerPageLifecycle = () => {
   );
   const databaseRef = useRef(db);
   databaseRef.current = db;
+  const preferencesInvalidationRef = useRef<((ids: readonly string[]) => void) | null>(null);
+  const overlayInvalidationRef = useRef<((ids: readonly string[]) => void) | null>(null);
+  const handlePreferencesBroadcast = useCallback((event: CustomEventInit) => {
+    preferencesInvalidationRef.current?.(documentIdsFromInvalidation(event.detail));
+  }, []);
+  const handleOverlayBroadcast = useCallback((event: CustomEventInit) => {
+    overlayInvalidationRef.current?.(documentIdsFromInvalidation(event.detail));
+  }, []);
   const selectedOutlineIdentityRef = useRef({
     listId: selectedListId,
     controllerId: activeControllerId,
@@ -230,10 +232,6 @@ export const useControllerPageLifecycle = () => {
     outlineId: string;
   } | null>(null);
   const serviceListSyncGenerationRef = useRef(0);
-  const loadedPreferencesRef = useRef<{
-    db: PouchDB.Database;
-    baseline: RootState["undoable"]["present"]["preferences"];
-  } | null>(null);
   const allControllerSlicesInitialized = useSelector((state: RootState) =>
     Boolean(
       state.allDocs.isInitialized &&
@@ -332,14 +330,13 @@ export const useControllerPageLifecycle = () => {
             if (!dbAtRead) continue;
             const databaseSessionToken = getContentDatabaseSessionToken(dbAtRead.name);
             const selectionIdentity = selectedOutlineIdentityRef.current;
-            const eventKey = _update._rev ? `${selectionIdentity.generation}:${_update._id}:${_update._rev}` : undefined;
+            const requestedEventKey = _update._rev ? `${selectionIdentity.generation}:${_update._id}:${_update._rev}` : undefined;
             const events = outlineEventsRef.current;
-            if (eventKey && events.has(eventKey)) continue;
-            if (eventKey) events.add(eventKey);
+            if (requestedEventKey && events.has(requestedEventKey)) continue;
+            let eventKey: string | undefined;
             const clearPendingEvent = () => {
               if (eventKey) events.delete(eventKey);
             };
-            if (events.size > 200) events.delete(events.values().next().value!);
             const outlineGeneration = currentState.undoable.present.itemList.outlineLoadGeneration;
             const syncGeneration = ++serviceListSyncGenerationRef.current;
             const isCurrentUpdate = () => {
@@ -353,32 +350,44 @@ export const useControllerPageLifecycle = () => {
             };
             let update: DBItemListDetails;
             try {
-              const head = await dbAtRead.get(_update._id, { conflicts: true }) as DBItemListDetails;
+              const head = await dbAtRead.get(_update._id) as DBItemListDetails;
               if (!isCurrentUpdate()) {
                 clearPendingEvent();
                 continue;
               }
               if (!head) throw new Error("The selected outline document was not returned by the database");
               update = head;
-              if (accessRef.current === "full" || accessRef.current === "music") {
-                const reconciled = await reconcileConcurrentOutlineMoves(
-                  dbAtRead,
-                  _update._id,
-                  isCurrentUpdate,
-                  canReconcileOutlineMoves,
-                  update,
-                );
-                if (!isCurrentUpdate()) {
-                  clearPendingEvent();
-                  continue;
-                }
-                if (reconciled) update = reconciled;
-              }
+              eventKey = head._rev
+                ? `${selectionIdentity.generation}:${_update._id}:${head._rev}`
+                : requestedEventKey;
+              if (eventKey && events.has(eventKey)) continue;
+              if (eventKey) events.add(eventKey);
+              if (events.size > 200) events.delete(events.values().next().value!);
             } catch (error) {
               if (eventKey) events.delete(eventKey);
               if (isCurrentUpdate()) {
-                dispatch(setItemListLoadError("Could not check this outline for updates. Check the connection and try again."));
+                if (isPouchNotFoundError(error)) {
+                  const latest = (store.getState() as RootState).undoable.present;
+                  const latestItems = latest.itemList;
+                  const hasLocalDraft = latestItems.hasPendingUpdate ||
+                    Boolean(latestItems.remoteConflicts?.[_update._id]);
+                  if (!hasLocalDraft && latestItems.loadedOutlineId === _update._id) {
+                    dispatch(updateItemListFromRemote({ outlineId: _update._id, items: [] }));
+                  }
+                  const latestOverlays = (store.getState() as RootState).undoable.present.overlays;
+                  if (!latestOverlays.hasPendingUpdate) {
+                    dispatch(updateOverlayListFromRemote([]));
+                  }
+                  dispatch(setServicePlanningOutlinePlanBinding(null));
+                  dispatch(setItemListLoadError(hasLocalDraft
+                    ? "This saved outline was deleted. Your unsaved changes are still shown on this device; select another outline to recover them."
+                    : "This saved outline was deleted. Select or create another outline."));
+                  dispatch(setItemListIsLoading(false));
+                } else {
+                  dispatch(setItemListLoadError("Could not check this outline for updates. Check the connection and try again."));
+                }
               }
+              if (isPouchNotFoundError(error)) continue;
               throw error;
             }
             if (!isCurrentUpdate()) {
@@ -395,19 +404,13 @@ export const useControllerPageLifecycle = () => {
               const itemListState = (store.getState() as RootState).undoable.present.itemList;
               const priorConflict = itemListState.remoteConflicts?.[update._id];
               const wasBlockingConflict = Boolean(priorConflict && !priorConflict.resolutionChoice);
-              const revisionToken = outlineRevisionToken(
-                (update as DBItemListDetails & { _rev?: string })._rev,
-                (update as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-              );
               if (
                 itemListState.isInitialized && itemListState.loadedOutlineId === update._id &&
-                (!outlineItemsEqual(itemListState.syncBaseline, remoteItems) ||
-                  Boolean(itemListState.pendingRevisionResolutions?.[update._id]))
+                !outlineItemsEqual(itemListState.syncBaseline, remoteItems)
               ) {
                 dispatch(updateItemListFromRemote({
                   outlineId: update._id,
                   items: remoteItems,
-                  revisionToken,
                 }));
                 if (itemListState.isLoading) {
                   dispatch(setItemListIsLoading(false));
@@ -545,7 +548,7 @@ export const useControllerPageLifecycle = () => {
         console.error(e);
       }
     },
-    [dispatch, cloud, db, store, canReconcileOutlineMoves],
+    [dispatch, cloud, db, store],
   );
 
   const updateMediaFromExternal = useCallback(
@@ -592,79 +595,149 @@ export const useControllerPageLifecycle = () => {
 
   useGlobalBroadcast(updateOutlineFromExternal);
   useGlobalBroadcast(updateMediaFromExternal);
+  useGlobalBroadcast(handlePreferencesBroadcast);
+  useGlobalBroadcast(handleOverlayBroadcast);
 
-  const updatePreferencesFromExternal = useCallback(
-    async (event: CustomEventInit) => {
+  useEffect(() => {
+    if (!db) return;
+    let active = true;
+    let reading = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const documentGenerations = new Map<string, number>();
+    const pendingDocuments = new Map<string, number>();
+    let pendingTemplateRead = false;
+    let templateGeneration = 0;
+    let templateDeferred = false;
+    const databaseSessionToken = contentDatabaseSessionToken;
+    const isCurrent = () => active && databaseRef.current === db &&
+      getContentDatabaseSessionToken(db.name) === databaseSessionToken;
+
+    const schedule = () => {
+      if (!isCurrent() || reading || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        void refresh();
+      }, 0);
+    };
+
+    const refresh = async () => {
+      if (!isCurrent() || reading) return;
+      reading = true;
+      const requested = new Map(pendingDocuments);
+      pendingDocuments.clear();
+      const readTemplates = pendingTemplateRead;
+      const requestedTemplateGeneration = templateGeneration;
+      pendingTemplateRead = false;
       try {
-        const updates = event.detail;
-        for (const _update of updates) {
-          if (
-            _update._id === PREFERENCES_POUCH_ID ||
-            _update._id === QUICK_LINKS_POUCH_ID ||
-            _update._id === MONITOR_SETTINGS_POUCH_ID ||
-            isControllerMediaRouteFoldersDocId(_update._id)
-          ) {
-            if (isControllerMediaRouteFoldersDocId(_update._id) && "controllerProfileId" in _update) {
-              if (_update._id !== getControllerMediaRouteFoldersDocId(_update.controllerProfileId)) continue;
-              dispatch(updateControllerMediaRouteFoldersFromRemote({
-                controllerProfileId: _update.controllerProfileId,
-                mediaRouteFolders: _update.mediaRouteFolders ?? {},
-              }));
-            } else {
-              dispatch(updatePreferencesFromRemote(_update as PreferencesClusterRemoteDoc));
+        const ids = [...requested.keys()];
+        const [overlayResult, templates] = await Promise.all([
+          ids.length
+            ? db.allDocs<DBOverlay>({ keys: ids, include_docs: true })
+            : Promise.resolve(undefined),
+          readTemplates ? db.get<DBOverlayTemplates>("overlay-templates").catch((error) => {
+            if ((error as { status?: number }).status === 404) return undefined;
+            throw error;
+          }) : Promise.resolve(undefined),
+        ]);
+        if (!isCurrent()) return;
+
+        const state = store.getState() as RootState;
+        const knownOverlayIds = new Set([
+          ...state.undoable.present.overlays.list.map((overlay) => overlay.id),
+          state.undoable.present.overlay.selectedOverlay?.id,
+        ].filter((id): id is string => !!id));
+        const winners: OverlayInfo[] = [];
+        for (const row of overlayResult?.rows ?? []) {
+          const id = row.key;
+          if (documentGenerations.get(id) !== requested.get(id)) {
+            pendingDocuments.set(id, documentGenerations.get(id) ?? 0);
+            continue;
+          }
+          if (!knownOverlayIds.has(id.slice("overlay-".length))) continue;
+          const winner = "doc" in row ? row.doc as DBOverlay | undefined : undefined;
+          if (winner) winners.push(normalizeOverlayForSync(winner));
+          else {
+            const overlayId = id.slice("overlay-".length);
+            dispatch(removeOverlayFromListFromRemote(overlayId));
+            const current = (store.getState() as RootState).undoable.present.overlay;
+            if (current.selectedOverlay?.id === overlayId && current.pendingDraftOverlayId !== overlayId) {
+              dispatch(selectControllerOverlay(undefined));
             }
           }
         }
-      } catch (e) {
-        console.error(e);
-      }
-    },
-    [dispatch],
-  );
 
-  useGlobalBroadcast(updatePreferencesFromExternal);
-
-  const updateOverlayFromExternal = useCallback(
-    (event: CustomEventInit) => {
-      try {
-        const updates = event.detail;
-        if (!Array.isArray(updates)) return;
-        const remoteOverlays = updates
-          .filter(
-            (_update): _update is DBOverlay =>
-              typeof _update?._id === "string" &&
-              _update._id.startsWith("overlay-"),
-          )
-          .map(normalizeOverlayForSync);
-        const getState = store.getState as () => OverlaySyncRootSlice;
-        const rowsToApply = remoteOverlays.filter(
-          (overlay) =>
-            !shouldKeepLocalListRowForRemoteOverlay(getState, overlay),
-        );
-
-        if (rowsToApply.length > 0) {
-          dispatch(updateOverlaysByIdFromRemote(rowsToApply));
+        if (winners.length) {
+          const getState = store.getState as () => OverlaySyncRootSlice;
+          const currentRows = (store.getState() as RootState).undoable.present.overlays.list;
+          const rowsToApply = winners.filter((overlay) => {
+            if (shouldKeepLocalListRowForRemoteOverlay(getState, overlay)) return false;
+            const currentRow = currentRows.find((row) => row.id === overlay.id);
+            return currentRow ? !_.isEqual(normalizeOverlayForSync(currentRow), overlay) : false;
+          });
+          if (rowsToApply.length) dispatch(updateOverlaysByIdFromRemote(rowsToApply));
+          for (const overlay of winners) syncSelectedOverlayFromRemote(dispatch, getState, overlay);
         }
-        for (const overlay of remoteOverlays) {
-          syncSelectedOverlayFromRemote(dispatch, getState, overlay);
+
+        if (readTemplates && templateGeneration === requestedTemplateGeneration) {
+          const latest = (store.getState() as RootState).undoable.present.overlayTemplates;
+          if (latest.hasPendingUpdate) {
+            templateDeferred = true;
+          } else if (templates) {
+            templateDeferred = false;
+            dispatch(initiateTemplates({
+              templatesByType: templates.templatesByType,
+              defaultTemplateIdsByType: templates.defaultTemplateIdsByType,
+            }));
+          } else {
+            templateDeferred = false;
+            dispatch(initiateTemplates(undefined));
+          }
         }
-      } catch (e) {
-        console.error(e);
+      } catch (error) {
+        if (isCurrent()) console.error("Could not project saved overlay updates", error);
+      } finally {
+        reading = false;
+        if (pendingDocuments.size || pendingTemplateRead) schedule();
       }
-    },
-    [dispatch, store],
-  );
+    };
 
-  useEffect(() => {
-    if (!updater) return;
+    const invalidate = (changes: readonly { id: string }[]) => {
+      if (!isCurrent()) return;
+      for (const change of changes) {
+        if (change.id === "overlay-templates") {
+          templateGeneration += 1;
+          pendingTemplateRead = true;
+        } else if (change.id.startsWith("overlay-") && !change.id.startsWith("overlay-history-")) {
+          const generation = (documentGenerations.get(change.id) ?? 0) + 1;
+          documentGenerations.set(change.id, generation);
+          pendingDocuments.set(change.id, generation);
+        }
+      }
+      schedule();
+    };
+    overlayInvalidationRef.current = (ids) => invalidate(ids.map((id) => ({ id })));
+    const unsubscribe = subscribeToContentDocumentChanges(db, invalidate);
+    const onUpdaterUpdate = (event: Event) =>
+      invalidate(documentIdsFromInvalidation((event as CustomEvent).detail).map((id) => ({ id })));
+    updater?.addEventListener("update", onUpdaterUpdate);
 
-    updater.addEventListener("update", updateOverlayFromExternal);
+    const unsubscribeStore = store.subscribe(() => {
+      if (!templateDeferred || (store.getState() as RootState).undoable.present.overlayTemplates.hasPendingUpdate) return;
+      templateDeferred = false;
+      templateGeneration += 1;
+      pendingTemplateRead = true;
+      schedule();
+    });
 
-    return () =>
-      updater.removeEventListener("update", updateOverlayFromExternal);
-  }, [updater, updateOverlayFromExternal]);
-
-  useGlobalBroadcast(updateOverlayFromExternal);
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+      updater?.removeEventListener("update", onUpdaterUpdate);
+      overlayInvalidationRef.current = null;
+      unsubscribeStore();
+    };
+  }, [db, contentDatabaseSessionToken, dispatch, store, updater]);
 
   useSyncOnReconnect(pullFromRemote);
 
@@ -748,74 +821,102 @@ export const useControllerPageLifecycle = () => {
 
   useEffect(() => {
     if (!db) return;
-    let cancelled = false;
-    if (loadedPreferencesRef.current?.db !== db) {
-      loadedPreferencesRef.current = { db, baseline: (store.getState() as RootState).undoable.present.preferences };
-    }
-    const baseline = loadedPreferencesRef.current.baseline;
-    const getPreferences = async () => {
-      try {
-        const bundle = await loadOrCreatePreferencesBundle(db, canCreateBootstrapDocuments);
-        if (cancelled || !bundle) return;
-        // Reverification refreshes saved data, while edits made since the last
-        // hydration still belong to the operator's current draft.
-        const current = (store.getState() as RootState).undoable.present.preferences;
-        const preferences = {
-          ...bundle.preferences,
-          ..._.pickBy(current.preferences, (value, key) => !_.isEqual(value, _.get(baseline.preferences, key))),
-        };
-        const monitorSettings = {
-          ...bundle.monitorSettings,
-          ..._.pickBy(current.monitorSettings, (value, key) => !_.isEqual(value, _.get(baseline.monitorSettings, key))),
-        };
-        dispatch(initiatePreferences({ preferences, isMusic: access === "music" }));
-        dispatch(initiateQuickLinks(_.isEqual(current.quickLinks, baseline.quickLinks) ? bundle.quickLinks : current.quickLinks));
-        dispatch(initiateMonitorSettings(monitorSettings));
-        loadedPreferencesRef.current = { db, baseline: (store.getState() as RootState).undoable.present.preferences };
-      } catch (e) {
-        if (cancelled) return;
-        console.error(e);
-        const fb = preferencesClusterLoadFallback;
-        dispatch(
-          initiatePreferences({
-            preferences: fb.preferences,
-            isMusic: access === "music",
-          }),
+    let current = true;
+    const databaseSessionToken = contentDatabaseSessionToken;
+    const stop = startPreferencesProjection(db, store as unknown as {
+      dispatch: typeof dispatch;
+      getState: () => RootState;
+    }, {
+      isCurrentSession: () => current && databaseRef.current === db &&
+        getContentDatabaseSessionToken(db.name) === databaseSessionToken,
+      isMusic: access === "music",
+      getPendingMutations: () => getPendingPreferenceMutations(
+        db,
+        databaseSessionToken,
+        churchId,
+      ).map(({ values }) => values),
+      subscribe: (listener) => {
+        preferencesInvalidationRef.current = listener;
+        const unsubscribe = subscribeToContentDocumentChanges(db, (changes) =>
+          listener(changes.map(({ id }) => id)),
         );
-        dispatch(initiateQuickLinks(fb.quickLinks));
-        dispatch(initiateMonitorSettings(fb.monitorSettings));
+        const onUpdaterUpdate = (event: Event) =>
+          listener(documentIdsFromInvalidation((event as CustomEvent).detail));
+        updater?.addEventListener("update", onUpdaterUpdate);
+        return () => {
+          unsubscribe();
+          updater?.removeEventListener("update", onUpdaterUpdate);
+          if (preferencesInvalidationRef.current === listener) preferencesInvalidationRef.current = null;
+        };
+      },
+      onError: (error) => {
+        console.error("Could not load saved preferences:", error);
         showToast(
           "Could not load saved preferences. Default settings are in use for this session. Try reloading the page if this continues.",
           "error",
         );
-      } finally {
-        if (!cancelled) {
-          dispatch(setIsLoading(false));
-          dispatch(setPreferencesIsInitialized(true));
-        }
-      }
+      },
+    });
+    return () => {
+      current = false;
+      stop();
     };
-    void getPreferences();
-    return () => { cancelled = true; };
-  }, [dispatch, db, bootstrapReady, canCreateBootstrapDocuments, access, showToast, store]);
+  }, [db, access, churchId, contentDatabaseSessionToken, showToast, store, updater]);
 
   useEffect(() => {
     if (!db || !activeControllerId) return;
     let isCurrent = true;
+    let reading = false;
+    let dirty = false;
+    let generation = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const controllerProfileId = activeControllerId;
+    const databaseSessionToken = contentDatabaseSessionToken;
+    const documentId = getControllerMediaRouteFoldersDocId(controllerProfileId);
+    const isCurrentLoad = () => isCurrent && databaseRef.current === db &&
+      getContentDatabaseSessionToken(db.name) === databaseSessionToken;
     dispatch(initiateMediaRouteFolders({ controllerProfileId, mediaRouteFolders: {} }));
-    void loadOrCreateControllerMediaRouteFolders(db, controllerProfileId, canCreateBootstrapDocuments).then(
-      (doc) => {
-        if (isCurrent) dispatch(updateControllerMediaRouteFoldersFromRemote({
-          controllerProfileId,
-          mediaRouteFolders: doc.mediaRouteFolders,
-        }));
-      },
-    ).catch((error) => {
-      console.error("Could not load controller media folder preferences", error);
+    const readLatest = async () => {
+      if (!isCurrentLoad() || reading) {
+        dirty = true;
+        return;
+      }
+      reading = true;
+      dirty = false;
+      const readGeneration = ++generation;
+      try {
+        const doc = await loadControllerMediaRouteFolders(db, controllerProfileId);
+        if (isCurrentLoad() && generation === readGeneration) {
+          dispatch(updateControllerMediaRouteFoldersFromRemote({
+            controllerProfileId,
+            mediaRouteFolders: doc.mediaRouteFolders,
+          }));
+        }
+      } catch (error) {
+        console.error("Could not load controller media folder preferences", error);
+      } finally {
+        reading = false;
+        if (dirty && isCurrentLoad()) {
+          timer = setTimeout(() => { timer = undefined; void readLatest(); }, 0);
+        }
+      }
+    };
+    const unsubscribe = subscribeToContentDocumentChanges(db, (changes) => {
+      if (!changes.some((change) => change.id === documentId)) return;
+      generation += 1;
+      dirty = true;
+      if (!reading && timer === undefined) {
+        timer = setTimeout(() => { timer = undefined; void readLatest(); }, 0);
+      }
     });
-    return () => { isCurrent = false; };
-  }, [dispatch, db, bootstrapReady, canCreateBootstrapDocuments, activeControllerId]);
+    void readLatest();
+    return () => {
+      isCurrent = false;
+      generation += 1;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [dispatch, db, contentDatabaseSessionToken, activeControllerId]);
 
   useEffect(() => {
     if (!db) return;
@@ -1016,13 +1117,15 @@ export const useControllerPageLifecycle = () => {
       }
       if (!hasUsableContent) dispatch(setItemListIsLoading(true));
       dispatch(setItemListLoadError(null));
+      let outlineDocumentRead = false;
       try {
         let response: DBItemListDetails | undefined;
         let contentSyncGeneration = serviceListSyncGenerationRef.current;
         let readWasStable = false;
         for (let attempt = 0; attempt < 5; attempt += 1) {
           contentSyncGeneration = serviceListSyncGenerationRef.current;
-          const head = await db.get(selectedListId, { conflicts: true }) as DBItemListDetails;
+          const head = await db.get(selectedListId) as DBItemListDetails;
+          outlineDocumentRead = true;
           if (!isCurrentLoad()) return;
           if (!head || typeof head !== "object") throw new Error("The selected outline document was not returned by the database");
           response = head;
@@ -1039,23 +1142,6 @@ export const useControllerPageLifecycle = () => {
           dispatch(setItemListIsLoading(false));
           dispatch(setItemListIsRetrying(false));
           return;
-        }
-        if ((accessRef.current === "full" || accessRef.current === "music") && isCurrentLoad()) {
-          try {
-            const reconciled = await reconcileConcurrentOutlineMoves(
-              db,
-              selectedListId,
-              () => isCurrentLoad() && serviceListSyncGenerationRef.current === contentSyncGeneration,
-              canReconcileOutlineMoves,
-              response,
-            );
-            if (reconciled) response = reconciled;
-          } catch (error) {
-            // Reconciliation is opportunistic. A failed read or write leaves
-            // the winning saved outline available through the normal load.
-            console.error("Could not reconcile concurrent outline moves", error);
-          }
-          if (!isCurrentLoad()) return;
         }
         if (!response || typeof response !== "object") {
           throw new Error("The selected outline document was not returned by the database");
@@ -1075,19 +1161,11 @@ export const useControllerPageLifecycle = () => {
           dispatch(updateItemListFromRemote({
             outlineId: selectedListId,
             items: formattedItems,
-            revisionToken: outlineRevisionToken(
-              (response as DBItemListDetails & { _rev?: string })._rev,
-              (response as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-            ),
           }));
         } else {
           dispatch(initiateItemList({
             items: formattedItems,
             outlineId: selectedListId,
-            revisionToken: outlineRevisionToken(
-              (response as DBItemListDetails & { _rev?: string })._rev,
-              (response as DBItemListDetails & { _conflicts?: string[] })._conflicts ?? [],
-            ),
           }));
         }
         const hydratedItemList = (store.getState() as RootState).undoable.present.itemList;
@@ -1128,9 +1206,27 @@ export const useControllerPageLifecycle = () => {
       } catch (e) {
         if (!isCurrentLoad()) return;
         console.error(e);
-        dispatch(setItemListLoadError(
-          "Could not load this outline. Check the connection and try again.",
-        ));
+        if (isPouchNotFoundError(e) && !outlineDocumentRead) {
+          const latest = (store.getState() as RootState).undoable.present;
+          const latestItems = latest.itemList;
+          const hasLocalDraft = latestItems.hasPendingUpdate ||
+            Boolean(latestItems.remoteConflicts?.[selectedListId]);
+          if (!hasLocalDraft && latestItems.loadedOutlineId === selectedListId) {
+            dispatch(updateItemListFromRemote({ outlineId: selectedListId, items: [] }));
+          }
+          const latestOverlays = latest.overlays;
+          if (!latestOverlays.hasPendingUpdate) {
+            dispatch(updateOverlayListFromRemote([]));
+          }
+          dispatch(setServicePlanningOutlinePlanBinding(null));
+          dispatch(setItemListLoadError(hasLocalDraft
+            ? "This saved outline was deleted. Your unsaved changes are still shown on this device; select another outline to recover them."
+            : "This saved outline was deleted. Select or create another outline."));
+        } else {
+          dispatch(setItemListLoadError(
+            "Could not load this outline. Check the connection and try again.",
+          ));
+        }
       }
       if (isCurrentLoad()) {
         dispatch(setItemListIsLoading(false));
@@ -1142,7 +1238,7 @@ export const useControllerPageLifecycle = () => {
     return () => {
       cancelled = true;
     };
-  }, [dispatch, db, selectedListId, hasCloud, cloud, bootstrapReady, activeControllerId, outlineScope, outlineLoadAttempt, outlineLoadGeneration, store, canReconcileOutlineMoves, contentDatabaseSessionToken]);
+  }, [dispatch, db, selectedListId, hasCloud, cloud, bootstrapReady, activeControllerId, outlineScope, outlineLoadAttempt, outlineLoadGeneration, store, contentDatabaseSessionToken]);
 
   useEffect(() => {
     if (!updater) return;
@@ -1152,17 +1248,33 @@ export const useControllerPageLifecycle = () => {
   }, [updater, updateOutlineFromExternal]);
 
   useEffect(() => {
+    if (!db) return;
+    const pendingOutlines = new Set<string>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribeToContentDocumentChanges(db, changes => {
+      const selected = (store.getState() as RootState).undoable.present.itemLists.selectedList?._id;
+      if (!selected || !changes.some(change => change.id === selected)) return;
+      pendingOutlines.add(selected);
+      if (timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        const invalidated = [...pendingOutlines];
+        pendingOutlines.clear();
+        void updateOutlineFromExternal({ detail: invalidated.map(_id => ({ _id })) });
+      }, 0);
+    });
+    return () => {
+      unsubscribe();
+      if (timer !== undefined) clearTimeout(timer);
+      pendingOutlines.clear();
+    };
+  }, [db, store, updateOutlineFromExternal]);
+
+  useEffect(() => {
     if (!updater) return;
     updater.addEventListener("update", updateMediaFromExternal);
     return () => updater.removeEventListener("update", updateMediaFromExternal);
   }, [updater, updateMediaFromExternal]);
-
-  useEffect(() => {
-    if (!updater) return;
-    updater.addEventListener("update", updatePreferencesFromExternal);
-    return () =>
-      updater.removeEventListener("update", updatePreferencesFromExternal);
-  }, [updater, updatePreferencesFromExternal]);
 
   return { layoutRef };
 };

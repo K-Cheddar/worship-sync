@@ -63,6 +63,7 @@ import {
 } from "../utils/desktopSsoBrowserSession";
 import { isElectron } from "../utils/environment";
 import { passwordMeetsPolicy } from "../utils/passwordRequirements";
+import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
 
 type Mode = "signIn" | "code" | "forgotPassword" | "createChurch";
@@ -1383,6 +1384,7 @@ const Login = () => {
   };
 
   const handleBackToSignIn = () => {
+    if (mode === "createChurch") clearChurchCreationAttemptId();
     window.clearTimeout(forgotPasswordSubmitBlockTimeoutRef.current);
     setForgotPasswordSubmitBlocked(false);
     setFieldErrors({});

@@ -12,12 +12,11 @@ import { useToast } from "../../context/toastContext";
 import type { ToastVariant } from "../../components/Toast/Toast";
 import { useLocation } from "react-router-dom";
 import Button from "../../components/Button/Button";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import Modal from "../../components/Modal/Modal";
 import Toggle from "../../components/Toggle/Toggle";
 import {
   Eye,
-  X,
   Minus,
   Maximize,
   Minimize,
@@ -1173,7 +1172,7 @@ const MediaModal = ({
           <div className="bg-black/60 px-4 py-2">
             <div className="flex flex-col gap-2 lg:hidden">
               <div className="flex min-w-0 items-center gap-2">
-                <Input
+                <SearchInput
                   type="text"
                   label="Search"
                   hideLabel
@@ -1183,9 +1182,6 @@ const MediaModal = ({
                   className="flex min-w-0 flex-1 items-center gap-2"
                   inputWidth="w-full"
                   inputTextSize="text-sm"
-                  svg={searchTerm ? X : undefined}
-                  svgAction={() => onSearchChange("")}
-                  svgActionAriaLabel="Clear search"
                   aria-label="Search media by name"
                 />
                 <Toggle
@@ -1260,7 +1256,7 @@ const MediaModal = ({
                 className="mx-0 shrink-0 border-0 bg-transparent px-0 py-0"
               />
               <div className="flex min-h-10 min-w-0 flex-1 basis-0 items-center gap-2">
-                <Input
+                <SearchInput
                   type="text"
                   label="Search"
                   hideLabel
@@ -1270,9 +1266,6 @@ const MediaModal = ({
                   className="min-w-0 w-full max-w-full flex-1"
                   inputWidth="w-full min-w-0"
                   inputTextSize="text-sm"
-                  svg={searchTerm ? X : undefined}
-                  svgAction={() => onSearchChange("")}
-                  svgActionAriaLabel="Clear search"
                   aria-label="Search media by name"
                 />
                 <Toggle

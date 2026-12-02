@@ -18,7 +18,10 @@ const registry: { list: unknown[]; isLoaded: boolean } = {
 jest.mock("./reduxHooks", () => ({
   useDispatch: () => mockDispatch,
   useSelector: (selector: (state: unknown) => unknown) =>
-    selector({ displayOutputs: registry }),
+    selector({
+      displayOutputs: registry,
+      undoable: { present: { preferences: { isInitialized: false } } },
+    }),
 }));
 
 jest.mock("../utils/displayOutputsWriter", () => ({

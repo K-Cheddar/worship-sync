@@ -43,6 +43,7 @@ import {
   getControllerPresenceScope,
   isOnlyActiveController,
 } from "../utils/activeControllerPresence";
+import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 
 const mockDispatch = jest.fn();
 const onValueCallbacks = new Map<string, (snapshot: any) => void>();
@@ -1320,6 +1321,88 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     expect(mockDispatch).toHaveBeenCalledTimes(4);
   });
 
+  it("keeps a newer local monitor slide after a delayed Firebase event", async () => {
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("user", "Test User");
+    localStorage.setItem("database", "main");
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(
+      loggedInHumanBootstrap,
+    );
+    renderProvider();
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const presentationStore = require("../store/store").default;
+    const previousImplementation = mockDispatch.getMockImplementation();
+    mockDispatch.mockImplementation((action) => {
+      if (action?.type === "debouncedUpdateMonitor") {
+        presentationStore.dispatch(action);
+      }
+      return action;
+    });
+    const localMonitorInfo = {
+      displayType: "monitor",
+      name: "Same-machine monitor slide",
+      type: "song",
+      slide: { id: "local-slide", name: "Local slide", type: "Verse", boxes: [] },
+      time: 602,
+    };
+    const delayedFirebaseInfo = {
+      ...localMonitorInfo,
+      name: "Delayed Firebase slide",
+      time: 601,
+    };
+
+    try {
+      mockDispatch.mockClear();
+      await waitFor(() =>
+        expect(
+          onValueCallbacks.has(
+            "churches/church-1/data/presentation/monitorInfo",
+          ),
+        ).toBe(true),
+      );
+      localStorage.setItem("monitorInfo", JSON.stringify(localMonitorInfo));
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: "monitorInfo",
+            newValue: localStorage.getItem("monitorInfo"),
+          }),
+        );
+      });
+
+      await waitFor(() =>
+        expect(
+          presentationStore.getState().presentation.outputs.monitor.info,
+        ).toMatchObject({ name: "Same-machine monitor slide", time: 602 }),
+      );
+      expect(mockDispatch).toHaveBeenCalledWith({
+        type: "debouncedUpdateMonitor",
+        payload: localMonitorInfo,
+      });
+
+      act(() =>
+        onValueCallbacks
+          .get("churches/church-1/data/presentation/monitorInfo")
+          ?.(snapshotFor(delayedFirebaseInfo)),
+      );
+      await waitFor(() =>
+        expect(mockDispatch).toHaveBeenCalledWith({
+          type: "debouncedUpdateMonitor",
+          payload: delayedFirebaseInfo,
+        }),
+      );
+      await waitFor(() =>
+        expect(
+          presentationStore.getState().presentation.outputs.monitor.info,
+        ).toMatchObject({ name: "Same-machine monitor slide", time: 602 }),
+      );
+    } finally {
+      mockDispatch.mockImplementation(
+        previousImplementation ?? (() => undefined),
+      );
+    }
+  });
+
   it("cold-hydrates presentation keys from localStorage when the storage listener attaches", async () => {
     const projectorInfo = { name: "Live Projector", time: 501 };
     const monitorInfo = { name: "Live Monitor", time: 502 };
@@ -2545,6 +2628,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
 describe("GlobalInfoProvider auth regression coverage", () => {
   beforeEach(() => {
     sessionStorage.clear();
+    clearChurchCreationAttemptId();
     setPendingDesktopEmailResendState(null);
     setPendingLinkState(null);
     setPendingLinkCredentialState(null);
@@ -2980,6 +3064,45 @@ describe("GlobalInfoProvider auth regression coverage", () => {
     await waitFor(() => {
       expect(signOutMock).toHaveBeenCalledWith(mockHumanAuth);
     });
+  });
+
+  it("reuses the church provisioning identity after a failed request", async () => {
+    const providerUser = {
+      uid: "provider-user",
+      delete: jest.fn(() => Promise.resolve()),
+      getIdToken: jest.fn(() => Promise.resolve("provider-id-token")),
+    };
+    mockHumanAuth.currentUser = providerUser;
+    signInWithPopupMock.mockResolvedValue({ user: providerUser });
+    (authApi.createChurchAccount as jest.Mock)
+      .mockRejectedValueOnce(new Error("Temporary provisioning failure"))
+      .mockResolvedValueOnce({
+        success: true,
+        requiresEmailCode: true,
+        pendingAuthId: "pending-123",
+      });
+
+    renderProvider(<AuthActionsProbe />);
+
+    const createButton = screen.getByRole("button", { name: "Create church with Google" });
+    fireEvent.click(createButton);
+    await waitFor(() => expect(screen.getByTestId("probe-auth-error")).toHaveTextContent(
+      "Temporary provisioning failure",
+    ));
+
+    const firstRequest = (authApi.createChurchAccount as jest.Mock).mock.calls[0][0];
+    const attemptId = firstRequest.provisioningAttemptId;
+    expect(attemptId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    expect(localStorage.getItem("worshipsync:church-creation-attempts")).toContain(attemptId);
+
+    fireEvent.click(createButton);
+    await waitFor(() => expect(authApi.createChurchAccount).toHaveBeenCalledTimes(2));
+
+    const secondRequest = (authApi.createChurchAccount as jest.Mock).mock.calls[1][0];
+    expect(secondRequest.provisioningAttemptId).toBe(attemptId);
+    expect(localStorage.getItem("worshipsync:church-creation-attempts")).not.toContain(attemptId);
   });
 
   it("blocks popup provider auth in packaged Electron renderer", async () => {

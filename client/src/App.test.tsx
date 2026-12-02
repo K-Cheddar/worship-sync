@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { Provider } from "react-redux";
 import { StrictMode } from "react";
 import { configureStore } from "@reduxjs/toolkit";
 import App, { AppRoutes } from "./App";
+import * as startupDiagnostics from "./utils/startupDiagnostics";
 import { GlobalInfoContext } from "./context/globalInfo";
 import { createMockGlobalContext } from "./test/mocks";
 import {
@@ -26,6 +28,88 @@ import { creditsSlice } from "./store/creditsSlice";
 let mockBoardPending: Promise<void> | null = null;
 const mockControllerWrapperLifecycle = { mount: jest.fn(), unmount: jest.fn() };
 let mockBoardControllerPending: Promise<void> | null = null;
+const mockGlobalManagerMounts = {
+  chatProvider: jest.fn(),
+  chatWindowHost: jest.fn(),
+  routePersistence: jest.fn(),
+  displayOutputsSync: jest.fn(),
+  controllerProfilesSync: jest.fn(),
+  timerManager: jest.fn(),
+  rehearsalPlaybackProvider: jest.fn(),
+  rehearsalPlayerHost: jest.fn(),
+};
+
+jest.mock("./utils/startupDiagnostics", () => {
+  const actual = jest.requireActual("./utils/startupDiagnostics");
+  return {
+    ...actual,
+    getStartupDiagnosticMode: jest.fn(() => "normal"),
+    recordStartupDiagnostic: jest.fn(),
+  };
+});
+
+jest.mock("./chat/ChatContext", () => {
+  const React = jest.requireActual("react");
+  return {
+    ChatProvider: ({ children }: { children: ReactNode }) => {
+      React.useEffect(() => mockGlobalManagerMounts.chatProvider(), []);
+      return React.createElement(React.Fragment, null, children,
+        React.createElement("div", { "data-testid": "mock-chat-provider" }));
+    },
+  };
+});
+jest.mock("./chat/ChatWindowHost", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.chatWindowHost(), []);
+    return React.createElement("div", { "data-testid": "mock-chat-window-host" });
+  };
+});
+jest.mock("./components/RoutePersistence/RoutePersistence", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.routePersistence(), []);
+    return React.createElement("div", { "data-testid": "mock-route-persistence" });
+  };
+});
+jest.mock("./components/DisplayOutputsSync/DisplayOutputsSync", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.displayOutputsSync(), []);
+    return React.createElement("div", { "data-testid": "mock-display-outputs-sync" });
+  };
+});
+jest.mock("./components/ControllerProfilesSync/ControllerProfilesSync", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.controllerProfilesSync(), []);
+    return React.createElement("div", { "data-testid": "mock-controller-profiles-sync" });
+  };
+});
+jest.mock("./components/TimerManager/TimerManager", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.timerManager(), []);
+    return React.createElement("div", { "data-testid": "mock-timer-manager" });
+  };
+});
+jest.mock("./components/RehearsalPlayer/RehearsalPlaybackContext", () => {
+  const React = jest.requireActual("react");
+  return {
+    RehearsalPlaybackProvider: ({ children }: { children: ReactNode }) => {
+      React.useEffect(() => mockGlobalManagerMounts.rehearsalPlaybackProvider(), []);
+      return React.createElement(React.Fragment, null, children,
+        React.createElement("div", { "data-testid": "mock-rehearsal-playback-provider" }));
+    },
+  };
+});
+jest.mock("./components/RehearsalPlayer/RehearsalPlayerHost", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.rehearsalPlayerHost(), []);
+    return React.createElement("div", { "data-testid": "mock-rehearsal-player-host" });
+  };
+});
 
 // controllerInfo/env use import.meta – replaced by jest.config.cjs moduleNameMapper (__mocks__)
 
@@ -71,6 +155,11 @@ const createMockStore = () => {
     },
   });
 };
+
+afterEach(() => {
+  jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+  Object.values(mockGlobalManagerMounts).forEach((mount) => mount.mockClear());
+});
 
 // Mock GSAP and its plugins
 jest.mock("gsap", () => ({
@@ -201,13 +290,13 @@ jest.mock("./context/globalInfo", () => {
 jest.mock("./ControllerContextWrapper", () => {
   const React = require("react");
   const { Outlet, useNavigate } = require("react-router-dom");
-  const MockControllerContextWrapper = () => {
+  const MockControllerContextWrapper = ({ children }: { children?: React.ReactNode }) => {
     const navigate = useNavigate();
     React.useEffect(() => {
       mockControllerWrapperLifecycle.mount();
       return () => mockControllerWrapperLifecycle.unmount();
     }, []);
-    return <><button type="button" data-testid="go-to-board-controller" onClick={() => navigate("/boards/controller")}>Open board controller</button><Outlet /></>;
+    return <><button type="button" data-testid="go-to-board-controller" onClick={() => navigate("/boards/controller")}>Open board controller</button>{children ?? <Outlet />}</>;
   };
   return { __esModule: true, default: MockControllerContextWrapper };
 });
@@ -276,6 +365,53 @@ describe("App Component", () => {
     expect(screen.getByText("Getting WorshipSync ready")).toBeInTheDocument();
     expect(screen.getByText("Preparing your workspace…")).toBeInTheDocument();
     expect(document.body.style.backgroundColor).toBe("rgb(43, 53, 68)");
+  });
+
+  it("shows regular application routes in normal diagnostic mode", async () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
+        <MemoryRouter initialEntries={["/home"]}><AppRoutes /></MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+    expect(await screen.findByTestId("home-page")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Startup diagnostics" })).not.toBeInTheDocument();
+    expect(startupDiagnostics.recordStartupDiagnostic).toHaveBeenCalledWith(
+      "route",
+      "changed",
+      { route: "home" },
+    );
+  });
+
+  it("locks operator routes in replication-only mode and explains its isolation scope", () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    expect(startupDiagnostics.getStartupDiagnosticMode()).toBe("replication-only");
+    expect(startupDiagnostics.shouldShowStartupDiagnosticsPanel("replication-only", "/controller")).toBe(true);
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
+        <MemoryRouter initialEntries={["/controller"]}><AppRoutes /></MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Startup diagnostics" })).toBeInTheDocument();
+    expect(screen.getByText(/without the item-cache subscriber, Bible database, or app managers/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Test mode")).toHaveValue("replication-only");
+    expect(screen.queryByLabelText(/Estimate document payload sizes/)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+    expect(screen.queryByTestId("controller-page")).not.toBeInTheDocument();
+  });
+
+  it("locks isolated display routes without painting an opaque stream background", () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("content-only");
+    const { container } = render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
+        <MemoryRouter initialEntries={["/stream"]}><AppRoutes /></MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+    expect(screen.getByTestId("startup-diagnostics-display-lock")).toHaveClass("bg-transparent");
+    expect(screen.queryByTestId("stream-page")).not.toBeInTheDocument();
+    expect(container).not.toHaveTextContent("Startup diagnostics");
+    expect(document.body.style.backgroundColor).toBe("transparent");
   });
 
   it("keeps the shared startup screen visible while the initial lazy route loads", async () => {
@@ -395,6 +531,49 @@ describe("App Component", () => {
 
   test("renders without crashing", () => {
     renderApp();
+  });
+
+  test("skips application-wide consumers in replication-only diagnostic mode", () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    jest.mocked(startupDiagnostics.recordStartupDiagnostic).mockClear();
+    renderApp();
+
+    expect(startupDiagnostics.recordStartupDiagnostic).toHaveBeenCalledWith(
+      "manager",
+      "app-global-managers.skipped",
+      expect.objectContaining({
+        chat: false,
+        chatWindowHost: false,
+        routePersistence: false,
+        displayOutputsSync: false,
+        controllerProfilesSync: false,
+        timerManager: false,
+        rehearsalPlaybackProvider: false,
+        rehearsalPlayerHost: false,
+      }),
+    );
+    expect(startupDiagnostics.recordStartupDiagnostic).not.toHaveBeenCalledWith(
+      "manager",
+      "app-global-managers.mounted",
+      expect.anything(),
+    );
+  });
+
+  test("does not render or mount application-wide managers in replication-only mode", () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    renderApp();
+
+    [
+      "mock-chat-provider",
+      "mock-chat-window-host",
+      "mock-route-persistence",
+      "mock-display-outputs-sync",
+      "mock-controller-profiles-sync",
+      "mock-timer-manager",
+      "mock-rehearsal-playback-provider",
+      "mock-rehearsal-player-host",
+    ].forEach((marker) => expect(screen.queryByTestId(marker)).not.toBeInTheDocument());
+    Object.values(mockGlobalManagerMounts).forEach((mount) => expect(mount).not.toHaveBeenCalled());
   });
 
   test("renders app entry page by default", () => {

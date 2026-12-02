@@ -42,6 +42,7 @@ import {
 import { useToast } from "../../context/toastContext";
 import type { RootState } from "../../store/store";
 import Button from "../../components/Button/Button";
+import SearchInput from "../../components/Input/SearchInput";
 import ServicePlanningOverlayPreview from "../../components/ServicePlanningOverlayPreview/ServicePlanningOverlayPreview";
 import FloatingWindow, {
   type FloatingWindowHandle,
@@ -1249,8 +1250,7 @@ const ServicePlanningSyncFloatingWindow = ({
             data-testid="service-plan-picker-content"
             className="scrollbar-portal flex max-h-[min(var(--radix-popper-available-height),65vh,24rem)] w-(--radix-popover-trigger-width) flex-col overflow-hidden border-zinc-700 bg-gray-800 p-2 text-white"
           >
-            <input
-              type="search"
+            <SearchInput
               autoFocus
               role="combobox"
               aria-label="Search all saved plans"
@@ -1264,8 +1264,8 @@ const ServicePlanningSyncFloatingWindow = ({
               }
               placeholder="Search all saved plans"
               value={planSearch}
-              onChange={(event) => {
-                setPlanSearch(event.target.value);
+              onChange={(value) => {
+                setPlanSearch(value);
                 setActivePlanKey(null);
               }}
               onKeyDown={(event) => {
@@ -1296,7 +1296,8 @@ const ServicePlanningSyncFloatingWindow = ({
                   selectPickerPlan(activePlan.planKey);
                 }
               }}
-              className="mb-2 h-8 w-full shrink-0 rounded border border-zinc-600 bg-zinc-900 px-2 text-xs text-white outline-none placeholder:text-zinc-500 focus-visible:ring-2 focus-visible:ring-cyan-500"
+              className="mb-2 w-full shrink-0"
+              inputClassName="h-8 min-h-0 rounded border border-zinc-600 bg-zinc-900 px-2 text-xs text-white outline-none placeholder:text-zinc-500 focus-visible:ring-2 focus-visible:ring-cyan-500"
             />
             {plansError ? (
               <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-700 py-2 text-xs">

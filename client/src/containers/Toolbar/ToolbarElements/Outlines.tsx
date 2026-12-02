@@ -15,7 +15,7 @@ import {
 import PopoverPanel from "../../../components/PopOver/PopoverPanel";
 import Button from "../../../components/Button/Button";
 import Outline from "./Outline";
-import { DBItemListDetails, DBItemLists, ItemLists, ItemList } from "../../../types";
+import { DBItemListDetails, ItemList } from "../../../types";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import {
   createItemListFromExisting,
@@ -33,12 +33,12 @@ import { GlobalInfoContext } from "../../../context/globalInfo";
 import { cn } from "../../../utils/cnHelper";
 import { toolbarTabClassName } from "./ToolbarButton";
 import OutlinesPickerSkeleton from "./OutlinesPickerSkeleton";
-import { loadOrCreateItemListsDoc } from "../../../utils/controllerBootstrapDocs";
+import { loadItemListsDoc } from "../../../utils/controllerBootstrapDocs";
+import { subscribeToContentDocumentChanges } from "../../../store/itemCacheSync";
 import { useToast } from "../../../context/toastContext";
 import {
   DEFAULT_OUTLINE_SCOPE,
   filterOutlinesByScope,
-  isOutlineInScope,
 } from "../../../utils/outlineScope";
 import { useActiveControllerProfile } from "../../../context/activeController";
 import { publishPreparedMediaContext } from "../../../utils/preparedMediaContext";
@@ -102,7 +102,7 @@ const Services = ({
     [activeControllerProfile, currentLists, dispatch],
   );
 
-  const { db, updater, bootstrapReady, canCreateBootstrapDocuments } = useContext(ControllerInfoContext) || {};
+  const { db, updater, bootstrapReady } = useContext(ControllerInfoContext) || {};
   const currentDatabaseRef = useRef(db);
   currentDatabaseRef.current = db;
   const { access } = useContext(GlobalInfoContext) || {};
@@ -119,27 +119,6 @@ const Services = ({
   }, [db, scope]);
   const currentListsRef = useRef(currentLists);
   currentListsRef.current = currentLists;
-  const registrySyncTrackerRef = useRef({
-    database: db,
-    processedRevisions: new Set<string>(),
-    pendingRevisions: new Set<string>(),
-  });
-  if (registrySyncTrackerRef.current.database !== db) {
-    registrySyncTrackerRef.current = {
-      database: db,
-      processedRevisions: new Set<string>(),
-      pendingRevisions: new Set<string>(),
-    };
-  }
-  const rememberRegistryRevision = useCallback((revision?: string) => {
-    if (!revision) return;
-    const revisions = registrySyncTrackerRef.current.processedRevisions;
-    revisions.add(revision);
-    if (revisions.size > 100) {
-      const oldestRevision = revisions.values().next().value;
-      if (oldestRevision) revisions.delete(oldestRevision);
-    }
-  }, []);
   useEffect(() => {
     if (registrySave.status !== "error") return;
     showToast(
@@ -149,10 +128,7 @@ const Services = ({
       "error",
     );
   }, [registrySave.hasCurrentConflicts, registrySave.status, showToast]);
-  const selectOutlineRef = useRef(selectOutline);
-  selectOutlineRef.current = selectOutline;
-  /** One aux bootstrap create per scope — avoids duplicate empties under Strict Mode / remount. */
-  const bootstrapInFlightByScopeRef = useRef(new WeakMap<PouchDB.Database, Set<string>>());
+  const registryRefreshRef = useRef<(() => void) | null>(null);
 
   const { setNodeRef } = useDroppable({
     id: "items-lists",
@@ -180,15 +156,33 @@ const Services = ({
 
   useEffect(() => {
     let cancelled = false;
-    const getItemLists = async () => {
-      if (!db) return;
-      const dbAtStart = db;
+    if (!db) return () => { cancelled = true; };
+    const dbAtStart = db;
+    let generation = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
+    let dirty = false;
+    let hasApplied = false;
+    let lastRevision: string | undefined;
+
+    const refreshRegistry = async () => {
+      if (cancelled || currentDatabaseRef.current !== dbAtStart) return;
+      if (reading) {
+        dirty = true;
+        return;
+      }
+      reading = true;
+      dirty = false;
+      const requestGeneration = ++generation;
       try {
-        const response = await loadOrCreateItemListsDoc(dbAtStart, canCreateBootstrapDocuments);
-        if (cancelled || currentDatabaseRef.current !== dbAtStart || !response) return;
-        rememberRegistryRevision(response._rev);
-        const _itemLists = response.itemLists || [];
-        const _activeList = response.activeList;
+        const response = await loadItemListsDoc(dbAtStart);
+        if (cancelled || currentDatabaseRef.current !== dbAtStart || requestGeneration !== generation) return;
+        if (!response && !bootstrapReady && !hasApplied) return;
+        if (hasApplied && response?._rev === lastRevision) return;
+        hasApplied = true;
+        lastRevision = response?._rev;
+        const _itemLists = response?.itemLists ?? [];
+        const _activeList = response?.activeList;
         if (!itemListsReadyRef.current) {
           dispatch(
             initiateItemLists({
@@ -207,116 +201,57 @@ const Services = ({
           );
         }
       } catch (e) {
-        if (cancelled || currentDatabaseRef.current !== dbAtStart) return;
+        if (cancelled || currentDatabaseRef.current !== dbAtStart || requestGeneration !== generation) return;
         console.error(e);
         if (!itemListsReadyRef.current) {
-          dispatch(initiateItemLists([]));
           showToast(
             "Could not load service outlines. Reload the page before editing outlines.",
             "error",
           );
+        } else {
+          showToast(
+            "Could not refresh the outline list. Your current list is still open.",
+            "error",
+          );
         }
+      } finally {
+        reading = false;
+        if (dirty && !cancelled) scheduleRegistryRefresh();
       }
     };
 
-    void getItemLists();
-    return () => { cancelled = true; };
-  }, [db, bootstrapReady, canCreateBootstrapDocuments, dispatch, rememberRegistryRevision, showToast]);
+    function scheduleRegistryRefresh() {
+      if (cancelled) return;
+      generation += 1;
+      dirty = true;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        dirty = false;
+        void refreshRegistry();
+      }, 0);
+    }
 
-  /**
-   * Aux controllers with no outlines in their scope get one empty outline so
-   * the picker is never stuck on a blank selection (and never borrows a
-   * sanctuary outline).
-   */
-  useEffect(() => {
-    if (!itemListsReady || !db || !bootstrapReady || !canCreateBootstrapDocuments?.() || access !== "full") return;
-    if (scope === DEFAULT_OUTLINE_SCOPE) return;
-    if (scopedLists.length > 0) return;
-    const inFlight = bootstrapInFlightByScopeRef.current.get(db) ?? new Set<string>();
-    if (inFlight.has(scope)) return;
-
-    inFlight.add(scope);
-    bootstrapInFlightByScopeRef.current.set(db, inFlight);
-    let cancelled = false;
-    void (async () => {
-      try {
-        // Read the post-pull registry before using a still-hydrating Redux
-        // scope to decide that this controller needs a default outline.
-        const registry = await loadOrCreateItemListsDoc(db, canCreateBootstrapDocuments);
-        if (cancelled || !registry || !canCreateBootstrapDocuments()) return;
-        if (registry.itemLists.some((list) => isOutlineInScope(list, scope))) return;
-        const listsAtStart = currentListsRef.current;
-        const newList = await createNewItemList({
-          db,
-          name: "New Outline",
-          currentLists: listsAtStart,
-          controllerScope: scope,
-        });
-        if (cancelled) return;
-        // Append onto the latest registry so concurrent remote updates to other
-        // scopes are not wiped by a pre-await snapshot.
-        const latestLists = currentListsRef.current;
-        const scopeStillEmpty = !latestLists.some((list) =>
-          isOutlineInScope(list, scope),
-        );
-        if (!scopeStillEmpty) return;
-        dispatch(updateItemLists([...latestLists, newList]));
-        selectOutlineRef.current(newList._id);
-      } catch (e) {
-        console.error(e);
-      } finally {
-        inFlight.delete(scope);
-      }
-    })();
-
+    registryRefreshRef.current = scheduleRegistryRefresh;
+    const unsubscribe = subscribeToContentDocumentChanges(dbAtStart, (changes) => {
+      if (changes.some(({ id }) => id === "ItemLists")) scheduleRegistryRefresh();
+    });
+    void refreshRegistry();
     return () => {
       cancelled = true;
+      generation += 1;
+      if (timer !== undefined) clearTimeout(timer);
+      unsubscribe();
+      if (registryRefreshRef.current === scheduleRegistryRefresh) registryRefreshRef.current = null;
     };
-  }, [itemListsReady, db, bootstrapReady, canCreateBootstrapDocuments, access, scope, scopedLists.length, dispatch]);
+  }, [db, bootstrapReady, dispatch, showToast]);
 
-  const updateItemListsFromExternal = useCallback(
-    async (event: CustomEventInit) => {
-      try {
-        const updates = event.detail;
-        if (!Array.isArray(updates)) return;
-        for (const _update of updates) {
-          if (_update._id === "ItemLists") {
-            const incoming = _update as ItemLists & { _rev?: string };
-            const dbAtStart = db;
-            if (!dbAtStart) continue;
-            const tracker = registrySyncTrackerRef.current;
-            if (tracker.database !== dbAtStart) continue;
-            if (incoming._rev && (
-              tracker.processedRevisions.has(incoming._rev) ||
-              tracker.pendingRevisions.has(incoming._rev)
-            )) continue;
-            if (incoming._rev) tracker.pendingRevisions.add(incoming._rev);
-            try {
-              const update = await dbAtStart.get("ItemLists") as DBItemLists;
-              if (currentDatabaseRef.current !== dbAtStart) continue;
-              rememberRegistryRevision(incoming._rev);
-              rememberRegistryRevision(update._rev);
-              dispatch(
-                updateItemListsFromRemote({
-                  itemLists: update.itemLists,
-                  activeListId: update.activeList?._id,
-                }),
-              );
-            } finally {
-              if (incoming._rev) tracker.pendingRevisions.delete(incoming._rev);
-            }
-          }
-        }
-      } catch (e) {
-        console.error(e);
-        showToast(
-          "Could not refresh the outline list from this device. Your current outline list is still open.",
-          "error",
-        );
-      }
-    },
-    [db, dispatch, rememberRegistryRevision, showToast],
-  );
+  const updateItemListsFromExternal = useCallback((event: CustomEventInit) => {
+    const updates = event.detail;
+    if (!db || !Array.isArray(updates) ||
+      !updates.some((update) => update?._id === "ItemLists")) return;
+    registryRefreshRef.current?.();
+  }, [db]);
 
   useEffect(() => {
     if (!updater) return;

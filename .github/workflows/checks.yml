@@ -1,18 +1,19 @@
 name: Checks
 
 on:
-  push:
-    branches:
-      - in-progress
   pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  # Separate event/repository groups keep automated runs and manual reruns isolated.
-  # New runs supersede older runs for the same push branch, PR, or manual ref.
+  # PR numbers isolate pull requests; event and ref keep manual runs independent.
+  # New commits to a PR supersede older validation for that same PR.
   group: checks-${{ github.workflow }}-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
@@ -103,6 +104,11 @@ jobs:
         run: npm run test:e2e:volunteer-workspace --prefix client
 
       - name: Build client for server browser integration
+        env:
+          # The fixture serves the API and built client from one HTTPS origin.
+          # Pin the API base so developer-specific .env.local files cannot
+          # redirect the browser bootstrap outside the fixture.
+          VITE_API_BASE_PATH: /
         run: npm run build:heroku --prefix client
 
       - name: Generate temporary TLS certificate for browser integration
@@ -161,8 +167,14 @@ jobs:
       - name: Install client dependencies
         run: npm ci --prefix client
 
+      - name: Test build artifact credential scanner
+        run: node --test client/scripts/security/scan-build-artifacts.test.mjs
+
       - name: Build Heroku production bundle
         run: npm run build:heroku --prefix client
+
+      - name: Scan Heroku build artifacts for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist
 
   electron_build:
     name: Electron production build
@@ -199,6 +211,9 @@ jobs:
 
       - name: Build Electron bundles
         run: npm run build:electron --prefix client
+
+      - name: Scan Electron bundles for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist-electron
 
   # Keep this status name stable for branch protection; it only aggregates CI.
   checks:

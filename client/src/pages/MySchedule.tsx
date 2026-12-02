@@ -30,7 +30,7 @@ import Button from "../components/Button/Button";
 import ButtonGroup from "../components/Button/ButtonGroup";
 import ButtonGroupItem from "../components/Button/ButtonGroupItem";
 import Icon from "../components/Icon/Icon";
-import Input from "../components/Input/Input";
+import SearchInput from "../components/Input/SearchInput";
 import SegmentedControl from "../components/SegmentedControl/SegmentedControl";
 import Select from "../components/Select/Select";
 import { GlobalInfoContext } from "../context/globalInfo";
@@ -1542,7 +1542,7 @@ const MyScheduleView = ({
                     : hasFilters ? "Filters active · Show controls" : "Filters and organize"}
                 </Button>
                 {organizeOpen ? <div className="flex flex-wrap items-center gap-2">
-                <Input
+                <SearchInput
                   label="Search"
                   className="w-full min-w-0 sm:w-auto sm:min-w-[16rem] sm:flex-1"
                   value={query}

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CalendarDays, Users } from "lucide-react";
 import DateRangePicker from "@/components/ui/DateRangePicker";
 import Button from "../../../components/Button/Button";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import Modal from "../../../components/Modal/Modal";
 import Select from "../../../components/Select/Select";
 import type { TeamRecord, TeamSchedule, TeamScheduleSummary } from "../../../api/authTypes";
@@ -112,10 +112,9 @@ const ScheduleBrowserDialog = ({
             scanning a long list — one scrollbar, no nested list scroll. */}
         <div className="sticky top-0 z-10 -mx-4 space-y-4 border-b border-gray-700 bg-gray-800 px-4 pb-3">
           <div className="grid gap-3 sm:grid-cols-2">
-            <Input
+            <SearchInput
               label="Search"
               labelClassName="text-white"
-              type="search"
               placeholder="Schedule or team name"
               value={filters.search}
               onChange={(value) =>

@@ -1466,6 +1466,8 @@ export type TeamIntakeSubmissionPayload = {
   occurrenceAvailability: NonNullable<TeamIntakeSubmission["occurrenceAvailability"]>;
   /** Server-issued per-occurrence revisions from a recipient preview. */
   availabilityRevision?: Record<string, number>;
+  /** Current public clients bind complete answers to the dates shown. */
+  availabilityOccurrenceIds?: string[];
   blockoutRanges: NonNullable<TeamIntakeSubmission["blockoutRanges"]>;
   notes?: string;
   servingFrequency?: TeamIntakeSubmission["servingFrequency"];

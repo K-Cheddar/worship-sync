@@ -7,10 +7,32 @@ An existing church opens its saved content safely, including offline, and overla
 
 ## Startup
 - Expose local PouchDB and the existing document cache early. Existing local documents remain readable while the first pull stalls or fails.
-- A local 404 before successful initial replication is unverified absence. It cannot authorize persistent defaults, including outline registry/details, preferences, controller media folders, or auxiliary-outline seeding.
+- A local 404 before successful initial replication is unverified absence. It cannot authorize persistent defaults, including preferences or controller media folders. Outline registry startup is read-only even after the pull: an absent registry remains absent until a new church is provisioned or an operator authors an outline change.
 - Use the existing content replication session to grant bootstrap eligibility only after successful completion for that concrete database/church session. Connectivity, cache availability, and progress percentages do not establish it. Cancelled/failed or retired pulls cannot grant eligibility.
-- Refresh bootstrap readers after verification. Show replicated content without navigation, retain operator edits, and create defaults only when the post-pull authoritative state still lacks the document. Preserve guest/demo seeding.
+- Refresh bootstrap readers after verification. Show replicated content without navigation and retain operator edits. Preserve guest/demo seeding and existing preferences/media-folder bootstrap behavior.
 - Register/select a newly created outline only after its detail document is saved successfully. Only a genuine missing-document read permits creation; other read failures must propagate without writing. This durable-success boundary also applies to copied outlines. (Current follow-up request, 2026-10-29.)
+
+## Outline registry lifecycle
+
+Confirmed by the Phase 5 outline synchronization request, November 30, 2026:
+
+- `ItemLists` is read from PouchDB's current winning revision. Ordinary hydration never creates a missing registry, seeds an auxiliary outline, changes audit metadata, or turns local selection into shared activation.
+- New churches receive their initial outline detail document and registry from server-side provisioning before the church and membership become available. Provisioning writes the detail before the registry, uses create-only writes, verifies an already completed step on retry, and fails if an existing document has different content.
+- An operator-authored outline mutation may create a genuinely absent registry after the outline detail is saved. A PouchDB tombstone is not recreated by that path. Existing bounded registry retries and pending-change recovery remain in force.
+- The outline picker subscribes to the application's existing per-database content changes feed. Feed, updater, and compatibility BroadcastChannel notifications invalidate and reread the PouchDB winner; they do not supply authoritative document bodies or authorize writes. Duplicate revisions and stale reads are ignored.
+- Selected outline is local to the operator and controller scope. Active outline remains shared church state and changes only through the existing explicit activation action or existing removal fallback. Local selection continues using device-local preferences.
+
+## Startup inactivity recovery
+
+Confirmed by the current user request, November 24, 2026:
+
+- After 15 seconds without meaningful startup activity, offer an accessible
+  **Retry startup** action that reloads WorshipSync.
+- New meaningful activity clears the slow-startup message and resets the
+  inactivity period. Ordinary startup and automatic server reconnection remain
+  visible while work continues.
+- While automatic server reconnection is actively retrying, keep its status
+  visible without presenting the startup reload action.
 
 ## Saving
 - Capture concrete database and outline ownership at operation start. Serialize local writes by database, outline, and field; independent items and overlay order remain concurrent.

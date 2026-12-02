@@ -304,6 +304,7 @@ const FilteredItems = ({
     [filteredList],
   );
   const [debouncedSearchValue, setDebouncedSearchValue] = useState("");
+  const searchDebounceTimerRef = useRef<number | null>(null);
   const [deleteConfirmation, setDeleteConfirmation] = useState<DeleteConfirmation | null>(null);
   const [selectionState, setSelectionState] = useState({
     scopeKey: "",
@@ -498,11 +499,29 @@ const FilteredItems = ({
 
   // Debounced search effect
   useEffect(() => {
-    const timeout = setTimeout(() => {
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+    if (!searchValue.trim()) {
+      setDebouncedSearchValue("");
+      return undefined;
+    }
+    const timeout = window.setTimeout(() => {
+      searchDebounceTimerRef.current = null;
       setDebouncedSearchValue(searchValue);
     }, 250);
-    setIsSearchLoading(searchValue !== debouncedSearchValue);
-    return () => clearTimeout(timeout);
+    searchDebounceTimerRef.current = timeout;
+    return () => {
+      window.clearTimeout(timeout);
+      if (searchDebounceTimerRef.current === timeout) {
+        searchDebounceTimerRef.current = null;
+      }
+    };
+  }, [searchValue]);
+
+  useEffect(() => {
+    setIsSearchLoading(Boolean(searchValue.trim()) && searchValue !== debouncedSearchValue);
   }, [searchValue, debouncedSearchValue]);
 
   // Search effect
@@ -636,7 +655,8 @@ const FilteredItems = ({
   let selectAllChecked: boolean | "indeterminate" = false;
   if (allResultsSelected) selectAllChecked = true;
   else if (someResultsSelected) selectAllChecked = "indeterminate";
-  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchValue;
+  const searchIdentity = searchValue.trim() ? searchValue : "";
+  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchIdentity;
 
   const startDeletionActivity = (items: ServiceItem[], owner: DeletionOwner) => {
     if (!transferActions || !items.length) return;
@@ -811,6 +831,16 @@ const FilteredItems = ({
       setDeleteConfirmation(null);
     }
     setSearchValue(value);
+    if (!value.trim()) {
+      if (searchDebounceTimerRef.current) {
+        window.clearTimeout(searchDebounceTimerRef.current);
+        searchDebounceTimerRef.current = null;
+      }
+      setDebouncedSearchValue("");
+      setSearchResults({ list: searchItems("", effectiveFilter), query: "" });
+      setIsSearchLoading(false);
+      listScrollRef.current?.scrollTo?.({ top: 0 });
+    }
   };
 
   const updateShowWords = (show: boolean, index?: number) => {
@@ -1310,7 +1340,7 @@ const FilteredItems = ({
           data-testid="filtered-items-results"
           className="scrollbar-variable min-h-0 w-full flex-1 overflow-y-auto px-1 [scrollbar-gutter:stable] sm:px-2"
           role="list"
-          aria-busy={isSearchLoading || filteredSearchValue !== searchValue}
+          aria-busy={isSearchLoading || filteredSearchValue !== searchIdentity}
           data-search-query={filteredSearchValue}
         >
           <div

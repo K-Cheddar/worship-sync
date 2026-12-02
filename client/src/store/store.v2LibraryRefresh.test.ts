@@ -38,16 +38,6 @@ const setup = () => {
         hydrated: await load(_database, songId),
       })),
     }));
-    jest.doMock("../utils/songV2ReplicationConflicts", () => {
-      const actual = jest.requireActual("../utils/songV2ReplicationConflicts");
-      return {
-        ...actual,
-        loadReconciledSongV2Snapshot: async (_database: unknown, songId: string) => ({
-          hydrated: await load(_database, songId),
-          conflicts: [],
-        }),
-      };
-    });
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     storeModule = require("./store");
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -78,7 +68,6 @@ describe("active song library refresh", () => {
     jest.dontMock("../context/controllerInfo");
     jest.dontMock("../context/globalInfo");
     jest.dontMock("../utils/songPersistence");
-    jest.dontMock("../utils/songV2ReplicationConflicts");
   });
   it("exact-loads active slides and refreshes slide-only changes even when the projection is unchanged", async () => {
     const { store, item, docs, load } = setup();
@@ -189,11 +178,11 @@ describe("active song library refresh", () => {
     env.database.get.mockResolvedValue(remote);
     env.store.dispatch(env.item.setActiveItem({ ...baseline, listId: "outline-entry", contentOwner: owner }));
 
-    env.store.dispatch(env.docs.applyItemDocumentChange({ id: baseline._id, doc: remote }));
+    env.store.dispatch(env.docs.applyItemDocumentChanges([{ id: baseline._id, doc: remote }]));
     await flush();
 
     const active = env.store.getState().undoable.present.item;
-    expect(env.database.get).toHaveBeenCalledWith(baseline._id, { conflicts: true });
+    expect(env.database.get).toHaveBeenCalledWith(baseline._id);
     expect(active.name).toBe("Remote legacy title");
     expect(active.baseItem?._rev).toBe("2-remote");
     expect(active.hasPendingUpdate).toBe(false);
@@ -236,7 +225,7 @@ describe("active song library refresh", () => {
     const remoteA = legacySong("Stale Church A update", "2-church-a");
     env.store.dispatch(env.item.setActiveItem({ ...baselineA, listId: "outline-entry", contentOwner: ownerA }));
     env.store.dispatch(env.docs.applyItemDocumentChange({ id: baselineA._id, doc: remoteA }));
-    expect(env.database.get).toHaveBeenCalledWith(baselineA._id, { conflicts: true });
+    expect(env.database.get).toHaveBeenCalledWith(baselineA._id);
 
     env.setDatabase(databaseB);
     env.setActiveOwner(ownerB, databaseB);
@@ -251,7 +240,7 @@ describe("active song library refresh", () => {
 
     expect(env.store.getState().undoable.present.item.name).toBe("Church B remote current");
     expect(env.store.getState().undoable.present.item.baseItem?._rev).toBe("2-church-b");
-    expect(databaseB.get).toHaveBeenCalledWith(baselineA._id, { conflicts: true });
+    expect(databaseB.get).toHaveBeenCalledWith(baselineA._id);
   });
   it("ignores completion after the active item changes, including a return to the same logical ID", async () => {
     const { store, item, docs, load } = setup();

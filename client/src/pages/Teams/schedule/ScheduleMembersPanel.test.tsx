@@ -1,4 +1,5 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import ScheduleMembersPanel from "./ScheduleMembersPanel";
 import type { TeamRosterMember } from "../../../api/authTypes";
 import { CurrentMemberIdentityProvider } from "../components/CurrentUserMemberIndicator";
@@ -95,5 +96,43 @@ describe("ScheduleMembersPanel", () => {
       "https://example.com/rae.jpg",
     );
     expect(assignButton).toContainElement(screen.getByAltText(""));
+  });
+
+  it("clears the member search without changing the independent position filter", async () => {
+    const user = userEvent.setup();
+    const onMembersPanelQueryChange = jest.fn();
+    const onMemberPositionFilterChange = jest.fn();
+    render(
+      <ScheduleMembersPanel
+        open
+        expandedMemberIds={[]}
+        onExpandedMemberIdsChange={jest.fn()}
+        membersSort={{ field: "name", direction: "asc" }}
+        onMembersSortChange={jest.fn()}
+        onOpenChange={jest.fn()}
+        mode="browse"
+        activeTeamMembers={[member]}
+        schedulePositions={[]}
+        scheduleAssignmentCounts={new Map()}
+        memberServingHistory={new Map()}
+        duplicateFirstNames={new Set()}
+        highlightedMemberIdSet={new Set()}
+        onToggleHighlight={jest.fn()}
+        memberPositionFilterIds={["position-1"]}
+        onMemberPositionFilterChange={onMemberPositionFilterChange}
+        membersPanelQuery="Rae"
+        onMembersPanelQueryChange={onMembersPanelQueryChange}
+        assignmentQuery=""
+        onAssignmentQueryChange={jest.fn()}
+        onClearSlot={jest.fn()}
+        onSelectMember={jest.fn()}
+        getIssue={() => ""}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+
+    expect(onMembersPanelQueryChange).toHaveBeenCalledWith("");
+    expect(onMemberPositionFilterChange).not.toHaveBeenCalled();
   });
 });

@@ -338,6 +338,13 @@ describe("AddSongSectionsDrawer", () => {
     expect(screen.getByText("sweet")).toHaveClass("font-semibold");
     await waitFor(() => expect(screen.queryByRole("button", { name: "Sound of Praise" })).not.toBeInTheDocument());
     expect(screen.getByRole("button", { name: "Amazing Grace" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Search songs/), { target: { value: "sweet" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getByLabelText(/Search songs/)).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Sound of Praise" })).toBeInTheDocument();
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    expect(screen.getByRole("button", { name: "Sound of Praise" })).toBeInTheDocument();
+    expect(screen.getByLabelText(/Search songs/)).toHaveValue("");
     rerender(<AddSongSectionsDrawer {...props} isOpen={false} />);
     rerender(<AddSongSectionsDrawer {...props} />);
     expect(screen.getByLabelText(/Search songs/)).toHaveValue("");

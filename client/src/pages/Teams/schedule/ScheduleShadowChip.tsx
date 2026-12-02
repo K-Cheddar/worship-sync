@@ -55,20 +55,28 @@ const ScheduleShadowChip = ({
 
   return (
     <span
+      data-schedule-shadow-chip
+      title={accessibleLabel}
       className={cn(
-        "flex items-center gap-1 rounded-lg border border-amber-300/35 bg-amber-400/10 px-2 py-0.5 text-xs text-amber-50",
+        "flex w-full min-w-0 max-w-full items-center gap-1 rounded-lg border border-amber-300/35 bg-amber-400/10 px-1.5 py-0.5 text-xs text-amber-50",
         className,
       )}
     >
-      <span className="flex min-w-0 flex-1 items-baseline gap-1">
-        <span className="shrink-0">{shadowKindLabel(shadow.kind)}:</span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0 overflow-hidden leading-tight">
         <MemberNameWithIndicator
           name={memberName}
           memberId={memberId}
-          className="min-w-0 flex-1"
-          nameClassName="text-xs text-amber-50"
-          indicatorClassName="bg-cyan-300/10 text-cyan-200"
+          className="w-full min-w-0"
+          nameClassName="min-w-[1ch] flex-1 truncate text-xs leading-[14px] text-amber-50"
+          indicatorClassName="min-w-0 max-w-full shrink truncate whitespace-nowrap bg-cyan-300/10 px-1 py-0 text-[9px] leading-3 text-cyan-200"
         />
+        <span
+          data-schedule-shadow-kind
+          title={shadowKindLabel(shadow.kind)}
+          className="block min-w-0 max-w-full truncate text-[10px] leading-3 text-amber-200/80"
+        >
+          {shadowKindLabel(shadow.kind)}
+        </span>
       </span>
       {canEdit ? (
         <Button
@@ -79,7 +87,7 @@ const ScheduleShadowChip = ({
           padding="p-0.5"
           data-schedule-shadow-remove
           aria-label={`Remove ${accessibleLabel}`}
-          className="shrink-0 rounded text-amber-200/80 hover:bg-amber-400/20 hover:text-amber-50"
+          className="h-6 w-6 min-w-6 min-h-6 max-md:min-h-6 shrink-0 flex-none justify-center rounded text-amber-200/80 hover:bg-amber-400/20 hover:text-amber-50"
           onClick={handleRemove}
         />
       ) : null}
