@@ -8,12 +8,14 @@ test("safe development mode disables delivery and background dispatch while matc
     VITE_COUCHDB_HOST: "https://couch.example.test",
     WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY: "false",
     WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS: "false",
+    WORSHIPSYNC_ANDROID_NETWORKING: "false",
     SCHEDULE_BULK_DISPATCH_ENABLED: "true",
   };
   const safe = getSafeDevelopmentEnvironment(inherited);
   assert.equal(safe.WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY, "true");
   assert.equal(safe.WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS, "true");
   assert.equal(safe.SCHEDULE_BULK_DISPATCH_ENABLED, "false");
+  assert.equal(safe.WORSHIPSYNC_ANDROID_NETWORKING, "false");
   assert.equal(safe.COUCHDB_AUTH_MODE, "scoped");
   assert.equal(safe.VITE_COUCHDB_AUTH_MODE, "scoped");
   assert.equal(safe.VITE_COUCHDB_HOST, inherited.VITE_COUCHDB_HOST);
