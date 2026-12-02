@@ -181,10 +181,16 @@ const waitForCouchDb = async (url, username, password, getStatus, secrets) => {
       }
     }
     try {
-      const response = await fetch(`${url}/`, {
-        headers: { Authorization: auth, Accept: "application/json" },
-        redirect: "error",
-        signal: AbortSignal.timeout(3000),
+      const response = await new Promise((resolve, reject) => {
+        const requestTimeout = setTimeout(() => reject(new Error("CouchDB readiness request timed out.")), 3000);
+        fetch(`${url}/`, {
+          headers: { Authorization: auth, Accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(3000),
+        }).then(
+          (value) => { clearTimeout(requestTimeout); resolve(value); },
+          (error) => { clearTimeout(requestTimeout); reject(error); },
+        );
       });
       const responseInfo = { status: response.status, statusText: response.statusText };
       lastHttpStatus = responseInfo;
@@ -211,18 +217,116 @@ const waitForCouchDb = async (url, username, password, getStatus, secrets) => {
   throw readinessError(`timed out after ${readinessTimeoutMs / 1000}s`);
 };
 
-const ensureSystemDatabasesBeforeRestart = async (url, username, password) => {
+const ensureSystemDatabasesBeforeRestart = async (url, username, password, secrets = []) => {
   const auth = `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`;
-  for (const name of ["_users", "_replicator", "_global_changes"]) {
-    const response = await fetch(`${url}/${name}`, {
-      method: "PUT",
-      headers: { Authorization: auth, "Content-Type": "application/json" },
-      body: "{}",
-      redirect: "error",
-      signal: AbortSignal.timeout(5000),
-    });
-    if (![201, 202, 412].includes(response.status)) {
-      throw new Error(`Could not initialize required CouchDB system database ${name} before restart (HTTP ${response.status}).`);
+  const databases = ["_users", "_replicator", "_global_changes"];
+  const maxAttempts = 8;
+  const transientStatuses = new Set([404, 409, 423, 429, 500, 502, 503, 504]);
+
+  const request = async (method, name) => {
+    try {
+      const response = await fetch(`${url}/${name}`, {
+        method,
+        headers: {
+          Authorization: auth,
+          Accept: "application/json",
+          ...(method === "PUT" ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(method === "PUT" ? { body: "{}" } : {}),
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+      let detail = "";
+      if (!response.ok && method !== "HEAD") {
+        const body = await response.text();
+        try {
+          const parsed = body ? JSON.parse(body) : null;
+          detail = [parsed?.error, parsed?.reason].filter(Boolean).join(": ");
+        } catch {
+          detail = body.slice(0, 500);
+        }
+      }
+      return {
+        status: response.status,
+        statusText: response.statusText,
+        detail: sanitizeOutput(detail, secrets).slice(0, 500),
+      };
+    } catch (error) {
+      const cause = error?.cause;
+      const message = sanitizeOutput(`${cause?.code ? `${cause.code}: ` : ""}${cause?.message || error?.message || "network error"}`, secrets)
+        .replace(/https?:\/\/[^\s)]+/g, "[loopback endpoint]")
+        .slice(0, 500);
+      return { status: null, statusText: "network error", detail: message };
+    }
+  };
+
+  const describe = ({ status, statusText, detail }) =>
+    `${status ?? "network"} ${statusText || ""}${detail ? ` (${detail})` : ""}`.trim();
+  const failImmediately = (name, result) => {
+    if ([400, 401, 403, 405, 422].includes(result.status)) {
+      throw new Error(`Could not initialize required CouchDB system database ${name} before restart (${describe(result)}).`);
+    }
+  };
+  const retryDelay = (attempt) => Math.min(1000, 100 * (2 ** attempt));
+  const wait = (attempt) => new Promise((resolve) => setTimeout(resolve, retryDelay(attempt)));
+
+  for (const name of databases) {
+    let initialized = false;
+    let lastResult = { status: null, statusText: "not attempted", detail: "" };
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      lastResult = await request("HEAD", name);
+      if (lastResult.status === 200) {
+        initialized = true;
+        break;
+      }
+      failImmediately(name, lastResult);
+      if (lastResult.status !== 404 && !transientStatuses.has(lastResult.status) && lastResult.status !== null) {
+        throw new Error(`Could not inspect required CouchDB system database ${name} before restart (${describe(lastResult)}).`);
+      }
+
+      if (lastResult.status === 404) {
+        lastResult = await request("PUT", name);
+        if ([201, 202, 412].includes(lastResult.status)) {
+          // A 412 means CouchDB or another initializer won the create race.
+          // Re-read the database on the next pass before calling it ready.
+          await wait(attempt);
+          continue;
+        }
+        failImmediately(name, lastResult);
+        if (lastResult.status !== null && !transientStatuses.has(lastResult.status)) {
+          throw new Error(`Could not create required CouchDB system database ${name} before restart (${describe(lastResult)}).`);
+        }
+      }
+      if (attempt + 1 < maxAttempts) await wait(attempt);
+    }
+    if (!initialized) {
+      // A successful PUT/412 is not enough; require an authenticated HEAD
+      // response while CouchDB finishes its automatic single-node creation.
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        lastResult = await request("HEAD", name);
+        if (lastResult.status === 200) {
+          initialized = true;
+          break;
+        }
+        failImmediately(name, lastResult);
+        if (lastResult.status !== 404 && !transientStatuses.has(lastResult.status) && lastResult.status !== null) {
+          throw new Error(`Could not verify required CouchDB system database ${name} before restart (${describe(lastResult)}).`);
+        }
+        if (attempt + 1 < maxAttempts) await wait(attempt);
+      }
+    }
+    if (!initialized) {
+      throw new Error(
+        `Could not verify required CouchDB system database ${name} before restart after ${maxAttempts} attempts (${describe(lastResult)}).`,
+      );
+    }
+  }
+
+  const verified = await Promise.all(databases.map((name) => request("HEAD", name)));
+  for (let index = 0; index < databases.length; index += 1) {
+    failImmediately(databases[index], verified[index]);
+    if (verified[index].status !== 200) {
+      throw new Error(`Required CouchDB system database ${databases[index]} was not accessible before restart (${describe(verified[index])}).`);
     }
   }
 };
@@ -393,7 +497,7 @@ const main = async () => {
       () => getContainerStatus(tempDirectory, projectName, envFile, secrets),
       secrets,
     );
-    await ensureSystemDatabasesBeforeRestart(couchDbUrl, adminUser, adminPassword);
+    await ensureSystemDatabasesBeforeRestart(couchDbUrl, adminUser, adminPassword, secrets);
     console.log("Initialized _users, _replicator, and _global_changes before restarting CouchDB.");
     // On CouchDB 3.3.3 the auth-cache changes listener dies if _users is not
     // present during application startup. single_node=true creates system DBs

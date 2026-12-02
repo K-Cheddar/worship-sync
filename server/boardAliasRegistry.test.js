@@ -34,10 +34,37 @@ test("alias ownership remains globally unique and resolves only after activation
 test("failed alias creation can release only its own reservation", async () => {
   const { registry } = memoryStore();
   const claim = await registry.claim("sunday", "worship-sync-church-a");
-  await registry.release("sunday", { ownerToken: "another-operation" });
+  assert.equal(await registry.release("sunday", {
+    ownerToken: "another-operation",
+    expectedReservationId: claim.ownerToken,
+  }), false);
   assert.ok(await registry.get("sunday"));
-  await registry.release("sunday", { ownerToken: claim.ownerToken });
+  assert.equal(await registry.release("sunday", {
+    ownerToken: claim.ownerToken,
+    expectedReservationId: claim.ownerToken,
+  }), true);
   assert.equal(await registry.get("sunday"), null);
+});
+
+test("interrupted alias deletion releases only the exact active reservation before reuse", async () => {
+  const { registry } = memoryStore();
+  const original = await registry.claim("sunday", "worship-sync-church-a");
+  await registry.activate("sunday", original.ownerToken);
+
+  const blocked = await registry.claim("sunday", "worship-sync-church-a");
+  assert.equal(blocked.claimed, false);
+  assert.equal(blocked.owner.reservationId, original.ownerToken);
+  assert.equal(await registry.release("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: "stale-reservation",
+  }), false);
+  assert.equal((await registry.get("sunday")).state, "active");
+  assert.equal(await registry.release("sunday", {
+    database: "worship-sync-church-a",
+    expectedReservationId: original.ownerToken,
+  }), true);
+  const recovered = await registry.claim("sunday", "worship-sync-church-b");
+  assert.equal(recovered.claimed, true);
 });
 
 test("migration registry backfill is idempotent and reports conflicting ownership", async () => {

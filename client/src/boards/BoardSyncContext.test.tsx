@@ -182,7 +182,7 @@ describe("BoardSyncProvider auth gating", () => {
 
     await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
     expect(mockPouchDB).toHaveBeenNthCalledWith(1, "worship-sync-boards-church-db", expect.anything());
-    expect(mockPouchDB).toHaveBeenNthCalledWith(2, expect.stringMatching(/worship-sync-boards-church-db$/), expect.objectContaining({ fetch: expect.any(Function) }));
+    expect(mockPouchDB).toHaveBeenNthCalledWith(2, expect.stringMatching(/worship-sync-\$boards-church-db$/), expect.objectContaining({ fetch: expect.any(Function) }));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await act(async () => initialReplication.emit("complete"));
     await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("connected"));
@@ -232,12 +232,12 @@ describe("BoardSyncProvider auth gating", () => {
       expiresAt: Date.now() + 60_000,
       includeBoardDatabase: true,
     });
-    act(() => update(["worship-sync-church-db", "worship-sync-boards-church-db"]));
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
     act(() => update(["worship-sync-church-db"]));
     await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("paused"));
     expect(localDbs[0].close).toHaveBeenCalled();
 
-    act(() => update(["worship-sync-church-db", "worship-sync-boards-church-db"]));
+    act(() => update(["worship-sync-church-db", "worship-sync-$boards-church-db"]));
     await waitFor(() => expect(remoteDbs).toHaveLength(2));
     await act(async () => initialReplications[1].emit("complete"));
     await waitFor(() => expect(liveSyncs).toHaveLength(2));

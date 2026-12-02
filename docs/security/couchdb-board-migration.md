@@ -1,14 +1,16 @@
 # Discussion-board migration and cutover
 
-This runbook moves documents from the shared `worship-sync-boards` database into per-church databases named `worship-sync-boards-<canonical-key>`. It preserves document IDs, revision trees, attachments, tombstones, aliases, and public URLs. It never deletes or edits documents in the shared source.
+This runbook moves documents from the shared `worship-sync-boards` database into per-church databases named `worship-sync-$boards-<canonical-key>`. It preserves document IDs, revision trees, attachments, tombstones, aliases, and public URLs. It never deletes or edits documents in the shared source.
+
+The `$boards` prefix is a reserved CouchDB namespace: CouchDB permits `$` in database names, while tenant content keys reject it. A content key such as `boards-demo` continues to use the existing `worship-sync-boards-demo` database; it cannot collide with the tenant board database `worship-sync-$boards-boards-demo`. The exact content keys `boards` and `bibles` are rejected because they collide with the existing shared databases `worship-sync-boards` and `worship-sync-bibles`. This preserves existing content database names and changes only the not-yet-deployed Phase 4 tenant-board destination names.
 
 The Phase 4 implementation is local to this branch. This runbook is for a separately approved staging or production change window. No production migration, Firestore write, or deployment has been performed as part of the implementation work.
 
 ## What the tool does
 
-[`scripts/security/migrate-couchdb-boards.mjs`](../../scripts/security/migrate-couchdb-boards.mjs) is inspection-only unless `--apply` is supplied. It inventories aliases, their current and historical boards, posts, tombstones, conflicts, attachments, unknown records, and tenant ownership. Apply mode blocks on ambiguous or malformed inventory. An explicit ownership map can resolve a document only after a human has verified its owner.
+[`scripts/security/migrate-couchdb-boards.mjs`](../../scripts/security/migrate-couchdb-boards.mjs) is inspection-only unless `--apply` is supplied. It inventories aliases, their current and historical boards, posts, tombstones, conflicts, attachments, unknown records, and tenant ownership. It reads every conflict leaf and checks ownership on every live leaf. It validates alias, board, and post relationships after collecting the full inventory, so results do not depend on document iteration order. Apply mode blocks on ambiguous, malformed, unverifiable, orphaned, or unknown inventory. An explicit ownership map can resolve missing evidence only when it agrees with all readable revision and relationship evidence; it cannot override a cross-tenant branch or conflicting relationship.
 
-Apply mode provisions missing tenant destinations with a restrictive security object and a server-owned read-only validator. It replicates bounded batches with CouchDB `doc_ids` replication, verifies leaf revisions, deletion state, and attachment digests, then registers aliases in the server-only Firestore `boardAliasRegistry` collection. Firestore creates enforce global alias uniqueness; pending reservations can be recovered after an interrupted migration. It is safe to rerun a partially completed copy after each destination is confirmed secured, provided the source has not changed. If interrupted between database creation and validator/security setup, the tool fails closed on rerun; inspect and secure that empty destination before resuming. The tool does not freeze application writes, perform the final delta, switch the application, or delete the shared database.
+Apply mode provisions missing tenant destinations with a restrictive security object and a server-owned read-only validator. It transfers bounded batches of authenticated revision leaves with `_bulk_docs` and `new_edits: false`, including attachment data. It checks per-row errors and reads every destination leaf back before considering a write reconciled. It verifies every revision tree, deletion state, and attachment digest, checks for unexpected destination documents and revisions, verifies alias ownership in the destination, then registers aliases in the server-only Firestore `boardAliasRegistry` collection. Firestore creates enforce global alias uniqueness; pending reservations can be recovered after an interrupted migration. The tool captures the source update sequence before inventory, after inventory, after each copy, and before alias registration. It stops if the sequence changes, so apply requires a stable, write-frozen source. A rerun is safe only after the source is stable and every destination is confirmed secured. If interrupted between database creation and validator/security setup, the tool fails closed on rerun; inspect and secure that empty destination before resuming. The tool does not freeze writes, perform automatic final-delta orchestration, switch the application, or delete the shared database.
 
 ## Prepare the inventory
 
@@ -21,7 +23,7 @@ Apply mode provisions missing tenant destinations with a restrictive security ob
    ```
 
    In PowerShell, pass the same arguments to `node`. The report contains alias identifiers and database keys but no board/post bodies or credential values; treat it as operationally sensitive.
-4. Resolve all `ambiguousDocuments`, `malformedOwnership`, `duplicateAliases`, `orphanedDocuments`, and `unknownDocuments`. Do not infer ownership from a document ID. Create a reviewed JSON map from document ID to the canonical church database key, for example:
+4. Resolve all `ambiguousDocuments`, `malformedOwnership`, `unverifiableOwnership`, `duplicateAliases`, `orphanedDocuments`, and `unknownDocuments`. Do not infer ownership from a document ID alone. Create a reviewed JSON map from document ID to the canonical church database key only after checking its branches and relationships, for example:
 
    ```json
    {
@@ -39,13 +41,31 @@ On the restored test environment, first run the report-only mode and inspect the
 node scripts/security/migrate-couchdb-boards.mjs --batch-size 100 --report board-migration-test.json --apply
 ```
 
-Add `--ownership-map reviewed-board-ownership.json` when the inventory contains approved ownership resolutions. The batch size must be an integer from 1 to 500. Apply mode checks destinations are empty or contain only IDs assigned to that church, secures each destination, copies assigned revisions, verifies all document leaves and attachments, and backfills the alias index. Rerun after an interruption; it reports existing aliases and recovers a pending registration only when the alias owner matches the verified destination. Investigate any reported alias ownership conflict before continuing.
+Add `--ownership-map reviewed-board-ownership.json` when the inventory contains approved ownership resolutions. The batch size must be an integer from 1 to 500. Apply mode refuses to proceed if the source update sequence changes during inspection or copying, checks destinations contain only IDs assigned to that church, secures each destination, copies assigned revisions, verifies every document leaf and its ancestry/deletion/attachment metadata, and backfills the alias index only after destination ownership is verified. Rerun after an interruption once the source is stable; it reports existing aliases and recovers a pending registration only when the alias owner matches the verified destination. Investigate any reported alias ownership conflict before continuing.
 
-Run the real CouchDB/PouchDB integration harness against CouchDB 3.3.3 and 3.5.3 after Docker is available:
+### Phase 4B verification (2026-12-02)
+
+Both requested real CouchDB/PouchDB integration runs passed using isolated Docker containers, generated credentials, synthetic tenant databases, and temporary PouchDB stores. Each run created and verified `_users`, `_replicator`, and `_global_changes` before restarting CouchDB. All containers, volumes, networks, generated credentials, and local stores were removed after success.
+
+| CouchDB image | Result | Cleanup |
+| --- | --- | --- |
+| 3.3.3 (production-matched) | Full integration suite passed; authenticated readiness was HTTP 200 before and after system database initialization/restart | Container, volume, and network removed |
+| 3.5.3 (compatibility run) | Full integration suite passed; authenticated readiness was HTTP 200 before and after system database initialization/restart | Container, volume, and network removed |
+
+The real conflict fixture uses two generation-2 live leaves descended from one generation-1 ancestor. The harness verifies both leaves by reading them back after CouchDB's HTTP 201 response, confirms CouchDB reports a conflict, and checks that migration preserves both branches, ancestry, tombstone state, and attachment digests. Scoped board API checks also passed for creation, alias uniqueness and resolution, public reads and submission, moderation, tenant isolation, deletion counts, tombstone reuse, and provisioner-only CouchDB authorization while the legacy identity was unavailable.
+
+The 36 focused server regression tests passed. The three focused client suites passed 57 tests; client type-check and lint passed, as did syntax checks for the modified server and integration modules. The full client and server suites were not rerun, per the Phase 4B request to avoid the previously stalled broad runs. No production data, credentials, configuration, Firestore registry, or deployment was changed. Actual Capacitor application testing and the separately approved staging/production migration and cutover remain future work.
+
+Run the isolated integration suite with the default production-matched image and set `COUCHDB_TEST_VERSION` for compatibility checks:
 
 ```sh
 node scripts/security/run-couchdb-tenant-integration.mjs
-$env:COUCHDB_TEST_VERSION = "3.5.3"  # PowerShell compatibility pass
+```
+
+In PowerShell, run the compatibility pass in the same terminal:
+
+```powershell
+$env:COUCHDB_TEST_VERSION = "3.5.3"
 node scripts/security/run-couchdb-tenant-integration.mjs
 Remove-Item Env:COUCHDB_TEST_VERSION
 ```

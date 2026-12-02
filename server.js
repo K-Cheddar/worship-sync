@@ -70,6 +70,8 @@ import {
   setNoStoreHeaders,
 } from "./server/couchDbCredentialApi.js";
 import { createBoardAliasRegistry } from "./server/boardAliasRegistry.js";
+import { inspectBoardBulkDeleteResults } from "./server/boardBulkDelete.js";
+import { buildBoardServerHeaders } from "./server/couchBoardServerAuth.js";
 import {
   getBoardDatabaseNameForMode,
   hasBoardDatabaseSessionAccess,
@@ -151,6 +153,8 @@ dotenv.config();
 
 // Compatibility mode is intentionally opt-in and is not a remediated state.
 const couchDbAuthMode = resolveCouchDbAuthMode(process.env.COUCHDB_AUTH_MODE);
+const serverTestNoListen = process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
+  process.env.WORSHIPSYNC_SERVER_TEST_NO_LISTEN === "1";
 
 const minimumSupportedWebVersion = resolveMinimumSupportedWebVersion(
   process.env.MIN_SUPPORTED_WEB_VERSION,
@@ -502,14 +506,15 @@ const requireBoardDatabaseAccess = (req, res, database) => {
   return true;
 };
 
-const buildCouchAdminHeaders = (contentType = "application/json") => ({
-  Authorization:
-    "Basic " +
-    Buffer.from(
-      `${process.env.COUCHDB_USER}:${process.env.COUCHDB_PASSWORD}`,
-    ).toString("base64"),
-  "Content-Type": contentType,
-});
+const buildCouchAdminHeaders = (contentType = "application/json") =>
+  buildBoardServerHeaders({
+    authMode: couchDbAuthMode,
+    legacyUser: process.env.COUCHDB_USER,
+    legacyPassword: process.env.COUCHDB_PASSWORD,
+    provisionerUser: process.env.COUCHDB_PROVISIONER_USER,
+    provisionerPassword: process.env.COUCHDB_PROVISIONER_PASSWORD,
+    contentType,
+  });
 
 const boardAliasRegistry = createBoardAliasRegistry({
   getFirestore: getServerFirestore,
@@ -649,6 +654,32 @@ const getBoardDoc = async (docId, databaseKey) => {
   }
 };
 
+const getDeletedBoardAliasRevision = async (aliasId, databaseKey) => {
+  let result;
+  try {
+    result = await boardDbRequest({
+      method: "GET",
+      path: `/${encodeURIComponent(getAliasDocId(aliasId))}?open_revs=all&revs=true`,
+      databaseKey,
+    });
+  } catch (error) {
+    if (error?.response?.status === 404) return "";
+    throw error;
+  }
+  const leaves = Array.isArray(result)
+    ? result.flatMap((entry) => entry?.ok ? [entry.ok] : [])
+    : [];
+  const liveLeaves = leaves.filter((document) => !document._deleted);
+  if (liveLeaves.length) {
+    throw new Error("The discussion board alias changed while it was being created.");
+  }
+  const deletedLeaves = leaves.filter((document) => document._deleted && document._rev);
+  if (deletedLeaves.length > 1) {
+    throw new Error("The deleted discussion board alias has conflicting tombstone revisions.");
+  }
+  return deletedLeaves[0]?._rev || "";
+};
+
 const putBoardDoc = (doc, databaseKey = doc?.database) =>
   boardDbRequest({
     method: "PUT",
@@ -689,9 +720,9 @@ const getBoardDocsByRange = async ({
 };
 
 const bulkDeleteBoardDocs = async (docs, databaseKey = docs[0]?.database) => {
-  if (!docs.length) return;
+  if (!docs.length) return inspectBoardBulkDeleteResults([], []);
 
-  await boardDbRequest({
+  const results = await boardDbRequest({
     method: "POST",
     path: "/_bulk_docs",
     data: {
@@ -699,6 +730,26 @@ const bulkDeleteBoardDocs = async (docs, databaseKey = docs[0]?.database) => {
     },
     databaseKey,
   });
+  return inspectBoardBulkDeleteResults(docs, results);
+};
+
+const respondBoardDeletePartial = (res, summary, error, extra = {}) => res.status(207).json({
+  success: false,
+  error,
+  deletedCount: summary.deletedCount,
+  failedCount: summary.failedCount,
+  failedDocumentIds: summary.failures.map((failure) => failure.id),
+  ...extra,
+});
+
+const getLiveBoardDocumentsForAlias = async (aliasId, databaseKey) => {
+  const [boardRows, postRows] = await Promise.all([
+    getBoardDocsByRange({ startkey: "board:", endkey: `board:${String.fromCharCode(0xfff0)}`, databaseKey }),
+    getBoardDocsByRange({ startkey: "post:", endkey: `post:${String.fromCharCode(0xfff0)}`, databaseKey }),
+  ]);
+  return [...boardRows, ...postRows]
+    .flatMap((row) => row.doc ? [row.doc] : [])
+    .filter((doc) => doc.aliasId === aliasId);
 };
 
 const getBoardAliasDoc = async (aliasId) => {
@@ -3141,6 +3192,8 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
     let boardWrite;
     let aliasWritten = false;
     try {
+      const deletedAliasRevision = await getDeletedBoardAliasRevision(aliasId, database);
+      if (deletedAliasRevision) aliasDoc._rev = deletedAliasRevision;
       boardWrite = await putBoardDoc(boardDoc);
       await putBoardDoc(aliasDoc);
       aliasWritten = true;
@@ -3164,7 +3217,11 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
         if (boardWrite?.rev) {
           await bulkDeleteBoardDocs([{ ...boardDoc, _rev: boardWrite.rev }], database).catch(() => undefined);
         }
-        await boardAliasRegistry.release(aliasId, { ownerToken: reservation.ownerToken });
+        await boardAliasRegistry.release(aliasId, {
+          ownerToken: reservation.ownerToken,
+          database,
+          expectedReservationId: reservation.ownerToken,
+        });
       }
       throw error;
     }
@@ -3195,10 +3252,13 @@ app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
     const rows = await getBoardDocsByRange({ ...range, databaseKey: aliasDoc.database });
     const docs = rows.flatMap((row) => (row.doc ? [row.doc] : []));
 
-    await bulkDeleteBoardDocs(docs, aliasDoc.database);
-    emitBoardEvent(aliasId, "board-soft-reset");
+    const deletion = await bulkDeleteBoardDocs(docs, aliasDoc.database);
+    if (deletion.deletedCount) emitBoardEvent(aliasId, "board-soft-reset");
+    if (deletion.failedCount) {
+      return respondBoardDeletePartial(res, deletion, "Some discussion posts could not be cleared.");
+    }
 
-    res.json({ deletedCount: docs.length });
+    res.json({ deletedCount: deletion.deletedCount });
   } catch (error) {
     console.error("Error soft resetting board:", error);
     res.status(500).json({ error: "Could not clear posts." });
@@ -3293,12 +3353,62 @@ app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
+      if (couchDbAuthMode === "scoped") {
+        const reservation = await boardAliasRegistry.get(aliasId);
+        const database = reservation?.database;
+        if (reservation?.state === "active" && database && reservation.reservationId) {
+          if (!requireBoardDatabaseAccess(req, res, database)) return;
+          // A previous request may have removed the alias document and lost its
+          // response before releasing the global reservation. Finish cleanup
+          // only for this reservation and only after its tenant's live docs
+          // have been confirmed deleted.
+          const staleDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
+          const deletion = await bulkDeleteBoardDocs(staleDocs, database);
+          if (deletion.failedCount) {
+            return respondBoardDeletePartial(res, deletion, "Some discussion board data could not be cleared.");
+          }
+          const remainingDocs = await getLiveBoardDocumentsForAlias(aliasId, database);
+          if (remainingDocs.length) {
+            const remaining = inspectBoardBulkDeleteResults(remainingDocs, []);
+            return respondBoardDeletePartial(
+              res,
+              remaining,
+              "Some discussion board data could not be confirmed deleted.",
+              { deletedCount: deletion.deletedCount },
+            );
+          }
+          const released = await boardAliasRegistry.release(aliasId, {
+            database,
+            expectedReservationId: reservation.reservationId,
+          });
+          if (!released) {
+            return res.status(207).json({
+              success: false,
+              error: "The public link was deleted, but its reservation still needs recovery.",
+              deletedCount: deletion.deletedCount,
+              failedCount: 0,
+              registryReleasePending: true,
+            });
+          }
+          emitBoardEvent(aliasId, "alias-deleted");
+          invalidateBoardAliasIdsByDatabaseCache();
+          closeBoardSseClients(aliasId);
+          return res.json({ deletedAliasId: aliasId, deletedCount: deletion.deletedCount });
+        }
+      }
       return res.status(404).json({ error: "Discussion board not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
     const aliasReservation = couchDbAuthMode === "scoped"
       ? await boardAliasRegistry.get(aliasId)
       : null;
+    if (couchDbAuthMode === "scoped" && (
+      aliasReservation?.state !== "active" ||
+      aliasReservation.database !== aliasDoc.database ||
+      !aliasReservation.reservationId
+    )) {
+      return res.status(409).json({ error: "The public link reservation changed. Reload the board before deleting it." });
+    }
 
     const boardIds = Array.from(
       new Set([aliasDoc.currentBoardId, ...(aliasDoc.history || [])]),
@@ -3319,18 +3429,52 @@ app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
       rows.flatMap((row) => (row.doc ? [row.doc] : [])),
     );
 
-    await bulkDeleteBoardDocs([...postDocs, ...boardDocs, aliasDoc], aliasDoc.database);
+    let deletedCount = 0;
+    const postDeletion = await bulkDeleteBoardDocs(postDocs, aliasDoc.database);
+    deletedCount += postDeletion.deletedCount;
+    if (postDeletion.failedCount) {
+      if (postDeletion.deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
+      return respondBoardDeletePartial(res, postDeletion, "Some discussion posts could not be deleted.");
+    }
+
+    const boardDeletion = await bulkDeleteBoardDocs(boardDocs, aliasDoc.database);
+    deletedCount += boardDeletion.deletedCount;
+    if (boardDeletion.failedCount) {
+      if (deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
+      return respondBoardDeletePartial(res, boardDeletion, "Some discussion board sessions could not be deleted.", { deletedCount });
+    }
+
+    const aliasDeletion = await bulkDeleteBoardDocs([aliasDoc], aliasDoc.database);
+    deletedCount += aliasDeletion.deletedCount;
+    const persistedAlias = await getBoardDoc(getAliasDocId(aliasId), aliasDoc.database);
+    if (persistedAlias) {
+      const aliasFailure = aliasDeletion.failedCount
+        ? aliasDeletion
+        : inspectBoardBulkDeleteResults([aliasDoc], []);
+      if (deletedCount) emitBoardEvent(aliasId, "alias-deletion-partial");
+      return respondBoardDeletePartial(res, aliasFailure, "The public link could not be deleted.", { deletedCount });
+    }
+
     if (couchDbAuthMode === "scoped") {
-      await boardAliasRegistry.release(aliasId, {
+      const released = await boardAliasRegistry.release(aliasId, {
         database: aliasDoc.database,
         expectedReservationId: aliasReservation?.reservationId,
       });
+      if (!released) {
+        return res.status(207).json({
+          success: false,
+          error: "The public link was deleted, but its reservation still needs recovery.",
+          deletedCount,
+          failedCount: 0,
+          registryReleasePending: true,
+        });
+      }
     }
     emitBoardEvent(aliasId, "alias-deleted");
     invalidateBoardAliasIdsByDatabaseCache();
     closeBoardSseClients(aliasId);
 
-    res.json({ deletedAliasId: aliasId });
+    res.json({ deletedAliasId: aliasId, deletedCount });
   } catch (error) {
     console.error("Error deleting board alias:", error);
     res.status(500).json({ error: "Could not delete discussion board." });
@@ -4380,7 +4524,7 @@ app.get("/{*path}", async (req, res) => {
   res.sendFile(path.join(dist, "index.html"));
 });
 
-void restreamService.initializeConnections();
+if (!serverTestNoListen) void restreamService.initializeConnections();
 
 let activeHttpServer = null;
 let shutdownStarted = false;
@@ -4425,23 +4569,27 @@ const shutdownWebProcess = async (signal) => {
   if (dispatcherStopped && serverStopped) clearTimeout(forcedExit);
 };
 
-process.once("SIGTERM", () => void shutdownWebProcess("SIGTERM"));
-process.once("SIGINT", () => void shutdownWebProcess("SIGINT"));
+if (!serverTestNoListen) {
+  process.once("SIGTERM", () => void shutdownWebProcess("SIGTERM"));
+  process.once("SIGINT", () => void shutdownWebProcess("SIGINT"));
 
-if (isDevelopment) {
-  const options = {
-    key: fs.readFileSync("./local.worshipsync.net-key.pem"),
-    cert: fs.readFileSync("./local.worshipsync.net.pem"),
-  };
+  if (isDevelopment) {
+    const options = {
+      key: fs.readFileSync("./local.worshipsync.net-key.pem"),
+      cert: fs.readFileSync("./local.worshipsync.net.pem"),
+    };
 
-  activeHttpServer = https.createServer(options, app);
-  activeHttpServer.listen(5000, "local.worshipsync.net", () => {
-    console.log("HTTPS server running at https://local.worshipsync.net:5000");
-    startServerBackgroundWork();
-  });
-} else {
-  activeHttpServer = app.listen(port, () => {
-    console.log(`Listening on port ${port}`);
-    startServerBackgroundWork();
-  });
+    activeHttpServer = https.createServer(options, app);
+    activeHttpServer.listen(5000, "local.worshipsync.net", () => {
+      console.log("HTTPS server running at https://local.worshipsync.net:5000");
+      startServerBackgroundWork();
+    });
+  } else {
+    activeHttpServer = app.listen(port, () => {
+      console.log(`Listening on port ${port}`);
+      startServerBackgroundWork();
+    });
+  }
 }
+
+export { app as serverApp };

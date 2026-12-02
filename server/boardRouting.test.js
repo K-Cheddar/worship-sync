@@ -72,7 +72,7 @@ test("legacy alias resolution remains on the shared database", async () => {
 });
 
 test("board names derive from the canonical church key and legacy stays shared", () => {
-  assert.equal(getBoardDatabaseNameForMode("scoped", "Church-A"), "worship-sync-boards-church-a");
+  assert.equal(getBoardDatabaseNameForMode("scoped", "Church-A"), "worship-sync-$boards-church-a");
   assert.equal(getBoardDatabaseNameForMode("legacy", "Church-A"), "worship-sync-boards");
 });
 

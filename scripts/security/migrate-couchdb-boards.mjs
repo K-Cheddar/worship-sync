@@ -13,7 +13,7 @@ import {
 import {
   ensureNewWorshipSyncBoardDatabaseSecure,
 } from "../../server/couchBoardDatabase.js";
-import { toWorshipSyncBoardsDbName } from "../../server/couchDatabaseName.js";
+import { toWorshipSyncBoardsDbName, toWorshipSyncContentDbName } from "../../server/couchDatabaseName.js";
 
 const SOURCE_DATABASE = "worship-sync-boards";
 const PAGE_SIZE = 1000;
@@ -82,6 +82,17 @@ const readAllDocuments = async (request, database) => {
   return (result.data?.rows || []).flatMap((row) => row.doc ? [row.doc] : []);
 };
 
+const readAllDocumentIds = async (request, database) => {
+  const [documents, changes] = await Promise.all([
+    readAllDocuments(request, database),
+    readChanges(request, database),
+  ]);
+  return new Set([
+    ...documents.map((document) => document._id),
+    ...changes.map((change) => change.id),
+  ].filter(Boolean));
+};
+
 const readChanges = async (request, database) => {
   const changes = [];
   let since = "0";
@@ -98,29 +109,53 @@ const readChanges = async (request, database) => {
   return changes;
 };
 
-const readConflictRevisions = async (request, database, documents) => {
-  const conflicts = new Map();
-  for (const doc of documents.filter((item) => item?._conflicts?.length)) {
-    const id = encodeURIComponent(doc._id);
-    const result = await request("GET", dbPath(database, `/${id}?open_revs=all&revs=true`));
-    const revisions = Array.isArray(result.data)
-      ? result.data.flatMap((entry) => entry?.ok ? [entry.ok] : [])
-      : [];
-    conflicts.set(doc._id, revisions);
+const readLeaves = async (request, database, docId) => {
+  const result = await request("GET", dbPath(database, `/${encodeURIComponent(docId)}?open_revs=all&revs=true&attachments=true`));
+  if (!Array.isArray(result.data)) throw new Error(`CouchDB did not return revision leaves for ${docId}.`);
+  const missing = result.data.filter((entry) => !entry?.ok);
+  if (missing.length) {
+    throw new Error(`CouchDB could not return every available revision leaf for ${docId}.`);
   }
-  return conflicts;
+  return result.data.map((entry) => entry.ok);
 };
 
-const readLeaves = async (request, database, docId) => {
-  const result = await request("GET", dbPath(database, `/${encodeURIComponent(docId)}?open_revs=all&revs=true`));
-  return Array.isArray(result.data) ? result.data.flatMap((entry) => entry?.ok ? [entry.ok] : []) : [];
+const readConflictRevisions = async (request, database, documents, tombstones) => {
+  const revisionsById = new Map();
+  const documentsById = new Map(documents.map((doc) => [doc._id, doc]));
+  const ids = new Set(documents.filter((item) => item?._conflicts?.length).map((doc) => doc._id));
+  for (const tombstone of tombstones) {
+    const id = String(tombstone?.id || tombstone?._id || "");
+    if (id && !documentsById.has(id)) ids.add(id);
+  }
+  for (const id of ids) {
+    const revisions = await readLeaves(request, database, id);
+    const currentDocument = documentsById.get(id);
+    if (currentDocument?._conflicts?.length) {
+      const expectedRevisions = [currentDocument._rev, ...currentDocument._conflicts].filter(Boolean);
+      const availableRevisions = new Set(revisions.map((revision) => revision?._rev));
+      const missing = expectedRevisions.filter((revision) => !availableRevisions.has(revision));
+      if (missing.length) throw new Error(`CouchDB did not return all conflicting revision leaves for ${id}.`);
+    }
+    revisionsById.set(id, revisions);
+  }
+  return revisionsById;
 };
+
+const readSourceUpdateSequence = async (request) => {
+  const result = await request("GET", dbPath(SOURCE_DATABASE));
+  if (result.data?.update_seq === undefined) throw new Error("The source board database did not expose an update sequence.");
+  return result.data.update_seq;
+};
+
+const sameUpdateSequence = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
 const requireWritableInventory = (report) => {
   const blockers = [
     report.ambiguousDocuments.length && `${report.ambiguousDocuments.length} ambiguous ownership records`,
     report.malformedOwnership.length && `${report.malformedOwnership.length} malformed ownership records`,
+    report.unverifiableOwnership.length && `${report.unverifiableOwnership.length} unverifiable ownership records`,
     report.duplicateAliases.length && `${report.duplicateAliases.length} duplicate alias ownerships`,
+    report.orphanedDocuments.length && `${report.orphanedDocuments.length} orphaned relationships`,
     report.unknownDocuments.length && `${report.unknownDocuments.length} unknown document types`,
   ].filter(Boolean);
   if (blockers.length) {
@@ -150,24 +185,33 @@ const main = async () => {
   const { request, origin, username, password } = resolveCouchOrigin();
   const sourceHead = await request("HEAD", dbPath(SOURCE_DATABASE));
   if (sourceHead.status !== 200) throw new Error("The legacy shared board source database is unavailable.");
+  const sourceUpdateSeq = await readSourceUpdateSequence(request);
   const [documents, changes] = await Promise.all([
     readAllDocuments(request, SOURCE_DATABASE),
     readChanges(request, SOURCE_DATABASE),
   ]);
-  const conflictDocsById = await readConflictRevisions(request, SOURCE_DATABASE, documents);
+  const tombstones = changes.filter((row) => row.deleted || row.doc?._deleted).map((row) => ({ id: row.id }));
+  const conflictDocsById = await readConflictRevisions(request, SOURCE_DATABASE, documents, tombstones);
   let ownershipOverrides = {};
   if (options.ownershipMap) {
     const parsed = JSON.parse(await readFile(options.ownershipMap, "utf8"));
     if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw new Error("Ownership map must be a JSON object from document IDs to church database keys.");
     ownershipOverrides = parsed;
   }
-  const tombstones = changes.filter((row) => row.deleted || row.doc?._deleted).map((row) => ({ id: row.id }));
   const inventory = classifyBoardMigrationInventory({ documents, tombstones, conflictDocsById, ownershipOverrides });
+  const sourceSequenceAfterInventory = await readSourceUpdateSequence(request);
+  if (!sameUpdateSequence(sourceUpdateSeq, sourceSequenceAfterInventory)) {
+    throw new Error("The legacy board source changed during inventory; rerun inspection against a stable source before applying.");
+  }
   const report = {
     mode: options.apply ? "apply" : "dry-run",
     target: origin,
     sourceDatabase: SOURCE_DATABASE,
     createdAt: new Date().toISOString(),
+    sourceConsistency: {
+      updateSequence: sourceUpdateSeq,
+      unchangedDuringInventory: true,
+    },
     inventory: inventory.report,
     destinations: [],
     aliasRegistry: [],
@@ -192,6 +236,11 @@ const main = async () => {
     requireFirestore: true,
   });
 
+  const sourceSequenceBeforeApply = await readSourceUpdateSequence(request);
+  if (!sameUpdateSequence(sourceUpdateSeq, sourceSequenceBeforeApply)) {
+    throw new Error("The legacy board source changed after inventory; freeze source writes and rerun before applying.");
+  }
+
   for (const [databaseKey, documentIds] of inventory.groups) {
     const destination = getTenantBoardMigrationDestination(databaseKey);
     const secure = await ensureNewWorshipSyncBoardDatabaseSecure(databaseKey, {
@@ -199,18 +248,20 @@ const main = async () => {
       user: username,
       password,
     });
-    const existing = await readAllDocuments(request, destination);
     const allowed = new Set(documentIds);
-    const extra = existing.filter((doc) =>
-      doc._id !== "_design/worshipsync_board_security" && !allowed.has(doc._id),
+    const existingIds = await readAllDocumentIds(request, destination);
+    const extra = [...existingIds].filter((id) =>
+      id !== "_design/worshipsync_board_security" && !allowed.has(id),
     );
     if (extra.length) {
       report.destinations.push({ database: destination, status: "blocked", unexpectedDocumentCount: extra.length });
       throw new Error(`Destination ${destination} already contains documents outside this tenant's source inventory.`);
     }
     const batches = await replicateBoardDocumentIds({
-      request: async (method, path, body) => {
-        const result = await request(method, path, body);
+      readSourceLeaves: (id) => readLeaves(request, SOURCE_DATABASE, id),
+      readTargetLeaves: (id) => readLeaves(request, destination, id),
+      writeTargetLeaves: async (docs) => {
+        const result = await request("POST", dbPath(destination, "/_bulk_docs"), { docs, new_edits: false });
         return result.data;
       },
       sourceDatabase: SOURCE_DATABASE,
@@ -224,6 +275,19 @@ const main = async () => {
       fetchTargetLeaves: (id) => readLeaves(request, destination, id),
     });
     const mismatchCount = verification.filter((item) => !item.matches).length;
+    const targetAfterCopyIds = await readAllDocumentIds(request, destination);
+    const extraAfterCopy = [...targetAfterCopyIds].filter((id) =>
+      id !== "_design/worshipsync_board_security" && !allowed.has(id),
+    );
+    if (extraAfterCopy.length) {
+      report.destinations.push({ database: destination, status: "blocked-after-copy", unexpectedDocumentCount: extraAfterCopy.length });
+      throw new Error(`Destination ${destination} contains unexpected documents after replication.`);
+    }
+    const sourceSequenceAfterCopy = await readSourceUpdateSequence(request);
+    if (!sameUpdateSequence(sourceUpdateSeq, sourceSequenceAfterCopy)) {
+      report.destinations.push({ database: destination, status: "source-changed-during-copy" });
+      throw new Error("The legacy board source changed while documents were being copied; keep the destination secured and rerun after the source is stable.");
+    }
     report.destinations.push({
       database: destination,
       secured: secure.secured,
@@ -237,16 +301,28 @@ const main = async () => {
     if (mismatchCount) throw new Error(`Document revision or attachment verification failed for ${destination}.`);
   }
 
+  const sourceSequenceBeforeAliasRegistration = await readSourceUpdateSequence(request);
+  if (!sameUpdateSequence(sourceUpdateSeq, sourceSequenceBeforeAliasRegistration)) {
+    throw new Error("The legacy board source changed before alias registration; the tenant destination was not exposed.");
+  }
   for (const alias of inventory.report.aliases) {
-    let registration = await registry.registerExisting(alias.aliasId, alias.database);
+    const destination = getTenantBoardMigrationDestination(alias.databaseKey);
+    const verifiedAlias = await request("GET", dbPath(destination, `/${encodeURIComponent(`alias:${alias.aliasId}`)}`));
+    const verifiedDatabaseKey = verifiedAlias.data?.database
+      ? toWorshipSyncContentDbName(verifiedAlias.data.database).slice("worship-sync-".length)
+      : "";
+    if (verifiedAlias.data?.aliasId !== alias.aliasId || verifiedDatabaseKey !== alias.databaseKey) {
+      throw new Error(`Migrated alias ${alias.aliasId} does not match the verified tenant ownership.`);
+    }
+    let registration = await registry.registerExisting(alias.aliasId, alias.databaseKey);
     let status = registration.conflict ? "ownership-conflict" : registration.registered ? "registered" : "already-registered";
     if (
       registration.conflict && registration.existing?.state === "pending" &&
-      registration.existing.database === alias.database
+      registration.existing.database === alias.databaseKey
     ) {
       // A prior interrupted create already wrote this tenant's alias. Migration
       // has now verified the destination, so finish the pending reservation.
-      const recovered = await registry.recoverPending(alias.aliasId, alias.database);
+      const recovered = await registry.recoverPending(alias.aliasId, alias.databaseKey);
       if (recovered) {
         status = "recovered-pending";
         registration = { conflict: false };
@@ -254,10 +330,18 @@ const main = async () => {
     }
     report.aliasRegistry.push({
       aliasId: alias.aliasId,
-      database: alias.database,
+      database: alias.databaseKey,
       status,
     });
     if (registration.conflict) throw new Error(`The public alias ${alias.aliasId} is already registered to a different church.`);
+  }
+  const sourceSequenceAfterAliasRegistration = await readSourceUpdateSequence(request);
+  report.sourceConsistency.unchangedThroughAliasRegistration = sameUpdateSequence(
+    sourceUpdateSeq,
+    sourceSequenceAfterAliasRegistration,
+  );
+  if (!report.sourceConsistency.unchangedThroughAliasRegistration) {
+    throw new Error("The legacy board source changed during alias registration; inspect the report and reconcile before exposing more aliases.");
   }
   report.migrationStatus = "complete";
   await writeReport(options.reportPath, report);

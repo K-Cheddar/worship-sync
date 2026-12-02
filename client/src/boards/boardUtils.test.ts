@@ -27,8 +27,8 @@ import { DBBoardPost } from "../types";
 
 describe("getTenantBoardRemoteDbName", () => {
   it("derives only the canonical tenant database and preserves existing aliases", () => {
-    expect(getTenantBoardRemoteDbName("Church-A")).toBe("worship-sync-boards-church-a");
-    expect(getTenantBoardRemoteDbName("worship-sync-church-a")).toBe("worship-sync-boards-church-a");
+    expect(getTenantBoardRemoteDbName("Church-A")).toBe("worship-sync-$boards-church-a");
+    expect(getTenantBoardRemoteDbName("worship-sync-church-a")).toBe("worship-sync-$boards-church-a");
     expect(() => getTenantBoardRemoteDbName("../other")).toThrow("active content database is invalid");
   });
 });

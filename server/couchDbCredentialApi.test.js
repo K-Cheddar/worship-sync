@@ -197,7 +197,7 @@ test("requested board access is tenant-scoped and does not depend on Bible readi
       issued = options;
       return {
         database: "worship-sync-church-a",
-        authorizedDatabases: ["worship-sync-church-a", "worship-sync-boards-church-a"],
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-$boards-church-a"],
         token: "tenant-board-token",
         expiresAt: "2030-01-01T00:00:00.000Z",
       };
@@ -208,7 +208,7 @@ test("requested board access is tenant-scoped and does not depend on Bible readi
   assert.equal(ensuredBoard, "worship-sync-church-a");
   assert.equal(issued.includeBoardDatabase, true);
   assert.equal(issued.includeBibleDatabase, false);
-  assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a", "worship-sync-boards-church-a"]);
+  assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a", "worship-sync-$boards-church-a"]);
 });
 
 test("board authorization failure does not prevent content and Bible credentials", async () => {

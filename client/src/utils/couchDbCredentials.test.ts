@@ -167,13 +167,13 @@ describe("scoped CouchDB credential manager", () => {
       ok: true,
       json: async () => ({
         ...credentialPayload("board-token"),
-        authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-boards-church-a"],
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-$boards-church-a"],
       }),
     });
     const fetchMock = jest.fn().mockResolvedValue(new Response("ok", { status: 200 }));
     global.fetch = fetchMock as typeof fetch;
     const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
-    const response = await scopedFetch("https://couch.example.test/worship-sync-boards-church-a/_changes?feed=longpoll");
+    const response = await scopedFetch("https://couch.example.test/worship-sync-$boards-church-a/_changes?feed=longpoll");
     expect(response.status).toBe(200);
     expect(mockAuthenticatedApiFetch).toHaveBeenCalledWith(
       "api/couchdb/credentials?includeBoardDatabase=true",
@@ -410,7 +410,7 @@ describe("scoped CouchDB credential manager", () => {
     const acquireCredential = jest.fn(async (_scope: typeof scopeA, options: { includeBoardDatabase: boolean }) => ({
       ...credentialPayload("board-token", 60_000),
       authorizedDatabases: options.includeBoardDatabase
-        ? ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-boards-church-a"]
+        ? ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-$boards-church-a"]
         : ["worship-sync-church-b", "worship-sync-bibles"],
       database: options.includeBoardDatabase ? "worship-sync-church-a" : "worship-sync-church-b",
     }));
@@ -423,7 +423,7 @@ describe("scoped CouchDB credential manager", () => {
     transport.setScope(scopeA);
 
     const boardFetch = transport.createFetch(scopeA, "https://couch.example.test");
-    await boardFetch("https://couch.example.test/worship-sync-boards-church-a/_changes");
+    await boardFetch("https://couch.example.test/worship-sync-$boards-church-a/_changes");
     expect(acquireCredential.mock.calls[0][1].includeBoardDatabase).toBe(true);
 
     await jest.advanceTimersByTimeAsync(45_000);

@@ -52,7 +52,7 @@ const normalizeDatabaseName = (databaseKey: string) => {
 
 const boardDatabaseName = (databaseKey: string) => {
   const database = normalizeDatabaseName(databaseKey);
-  return `worship-sync-boards-${database.slice("worship-sync-".length)}`;
+  return `worship-sync-$boards-${database.slice("worship-sync-".length)}`;
 };
 
 const getScopeId = (scope: CouchDbCredentialScope) => JSON.stringify([
@@ -353,11 +353,11 @@ export const createScopedCouchDbCredentialTransport = ({
     const couchOrigin = parsedBase.origin;
     const database = normalizeDatabaseName(scope.databaseKey);
     const candidateDatabases = [database, BIBLE_DATABASE_NAME];
-    const candidatePaths = new Map(candidateDatabases.map((name) => [
-      `/${encodeURIComponent(name)}`,
-      name,
-    ]));
-    candidatePaths.set(`/${encodeURIComponent(boardDatabaseName(scope.databaseKey))}`, boardDatabaseName(scope.databaseKey));
+    const candidatePaths = new Map<string, string>();
+    for (const name of [...candidateDatabases, boardDatabaseName(scope.databaseKey)]) {
+      candidatePaths.set(`/${name}`, name);
+      candidatePaths.set(`/${encodeURIComponent(name)}`, name);
+    }
     const scopeId = getScopeId(scope);
     const handleGeneration = generation;
 

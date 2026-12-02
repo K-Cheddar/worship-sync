@@ -20,6 +20,7 @@ import {
 } from "../../server/couchBibleDatabase.js";
 import { getCouchDbBoardRole, getCouchDbTenantRoles, issueCouchDbJwt } from "../../server/couchDbJwt.js";
 import { toWorshipSyncBoardsDbName } from "../../server/couchDatabaseName.js";
+import { runCouchDbBoardApiIntegration } from "./couchdb-board-api-integration.mjs";
 import {
   archiveBoardDoc,
   createAliasDoc,
@@ -211,11 +212,24 @@ const seedCouchDocument = async (base, database, document, auth) => {
 const readRevisionLeaves = async (base, database, documentId, auth) => {
   const result = await couchRequest(
     base,
-    `/${encodeURIComponent(database)}/${encodeURIComponent(documentId)}?open_revs=all&revs=true`,
-    { auth },
+    `/${encodeURIComponent(database)}/${encodeURIComponent(documentId)}?open_revs=all&revs=true&attachments=true`,
+    { auth, headers: { Accept: "application/json" } },
   );
   assert.equal(result.response.status, 200, `could not inspect revision leaves for ${documentId}`);
-  return Array.isArray(result.json) ? result.json.flatMap((entry) => entry?.ok ? [entry.ok] : []) : [];
+  assert.ok(Array.isArray(result.json), `CouchDB did not return a revision array for ${documentId}`);
+  assert.ok(result.json.every((entry) => entry?.ok), `CouchDB did not return every revision leaf for ${documentId}`);
+  return result.json.map((entry) => entry.ok);
+};
+
+const writeRevisionLeaves = async (base, database, documents, auth) => {
+  const result = await couchRequest(base, `/${encodeURIComponent(database)}/_bulk_docs`, {
+    method: "POST",
+    auth,
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: { docs: documents, new_edits: false },
+  });
+  assert.equal(result.response.status, 201, `could not write revision leaves to ${database}`);
+  return result.json;
 };
 
 export const runCouchDbTenantIntegration = async ({
@@ -278,6 +292,7 @@ export const runCouchDbTenantIntegration = async ({
     `scoped-integration-board-b-${suffix}`,
     `scoped-integration-board-network-${suffix}`,
     `scoped-integration-board-renewal-${suffix}`,
+    `scoped-integration-board-push-denied-${suffix}`,
   ].map((name) => path.join(localDbDirectory, name));
   const localDbs = [];
   let integrationFailure;
@@ -407,21 +422,63 @@ export const runCouchDbTenantIntegration = async ({
     };
     const postASeed = await seedCouchDocument(couchDbUrl, boardDb, postA, adminAuth);
     const [, previousHash] = postASeed.rev.split("-");
-    const conflictHash = randomBytes(16).toString("hex");
-    const conflictPost = {
-      ...postA,
-      hidden: false,
-      _rev: `2-${conflictHash}`,
-      _revisions: { start: 2, ids: [conflictHash, previousHash] },
-    };
+    const hiddenBranchHash = randomBytes(16).toString("hex");
+    const highlightedBranchHash = randomBytes(16).toString("hex");
+    const conflictLeaves = [
+      {
+        ...postA,
+        hidden: true,
+        highlighted: false,
+        _rev: `2-${hiddenBranchHash}`,
+        _revisions: { start: 2, ids: [hiddenBranchHash, previousHash] },
+      },
+      {
+        ...postA,
+        text: "Synthetic highlighted conflict branch with an attachment",
+        hidden: false,
+        highlighted: true,
+        _rev: `2-${highlightedBranchHash}`,
+        _revisions: { start: 2, ids: [highlightedBranchHash, previousHash] },
+      },
+    ];
     const conflictSeed = await couchRequest(couchDbUrl, `/${boardDb}/_bulk_docs`, {
       method: "POST",
       auth: adminAuth,
-      headers: { "Content-Type": "application/json" },
-      body: { docs: [conflictPost], new_edits: false },
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: { docs: conflictLeaves, new_edits: false },
     });
     assert.equal(conflictSeed.response.status, 201);
-    assert.equal(conflictSeed.json[0]?.ok, true, "legacy board conflict revision should seed");
+    const conflictSeedRows = Array.isArray(conflictSeed.json)
+      ? conflictSeed.json
+      : conflictSeed.json && typeof conflictSeed.json === "object" ? [conflictSeed.json] : [];
+    const conflictSeedErrors = conflictSeedRows
+      .filter((row) => row?.error)
+      .map(({ id, error, reason }) => ({ id, error, reason }));
+    assert.deepEqual(conflictSeedErrors, [], "legacy board revision insertion should not report individual errors");
+    const conflictResponseShape = Array.isArray(conflictSeed.json)
+      ? `JSON array (${conflictSeed.json.length} rows)`
+      : conflictSeed.json && typeof conflictSeed.json === "object"
+        ? `JSON object (${Object.keys(conflictSeed.json).join(",") || "no fields"})`
+        : `no parsed JSON (${conflictSeed.response.headers.get("content-type") || "no content type"})`;
+    console.log(
+      `Observed new_edits=false _bulk_docs response: HTTP ${conflictSeed.response.status}, ` +
+      `${conflictResponseShape}; ${conflictSeedErrors.length} individual errors; ` +
+      `${conflictLeaves.length} expected revisions read back from CouchDB.`,
+    );
+    const seededConflictLeaves = await readRevisionLeaves(couchDbUrl, boardDb, postA._id, adminAuth);
+    assert.deepEqual(
+      seededConflictLeaves.map((doc) => doc._rev).sort(),
+      conflictLeaves.map((doc) => doc._rev).sort(),
+      "both competing live board-post leaves should be readable after the HTTP 201 response",
+    );
+    const seededConflictByRev = new Map(seededConflictLeaves.map((doc) => [doc._rev, doc]));
+    assert.equal(seededConflictByRev.get(conflictLeaves[0]._rev)?.hidden, true);
+    assert.equal(seededConflictByRev.get(conflictLeaves[1]._rev)?.highlighted, true);
+    assert.ok(seededConflictLeaves.every((doc) => doc._revisions?.ids?.[1] === previousHash), "both competing leaves should share the same generation-1 ancestor");
+    assert.ok(seededConflictLeaves.every((doc) => doc._attachments?.image?.digest), "both conflict branches should preserve representative attachment metadata");
+    const conflictHead = await couchRequest(couchDbUrl, `/${boardDb}/${encodeURIComponent(postA._id)}?conflicts=true`, { auth: adminAuth });
+    assert.equal(conflictHead.response.status, 200);
+    assert.equal(conflictHead.json._conflicts?.length, 1, "CouchDB should report a genuine two-leaf conflict");
     const deletedPost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardAHistory.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Deleted historical post", postId: "deleted-post-a", timestamp: 1500 });
     const deletedPostSeed = await seedCouchDocument(couchDbUrl, boardDb, deletedPost, adminAuth);
     const deletedPostResult = await couchRequest(couchDbUrl, `/${boardDb}/${encodeURIComponent(deletedPost._id)}?rev=${encodeURIComponent(deletedPostSeed.rev)}`, {
@@ -461,29 +518,27 @@ export const runCouchDbTenantIntegration = async ({
     for (const [databaseKey, documentIds] of migrationInventory.groups) {
       const destination = toWorshipSyncBoardsDbName(databaseKey);
       let requestCount = 0;
+      const migrationOptions = {
+        targetDatabase: destination,
+        documentIds,
+        readSourceLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDb, id, adminAuth),
+        readTargetLeaves: (id) => readRevisionLeaves(couchDbUrl, destination, id, adminAuth),
+        writeTargetLeaves: (documents) => writeRevisionLeaves(couchDbUrl, destination, documents, adminAuth),
+      };
       if (databaseKey === churchAKey) {
         await assert.rejects(() => replicateBoardDocumentIds({
-          targetDatabase: destination,
-          documentIds,
+          ...migrationOptions,
           batchSize: 1,
-          request: async (method, endpoint, body) => {
+          writeTargetLeaves: async (documents) => {
             requestCount += 1;
             if (requestCount === 2) throw new Error("synthetic interruption after first batch");
-            const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
-            assert.equal(response.response.status, 200);
-            return response.json;
+            return writeRevisionLeaves(couchDbUrl, destination, documents, adminAuth);
           },
         }), /synthetic interruption/);
       }
       await replicateBoardDocumentIds({
-        targetDatabase: destination,
-        documentIds,
+        ...migrationOptions,
         batchSize: 2,
-        request: async (method, endpoint, body) => {
-          const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
-          assert.equal(response.response.status, 200);
-          return response.json;
-        },
       });
       const verification = await verifyBoardDocumentIdentities({
         documentIds,
@@ -491,6 +546,35 @@ export const runCouchDbTenantIntegration = async ({
         fetchTargetLeaves: (id) => readRevisionLeaves(couchDbUrl, destination, id, adminAuth),
       });
       assert.equal(verification.filter((item) => !item.matches).length, 0, `all board revisions and attachment digests should migrate to ${destination}`);
+      if (databaseKey === churchAKey) {
+        const copiedConflictLeaves = await readRevisionLeaves(couchDbUrl, destination, postA._id, adminAuth);
+        const copiedConflictByRev = new Map(copiedConflictLeaves.map((doc) => [doc._rev, doc]));
+        assert.deepEqual(
+          copiedConflictLeaves.map((doc) => doc._rev).sort(),
+          seededConflictLeaves.map((doc) => doc._rev).sort(),
+          "both live conflict leaves should remain after migration",
+        );
+        for (const sourceLeaf of seededConflictLeaves) {
+          const copiedLeaf = copiedConflictByRev.get(sourceLeaf._rev);
+          assert.ok(copiedLeaf, `conflict leaf ${sourceLeaf._rev} should be present in the tenant database`);
+          assert.deepEqual(copiedLeaf._revisions, sourceLeaf._revisions, "conflict revision ancestry should be preserved");
+          assert.deepEqual(
+            copiedLeaf._attachments?.image?.digest,
+            sourceLeaf._attachments?.image?.digest,
+            "attachment digests should be preserved on both conflict branches",
+          );
+          assert.equal(Boolean(copiedLeaf._deleted), Boolean(sourceLeaf._deleted), "leaf deletion state should be preserved");
+        }
+        const copiedConflictHead = await couchRequest(couchDbUrl, `/${destination}/${encodeURIComponent(postA._id)}?conflicts=true`, { auth: adminAuth });
+        assert.equal(copiedConflictHead.response.status, 200);
+        assert.equal(copiedConflictHead.json._conflicts?.length, 1, "CouchDB should still report the migrated live conflict");
+      }
+      if (databaseKey === churchAKey) {
+        const sourceDeletedLeaves = await readRevisionLeaves(couchDbUrl, boardDb, deletedPost._id, adminAuth);
+        const targetDeletedLeaves = await readRevisionLeaves(couchDbUrl, destination, deletedPost._id, adminAuth);
+        assert.ok(sourceDeletedLeaves.some((doc) => doc._deleted), "the source should expose the post tombstone leaf");
+        assert.ok(targetDeletedLeaves.some((doc) => doc._deleted), "the tenant database should preserve the post tombstone leaf");
+      }
       const destinationRows = await couchRequest(couchDbUrl, `/${destination}/_all_docs?include_docs=true`, { auth: adminAuth });
       assert.equal(destinationRows.response.status, 200);
       const destinationDocs = destinationRows.json.rows.flatMap((row) => row.doc ? [row.doc] : []).filter((doc) => !doc._id.startsWith("_design/"));
@@ -504,11 +588,9 @@ export const runCouchDbTenantIntegration = async ({
     await replicateBoardDocumentIds({
       targetDatabase: boardDbA,
       documentIds: [deltaPostA._id],
-      request: async (method, endpoint, body) => {
-        const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
-        assert.equal(response.response.status, 200);
-        return response.json;
-      },
+      readSourceLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDb, id, adminAuth),
+      readTargetLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDbA, id, adminAuth),
+      writeTargetLeaves: (documents) => writeRevisionLeaves(couchDbUrl, boardDbA, documents, adminAuth),
     });
     const deltaVerification = await verifyBoardDocumentIdentities({
       documentIds: [deltaPostA._id],
@@ -800,7 +882,11 @@ export const runCouchDbTenantIntegration = async ({
     assert.equal(initialBoardPull.ok, true, "scoped board replication should pull successfully");
     assert.equal((await localBoardA.get(aliasA._id)).title, "Integration Church A", "board pull should preserve the public alias document");
     assert.equal((await localBoardA.get(boardAHistory._id)).archived, true, "board pull should preserve historical board records");
-    assert.equal((await localBoardA.get(postA._id)).hidden, true, "board pull should preserve moderation state");
+    const localConflictLeaves = await localBoardA.get(postA._id, { open_revs: "all" });
+    const localConflictDocs = localConflictLeaves.flatMap((entry) => entry.ok ? [entry.ok] : []);
+    assert.equal(localConflictDocs.length, 2, "board pull should preserve both conflicting post leaves");
+    assert.ok(localConflictDocs.some((doc) => doc.hidden === true), "board pull should preserve the hidden moderation branch");
+    assert.ok(localConflictDocs.some((doc) => doc.highlighted === true), "board pull should preserve the highlighted moderation branch");
     assert.equal((await localBoardA.get(deltaPostA._id)).text, "Final delta post", "board pull should include the final delta batch");
     const boardAttachment = await localBoardA.getAttachment(postA._id, "image");
     const boardAttachmentText = Buffer.isBuffer(boardAttachment) ? boardAttachment.toString("utf8") : await boardAttachment.text();
@@ -877,11 +963,8 @@ export const runCouchDbTenantIntegration = async ({
       retry: true,
       selector: { database: churchAKey },
     });
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Tenant board live replication did not become active.")), 10000);
-      boardLiveSync.once("active", () => { clearTimeout(timeout); resolve(); });
-      boardLiveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
-    });
+    // An idle live changes feed can remain paused without an `active` event;
+    // prove it is running by observing a new remote write arrive locally.
     const livePost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Live board update", postId: "live-post-a", timestamp: 7000 });
     await seedCouchDocument(couchDbUrl, boardDbA, livePost, adminAuth);
     await waitForDocumentValue(localBoardA, livePost._id, (document) => document.text, "Live board update");
@@ -1782,11 +1865,8 @@ export const runCouchDbTenantIntegration = async ({
       retry: true,
       selector: { database: churchAKey },
     });
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("Tenant board live replication did not become active.")), 10000);
-      boardRenewalLiveSync.once("active", () => { clearTimeout(timeout); resolve(); });
-      boardRenewalLiveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
-    });
+    // Let the initial credential expire, then the later update verifies that
+    // the live feed renewed its JWT and continued delivering board changes.
     await delay(2500);
     const renewedBoardPost = createBoardPostDoc({
       aliasId: aliasAId,
@@ -1804,6 +1884,8 @@ export const runCouchDbTenantIntegration = async ({
     liveSync.cancel();
     bibleLiveSync.cancel();
     boardRenewalLiveSync.cancel();
+
+    await runCouchDbBoardApiIntegration({ couchDbUrl, adminUser, adminPassword, suffix });
 
     console.log("PASS anonymous and tenant-scoped authorization matrix");
     console.log("PASS shared Bible authorization, read-only validation, maintenance access, and tenant/board isolation");

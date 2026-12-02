@@ -10,7 +10,7 @@ import { getCouchDbBoardRole } from "./couchDbJwt.js";
 import { createCouchBoardValidatorDesignDoc } from "./couchBoardValidator.js";
 
 const makeCouch = ({ exists = true, secured = false } = {}) => {
-  const databaseName = "worship-sync-boards-church-a";
+  const databaseName = "worship-sync-$boards-church-a";
   let security = secured
     ? { admins: { names: [], roles: ["_admin"] }, members: { names: [], roles: [getCouchDbBoardRole("church-a").reader] } }
     : { admins: { names: [], roles: ["_admin"] }, members: { names: [], roles: ["ws:boards:provisioning-lock"] } };
@@ -30,7 +30,7 @@ const makeCouch = ({ exists = true, secured = false } = {}) => {
       validator = options.data;
       return { status: 201 };
     }
-    if (options.method === "PUT" && options.url.endsWith(`/${databaseName}`)) {
+    if (options.method === "PUT" && options.url.endsWith(`/${encodeURIComponent(databaseName)}`)) {
       exists = true;
       return { status: 201 };
     }
@@ -44,7 +44,7 @@ const optionsFor = (request) => ({ baseUrl: "http://127.0.0.1:5984", user: "test
 test("new tenant board database is restricted before tenant reader access is granted", async () => {
   const couch = makeCouch({ exists: false });
   const result = await ensureNewWorshipSyncBoardDatabaseSecure("church-a", optionsFor(couch.request));
-  assert.equal(result.dbName, "worship-sync-boards-church-a");
+  assert.equal(result.dbName, "worship-sync-$boards-church-a");
   assert.equal(result.created, true);
   assert.equal(result.secured, true);
   assert.deepEqual(couch.getSecurity().members.roles, [getCouchDbBoardRole("church-a").reader]);

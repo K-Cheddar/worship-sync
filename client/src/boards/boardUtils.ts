@@ -13,7 +13,7 @@ export const getTenantBoardRemoteDbName = (databaseKey: string): string => {
   const contentName = normalized.startsWith("worship-sync-")
     ? normalized
     : `worship-sync-${normalized}`;
-  return `worship-sync-boards-${contentName.slice("worship-sync-".length)}`;
+  return `worship-sync-$boards-${contentName.slice("worship-sync-".length)}`;
 };
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
 export const BOARD_ID_PREFIX = "board:";

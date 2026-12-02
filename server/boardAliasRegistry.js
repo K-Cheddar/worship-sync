@@ -62,7 +62,7 @@ export const createBoardAliasRegistry = ({
     await setDoc(collection, docIdFor(aliasId), record);
     return { claimed: true, ownerToken };
   });
-  const activate = async (aliasId, ownerToken) => {
+  const activate = (aliasId, ownerToken) => serialize(docIdFor(aliasId), async () => {
     const db = getFirestore?.();
     assertStoreAvailable();
     const documentId = docIdFor(aliasId);
@@ -76,13 +76,14 @@ export const createBoardAliasRegistry = ({
         }
         transaction.update(ref, { state: "active", ownerToken: "", updatedAt: now() });
       });
-      return;
+      return true;
     }
     const current = await get(aliasId);
     if (!current || current.ownerToken !== ownerToken) throw new Error("Board alias reservation changed before activation.");
     await setDoc(collection, documentId, { ...current, state: "active", ownerToken: "", updatedAt: now() });
-  };
-  const recoverPending = async (aliasId, database) => {
+    return true;
+  });
+  const recoverPending = (aliasId, database) => serialize(docIdFor(aliasId), async () => {
     const db = getFirestore?.();
     assertStoreAvailable();
     const documentId = docIdFor(aliasId);
@@ -102,29 +103,33 @@ export const createBoardAliasRegistry = ({
     if (!current || current.state !== "pending" || current.database !== database) return false;
     await setDoc(collection, documentId, { ...current, state: "active", ownerToken: "", updatedAt: now() });
     return true;
-  };
-  const release = async (aliasId, { ownerToken, database, expectedReservationId } = {}) => {
+  });
+  const release = (aliasId, { ownerToken, database, expectedReservationId } = {}) => serialize(docIdFor(aliasId), async () => {
+    if (!expectedReservationId) return false;
     const db = getFirestore?.();
     assertStoreAvailable();
     const documentId = docIdFor(aliasId);
     if (db) {
       const ref = db.collection(collection).doc(documentId);
+      let released = false;
       await db.runTransaction(async (transaction) => {
         const snapshot = await transaction.get(ref);
         const current = snapshot.exists ? snapshot.data() : null;
         if (!current || (ownerToken && current.ownerToken !== ownerToken) ||
           (database && current.database !== database) ||
-          (expectedReservationId && current.reservationId !== expectedReservationId)) return;
+          current.reservationId !== expectedReservationId) return;
         transaction.delete(ref);
+        released = true;
       });
-      return;
+      return released;
     }
     const current = await get(aliasId);
     if (!current || (ownerToken && current.ownerToken !== ownerToken) ||
       (database && current.database !== database) ||
-      (expectedReservationId && current.reservationId !== expectedReservationId)) return;
+      current.reservationId !== expectedReservationId) return false;
     await deleteDoc(collection, documentId);
-  };
+    return true;
+  });
   const registerExisting = async (aliasId, database) => serialize(docIdFor(aliasId), async () => {
     const db = getFirestore?.();
     assertStoreAvailable();
