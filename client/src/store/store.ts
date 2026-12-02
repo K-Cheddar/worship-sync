@@ -140,8 +140,9 @@ import {
 } from "../utils/bibleItemCleanup";
 import {
   getContentDatabaseSessionToken,
-  hasSuccessfulLiveContentReplication,
+  getLiveContentReplicationFence,
   hasSuccessfulInitialContentReplication,
+  isLiveContentReplicationFenceCurrent,
   isBibleDocumentActivityIdle,
   isContentReplicationIdle,
   subscribeToContentActivity,
@@ -5027,8 +5028,11 @@ const requestMonitorSettingsPublication = (
         );
         if (!eligible.length) return;
 
-        if (!hasSuccessfulLiveContentReplication(owner.database.name, owner.sessionToken) ||
-            !isContentReplicationIdle(owner.database.name)) return;
+        const replicationFence = getLiveContentReplicationFence(
+          owner.database.name,
+          owner.sessionToken,
+        );
+        if (!replicationFence || !isContentReplicationIdle(owner.database.name)) return;
 
         const latest = eligible[eligible.length - 1];
         const latestSequence = latest.sequence;
@@ -5043,6 +5047,8 @@ const requestMonitorSettingsPublication = (
           remoteContentDb === remoteDatabase &&
           getWriteAuthorityRevision() === authorityRevision &&
           getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+          isContentReplicationIdle(owner.database.name) &&
+          isLiveContentReplicationFenceCurrent(owner.database.name, replicationFence) &&
           !getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId)
             .some((mutation) => mutation.sequence > latestSequence &&
               mutation.values.monitorSettingsFirebase !== undefined);

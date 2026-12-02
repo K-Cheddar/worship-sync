@@ -27,6 +27,7 @@ const loadPreferenceStore = (
   let sessionToken: symbol | null = null;
   let firebaseWriteSession: any;
   let preferenceQueue: any;
+  let contentActivity: any;
 
   jest.isolateModules(() => {
     jest.doMock("../context/controllerInfo", () => ({
@@ -47,7 +48,7 @@ const loadPreferenceStore = (
       update: jest.fn(),
     }));
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const contentActivity = require("../utils/contentReplicationActivity");
+    contentActivity = require("../utils/contentReplicationActivity");
     contentSession = contentActivity.beginContentDatabaseSession(local.name);
     contentSession.markLiveReplicationComplete();
     sessionToken = contentActivity.getContentDatabaseSessionToken(local.name);
@@ -61,7 +62,16 @@ const loadPreferenceStore = (
     actions = require("./preferencesSlice").preferencesSlice.actions;
   });
 
-  return { store, actions, contentSession, sessionToken, firebaseWriteSession, preferenceQueue, postMessage };
+  return {
+    store,
+    actions,
+    contentSession,
+    sessionToken,
+    firebaseWriteSession,
+    preferenceQueue,
+    contentActivity,
+    postMessage,
+  };
 };
 
 it.each([
@@ -266,6 +276,116 @@ it.each([
     errors.mockRestore();
   } finally {
     contentSession?.release();
+    await Promise.all([local.destroy(), remote.destroy()]);
+  }
+});
+
+it("retries monitor publication after live CouchDB replication invalidates its fence", async () => {
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const local = new PouchDB(`preference-replication-fence-local-${suffix}`);
+  const remote = new PouchDB(`preference-replication-fence-remote-${suffix}`);
+  let firebaseValue: Record<string, unknown> | undefined;
+  let transactionCount = 0;
+  let abortedPublicationCount = 0;
+  let committedPublicationCount = 0;
+  let publicationHeld = false;
+  let releasePublication!: () => void;
+  let announcePublication!: () => void;
+  const publicationStarted = new Promise<void>((resolve) => { announcePublication = resolve; });
+  const publicationGate = new Promise<void>((resolve) => { releasePublication = resolve; });
+  const refMock = jest.fn((_database: unknown, path: string) => path);
+  const getMock = jest.fn(async () => ({ val: () => firebaseValue ?? null }));
+  const transactionMock = jest.fn(async (_reference: unknown, update: (current: unknown) => unknown) => {
+    transactionCount += 1;
+    if (transactionCount === 2 && !publicationHeld) {
+      publicationHeld = true;
+      announcePublication();
+      await publicationGate;
+    }
+    const next = update(firebaseValue ?? null);
+    if (next === undefined) {
+      if (transactionCount > 1) abortedPublicationCount += 1;
+      return { committed: false, snapshot: { val: () => firebaseValue ?? null } };
+    }
+    firebaseValue = structuredClone(next as Record<string, unknown>);
+    if (Object.hasOwn(firebaseValue, "__worshipSyncPublishedSequence")) {
+      committedPublicationCount += 1;
+    }
+    return { committed: true, snapshot: { val: () => firebaseValue } };
+  });
+  const firebaseInfo = {
+    db: { name: `preference-replication-fence-firebase-${suffix}` },
+    isConnected: false,
+    churchId: `preference-replication-fence-church-${suffix}`,
+    writeCapabilities: { presentation: true },
+  };
+  const harness = loadPreferenceStore(local, remote, firebaseInfo, {
+    ref: refMock,
+    get: getMock,
+    runTransaction: transactionMock,
+  });
+  let replicationActivity: { release: () => void } | undefined;
+  const errors = jest.spyOn(console, "error").mockImplementation(() => {});
+
+  try {
+    harness.store.dispatch(harness.actions.setIsInitialized(true));
+    harness.store.dispatch(harness.actions.setMonitorTimerFontSize(90));
+    await waitFor(async () => {
+      await expect(local.get<any>(MONITOR_SETTINGS_POUCH_ID)).resolves.toMatchObject({
+        monitorSettings: { timerFontSize: 90 },
+      });
+    }, { timeout: 5_000 });
+    await local.replicate.to(remote);
+
+    firebaseInfo.isConnected = true;
+    harness.firebaseWriteSession.notifyFirebaseWriteSessionChanged();
+    await publicationStarted;
+
+    // Model a CouchDB pull that begins after freshness validation and brings
+    // a newer winning revision before Firebase's transaction callback resumes.
+    const activeReplication = harness.contentActivity.trackContentReplication(local.name);
+    replicationActivity = activeReplication;
+    harness.contentSession.invalidateLiveReplication();
+    const remoteMonitor = await remote.get<any>(MONITOR_SETTINGS_POUCH_ID);
+    await remote.put({
+      ...remoteMonitor,
+      monitorSettings: { ...remoteMonitor.monitorSettings, timerFontSize: 110 },
+    });
+    await remote.replicate.to(local);
+    harness.contentSession.markLiveReplicationComplete();
+    activeReplication.release();
+    replicationActivity = undefined;
+    releasePublication();
+
+    await waitFor(() => expect(firebaseValue).toMatchObject({
+      timerFontSize: 110,
+      __worshipSyncPublicationSequence: 1,
+      __worshipSyncPublishedSequence: 1,
+    }), { timeout: 5_000 });
+    await waitFor(() => expect(harness.store.getState().autosaveIndicator.debouncedSaveDepth[
+      "debounced/preference-publication"
+    ]).toBeUndefined(), { timeout: 5_000 });
+
+    expect(transactionCount).toBe(3);
+    expect(abortedPublicationCount).toBe(1);
+    expect(committedPublicationCount).toBe(1);
+    const localWinner = await local.get<any>(MONITOR_SETTINGS_POUCH_ID);
+    const remoteWinner = await remote.get<any>(MONITOR_SETTINGS_POUCH_ID);
+    expect(localWinner.monitorSettings.timerFontSize).toBe(110);
+    expect(localWinner._rev).toBe(remoteWinner._rev);
+    expect(localWinner._rev?.split("-")[0]).toBe("2");
+    expect((await local.info()).update_seq).toBe(2);
+    expect(harness.preferenceQueue.getPendingPreferenceMutations(
+      local,
+      harness.sessionToken,
+      firebaseInfo.churchId,
+    )).toEqual([]);
+    expect(errors).not.toHaveBeenCalled();
+  } finally {
+    releasePublication();
+    replicationActivity?.release();
+    errors.mockRestore();
+    harness.contentSession.release();
     await Promise.all([local.destroy(), remote.destroy()]);
   }
 });
