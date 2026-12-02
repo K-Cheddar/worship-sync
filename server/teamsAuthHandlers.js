@@ -21196,9 +21196,10 @@ export const createTeamsAuthHandlers = ({
         });
         const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
         let state = intent.replacementState || "preparation";
+        const storedExpiry = Date.parse(intent.expiresAt || "");
         if (["accepted", "declined", "expired", "canceled", "obsolete", "delivery_review_required"].includes(state)) {
           // Keep the durable outcome even when the assignment later moves on.
-        } else if (verified.expiresAt <= Date.now() || Date.parse(intent.expiresAt || "") <= Date.now() ||
+        } else if (verified.expiresAt <= Date.now() || !Number.isFinite(storedExpiry) || storedExpiry <= Date.now() ||
             Date.parse(occurrence?.startsAt || "") <= Date.now()) {
           state = "expired";
         } else {
@@ -21217,7 +21218,7 @@ export const createTeamsAuthHandlers = ({
           }
         }
         return res.json({ success: true, state, response: intent.replacementResponse || "",
-          expiresAt: intent.expiresAt || new Date(verified.expiresAt).toISOString(),
+          expiresAt: Number.isFinite(storedExpiry) ? intent.expiresAt : "",
           churchName: String(church?.name || "").trim(), teamName: String(team?.name || "").trim(),
           serviceName: String(occurrence?.name || "Service").trim(), startsAt: occurrence?.startsAt || "",
           positionName: String(position?.name || position?.label || "").trim(),
@@ -21285,7 +21286,8 @@ export const createTeamsAuthHandlers = ({
           const originalResponse = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
           const currentGeneration = replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId,
             cellKey: intent.cellKey, hashValue });
-          const tokenOrInvitationExpired = verified.expiresAt <= nowMs || Date.parse(intent.expiresAt || "") <= nowMs ||
+          const storedExpiry = Date.parse(intent.expiresAt || "");
+          const tokenOrInvitationExpired = verified.expiresAt <= nowMs || !Number.isFinite(storedExpiry) || storedExpiry <= nowMs ||
             Date.parse(occurrence?.startsAt || "") <= nowMs;
           const active = Boolean(schedule && schedule.churchId === churchId && !schedule.archivedAt && schedule.published !== false &&
             occurrence && replacementInvitationClaimMatchesIntent({ claim, intent, churchId, invitationId }) &&

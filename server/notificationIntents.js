@@ -605,6 +605,9 @@ export const createNotificationIntentHandlers = ({
         if (intent.intentType === "replacement_request") {
         if (intent.replacementResolvedAt) throw httpError(409, "This vacancy has already been resolved.");
         const invitationExpiry = Date.parse(intent.expiresAt || "");
+        if (intent.dispatchAuthorizationAt && !Number.isFinite(invitationExpiry)) {
+          throw httpError(409, "This invitation has no valid saved expiry. Prepare a new invitation.");
+        }
         if (Number.isFinite(invitationExpiry) && invitationExpiry <= Date.now()) {
           throw httpError(409, "This invitation has expired. Prepare a new invitation.");
         }
@@ -1684,6 +1687,27 @@ export const createNotificationIntentHandlers = ({
           (latestClaim.providerAcceptedAttemptId && latestClaim.providerAcceptedAttemptId !== attemptId)) {
         throw httpError(409, "This send claim changed or a prior attempt was accepted. Review delivery history.");
       }
+      intent = latestClaim;
+      let result;
+      // Recheck after the durable attempt checkpoint. This is the last external
+      // authorization/eligibility read before the transaction that opens the
+      // provider-call gate; that transaction independently fences the vacancy.
+      const dispatchCheck = await validateIntent(intent, {
+        responseUrlOverride: intent.approvalSnapshot?.responseUrl || "",
+      });
+      const dispatchBackgroundApproval = backgroundContext ? await readBackgroundApproval() : null;
+      const dispatchAccess = dispatchBackgroundApproval?.access || await authorizeIntent(req, churchId, intent);
+      const dispatchAuthorizationFingerprint = accessFingerprintFor(dispatchAccess);
+      dispatchCheck.availabilityAccessFingerprint = dispatchAuthorizationFingerprint;
+      if (!reviewStillMatches(intent, dispatchCheck, approvalVersion,
+          dispatchAuthorizationFingerprint, { allowExpired: Boolean(backgroundContext) })) {
+        throw httpError(409, "The recipient, phone number, consent, source, or message changed. Review and confirm the current preview again.");
+      }
+      if (dispatchAuthorizationFingerprint !== finalAuthorizationFingerprint) {
+        throw httpError(409, "Operator authorization changed. Review and confirm the current message again.");
+      }
+      phoneNumber = dispatchCheck.phoneNumber;
+      config = dispatchCheck.config;
       const provider = smsProviderFactory({ config, churchId });
       const callbackBase = validateTwilioStatusCallbackUrl();
       const callback = callbackBase ? new URL(callbackBase) : null;
@@ -1692,7 +1716,6 @@ export const createNotificationIntentHandlers = ({
         callback.searchParams.set("correlation", attempt.callbackToken);
       }
       const statusCallbackUrl = callback?.toString();
-      let result;
       const dispatchAuthorizedAt = new Date();
       let replacementDispatchPatch = {};
       if (intent.intentType === "replacement_request") {
@@ -1700,7 +1723,7 @@ export const createNotificationIntentHandlers = ({
         const expiresAtMs = Number.isFinite(storedExpiry)
           ? storedExpiry
           : replacementInvitationExpiry({
-              authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: finalCheck.occurrence?.startsAt,
+              authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: dispatchCheck.occurrence?.startsAt,
             });
         if (!expiresAtMs || expiresAtMs <= dispatchAuthorizedAt.getTime()) {
           throw httpError(409, "This invitation has expired or the service has started.");
@@ -1718,7 +1741,7 @@ export const createNotificationIntentHandlers = ({
       await markProviderCallStarted({ churchId, intentId, attemptId, approvalVersion, replacementDispatchPatch });
       providerCallStarted = true;
       try {
-        result = await provider.sendMessage({ to: finalCheck.phoneNumber, body: finalCheck.message, statusCallbackUrl });
+        result = await provider.sendMessage({ to: dispatchCheck.phoneNumber, body: dispatchCheck.message, statusCallbackUrl });
       } catch (error) {
         const definitive = error?.definitiveRejection === true;
         const outcome = definitive ? "failed" : "unknown";

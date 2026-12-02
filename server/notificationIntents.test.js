@@ -2015,6 +2015,106 @@ test("replacement SMS dispatch rechecks church-specific consent, phone, and mess
   }
 });
 
+test("replacement SMS dispatch rechecks eligibility and permission after the attempt checkpoint", async () => {
+  const mutations = [
+    ["church-specific consent removal", (h) => {
+      h.storeFor("smsConsents").delete(smsConsentIdForChurchPhone(h.churchId, h.phoneNumber));
+    }],
+    ["opt-out", (h) => {
+      h.storeFor("smsConsents").get(smsConsentIdForChurchPhone(h.churchId, h.phoneNumber)).status = "opted_out";
+    }],
+    ["phone change", (h) => {
+      h.storeFor("teamRosterMembers").set("member_b", {
+        ...h.storeFor("teamRosterMembers").get("member_b"), phoneNumber: "+14155550987",
+      });
+    }],
+    ["church SMS disablement", (h) => {
+      h.storeFor("churchMessagingConfigs").set(h.churchId, {
+        ...h.storeFor("churchMessagingConfigs").get(h.churchId), enabled: false,
+      });
+    }],
+    ["candidate unavailability", (h) => {
+      h.storeFor("teamRosterMembers").set("member_b", {
+        ...h.storeFor("teamRosterMembers").get("member_b"), serviceAvailability: { occ_1: "unavailable" },
+      });
+    }],
+  ];
+
+  for (const [label, mutate] of mutations) {
+    let h;
+    let changed = false;
+    h = createHarness({ beforeSetDoc: async (collection, _id, data) => {
+      if (!changed && collection === "smsDeliveryAttempts" && data.phoneNumberSnapshot) {
+        changed = true;
+        mutate(h);
+      }
+    } });
+    seedReplacementVacancy(h);
+    const prepared = h.makeResponse();
+    await h.handler.prepareReplacementInvitation({ params: { churchId: h.churchId }, body: {
+      scheduleId: h.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+    } }, prepared);
+    assert.equal(prepared.statusCode, 200, `${label}: ${prepared.payload?.errorMessage}`);
+    const result = await h.send(prepared.payload.intent.intentId);
+    assert.equal(changed, true, `${label} is changed after the first dispatch validation`);
+    assert.ok(result.statusCode >= 400, `${label} must fail the final dispatch authorization`);
+    assert.equal(h.providerCalls, 0, `${label} must not reach the provider`);
+  }
+
+  let authorized = true;
+  let revokeAtCheckpoint = false;
+  let changedPermission = false;
+  let permissionHarness;
+  permissionHarness = createHarness({
+    requireTeamsEdit: async () => {
+      if (!authorized) throw Object.assign(new Error("Teams edit access required."), { statusCode: 403 });
+      return { user: { uid: "admin_a" } };
+    },
+    beforeSetDoc: async (collection, _id, data) => {
+      if (!revokeAtCheckpoint && collection === "smsDeliveryAttempts" && data.phoneNumberSnapshot) {
+        revokeAtCheckpoint = true;
+        authorized = false;
+      }
+    },
+  });
+  seedReplacementVacancy(permissionHarness);
+  const permissionPrepared = permissionHarness.makeResponse();
+  await permissionHarness.handler.prepareReplacementInvitation({ params: { churchId: permissionHarness.churchId }, body: {
+    scheduleId: permissionHarness.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+  } }, permissionPrepared);
+  const permissionResult = await permissionHarness.send(permissionPrepared.payload.intent.intentId);
+  changedPermission = revokeAtCheckpoint;
+  assert.equal(changedPermission, true, "operator access is withdrawn after the earlier permission check");
+  assert.equal(permissionResult.statusCode, 403);
+  assert.equal(permissionHarness.providerCalls, 0, "revoked operator access must not reach the provider");
+
+  let releaseClaimAtAuthorization = false;
+  let claimHarness;
+  claimHarness = createHarness({
+    authorizeSchedule: async ({ churchId, schedule }) => {
+      if (releaseClaimAtAuthorization) {
+        releaseClaimAtAuthorization = false;
+        const intent = [...claimHarness.storeFor("notificationIntents").values()]
+          .find((row) => row.intentType === "replacement_request" && row.status === "sending");
+        const claim = claimHarness.storeFor("notificationBatches").get(intent.vacancyClaimId);
+        claimHarness.storeFor("notificationBatches").set(intent.vacancyClaimId, { ...claim, status: "released", releasedAt: new Date().toISOString() });
+      }
+      return { admin: { user: { uid: "admin_a" } }, scoped: false, schedule, churchId };
+    },
+    beforeSetDoc: async (collection, _id, data) => {
+      if (collection === "smsDeliveryAttempts" && data.phoneNumberSnapshot) releaseClaimAtAuthorization = true;
+    },
+  });
+  seedReplacementVacancy(claimHarness);
+  const claimPrepared = claimHarness.makeResponse();
+  await claimHarness.handler.prepareReplacementInvitation({ params: { churchId: claimHarness.churchId }, body: {
+    scheduleId: claimHarness.schedule.scheduleId, occurrenceId: "occ_1", cellKey: "position::0", memberId: "member_b", channel: "sms",
+  } }, claimPrepared);
+  const claimResult = await claimHarness.send(claimPrepared.payload.intent.intentId);
+  assert.ok(claimResult.statusCode >= 400, "the marker transaction rechecks the exact active claim after authorization");
+  assert.equal(claimHarness.providerCalls, 0, "a released vacancy claim must not reach the provider");
+});
+
 for (const firestore of [false, true]) {
   test(`late replacement SMS provider acceptance cannot reopen cancellation or expiry (${firestore ? "transaction fake" : "memory"})`, async () => {
     const run = async (terminal) => {

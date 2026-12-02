@@ -8841,9 +8841,13 @@ for (const purpose of ["general_intake", "team_availability"]) {
     await setDoc(COLLECTIONS.teamIntakeRecipients, recipientId, {
       recipientId, formId, churchId: context.churchId, memberId, recipientTokenHash: hashTeamIntakeRecipientToken(token, intakeRecipientTestSecret),
     });
-    const submit = async (body) => {
+    const submitResponse = async (body) => {
       const response = createRes();
       await authHandlers.submitTeamIntake({ params: {}, headers: {}, session: createSession(), query: { token, recipientOnly: "true" }, body }, response);
+      return response;
+    };
+    const submit = async (body) => {
+      const response = await submitResponse(body);
       assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
       return response.payload.submissionId;
     };
@@ -8866,7 +8870,11 @@ for (const purpose of ["general_intake", "team_availability"]) {
     assert.equal(member.notes, "Concurrent admin note");
     assert.equal(member.serviceAvailability[occurrenceId], "unavailable");
     await setDoc(COLLECTIONS.teamIntakeForms, formId, { enabledFields: ["availability", "notes"] }, { merge: true });
-    assert.equal(await submit({ occurrenceAvailability: { [occurrenceId]: "available", injected: "available" } }), submissionId);
+    const injectedDate = await submitResponse({
+      occurrenceAvailability: { [occurrenceId]: "available", injected: "available" },
+    });
+    assert.equal(injectedDate.statusCode, 409, JSON.stringify(injectedDate.payload));
+    assert.equal(await submit({ occurrenceAvailability: { [occurrenceId]: "available" } }), submissionId);
     member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
     assert.deepEqual(member.serviceAvailability, { [occurrenceId]: "available", outside: "unavailable" });
     assert.equal(await submit({ notes: "Other field only" }), submissionId);
@@ -14225,6 +14233,12 @@ const calendarDaysFromToday = (days) => {
   return date.toISOString().slice(0, 10);
 };
 
+const nextCalendarDateForWeekday = (weekday, minimumDaysAhead = 1) => {
+  const date = new Date(`${calendarDaysFromToday(minimumDaysAhead)}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + ((weekday - date.getUTCDay() + 7) % 7));
+  return date.toISOString().slice(0, 10);
+};
+
 const seedAssignedSchedule = async (
   context,
   suffix,
@@ -15543,8 +15557,13 @@ test("Phase 7A.1 replacement email retries keep the authorized payload and stop 
   const firstProviderToken = extractToken(sent[0]);
   assert.ok(firstIntent.messageFingerprint);
 
+  const retryAvailableAt = new Date(Date.now() - 1_000).toISOString();
   await setDoc(COLLECTIONS.notificationIntents, firstIntent.intentId,
-    { nextAttemptAt: new Date(Date.now() - 1_000).toISOString() }, { merge: true });
+    { nextAttemptAt: retryAvailableAt }, { merge: true });
+  for (const coverage of firstIntent.assignmentCoverage || []) {
+    await setDoc(COLLECTIONS.notificationDeliveries, coverage.id,
+      { nextAttemptAt: retryAvailableAt }, { merge: true });
+  }
   const retryPreview = await preview(firstIntent.intentId);
   assert.equal(retryPreview.statusCode, 200, JSON.stringify(retryPreview.payload));
   assert.equal(retryPreview.payload.preview.expiresAt, savedExpiry);
@@ -15570,6 +15589,14 @@ test("Phase 7A.1 replacement email retries keep the authorized payload and stop 
   assert.equal(secondFailure.payload.deliveryStatus, "retryable_failure");
   assert.equal(sent.length, 3);
 
+  const secondIntent = await getDoc(COLLECTIONS.notificationIntents, second.payload.intent.intentId);
+  const secondRetryAvailableAt = new Date(Date.now() - 1_000).toISOString();
+  await setDoc(COLLECTIONS.notificationIntents, secondIntent.intentId,
+    { nextAttemptAt: secondRetryAvailableAt }, { merge: true });
+  for (const coverage of secondIntent.assignmentCoverage || []) {
+    await setDoc(COLLECTIONS.notificationDeliveries, coverage.id,
+      { nextAttemptAt: secondRetryAvailableAt }, { merge: true });
+  }
   await setDoc(COLLECTIONS.teamRosterMembers, candidateId, { firstName: "Changed" }, { merge: true });
   const changedPreview = await preview(second.payload.intent.intentId);
   assert.equal(changedPreview.statusCode, 200, JSON.stringify(changedPreview.payload));
@@ -15721,6 +15748,114 @@ test("Phase 7A.1 SMS replacement invitations use the shared accountless response
   assert.equal(repeated.statusCode, 200);
   assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).updatedAt, acceptedUpdatedAt,
     "repeated acceptance is idempotent");
+});
+
+test("public replacement responses require the stored invitation expiry even when the signed token remains valid", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for authoritative invitation-expiry checks."); return; }
+  const { initializeApp, deleteApp } = await import("firebase-admin/app");
+  const { FieldValue, getFirestore } = await import("firebase-admin/firestore");
+  const projectId = `demo-phase7a1-expiry-${Date.now().toString(36)}`;
+  const app = initializeApp({ projectId }, projectId);
+  const db = getFirestore(app);
+  setServerFirestoreForTests(db);
+  let smsSequence = 0;
+  const fake = createFakeSmsProvider({ sendMessage: async () => ({
+    providerMessageId: `SM_phase7a1_expiry_${++smsSequence}`, status: "accepted",
+  }) });
+  setSmsProviderForServerTests(fake);
+  t.after(async () => {
+    setSmsProviderForServerTests(null);
+    setServerFirestoreForTests(null);
+    for (const collection of await db.listCollections()) await db.recursiveDelete(collection);
+    await db.terminate();
+    await deleteApp(app);
+  });
+
+  const leader = await createAdminContext("phase7a1_expiry");
+  const assigned = await seedPublishedAssignedSchedule(leader, "phase7a1_expiry", { link: false });
+  await seedActiveChurchServiceForSchedule(leader, assigned);
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    responses: { [assigned.occurrenceId]: { [assigned.cellKey]: {
+      memberId: assigned.memberId, response: "declined", respondedAt: new Date(Date.now() - 60_000).toISOString(),
+    } } },
+  }, { merge: true });
+  const candidateResult = await callHandler(authHandlers.createTeamRosterMember, { context: leader,
+    body: { firstName: "Expiry", lastName: "Volunteer", positionIds: [assigned.media.positionIds.Camera], blockoutDates: [] } });
+  assert.equal(candidateResult.statusCode, 200, JSON.stringify(candidateResult.payload));
+  const candidateId = candidateResult.payload.member.memberId;
+  const phoneNumber = "+19545551732";
+  await setDoc(COLLECTIONS.teamRosterMembers, candidateId, { phoneNumber }, { merge: true });
+  await seedSmsConsentForServerTests({ churchId: leader.churchId, phoneNumber, status: "opted_in" });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, leader.churchId, {
+    churchId: leader.churchId, provider: "twilio", providerAccountId: "AC_test",
+    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
+  });
+
+  const prepareAndSend = async () => {
+    const prepared = await callHandler(authHandlers.prepareReplacementInvitation, { context: leader,
+      body: { scheduleId: assigned.scheduleId, occurrenceId: assigned.occurrenceId,
+        cellKey: assigned.cellKey, memberId: candidateId, channel: "sms" } });
+    assert.equal(prepared.statusCode, 200, JSON.stringify(prepared.payload));
+    const preview = await callHandler(authHandlers.getIntentPreview, { context: leader,
+      params: { intentId: prepared.payload.intent.intentId } });
+    assert.equal(preview.statusCode, 200, JSON.stringify(preview.payload));
+    const message = preview.payload.preview.message;
+    const href = message.match(/https:\/\/[^\s]+\/schedule-response\/[^\s]+/)?.[0]?.replace(/[.,]$/, "");
+    assert.ok(href, "the reviewed SMS has a signed public response token");
+    const token = decodeURIComponent(new URL(href).pathname.split("/schedule-response/")[1]);
+    const sent = await callHandler(authHandlers.sendIntent, { context: leader,
+      params: { intentId: prepared.payload.intent.intentId },
+      body: { confirmed: true, approvalVersion: preview.payload.preview.approvalVersion } });
+    assert.equal(sent.statusCode, 200, JSON.stringify(sent.payload));
+    const intent = await getDoc(COLLECTIONS.notificationIntents, prepared.payload.intent.intentId);
+    const parts = token.split(".");
+    return { intent, token, tokenExpiresAt: Number(parts[5]) };
+  };
+  const publicCall = async (handler, token) => {
+    const req = createReq({ query: { token }, body: { token, response: "accepted" } });
+    const res = createRes();
+    await handler(req, res);
+    return res;
+  };
+
+  const validToken = await prepareAndSend();
+  assert.ok(validToken.tokenExpiresAt > Date.now(), "the token is still valid through the service start");
+  assert.ok(validToken.tokenExpiresAt > Date.parse(validToken.intent.expiresAt),
+    "the signed token lasts longer than the authoritative 48-hour invitation deadline");
+  await setDoc(COLLECTIONS.notificationIntents, validToken.intent.intentId,
+    { expiresAt: new Date(Date.now() - 1_000).toISOString() }, { merge: true });
+  const expiredGet = await publicCall(authHandlers.getReplacementInvitationResponseContext, validToken.token);
+  assert.equal(expiredGet.statusCode, 200, JSON.stringify(expiredGet.payload));
+  assert.equal(expiredGet.payload.state, "expired");
+  const expiredPost = await publicCall(authHandlers.respondToReplacementInvitationByToken, validToken.token);
+  assert.equal(expiredPost.statusCode, 200, JSON.stringify(expiredPost.payload));
+  assert.equal(expiredPost.payload.state, "expired", "a validly signed token cannot bypass the stored deadline");
+
+  const invalidMetadata = await prepareAndSend();
+  await setDoc(COLLECTIONS.notificationIntents, invalidMetadata.intent.intentId,
+    { expiresAt: "not-an-expiry" }, { merge: true });
+  const invalidGet = await publicCall(authHandlers.getReplacementInvitationResponseContext, invalidMetadata.token);
+  assert.equal(invalidGet.statusCode, 200, JSON.stringify(invalidGet.payload));
+  assert.equal(invalidGet.payload.state, "expired");
+  assert.equal(invalidGet.payload.expiresAt, "");
+  const invalidPost = await publicCall(authHandlers.respondToReplacementInvitationByToken, invalidMetadata.token);
+  assert.equal(invalidPost.statusCode, 200, JSON.stringify(invalidPost.payload));
+  assert.equal(invalidPost.payload.state, "expired");
+
+  const missingMetadata = await prepareAndSend();
+  await db.collection(COLLECTIONS.notificationIntents).doc(missingMetadata.intent.intentId)
+    .update({ expiresAt: FieldValue.delete() });
+  const missingGet = await publicCall(authHandlers.getReplacementInvitationResponseContext, missingMetadata.token);
+  assert.equal(missingGet.statusCode, 200, JSON.stringify(missingGet.payload));
+  assert.equal(missingGet.payload.state, "expired");
+  assert.equal(missingGet.payload.expiresAt, "");
+  const missingPost = await publicCall(authHandlers.respondToReplacementInvitationByToken, missingMetadata.token);
+  assert.equal(missingPost.statusCode, 200, JSON.stringify(missingPost.payload));
+  assert.equal(missingPost.payload.state, "expired");
+  assert.equal((await getDoc(COLLECTIONS.notificationIntents, missingMetadata.intent.intentId)).replacementState, "expired");
+  assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).assignments[assigned.occurrenceId][assigned.cellKey].primaryMemberId,
+    assigned.memberId, "none of the expired responses assign the candidate");
 });
 
 test("Phase 6B concurrent replacement acceptance cannot assign one volunteer to conflicting services", async (t) => {
@@ -26526,14 +26661,16 @@ test("my availability uses current recipient scope without disclosing tokens or 
   const context = await createAdminContext("volunteer_availability");
   await setDoc(COLLECTIONS.churches, context.churchId, { serviceTimeZone: "America/New_York" }, { merge: true });
   const assigned = await seedAssignedSchedule(context, "volunteer_availability");
+  const availabilityDate = assigned.serviceDate;
+  const availabilityStartsAt = `${availabilityDate}T14:00:00.000Z`;
   const formId = "volunteer_availability_form";
   const recipientId = "volunteer_availability_recipient";
   await setDoc(COLLECTIONS.teams, assigned.media.teamId, { memberIds: [assigned.memberId] }, { merge: true });
   await setDoc(COLLECTIONS.teamIntakeForms, formId, {
-    formId, churchId: context.churchId, name: "November availability", purpose: "team_availability",
+    formId, churchId: context.churchId, name: "Current availability", purpose: "team_availability",
     teamIds: [assigned.media.teamId], active: true, enabledFields: ["availability"],
-    startDate: "2099-11-01", endDate: "2099-11-30", responseDeadline: "2099-11-01",
-    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: "2099-11-08T14:00:00.000Z" }],
+    startDate: availabilityDate, endDate: availabilityDate, responseDeadline: availabilityDate,
+    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: availabilityStartsAt }],
   });
   await setDoc(COLLECTIONS.teamIntakeRecipients, recipientId, {
     recipientId, formId, memberId: assigned.memberId, churchId: context.churchId,
@@ -26652,14 +26789,18 @@ test("my availability uses current recipient scope without disclosing tokens or 
   assert.equal(malformedPreferencesRead.payload.schedulingPreferences, null,
     "an invalid saved recurring restriction must not be presented as an unrestricted default");
   assert.doesNotMatch(JSON.stringify(read.payload), /private-hash|private-ciphertext|someone-else/);
+  const forgedDate = await callHandler(authHandlers.submitMyVolunteerAvailability, {
+    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable", forbidden: "available" } },
+  });
+  assert.equal(forgedDate.statusCode, 409, JSON.stringify(forgedDate.payload));
   const saved = await callHandler(authHandlers.submitMyVolunteerAvailability, {
-    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable", forbidden: "available" },
+    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable" },
       positionIds: ["forged"], notes: "must not persist", memberId: "someone-else" },
   });
   assert.equal(saved.statusCode, 200, JSON.stringify(saved.payload));
   assert.equal(saved.payload.requestSummary.recipientId, recipientId);
   assert.equal(saved.payload.requestSummary.formId, formId);
-  assert.equal(saved.payload.requestSummary.name, "November availability");
+  assert.equal(saved.payload.requestSummary.name, "Current availability");
   assert.equal(saved.payload.requestSummary.editable, true);
   assert.equal(saved.payload.requestSummary.submissionId, saved.payload.submissionId);
   assert.equal(saved.payload.requestSummary.respondedAt, saved.payload.submittedAt);
@@ -26670,7 +26811,7 @@ test("my availability uses current recipient scope without disclosing tokens or 
   assert.deepEqual(member.positionIds, [assigned.media.positionIds.Camera]);
   assert.equal(member.serviceAvailabilityRevisions[assigned.occurrenceId], 1);
   const retry = await callHandler(authHandlers.submitMyVolunteerAvailability, {
-    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable", forbidden: "available" } },
+    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable" } },
   });
   assert.equal(retry.statusCode, 200, JSON.stringify(retry.payload));
   assert.equal(retry.payload.submissionId, saved.payload.submissionId);
@@ -26686,7 +26827,8 @@ test("my availability uses current recipient scope without disclosing tokens or 
   assert.equal((await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId))
     .serviceAvailability[assigned.occurrenceId], "available");
   const stale = await callHandler(authHandlers.submitMyVolunteerAvailability, {
-    context, body: { recipientId, occurrenceAvailability: {}, availabilityRevision: { [assigned.occurrenceId]: 0 } },
+    context, body: { recipientId, occurrenceAvailability: { [assigned.occurrenceId]: "unavailable" },
+      availabilityRevision: { [assigned.occurrenceId]: 0 } },
   });
   assert.equal(stale.statusCode, 409, JSON.stringify(stale.payload));
   assert.equal((await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId))
@@ -26748,7 +26890,9 @@ test("issued availability forms project proven grouped occurrences and write thr
   const groupId = "1jrege3bu2c6hs0lrc7c";
   const serviceId = "1j8r6dqu4anb91e4jac8";
   const secondServiceId = "grouped-second-service";
-  const date = "2026-11-07";
+  const date = nextCalendarDateForWeekday(6, 7);
+  const serviceStartsAt = oneTimeServiceInstant(`${date}T09:00`, timeZone)?.toISOString();
+  const independentStartsAt = oneTimeServiceInstant(`${date}T12:00`, timeZone)?.toISOString();
   const groupOccurrenceId = `group:${groupId}@${date}`;
   const standaloneOccurrenceId = `${serviceId}@${date}`;
   const independentOccurrenceId = `independent-same-day@${date}`;
@@ -26769,7 +26913,7 @@ test("issued availability forms project proven grouped occurrences and write thr
     serviceIds: [serviceId, secondServiceId],
     groupId,
     name: "Sabbath Service & 2nd service",
-    startsAt: "2026-11-07T14:00:00.000Z",
+    startsAt: serviceStartsAt,
     serviceDate: date,
   };
   await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
@@ -26784,12 +26928,12 @@ test("issued availability forms project proven grouped occurrences and write thr
   const occurrences = [
     { occurrenceId: groupOccurrenceId, serviceId, name: "Sabbath Service & 2nd service", startsAt: groupSnapshot.startsAt, serviceDate: date },
     { occurrenceId: standaloneOccurrenceId, serviceId, name: "Sabbath Service", startsAt: groupSnapshot.startsAt, serviceDate: date },
-    { occurrenceId: independentOccurrenceId, serviceId: "independent-same-day", name: "Independent service", startsAt: "2026-11-07T17:00:00.000Z", serviceDate: date },
+    { occurrenceId: independentOccurrenceId, serviceId: "independent-same-day", name: "Independent service", startsAt: independentStartsAt, serviceDate: date },
   ];
   await setDoc(COLLECTIONS.teamIntakeForms, formId, {
-    formId, churchId: context.churchId, name: "November availability", purpose: "team_availability",
+    formId, churchId: context.churchId, name: "Saturday availability", purpose: "team_availability",
     teamIds: [assigned.media.teamId], active: true, enabledFields: ["availability"],
-    startDate: "2026-11-01", endDate: "2026-11-30", responseDeadline: "2099-11-30",
+    startDate: date, endDate: date, responseDeadline: date,
     availabilityOccurrences: occurrences,
   });
   await setDoc(COLLECTIONS.teamIntakeRecipients, recipientId, {
@@ -26853,7 +26997,11 @@ test("issued availability forms project proven grouped occurrences and write thr
     context,
     body: {
       recipientId,
-      occurrenceAvailability: {},
+      occurrenceAvailability: {
+        [groupOccurrenceId]: "unavailable",
+        [standaloneOccurrenceId]: "unavailable",
+        [independentOccurrenceId]: "available",
+      },
       availabilityRevision: initial.payload.requests[0].availabilityRevision,
     },
   });
@@ -26868,14 +27016,16 @@ test("availability revisions survive unrelated member edits and fence concurrent
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("volunteer_availability_revision_writers");
   const assigned = await seedAssignedSchedule(context, "volunteer_availability_revision_writers");
+  const availabilityDate = assigned.serviceDate;
+  const availabilityStartsAt = `${availabilityDate}T14:00:00.000Z`;
   const formId = "availability_revision_writer_form";
   const recipientId = "availability_revision_writer_recipient";
   await setDoc(COLLECTIONS.teams, assigned.media.teamId, { memberIds: [assigned.memberId] }, { merge: true });
   await setDoc(COLLECTIONS.teamIntakeForms, formId, {
     formId, churchId: context.churchId, name: "Revision request", purpose: "team_availability",
     teamIds: [assigned.media.teamId], active: true, enabledFields: ["availability"],
-    startDate: "2099-11-01", endDate: "2099-11-30", responseDeadline: "2099-11-30",
-    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: "2099-11-08T14:00:00.000Z" }],
+    startDate: availabilityDate, endDate: availabilityDate, responseDeadline: availabilityDate,
+    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: availabilityStartsAt }],
   });
   await setDoc(COLLECTIONS.teamIntakeRecipients, recipientId, {
     recipientId, formId, memberId: assigned.memberId, churchId: context.churchId, revokedAt: null,
@@ -26945,6 +27095,8 @@ test("omitting the availability map through the volunteer API leaves existing an
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("volunteer_availability_omitted_map");
   const assigned = await seedAssignedSchedule(context, "volunteer_availability_omitted_map");
+  const availabilityDate = assigned.serviceDate;
+  const availabilityStartsAt = `${availabilityDate}T14:00:00.000Z`;
   const formId = "availability_omitted_map_form";
   const recipientId = "availability_omitted_map_recipient";
   await setDoc(COLLECTIONS.teams, assigned.media.teamId, { memberIds: [assigned.memberId] }, { merge: true });
@@ -26955,8 +27107,8 @@ test("omitting the availability map through the volunteer API leaves existing an
   await setDoc(COLLECTIONS.teamIntakeForms, formId, {
     formId, churchId: context.churchId, name: "Revision request", purpose: "team_availability",
     teamIds: [assigned.media.teamId], active: true, enabledFields: ["availability"],
-    startDate: "2099-11-01", endDate: "2099-11-30", responseDeadline: "2099-11-30",
-    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: "2099-11-08T14:00:00.000Z" }],
+    startDate: availabilityDate, endDate: availabilityDate, responseDeadline: availabilityDate,
+    availabilityOccurrences: [{ occurrenceId: assigned.occurrenceId, name: "Sunday", startsAt: availabilityStartsAt }],
   });
   await setDoc(COLLECTIONS.teamIntakeRecipients, recipientId, {
     recipientId, formId, memberId: assigned.memberId, churchId: context.churchId, revokedAt: null,

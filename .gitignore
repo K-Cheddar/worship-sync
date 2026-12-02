@@ -54,6 +54,9 @@ client/dist-electron/
 # Local HTML from `npm run email:preview`
 email-templates/.preview/
 
+# Isolated Firebase CLI authentication/config state for local emulator tests
+.firebase-cli-appdata/
+
 # Generated Song v2 migration reports
 /song-schema-v2-*-dry-run.json
 /song-schema-v2-migration-report*.json

@@ -2,10 +2,15 @@ import crypto from "node:crypto";
 
 const PURPOSE = "replacement-invitation-v1";
 const FIELDS = ["invitationId", "churchId", "memberId"];
-export const replacementInvitationTokenSecret =
-  process.env.AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET ||
-  process.env.AUTH_SESSION_SECRET ||
-  "dev-auth-secret";
+const configuredSecret = String(
+  process.env.AUTH_REPLACEMENT_INVITATION_TOKEN_SECRET || process.env.AUTH_SESSION_SECRET || "",
+).trim();
+const productionSecret = process.env.NODE_ENV === "production" && configuredSecret !== "dev-auth-secret"
+  ? configuredSecret
+  : "";
+export const replacementInvitationTokenSecret = process.env.NODE_ENV === "production"
+  ? productionSecret
+  : configuredSecret || "dev-auth-secret";
 const encode = (value) => Buffer.from(String(value ?? "")).toString("base64url");
 const decode = (value) => Buffer.from(value, "base64url").toString();
 const canonical = (payload, expiresAtMs) =>
@@ -14,7 +19,7 @@ const sign = (secret, body) => crypto.createHmac("sha256", secret).update(body).
 
 /** A link credential that can only address one replacement invitation and candidate. */
 export const createReplacementInvitationToken = (secret, payload, expiresAtMs) => {
-  if (FIELDS.some((field) => !String(payload?.[field] || "").trim()) || !Number.isFinite(expiresAtMs)) {
+  if (!String(secret || "").trim() || FIELDS.some((field) => !String(payload?.[field] || "").trim()) || !Number.isFinite(expiresAtMs)) {
     throw new TypeError("A replacement invitation token needs an invitation, church, member, and expiry.");
   }
   const body = canonical(payload, expiresAtMs);
@@ -31,6 +36,7 @@ export const createReplacementInvitationResponseUrl = ({
 };
 
 export const readReplacementInvitationToken = (secret, token, nowMs = Date.now()) => {
+  if (!String(secret || "").trim()) return { valid: false, reason: "unconfigured" };
   const parts = String(token || "").split(".");
   if (parts.length !== FIELDS.length + 4 || parts[0] !== "ri" || parts[1] !== PURPOSE) {
     return { valid: false, reason: "malformed" };
