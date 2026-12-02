@@ -804,7 +804,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           !contentSession ||
           !sessionToken
         )
-          return false;
+          return "deferred" as const;
         const isCurrentPublication = () =>
           active &&
           attemptVersion === publicationVersion &&
@@ -822,24 +822,28 @@ const ControllerInfoProvider = ({ children }: any) => {
             outlineId &&
           isContentReplicationIdle(db.name) &&
           remoteDbRef.current === remote;
-        if (!isCurrentPublication()) return false;
+        if (!isCurrentPublication()) return "deferred" as const;
         const published = JSON.parse(JSON.stringify(visible));
         const fence = getLiveContentReplicationFence(db.name, sessionToken);
-        if (!fence) return false;
+        if (!fence) return "deferred" as const;
         const isCurrentTransaction = () =>
           isCurrentPublication() &&
           isLiveContentReplicationFenceCurrent(db.name, fence);
-        if (!isCurrentTransaction()) return false;
-        return publishCreditsListIfNeeded(
-          firebase,
-          churchId,
-          published,
-          isCurrentTransaction,
-          () => isCreditsPublicationFresh(db, remote, outlineId, visible),
-        ).catch((error) => {
+        if (!isCurrentTransaction()) return "deferred" as const;
+        try {
+          const accepted = await publishCreditsListIfNeeded(
+            firebase,
+            churchId,
+            published,
+            isCurrentTransaction,
+            () => isCreditsPublicationFresh(db, remote, outlineId, visible),
+          );
+          if (accepted) return true;
+          return isCurrentPublication() ? "retry" as const : "deferred" as const;
+        } catch (error) {
           console.error("Could not publish saved credits", error);
-          return false;
-        });
+          return isCurrentPublication() ? "retry" as const : "deferred" as const;
+        }
       },
     );
     const stopItemCache = startItemCacheSync(db, dispatch, {

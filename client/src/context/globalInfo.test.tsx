@@ -3095,14 +3095,14 @@ describe("GlobalInfoProvider auth regression coverage", () => {
     expect(attemptId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
-    expect(localStorage.getItem("worshipsync:church-creation-attempt-id")).toBe(attemptId);
+    expect(localStorage.getItem("worshipsync:church-creation-attempts")).toContain(attemptId);
 
     fireEvent.click(createButton);
     await waitFor(() => expect(authApi.createChurchAccount).toHaveBeenCalledTimes(2));
 
     const secondRequest = (authApi.createChurchAccount as jest.Mock).mock.calls[1][0];
     expect(secondRequest.provisioningAttemptId).toBe(attemptId);
-    expect(localStorage.getItem("worshipsync:church-creation-attempt-id")).toBeNull();
+    expect(localStorage.getItem("worshipsync:church-creation-attempts")).not.toContain(attemptId);
   });
 
   it("blocks popup provider auth in packaged Electron renderer", async () => {

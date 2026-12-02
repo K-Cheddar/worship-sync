@@ -160,6 +160,23 @@ it("retains a rejected publication until a later authoritative refresh accepts i
   ]);
 });
 
+it("retries transient publication failures a bounded number of times and resumes after a new refresh", async () => {
+  const db = database();
+  await seed(db);
+  const publish = jest.fn().mockReturnValue("retry");
+  const work = controller(db, outline, publish);
+
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(4), { timeout: 18000 });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  expect(publish).toHaveBeenCalledTimes(4);
+
+  publish.mockReturnValueOnce(true);
+  work.projection.republishActive();
+  await waitFor(() => expect(publish).toHaveBeenCalledTimes(5));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  expect(publish).toHaveBeenCalledTimes(5);
+});
+
 it("ignores passive navigation, unrelated content, duplicate notifications, hidden edits and inactive credits", async () => {
   const db = database();
   await seed(db);

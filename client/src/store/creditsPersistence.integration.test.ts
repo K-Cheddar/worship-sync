@@ -110,7 +110,7 @@ it("keeps a failed order intent and rebases its retry on current membership", as
   expect(store.getState().undoable.present.credits.orderSaveFailed).toBe(false);
 });
 
-it("folds a newer order reversal into a failed intent without reviving peer-removed rows", async () => {
+it("folds a newer reversal of an uncommitted move without reviving removed rows or moving peer content", async () => {
   let saved = { _id: getCreditsDocId("a"), _rev: "1-original", creditIds: ["one", "two"] };
   mockDb.get.mockImplementation(async () => ({ ...saved }));
   mockDb.put.mockRejectedValueOnce(new Error("Local storage interrupted"));
@@ -118,7 +118,7 @@ it("folds a newer order reversal into a failed intent without reviving peer-remo
   await jest.advanceTimersByTimeAsync(100);
   expect(store.getState().undoable.present.credits.orderSaveFailed).toBe(true);
 
-  saved = { ...saved, _rev: "2-peer", creditIds: ["one", "two", "peer"] };
+  saved = { ...saved, _rev: "2-peer", creditIds: ["one", "peer"] };
   mockDb.put.mockImplementation(async doc => {
     saved = { ...doc, _rev: "3-recovered" };
     return { rev: saved._rev };
@@ -126,8 +126,13 @@ it("folds a newer order reversal into a failed intent without reviving peer-remo
   store.dispatch(updateList([row("one"), row("two")]));
   await jest.advanceTimersByTimeAsync(100);
 
-  expect(saved.creditIds).toEqual(["one", "two", "peer"]);
+  expect(saved.creditIds).toEqual(["one", "peer"]);
+  expect(mockDb.put).toHaveBeenCalledTimes(1);
   expect(store.getState().undoable.present.credits.orderSaveFailed).toBe(false);
+  store.dispatch(updateList([row("one"), row("two"), row("local-addition")]));
+  await jest.advanceTimersByTimeAsync(100);
+  expect(saved.creditIds).toEqual(["one", "local-addition", "peer"]);
+  expect(saved.creditIds).not.toContain("two");
   const writes = mockDb.put.mock.calls.length;
   store.dispatch(retryCreditOrderSave());
   await jest.advanceTimersByTimeAsync(100);
@@ -154,6 +159,35 @@ it("retains a failed undo row write and retries the intended field", async () =>
 
   expect(saved.text).toBe("");
   expect(store.getState().undoable.present.credits.undoRedoSaveStatus).toBeUndefined();
+});
+
+it("registers every multi-field undo before waiting and skips fields superseded by a newer edit", async () => {
+  let saved = {
+    _id: "credits-outline-a-credit-one", _rev: "2-local", ...row("one"),
+    heading: "Authored heading", text: "Authored text",
+  };
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  mockDb.get.mockImplementation(async () => ({ ...saved }));
+  mockDb.put.mockImplementationOnce(async doc => {
+    await blocked;
+    saved = { ...doc, _rev: "3-undone-heading" };
+    return { rev: saved._rev };
+  });
+  store.dispatch({ type: "CREDITS_EDITOR_PAGE_READY" });
+  await jest.advanceTimersByTimeAsync(100);
+  store.dispatch(updateCredit({ id: "one", heading: "Authored heading", text: "Authored text" }));
+  store.dispatch({ type: "@@redux-undo/UNDO" });
+  await jest.advanceTimersByTimeAsync(100);
+  expect(mockDb.put).toHaveBeenCalledTimes(1);
+
+  store.dispatch(updateCredit({ id: "one", text: "Newer text" }));
+  release();
+  await jest.advanceTimersByTimeAsync(100);
+
+  expect(mockDb.put).toHaveBeenCalledTimes(1);
+  expect(saved.heading).toBe("one");
+  expect(saved.text).toBe("Authored text");
 });
 
 it("marks a same-field undo collision and retries the user's undo while preserving a peer's heading", async () => {
@@ -226,6 +260,26 @@ it("recovers failed and conflicting setting undo transactions", async () => {
   store.dispatch(retryUndoRedoSave());
   await jest.advanceTimersByTimeAsync(100);
 
+  expect(remote).toBe("");
+  expect(store.getState().undoable.present.credits.undoRedoSaveStatus).toBeUndefined();
+});
+
+it("retries an initial null settings read against the server value and refreshes status on the current outline", async () => {
+  mockFirebase.db = {};
+  mockFirebase.writeCapabilities = { presentation: true };
+  let remote = "Authored scene";
+  mockRunTransaction.mockImplementation(async (_path: string, updateValue: (value: unknown) => unknown) => {
+    const speculative = updateValue(null);
+    expect(speculative).toBe("Authored scene");
+    const authoritative = updateValue(remote);
+    if (authoritative !== undefined) remote = authoritative as string;
+    return { committed: authoritative !== undefined, snapshot: { val: () => remote } };
+  });
+  store.dispatch({ type: "CREDITS_EDITOR_PAGE_READY" });
+  await jest.advanceTimersByTimeAsync(100);
+  store.dispatch(setTransitionScene("Authored scene"));
+  store.dispatch({ type: "@@redux-undo/UNDO" });
+  await jest.advanceTimersByTimeAsync(100);
   expect(remote).toBe("");
   expect(store.getState().undoable.present.credits.undoRedoSaveStatus).toBeUndefined();
 });

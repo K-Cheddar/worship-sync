@@ -920,14 +920,15 @@ const ScheduleAssignmentPicker = memo(({
         )}
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
-        {menuView !== "occupiedActions" && menuView !== "createMember" ? <div className="border-b border-gray-800 p-2">
+        {(menuView !== "occupiedActions" && menuView !== "createMember") || onClose ? <div className="border-b border-gray-800 p-2">
           <div className="flex min-w-0 items-center gap-1">
-            <div className="relative flex min-w-0 flex-1 items-stretch">
+            {menuView !== "occupiedActions" && menuView !== "createMember" ? <div className="relative flex min-w-0 flex-1 items-stretch">
               <SearchInput
                 inputRef={inputRef}
                 label={label}
                 hideLabel
                 role="combobox"
+                aria-label={label}
                 aria-autocomplete="list"
                 aria-controls={listboxId}
                 aria-expanded={pickerOpen}
@@ -948,7 +949,7 @@ const ScheduleAssignmentPicker = memo(({
               <div className="pointer-events-none absolute inset-y-0 left-2 flex items-center">
                 <Search className="h-4 w-4 text-neutral-400" aria-hidden />
               </div>
-            </div>
+            </div> : <span className="min-w-0 flex-1" />}
             {onClose ? (
               <Button
                 type="button"

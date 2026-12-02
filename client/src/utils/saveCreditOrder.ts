@@ -9,6 +9,7 @@ export type CreditOrderMutation = {
   before: string[];
   intended: string[];
   baselineWasStarter?: boolean;
+  writeOutcome?: { value?: "not_committed" | "uncertain" };
 };
 
 /** Serialize local edit intentions, then rebase each on the winning revision at write time. */
@@ -38,6 +39,18 @@ export function saveCreditOrderMutations(
 ): Promise<DBCredits | undefined> {
   const id = getCreditsDocId(outlineId);
   const save = async () => {
+    const replay: CreditOrderMutation[] = [];
+    for (const mutation of mutations) {
+      const previous = replay[replay.length - 1];
+      if (previous?.writeOutcome?.value === "not_committed" &&
+          isEqual(previous.before, mutation.intended) &&
+          isEqual(previous.intended, mutation.before)) {
+        replay.pop();
+      } else {
+        replay.push(mutation);
+      }
+    }
+    if (!replay.length) return;
     for (let attempt = 0; ; attempt++) {
       if (!canCommit()) return;
       let existing: DBCredits | undefined;
@@ -47,7 +60,7 @@ export function saveCreditOrderMutations(
         if ((error as { status?: number }).status !== 404) throw error;
       }
       let creditIds = existing?.creditIds ?? [];
-      for (const mutation of mutations) {
+      for (const mutation of replay) {
         const { before, intended, baselineWasStarter = false } = mutation;
         if (isEqual(creditIds, intended)) continue;
         const retained = creditIds.filter(key => !before.includes(key) || intended.includes(key));
@@ -65,7 +78,21 @@ export function saveCreditOrderMutations(
         const { rev } = await db.put(doc);
         return { ...doc, _rev: rev };
       } catch (error) {
-        if (!isPouchConflict(error) || attempt >= 2) throw error;
+        if (isPouchConflict(error) && attempt < 2) continue;
+        let outcome: "not_committed" | "uncertain" = isPouchConflict(error)
+          ? "not_committed" : "uncertain";
+        if (!isPouchConflict(error)) {
+          try {
+            const latest = await db.get<DBCredits>(id);
+            if (latest._rev === existing?._rev) outcome = "not_committed";
+          } catch (readError) {
+            if (!existing && (readError as { status?: number }).status === 404) outcome = "not_committed";
+          }
+        }
+        replay.forEach(mutation => {
+          if (mutation.writeOutcome) mutation.writeOutcome.value = outcome;
+        });
+        throw error;
       }
     }
   };

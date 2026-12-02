@@ -3703,6 +3703,7 @@ type CreditOrderIntent = {
   before: string[];
   after: string[];
   starterRows?: CreditsInfo[];
+  writeOutcome: { value?: "not_committed" | "uncertain" };
 };
 
 type PendingCreditOrderRecovery = {
@@ -3759,6 +3760,7 @@ type PendingCreditUndoRedo =
       field: CreditUndoRedoField;
       baseline: CreditsInfo;
       desired: CreditsInfo;
+      projected: CreditsInfo;
       state: "saving" | "failed" | "conflict";
       version: number;
     }
@@ -3814,13 +3816,18 @@ function nextCreditUndoRedoVersion(database: PouchDB.Database, scope: string) {
 function creditUndoRedoStatus(entries?: Map<string, PendingCreditUndoRedo>) {
   if (!entries?.size) return undefined;
   const values = [...entries.values()];
+  const savingCount = values.filter(entry => entry.state === "saving").length;
+  const failedCount = values.filter(entry => entry.state === "failed").length;
+  const conflictCount = values.filter(entry => entry.state === "conflict").length;
+  const categories = [savingCount, failedCount, conflictCount].filter(Boolean).length;
   return {
-    state: values.some(entry => entry.state === "saving")
-      ? "saving" as const
-      : values.some(entry => entry.state === "conflict")
-        ? "conflict" as const
-        : "failed" as const,
+    state: categories > 1 ? "mixed" as const
+      : savingCount ? "saving" as const
+        : conflictCount ? "conflict" as const : "failed" as const,
     count: values.length,
+    savingCount,
+    failedCount,
+    conflictCount,
   };
 }
 
@@ -3844,6 +3851,28 @@ function refreshCreditUndoRedoStatus(
 
 function creditUndoRedoEntryScope(outline: string, entry: PendingCreditUndoRedo) {
   return entry.kind === "setting" ? CREDIT_SETTINGS_RECOVERY_SCOPE : outline;
+}
+
+function refreshCurrentCreditUndoRedoStatus(
+  database: PouchDB.Database,
+  session: symbol | null,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+) {
+  const outline = currentCreditsOutline(listenerApi.getState() as RootState);
+  if (outline) refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+}
+
+function undoRedoEntryMatchesProjection(
+  entry: PendingCreditUndoRedo,
+  outline: string,
+  database: PouchDB.Database,
+  listenerApi: { getState: () => unknown },
+) {
+  const credits = (listenerApi.getState() as RootState).undoable.present.credits;
+  if (entry.kind === "setting") return credits[entry.field] === entry.desired;
+  if (credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return false;
+  const row = credits.list.find(credit => credit.id === entry.id);
+  return Boolean(row && row[entry.field] === entry.projected[entry.field]);
 }
 
 listenerMiddleware.startListening({
@@ -3877,6 +3906,8 @@ async function persistCreditUndoRedoEntry(
   const entryOutline = creditUndoRedoEntryScope(outline, entry);
   const entries = getCreditUndoRedoEntries(database, session, entryOutline);
   const isLatest = () => entries?.get(entry.key)?.version === entry.version;
+  const isTargetCurrent = () => isCurrent() && isLatest() &&
+    undoRedoEntryMatchesProjection(entry, outline, database, listenerApi);
   try {
     if (entry.kind === "row") {
       const fieldValue = entry.desired[entry.field];
@@ -3885,7 +3916,7 @@ async function persistCreditUndoRedoEntry(
       const baseline = { id: entry.id, [entry.field]: entry.baseline[entry.field] } as CreditsInfo;
       const saved = await putCreditDoc(database, outline, patch, {
         baseline: applyConflict ? undefined : baseline,
-        canCommit: () => isCurrent() && isLatest(),
+        canCommit: isTargetCurrent,
       });
       if (!isCurrent() || !isLatest()) return;
       if (!saved) throw new Error("The credit is no longer available in this outline.");
@@ -3895,14 +3926,22 @@ async function persistCreditUndoRedoEntry(
       const church = globalFireDbInfo?.churchId;
       if (!firebase || !church) throw new Error("The credits settings connection is unavailable.");
       const canWrite = () => isCurrent() && globalFireDbInfo?.db === firebase &&
-        globalFireDbInfo?.churchId === church && globalFireDbInfo.writeCapabilities?.presentation;
+        globalFireDbInfo?.churchId === church && globalFireDbInfo.writeCapabilities?.presentation &&
+        isTargetCurrent();
       let conflict = false;
+      let initialNullSeen = false;
       const result = await runTransaction(
         ref(firebase, getChurchDataPath(church, "credits", entry.field)),
         (currentValue: unknown) => {
           conflict = false;
           if (!canWrite() || !isLatest()) return;
           if (_.isEqual(currentValue, entry.desired)) return;
+          // Firebase first calls the updater with its local null cache, then
+          // calls again with the authoritative server value.
+          if (currentValue === null && !initialNullSeen) {
+            initialNullSeen = true;
+            return entry.baseline;
+          }
           if (!applyConflict && !_.isEqual(currentValue, entry.baseline)) {
             conflict = true;
             return;
@@ -3918,12 +3957,20 @@ async function persistCreditUndoRedoEntry(
     }
 
     if (!isCurrent() || !isLatest()) return;
+    if (!isTargetCurrent()) {
+      entries?.delete(entry.key);
+      if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+      else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      return;
+    }
     entries?.delete(entry.key);
-    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
   } catch (error) {
     if (!isCurrent() || !isLatest()) return;
     entry.state = error instanceof CreditDraftConflict ? "conflict" : "failed";
-    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
     console.error("Could not undo or redo a credits edit", error);
   }
 }
@@ -3944,6 +3991,7 @@ async function runCreditOrder(
     before: intent.before,
     intended: intent.after,
     baselineWasStarter: Boolean(intent.starterRows),
+    writeOutcome: intent.writeOutcome,
   }));
   return saveCreditOrderMutations(database, outline, mutations, canCommit);
 }
@@ -4061,6 +4109,7 @@ listenerMiddleware.startListening({
       before: edit.before,
       after: edit.after,
       starterRows: edit.starter ? credits.list.filter(credit => edit.before.includes(credit.id)) : undefined,
+      writeOutcome: {},
     };
     // The captured database and outline remain the mutation owner. A later
     // order edit is folded into this retained intention before one final put.
@@ -4091,7 +4140,9 @@ listenerMiddleware.startListening({
     if (!edit || !database || !outline || owner?.database !== database.name || owner.outlineId !== outline) return;
     const session = getContentDatabaseSessionToken(database.name);
     const church = globalFireDbInfo?.churchId;
-    const canCommit = () => getContentDatabaseSessionToken(database.name) === session;
+    const canCommit = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
     const canBroadcast = () => canCommit() && db === database && globalFireDbInfo?.churchId === church &&
       currentCreditsOutline(listenerApi.getState() as RootState) === outline;
 
@@ -4104,6 +4155,7 @@ listenerMiddleware.startListening({
       const intent: CreditOrderIntent = {
         before: undo ? edit.after : edit.before,
         after: undo ? edit.before : edit.after,
+        writeOutcome: {},
       };
       await persistCreditOrderIntent(database, outline, intent, session, canCommit,
         indicate, saved => { if (canBroadcast()) broadcastCreditsUpdate([saved]); });
@@ -4121,6 +4173,7 @@ listenerMiddleware.startListening({
       const desired = undo ? edit.before : edit.after;
       const fields: CreditUndoRedoField[] = (["heading", "text", "hidden"] as const)
         .filter(field => baseline[field] !== desired[field]);
+      const pending: PendingCreditUndoRedo[] = [];
       for (const field of fields) {
         const key = JSON.stringify(["row", desired.id, field]);
         const entry: PendingCreditUndoRedo = {
@@ -4130,11 +4183,21 @@ listenerMiddleware.startListening({
           field,
           baseline,
           desired,
+          projected: restored.list.find(credit => credit.id === desired.id) ?? desired,
           state: "saving",
           version: nextCreditUndoRedoVersion(database, JSON.stringify([outline, key])),
         };
         entries.set(key, entry);
-        refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+        pending.push(entry);
+      }
+      refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      for (const entry of pending) {
+        if (!entries.has(entry.key) || entries.get(entry.key)?.version !== entry.version) continue;
+        if (!undoRedoEntryMatchesProjection(entry, outline, database, listenerApi)) {
+          entries.delete(entry.key);
+          refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+          continue;
+        }
         await persistCreditUndoRedoEntry(database, outline, session, entry, canCommit, listenerApi, false, canBroadcast);
       }
       return;
@@ -4196,7 +4259,9 @@ listenerMiddleware.startListening({
         credits.indexOwner.outlineId !== outline) return;
     const session = getContentDatabaseSessionToken(database.name);
     const church = globalFireDbInfo?.churchId;
-    const isCurrent = () => getContentDatabaseSessionToken(database.name) === session;
+    const isCurrent = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
     const canBroadcast = () => isCurrent() && db === database && globalFireDbInfo?.churchId === church &&
       currentCreditsOutline(listenerApi.getState() as RootState) === outline;
     const entries = new Map([

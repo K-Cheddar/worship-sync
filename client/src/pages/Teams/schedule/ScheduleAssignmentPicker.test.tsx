@@ -621,6 +621,23 @@ describe("ScheduleAssignmentPicker occupied slots", () => {
     expect(screen.queryByRole("option")).not.toBeInTheDocument();
   });
 
+  it("keeps the close control available in occupied-slot action view", () => {
+    const onClose = jest.fn();
+    renderPicker({
+      currentPrimaryMemberId: "member-1",
+      currentAssigneeLabel: "Morgan",
+      hasCurrentAssignee: true,
+      members: [member],
+      getAssignmentActionIssues,
+      onAssignmentAction: jest.fn(),
+      onClose,
+    });
+
+    expect(screen.getByRole("menuitem", { name: "Find a sub" })).toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByRole("button", { name: "Close assignee picker" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("opens the member list for the selected action", () => {
     const onAssignmentAction = jest.fn();
     renderPicker({

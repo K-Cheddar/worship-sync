@@ -20,7 +20,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import {
-  addSavedCredit,
+  addSavedCreditAtOrder,
   retryCreditOrderSave,
   retryUndoRedoSave,
   applyRemoveLineFromCreditsHistoryMap,
@@ -118,14 +118,18 @@ const CreditsEditor = ({ className }: { className?: string }) => {
       const currentView = addView.current;
       if (currentView.database === db && currentView.session === session && currentView.outline === outlineId &&
           owner?.database === db.name && owner.outlineId === outlineId) {
-        dispatch(addSavedCredit({
-          id: result.doc.id,
-          heading: result.doc.heading ?? "",
-          text: result.doc.text ?? "",
-          hidden: result.doc.hidden,
-          generatedBaselineText: result.doc.generatedBaselineText,
-          generatedSource: result.doc.generatedSource,
-          generatedTextOverridden: result.doc.generatedTextOverridden,
+        dispatch(addSavedCreditAtOrder({
+          credit: {
+            id: result.doc.id,
+            heading: result.doc.heading ?? "",
+            text: result.doc.text ?? "",
+            hidden: result.doc.hidden,
+            generatedBaselineText: result.doc.generatedBaselineText,
+            generatedSource: result.doc.generatedSource,
+            generatedTextOverridden: result.doc.generatedTextOverridden,
+          },
+          creditIds: result.index?.creditIds,
+          select: selectedCredits().selectedCreditId === request.anchorId,
         }));
       }
       if (currentView.database === db && currentView.session === session && currentView.outline === outlineId) {
@@ -311,13 +315,15 @@ const CreditsEditor = ({ className }: { className?: string }) => {
                 {undoRedoSaveStatus && (
                   <div role="status">
                     {undoRedoSaveStatus.state === "saving"
-                      ? "Saving the latest undo or redo..."
+                      ? `Saving ${undoRedoSaveStatus.savingCount} undo or redo change${undoRedoSaveStatus.savingCount === 1 ? "" : "s"}...`
                       : undoRedoSaveStatus.state === "conflict"
-                        ? "A credit or setting changed elsewhere. Apply the undo or redo to the latest saved value?"
-                        : "Could not save the latest undo or redo. The editor still shows your change."}
-                    {undoRedoSaveStatus.state !== "saving" && (
+                        ? `${undoRedoSaveStatus.conflictCount} undo or redo change${undoRedoSaveStatus.conflictCount === 1 ? "" : "s"} conflict with saved values. Apply them to the latest saved values?`
+                        : undoRedoSaveStatus.state === "mixed"
+                          ? `${undoRedoSaveStatus.savingCount} saving; ${undoRedoSaveStatus.failedCount} need retry; ${undoRedoSaveStatus.conflictCount} conflict${undoRedoSaveStatus.conflictCount === 1 ? "" : "s"}.`
+                          : `Undo or redo is visible here, but ${undoRedoSaveStatus.failedCount} change${undoRedoSaveStatus.failedCount === 1 ? "" : "s"} has not been saved.`}
+                    {undoRedoSaveStatus.savingCount === 0 && (
                       <Button variant="tertiary" onClick={() => dispatch(retryUndoRedoSave())}>
-                        {undoRedoSaveStatus.state === "conflict" ? "Apply Undo/Redo" : "Try again"}
+                        {undoRedoSaveStatus.conflictCount > 0 ? "Retry / apply" : "Try again"}
                       </Button>
                     )}
                   </div>

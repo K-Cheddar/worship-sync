@@ -655,7 +655,8 @@ const FilteredItems = ({
   let selectAllChecked: boolean | "indeterminate" = false;
   if (allResultsSelected) selectAllChecked = true;
   else if (someResultsSelected) selectAllChecked = "indeterminate";
-  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchValue;
+  const searchIdentity = searchValue.trim() ? searchValue : "";
+  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchIdentity;
 
   const startDeletionActivity = (items: ServiceItem[], owner: DeletionOwner) => {
     if (!transferActions || !items.length) return;
@@ -1339,7 +1340,7 @@ const FilteredItems = ({
           data-testid="filtered-items-results"
           className="scrollbar-variable min-h-0 w-full flex-1 overflow-y-auto px-1 [scrollbar-gutter:stable] sm:px-2"
           role="list"
-          aria-busy={isSearchLoading || filteredSearchValue !== searchValue}
+          aria-busy={isSearchLoading || filteredSearchValue !== searchIdentity}
           data-search-query={filteredSearchValue}
         >
           <div

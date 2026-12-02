@@ -8,6 +8,13 @@ test("detects embedded URL credentials without returning any matched value", () 
   assert.equal(JSON.stringify(findings).includes("private"), false);
 });
 
+test("recognizes passwords with an empty username and stops at URL boundaries", () => {
+  assert.deepEqual(findArtifactFindings("https://:private@example.invalid/db"), ["URL userinfo"]);
+  assert.deepEqual(findArtifactFindings("https://example.invalid:443?email=user@example.invalid"), []);
+  assert.deepEqual(findArtifactFindings("HTTPS://example.invalid/path?next=user:private@example.invalid"), []);
+  assert.deepEqual(findArtifactFindings("https://example.invalid/path#user:private@example.invalid"), []);
+});
+
 test("detects legacy Cloudant endpoints and variable names", () => {
   assert.deepEqual(
     findArtifactFindings("VITE_DB_URL points to old.cloudant.com"),

@@ -191,7 +191,7 @@ export async function persistCreditAddRequest(
       throw new Error("The new credit was not added to the outline order.");
     }
     setStatus(request, "added");
-    return { doc, index };
+    return { doc, index: index ?? savedIndex };
   } catch (error) {
     setStatus(request, "failed");
     throw error;

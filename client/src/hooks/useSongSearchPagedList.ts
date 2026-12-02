@@ -69,7 +69,7 @@ export function useSongSearchPagedList({
   );
 
   const isListFullyLoaded = filteredSongRows.length <= numShown;
-  const isSearchLoading = searchValue !== debouncedSearchValue;
+  const isSearchLoading = Boolean(searchValue.trim()) && searchValue !== debouncedSearchValue;
 
   const changeSearchValue = (value: string) => {
     setSearchValue(value);

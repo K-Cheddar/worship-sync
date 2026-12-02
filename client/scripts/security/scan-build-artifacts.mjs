@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const patterns = [
-  ["URL userinfo", /\bhttps?:\/\/[^\s/@'"<>]+:[^\s/@'"<>]+@/i],
+  ["URL userinfo", /\bhttps?:\/\/[^\s/@?#'"<>]*:[^\s/@?#'"<>]+@/i],
   // Provider names can appear in bundled dependencies (for example, comments
   // in PouchDB's source map). Flag endpoints rather than harmless mentions.
   ["legacy Cloudant endpoint", /\b(?:https?:\/\/)?[\w.-]*cloudant(?:\.com|nosqldb\.[\w.-]+)\b/i],

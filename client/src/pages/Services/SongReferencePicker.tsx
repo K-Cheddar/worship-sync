@@ -143,7 +143,7 @@ const SongReferencePicker = ({ value, onChange, disabled }: SongReferencePickerP
         disabled={disabled}
         onChange={changeQuery}
       />
-      {query !== debouncedQuery ? <p role="status" className="text-xs text-gray-400">Searching…</p> : null}
+      {query.trim() && query !== debouncedQuery ? <p role="status" className="text-xs text-gray-400">Searching…</p> : null}
       {results.length > 0 ? (
         <ul className="space-y-1 rounded-md border border-gray-700 bg-gray-950/60 p-1">
           {results.map((doc) => {

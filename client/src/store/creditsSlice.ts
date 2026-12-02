@@ -289,8 +289,11 @@ const dummyList = [
 
 export type CreditSetting = "transitionScene" | "creditsScene" | "scheduleName";
 export type UndoRedoRecoveryStatus = {
-  state: "saving" | "failed" | "conflict";
+  state: "saving" | "failed" | "conflict" | "mixed";
   count: number;
+  savingCount: number;
+  failedCount: number;
+  conflictCount: number;
 };
 type CreditsEdit =
   | { kind: "row"; before: CreditsInfo; after: CreditsInfo }
@@ -369,6 +372,25 @@ export const creditsSlice = createSlice({
         recordOrder(state, before);
       }
       state.selectedCreditId = action.payload.id;
+    },
+    addSavedCreditAtOrder: (state, action: PayloadAction<{
+      credit: CreditsInfo;
+      creditIds?: string[];
+      select?: boolean;
+    }>) => {
+      const { credit, creditIds, select = false } = action.payload;
+      if (!state.list.some(item => item.id === credit.id)) {
+        const before = state.list.map(item => item.id);
+        const ordered = creditIds ?? [...before, credit.id];
+        const targetPosition = ordered.indexOf(credit.id);
+        const nextId = ordered.slice(targetPosition + 1).find(id => before.includes(id));
+        const previousId = ordered.slice(0, targetPosition).reverse().find(id => before.includes(id));
+        const insertAt = nextId ? before.indexOf(nextId)
+          : previousId ? before.indexOf(previousId) + 1 : before.length;
+        state.list.splice(insertAt, 0, credit);
+        recordOrder(state, before);
+      }
+      if (select) state.selectedCreditId = credit.id;
     },
     selectCredit: (state, action: PayloadAction<string>) => {
       state.selectedCreditId = action.payload;
@@ -574,6 +596,7 @@ export const creditsSlice = createSlice({
 export const {
   addCredit,
   addSavedCredit,
+  addSavedCreditAtOrder,
   selectCredit,
   initiateTransitionScene,
   setTransitionScene,
