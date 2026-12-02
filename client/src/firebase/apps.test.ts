@@ -80,14 +80,15 @@ describe("Firebase app isolation", () => {
 
     expect(getHumanAuth()).toEqual({ name: "shared-data-auth" });
     const options = initializeAuthMock.mock.calls[0]?.[1] as {
-      persistence: {
+      persistence: new () => {
         _isAvailable: () => Promise<boolean>;
         _set: (key: string, value: unknown) => Promise<void>;
         _get: (key: string) => Promise<unknown>;
         _remove: (key: string) => Promise<void>;
       };
     };
-    const persistence = options.persistence;
+    expect(options.persistence).toEqual(expect.any(Function));
+    const persistence = new options.persistence();
 
     await expect(persistence._isAvailable()).resolves.toBe(true);
     await persistence._set("authUser", { uid: "native-user" });

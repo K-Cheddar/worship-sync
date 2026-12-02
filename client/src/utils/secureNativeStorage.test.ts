@@ -163,14 +163,14 @@ describe("native secure storage", () => {
     expect(getHumanAuth()).toEqual({ name: "native-auth" });
 
     const options = mockFirebaseInitializeAuth.mock.calls[0]?.[1] as {
-      persistence: {
+      persistence: new () => {
         _isAvailable: () => Promise<boolean>;
         _set: (key: string, value: unknown) => Promise<void>;
         _get: (key: string) => Promise<unknown>;
         _remove: (key: string) => Promise<void>;
       };
     };
-    const persistence = options.persistence;
+    const persistence = new options.persistence();
 
     await expect(persistence._isAvailable()).resolves.toBe(true);
     await persistence._set("authUser", { uid: "native-user" });
