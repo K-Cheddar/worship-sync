@@ -19,6 +19,7 @@ const scopeB = { churchId: "church-b", accountId: "user-a", databaseKey: "church
 const scopeAOtherAccount = { ...scopeA, accountId: "user-a-2" };
 const credentialPayload = (token: string, lifetimeMs = 120_000, database = "worship-sync-church-a") => ({
   database,
+  authorizedDatabases: [database, "worship-sync-bibles"],
   token,
   expiresAt: new Date(Date.now() + lifetimeMs).toISOString(),
 });
@@ -97,26 +98,67 @@ describe("scoped CouchDB credential manager", () => {
     expect(requestSignal.aborted).toBe(true);
   });
 
-  it("restricts bearer credentials to its own CouchDB database path and origin", async () => {
+  it("restricts bearer credentials to its church and Bible database paths on the configured origin", async () => {
     setCouchDbCredentialScope(scopeA);
     mockAuthenticatedApiFetch.mockResolvedValue(credentialResponse("token-a"));
     global.fetch = jest.fn().mockResolvedValue(new Response("ok")) as typeof fetch;
     const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
 
     await expect(scopedFetch("https://couch.example.test/worship-sync-church-b/_all_docs"))
-      .rejects.toThrow("CouchDB credentials cannot be sent to another origin.");
+      .rejects.toThrow("CouchDB credentials cannot be sent outside the configured origin and authorized database paths.");
     await expect(scopedFetch("https://couch.example.test.attacker.test/worship-sync-church-a/_all_docs"))
-      .rejects.toThrow("CouchDB credentials cannot be sent to another origin.");
+      .rejects.toThrow("CouchDB credentials cannot be sent outside the configured origin and authorized database paths.");
     await expect(scopedFetch("https://user@couch.example.test/worship-sync-church-a/_all_docs"))
-      .rejects.toThrow("CouchDB credentials cannot be sent to another origin.");
+      .rejects.toThrow("CouchDB credentials cannot be sent outside the configured origin and authorized database paths.");
     expect(global.fetch).not.toHaveBeenCalled();
 
     const response = await scopedFetch("https://couch.example.test/worship-sync-church-a/_all_docs");
     expect(response.status).toBe(200);
+    const bibleResponse = await scopedFetch("https://couch.example.test/worship-sync-bibles/_changes?feed=longpoll");
+    expect(bibleResponse.status).toBe(200);
+    await expect(scopedFetch("https://couch.example.test/worship-sync-boards/_all_docs"))
+      .rejects.toThrow("CouchDB credentials cannot be sent outside the configured origin and authorized database paths.");
     const request = (global.fetch as jest.Mock).mock.calls[0][0] as Request;
     expect(request.headers.get("Authorization")).toBe("Bearer token-a");
     expect(request.credentials).toBe("omit");
     expect(request.redirect).toBe("error");
+  });
+
+  it("rejects credential responses that add an unauthorized database path", async () => {
+    setCouchDbCredentialScope(scopeA);
+    mockAuthenticatedApiFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        ...credentialPayload("token-a"),
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-boards"],
+      }),
+    });
+    global.fetch = jest.fn().mockResolvedValue(new Response("ok")) as typeof fetch;
+    const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
+
+    await expect(scopedFetch("https://couch.example.test/worship-sync-bibles/_all_docs"))
+      .rejects.toThrow("The scoped CouchDB credential response was invalid.");
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps church content usable with a scoped content-only credential", async () => {
+    setCouchDbCredentialScope(scopeA);
+    mockAuthenticatedApiFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        ...credentialPayload("content-only-token"),
+        authorizedDatabases: ["worship-sync-church-a"],
+      }),
+    });
+    const fetchMock = jest.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    global.fetch = fetchMock as typeof fetch;
+    const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
+
+    const contentResponse = await scopedFetch("https://couch.example.test/worship-sync-church-a/_changes");
+    expect(contentResponse.status).toBe(200);
+    await expect(scopedFetch("https://couch.example.test/worship-sync-bibles/_changes"))
+      .rejects.toMatchObject({ status: 403, name: "forbidden" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes one time after a 401 and keeps denied local writes for the caller", async () => {

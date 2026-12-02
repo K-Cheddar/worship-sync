@@ -136,6 +136,7 @@ test("scoped CouchDB roles use the actual human bootstrap for a service planner"
 
   const { generateKeyPairSync } = await import("node:crypto");
   const { getCouchDbTenantRoles, issueCouchDbJwt, resolveCouchDbCapabilities } = await import("./couchDbJwt.js");
+  const { BIBLE_READER_ROLE } = await import("./couchDbConstants.js");
   const resolved = resolveCouchDbCapabilities(bootstrap);
   assert.equal(resolved.access, "view");
   assert.equal(resolved.database, `worship-sync-rtdb_${seed.churchId}`);
@@ -153,7 +154,7 @@ test("scoped CouchDB roles use the actual human bootstrap for a service planner"
   });
   const payload = JSON.parse(Buffer.from(credential.token.split(".")[1], "base64url").toString("utf8"));
   const tenantRoles = getCouchDbTenantRoles(resolved.database);
-  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member]);
+  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member, BIBLE_READER_ROLE]);
   assert.equal(payload["_couchdb.roles"].includes(tenantRoles.full), false);
   assert.equal(payload["_couchdb.roles"].includes(tenantRoles.music), false);
 });

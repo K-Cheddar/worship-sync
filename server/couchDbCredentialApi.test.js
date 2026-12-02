@@ -11,13 +11,14 @@ const createResponse = () => ({
   json(value) { this.body = value; return this; },
 });
 
-test("credentials response is uncached and returns only the scoped token tuple", async () => {
+test("credentials response is uncached and returns only authorized database paths and the scoped token", async () => {
   const middlewareResponse = createResponse();
   setNoStoreHeaders({}, middlewareResponse, () => undefined);
   assert.equal(middlewareResponse.headers["Cache-Control"], "no-store");
   assert.equal(middlewareResponse.headers.Pragma, "no-cache");
 
   let ensuredDatabase;
+  let ensuredBible = false;
   const handler = createCouchDbCredentialsHandler({
     resolveRequestBootstrap: async () => ({
       authenticated: true,
@@ -30,13 +31,21 @@ test("credentials response is uncached and returns only the scoped token tuple",
       user: { uid: "user-a" },
     }),
     ensureDatabaseSecure: async (database) => { ensuredDatabase = database; },
-    issueCredential: () => ({ database: "worship-sync-church-a", token: "synthetic-test-token", expiresAt: "2030-01-01T00:00:00.000Z" }),
+    ensureBibleDatabaseSecure: async () => { ensuredBible = true; },
+    issueCredential: () => ({
+      database: "worship-sync-church-a",
+      authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles"],
+      token: "synthetic-test-token",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    }),
   });
   const response = createResponse();
   await handler({}, response);
   assert.equal(ensuredDatabase, "worship-sync-church-a");
+  assert.equal(ensuredBible, true);
   assert.deepEqual(response.body, {
     database: "worship-sync-church-a",
+    authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles"],
     token: "synthetic-test-token",
     expiresAt: "2030-01-01T00:00:00.000Z",
   });
@@ -59,7 +68,13 @@ test("credential handler refuses database mismatch and does not expose upstream 
         user: { uid: "user-a" },
       }),
       ensureDatabaseSecure: async () => undefined,
-      issueCredential: () => ({ database: "worship-sync-church-b", token: "never-return-this", expiresAt: "2030-01-01T00:00:00.000Z" }),
+      ensureBibleDatabaseSecure: async () => undefined,
+      issueCredential: () => ({
+        database: "worship-sync-church-b",
+        authorizedDatabases: ["worship-sync-church-b", "worship-sync-bibles"],
+        token: "never-return-this",
+        expiresAt: "2030-01-01T00:00:00.000Z",
+      }),
     });
     const response = createResponse();
     await handler({}, response);
@@ -74,7 +89,7 @@ test("credential handler refuses database mismatch and does not expose upstream 
     const failureResponse = createResponse();
     await failing({}, failureResponse);
     assert.equal(failureResponse.statusCode, 502);
-    assert.deepEqual(failureResponse.body, { error: "Scoped content synchronization is unavailable." });
+    assert.deepEqual(failureResponse.body, { error: "Scoped database synchronization is unavailable." });
     assert.equal(JSON.stringify(errors).includes("secret"), false);
   } finally {
     console.error = originalError;
@@ -97,6 +112,7 @@ test("credential handler fails closed when database security provisioning is inc
     ensureDatabaseSecure: async () => {
       throw Object.assign(new Error("validator is missing"), { statusCode: 503 });
     },
+    ensureBibleDatabaseSecure: async () => undefined,
     issueCredential: () => {
       issued = true;
       return { database: "worship-sync-church-a", token: "should-not-exist", expiresAt: "2030-01-01T00:00:00.000Z" };
@@ -111,6 +127,78 @@ test("credential handler fails closed when database security provisioning is inc
     console.error = originalError;
   }
   assert.equal(response.statusCode, 503);
-  assert.deepEqual(response.body, { error: "Scoped content synchronization is unavailable." });
+  assert.deepEqual(response.body, { error: "Scoped database synchronization is unavailable." });
   assert.equal(issued, false);
+});
+
+test("Bible security failure keeps a scoped church content credential available without Bible access", async () => {
+  let issueOptions;
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    const handler = createCouchDbCredentialsHandler({
+      resolveRequestBootstrap: async () => ({
+        authenticated: true,
+        sessionKind: "human",
+        churchId: "church-a",
+        churchStatus: "active",
+        database: "church-a",
+        role: "member",
+        controllerAccess: "full",
+        user: { uid: "user-a" },
+      }),
+      ensureDatabaseSecure: async () => undefined,
+      ensureBibleDatabaseSecure: async () => {
+        throw Object.assign(new Error("Bible DB is not configured"), {
+          statusCode: 503,
+          securityInspection: { reason: "configuration-mismatch" },
+        });
+      },
+      issueCredential: (options) => {
+        issueOptions = options;
+        return {
+          database: "worship-sync-church-a",
+          authorizedDatabases: ["worship-sync-church-a"],
+          token: "content-only-test-token",
+          expiresAt: "2030-01-01T00:00:00.000Z",
+        };
+      },
+    });
+    const response = createResponse();
+    await handler({}, response);
+    assert.equal(issueOptions.includeBibleDatabase, false);
+    assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a"]);
+    assert.equal(response.body.token, "content-only-test-token");
+    assert.equal(warnings.length, 1);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test("credential handler rejects paths outside the server-authorized content and Bible databases", async () => {
+  const handler = createCouchDbCredentialsHandler({
+    resolveRequestBootstrap: async () => ({
+      authenticated: true,
+      sessionKind: "human",
+      churchId: "church-a",
+      churchStatus: "active",
+      database: "church-a",
+      role: "member",
+      controllerAccess: "full",
+      user: { uid: "user-a" },
+    }),
+    ensureDatabaseSecure: async () => undefined,
+    ensureBibleDatabaseSecure: async () => undefined,
+    issueCredential: () => ({
+      database: "worship-sync-church-a",
+      authorizedDatabases: ["worship-sync-church-a", "worship-sync-boards"],
+      token: "must-not-be-returned",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+    }),
+  });
+  const response = createResponse();
+  await handler({}, response);
+  assert.equal(response.statusCode, 403);
+  assert.equal(JSON.stringify(response.body).includes("must-not-be-returned"), false);
 });

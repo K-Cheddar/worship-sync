@@ -1,6 +1,7 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 
 import { toWorshipSyncContentDbName } from "./couchDatabaseName.js";
+import { BIBLE_DATABASE_NAME, BIBLE_READER_ROLE } from "./couchDbConstants.js";
 
 const encodeBase64Url = (value) =>
   Buffer.from(value).toString("base64url");
@@ -84,6 +85,7 @@ export const issueCouchDbJwt = ({
   issuer = process.env.COUCHDB_JWT_ISSUER,
   audience = process.env.COUCHDB_JWT_AUDIENCE,
   lifetimeSeconds = process.env.COUCHDB_JWT_TTL_SECONDS,
+  includeBibleDatabase = true,
   now = Date.now(),
   id = randomUUID,
 } = {}) => {
@@ -107,7 +109,9 @@ export const issueCouchDbJwt = ({
   const issuedAt = Math.floor(now / 1000);
   const expiresAtSeconds = issuedAt + ttl;
   const roles = getCouchDbTenantRoles(resolved.database);
+  const canReadBible = includeBibleDatabase === true;
   const couchRoles = [roles.member];
+  if (canReadBible) couchRoles.push(BIBLE_READER_ROLE);
   if (resolved.access === "full") couchRoles.push(roles.full);
   if (resolved.access === "music") couchRoles.push(roles.music);
 
@@ -131,6 +135,9 @@ export const issueCouchDbJwt = ({
 
   return {
     database: resolved.database,
+    authorizedDatabases: canReadBible
+      ? [resolved.database, BIBLE_DATABASE_NAME]
+      : [resolved.database],
     token,
     expiresAt: new Date(expiresAtSeconds * 1000).toISOString(),
   };

@@ -58,6 +58,7 @@ import {
   isScopedCouchDbAuthEnabled,
   setCouchDbCredentialScope,
 } from "../utils/couchDbCredentials";
+import { BIBLE_DATABASE_NAME } from "../utils/couchDbCredentialTransport";
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -90,7 +91,6 @@ type ControllerInfoContextType = {
   isPhone: boolean;
   dbProgress: number;
   bibleDbProgress: number;
-  bibleSyncAvailability?: "available" | "unavailable-scoped-auth";
   connectionStatus: ConnectionStatus;
   setIsMobile: (val: boolean) => void;
   setIsPhone: (val: boolean) => void;
@@ -269,8 +269,6 @@ const cloud = new Cloudinary({
 
 let pendingMax = 0;
 
-let syncTimeout: NodeJS.Timeout | null = null;
-
 const ControllerInfoProvider = ({ children }: any) => {
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
   const contentDbRef = useRef<PouchDB.Database | undefined>(db);
@@ -310,9 +308,6 @@ const ControllerInfoProvider = ({ children }: any) => {
     !isLoginAuthSurface;
   const activeDatabaseKey = (database || DEMO_DATABASE_KEY).toLowerCase();
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
-  const bibleSyncAvailability: ControllerInfoContextType["bibleSyncAvailability"] = scopedCouchDbAuthEnabled
-    ? "unavailable-scoped-auth"
-    : "available";
   const broadcastDatabaseKey = isGuestSession
     ? `${DEMO_DATABASE_KEY}-guest`
     : activeDatabaseKey;
@@ -394,6 +389,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   const bibleSyncRetryRef = useRef(0);
   const bibleReplicateRetryRef = useRef(0);
   const bibleReplicateRef = useRef<any>(null);
+  const bibleRemoteDbRef = useRef<PouchDB.Database | null>(null);
+  const bibleSetupSessionRef = useRef<string | null>(null);
+  const bibleSetupGenerationRef = useRef(0);
   const initialSessionRetryRef = useRef(0);
   const prevLocalDbIdentityRef = useRef<string | null>(null);
 
@@ -713,22 +711,32 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [db, isAuthenticatedSession]);
 
   const bibleSyncDb = useCallback(
-    async (localDb: PouchDB.Database, remoteDb: PouchDB.Database) => {
+    (localDb: PouchDB.Database, remoteDb: PouchDB.Database, isCurrentSetup: () => boolean) => {
       bibleSyncRef.current?.cancel();
 
-      bibleSyncRef.current = localDb
-        .changes({ since: "now", live: true })
-        .on("change", () => {
-          if (syncTimeout) clearTimeout(syncTimeout);
-          syncTimeout = setTimeout(() => {
-            localDb.sync(remoteDb, { retry: true });
-          }, 10000); // Wait 10 second after last change
+      bibleSyncRef.current = remoteDb
+        .replicate.to(localDb, {
+          live: true,
+          retry: true,
+          batch_size: 1000,
+          batches_limit: 25,
         })
         .on("error", async (error: any) => {
+          if (!isCurrentSetup()) return;
           if (error.status === 401 || error.status === 403) {
+            if (scopedCouchDbAuthEnabled) {
+              setBibleDb(localDb);
+              setBibleDbProgress(100);
+              setIsBibleDbSetup(true);
+              // Scoped fetch already performs bounded 401 recovery. A denied
+              // Bible pull must never invalidate church content authorization.
+              if (error.status === 403) bibleSyncRef.current?.cancel();
+              return;
+            }
             setConnectionStatus({ status: "retrying", retryCount: bibleSyncRetryRef.current + 1 });
             setHasCouchSession(false);
-            const success = await getCouchSession();
+            const success = await getCouchSession(isCurrentSetup);
+            if (!isCurrentSetup()) return;
             if (!success) {
               bibleSyncRetryRef.current++;
               if (bibleSyncRetryRef.current > MAX_REPLICATION_AUTH_RETRIES) {
@@ -742,7 +750,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
         });
     },
-    [getCouchSession]
+    [getCouchSession, scopedCouchDbAuthEnabled]
   );
 
   useEffect(() => {
@@ -1128,21 +1136,8 @@ const ControllerInfoProvider = ({ children }: any) => {
 
   useEffect(() => {
     const setupBibleDb = async () => {
-      if (scopedCouchDbAuthEnabled) {
-        setBibleDb(undefined);
-        setBibleDbProgress(100);
-        setIsBibleDbSetup(true);
-        globalBibleDb = undefined;
-        return;
-      }
-
-      if (isCapacitorNative()) {
-        setBibleDb(undefined);
-        setBibleDbProgress(0);
-        setIsBibleDbSetup(true);
-        globalBibleDb = undefined;
-        return;
-      }
+      const generationAtStart = bibleSetupGenerationRef.current;
+      const isCurrentBibleSetup = () => generationAtStart === bibleSetupGenerationRef.current;
 
       if (isGuestSession) {
         try {
@@ -1151,6 +1146,10 @@ const ControllerInfoProvider = ({ children }: any) => {
           // Ignore missing local guest Bible DB.
         }
         const localDb = await createLocalPouchDatabase("worship-sync-bibles-guest");
+        if (!isCurrentBibleSetup()) {
+          await localDb.close().catch(() => undefined);
+          return;
+        }
         setBibleDbProgress(100);
         setBibleDb(localDb);
         setIsBibleDbSetup(true);
@@ -1158,15 +1157,56 @@ const ControllerInfoProvider = ({ children }: any) => {
         return;
       }
 
-      const dbName = "worship-sync-bibles";
-      const localDb = await createLocalPouchDatabase(dbName);
+      const dbName = BIBLE_DATABASE_NAME;
+      let localDb: PouchDB.Database;
+      try {
+        localDb = await createLocalPouchDatabase(dbName);
+      } catch (error) {
+        if (isCurrentBibleSetup()) {
+          console.error("Could not open the local Bible database:", error);
+          setBibleDbProgress(100);
+          setIsBibleDbSetup(true);
+        }
+        return;
+      }
+      if (!isCurrentBibleSetup()) {
+        await localDb.close().catch(() => undefined);
+        return;
+      }
+
+      // Keep the existing local store available if CouchDB is offline or the
+      // scoped Bible read role has not yet been provisioned.
+      setBibleDb(localDb);
+      setIsBibleDbSetup(true);
+      globalBibleDb = localDb;
       const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${dbName}`;
-      const remoteDb = new PouchDB(remoteUrl, {
-        fetch: (url, options: any) => {
-          options.credentials = "include";
-          return fetch(url, options);
-        },
-      });
+      let remoteDb: PouchDB.Database;
+      try {
+        const credentialScope = {
+          churchId: churchId || "",
+          accountId: contentAccountId,
+          databaseKey: activeDatabaseKey,
+        };
+        remoteDb = new PouchDB(remoteUrl, {
+          fetch: scopedCouchDbAuthEnabled
+            ? createScopedCouchDbFetch(credentialScope)
+            : (url, options: any) =>
+                fetch(url, { ...(options ?? {}), credentials: "include" }),
+        });
+      } catch (error) {
+        console.error("Could not create remote Bible PouchDB:", error);
+        setBibleDbProgress(100);
+        return;
+      }
+      if (!isCurrentBibleSetup()) {
+        await remoteDb.close().catch(() => undefined);
+        return;
+      }
+      const previousRemoteDb = bibleRemoteDbRef.current;
+      if (typeof previousRemoteDb?.close === "function") {
+        void previousRemoteDb.close().catch(() => undefined);
+      }
+      bibleRemoteDbRef.current = remoteDb;
 
       bibleSyncRef.current?.cancel();
       bibleReplicateRef.current?.cancel();
@@ -1175,6 +1215,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       bibleReplicateRef.current = remoteDb.replicate
         .to(localDb, { retry: true, batch_size: 1000, batches_limit: 25 })
         .on("change", (info) => {
+          if (!isCurrentBibleSetup()) return;
           const pending: number = (info as any).pending; // this property exists when printing info
           pendingMax = pendingMax < pending ? pending : pendingMax;
           if (pendingMax > 0) {
@@ -1184,7 +1225,17 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
         })
         .on("error", async (error: any) => {
+          if (!isCurrentBibleSetup()) return;
           if (error.status === 401 || error.status === 403) {
+            if (scopedCouchDbAuthEnabled) {
+              setBibleDb(localDb);
+              setBibleDbProgress(100);
+              setIsBibleDbSetup(true);
+              // The scoped fetch has already attempted one credential refresh.
+              // Keep Bible failures isolated from the church content session.
+              if (error.status === 403) bibleReplicateRef.current?.cancel();
+              return;
+            }
             setHasCouchSession(false);
             bibleReplicateRef.current?.cancel();
 
@@ -1201,7 +1252,8 @@ const ControllerInfoProvider = ({ children }: any) => {
               status: "retrying",
               retryCount: bibleReplicateRetryRef.current,
             });
-            const success = await getCouchSession();
+            const success = await getCouchSession(isCurrentBibleSetup);
+            if (!isCurrentBibleSetup()) return;
             if (!success) {
               setConnectionStatus({
                 status: "failed",
@@ -1210,15 +1262,21 @@ const ControllerInfoProvider = ({ children }: any) => {
               return;
             }
             // Do not reset bibleReplicateRetryRef here; allow cap to stop the loop
+          } else {
+            // Leave PouchDB's retry active, but allow cached Scripture to open.
+            setBibleDb(localDb);
+            setBibleDbProgress(100);
+            setIsBibleDbSetup(true);
           }
         })
-        .on("complete", () => {
+        .on("complete", (result: { status?: string; ok?: boolean; errors?: unknown[] }) => {
+          if (!isCurrentBibleSetup() || result?.status === "cancelled" || result?.ok === false || result?.errors?.length) return;
           setBibleDbProgress(100);
           setBibleDb(localDb);
           setIsBibleDbSetup(true);
           globalBibleDb = localDb;
           if (isAuthenticatedSession) {
-            bibleSyncDb(localDb, remoteDb);
+            bibleSyncDb(localDb, remoteDb, isCurrentBibleSetup);
           }
         });
     };
@@ -1229,6 +1287,8 @@ const ControllerInfoProvider = ({ children }: any) => {
       isDbSetup &&
       (hasCouchSession || scopedCouchDbAuthEnabled)
     ) {
+      if (bibleSetupSessionRef.current === databaseSessionKey) return;
+      bibleSetupSessionRef.current = databaseSessionKey;
       setupBibleDb();
     }
   }, [
@@ -1241,6 +1301,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     isAuthenticatedSession,
     isGuestSession,
     scopedCouchDbAuthEnabled,
+    churchId,
+    contentAccountId,
+    activeDatabaseKey,
+    databaseSessionKey,
   ]);
 
   const tearDownLocalDatabases = useCallback(async () => {
@@ -1255,10 +1319,8 @@ const ControllerInfoProvider = ({ children }: any) => {
     // Invalidate auth-recovery continuations before cancelling handles or
     // destroying the database owned by the previous church.
     syncGenerationRef.current += 1;
-    if (syncTimeout) {
-      clearTimeout(syncTimeout);
-      syncTimeout = null;
-    }
+    bibleSetupGenerationRef.current += 1;
+    bibleSetupSessionRef.current = null;
     await syncRef.current?.cancel();
     await bibleSyncRef.current?.cancel();
     await replicateRef.current?.cancel();
@@ -1272,6 +1334,11 @@ const ControllerInfoProvider = ({ children }: any) => {
     manualContentPullActivityRef.current = null;
     manualContentPullRef.current = null;
     remoteDbRef.current = null;
+    const bibleRemoteDb = bibleRemoteDbRef.current;
+    bibleRemoteDbRef.current = null;
+    if (typeof bibleRemoteDb?.close === "function") {
+      await bibleRemoteDb.close().catch(() => undefined);
+    }
     if (contentOwnerAtTeardown && contentDatabaseAtTeardown) {
       await flushContentDatabaseBeforeTeardown(
         contentOwnerAtTeardown,
@@ -1363,10 +1430,8 @@ const ControllerInfoProvider = ({ children }: any) => {
       // Prevent its continuation from reconnecting after provider unmount.
       cancelSongV2CleanupMaintenance(contentDbRef.current);
       syncGenerationRef.current += 1;
-      if (syncTimeout) {
-        clearTimeout(syncTimeout);
-        syncTimeout = null;
-      }
+      bibleSetupGenerationRef.current += 1;
+      bibleSetupSessionRef.current = null;
       syncRef.current?.cancel();
       contentSyncActivityRef.current?.release();
       contentSyncActivityRef.current = null;
@@ -1377,6 +1442,11 @@ const ControllerInfoProvider = ({ children }: any) => {
       bibleReplicateRef.current?.cancel();
       manualContentPullRef.current?.cancel();
       remoteDbRef.current = null;
+      const bibleRemoteDb = bibleRemoteDbRef.current;
+      bibleRemoteDbRef.current = null;
+      if (typeof bibleRemoteDb?.close === "function") {
+        void bibleRemoteDb.close().catch(() => undefined);
+      }
       manualContentPullActivityRef.current?.release();
       manualContentPullActivityRef.current = null;
       manualContentPullRef.current = null;
@@ -1393,7 +1463,6 @@ const ControllerInfoProvider = ({ children }: any) => {
       isGuestSession,
       bibleDb,
       bibleDbProgress,
-      bibleSyncAvailability,
       logout: _logout,
       isMobile,
       setIsMobile,
@@ -1411,7 +1480,6 @@ const ControllerInfoProvider = ({ children }: any) => {
       canCreateBootstrapDocuments,
       bibleDb,
       bibleDbProgress,
-      bibleSyncAvailability,
       dbProgress,
       isGuestSession,
       isMobile,

@@ -201,6 +201,16 @@ const assertCouchSuccess = (response, allowed, message) => {
   throw error;
 };
 
+/** Shared authenticated CouchDB request helpers for database security tooling. */
+export const createCouchDbProvisioningClient = (options = {}) => {
+  const config = getProvisioningConfig(options);
+  return {
+    call: (method, dbName, suffix = "", data) =>
+      callCouch(config, method, dbName, suffix, data),
+    assertSuccess: assertCouchSuccess,
+  };
+};
+
 const readExistingValidator = async (config, dbName) => {
   const response = await callCouch(
     config,

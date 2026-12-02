@@ -8,6 +8,12 @@ import { tsImport } from "tsx/esm/api";
 import {
   ensureNewWorshipSyncContentDatabaseSecure,
 } from "../../server/couchContentDatabase.js";
+import {
+  applyWorshipSyncBibleDatabaseSecurity,
+  BIBLE_DATABASE_NAME,
+  BIBLE_READER_ROLE,
+  inspectWorshipSyncBibleDatabaseSecurity,
+} from "../../server/couchBibleDatabase.js";
 import { issueCouchDbJwt } from "../../server/couchDbJwt.js";
 
 const { createScopedCouchDbCredentialTransport } = await tsImport(
@@ -18,14 +24,21 @@ const { createScopedCouchDbCredentialTransport } = await tsImport(
 const base64url = (value) => Buffer.from(value).toString("base64url");
 const deniedStatus = new Set([401, 403]);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const withTimeout = (promise, timeoutMs, message) => new Promise((resolve, reject) => {
+  const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+  promise.then(
+    (value) => { clearTimeout(timeout); resolve(value); },
+    (error) => { clearTimeout(timeout); reject(error); },
+  );
+});
 
-const makeBootstrap = ({ churchId, database, userId, access, sessionKind = "human" }) => ({
+const makeBootstrap = ({ churchId, database, userId, access, sessionKind = "human", role = "member" }) => ({
   authenticated: true,
   sessionKind,
   churchId,
   churchStatus: "active",
   database,
-  role: "member",
+  role,
   controllerAccess: access,
   appAccess: access,
   user: sessionKind === "human" ? { uid: userId } : null,
@@ -42,12 +55,12 @@ const makeRawJwt = ({ privateKey, kid, payload }) => {
   return `${unsigned}.${signer.sign(privateKey, "base64url")}`;
 };
 
-const createPouchFetch = (baseOrigin, tokenProvider, trace = []) => {
+const createPouchTransport = (baseOrigin, tokenProvider, trace = [], fetchImpl = fetch) => {
   const transport = createScopedCouchDbCredentialTransport({
     acquireCredential: () => tokenProvider.current(),
     fetchImpl: async (request) => {
       trace.push(`${request.method} ${new URL(request.url).pathname}`);
-      const response = await fetch(request);
+      const response = await fetchImpl(request);
       // PouchDB's Node HTTP adapter looks for node-fetch's .buffer() method
       // before falling back to response.blob(). Native Node fetch has no
       // .buffer(), and handing its Blob to PouchDB's LevelDB adapter breaks
@@ -62,8 +75,12 @@ const createPouchFetch = (baseOrigin, tokenProvider, trace = []) => {
     },
   });
   transport.setScope(tokenProvider.scope);
-  return transport.createFetch(tokenProvider.scope, baseOrigin);
+  return transport;
 };
+
+const createPouchFetch = (baseOrigin, tokenProvider, trace = [], fetchImpl = fetch) =>
+  createPouchTransport(baseOrigin, tokenProvider, trace, fetchImpl)
+    .createFetch(tokenProvider.scope, baseOrigin);
 
 const couchRequest = async (base, path, { method = "GET", body, headers = {}, auth } = {}) => {
   const requestHeaders = new Headers(headers);
@@ -132,12 +149,36 @@ const assertBulkDocsAccepted = (result, expectedCount, label) => {
   }
 };
 
+const assertBulkDocsDenied = (result, expectedCount, label) => {
+  assert.equal(result.response.status, 201, `${label}: CouchDB bulk endpoint status`);
+  assert.ok(Array.isArray(result.json), `${label}: bulk response must contain per-document results`);
+  assert.equal(result.json.length, expectedCount, `${label}: one result is required for each submitted document`);
+  for (const item of result.json) {
+    assert.ok(
+      item.error === "forbidden" || item.error === "unauthorized",
+      `${label}: ${item.id || "document"} should be rejected individually, received ${item.error || "success"}`,
+    );
+  }
+};
+
 const waitForDocument = async (db, id, timeoutMs = 10000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try { return await db.get(id); } catch { await delay(100); }
   }
   throw new Error(`Timed out waiting for synchronized document ${id}.`);
+};
+
+const waitForDocumentValue = async (db, id, readValue, expected, timeoutMs = 15000) => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const document = await db.get(id);
+      if (readValue(document) === expected) return document;
+    } catch { /* The initial pull may not have reached this document yet. */ }
+    await delay(100);
+  }
+  throw new Error(`Timed out waiting for the expected value in ${id}.`);
 };
 
 export const runCouchDbTenantIntegration = async ({
@@ -174,6 +215,7 @@ export const runCouchDbTenantIntegration = async ({
   const dbA = `worship-sync-${churchAKey}`;
   const dbB = `worship-sync-${churchBKey}`;
   const boardDb = `worship-sync-boards-integration-${suffix}`;
+  const bibleDbUrl = `${couchDbUrl}/${encodeURIComponent(BIBLE_DATABASE_NAME)}`;
   if (typeof localDbDirectory !== "string" || !path.isAbsolute(localDbDirectory)) {
     throw new Error("CouchDB integration requires an absolute temporary directory for local PouchDB data.");
   }
@@ -187,21 +229,33 @@ export const runCouchDbTenantIntegration = async ({
     `scoped-integration-reader-push-${suffix}`,
     `scoped-integration-pull-b-${suffix}`,
     `scoped-integration-music-denied-${suffix}`,
+    `scoped-integration-bible-a-${suffix}`,
+    `scoped-integration-bible-b-${suffix}`,
+    `scoped-integration-bible-denied-${suffix}`,
+    `scoped-integration-bible-network-${suffix}`,
+    `scoped-integration-bible-renewal-${suffix}`,
+    `scoped-integration-bible-switch-${suffix}`,
   ].map((name) => path.join(localDbDirectory, name));
   const localDbs = [];
   let integrationFailure;
   let remoteA;
   let remoteB;
+  let remoteBibleA;
+  let remoteBibleB;
+  let bibleLocal;
+  let bibleLocalB;
   let readerDb;
   let musicDb;
   let fullRetryDb;
   let tenantAOnB;
   let renewalRemote;
+  let renewalBibleRemote;
   let liveSync;
+  let bibleLiveSync;
 
-  const getCredential = (churchId, database, userId, access, sessionKind = "human") =>
+  const getCredential = (churchId, database, userId, access, sessionKind = "human", role = "member") =>
     issueCouchDbJwt({
-      bootstrap: makeBootstrap({ churchId, database, userId, access, sessionKind }),
+      bootstrap: makeBootstrap({ churchId, database, userId, access, sessionKind, role }),
       privateKey,
       keyId: kid,
       issuer,
@@ -242,6 +296,18 @@ export const runCouchDbTenantIntegration = async ({
     assert.equal(ensuredA.created, true);
     assert.equal(ensuredB.created, true);
     assert.equal((await ensureNewWorshipSyncContentDatabaseSecure(churchAKey, provisioner)).created, false);
+    const bibleCreate = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}`, {
+      method: "PUT",
+      body: {},
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+    });
+    assert.ok([201, 202, 412].includes(bibleCreate.response.status), "shared Bible database should exist under its production name");
+    const bibleSecurity = await applyWorshipSyncBibleDatabaseSecurity(provisioner);
+    assert.equal(bibleSecurity.memberRole, BIBLE_READER_ROLE);
+    assert.equal(bibleSecurity.changed, true);
+    assert.equal((await applyWorshipSyncBibleDatabaseSecurity(provisioner)).changed, false, "Bible security provisioning should be idempotent");
+    assert.equal((await inspectWorshipSyncBibleDatabaseSecurity(provisioner)).secured, true);
     const boardCreate = await couchRequest(couchDbUrl, `/${boardDb}`, {
       method: "PUT",
       body: {},
@@ -252,20 +318,26 @@ export const runCouchDbTenantIntegration = async ({
 
     remoteA = new PouchDB(dbUrlA, { fetch: createPouchFetch(new URL(dbUrlA).origin, tokenA, traceA) });
     remoteB = new PouchDB(dbUrlB, { fetch: createPouchFetch(new URL(dbUrlB).origin, tokenB) });
+    const bibleTrace = [];
+    remoteBibleA = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenA, bibleTrace) });
+    remoteBibleB = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenB) });
 
     const tokenAResponse = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(credentialsA.token) });
     const tokenBResponse = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(credentialsB.token) });
     assert.equal(tokenAResponse.response.status, 200);
     assert.equal(tokenAResponse.json?.userCtx?.name, `user-a-${suffix}`);
     assert.ok(tokenAResponse.json?.userCtx?.roles?.includes(ensuredA.expectedMemberRole));
+    assert.ok(tokenAResponse.json?.userCtx?.roles?.includes(BIBLE_READER_ROLE));
     assert.equal(tokenBResponse.response.status, 200);
     assert.equal(tokenBResponse.json?.userCtx?.name, `user-b-${suffix}`);
     const workstationCredential = getCredential(`church-${suffix}-a`, churchAKey, `device-${suffix}`, "music", "workstation");
     const workstationSession = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(workstationCredential.token) });
     assert.equal(workstationSession.json?.userCtx?.name, `workstation:device-${suffix}`);
+    assert.ok(workstationSession.json?.userCtx?.roles?.includes(BIBLE_READER_ROLE));
 
     await expectDenied(couchDbUrl, `/${dbA}/_all_docs?limit=0`, undefined, "anonymous church A");
     await expectDenied(couchDbUrl, `/${dbB}/_all_docs?limit=0`, undefined, "anonymous church B");
+    await expectDenied(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, undefined, "anonymous shared Bible");
     const allowedA = await couchRequest(couchDbUrl, `/${dbA}/_all_docs?limit=0`, { auth: authenticate(credentialsA.token) });
     const allowedB = await couchRequest(couchDbUrl, `/${dbB}/_all_docs?limit=0`, { auth: authenticate(credentialsB.token) });
     assert.equal(allowedA.response.status, 200);
@@ -273,6 +345,13 @@ export const runCouchDbTenantIntegration = async ({
     await expectDenied(couchDbUrl, `/${dbB}/_all_docs?limit=0`, authenticate(credentialsA.token), "A to B");
     await expectDenied(couchDbUrl, `/${dbA}/_all_docs?limit=0`, authenticate(credentialsB.token), "B to A");
     await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, authenticate(credentialsA.token), "tenant JWT to shared boards");
+    await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, authenticate(credentialsB.token), "Church B JWT to shared boards");
+    const bibleReadByA = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(credentialsA.token) });
+    const bibleReadByB = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(credentialsB.token) });
+    const bibleReadByWorkstation = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(workstationCredential.token) });
+    assert.equal(bibleReadByA.response.status, 200, "authorized Church A can read the shared Bible database");
+    assert.equal(bibleReadByB.response.status, 200, "authorized Church B can read the same shared Bible database");
+    assert.equal(bibleReadByWorkstation.response.status, 200, "eligible workstation can read the shared Bible database");
     await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, undefined, "anonymous shared boards");
     await expectDenied(couchDbUrl, "/_all_dbs", authenticate(credentialsA.token), "tenant JWT _all_dbs");
     await expectDenied(couchDbUrl, `/worship-sync-unauthorized-${suffix}`, authenticate(credentialsA.token), "tenant database creation", {
@@ -280,6 +359,11 @@ export const runCouchDbTenantIntegration = async ({
       headers: { "Content-Type": "application/json" },
       body: {},
     });
+    assert.throws(
+      () => getCredential(`church-${suffix}-a`, churchAKey, `unauthorized-${suffix}`, "none"),
+      { statusCode: 403 },
+      "an authenticated session without content/Bible entitlements cannot acquire Bible access",
+    );
 
     const seed = await couchRequest(couchDbUrl, `/${dbA}/_bulk_docs`, {
       method: "POST",
@@ -306,12 +390,216 @@ export const runCouchDbTenantIntegration = async ({
     });
     assertBulkDocsAccepted(seedB, 1, "Church B seed bulk write");
 
+    const bibleSeed = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_bulk_docs`, {
+      method: "POST",
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+      body: {
+        docs: [
+          {
+            _id: "asv-Genesis-1",
+            version: "asv",
+            book: "Genesis",
+            chapter: "1",
+            verses: [
+              { index: 0, name: "1", text: "Synthetic beginning." },
+              { index: 1, name: "2", text: "Synthetic second verse." },
+            ],
+            isFromBibleGateway: true,
+            lastUpdated: new Date().toISOString(),
+          },
+          {
+            _id: "asv-Genesis-2",
+            version: "asv",
+            book: "Genesis",
+            chapter: "2",
+            verses: [{ index: 0, name: "1", text: "Synthetic second chapter." }],
+            isFromBibleGateway: true,
+            lastUpdated: new Date().toISOString(),
+          },
+          {
+            _id: "asv-John-1",
+            version: "asv",
+            book: "John",
+            chapter: "1",
+            verses: [{ index: 0, name: "1", text: "Synthetic Word." }],
+            isFromBibleGateway: true,
+            lastUpdated: new Date().toISOString(),
+          },
+        ],
+      },
+    });
+    assertBulkDocsAccepted(bibleSeed, 3, "Bible maintenance seed");
+
+    const authorizedBibleDoc = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-Genesis-1`, {
+      auth: authenticate(credentialsA.token),
+    });
+    assert.equal(authorizedBibleDoc.response.status, 200);
+    assert.equal(authorizedBibleDoc.json.book, "Genesis");
+    assert.equal(authorizedBibleDoc.json.verses[0].text, "Synthetic beginning.");
+
+    const clientCreate = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/client-create`, {
+      method: "PUT",
+      auth: authenticate(credentialsA.token),
+      headers: { "Content-Type": "application/json" },
+      body: { _id: "client-create", book: "Genesis", chapter: "3", verses: [] },
+    });
+    assert.ok(deniedStatus.has(clientCreate.response.status), "Bible reader cannot create scripture documents");
+    const clientUpdate = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-Genesis-1`, {
+      method: "PUT",
+      auth: authenticate(credentialsA.token),
+      headers: { "Content-Type": "application/json" },
+      body: { ...authorizedBibleDoc.json, verses: [{ index: 0, name: "1", text: "Unauthorized edit." }] },
+    });
+    assert.ok(deniedStatus.has(clientUpdate.response.status), "Bible reader cannot update scripture documents");
+    const clientDelete = await couchRequest(
+      couchDbUrl,
+      `/${BIBLE_DATABASE_NAME}/asv-John-1?rev=${encodeURIComponent((await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-John-1`, { auth: adminAuth })).json._rev)}`,
+      { method: "DELETE", auth: authenticate(credentialsA.token) },
+    );
+    assert.ok(deniedStatus.has(clientDelete.response.status), "Bible reader cannot delete scripture documents");
+
+    const fullBibleCredential = credentialsA;
+    const churchAdminBibleCredential = getCredential(
+      `church-${suffix}-a`,
+      churchAKey,
+      `church-admin-${suffix}`,
+      "none",
+      "human",
+      "admin",
+    );
+    for (const [label, credential] of [
+      ["Full-access church user", fullBibleCredential],
+      ["church administrator", churchAdminBibleCredential],
+    ]) {
+      const write = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/${encodeURIComponent(`client-${label.replaceAll(" ", "-")}`)}`, {
+        method: "PUT",
+        auth: authenticate(credential.token),
+        headers: { "Content-Type": "application/json" },
+        body: { _id: `client-${label.replaceAll(" ", "-")}`, book: "Genesis", chapter: "4", verses: [] },
+      });
+      assert.ok(deniedStatus.has(write.response.status), `${label} cannot write remote Bible documents`);
+    }
+    const readerBulk = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_bulk_docs`, {
+      method: "POST",
+      auth: authenticate(credentialsB.token),
+      headers: { "Content-Type": "application/json" },
+      body: {
+        docs: [
+          { _id: "bulk-reader-create", book: "John", chapter: "2", verses: [] },
+          { _id: "bulk-reader-create-2", book: "John", chapter: "3", verses: [] },
+        ],
+      },
+    });
+    assertBulkDocsDenied(readerBulk, 2, "Bible reader bulk create");
+
+    const bibleHistory = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-Genesis-2?revs=true`, {
+      auth: authenticate(credentialsA.token),
+    });
+    assert.equal(bibleHistory.response.status, 200);
+    const bibleDeleteHistory = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-Genesis-1?revs=true`, {
+      auth: authenticate(credentialsA.token),
+    });
+    assert.equal(bibleDeleteHistory.response.status, 200);
+    const bibleRevisionHash = randomBytes(16).toString("hex");
+    const replicatedBibleUpdate = {
+      ...bibleHistory.json,
+      verses: [{ index: 0, name: "1", text: "Unauthorized replicated revision." }],
+      _rev: `${bibleHistory.json._revisions.start + 1}-${bibleRevisionHash}`,
+      _revisions: {
+        start: bibleHistory.json._revisions.start + 1,
+        ids: [bibleRevisionHash, ...bibleHistory.json._revisions.ids],
+      },
+    };
+    const bibleTombstoneHash = randomBytes(16).toString("hex");
+    const bibleDeleteRevisions = bibleDeleteHistory.json._revisions;
+    const replicatedBibleDelete = {
+      _id: "asv-Genesis-1",
+      _deleted: true,
+      _rev: `${bibleDeleteRevisions.start + 1}-${bibleTombstoneHash}`,
+      _revisions: {
+        start: bibleDeleteRevisions.start + 1,
+        ids: [bibleTombstoneHash, ...bibleDeleteRevisions.ids],
+      },
+    };
+    const bibleCreateHash = randomBytes(16).toString("hex");
+    const replicatedBibleBulk = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_bulk_docs`, {
+      method: "POST",
+      auth: authenticate(credentialsA.token),
+      headers: { "Content-Type": "application/json" },
+      body: {
+        docs: [
+          {
+            _id: `asv-Unauthorized-${suffix}`,
+            _rev: `1-${bibleCreateHash}`,
+            _revisions: { start: 1, ids: [bibleCreateHash] },
+            book: "Genesis",
+            chapter: "99",
+            verses: [],
+          },
+          replicatedBibleUpdate,
+          replicatedBibleDelete,
+        ],
+        new_edits: false,
+      },
+    });
+    assertBulkDocsDenied(replicatedBibleBulk, 3, "Bible reader replicated bulk update/create/delete");
+
+    await expectDenied(couchDbUrl, `/${BIBLE_DATABASE_NAME}`, authenticate(credentialsA.token), "client Bible database delete", { method: "DELETE" });
+    await expectSecurityWriteDenied(couchDbUrl, BIBLE_DATABASE_NAME, authenticate(credentialsA.token), adminAuth, "Bible reader _security write");
+    const bibleValidator = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_design/worshipsync_bible_security`, { auth: adminAuth });
+    assert.equal(bibleValidator.response.status, 200);
+    const bibleValidatorAttack = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_design/worshipsync_bible_security`, {
+      method: "PUT",
+      auth: authenticate(credentialsA.token),
+      headers: { "Content-Type": "application/json" },
+      body: { ...bibleValidator.json, validate_doc_update: "function(){return;}" },
+    });
+    assert.ok(deniedStatus.has(bibleValidatorAttack.response.status), "Bible reader cannot modify the validator design document");
     const localPull = new PouchDB(localNames[0]);
     localDbs.push(localPull);
-    const initialPull = await remoteA.replicate.to(localPull, { retry: false });
+    bibleLocal = new PouchDB(localNames[8]);
+    localDbs.push(bibleLocal);
+    const [initialPull, initialBiblePull] = await Promise.all([
+      remoteA.replicate.to(localPull, { retry: false }),
+      remoteBibleA.replicate.to(bibleLocal, { retry: false }),
+    ]);
     assert.equal((await localPull.get("legacy-song")).name, "Synthetic hymn");
     assert.ok(traceA.some((entry) => entry.includes("/_local/")), "replication should create CouchDB checkpoints");
     assert.ok(traceA.some((entry) => entry.includes("/_changes")), "PouchDB should use CouchDB changes feed");
+    assert.equal(initialBiblePull.ok, true);
+    assert.equal((await bibleLocal.get("asv-Genesis-1")).verses[0].text, "Synthetic beginning.");
+    assert.equal((await bibleLocal.get("asv-John-1")).book, "John");
+    assert.ok(bibleTrace.some((entry) => entry.includes("/_local/")), "Bible replication should create CouchDB checkpoints");
+    assert.ok(bibleTrace.some((entry) => entry.includes("/_changes")), "Bible PouchDB should use CouchDB changes feed");
+
+    const bibleMaintenanceDoc = await couchRequest(
+      couchDbUrl,
+      `/${BIBLE_DATABASE_NAME}/asv-Genesis-1`,
+      { auth: adminAuth },
+    );
+    assert.equal(bibleMaintenanceDoc.response.status, 200);
+    const bibleMaintenanceUpdate = await couchRequest(
+      couchDbUrl,
+      `/${BIBLE_DATABASE_NAME}/asv-Genesis-1`,
+      {
+        method: "PUT",
+        auth: adminAuth,
+        headers: { "Content-Type": "application/json" },
+        body: {
+          ...bibleMaintenanceDoc.json,
+          verses: [{ index: 0, name: "1", text: "Updated by authorized server maintenance." }],
+          lastUpdated: new Date().toISOString(),
+        },
+      },
+    );
+    assert.equal(bibleMaintenanceUpdate.response.status, 201, "authorized server maintenance can update Bible documents");
+    const incrementalBiblePull = await remoteBibleA.replicate.to(bibleLocal, { retry: false });
+    assert.equal(incrementalBiblePull.ok, true);
+    assert.equal((await bibleLocal.get("asv-Genesis-1")).verses[0].text, "Updated by authorized server maintenance.");
+    const checkpointBibleReplay = await remoteBibleA.replicate.to(bibleLocal, { retry: false });
+    assert.equal(checkpointBibleReplay.docs_read, 0, "the Bible checkpoint avoids another full pull when there are no changes");
+    assert.ok(bibleTrace.some((entry) => entry.includes("/_local/")), "Bible checkpoints should be reused across pulls");
 
     const replayTraceStart = traceA.length;
     await remoteA.replicate.to(localPull, { retry: false });
@@ -320,9 +608,119 @@ export const runCouchDbTenantIntegration = async ({
     assert.equal(initialPull.ok, true);
     const localPullB = new PouchDB(localNames[6]);
     localDbs.push(localPullB);
-    const initialPullB = await remoteB.replicate.to(localPullB, { retry: false });
+    bibleLocalB = new PouchDB(localNames[9]);
+    localDbs.push(bibleLocalB);
+    const [initialPullB, initialBiblePullB] = await Promise.all([
+      remoteB.replicate.to(localPullB, { retry: false }),
+      remoteBibleB.replicate.to(bibleLocalB, { retry: false }),
+    ]);
     assert.equal(initialPullB.ok, true);
     assert.equal((await localPullB.get("church-b-seed")).text, "Synthetic church B");
+    assert.equal(initialBiblePullB.ok, true);
+    assert.equal((await bibleLocalB.get("asv-Genesis-1")).book, "Genesis");
+
+    const deniedBibleLocal = new PouchDB(localNames[10]);
+    localDbs.push(deniedBibleLocal);
+    await deniedBibleLocal.put({
+      _id: `asv-local-only-${suffix}`,
+      version: "asv",
+      book: "Genesis",
+      chapter: "99",
+      verses: [{ index: 0, name: "1", text: "Must remain local." }],
+    });
+    const deniedBibleEvents = [];
+    const deniedBiblePush = deniedBibleLocal.replicate.to(remoteBibleA, { retry: false });
+    deniedBiblePush.on("denied", (error) => deniedBibleEvents.push(error));
+    const deniedBibleOutcome = await deniedBiblePush.then(
+      (result) => ({ result }),
+      (error) => ({ error }),
+    );
+    assert.ok(
+      deniedBibleEvents.length > 0 || deniedBibleOutcome.error || deniedBibleOutcome.result?.docs_written === 0,
+      "ordinary PouchDB replicated bulk writes must be rejected by the Bible validator",
+    );
+    assert.equal((await deniedBibleLocal.get(`asv-local-only-${suffix}`)).verses[0].text, "Must remain local.");
+    assert.equal(await remoteBibleA.get(`asv-local-only-${suffix}`).then(() => true, () => false), false);
+    assert.ok(bibleTrace.some((entry) => entry.includes("/_local/")), "Bible push denial must not break checkpoint handling");
+
+    const noBibleRoleToken = makeRawJwt({
+      privateKey,
+      kid,
+      payload: {
+        sub: `content-only-${suffix}`,
+        iss: issuer,
+        aud: audience,
+        iat: Math.floor(Date.now() / 1000),
+        exp: Math.floor(Date.now() / 1000) + 300,
+        jti: randomUUID(),
+        "_couchdb.roles": [ensuredA.expectedMemberRole],
+      },
+    });
+    await expectDenied(
+      couchDbUrl,
+      `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`,
+      authenticate(noBibleRoleToken),
+      "content-only credential without Bible reader role",
+    );
+    assert.equal(
+      (await bibleLocal.get("asv-Genesis-1")).verses[0].text,
+      "Updated by authorized server maintenance.",
+      "Bible cache remains readable after remote authentication failure",
+    );
+
+    let networkFailures = 0;
+    const networkTrace = [];
+    const networkTransport = createPouchTransport(
+      new URL(bibleDbUrl).origin,
+      tokenA,
+      networkTrace,
+      async (request) => {
+        if (new URL(request.url).pathname.endsWith("/_changes") && networkFailures === 0) {
+          networkFailures += 1;
+          throw new TypeError("synthetic temporary network failure");
+        }
+        return fetch(request);
+      },
+    );
+    const networkRemote = new PouchDB(bibleDbUrl, {
+      fetch: networkTransport.createFetch(tokenA.scope, new URL(bibleDbUrl).origin),
+    });
+    const networkLocal = new PouchDB(localNames[11]);
+    localDbs.push(networkLocal);
+    const networkPull = networkRemote.replicate.to(networkLocal, { retry: true });
+    const networkPullResult = await withTimeout(
+      networkPull,
+      25_000,
+      "Bible replication did not recover from a temporary network failure.",
+    );
+    assert.ok(networkFailures > 0, "the first Bible pull must encounter the injected network failure");
+    assert.equal(networkPullResult.ok, true);
+    assert.equal((await networkLocal.get("asv-Genesis-1")).book, "Genesis");
+    await networkRemote.close();
+    networkTransport.clearScope();
+
+    const switchTrace = [];
+    const switchTransport = createPouchTransport(new URL(bibleDbUrl).origin, tokenA, switchTrace);
+    const switchRemote = new PouchDB(bibleDbUrl, {
+      fetch: switchTransport.createFetch(tokenA.scope, new URL(bibleDbUrl).origin),
+    });
+    const switchLocal = bibleLocal;
+    const switchPull = switchRemote.replicate.to(switchLocal, { live: true, retry: true });
+    await withTimeout(
+      (async () => {
+        while (!switchTrace.some((entry) => entry.includes("/_changes"))) await delay(10);
+      })(),
+      10000,
+      "Bible live pull did not issue its changes request before the session switch.",
+    );
+    switchPull.cancel();
+    switchTransport.setScope(tokenB.scope);
+    const switchedResult = await switchPull;
+    assert.equal(switchedResult.status, "cancelled", "Bible pull should retire cleanly on session switch");
+    assert.equal((await switchLocal.get("asv-Genesis-1")).book, "Genesis", "session switching preserves the local Bible cache");
+    assert.ok(switchTrace.some((entry) => entry.includes("/_changes")), "the cancelled switch pull should have used the real changes feed");
+    await switchRemote.close();
+    switchTransport.clearScope();
 
     await localPull.put({ _id: "full-write", type: "free", docType: "item", text: "kept local and synced" });
     const fullPush = await localPull.replicate.to(remoteA, { retry: false });
@@ -882,6 +1280,7 @@ export const runCouchDbTenantIntegration = async ({
         renewalCount += 1;
         return renewalCount === 1 ? {
           database: dbA,
+          authorizedDatabases: [dbA, BIBLE_DATABASE_NAME],
           token: renewalState.token,
           expiresAt: new Date(Date.now() + 4 * 60_000).toISOString(),
         } : renewedCredential();
@@ -897,6 +1296,7 @@ export const runCouchDbTenantIntegration = async ({
       jti: randomUUID(),
       "_couchdb.roles": [
         ensuredA.expectedMemberRole,
+        BIBLE_READER_ROLE,
         `ws:content:${(await import("../../server/couchDbJwt.js")).getCouchDbTenantRoles(dbA).tenantId}:full`,
       ],
     };
@@ -912,35 +1312,104 @@ export const runCouchDbTenantIntegration = async ({
       liveSync.once("active", () => { clearTimeout(timeout); resolve(); });
       liveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
     });
+
+    let bibleRenewalCount = 0;
+    const renewedBibleCredential = () => getCredential(`church-${suffix}-a`, churchAKey, `bible-renewal-${suffix}`, "full");
+    const bibleRenewalState = {
+      scope: { churchId: `church-${suffix}-a`, accountId: `bible-renewal-${suffix}`, databaseKey: churchAKey },
+      current: async () => {
+        bibleRenewalCount += 1;
+        return bibleRenewalCount === 1 ? {
+          database: dbA,
+          authorizedDatabases: [dbA, BIBLE_DATABASE_NAME],
+          token: bibleRenewalState.token,
+          expiresAt: new Date(Date.now() + 4 * 60_000).toISOString(),
+        } : renewedBibleCredential();
+      },
+      token: "",
+    };
+    const bibleShortPayload = {
+      sub: `bible-renewal-${suffix}`,
+      iss: issuer,
+      aud: audience,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 2,
+      jti: randomUUID(),
+      "_couchdb.roles": [
+        ensuredA.expectedMemberRole,
+        BIBLE_READER_ROLE,
+        `ws:content:${(await import("../../server/couchDbJwt.js")).getCouchDbTenantRoles(dbA).tenantId}:full`,
+      ],
+    };
+    bibleRenewalState.token = makeRawJwt({ privateKey, kid, payload: bibleShortPayload });
+    renewalBibleRemote = new PouchDB(bibleDbUrl, {
+      fetch: createPouchFetch(new URL(bibleDbUrl).origin, bibleRenewalState),
+    });
+    const bibleRenewalLocal = new PouchDB(localNames[12]);
+    localDbs.push(bibleRenewalLocal);
+    bibleLiveSync = renewalBibleRemote.replicate.to(bibleRenewalLocal, {
+      live: true,
+      retry: true,
+      batch_size: 1000,
+      batches_limit: 25,
+    });
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("Bible live replication did not become active.")), 10000);
+      bibleLiveSync.once("active", () => { clearTimeout(timeout); resolve(); });
+      bibleLiveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
+    });
     await delay(2500);
     await renewalLocal.put({ _id: "renewal-offline-edit", type: "free", docType: "item", text: "survived credential expiry" });
     const renewalSynced = await waitForDocument(renewalRemote, "renewal-offline-edit", 15000);
     assert.equal(renewalSynced.text, "survived credential expiry");
     assert.ok(renewalCount > 0, "live PouchDB replication should renew an expired JWT after 401");
+    const renewalBibleDoc = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-John-1`, { auth: adminAuth });
+    assert.equal(renewalBibleDoc.response.status, 200);
+    const renewalBibleUpdate = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/asv-John-1`, {
+      method: "PUT",
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+      body: { ...renewalBibleDoc.json, verses: [{ index: 0, name: "1", text: "Updated after Bible token expiry." }] },
+    });
+    assert.equal(renewalBibleUpdate.response.status, 201);
+    await waitForDocumentValue(
+      bibleRenewalLocal,
+      "asv-John-1",
+      (document) => document.verses?.[0]?.text,
+      "Updated after Bible token expiry.",
+    );
+    assert.ok(bibleRenewalCount > 1, "Bible replication should renew its credential after an expired JWT is rejected");
     liveSync.cancel();
+    bibleLiveSync.cancel();
 
     console.log("PASS anonymous and tenant-scoped authorization matrix");
+    console.log("PASS shared Bible authorization, read-only validation, maintenance access, and tenant/board isolation");
     console.log("PASS capability validation, protected CouchDB endpoints, JWT expiry, and trusted signing key checks");
-    console.log("PASS PouchDB pull, push, bulk docs, attachment, conflict, tombstone, and checkpoint replication");
-    console.log("PASS live replication credential renewal and preservation of offline edits");
+    console.log("PASS concurrent Bible/content pulls, incremental updates, checkpoints, denied writes, network recovery, cancellation, and session switching");
+    console.log("PASS live Bible/content credential renewal and preservation of offline data");
     console.log("PASS revoked synthetic legacy Basic user cannot access its tenant database; AuthSession cookies are rejected");
   } catch (error) {
     integrationFailure = error;
-    console.error(`CouchDB integration test failed: ${error?.message || "unknown error"}`);
+    console.error(`CouchDB integration test failed: ${error?.stack || error?.message || "unknown error"}`);
     throw error;
   } finally {
     const cleanupProgress = (message) => {
       if (integrationFailure) console.error(`CouchDB integration cleanup: ${message}`);
     };
     liveSync?.cancel();
+    bibleLiveSync?.cancel();
     cleanupProgress("closing reader database");
     await readerDb?.close().catch(() => undefined);
     cleanupProgress("closing renewal database");
     await renewalRemote?.close().catch(() => undefined);
+    await renewalBibleRemote?.close().catch(() => undefined);
     cleanupProgress("closing Church A database");
     await remoteA?.close().catch(() => undefined);
     cleanupProgress("closing Church B database");
     await remoteB?.close().catch(() => undefined);
+    cleanupProgress("closing shared Bible database connections");
+    await remoteBibleA?.close().catch(() => undefined);
+    await remoteBibleB?.close().catch(() => undefined);
     cleanupProgress("closing Music database");
     await musicDb?.close().catch(() => undefined);
     cleanupProgress("closing full access retry database");
@@ -952,5 +1421,6 @@ export const runCouchDbTenantIntegration = async ({
     await couchRequest(couchDbUrl, `/${dbA}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
     await couchRequest(couchDbUrl, `/${dbB}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
     await couchRequest(couchDbUrl, `/${boardDb}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
+    await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
   }
 };

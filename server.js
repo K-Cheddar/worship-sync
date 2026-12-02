@@ -64,6 +64,7 @@ import {
 import {
   issueCouchDbJwt,
 } from "./server/couchDbJwt.js";
+import { ensureWorshipSyncBibleDatabaseSecure } from "./server/couchBibleDatabase.js";
 import {
   createCouchDbCredentialsHandler,
   setNoStoreHeaders,
@@ -4171,6 +4172,12 @@ app.get(
     resolveRequestBootstrap,
     ensureDatabaseSecure: (database) =>
       ensureNewWorshipSyncContentDatabaseSecure(database, {
+        host: process.env.COUCHDB_HOST,
+        user: process.env.COUCHDB_PROVISIONER_USER,
+        password: process.env.COUCHDB_PROVISIONER_PASSWORD,
+      }),
+    ensureBibleDatabaseSecure: () =>
+      ensureWorshipSyncBibleDatabaseSecure({
         host: process.env.COUCHDB_HOST,
         user: process.env.COUCHDB_PROVISIONER_USER,
         password: process.env.COUCHDB_PROVISIONER_PASSWORD,

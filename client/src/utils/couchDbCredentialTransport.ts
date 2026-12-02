@@ -3,6 +3,7 @@ const RENEWAL_RETRY_MS = 30_000;
 const REQUEST_RENEWAL_MARGIN_MS = 15_000;
 const AUTH_RECOVERY_LIMIT = 1;
 const CREDENTIAL_REQUEST_TIMEOUT_MS = 15_000;
+export const BIBLE_DATABASE_NAME = "worship-sync-bibles";
 
 export type CouchDbCredentialScope = {
   churchId: string;
@@ -12,12 +13,14 @@ export type CouchDbCredentialScope = {
 
 type ScopedCredentialResponse = {
   database?: unknown;
+  authorizedDatabases?: unknown;
   token?: unknown;
   expiresAt?: unknown;
 };
 
 type CachedCredential = {
   database: string;
+  authorizedDatabases: string[];
   token: string;
   expiresAt: number;
   scopeId: string;
@@ -98,16 +101,28 @@ const validateCredential = (
   database: string,
   now: number,
 ) => {
+  const authorizedDatabases = Array.isArray(value?.authorizedDatabases)
+    ? value.authorizedDatabases
+    : [];
+  const authorizationMatches = authorizedDatabases.every((authorized) => typeof authorized === "string") &&
+    [
+      [database],
+      [database, BIBLE_DATABASE_NAME],
+    ].some((expected) =>
+      authorizedDatabases.length === expected.length &&
+      expected.every((name) => authorizedDatabases.includes(name)),
+    );
   const expiresAt = typeof value?.expiresAt === "string" ? Date.parse(value.expiresAt) : Number.NaN;
   if (
     value?.database !== database ||
+    !authorizationMatches ||
     typeof value?.token !== "string" || !value.token ||
     !Number.isFinite(expiresAt) || expiresAt <= now ||
     expiresAt > now + 5 * 60_000 + 30_000
   ) {
     throw new Error("The scoped CouchDB credential response was invalid.");
   }
-  return { database, token: value.token, expiresAt };
+  return { database, authorizedDatabases: [...authorizedDatabases], token: value.token, expiresAt };
 };
 
 /**
@@ -287,7 +302,11 @@ export const createScopedCouchDbCredentialTransport = ({
     }
     const couchOrigin = parsedBase.origin;
     const database = normalizeDatabaseName(scope.databaseKey);
-    const databasePath = `/${encodeURIComponent(database)}`;
+    const candidateDatabases = [database, BIBLE_DATABASE_NAME];
+    const candidatePaths = new Map(candidateDatabases.map((name) => [
+      `/${encodeURIComponent(name)}`,
+      name,
+    ]));
     const scopeId = getScopeId(scope);
     const handleGeneration = generation;
 
@@ -297,11 +316,11 @@ export const createScopedCouchDbCredentialTransport = ({
         ? String(input.url)
         : String(input);
       const target = new URL(requestUrl, couchOrigin);
-      if (
-        target.origin !== couchOrigin || target.username || target.password ||
-        (target.pathname !== databasePath && !target.pathname.startsWith(`${databasePath}/`))
-      ) {
-        throw new Error("CouchDB credentials cannot be sent to another origin.");
+      const authorizedDatabase = [...candidatePaths.entries()].find(([databasePath]) =>
+        target.pathname === databasePath || target.pathname.startsWith(`${databasePath}/`),
+      )?.[1];
+      if (target.origin !== couchOrigin || target.username || target.password || !authorizedDatabase) {
+        throw new Error("CouchDB credentials cannot be sent outside the configured origin and authorized database paths.");
       }
 
         const template = RequestImpl(input, {
@@ -313,6 +332,11 @@ export const createScopedCouchDbCredentialTransport = ({
       const waitSignal = combineAbortSignals([template.signal, scopeSignal]);
       try {
         let credential = await currentCredential(scope, handleGeneration, waitSignal.signal);
+        if (!credential.authorizedDatabases.includes(authorizedDatabase)) {
+          const error = new Error("The scoped CouchDB credential does not authorize this database path.");
+          Object.assign(error, { status: 403, name: "forbidden" });
+          throw error;
+        }
         const send = async (token: string) => {
           assertCurrentScope(scopeId, handleGeneration);
           throwIfAborted(waitSignal.signal);

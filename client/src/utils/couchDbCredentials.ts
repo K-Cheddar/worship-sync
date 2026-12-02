@@ -2,6 +2,7 @@ import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import {
   CouchDbCredentialScopeChangedError,
   createScopedCouchDbCredentialTransport,
+  BIBLE_DATABASE_NAME,
 } from "./couchDbCredentialTransport";
 
 export type CouchDbCredentialScope = {
@@ -11,6 +12,7 @@ export type CouchDbCredentialScope = {
 };
 
 export { CouchDbCredentialScopeChangedError };
+export { BIBLE_DATABASE_NAME };
 
 const credentialTransport = createScopedCouchDbCredentialTransport({
   fetchImpl: (request) => globalThis.fetch(request),

@@ -6,6 +6,7 @@ import {
   issueCouchDbJwt,
   resolveCouchDbCapabilities,
 } from "./couchDbJwt.js";
+import { BIBLE_DATABASE_NAME, BIBLE_READER_ROLE } from "./couchDbConstants.js";
 
 const humanBootstrap = (overrides = {}) => ({
   authenticated: true,
@@ -136,11 +137,34 @@ test("JWT issuer creates a short-lived RS256 tenant token without admin roles", 
   assert.equal(payload.iss, "worshipsync-test");
   assert.equal(payload.aud, "worshipsync-content-test");
   assert.equal(payload.exp - payload.iat, 300);
-  assert.deepEqual(payload["_couchdb.roles"], [roles.member, roles.music]);
+  assert.deepEqual(payload["_couchdb.roles"], [roles.member, BIBLE_READER_ROLE, roles.music]);
   assert.equal(payload["_couchdb.roles"].includes("_admin"), false);
   assert.equal(result.database, "worship-sync-church-a");
+  assert.deepEqual(result.authorizedDatabases, ["worship-sync-church-a", BIBLE_DATABASE_NAME]);
   assert.equal(Date.parse(result.expiresAt), payload.exp * 1000);
   assert.equal(signaturePart.length > 0, true);
+});
+
+test("content-only credentials omit the Bible role and database path", () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const result = issueCouchDbJwt({
+    bootstrap: humanBootstrap({ controllerAccess: "music" }),
+    privateKey,
+    keyId: "content-only-key",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+    now: 1_800_000_000_000,
+    lifetimeSeconds: 300,
+    includeBibleDatabase: false,
+  });
+  const payload = JSON.parse(Buffer.from(result.token.split(".")[1], "base64url").toString("utf8"));
+  const roles = getCouchDbTenantRoles("church-a");
+  assert.deepEqual(result.authorizedDatabases, ["worship-sync-church-a"]);
+  assert.deepEqual(payload["_couchdb.roles"], [roles.member, roles.music]);
 });
 
 test("service planner JWT contains only the tenant membership role", () => {
@@ -166,7 +190,7 @@ test("service planner JWT contains only the tenant membership role", () => {
   });
   const payload = JSON.parse(Buffer.from(result.token.split(".")[1], "base64url").toString("utf8"));
   const tenantRoles = getCouchDbTenantRoles("church-a");
-  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member]);
+  assert.deepEqual(payload["_couchdb.roles"], [tenantRoles.member, BIBLE_READER_ROLE]);
   assert.equal(payload["_couchdb.roles"].includes(tenantRoles.full), false);
   assert.equal(payload["_couchdb.roles"].includes(tenantRoles.music), false);
 });
