@@ -865,19 +865,18 @@ const ControllerInfoProvider = ({ children }: any) => {
     });
     republishCreditsRef.current = credits.republishActive;
     let previouslyConnected = globalFireDbInfo.isConnected;
-    const invalidateWhenFirebaseDisconnects = () => {
+    const republishCreditsOnFirebaseReconnect = () => {
       if (!active) return;
       if (!globalFireDbInfo.isConnected) {
         previouslyConnected = false;
-        contentDatabaseSessionRef.current?.invalidateLiveReplication();
       } else if (!previouslyConnected) {
         previouslyConnected = true;
         republishCreditsRef.current?.();
       }
     };
-    invalidateWhenFirebaseDisconnects();
+    republishCreditsOnFirebaseReconnect();
     const unsubscribePresence = subscribeToActiveControllerPresence(
-      invalidateWhenFirebaseDisconnects,
+      republishCreditsOnFirebaseReconnect,
     );
     return () => {
       active = false;

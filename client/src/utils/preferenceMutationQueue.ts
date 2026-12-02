@@ -1,7 +1,11 @@
 import type PouchDB from "pouchdb-browser";
 import type { PreferenceMutationValues } from "./persistPreferenceMutation";
 
-export type PreferenceMutationSection = "preferences" | "quickLinks" | "monitorSettings";
+export type PreferenceMutationSection =
+  | "preferences"
+  | "quickLinks"
+  | "monitorSettings"
+  | "monitorSettingsFirebase";
 
 export type PendingPreferenceMutation = {
   sequence: number;

@@ -180,5 +180,7 @@ export const mergeSettingsFields = <T extends Record<string, unknown>>(
 export type PreferenceMutationValues = {
   preferences?: Partial<PreferencesType>;
   monitorSettings?: Partial<MonitorSettingsType>;
+  /** Firebase mirror work is acknowledged independently from the PouchDB document. */
+  monitorSettingsFirebase?: Partial<MonitorSettingsType>;
   quickLinks?: QuickLinkMutation[];
 };

@@ -4860,7 +4860,10 @@ listenerMiddleware.startListening({
       listenerApi.getOriginalState() as RootState,
     );
     if (!mutation) return;
-    enqueuePreferenceMutation(dbAtStart, sessionToken, fireChurchIdAtStart, mutation);
+    const queuedMutation = fireChurchIdAtStart && mutation.monitorSettings
+      ? { ...mutation, monitorSettingsFirebase: mutation.monitorSettings }
+      : mutation;
+    enqueuePreferenceMutation(dbAtStart, sessionToken, fireChurchIdAtStart, queuedMutation);
     const isCurrentScope = () => db === dbAtStart &&
       globalFireDbInfo.churchId === fireChurchIdAtStart &&
       getContentDatabaseSessionToken(dbAtStart.name) === sessionToken;
@@ -4951,11 +4954,21 @@ listenerMiddleware.startListening({
           if (savedMonitorSettings) saved.push(savedMonitorSettings);
         }
 
-        if (savedMonitorSettings && monitorMutations.length && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
+        const firebaseMonitorMutations = pending.flatMap(({ values }) =>
+          values.monitorSettingsFirebase ? [values.monitorSettingsFirebase] : [],
+        );
+        if (firebaseMonitorMutations.length && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
           try {
             await update(
               ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
-              cleanObject(Object.assign({}, ...monitorMutations)),
+              cleanObject(Object.assign({}, ...firebaseMonitorMutations)),
+            );
+            acknowledgePreferenceMutations(
+              dbAtStart,
+              sessionToken,
+              fireChurchIdAtStart,
+              sequences,
+              "monitorSettingsFirebase",
             );
           } catch (error) {
             console.error("Could not mirror monitor settings", error);
