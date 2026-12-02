@@ -172,6 +172,7 @@ import {
   setFirebaseDiagnosticContext,
   subscribeWithPermissionRetry,
 } from "../utils/firebaseListeners";
+import { notifyFirebaseWriteSessionChanged } from "../utils/firebaseWriteSession";
 import { getAuthErrorDetails, logAuthDiagnostic } from "../utils/authDiagnostics";
 // import { useRealtimeDatabaseHealthCheck } from "@/hooks/useRealtimeDatabaseHealthCheck";
 
@@ -562,9 +563,25 @@ const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeC
     globalFireDbInfo.churchId,
     capabilities,
   ]);
-  if (nextAuthority !== observedWriteAuthority) writeAuthorityRevision += 1;
+  const authorityChanged = nextAuthority !== observedWriteAuthority;
   observedWriteAuthority = nextAuthority;
   globalFireDbInfo.writeCapabilities = capabilities;
+  if (authorityChanged) {
+    writeAuthorityRevision += 1;
+    notifyFirebaseWriteSessionChanged();
+  }
+};
+
+const setGlobalFirebaseDatabase = (database: Database | undefined) => {
+  if (globalFireDbInfo.db === database) return;
+  globalFireDbInfo.db = database;
+  notifyFirebaseWriteSessionChanged();
+};
+
+const setGlobalFirebaseConnection = (connected: boolean) => {
+  if (globalFireDbInfo.isConnected === connected) return;
+  globalFireDbInfo.isConnected = connected;
+  notifyFirebaseWriteSessionChanged();
 };
 
 const HOST_ID_STORAGE_KEY = "worshipsync_host_id";
@@ -1666,8 +1683,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setAuthError("");
       applyBootstrap(null);
       setFirebaseDb(undefined);
-      globalFireDbInfo.db = undefined;
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseDatabase(undefined);
+      setGlobalFirebaseConnection(false);
       navigate(nextPath, { replace: true });
     },
     [applyBootstrap, dispatch, navigate]
@@ -1922,8 +1939,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setIsSharedDataReady(false);
       setAuthenticatedSharedDataScope(null);
       setSharedDataTokenRemintNonce(0);
-      globalFireDbInfo.db = undefined;
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseDatabase(undefined);
+      setGlobalFirebaseConnection(false);
       // "loading" is not an authenticated-state decision. Signing out here
       // can interrupt this renderer while its server bootstrap is still in
       // flight. Definitive unauthenticated states still clear the local Auth.
@@ -1955,8 +1972,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     setFirebaseDb(undefined);
     setIsSharedDataReady(false);
     setAuthenticatedSharedDataScope(null);
-    globalFireDbInfo.db = undefined;
-    globalFireDbInfo.isConnected = false;
+    setGlobalFirebaseDatabase(undefined);
+    setGlobalFirebaseConnection(false);
 
     void getSharedDataToken({
       workstationToken: getWorkstationToken(),
@@ -1987,7 +2004,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             setFirebaseDb(_db);
             setIsSharedDataReady(true);
             setAuthenticatedSharedDataScope(targetSharedDataScope);
-            globalFireDbInfo.db = _db;
+            setGlobalFirebaseDatabase(_db);
             recordStartupDiagnostic("firebase", "shared-auth.ready", {
               durationMs: Math.round(performance.now() - sharedAuthStartedAt),
             });
@@ -2006,8 +2023,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             setFirebaseDb(undefined);
             setIsSharedDataReady(false);
             setAuthenticatedSharedDataScope(null);
-            globalFireDbInfo.db = undefined;
-            globalFireDbInfo.isConnected = false;
+            setGlobalFirebaseDatabase(undefined);
+            setGlobalFirebaseConnection(false);
             setAuthError("Could not connect live data.");
             recordStartupDiagnostic("firebase", "shared-auth.failed", {
               durationMs: Math.round(performance.now() - sharedAuthStartedAt),
@@ -2028,8 +2045,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         setFirebaseDb(undefined);
         setIsSharedDataReady(false);
         setAuthenticatedSharedDataScope(null);
-        globalFireDbInfo.db = undefined;
-        globalFireDbInfo.isConnected = false;
+        setGlobalFirebaseDatabase(undefined);
+        setGlobalFirebaseConnection(false);
         setAuthError("Could not connect live data.");
         recordStartupDiagnostic("firebase", "shared-token.failed", {
           durationMs: Math.round(performance.now() - sharedAuthStartedAt),
@@ -2565,7 +2582,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     const unsubscribe = onValue(connectedRef, (snap) => {
       const isConnected = snap.val() === true;
       const connectionChanged = globalFireDbInfo.isConnected !== isConnected;
-      globalFireDbInfo.isConnected = isConnected;
+      setGlobalFirebaseConnection(isConnected);
       if (connectionChanged) notifyActiveControllerPresenceChanged();
       setRealtimeConnected(isConnected);
       if (!isConnected) {
@@ -2622,7 +2639,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     });
 
     return () => {
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseConnection(false);
       setRealtimeConnected(false);
       unsubscribe();
       unsubscribeOffset();
@@ -3565,8 +3582,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     reloadElectronDisplayWindows();
     navigate(nextPath, { replace: true });
     setFirebaseDb(undefined);
-    globalFireDbInfo.db = undefined;
-    globalFireDbInfo.isConnected = false;
+    setGlobalFirebaseDatabase(undefined);
+    setGlobalFirebaseConnection(false);
   }, [applyBootstrap, clearPendingLinkState, dispatch, navigate, sessionKind]);
 
   const unlinkCurrentWorkstation = useCallback(async () => {

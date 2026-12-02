@@ -60,12 +60,13 @@ const project = (
     sessionToken: null,
     churchId: "test-church",
   },
+  isMusic = false,
 ) => {
   const store = makeStore();
   const stopFeed = startItemCacheSync(db, store.dispatch, { getCachedDocuments: () => [] });
   const stopProjection = startPreferencesProjection(readDb, store as never, {
     isCurrentSession: () => true,
-    isMusic: false,
+    isMusic,
     getPendingMutations: () => getPendingPreferenceMutations(
       db,
       owner.sessionToken,
@@ -100,6 +101,52 @@ it("hydrates virtual defaults through the shared feed without creating settings 
   for (const id of [PREFERENCES_POUCH_ID, QUICK_LINKS_POUCH_ID, MONITOR_SETTINGS_POUCH_ID]) {
     await expect(db.get(id)).rejects.toMatchObject({ status: 404 });
   }
+});
+
+it("initializes a fresh music controller from virtual defaults without writing PouchDB", async () => {
+  const db = database("fresh-music-preferences");
+  const store = project(db, db, undefined, true);
+  await waitFor(() => expect(store.getState().undoable.present.preferences.isInitialized).toBe(true));
+
+  const preferences = store.getState().undoable.present.preferences;
+  expect(preferences.isMusic).toBe(true);
+  expect(preferences.slidesPerRow).toBe(defaultPreferencesValue.defaultSlidesPerRowMusic);
+  expect(preferences.slidesPerRowMobile).toBe(defaultPreferencesValue.defaultSlidesPerRowMusicMobile);
+  expect(await updateSequence(db)).toBe(0);
+  await expect(db.get(PREFERENCES_POUCH_ID)).rejects.toMatchObject({ status: 404 });
+});
+
+it("sets music mode when saved preferences equal Redux defaults", async () => {
+  const db = database("saved-default-music-preferences");
+  await db.put({
+    _id: PREFERENCES_POUCH_ID,
+    preferences: defaultPreferencesValue,
+    docType: "preferences",
+  });
+  const store = project(db, db, undefined, true);
+
+  await waitFor(() => expect(store.getState().undoable.present.preferences.isInitialized).toBe(true));
+  const preferences = store.getState().undoable.present.preferences;
+  expect(preferences.isMusic).toBe(true);
+  expect(preferences.slidesPerRow).toBe(defaultPreferencesValue.defaultSlidesPerRowMusic);
+  expect(preferences.slidesPerRowMobile).toBe(defaultPreferencesValue.defaultSlidesPerRowMusicMobile);
+});
+
+it("does not reset temporary music layout adjustments on an identical saved projection", async () => {
+  const db = database("music-layout-adjustment");
+  await db.put({
+    _id: PREFERENCES_POUCH_ID,
+    preferences: defaultPreferencesValue,
+    docType: "preferences",
+  });
+  const store = project(db, db, undefined, true);
+  await waitFor(() => expect(store.getState().undoable.present.preferences.isInitialized).toBe(true));
+  store.dispatch(preferencesSlice.actions.setSlides(2));
+
+  const saved = await db.get<Record<string, unknown> & { preferences: PreferencesType }>(PREFERENCES_POUCH_ID);
+  await db.put({ ...saved, incidentalMetadata: "trigger-projection-refresh" });
+  await waitFor(() => expect(store.getState().undoable.present.preferences.slidesPerRow).toBe(2));
+  expect(store.getState().undoable.present.preferences.isMusic).toBe(true);
 });
 
 it("measures the old idle split-document branches against read-only startup", async () => {
