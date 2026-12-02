@@ -77,11 +77,13 @@ If one credit matches multiple positions, or one position matches multiple credi
 | Ambiguous schedule heading | Prefer stable IDs; otherwise apply only one-to-one heading matches. Preserve and report ambiguous credits and positions without duplicate creates. | Product-owner request, October 13, 2026. |
 | Assigned scheduled position has no corresponding credit | Create a visible credit with its heading and assigned names, append after existing credits, report **Created** after row and index are saved, and make retries duplicate-safe. | Product-owner request, October 13, 2026. |
 | Generation run ownership | Progress and results remain scoped to the originating church, database, outline, and run; writes in flight remain scoped to the original database and outline. | Product-owner request, October 13, 2026. |
+| Saved credits and active edits | The local PouchDB winner is the saved record. Incoming updates do not authorize content writes. Active drafts retain their authored fields and offer review for genuine overlaps. Existing losing leaves remain available for separate maintenance. | Credits persistence pilot request, November 29, 2026. |
 
 All product decisions for this workflow are confirmed by the approval sources above. The implementation should preserve explicit regeneration and operator edits between runs.
 
 ## Implementation references
 
+- Saved-content projection, conflict evidence, and follow-on plan: [Credits persistence and synchronization pilot](../credits-persistence-pilot.md).
 - Entry points: [CreditsEditor](../../client/src/pages/CreditsEditor/CreditsEditor.tsx); [OverlayController](../../client/src/pages/OverlayController/OverlayController.tsx)
 - Generation and schedule matching: [useGenerateCreditsFromOverlays](../../client/src/hooks/useGenerateCreditsFromOverlays.ts); [teamScheduleCredits](../../client/src/utils/teamScheduleCredits.ts)
 - Manual editing and persistence: [Credit](../../client/src/containers/Credits/Credit.tsx); [creditsSlice](../../client/src/store/creditsSlice.ts); [dbUtils](../../client/src/utils/dbUtils.ts)

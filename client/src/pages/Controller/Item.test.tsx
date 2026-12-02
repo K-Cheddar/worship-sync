@@ -16,21 +16,9 @@ import { ControllerInfoContext } from "../../context/controllerInfo";
 import { createMockControllerContext, createMockPouchDB } from "../../test/mocks";
 import { SERVICE_TIME_COUNTDOWN_ID } from "../../constants/nextServiceTimer";
 import { buildServiceTimeItem } from "../../utils/itemUtil";
-import { getSongV2SlideDocId } from "../../utils/songV2Codec";
 
 jest.mock("../../containers/ItemEditor/SlideEditor", () => () => <div data-testid="slide-editor" />);
 jest.mock("../../containers/ItemSlides/ItemSlides", () => () => <div data-testid="item-slides" />);
-let mockConflictReviewProps: any;
-jest.mock("../../containers/ItemEditor/SongV2ConflictReviewDialog", () => {
-  const React = jest.requireActual("react");
-  return {
-    __esModule: true,
-    default: (props: any) => {
-      mockConflictReviewProps = props;
-      return React.createElement("div", { "data-testid": "song-conflict-review" });
-    },
-  };
-});
 
 const doc = (id: string, overrides: Partial<DBItem> = {}): DBItem => ({
   ...itemSlice.getInitialState(), _id: id, name: id, type: "free", ...overrides,
@@ -191,93 +179,20 @@ describe("Redux presentation workspace", () => {
     expect(aux.store.getState().undoable.present.item).toMatchObject({ _id: "B", name: "Aux draft" });
   });
 
-  it("suppresses stale conflict completion after the editor item or church database owner changes", () => {
-    const { store, db, mount } = setup();
-    const ownerA = { scopeId: "controller:church-a", databaseKey: "church-a", churchId: "church-a" };
-    const ownerB = { scopeId: "controller:church-b", databaseKey: "church-b", churchId: "church-b" };
-    const songA = { ...doc("song-A", { type: "song" }), contentOwner: ownerA };
-    const conflict = { documentId: "song-v2:arrangement:song-A:main", winningRevision: "1-a", revisions: ["2-a"] };
-    try {
-      setActiveContentDatabase(ownerA, db);
-      store.dispatch(itemSlice.actions.setActiveItem(songA));
-      store.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({ item: songA, conflicts: [conflict] }));
-      mount();
-      const staleProps = mockConflictReviewProps;
-      const staleOwner = staleProps.resolutionOwner;
-
-      act(() => {
-        store.dispatch(itemSlice.actions.setActiveItem({ ...doc("song-B", { type: "song" }), contentOwner: ownerA }));
-      });
-      act(() => staleProps.onResolved(doc("song-A", { type: "song", name: "Resolved A" }), staleOwner));
-      expect(store.getState().undoable.present.item._id).toBe("song-B");
-      expect(store.getState().undoable.present.item.name).toBe("song-B");
-
-      setActiveContentDatabase(ownerB, createMockPouchDB());
-      act(() => {
-        store.dispatch(itemSlice.actions.setActiveItem(songA));
-        staleProps.onResolved(doc("song-A", { type: "song", name: "Resolved A" }), staleOwner);
-        staleProps.onConflictChanged({ hydrated: doc("song-A", { type: "song", name: "Stale A" }), conflicts: [] }, staleOwner);
-      });
-      expect(store.getState().undoable.present.item).toMatchObject({ _id: "song-A", name: "song-A" });
-      expect(store.getState().undoable.present.item.pendingSongV2Conflicts).toEqual(undefined);
-    } finally {
-      setActiveContentDatabase(null);
-    }
-  });
-
-  it("applies a conflict resolution while its original song occurrence and database still own the editor", () => {
-    const { store, db, mount } = setup();
-    const owner = { scopeId: "controller:church-a", databaseKey: "church-a", churchId: "church-a", accountId: "user-a" };
-    const currentSong = { ...doc("song-A", { type: "song" }), contentOwner: owner, listId: "outline-a" };
-    try {
-      setActiveContentDatabase(owner, db);
-      store.dispatch(itemSlice.actions.setActiveItem(currentSong));
-      store.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-        item: currentSong,
-        conflicts: [{ documentId: "song-v2:arrangement:song-A:main", winningRevision: "1-a", revisions: ["2-a"] }],
-      }));
-      mount();
-      const currentProps = mockConflictReviewProps;
-      act(() => currentProps.onResolved(doc("song-A", { type: "song", name: "Resolved A" }), currentProps.resolutionOwner));
-
-      expect(store.getState().undoable.present.item).toMatchObject({
-        _id: "song-A", name: "Resolved A", listId: "outline-a", contentOwner: owner,
-      });
-      expect(store.getState().undoable.present.item.pendingSongV2Conflicts).toBeUndefined();
-    } finally {
-      setActiveContentDatabase(null);
-    }
-  });
-
-  it("names the affected slide while leaving other song areas available", () => {
+  it("does not interrupt opening a valid saved song because historical leaves exist", () => {
     const { store, mount } = setup();
-    const song = doc("song-A", {
+    store.dispatch(itemSlice.actions.setActiveItem(doc("song-A", {
       type: "song",
-      arrangements: [{
-        id: "main",
-        name: "Master",
-        slides: [{ id: "verse-1a", type: "Verse", name: "Verse 1A", boxes: [] }],
-        formattedLyrics: [],
-        songOrder: [],
-      }],
-    });
-    store.dispatch(itemSlice.actions.setActiveItem(song));
-    store.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-      item: song,
-      conflicts: [{
-        documentId: getSongV2SlideDocId("song-A", "main", "verse-1a"),
-        winningRevision: "2-win",
-        revisions: ["2-branch"],
-      }],
-    }));
+      docType: "song-v2-root",
+      arrangements: [{ id: "main", name: "Master", formattedLyrics: [], songOrder: [], slides: [] }],
+    })));
 
     mount();
 
-    expect(screen.getByRole("status")).toHaveTextContent("Master · Verse 1A slide");
-    expect(screen.getByRole("status")).toHaveTextContent("Editing in other areas can continue.");
-    expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("slide-editor")).toBeInTheDocument();
+    expect(screen.queryByTestId("song-conflict-review")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
-
   it("rejects an old database response even when cache session and occurrence IDs have not reset yet", async () => {
     const { store, db, select } = setup();
     let resolve!: (value: unknown) => void;

@@ -325,7 +325,11 @@ async function measure(browser, label, writeLimit = 0, interruptOnce = false) {
         docsWritten: run.docs_written, failures: run.doc_write_failures, warmWrites: warm.docs_written,
         lastSeq: run.last_seq, warmSeq: warm.last_seq, sourceSeq: sourceInfo.update_seq, adapter: target.type() };
     }, { databaseUrl, writeLimit, interruptOnce, id, ids });
-    const expected = localFixtureMode ? docs : (await request(docPath + "?open_revs=all&revs=true")).map(row => row.ok);
+    const expected = localFixtureMode
+      ? docs
+      : (await Promise.all(ids.map(docId => request(
+        "/" + encodeURIComponent(docId) + "?open_revs=all&revs=true",
+      )))).flat().map(row => row.ok);
     const sorted = values => values.map(canonical).sort((a, b) => `${a._id}::${a._rev}`.localeCompare(`${b._id}::${b._rev}`));
     if (!isDeepStrictEqual(sorted(result.leaves), sorted(expected))) {
       throw new Error("Replicated leaf bodies or revision histories differ from the saved fixture.");
@@ -384,13 +388,19 @@ try {
     }
   } else {
     const baseline = await measure(browser, "unresolved");
-    const { _conflicts, ...winner } = await request(docPath + "?conflicts=true");
-    assert.equal(_conflicts.length + 1, docs.length);
-    const writes = await request("/_bulk_docs", "POST", {
-      docs: _conflicts.map(_rev => ({ _id: id, _rev, _deleted: true })),
-    });
-    assert.ok(writes.every(row => row.ok) && writes.length === _conflicts.length);
-    assert.deepEqual(await request(docPath + "?conflicts=true"), winner);
+    const { _conflicts = [], ...winner } = await request(docPath + "?conflicts=true");
+    const selectedInputRevisions = docs
+      .filter(doc => doc._id === id)
+      .map(doc => doc._rev)
+      .sort();
+    assert.deepEqual([..._conflicts, winner._rev].sort(), selectedInputRevisions);
+    if (_conflicts.length > 0) {
+      const writes = await request("/_bulk_docs", "POST", {
+        docs: _conflicts.map(_rev => ({ _id: id, _rev, _deleted: true })),
+      });
+      assert.ok(writes.every(row => row.ok) && writes.length === _conflicts.length);
+      assert.deepEqual(await request(docPath + "?conflicts=true"), winner);
+    }
     const resolved = await measure(browser, "resolved");
     if (resolved.peakMiB > baseline.peakMiB * 0.5) {
       await measure(browser, "resolved-write-limit-8", 8);

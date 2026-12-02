@@ -53,6 +53,7 @@ type SignInCodeEmailProps = {
   code: string;
   /** Opens WorshipSync with the code prefilled on the sign-in page (hash router). */
   loginWithCodeUrl?: string;
+  expiresIn?: string;
 };
 
 const signInCodeBoxStyle = {
@@ -90,18 +91,23 @@ const pairingSetupCodeTextStyle = {
   letterSpacing: "0.08em",
 };
 
-export function SignInCodeEmail({ code, loginWithCodeUrl }: SignInCodeEmailProps) {
+export function SignInCodeEmail({
+  code,
+  loginWithCodeUrl,
+  expiresIn = "10 minutes",
+}: SignInCodeEmailProps) {
   return (
     <WorshipSyncEmailLayout
-      previewText={`Your WorshipSync sign-in code is ${code}`}
-      title="Your sign-in code"
+      previewText="Use this code to sign in to WorshipSync."
+      title="Your verification code"
     >
-      <Text style={bodyText}>
-        Use this code to verify this device on WorshipSync.
-      </Text>
+      <Text style={bodyText}>Your WorshipSync verification code is:</Text>
       <Section style={signInCodeBoxStyle}>
         <Text style={signInCodeTextStyle}>{code}</Text>
       </Section>
+      <Text style={bodyText}>
+        Enter this code on the sign-in screen to sign in to WorshipSync.
+      </Text>
       {loginWithCodeUrl ? (
         <Section style={{ margin: "0 0 16px", textAlign: "center" }}>
           <Button href={loginWithCodeUrl} style={ctaButtonStyle}>
@@ -110,8 +116,8 @@ export function SignInCodeEmail({ code, loginWithCodeUrl }: SignInCodeEmailProps
         </Section>
       ) : null}
       <Text style={finePrint}>
-        This code expires in 10 minutes. If you did not try to sign in, you can
-        ignore this message.
+        This code expires in {expiresIn}. If you did not try to sign in, you
+        can ignore this message.
       </Text>
     </WorshipSyncEmailLayout>
   );

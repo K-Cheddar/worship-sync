@@ -1,6 +1,17 @@
 import { persistExistingOverlayDoc } from "./persistOverlayDoc";
 
 describe("persistExistingOverlayDoc", () => {
+  it("does not write unchanged content or copy stale audit fields", async () => {
+    const current = { _id: "overlay-1", _rev: "2-current", id: "1", name: "Same", updatedAt: "new", updatedBy: "other" };
+    const get = jest.fn().mockResolvedValue(current);
+    const put = jest.fn();
+    const result = await persistExistingOverlayDoc({ get, put }, {
+      id: "1", name: "Same", updatedAt: "old", updatedBy: "old actor",
+    } as any);
+    expect(result).toEqual(current);
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("does not write if the originating session retires during the read", async () => {
     let active = true;
     const get = jest.fn(async () => {

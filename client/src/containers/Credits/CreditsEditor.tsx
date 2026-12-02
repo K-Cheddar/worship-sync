@@ -7,9 +7,10 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
-import Credit from "./Credit";
+import Credit, { dismissCreditDraft, getUnlistedCreditDrafts } from "./Credit";
 import { DndContext, useDroppable, DragEndEvent } from "@dnd-kit/core";
 import cn from "classnames";
 import { useSensors } from "../../utils/dndUtils";
@@ -19,28 +20,31 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import {
-  addCredit,
+  addSavedCredit,
+  retryCreditOrderSave,
   applyRemoveLineFromCreditsHistoryMap,
   flattenCreditsHistoryLines,
   removeCreditsHistoryLineEverywhere,
 } from "../../store/creditsSlice";
-import { broadcastCreditsUpdate } from "../../store/store";
-import { ControllerInfoContext } from "../../context/controllerInfo";
+import store, { broadcastCreditsUpdate } from "../../store/store";
+import { ControllerInfoContext, globalDb } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import {
+  persistStarterCreditRows,
   putCreditHistoryDoc,
-  removeCreditHistoryDoc,
 } from "../../utils/dbUtils";
 import { keepElementInView } from "../../utils/generalUtils";
 import { RootState } from "../../store/store";
 import generateRandomId from "../../utils/generateRandomId";
-import { getCreditDocId, type DBCredit } from "../../types";
+import { getCreditDocId, type CreditsInfo, type DBCredit } from "../../types";
 import CreditsEditorSkeleton from "./CreditsEditorSkeleton";
 import ExistingCreditsDrawer from "./ExistingCreditsDrawer";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
+import { saveCreditOrder } from "../../utils/saveCreditOrder";
+import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
 
 const CreditsEditor = ({ className }: { className?: string }) => {
-  const { list, initialList, isLoading, selectedCreditId, creditsHistory } =
+  const { list, initialList, isLoading, selectedCreditId, creditsHistory, orderSaveFailed } =
     useSelector((state: RootState) => state.undoable.present.credits);
   /** Pouch / UI: edit whichever outline is selected in Outlines; fall back to active. */
   const outlineId = useSelector(
@@ -55,8 +59,73 @@ const CreditsEditor = ({ className }: { className?: string }) => {
   const { access } = useContext(GlobalInfoContext) ?? {};
   const readOnly = isViewOnlyAccess(access);
 
-  const [justAdded, setJustAdded] = useState(false);
+  const [addStatus, setAddStatus] = useState<"saving" | "added" | "failed">();
+  const pendingAdd = useRef<{
+    database: PouchDB.Database;
+    session: symbol | null;
+    outline: string;
+    doc: DBCredit;
+    before: string[];
+    after: string[];
+    starter?: CreditsInfo[];
+    rowSaved: boolean;
+  }>(undefined);
+  const adding = useRef(false);
   const [isAddExistingOpen, setIsAddExistingOpen] = useState(false);
+  const [, refreshDrafts] = useState(0);
+  const unlistedDrafts = readOnly || isLoading ? [] : getUnlistedCreditDrafts(db, outlineId, list);
+
+  const addNewCredit = async () => {
+    if (!db || !outlineId || readOnly || adding.current) return;
+    const session = getContentDatabaseSessionToken(db.name);
+    const canCommit = () => globalDb === db && getContentDatabaseSessionToken(db.name) === session;
+    const selectedCredits = () => (store.getState() as RootState).undoable.present.credits;
+    const credits = selectedCredits();
+    if (!canCommit() || credits.indexOwner?.database !== db.name || credits.indexOwner.outlineId !== outlineId) return;
+    let request = pendingAdd.current;
+    if (request?.database !== db || request.outline !== outlineId || request.session !== session) {
+      const id = generateRandomId();
+      const before = credits.list.map(credit => credit.id);
+      const after = [...before];
+      const selected = before.indexOf(credits.selectedCreditId);
+      after.splice(selected < 0 ? before.length : selected + 1, 0, id);
+      const now = new Date().toISOString();
+      request = {
+        database: db, session, outline: outlineId, before, after, rowSaved: false,
+        starter: credits.isStarterList ? credits.list : undefined,
+        doc: { _id: getCreditDocId(outlineId, id), outlineId, id, heading: "", text: "", createdAt: now, updatedAt: now, docType: "credit" },
+      };
+    }
+    pendingAdd.current = request;
+    adding.current = true;
+    setAddStatus("saving");
+    try {
+      if (!request.rowSaved) {
+        const { rev } = await db.put(request.doc);
+        request.doc._rev = rev;
+        request.rowSaved = true;
+      }
+      if (request.starter) await persistStarterCreditRows(db, outlineId, request.starter, canCommit);
+      const index = await saveCreditOrder(db, outlineId, request.before, request.after, !!request.starter, canCommit);
+      if (!canCommit()) {
+        setAddStatus(undefined);
+        return;
+      }
+      broadcastCreditsUpdate(index ? [request.doc, index] : [request.doc]);
+      const owner = selectedCredits().indexOwner;
+      if (owner?.database === db.name && owner.outlineId === outlineId) {
+        dispatch(addSavedCredit({ id: request.doc.id, heading: "", text: "" }));
+      }
+      pendingAdd.current = undefined;
+      setAddStatus("added");
+      setTimeout(() => setAddStatus(previous => previous === "added" ? undefined : previous), 500);
+    } catch (error) {
+      setAddStatus(canCommit() ? "failed" : undefined);
+      console.error("Could not add credit", error);
+    } finally {
+      adding.current = false;
+    }
+  };
 
   const { setNodeRef } = useDroppable({
     id: "credits-list",
@@ -80,13 +149,12 @@ const CreditsEditor = ({ className }: { className?: string }) => {
       if (after === before) return;
       dispatch(removeCreditsHistoryLineEverywhere(line));
       if (!db) return;
-      for (const h of Object.keys(before)) {
-        const prevL = before[h];
-        const nextL = after[h];
-        if (nextL === undefined) {
-          removeCreditHistoryDoc(db, h).catch(console.error);
-        } else if (JSON.stringify(prevL) !== JSON.stringify(nextL)) {
-          putCreditHistoryDoc(db, h, nextL).catch(console.error);
+      const session = getContentDatabaseSessionToken(db.name);
+      for (const heading of Object.keys(before)) {
+        const lines = after[heading] ?? [];
+        if (JSON.stringify(before[heading]) !== JSON.stringify(lines)) {
+          void putCreditHistoryDoc(db, heading, lines, before[heading], () =>
+            globalDb === db && getContentDatabaseSessionToken(db.name) === session).catch(console.error);
         }
       }
     },
@@ -197,29 +265,12 @@ const CreditsEditor = ({ className }: { className?: string }) => {
                 <div className="mt-2 flex gap-2">
                   <Button
                     className="flex-1 justify-center text-sm"
-                    svg={justAdded ? Check : Plus}
-                    color={justAdded ? "#84cc16" : "#22d3ee"}
-                    disabled={justAdded}
-                    onClick={async () => {
-                      if (!db || !outlineId) return;
-                      setJustAdded(true);
-                      const newId = generateRandomId();
-                      const newCredit: DBCredit = {
-                        _id: getCreditDocId(outlineId, newId),
-                        outlineId,
-                        id: newId,
-                        heading: "",
-                        text: "",
-                        updatedAt: new Date().toISOString(),
-                        docType: "credit",
-                      };
-                      await db.put(newCredit);
-                      broadcastCreditsUpdate([newCredit]);
-                      dispatch(addCredit({ id: newId, heading: "", text: "" }));
-                      setTimeout(() => setJustAdded(false), 500);
-                    }}
+                    svg={addStatus === "added" ? Check : Plus}
+                    color={addStatus === "added" ? "#84cc16" : "#22d3ee"}
+                    disabled={addStatus === "saving" || !db || !outlineId}
+                    onClick={() => { void addNewCredit(); }}
                   >
-                    {justAdded ? "Added." : "Add Credit"}
+                    {addStatus === "saving" ? "Adding..." : addStatus === "failed" ? "Retry Add Credit" : "Add Credit"}
                   </Button>
                   <Button
                     className="flex-1 justify-center text-sm"
@@ -231,6 +282,13 @@ const CreditsEditor = ({ className }: { className?: string }) => {
                     Existing credits
                   </Button>
                 </div>
+                {addStatus === "failed" && <p role="status">Could not add the credit.</p>}
+                {orderSaveFailed && (
+                  <div role="status">
+                    Could not save the credits order.
+                    <Button variant="tertiary" onClick={() => dispatch(retryCreditOrderSave())}>Try again</Button>
+                  </div>
+                )}
                 <ExistingCreditsDrawer
                   isOpen={isAddExistingOpen}
                   onClose={() => setIsAddExistingOpen(false)}
@@ -243,6 +301,17 @@ const CreditsEditor = ({ className }: { className?: string }) => {
             )}
           </>
         )}
+        {unlistedDrafts.map(credit => (
+          <div key={credit.id} role="status" className="px-2 text-sm whitespace-pre-wrap">
+            <p>This credit was removed from the list. You can copy your draft below.</p>
+            <p>{credit.heading}</p>
+            <p>{credit.text}</p>
+            <Button variant="tertiary" onClick={() => {
+              dismissCreditDraft(db, outlineId, credit.id);
+              refreshDrafts(value => value + 1);
+            }}>Dismiss draft</Button>
+          </div>
+        ))}
       </div>
     </DndContext>
   );

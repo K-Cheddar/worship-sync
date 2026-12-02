@@ -57,6 +57,10 @@ const expensiveSummary = (documentId = "document-private") =>
 const metrics = (overrides: Partial<RevisionWriteMetrics> = {}): RevisionWriteMetrics => ({
   processingDurationMs: 100,
   writeTransactionCount: 2,
+  committedWriteTransactionCount: 2,
+  failedWriteTransactionCount: 0,
+  unattemptedWriteTransactionCount: 0,
+  failedDocumentCount: 0,
   boundedWriteTransactionCount: 2,
   boundedRevisionWriteCount: 8,
   maxWriteTransactionSize: 4,
@@ -97,7 +101,7 @@ describe("replication batch diagnostics", () => {
     const token = beginReplicationBatchDiagnostics(expensiveSummary(), true, {
       databaseCategory: "content",
       replicationKind: "initial-pull",
-      pendingChangeRows: 42,
+      lastObservedPendingChangeRows: 42,
       fetchHeadersDurationMs: 12.5,
       detailed: true,
     });
@@ -105,11 +109,12 @@ describe("replication batch diagnostics", () => {
     finishReplicationBatchDiagnostics(token, token.summary, metrics(), "complete");
     const detailed = getReplicationDiagnosticsSnapshot(true).expensiveBatches[0];
     const storedText = window.localStorage.getItem(historyStorageEntries()[0]) ?? "";
+    const storedEntries = JSON.parse(storedText);
 
     expect(detailed).toMatchObject({
       databaseCategory: "content",
       replicationKind: "initial-pull",
-      pendingChangeRows: 42,
+      lastObservedPendingChangeRows: 42,
       totalIncomingLeafRevisions: 8,
       maxLeafCountPerDocument: 8,
       maxRevisionHistoryDepth: 1000,
@@ -123,6 +128,14 @@ describe("replication batch diagnostics", () => {
       documentType: "credits",
       incomingLeafRevisionCount: 8,
       maxRevisionHistoryDepth: 1000,
+    });
+    expect(storedEntries).toHaveLength(1);
+    expect(storedEntries[0]).toMatchObject({
+      databaseCategory: "content",
+      replicationKind: "initial-pull",
+      uniqueDocumentCount: 1,
+      totalIncomingLeafRevisions: 8,
+      status: "writes-complete",
     });
     expect(storedText).not.toContain("document-private");
     expect(storedText).not.toContain("private document body");
@@ -209,7 +222,7 @@ describe("replication batch diagnostics", () => {
     await configureReplicationDiagnosticScope(scopeA);
     expect(getReplicationDiagnosticsSnapshot(true).recoveredInterruptedBatches).toHaveLength(0);
     await jest.advanceTimersByTimeAsync(2_000);
-    await Promise.resolve();
+    await configureReplicationDiagnosticScope(scopeA);
 
     expect(getReplicationDiagnosticsSnapshot(true).recoveredInterruptedBatches).toHaveLength(1);
     markReplicationBatchCheckpoint(token, "cancelled");
@@ -261,6 +274,77 @@ describe("replication batch diagnostics", () => {
       .toHaveProperty("another-active-tab");
     expect(historyFor(scopeHash)[0].status).toBe("cancelled");
     markReplicationBatchCheckpoint(token);
+  });
+
+  it("serializes same-scope history writes through the cross-window lock", async () => {
+    const previousDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+    const tails = new Map<string, Promise<unknown>>();
+    const lockRequests: Promise<unknown>[] = [];
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request: jest.fn((name: string, callback: () => unknown) => {
+          const previous = tails.get(name) ?? Promise.resolve();
+          const current = previous.then(callback);
+          const settled = current.then(() => undefined, () => undefined);
+          tails.set(name, settled);
+          lockRequests.push(current);
+          return current;
+        }),
+      },
+    });
+
+    beginReplicationBatchDiagnostics(expensiveSummary("first-private-id"), true, {
+      databaseCategory: "content",
+      replicationKind: "initial-pull",
+      detailed: false,
+    });
+    beginReplicationBatchDiagnostics(expensiveSummary("second-private-id"), true, {
+      databaseCategory: "content",
+      replicationKind: "initial-pull",
+      detailed: false,
+    });
+    await Promise.all(lockRequests);
+
+    expect(JSON.parse(window.localStorage.getItem(historyStorageEntries()[0]) ?? "[]"))
+      .toHaveLength(2);
+    if (previousDescriptor) Object.defineProperty(navigator, "locks", previousDescriptor);
+    else Reflect.deleteProperty(navigator, "locks");
+  });
+
+  it("keeps same-generation details when a diagnostic scope is still resolving", async () => {
+    const pendingScope = {
+      churchId: "pending-church",
+      accountId: "pending-account",
+      databaseKey: "pending-database",
+      deviceId: "pending-device",
+    };
+    const pendingDigests: Array<(value: ArrayBuffer) => void> = [];
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      value: {
+        ...webcrypto,
+        subtle: {
+          digest: jest.fn(() => new Promise<ArrayBuffer>((resolve) => pendingDigests.push(resolve))),
+        },
+      },
+    });
+    const resolving = configureReplicationDiagnosticScope(pendingScope);
+    const token = beginReplicationBatchDiagnostics(expensiveSummary("pending-private-id"), true, {
+      databaseCategory: "content",
+      replicationKind: "initial-pull",
+      detailed: true,
+    });
+    finishReplicationBatchDiagnostics(token, token.summary, metrics(), "complete");
+
+    const digestBytes = new Uint8Array(32).fill(7).buffer;
+    pendingDigests.forEach((resolve) => resolve(digestBytes));
+    await resolving;
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: webcrypto });
+
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches).toHaveLength(1);
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches[0].outcome)
+      .toBe("writes-complete");
   });
 
   it("accepts central heap samples and supports browsers without performance.memory", () => {

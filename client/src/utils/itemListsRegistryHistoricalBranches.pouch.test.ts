@@ -2,7 +2,7 @@ import "core-js/stable/structured-clone";
 import "fake-indexeddb/auto";
 import PouchDB from "pouchdb-browser";
 import type { DBItemLists } from "../types";
-import { loadOrCreateItemListsDoc } from "./controllerBootstrapDocs";
+import { loadItemListsDoc } from "./controllerBootstrapDocs";
 import { persistItemListsRegistry, registrySnapshot } from "./persistItemListsRegistry";
 
 const desiredLists = [
@@ -62,7 +62,7 @@ describe("historical ItemLists branches in replicated PouchDB", () => {
       const put = jest.spyOn(env.a, "put");
       const remove = jest.spyOn(env.a, "remove");
 
-      const winner = await loadOrCreateItemListsDoc(env.a);
+      const winner = await loadItemListsDoc(env.a);
       if (!winner) throw new Error("Expected the existing ItemLists registry to load");
       expect(winner.itemLists).toEqual(desiredLists);
       expect(winner.activeList).toEqual(desiredLists[0]);

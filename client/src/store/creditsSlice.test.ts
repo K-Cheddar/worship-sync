@@ -18,6 +18,7 @@ type CreditsState = {
   scheduleName: string;
   selectedCreditId: string;
   isInitialized: boolean;
+  isStarterList: boolean;
 };
 
 type CreditsSliceState = { credits: CreditsState };
@@ -121,6 +122,7 @@ describe("creditsSlice", () => {
           scheduleName: "",
           selectedCreditId: "",
           isInitialized: true,
+          isStarterList: false,
         },
       });
       store.dispatch(creditsSlice.actions.syncVisibleCreditsMirrorAndHistory());
@@ -155,6 +157,7 @@ describe("creditsSlice", () => {
           scheduleName: "",
           selectedCreditId: "",
           isInitialized: true,
+          isStarterList: false,
         },
       });
       store.dispatch(creditsSlice.actions.syncVisibleCreditsMirrorAndHistory());

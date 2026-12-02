@@ -1,4 +1,5 @@
 import { saveCreditOrder } from "./saveCreditOrder";
+import { applyOrderedIdMoves } from "./applyOrderedIdMoves";
 
 const fixture = (creditIds: string[]) => {
   let revision = 1;
@@ -42,6 +43,28 @@ describe("credits index persistence", () => {
     const saved = await saveCreditOrder(f.db, "a", ["a", "b", "c"], ["b", "a", "c"]);
     expect(saved?.creditIds).toEqual(["b", "a", "remote"]);
     expect(saved?._rev).toBe("3-saved");
+  });
+
+  it("preserves kept starter rows and unrelated concurrent IDs on the first authored save", async () => {
+    const f = fixture(["remote"]);
+
+    const saved = await saveCreditOrder(
+      f.db,
+      "a",
+      ["starter-a", "starter-b", "starter-c"],
+      ["starter-c", "new", "starter-a"],
+      true,
+    );
+
+    expect(saved?.creditIds).toEqual(["remote", "starter-c", "new", "starter-a"]);
+  });
+
+  it("rebases moved groups on fixed anchors without using unrelated rows as anchors", () => {
+    expect(applyOrderedIdMoves(
+      ["a", "b", "c", "d"],
+      ["d", "c", "a", "b"],
+      ["a", "x", "b", "c", "d"],
+    )).toEqual(["d", "c", "a", "x", "b"]);
   });
 
   it("runs overlapping local edits in order even when the first read stalls", async () => {

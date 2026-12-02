@@ -2,14 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { type Database } from "firebase/database";
 import { useDispatch, useSelector } from "./reduxHooks";
 import { useFirebaseValueWithRetry } from "./useFirebaseValueWithRetry";
-import {
-  setMonitorClockFontSize,
-  setMonitorShowClock,
-  setMonitorShowNextSlide,
-  setMonitorShowTimer,
-  setMonitorTimerFontSize,
-  setMonitorTimerId,
-} from "../store/preferencesSlice";
+import { updateMonitorSettingsFromRemote } from "../store/preferencesSlice";
 import { seedDisplayOutputSettings } from "../store/displayOutputsSlice";
 import {
   fromLegacyMonitorSettings,
@@ -40,6 +33,9 @@ export const useSyncMonitorSettings = (
   enabled = true,
 ) => {
   const dispatch = useDispatch();
+  const pouchSettingsInitialized = useSelector(
+    (state: RootState) => state.undoable.present.preferences.isInitialized,
+  );
   const displayOutputs = useSelector(
     (state: RootState) => state.displayOutputs?.list,
   );
@@ -53,20 +49,22 @@ export const useSyncMonitorSettings = (
     (data: unknown) => {
       if (!enabled || !data) return;
       const settings = data as LegacyMonitorSettings;
-      dispatch(setMonitorShowClock(settings.showClock));
-      dispatch(setMonitorShowTimer(settings.showTimer));
-      if (settings.showNextSlide !== undefined) {
-        dispatch(setMonitorShowNextSlide(settings.showNextSlide));
+      if (!pouchSettingsInitialized) {
+        dispatch(updateMonitorSettingsFromRemote({
+          showClock: settings.showClock,
+          showTimer: settings.showTimer,
+          showNextSlide: settings.showNextSlide,
+          clockFontSize: settings.clockFontSize,
+          timerFontSize: settings.timerFontSize,
+          timerId: settings.timerId || null,
+        }));
       }
-      dispatch(setMonitorClockFontSize(settings.clockFontSize));
-      dispatch(setMonitorTimerFontSize(settings.timerFontSize));
-      dispatch(setMonitorTimerId(settings.timerId || null));
       // Hand the payload to the seeding effect rather than migrating here.
       // Firebase fires once; if it won that race against the registry loading,
       // seeding inline would be skipped and never retried.
       setLegacySettings(settings);
     },
-    [dispatch, enabled],
+    [dispatch, enabled, pouchSettingsInitialized],
   );
 
   /**

@@ -22,7 +22,7 @@ The [Account Team Leads contract](account-team-leads.md) records account-scoped 
 
 The [Manual item-library search contract](item-library-search.md) records shared manual relevance, conservative typo retrieval, stable-ID content lookup, and preserved automatic song-identification safeguards confirmed October 24-25, 2026.
 
-The [Item document storage contract](item-document-storage.md) records document ownership, the shared PouchDB cache lifecycle, independent outlines and historical-index safety confirmed October 26, 2026.
+The [Item document storage contract](item-document-storage.md) records document ownership, the shared PouchDB cache lifecycle, independent outlines and historical-index safety confirmed October 26, 2026, plus the Phase 4 outline-winner and unsaved-intention policy; see the [Phase 4 implementation report](../phase-4-outline-sync.md).
 
 The [Video background playback contract](video-background-playback.md) records slide-level looping defaults, final-frame retention, replay, and uninterrupted live preference changes confirmed October 30, 2026.
 

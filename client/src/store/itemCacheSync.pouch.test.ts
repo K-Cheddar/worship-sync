@@ -11,6 +11,40 @@ import { serializeSongToV2Documents } from "../utils/songPersistence";
 import { updateAllDocs } from "../utils/dbUtils";
 
 describe("item cache with real local PouchDB and replication", () => {
+  it("projects the Pouch winning item document after replicas add competing leaves", async () => {
+    const local = new PouchDB(`cache-conflicting-item-local-${Date.now()}`, { adapter: "idb" });
+    const remote = new PouchDB(`cache-conflicting-item-remote-${Date.now()}`, { adapter: "idb" });
+    const itemId = `custom-${Date.now()}`;
+    const store = configureStore({ reducer: { allDocs } });
+    await local.put({ _id: itemId, type: "free", name: "Custom item", slides: [] } as any);
+    await local.replicate.to(remote);
+    const stop = startItemCacheSync(local, store.dispatch);
+    try {
+      await waitFor(() => expect(store.getState().allDocs.allFreeFormDocs[0]?._id).toBe(itemId));
+      const baselineLocal = await local.get<DBItem>(itemId);
+      const baselineRemote = await remote.get<DBItem>(itemId);
+      await local.put({ ...baselineLocal, updatedAt: "2026-11-01T00:00:00.000Z" } as any);
+      await remote.put({ ...baselineRemote, updatedAt: "2026-11-02T00:00:00.000Z" } as any);
+      await local.replicate.from(remote);
+      await remote.replicate.from(local);
+
+      const localWinner = await local.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+      const remoteWinner = await remote.get<DBItem & { _conflicts?: string[] }>(itemId, { conflicts: true });
+      expect(localWinner._conflicts?.length).toBeGreaterThan(0);
+      expect(localWinner._rev).toBe(remoteWinner._rev);
+      await waitFor(() => expect(store.getState().allDocs.allFreeFormDocs[0]?._rev).toBe(localWinner._rev));
+      expect(store.getState().allDocs.allFreeFormDocs[0]).toMatchObject({
+        _id: itemId,
+        name: localWinner.name,
+        slides: localWinner.slides,
+      });
+    } finally {
+      stop();
+      await local.destroy();
+      await remote.destroy();
+    }
+  });
+
   it("clears stale V2 activation on a complete full-library refresh after rollback", async () => {
     const local = new PouchDB(`cache-song-v2-full-refresh-${Date.now()}`);
     const songId = "song/full-refresh-rollback";

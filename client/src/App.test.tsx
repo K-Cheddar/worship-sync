@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { Provider } from "react-redux";
 import { StrictMode } from "react";
 import { configureStore } from "@reduxjs/toolkit";
@@ -27,6 +28,16 @@ import { creditsSlice } from "./store/creditsSlice";
 let mockBoardPending: Promise<void> | null = null;
 const mockControllerWrapperLifecycle = { mount: jest.fn(), unmount: jest.fn() };
 let mockBoardControllerPending: Promise<void> | null = null;
+const mockGlobalManagerMounts = {
+  chatProvider: jest.fn(),
+  chatWindowHost: jest.fn(),
+  routePersistence: jest.fn(),
+  displayOutputsSync: jest.fn(),
+  controllerProfilesSync: jest.fn(),
+  timerManager: jest.fn(),
+  rehearsalPlaybackProvider: jest.fn(),
+  rehearsalPlayerHost: jest.fn(),
+};
 
 jest.mock("./utils/startupDiagnostics", () => {
   const actual = jest.requireActual("./utils/startupDiagnostics");
@@ -34,6 +45,69 @@ jest.mock("./utils/startupDiagnostics", () => {
     ...actual,
     getStartupDiagnosticMode: jest.fn(() => "normal"),
     recordStartupDiagnostic: jest.fn(),
+  };
+});
+
+jest.mock("./chat/ChatContext", () => {
+  const React = jest.requireActual("react");
+  return {
+    ChatProvider: ({ children }: { children: ReactNode }) => {
+      React.useEffect(() => mockGlobalManagerMounts.chatProvider(), []);
+      return React.createElement(React.Fragment, null, children,
+        React.createElement("div", { "data-testid": "mock-chat-provider" }));
+    },
+  };
+});
+jest.mock("./chat/ChatWindowHost", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.chatWindowHost(), []);
+    return React.createElement("div", { "data-testid": "mock-chat-window-host" });
+  };
+});
+jest.mock("./components/RoutePersistence/RoutePersistence", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.routePersistence(), []);
+    return React.createElement("div", { "data-testid": "mock-route-persistence" });
+  };
+});
+jest.mock("./components/DisplayOutputsSync/DisplayOutputsSync", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.displayOutputsSync(), []);
+    return React.createElement("div", { "data-testid": "mock-display-outputs-sync" });
+  };
+});
+jest.mock("./components/ControllerProfilesSync/ControllerProfilesSync", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.controllerProfilesSync(), []);
+    return React.createElement("div", { "data-testid": "mock-controller-profiles-sync" });
+  };
+});
+jest.mock("./components/TimerManager/TimerManager", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.timerManager(), []);
+    return React.createElement("div", { "data-testid": "mock-timer-manager" });
+  };
+});
+jest.mock("./components/RehearsalPlayer/RehearsalPlaybackContext", () => {
+  const React = jest.requireActual("react");
+  return {
+    RehearsalPlaybackProvider: ({ children }: { children: ReactNode }) => {
+      React.useEffect(() => mockGlobalManagerMounts.rehearsalPlaybackProvider(), []);
+      return React.createElement(React.Fragment, null, children,
+        React.createElement("div", { "data-testid": "mock-rehearsal-playback-provider" }));
+    },
+  };
+});
+jest.mock("./components/RehearsalPlayer/RehearsalPlayerHost", () => {
+  const React = jest.requireActual("react");
+  return () => {
+    React.useEffect(() => mockGlobalManagerMounts.rehearsalPlayerHost(), []);
+    return React.createElement("div", { "data-testid": "mock-rehearsal-player-host" });
   };
 });
 
@@ -84,6 +158,7 @@ const createMockStore = () => {
 
 afterEach(() => {
   jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+  Object.values(mockGlobalManagerMounts).forEach((mount) => mount.mockClear());
 });
 
 // Mock GSAP and its plugins
@@ -451,11 +526,13 @@ describe("App Component", () => {
       "app-global-managers.skipped",
       expect.objectContaining({
         chat: false,
+        chatWindowHost: false,
         routePersistence: false,
         displayOutputsSync: false,
         controllerProfilesSync: false,
         timerManager: false,
         rehearsalPlaybackProvider: false,
+        rehearsalPlayerHost: false,
       }),
     );
     expect(startupDiagnostics.recordStartupDiagnostic).not.toHaveBeenCalledWith(
@@ -463,6 +540,23 @@ describe("App Component", () => {
       "app-global-managers.mounted",
       expect.anything(),
     );
+  });
+
+  test("does not render or mount application-wide managers in replication-only mode", () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    renderApp();
+
+    [
+      "mock-chat-provider",
+      "mock-chat-window-host",
+      "mock-route-persistence",
+      "mock-display-outputs-sync",
+      "mock-controller-profiles-sync",
+      "mock-timer-manager",
+      "mock-rehearsal-playback-provider",
+      "mock-rehearsal-player-host",
+    ].forEach((marker) => expect(screen.queryByTestId(marker)).not.toBeInTheDocument());
+    Object.values(mockGlobalManagerMounts).forEach((mount) => expect(mount).not.toHaveBeenCalled());
   });
 
   test("renders app entry page by default", () => {

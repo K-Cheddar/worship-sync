@@ -7,6 +7,12 @@ const MAX_REGISTRY_PUT_ATTEMPTS = 4;
 const sameRegistryDocument = (left: DBItemLists, right: DBItemLists) =>
   isEqual({ ...left, updatedAt: undefined }, { ...right, updatedAt: undefined });
 
+const isMissingDocument = (error: unknown) => {
+  const pouchError = error as { status?: number | string; name?: string; reason?: string };
+  if (pouchError?.reason === "deleted") return false;
+  return pouchError?.status === 404 || pouchError?.status === "404" || pouchError?.name === "not_found";
+};
+
 export type ItemListsRegistrySnapshot = {
   currentLists: ItemList[];
   activeList?: ItemList;
@@ -228,7 +234,25 @@ export const persistItemListsRegistry = async (
   for (let attempt = 0; attempt < MAX_REGISTRY_PUT_ATTEMPTS; attempt += 1) {
     // A normal read returns CouchDB's winning revision. Losing historical
     // branches remain untouched and do not prevent writes to this revision.
-    const latest = (await db.get("ItemLists")) as DBItemLists;
+    let latest: DBItemLists;
+    try {
+      latest = (await db.get("ItemLists")) as DBItemLists;
+    } catch (error) {
+      if (!isMissingDocument(error)) throw error;
+      // Passive hydration never creates this virtual empty baseline. An
+      // authored mutation may create it; PouchDB rejects a stale create over
+      // a deleted document, and the bounded retry then leaves that deletion
+      // intact instead of resurrecting it.
+      const now = new Date().toISOString();
+      latest = {
+        _id: "ItemLists",
+        itemLists: [],
+        activeList: undefined,
+        createdAt: now,
+        updatedAt: now,
+        docType: "itemLists",
+      } as unknown as DBItemLists;
+    }
     const choose = keepLocalConflicts ? () => "local" as const : undefined;
     const next = intents.reduce(
       (document, intent) => applyItemListsRegistryIntent(document, intent, choose),

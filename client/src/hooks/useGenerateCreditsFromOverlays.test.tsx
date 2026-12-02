@@ -576,7 +576,7 @@ describe("useGenerateCreditsFromOverlays", () => {
       createIfMissing: true,
     });
     expect(mockDispatch).toHaveBeenCalledWith(expect.objectContaining({
-      type: "credits/addCredit",
+      type: "credits/addSavedCredit",
       payload: expect.objectContaining({
         id: "generated-schedule-stream-audio",
         heading: "Stream Audio",
@@ -594,7 +594,7 @@ describe("useGenerateCreditsFromOverlays", () => {
       (call) => call[0]?.type === "credits/selectCredit" && call[0].payload === "c1",
     );
     const addCreditIndex = mockDispatch.mock.calls.findIndex(
-      (call) => call[0]?.type === "credits/addCredit",
+      (call) => call[0]?.type === "credits/addSavedCredit",
     );
     expect(selectLastCreditIndex).toBeLessThan(addCreditIndex);
 
@@ -621,7 +621,7 @@ describe("useGenerateCreditsFromOverlays", () => {
     expect(generatedCreditWrites).toHaveLength(2);
     expect(generatedCreditWrites[0][2].createIfMissing).toBe(true);
     expect(generatedCreditWrites[1][2]).not.toHaveProperty("createIfMissing");
-    expect(mockDispatch.mock.calls.filter((call) => call[0]?.type === "credits/addCredit"))
+    expect(mockDispatch.mock.calls.filter((call) => call[0]?.type === "credits/addSavedCredit"))
       .toHaveLength(1);
     expect(mockDispatch).toHaveBeenCalledWith(expect.objectContaining({
       type: "credits/updateCreditFromGeneration",
@@ -695,7 +695,7 @@ describe("useGenerateCreditsFromOverlays", () => {
     ]));
     expect(putGeneratedCreditDoc).not.toHaveBeenCalled();
     expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/updateCreditFromGeneration")).toBe(false);
-    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addCredit")).toBe(false);
+    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addSavedCredit")).toBe(false);
   });
 
   it("leaves both credits unchanged when one scheduled position matches multiple headings", async () => {
@@ -717,7 +717,7 @@ describe("useGenerateCreditsFromOverlays", () => {
       expect.objectContaining({ creditId: "schedule-miss-camera", status: "unmatched" }),
     ]));
     expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/updateCreditFromGeneration")).toBe(false);
-    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addCredit")).toBe(false);
+    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addSavedCredit")).toBe(false);
     expect(putGeneratedCreditDoc).not.toHaveBeenCalled();
   });
 
@@ -737,11 +737,11 @@ describe("useGenerateCreditsFromOverlays", () => {
         error: expect.stringMatching(/generate again to retry/i),
       }),
     }));
-    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addCredit")).toBe(false);
+    expect(mockDispatch.mock.calls.some((call) => call[0]?.type === "credits/addSavedCredit")).toBe(false);
 
     await act(async () => { await result.current.generateFromOverlays(); });
 
-    expect(mockDispatch.mock.calls.filter((call) => call[0]?.type === "credits/addCredit")).toHaveLength(1);
+    expect(mockDispatch.mock.calls.filter((call) => call[0]?.type === "credits/addSavedCredit")).toHaveLength(1);
     expect(mockDispatch).toHaveBeenCalledWith(expect.objectContaining({
       type: "generatedCredits/completeGeneratedCreditItem",
       payload: expect.objectContaining({ creditId: "generated-schedule-camera", status: "created" }),

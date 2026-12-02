@@ -181,7 +181,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     restoreFocusToBox,
     hasRemoteUpdate,
     remoteUpdateReason,
-    pendingSongV2Conflicts,
     itemPersistenceError,
     hasPendingUpdate,
     songMetadata,
@@ -340,13 +339,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     const hasActionableSongV2Update = remoteUpdateReason === "song-content-conflict" ||
       remoteUpdateReason === "song-version-transition" ||
       remoteUpdateReason === "song-recovery-discard-failed";
-    if (pendingSongV2Conflicts?.length) {
-      if (remoteUpdateToastIdRef.current && removeToast) {
-        removeToast(remoteUpdateToastIdRef.current);
-        remoteUpdateToastIdRef.current = null;
-      }
-      return;
-    }
     if (hasRemoteUpdate && !isLyricsEditorOpen && !hasPendingUpdate &&
       remoteUpdateReason !== "song-recovery-discard-failed") {
       dispatch(applyPendingRemoteItem(true));
@@ -409,7 +401,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     item.docType,
     type,
     remoteUpdateReason,
-    pendingSongV2Conflicts,
     hasPendingUpdate,
     itemTypeLabel,
     isLyricsEditorOpen,

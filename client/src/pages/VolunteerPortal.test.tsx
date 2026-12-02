@@ -1,11 +1,13 @@
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import VolunteerPortal from "./VolunteerPortal";
-import { openVolunteerSession, VolunteerApiError } from "../api/volunteer";
+import { openVolunteerSession, VolunteerApiError, volunteerRequest } from "../api/volunteer";
 import { clearVolunteerIngress, readVolunteerIngress, scrubVolunteerIngress } from "../public/volunteerIngress";
 
 jest.mock("../api/volunteer", () => ({
   ...jest.requireActual("../api/volunteer"),
   openVolunteerSession: jest.fn(),
+  volunteerRequest: jest.fn(),
 }));
 jest.mock("./MySchedule", () => () => <div>My Schedule content</div>);
 
@@ -49,4 +51,22 @@ it("keeps the expired-link verification path for an authoritative expiration sta
   expect(await screen.findByText("Verify your identity to open your schedule.")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Verify identity" })).toBeInTheDocument();
   expect(readVolunteerIngress()).toBe(token);
+});
+
+it("offers one-time-code autofill for volunteer recovery", async () => {
+  jest.mocked(openVolunteerSession).mockRejectedValue(
+    new VolunteerApiError("This personal link expired.", 410, { accessStatus: "expired" }),
+  );
+  jest.mocked(volunteerRequest).mockResolvedValue({ challengeId: "a".repeat(64) } as never);
+  const user = userEvent.setup();
+
+  render(<VolunteerPortal />);
+
+  await user.type(await screen.findByLabelText(/Email or mobile number/), "volunteer@example.com");
+  await user.click(screen.getByRole("button", { name: "Verify identity" }));
+
+  const codeInput = await screen.findByLabelText(/Verification code/);
+  expect(codeInput).toHaveAttribute("autocomplete", "one-time-code");
+  expect(codeInput).toHaveAttribute("inputmode", "numeric");
+  expect(codeInput).toHaveAttribute("maxlength", "6");
 });

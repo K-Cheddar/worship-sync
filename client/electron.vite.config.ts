@@ -6,6 +6,15 @@ import fs from "fs";
 
 export default defineConfig(({ mode }) => {
   const isDev = mode === "development";
+  const enableSentryUpload = Boolean(process.env.SENTRY_AUTH_TOKEN);
+  const rendererPlugins = [react()];
+  if (enableSentryUpload) {
+    rendererPlugins.push(sentryVitePlugin({
+      authToken: process.env.SENTRY_AUTH_TOKEN,
+      org: "worshipsync",
+      project: "javascript-react",
+    }));
+  }
 
   return {
     main: {
@@ -39,14 +48,7 @@ export default defineConfig(({ mode }) => {
           },
         },
       },
-      plugins: [
-        react(),
-        sentryVitePlugin({
-          authToken: process.env.SENTRY_AUTH_TOKEN,
-          org: "worshipsync",
-          project: "javascript-react",
-        }),
-      ],
+      plugins: rendererPlugins,
       resolve: {
         dedupe: ["events"],
         alias: {

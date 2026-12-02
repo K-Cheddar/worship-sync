@@ -13576,7 +13576,7 @@ export const createTeamsAuthHandlers = ({
           return sendSmsConsentVerificationCode({ phoneNumber: address, code, challengeId, config });
         }
         if (!emailDeliveryConfigured) throw Object.assign(new Error("Email verification is unavailable."), { definitiveRejection: true });
-        const textBody = `Your WorshipSync verification code is ${code}. It expires in 10 minutes.`;
+        const textBody = `Your WorshipSync verification code is: ${code}. It expires in 10 minutes.`;
         await sendEmail({ to: address, subject: "Your WorshipSync verification code", textBody,
           htmlBody: `<p>${textBody}</p>`, idempotencyKey: `volunteer-verification:${challengeId}` });
       },

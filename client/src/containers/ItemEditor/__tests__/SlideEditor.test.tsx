@@ -1777,7 +1777,7 @@ describe("SlideEditor", () => {
     expect(mockRemoveToast).toHaveBeenCalledWith("toast-1");
   });
 
-  it("does not show a conflict toast while a dirty Song v2 draft can reconcile automatically", () => {
+  it("waits for a confirmed saved-content overlap before prompting on a dirty Song v2 draft", () => {
     mockState = makeStateWithItem({
       type: "song",
       docType: "song-v2-root",
@@ -1793,7 +1793,7 @@ describe("SlideEditor", () => {
     expect(mockApplyPendingRemoteItem).not.toHaveBeenCalled();
   });
 
-  it("keeps confirmed Song v2 content conflicts actionable until the operator chooses", () => {
+  it("keeps a dirty Song v2 draft actionable when a newer saved snapshot arrives", () => {
     mockState = makeStateWithItem({
       type: "song",
       docType: "song-v2-root",
@@ -1905,7 +1905,7 @@ describe("SlideEditor", () => {
     expect(mockShowToast).not.toHaveBeenCalled();
   });
 
-  it("keeps the winning song editable while revision conflicts await review", () => {
+  it("keeps a valid saved song editable when historical branches exist", () => {
     const slide = {
       id: "song-slide",
       type: "Verse",
@@ -1924,7 +1924,6 @@ describe("SlideEditor", () => {
         songOrder: [{ name: "Verse 1" }],
         slides: [slide],
       }],
-      pendingSongV2Conflicts: [{ documentId: "song-v2:arrangement:x", winningRevision: "2-win", revisions: ["2-branch"] }],
     });
 
     renderWithToastContext();

@@ -39,11 +39,10 @@ async function getOptional(db: PouchDB.Database, id: string): Promise<Record<str
   }
 }
 
-/** Load a profile's map, lazily seeding it once from the legacy shared snapshot. */
-export async function loadOrCreateControllerMediaRouteFolders(
+/** Read a profile's saved map, using the legacy shared snapshot only as a virtual fallback. */
+export async function loadControllerMediaRouteFolders(
   db: PouchDB.Database,
   controllerProfileId: string,
-  canCreate: () => boolean = () => false,
 ): Promise<DBControllerMediaRouteFoldersDoc> {
   const id = getControllerMediaRouteFoldersDocId(controllerProfileId);
   const existing = await getOptional(db, id);
@@ -53,23 +52,7 @@ export async function loadOrCreateControllerMediaRouteFolders(
   const seed = migrateLegacyMediaRouteFolders(
     (legacy?.mediaRouteFolders ?? {}) as Partial<Record<string, string | null>>,
   );
-  if (!canCreate()) return normalizeScopedDoc({ mediaRouteFolders: seed }, controllerProfileId);
-  const timestamp = now();
-  try {
-    await db.put({
-      _id: id,
-      controllerProfileId,
-      mediaRouteFolders: seed,
-      createdAt: timestamp,
-      updatedAt: timestamp,
-      docType: "mediaRouteFolders",
-    });
-  } catch (error) {
-    if (!conflict(error)) throw error;
-    // Another tab/device seeded this profile first. Its document owns the result.
-  }
-  const createdOrRaced = await db.get(id) as unknown as Record<string, unknown>;
-  return normalizeScopedDoc(createdOrRaced, controllerProfileId);
+  return normalizeScopedDoc({ mediaRouteFolders: seed }, controllerProfileId);
 }
 
 function normalizeScopedDoc(
@@ -93,19 +76,24 @@ export async function patchControllerMediaRouteFolder(
   controllerProfileId: string,
   key: MediaRouteKey,
   folderId: string | null,
+  canCommit: () => boolean = () => true,
 ): Promise<DBControllerMediaRouteFoldersDoc> {
   const id = getControllerMediaRouteFoldersDocId(controllerProfileId);
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    // Explicit route selections may create a document; automatic loads must
-    // instead pass the current replication session's bootstrap eligibility.
-    const current = await loadOrCreateControllerMediaRouteFolders(db, controllerProfileId, () => true);
+    if (!canCommit()) throw new Error("Controller profile save is no longer active.");
+    const current = await loadControllerMediaRouteFolders(db, controllerProfileId);
+    if (!canCommit()) throw new Error("Controller profile save is no longer active.");
+    if (current.mediaRouteFolders[key] === folderId) return current;
+    const timestamp = now();
     const next = {
       ...current,
       mediaRouteFolders: { ...current.mediaRouteFolders, [key]: folderId },
-      updatedAt: now(),
+      createdAt: current.createdAt ?? timestamp,
+      updatedAt: timestamp,
       docType: "mediaRouteFolders" as const,
     };
     try {
+      if (!canCommit()) throw new Error("Controller profile save is no longer active.");
       const result = await db.put(next);
       return { ...next, _rev: result.rev };
     } catch (error) {
