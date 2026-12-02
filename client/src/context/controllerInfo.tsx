@@ -786,7 +786,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         globalDb === db &&
         databaseSessionRef.current === databaseSessionKey &&
         dbSessionRef.current === databaseSessionKey,
-      (visible) => {
+      async (visible) => {
         const attemptVersion = ++publicationVersion;
         dispatch(updateLiveCreditsFromRemote(visible));
         const outlineId =
@@ -804,7 +804,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           !contentSession ||
           !sessionToken
         )
-          return;
+          return false;
         const isCurrentPublication = () =>
           active &&
           attemptVersion === publicationVersion &&
@@ -822,23 +822,24 @@ const ControllerInfoProvider = ({ children }: any) => {
             outlineId &&
           isContentReplicationIdle(db.name) &&
           remoteDbRef.current === remote;
-        if (!isCurrentPublication()) return;
+        if (!isCurrentPublication()) return false;
         const published = JSON.parse(JSON.stringify(visible));
         const fence = getLiveContentReplicationFence(db.name, sessionToken);
-        if (!fence) return;
+        if (!fence) return false;
         const isCurrentTransaction = () =>
           isCurrentPublication() &&
           isLiveContentReplicationFenceCurrent(db.name, fence);
-        if (!isCurrentTransaction()) return;
-        void publishCreditsListIfNeeded(
+        if (!isCurrentTransaction()) return false;
+        return publishCreditsListIfNeeded(
           firebase,
           churchId,
           published,
           isCurrentTransaction,
           () => isCreditsPublicationFresh(db, remote, outlineId, visible),
-        ).catch((error) =>
-          console.error("Could not publish saved credits", error),
-        );
+        ).catch((error) => {
+          console.error("Could not publish saved credits", error);
+          return false;
+        });
       },
     );
     const stopItemCache = startItemCacheSync(db, dispatch, {

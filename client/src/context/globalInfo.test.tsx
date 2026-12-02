@@ -43,6 +43,7 @@ import {
   getControllerPresenceScope,
   isOnlyActiveController,
 } from "../utils/activeControllerPresence";
+import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 
 const mockDispatch = jest.fn();
 const onValueCallbacks = new Map<string, (snapshot: any) => void>();
@@ -2627,6 +2628,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
 describe("GlobalInfoProvider auth regression coverage", () => {
   beforeEach(() => {
     sessionStorage.clear();
+    clearChurchCreationAttemptId();
     setPendingDesktopEmailResendState(null);
     setPendingLinkState(null);
     setPendingLinkCredentialState(null);
@@ -3062,6 +3064,45 @@ describe("GlobalInfoProvider auth regression coverage", () => {
     await waitFor(() => {
       expect(signOutMock).toHaveBeenCalledWith(mockHumanAuth);
     });
+  });
+
+  it("reuses the church provisioning identity after a failed request", async () => {
+    const providerUser = {
+      uid: "provider-user",
+      delete: jest.fn(() => Promise.resolve()),
+      getIdToken: jest.fn(() => Promise.resolve("provider-id-token")),
+    };
+    mockHumanAuth.currentUser = providerUser;
+    signInWithPopupMock.mockResolvedValue({ user: providerUser });
+    (authApi.createChurchAccount as jest.Mock)
+      .mockRejectedValueOnce(new Error("Temporary provisioning failure"))
+      .mockResolvedValueOnce({
+        success: true,
+        requiresEmailCode: true,
+        pendingAuthId: "pending-123",
+      });
+
+    renderProvider(<AuthActionsProbe />);
+
+    const createButton = screen.getByRole("button", { name: "Create church with Google" });
+    fireEvent.click(createButton);
+    await waitFor(() => expect(screen.getByTestId("probe-auth-error")).toHaveTextContent(
+      "Temporary provisioning failure",
+    ));
+
+    const firstRequest = (authApi.createChurchAccount as jest.Mock).mock.calls[0][0];
+    const attemptId = firstRequest.provisioningAttemptId;
+    expect(attemptId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    expect(localStorage.getItem("worshipsync:church-creation-attempt-id")).toBe(attemptId);
+
+    fireEvent.click(createButton);
+    await waitFor(() => expect(authApi.createChurchAccount).toHaveBeenCalledTimes(2));
+
+    const secondRequest = (authApi.createChurchAccount as jest.Mock).mock.calls[1][0];
+    expect(secondRequest.provisioningAttemptId).toBe(attemptId);
+    expect(localStorage.getItem("worshipsync:church-creation-attempt-id")).toBeNull();
   });
 
   it("blocks popup provider auth in packaged Electron renderer", async () => {

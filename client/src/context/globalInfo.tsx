@@ -37,6 +37,10 @@ import { Instance, ServiceTime, TimerInfo } from "../types";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useDispatch } from "../hooks";
 import generateRandomId from "../utils/generateRandomId";
+import {
+  clearChurchCreationAttemptId,
+  getOrCreateChurchCreationAttemptId,
+} from "../utils/churchCreationAttempt";
 import { syncTimers } from "../store/timersSlice";
 import { syncServicesFromRemote } from "../store/serviceTimesSlice";
 import {
@@ -3390,15 +3394,18 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         createdPasswordUser = true;
       }
       const idToken = await authResult.user.getIdToken(true);
+      const provisioningAttemptId = getOrCreateChurchCreationAttemptId();
       const response = await createChurchAccount({
         idToken,
         churchName,
         adminName,
+        provisioningAttemptId,
         deviceId: getOrCreateDeviceId(),
         userAgent: navigator.userAgent,
         platform: navigator.platform,
         deviceLabel: getTrustedDeviceLabel(),
       });
+      clearChurchCreationAttemptId();
       if (response.requiresEmailCode && response.pendingAuthId) {
         setPendingEmailCodeSignInMethod(method);
       }

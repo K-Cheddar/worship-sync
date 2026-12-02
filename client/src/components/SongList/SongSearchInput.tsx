@@ -1,5 +1,4 @@
-import { Search, X } from "lucide-react";
-import Input from "../Input/Input";
+import SearchInput from "../Input/SearchInput";
 
 type SongSearchInputProps = {
   value: string;
@@ -30,18 +29,11 @@ const SongSearchInput = ({
   className = "shrink-0",
   showSearchIconWhenEmpty = true,
 }: SongSearchInputProps) => {
-  let trailingIcon: typeof X | typeof Search | undefined = undefined;
-  if (value) {
-    trailingIcon = X;
-  } else if (showSearchIconWhenEmpty) {
-    trailingIcon = Search;
-  }
-
   const resolvedPlaceholder =
     placeholder === undefined ? "Search by title or lyrics" : placeholder;
 
   return (
-    <Input
+    <SearchInput
       label={label}
       labelClassName={labelClassName}
       inputClassName={inputClassName}
@@ -51,9 +43,7 @@ const SongSearchInput = ({
       disabled={disabled}
       onChange={(val) => onChange(String(val ?? ""))}
       placeholder={resolvedPlaceholder}
-      svg={trailingIcon}
-      svgAction={value ? () => onChange("") : undefined}
-      svgActionAriaLabel={value ? "Clear search" : undefined}
+      showSearchIconWhenEmpty={showSearchIconWhenEmpty}
       data-ignore-undo="true"
     />
   );

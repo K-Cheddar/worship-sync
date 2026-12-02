@@ -1,5 +1,5 @@
 import Button from "../../components/Button/Button";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import DeleteModal from "../../components/Modal/DeleteModal";
 import {
   ChevronDown,
@@ -8,7 +8,6 @@ import {
   LoaderCircle,
   Maximize,
   MonitorSmartphone,
-  X,
 } from "lucide-react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useDispatch } from "../../hooks";
@@ -709,7 +708,7 @@ const Media = ({ variant = "default", pageMode = "default" }: MediaProps) => {
           <>
             <div className="w-full min-w-0">
               <div className="mx-2 flex flex-wrap items-center gap-2 border-b border-gray-500 bg-black/60 px-4 py-2">
-                <Input
+                <SearchInput
                   type="text"
                   label="Search"
                   hideLabel
@@ -720,9 +719,6 @@ const Media = ({ variant = "default", pageMode = "default" }: MediaProps) => {
                   className="flex min-w-48 flex-1 gap-4 items-center"
                   inputWidth="w-full"
                   inputTextSize="text-sm"
-                  svg={c.searchTerm ? X : undefined}
-                  svgAction={() => c.setSearchTerm("")}
-                  svgActionAriaLabel="Clear search"
                 />
                 <Toggle
                   label="Show all"

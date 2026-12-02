@@ -362,6 +362,18 @@ describe("FilteredItems", () => {
     await waitFor(() => expect(results).toHaveAttribute("data-search-query", "harbor choir"));
     expect(results).toHaveAttribute("aria-busy", "false");
     expect(await screen.findByTitle(song.name)).toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: "no matching item" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+
+    expect(searchInput).toHaveValue("");
+    expect(results).toHaveAttribute("data-search-query", "");
+    expect(results).toHaveAttribute("aria-busy", "false");
+    expect(await screen.findByTitle(song.name)).toBeInTheDocument();
+    expect(screen.queryByTitle(custom.name)).not.toBeInTheDocument();
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    expect(results).toHaveAttribute("data-search-query", "");
+    expect(searchInput).toHaveValue("");
   });
 
   it("keeps a sorted row's lyrics expansion action attached to its source result", async () => {

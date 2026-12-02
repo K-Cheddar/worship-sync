@@ -16,6 +16,7 @@ import {
   useCurrentMemberId,
 } from "../components/CurrentUserMemberIndicator";
 import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import { cn } from "@/utils/cnHelper";
 import {
   Popover,
@@ -919,47 +920,50 @@ const ScheduleAssignmentPicker = memo(({
         )}
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
-        {onClose ? (
-          <Button
-            type="button"
-            variant="tertiary"
-            svg={X}
-            iconSize="sm"
-            padding="p-1"
-            className="absolute right-1 top-1 z-10 text-gray-400 hover:text-white"
-            aria-label="Close assignee picker"
-            onMouseDown={(event) => {
-              event.preventDefault();
-              onClose();
-            }}
-          />
-        ) : null}
         {menuView !== "occupiedActions" && menuView !== "createMember" ? <div className="border-b border-gray-800 p-2">
-          <label className="sr-only">{label}</label>
-          <div className="relative flex min-w-0 items-stretch">
-            <input
-              ref={inputRef}
-              role="combobox"
-              aria-autocomplete="list"
-              aria-controls={listboxId}
-              aria-expanded={pickerOpen}
-              aria-label={label}
-              className="w-full rounded-md border border-gray-800 bg-gray-950 py-1 pl-9 pr-8 text-sm text-white focus:border-gray-600 focus:outline-none"
-              value={assignmentQuery}
-              onChange={(event) => {
-                onAssignmentQueryChange(event.target.value);
-                setHighlightedIndex(0);
-                keyboardHighlightScrollRef.current = null;
-                if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
-                setMenuView("members");
-                setActiveSubmenuMemberId(null);
-                setActiveSwapRecommendation(null);
-              }}
-              onKeyDown={handleInputKeyDown}
-            />
-            <div className="pointer-events-none absolute inset-y-0 left-2 flex items-center">
-              <Search className="h-4 w-4 text-neutral-400" aria-hidden />
+          <div className="flex min-w-0 items-center gap-1">
+            <div className="relative flex min-w-0 flex-1 items-stretch">
+              <SearchInput
+                inputRef={inputRef}
+                label={label}
+                hideLabel
+                role="combobox"
+                aria-autocomplete="list"
+                aria-controls={listboxId}
+                aria-expanded={pickerOpen}
+                className="min-w-0 flex-1"
+                inputClassName="h-8 min-h-0 max-md:min-h-0 rounded-md border border-gray-800 bg-gray-950 py-1 pl-9 pr-8 text-sm text-white focus:border-gray-600 focus:outline-none"
+                value={assignmentQuery}
+                onChange={(value) => {
+                  onAssignmentQueryChange(value);
+                  setHighlightedIndex(0);
+                  keyboardHighlightScrollRef.current = null;
+                  if (listScrollRef.current) listScrollRef.current.scrollTop = 0;
+                  setMenuView("members");
+                  setActiveSubmenuMemberId(null);
+                  setActiveSwapRecommendation(null);
+                }}
+                onKeyDown={handleInputKeyDown}
+              />
+              <div className="pointer-events-none absolute inset-y-0 left-2 flex items-center">
+                <Search className="h-4 w-4 text-neutral-400" aria-hidden />
+              </div>
             </div>
+            {onClose ? (
+              <Button
+                type="button"
+                variant="tertiary"
+                svg={X}
+                iconSize="sm"
+                padding="p-1"
+                className="shrink-0 text-gray-400 hover:text-white"
+                aria-label="Close assignee picker"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  onClose();
+                }}
+              />
+            ) : null}
           </div>
         </div> : null}
         <div ref={listScrollRef} data-testid="schedule-assignment-options" className={cn(

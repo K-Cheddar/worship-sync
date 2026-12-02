@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "../../../components/ui/DropdownMenu";
+import SearchInput from "../../../components/Input/SearchInput";
 import Input from "../../../components/Input/Input";
 import Select from "../../../components/Select/Select";
 import TextArea from "../../../components/TextArea/TextArea";
@@ -2073,7 +2074,7 @@ const IntakeManager = ({
           ].filter(Boolean).join(" · ")}</p>
         ) : null}
         <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-          <Input
+          <SearchInput
             label="Search members"
             value={recipientSearch}
             onChange={(value) => setRecipientSearch(String(value))}

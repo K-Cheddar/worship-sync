@@ -6,7 +6,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/Popover";
-import Input from "../Input/Input";
+import SearchInput from "../Input/SearchInput";
 import Button from "../Button/Button";
 import EntityIconBadge, { getEntityIconColor } from "./EntityIconBadge";
 import type { EntityIcon, IconCatalogEntry, IconRef } from "./iconTypes";
@@ -336,7 +336,7 @@ const EntityIconPicker = ({
                 ))}
             </div>
             <div style={iconPreviewStyle} data-testid="entity-icon-preview-root">
-              <Input
+              <SearchInput
                 label={placeholder}
                 hideLabel
                 placeholder={placeholder}

@@ -117,6 +117,14 @@ import {
   validateTwilioWebhookSignature,
 } from "./server/smsProvider.js";
 
+let churchContentDatabaseProvisionersForServerTests = null;
+const ensureChurchContentDatabase = (...args) =>
+  (churchContentDatabaseProvisionersForServerTests?.ensureDatabase ||
+    ensureWorshipSyncContentDatabase)(...args);
+const provisionChurchInitialOutline = (...args) =>
+  (churchContentDatabaseProvisionersForServerTests?.provisionInitialOutline ||
+    provisionInitialOutlineDocuments)(...args);
+
 const SESSION_KIND_HUMAN = "human";
 const SESSION_KIND_WORKSTATION = "workstation";
 const SESSION_KIND_DISPLAY = "display";
@@ -230,6 +238,17 @@ export const COLLECTIONS = {
 const normalizeEmail = (email = "") => email.trim().toLowerCase();
 export const nowIso = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}_${crypto.randomUUID()}`;
+const CHURCH_PROVISIONING_ATTEMPT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const churchIdForProvisioningAttempt = (email, attemptId) => {
+  if (attemptId === undefined || attemptId === null || attemptId === "") {
+    return createId("church");
+  }
+  if (typeof attemptId !== "string" || !CHURCH_PROVISIONING_ATTEMPT_ID_PATTERN.test(attemptId)) {
+    throw httpError(400, "Church provisioning attempt id is invalid.");
+  }
+  return `church_${hashValue(`${normalizeEmail(email)}\u0000${attemptId.toLowerCase()}`).slice(0, 36)}`;
+};
 const createNumericCode = () => crypto.randomInt(100000, 1000000).toString();
 const hashValue = (value) =>
   crypto.createHash("sha256").update(String(value)).digest("hex");
@@ -1196,7 +1215,12 @@ const getBearerToken = (req) => {
   return header.slice(7).trim();
 };
 
+let firebaseAuthForServerTests = null;
+
 const requireFirebaseAdmin = () => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && firebaseAuthForServerTests) {
+    return firebaseAuthForServerTests;
+  }
   if (!firebaseRuntime?.auth) {
     throw httpError(503, "Firebase Auth is not configured on this server.");
   }
@@ -3666,6 +3690,34 @@ export const setVerifyIdTokenForServerTests = (fn) => {
   verifyIdTokenForServerTests = typeof fn === "function" ? fn : null;
 };
 
+export const setFirebaseAuthForServerTests = (auth) => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
+    throw new Error("setFirebaseAuthForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
+  }
+  if (authRuntimeInfo.hasFirebaseAdmin) {
+    throw new Error("setFirebaseAuthForServerTests refuses to run with Firebase Admin configured");
+  }
+  if (auth !== null && auth !== undefined && typeof auth !== "object") {
+    throw new TypeError("The Firebase Auth test override must be an object or null.");
+  }
+  firebaseAuthForServerTests = auth || null;
+};
+
+export const setChurchContentDatabaseProvisionersForServerTests = (provisioners) => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
+    throw new Error("setChurchContentDatabaseProvisionersForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
+  }
+  if (authRuntimeInfo.hasFirestore) {
+    throw new Error("setChurchContentDatabaseProvisionersForServerTests refuses to run with Firebase configured");
+  }
+  if (provisioners !== null && provisioners !== undefined &&
+      (typeof provisioners.ensureDatabase !== "function" ||
+       typeof provisioners.provisionInitialOutline !== "function")) {
+    throw new TypeError("Both church content database provisioning test functions are required.");
+  }
+  churchContentDatabaseProvisionersForServerTests = provisioners || null;
+};
+
 /**
  * Injects a sendEmail stand-in for in-memory server tests.
  * Pass null to clear. Refuses when Firestore is configured.
@@ -4283,16 +4335,16 @@ const createChurchWithRootAdmin = async ({
   email,
   displayName,
   churchName,
+  churchId,
 }) => {
-  const churchId = createId("church");
   // Content libraries replicate from CouchDB `worship-sync-<key>`. Create that
   // DB before the church membership so a new church is never left pointing at
   // a missing remote (controller hangs on "Songs are loading...").
-  await ensureWorshipSyncContentDatabase(churchId);
+  await ensureChurchContentDatabase(churchId);
   const createdAt = nowIso();
   // Initial outlines are provisioned before the church becomes visible, so
   // independent idle controllers never race to create registry revisions.
-  await provisionInitialOutlineDocuments(churchId, { createdAt });
+  await provisionChurchInitialOutline(churchId, { createdAt });
 
   const church = {
     churchId,
@@ -7617,8 +7669,14 @@ export const authHandlers = {
         blockMs: 15 * 60 * 1000,
       });
 
-      const { churchName, adminName, idToken, deviceLabel, platform } =
-        req.body || {};
+      const {
+        churchName,
+        adminName,
+        idToken,
+        deviceLabel,
+        platform,
+        provisioningAttemptId,
+      } = req.body || {};
       if (!churchName || !adminName || !idToken) {
         throw httpError(
           400,
@@ -7633,11 +7691,16 @@ export const authHandlers = {
         await auth.updateUser(verified.uid, { displayName: adminName.trim() });
       }
 
+      const churchId = churchIdForProvisioningAttempt(
+        verified.email,
+        provisioningAttemptId,
+      );
       const { church, membership } = await createChurchWithRootAdmin({
         uid: verified.uid,
         email: verified.email,
         displayName: adminName.trim(),
         churchName: churchName.trim(),
+        churchId,
       });
 
       const pending = await createEmailChallenge({

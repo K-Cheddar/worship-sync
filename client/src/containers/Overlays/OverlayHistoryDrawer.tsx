@@ -8,9 +8,9 @@ import {
 import Drawer from "../../components/Drawer";
 import Button from "../../components/Button/Button";
 import DeleteModal from "../../components/Modal/DeleteModal";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import TextArea from "../../components/TextArea/TextArea";
-import { Pencil, Save, Search, Trash2, X } from "lucide-react";
+import { Pencil, Save, Trash2, X } from "lucide-react";
 import { useDispatch, useSelector } from "../../hooks";
 import { RootState } from "../../store/store";
 import {
@@ -131,16 +131,14 @@ const OverlayHistoryDrawer = ({
           Suggestions come from previously entered values
         </p>
         <div className="flex flex-col gap-2 p-2 shrink-0 border-b border-gray-700">
-          <Input
+          <SearchInput
             label="Search"
             className="flex-1 min-w-[120px]"
             value={searchQuery}
             onChange={(val) => setSearchQuery((val as string) ?? "")}
             placeholder="Search by field or value..."
             hideLabel
-            svgAction={searchQuery ? () => setSearchQuery("") : undefined}
-            svg={searchQuery ? X : Search}
-            svgActionAriaLabel={searchQuery ? "Clear search" : undefined}
+            showSearchIconWhenEmpty
           />
         </div>
 

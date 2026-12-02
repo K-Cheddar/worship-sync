@@ -28,6 +28,7 @@ type Snapshot = {
 export type CreditsPublicationSource = Pick<Snapshot, "list" | "order" | "revisions" | "missingIndex">;
 
 type Change = { id: string; seq: string | number; doc?: unknown; deleted?: boolean };
+type PublicationResult = boolean | void | Promise<boolean | void>;
 
 async function readCredits(db: PouchDB.Database, outlineId: string): Promise<Snapshot> {
   const id = getCreditsDocId(outlineId);
@@ -117,7 +118,7 @@ export function startCreditsProjection(
   db: PouchDB.Database,
   store: CreditsStore,
   isCurrentSession: () => boolean,
-  publishActive: (credits: CreditsInfo[]) => void,
+  publishActive: (credits: CreditsInfo[]) => PublicationResult,
 ) {
   const { dispatch, getState, subscribe } = store;
   let stopped = false;
@@ -158,9 +159,27 @@ export function startCreditsProjection(
     const previous = activeApplied;
     activeApplied = snapshot;
     const visible = snapshot.list.filter(credit => !credit.hidden);
-    if (activePublishRequired || !previous || !isEqual(previous.list.filter(credit => !credit.hidden), visible)) {
-      activePublishRequired = false;
-      publishActive(visible);
+    if (!activePublishRequired && previous &&
+        isEqual(previous.list.filter(credit => !credit.hidden), visible)) return;
+
+    // Keep the publication requirement until this exact snapshot is accepted.
+    // A false result (for example, a rejected winner freshness check) waits for
+    // the next replication/reconnect invalidation instead of polling.
+    activePublishRequired = true;
+    const publicationEpoch = epoch;
+    const acknowledge = (accepted: boolean | void) => {
+      if (!current() || publicationEpoch !== epoch) return;
+      activePublishRequired = accepted === false;
+    };
+    try {
+      const result = publishActive(visible);
+      if (result && typeof result === "object" && "then" in result) {
+        void Promise.resolve(result).then(acknowledge, () => acknowledge(false));
+      } else {
+        acknowledge(result);
+      }
+    } catch {
+      acknowledge(false);
     }
   };
 
@@ -237,6 +256,9 @@ export function startCreditsProjection(
       if (!current() || !active) return;
       // Re-read the winner before publishing after replication settles. The
       // prior snapshot may predate the pull that just completed.
+      // Supersede any read that began before this refresh request, even when
+      // activeDirty was already true for that older read.
+      epoch++;
       activeDirty = true;
       activePublishRequired = true;
       schedule();

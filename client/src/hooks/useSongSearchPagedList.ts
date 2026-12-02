@@ -36,6 +36,7 @@ export function useSongSearchPagedList({
 }: UseSongSearchPagedListOptions) {
   const [searchValue, setSearchValue] = useState("");
   const [debouncedSearchValue, setDebouncedSearchValue] = useState("");
+  const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [numShown, setNumShown] = useState(INITIAL_SHOWN);
   const listScrollRef = useRef<HTMLUListElement | null>(null);
 
@@ -70,12 +71,28 @@ export function useSongSearchPagedList({
   const isListFullyLoaded = filteredSongRows.length <= numShown;
   const isSearchLoading = searchValue !== debouncedSearchValue;
 
-  useEffect(() => {
-    const timeout = setTimeout(() => {
-      setDebouncedSearchValue(searchValue);
+  const changeSearchValue = (value: string) => {
+    setSearchValue(value);
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+    if (!value.trim()) {
+      setDebouncedSearchValue("");
+      return;
+    }
+    searchDebounceTimerRef.current = setTimeout(() => {
+      searchDebounceTimerRef.current = null;
+      setDebouncedSearchValue(value);
     }, DEBOUNCE_MS);
-    return () => clearTimeout(timeout);
-  }, [searchValue]);
+  };
+
+  useEffect(
+    () => () => {
+      if (searchDebounceTimerRef.current) clearTimeout(searchDebounceTimerRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     setNumShown(AFTER_DEBOUNCE_SHOWN);
@@ -98,6 +115,10 @@ export function useSongSearchPagedList({
 
   useEffect(() => {
     if (isActive) return;
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
     setSearchValue("");
     setDebouncedSearchValue("");
     setNumShown(INITIAL_SHOWN);
@@ -105,7 +126,7 @@ export function useSongSearchPagedList({
 
   return {
     searchValue,
-    setSearchValue,
+    setSearchValue: changeSearchValue,
     debouncedSearchValue,
     songDocs,
     filteredSongs,

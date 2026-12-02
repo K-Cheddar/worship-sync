@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import Button from "../../components/Button/Button";
 import Checkbox from "../../components/Checkbox/Checkbox";
 import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import MultiSelectSubsetTick from "../../components/MultiSelectSubsetTick/MultiSelectSubsetTick";
 import SelectAllButton from "../../components/SelectAllButton";
 import Spinner from "../../components/Spinner/Spinner";
@@ -683,7 +684,7 @@ const CanvaImportSheet = ({
                       void loadDesigns(query);
                     }}
                   >
-                    <Input
+                    <SearchInput
                       type="text"
                       label="Search Canva"
                       value={query}

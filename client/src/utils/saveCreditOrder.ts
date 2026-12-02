@@ -5,6 +5,12 @@ import { isPouchConflict } from "./persistOverlayDoc";
 
 const pending = new WeakMap<PouchDB.Database, Map<string, Promise<DBCredits | undefined>>>();
 
+export type CreditOrderMutation = {
+  before: string[];
+  intended: string[];
+  baselineWasStarter?: boolean;
+};
+
 /** Serialize local edit intentions, then rebase each on the winning revision at write time. */
 export function saveCreditOrder(
   db: PouchDB.Database,
@@ -12,6 +18,22 @@ export function saveCreditOrder(
   before: string[],
   intended: string[],
   baselineWasStarter = false,
+  canCommit: () => boolean = () => true,
+): Promise<DBCredits | undefined> {
+  return saveCreditOrderMutations(db, outlineId, [{
+    before,
+    intended,
+    baselineWasStarter,
+  }], canCommit);
+}
+
+/** Replay ordered mutations in authored order and commit only their final result.
+ * A newer edit can therefore correct an earlier failed or uncertain write in
+ * the same document without emitting each obsolete intermediate ordering. */
+export function saveCreditOrderMutations(
+  db: PouchDB.Database,
+  outlineId: string,
+  mutations: readonly CreditOrderMutation[],
   canCommit: () => boolean = () => true,
 ): Promise<DBCredits | undefined> {
   const id = getCreditsDocId(outlineId);
@@ -24,17 +46,17 @@ export function saveCreditOrder(
       } catch (error) {
         if ((error as { status?: number }).status !== 404) throw error;
       }
-      const current = existing?.creditIds ?? [];
-      if (isEqual(before, intended) || isEqual(current, intended)) return;
-      let creditIds = intended;
-      if (!isEqual(current, before)) {
-        const retained = current.filter(key => !before.includes(key) || intended.includes(key));
+      let creditIds = existing?.creditIds ?? [];
+      for (const mutation of mutations) {
+        const { before, intended, baselineWasStarter = false } = mutation;
+        if (isEqual(creditIds, intended)) continue;
+        const retained = creditIds.filter(key => !before.includes(key) || intended.includes(key));
         const added = intended.filter(key =>
           (baselineWasStarter || !before.includes(key)) && !retained.includes(key),
         );
         creditIds = applyOrderedIdMoves(before, intended, [...retained, ...added]);
-        if (isEqual(current, creditIds)) return;
       }
+      if (isEqual(existing?.creditIds ?? [], creditIds)) return;
       const now = new Date().toISOString();
       const doc = { ...(existing ?? { _id: id, docType: "credits" as const, outlineId, createdAt: now }),
         creditIds, updatedAt: now };

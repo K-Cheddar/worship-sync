@@ -12,10 +12,14 @@ import {
   QUICK_LINKS_POUCH_ID,
   type MonitorSettingsType,
   type PreferencesType,
+  type QuickLinkType,
 } from "../types";
 import {
   defaultMonitorSettingsValue,
   defaultPreferencesValue,
+  defaultQuickLinksValue,
+  applyQuickLinkMutation,
+  diffQuickLinks,
   mergeSettingsFields,
   persistPreferenceDocMutation,
 } from "../utils/persistPreferenceMutation";
@@ -234,6 +238,60 @@ it("saves independent preference and monitor edits across offline PouchDB replic
   );
   expect(saved).toBeUndefined();
   expect(await updateSequence(local)).toBe(before);
+});
+
+it("preserves a peer-inserted Quick Link's saved position while applying a local reorder", async () => {
+  const local = database("quick-links-order-local");
+  const peer = new PouchDB(local.name);
+  databases.push(peer);
+  const link = (id: string) => ({ id, label: id.toUpperCase(), canDelete: true });
+  const baseline = [link("a"), link("b"), link("c")];
+  await local.put({ _id: QUICK_LINKS_POUCH_ID, quickLinks: baseline, docType: "quickLinks" });
+
+  const mutation = diffQuickLinks(baseline, [link("c"), link("a"), link("b")]);
+  const savedByPeer = await peer.get<{ quickLinks: typeof baseline }>(QUICK_LINKS_POUCH_ID);
+  await peer.put({
+    ...savedByPeer,
+    quickLinks: [link("a"), link("x"), link("b"), link("c")],
+  });
+
+  await persistPreferenceDocMutation<QuickLinkType[]>(
+    local,
+    QUICK_LINKS_POUCH_ID,
+    (current) => applyQuickLinkMutation(current, mutation),
+    defaultQuickLinksValue,
+  );
+
+  const saved = await local.get<{ quickLinks: QuickLinkType[] }>(QUICK_LINKS_POUCH_ID);
+  expect(saved.quickLinks.map(({ id }) => id)).toEqual(["c", "a", "x", "b"]);
+});
+
+it("uses a legacy monitor object when saving the first split monitor document", async () => {
+  const db = database("legacy-monitor-write");
+  const legacyMonitor = {
+    ...defaultMonitorSettingsValue,
+    showClock: false,
+    showTimer: false,
+    clockFontSize: 41,
+    timerFontSize: 52,
+  };
+  await db.put({
+    _id: PREFERENCES_POUCH_ID,
+    preferences: defaultPreferencesValue,
+    quickLinks: [],
+    monitorSettings: legacyMonitor,
+    docType: "preferences",
+  });
+
+  await persistPreferenceDocMutation<MonitorSettingsType>(
+    db,
+    MONITOR_SETTINGS_POUCH_ID,
+    (current) => mergeSettingsFields(current, { timerFontSize: 68 }),
+    defaultMonitorSettingsValue,
+  );
+
+  const saved = await db.get<{ monitorSettings: MonitorSettingsType }>(MONITOR_SETTINGS_POUCH_ID);
+  expect(saved.monitorSettings).toEqual({ ...legacyMonitor, timerFontSize: 68 });
 });
 
 it("converges both projections to the PouchDB winner after independent offline edits commit", async () => {

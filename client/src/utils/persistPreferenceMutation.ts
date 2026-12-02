@@ -11,6 +11,7 @@ import {
 import { applyPouchAudit } from "./pouchAudit";
 import { isLegacyPreferencesDoc } from "./dbUtils";
 import { preferencesClusterLoadFallback } from "../store/preferencesSlice";
+import { applyOrderedIdMoves } from "./applyOrderedIdMoves";
 
 type PreferenceDocumentId =
   | typeof PREFERENCES_POUCH_ID
@@ -21,6 +22,7 @@ export type QuickLinkMutation = {
   additions: QuickLinkType[];
   updates: Array<{ id: string; fields: Partial<QuickLinkType> }>;
   removals: string[];
+  orderBefore?: string[];
   order?: string[];
 };
 
@@ -65,7 +67,9 @@ export function diffQuickLinks(
     additions,
     updates,
     removals,
-    ...(isEqual(beforeOrder, afterOrder) ? {} : { order: afterOrder }),
+    ...(isEqual(beforeOrder, afterOrder)
+      ? {}
+      : { orderBefore: beforeOrder, order: afterOrder }),
   };
 }
 
@@ -88,12 +92,12 @@ export function applyQuickLinkMutation(
     }
   }
   if (!mutation.order) return next;
-
+  const orderedIds = applyOrderedIdMoves(
+    mutation.orderBefore ?? mutation.order,
+    mutation.order,
+    next.map((link) => link.id),
+  );
   const byId = new Map(next.map((link) => [link.id, link]));
-  const orderedIds = [
-    ...mutation.order.filter((id) => byId.has(id)),
-    ...next.filter((link) => !mutation.order?.includes(link.id)).map((link) => link.id),
-  ];
   return orderedIds.map((id) => byId.get(id)!).filter(Boolean);
 }
 
@@ -125,7 +129,13 @@ export async function persistPreferenceDocMutation<T>(
     if (!existing && id !== PREFERENCES_POUCH_ID) {
       try {
         const legacy = await db.get<Record<string, unknown>>(PREFERENCES_POUCH_ID);
-        if (isLegacyPreferencesDoc(legacy) && Array.isArray(legacy[field])) fallback = legacy[field];
+        if (isLegacyPreferencesDoc(legacy)) {
+          const legacyValue = legacy[field];
+          const validLegacyValue = field === "quickLinks"
+            ? Array.isArray(legacyValue)
+            : legacyValue !== null && typeof legacyValue === "object" && !Array.isArray(legacyValue);
+          if (validLegacyValue) fallback = legacyValue;
+        }
       } catch (error) {
         if (!isNotFound(error)) throw error;
       }

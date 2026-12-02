@@ -288,6 +288,10 @@ const dummyList = [
 // ];
 
 export type CreditSetting = "transitionScene" | "creditsScene" | "scheduleName";
+export type UndoRedoRecoveryStatus = {
+  state: "saving" | "failed" | "conflict";
+  count: number;
+};
 type CreditsEdit =
   | { kind: "row"; before: CreditsInfo; after: CreditsInfo }
   | { kind: "order"; before: string[]; after: string[]; starter: boolean }
@@ -296,6 +300,7 @@ type CreditsEdit =
 type CreditsState = {
   lastEdit?: CreditsEdit;
   orderSaveFailed?: boolean;
+  undoRedoSaveStatus?: UndoRedoRecoveryStatus;
   indexOwner?: { database: string; outlineId: string };
   /** The visible list came from the built-in starter rows rather than a saved index. */
   isStarterList: boolean;
@@ -400,6 +405,7 @@ export const creditsSlice = createSlice({
       reducer: (state, action: PayloadAction<CreditsInfo[], string, { owner?: CreditsState["indexOwner"]; showStarter: boolean }>) => {
         state.indexOwner = action.meta.owner;
         state.lastEdit = undefined;
+        state.undoRedoSaveStatus = undefined;
         state.isStarterList = action.meta.showStarter;
         if (action.meta.showStarter) {
           state.list = dummyList;
@@ -512,10 +518,15 @@ export const creditsSlice = createSlice({
     },
     setIsInitialized: (state, action: PayloadAction<boolean>) => {
       state.isInitialized = action.payload;
+      if (!action.payload) state.undoRedoSaveStatus = undefined;
     },
     restoreCreditsAfterUndo: (_state, action: PayloadAction<CreditsState>) => action.payload,
     setOrderSaveFailed: (state, action: PayloadAction<boolean>) => { state.orderSaveFailed = action.payload; },
     retryCreditOrderSave: () => {},
+    setUndoRedoSaveStatus: (state, action: PayloadAction<UndoRedoRecoveryStatus | undefined>) => {
+      state.undoRedoSaveStatus = action.payload;
+    },
+    retryUndoRedoSave: () => {},
     initiateCreditsHistory: (
       state,
       action: PayloadAction<Record<string, string[]>>,
@@ -590,6 +601,8 @@ export const {
   forceUpdate,
   markStarterCreditsPersisted,
   retryCreditOrderSave,
+  setUndoRedoSaveStatus,
+  retryUndoRedoSave,
 } = creditsSlice.actions;
 
 export default creditsSlice.reducer;

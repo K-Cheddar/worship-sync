@@ -3,7 +3,7 @@ import { Link, Play, Search } from "lucide-react";
 
 import { AuthApiError, searchYouTubeVideos, type YouTubeSearchResult } from "../../api/auth";
 import Button from "../Button/Button";
-import Input from "../Input/Input";
+import SearchInput from "../Input/SearchInput";
 import Modal from "../Modal/Modal";
 import YouTubePlaylistPlayer, {
   type YouTubePlaylistPlayerHandle,
@@ -69,6 +69,16 @@ const YouTubeVideoPicker = ({
     },
     [album, artist, title],
   );
+
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    if (!value.trim()) {
+      requestIdRef.current += 1;
+      setIsLoading(false);
+      setResults([]);
+      setError("");
+    }
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -153,11 +163,11 @@ const YouTubeVideoPicker = ({
       <div className="flex min-h-0 flex-col">
         <div className="border-b border-gray-700 p-4">
           <div className="flex items-end">
-            <Input
+            <SearchInput
               label="Search YouTube"
               labelClassName="text-gray-200"
               value={query}
-              onChange={(value) => setQuery(String(value))}
+              onChange={changeQuery}
               className="min-w-0 flex-1"
               endAdornment={
                 <Button

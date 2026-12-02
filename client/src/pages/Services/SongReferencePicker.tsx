@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Music, X } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import TextArea from "../../components/TextArea/TextArea";
 import { useSelector } from "../../hooks";
 import { useServicePlanSongLibrary } from "./useServicePlanSongLibrary";
@@ -36,10 +37,28 @@ const SongReferencePicker = ({ value, onChange, disabled }: SongReferencePickerP
   }, [allSongDocs]);
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  useEffect(() => {
-    const timeout = setTimeout(() => setDebouncedQuery(query), 250);
-    return () => clearTimeout(timeout);
-  }, [query]);
+  const queryDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (queryDebounceTimerRef.current) clearTimeout(queryDebounceTimerRef.current);
+    },
+    [],
+  );
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    if (queryDebounceTimerRef.current) {
+      clearTimeout(queryDebounceTimerRef.current);
+      queryDebounceTimerRef.current = null;
+    }
+    if (!value.trim()) {
+      setDebouncedQuery("");
+      return;
+    }
+    queryDebounceTimerRef.current = setTimeout(() => {
+      queryDebounceTimerRef.current = null;
+      setDebouncedQuery(value);
+    }, 250);
+  };
   const [pendingTitle, setPendingTitle] = useState(
     value?.kind === "pending" ? value.title : "",
   );
@@ -116,13 +135,13 @@ const SongReferencePicker = ({ value, onChange, disabled }: SongReferencePickerP
 
   return (
     <div className="space-y-1">
-      <Input
+      <SearchInput
         label="Search songs"
         hideLabel
         placeholder="Search the song library…"
         value={query}
         disabled={disabled}
-        onChange={(next) => setQuery(String(next))}
+        onChange={changeQuery}
       />
       {query !== debouncedQuery ? <p role="status" className="text-xs text-gray-400">Searching…</p> : null}
       {results.length > 0 ? (
@@ -137,7 +156,7 @@ const SongReferencePicker = ({ value, onChange, disabled }: SongReferencePickerP
                   className="w-full justify-start"
                   onClick={() => {
                     onChange(songRef);
-                    setQuery("");
+                    changeQuery("");
                     setDebouncedQuery("");
                   }}
                 >
