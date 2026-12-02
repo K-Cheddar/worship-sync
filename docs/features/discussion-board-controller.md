@@ -64,3 +64,7 @@ Moderators select a board and session, review the unified chronological activity
 ## Technical design notes
 
 Both destination composers remain mounted inside animated zero-height grid rows while inactive, so their local drafts survive destination switches without leaving collapsed content focusable. The posting action row is outside the feed scroll region. The page uses the visual viewport height when available so the flex layout can resize with a virtual keyboard. The existing follow-latest hook remains the authority for feed pinning.
+
+## Tenant replication notes
+
+The Phase 4 board isolation work changes remote storage routing and authorization only; it does not change the board experience, document IDs/schemas, permissions, public URLs, or moderation APIs. Scoped clients pull from `worship-sync-boards-<canonical-church-key>` with a tenant reader role. Server board mutations continue through the existing permission-checked APIs. A server-only Firestore alias registry preserves global alias uniqueness and routes public links to the owning church without exposing a cross-tenant CouchDB database. The migration and production cutover procedure is documented in [Discussion-board migration and cutover](../security/couchdb-board-migration.md).

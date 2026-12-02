@@ -3,6 +3,7 @@ import test from "node:test";
 import { generateKeyPairSync } from "node:crypto";
 import {
   getCouchDbTenantRoles,
+  getCouchDbBoardRole,
   issueCouchDbJwt,
   resolveCouchDbCapabilities,
 } from "./couchDbJwt.js";
@@ -165,6 +166,31 @@ test("content-only credentials omit the Bible role and database path", () => {
   const roles = getCouchDbTenantRoles("church-a");
   assert.deepEqual(result.authorizedDatabases, ["worship-sync-church-a"]);
   assert.deepEqual(payload["_couchdb.roles"], [roles.member, roles.music]);
+});
+
+test("board access is explicit, tenant-bound, and independently optional", () => {
+  const { privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const result = issueCouchDbJwt({
+    bootstrap: humanBootstrap({ controllerAccess: "view" }),
+    privateKey,
+    keyId: "boards-reader",
+    issuer: "worshipsync-test",
+    audience: "worshipsync-content-test",
+    now: 1_800_000_000_000,
+    lifetimeSeconds: 300,
+    includeBibleDatabase: false,
+    includeBoardDatabase: true,
+  });
+  const payload = JSON.parse(Buffer.from(result.token.split(".")[1], "base64url").toString("utf8"));
+  const board = getCouchDbBoardRole("church-a");
+  assert.deepEqual(result.authorizedDatabases, ["worship-sync-church-a", board.databaseName]);
+  assert.deepEqual(payload["_couchdb.roles"], [getCouchDbTenantRoles("church-a").member, board.reader]);
+  assert.notEqual(board.reader, getCouchDbBoardRole("church-b").reader);
+  assert.equal(payload["_couchdb.roles"].includes("_admin"), false);
 });
 
 test("service planner JWT contains only the tenant membership role", () => {

@@ -212,6 +212,7 @@ export const COLLECTIONS = {
   smsDeliveryAttempts: "smsDeliveryAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardAliases: "boardAliasRegistry",
 };
 
 const normalizeEmail = (email = "") => email.trim().toLowerCase();

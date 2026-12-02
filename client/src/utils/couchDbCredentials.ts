@@ -19,9 +19,10 @@ const credentialTransport = createScopedCouchDbCredentialTransport({
   RequestImpl: (input, init) => {
     return new globalThis.Request(input, init);
   },
-  acquireCredential: async (_scope, { signal }) => {
+  acquireCredential: async (_scope, { signal, includeBoardDatabase }) => {
+    const query = includeBoardDatabase ? "?includeBoardDatabase=true" : "";
     const response = await authenticatedApiFetchWithRecovery(
-      "api/couchdb/credentials",
+      `api/couchdb/credentials${query}`,
       { method: "GET", signal },
     );
     if (!response.ok) {
@@ -44,6 +45,10 @@ export const clearCouchDbCredentialScope = () => {
 export const ensureScopedCouchDbCredential = async (scope: CouchDbCredentialScope) => {
   await credentialTransport.ensureCredential(scope);
 };
+
+export const subscribeToCouchDbCredentialUpdates = (
+  listener: Parameters<typeof credentialTransport.subscribe>[0],
+) => credentialTransport.subscribe(listener);
 
 export const createScopedCouchDbFetch = (
   scope: CouchDbCredentialScope,

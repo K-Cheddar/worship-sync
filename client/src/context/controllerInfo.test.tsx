@@ -238,7 +238,7 @@ describe("ControllerInfoProvider", () => {
 
     render(
       <Provider store={store}>
-        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a" }) as any}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a", churchId: "church-1", userId: "user-1" }) as any}>
           <MemoryRouter initialEntries={["/controller"]}>
             <ControllerInfoProvider><Probe /></ControllerInfoProvider>
           </MemoryRouter>
@@ -293,6 +293,61 @@ describe("ControllerInfoProvider", () => {
     expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
     expect(screen.getByTestId("bible-progress")).toHaveTextContent("100");
+  });
+
+  it("restarts Bible pull-only replication when scoped Bible authorization returns", async () => {
+    completeInitialPullAutomatically = false;
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    const credentialListeners: Array<(update: any) => void> = [];
+    jest.spyOn(couchDbCredentials, "subscribeToCouchDbCredentialUpdates").mockImplementation((listener) => {
+      credentialListeners.push(listener);
+      return () => {
+        const index = credentialListeners.indexOf(listener);
+        if (index >= 0) credentialListeners.splice(index, 1);
+      };
+    });
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "test", couchDbAuthMode: "scoped" }),
+    });
+
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a", churchId: "church-1", userId: "user-1" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
+    expect(credentialListeners).toHaveLength(1);
+    await act(async () => {
+      bibleInitialPullHandles[0].emit("error", { status: 403, name: "forbidden" });
+      await Promise.resolve();
+    });
+    expect(bibleInitialPullHandles[0].cancel).toHaveBeenCalled();
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    const publishCredentialUpdate = (authorizedDatabases: string[]) => credentialListeners[0]?.({
+      scope: { churchId: "church-1", accountId: "user-1", databaseKey: "church-a" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: false,
+    });
+    act(() => publishCredentialUpdate(["worship-sync-church-a"]));
+    expect(credentialListeners).toHaveLength(1);
+    expect(bibleInitialPullHandles).toHaveLength(1);
+    act(() => publishCredentialUpdate(["worship-sync-church-a", "worship-sync-bibles"]));
+    expect(credentialListeners).toHaveLength(1);
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(2));
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(replicationCalls.filter(({ name }) => name.includes("worship-sync-bibles"))).toHaveLength(2);
   });
 });
 

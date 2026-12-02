@@ -1,6 +1,6 @@
 import { createHash, createSign, randomUUID } from "node:crypto";
 
-import { toWorshipSyncContentDbName } from "./couchDatabaseName.js";
+import { toWorshipSyncBoardsDbName, toWorshipSyncContentDbName } from "./couchDatabaseName.js";
 import { BIBLE_DATABASE_NAME, BIBLE_READER_ROLE } from "./couchDbConstants.js";
 
 const encodeBase64Url = (value) =>
@@ -21,6 +21,16 @@ export const getCouchDbTenantRoles = (databaseName) => {
     member: `${prefix}:member`,
     full: `${prefix}:full`,
     music: `${prefix}:music`,
+  };
+};
+
+export const getCouchDbBoardRole = (contentDatabaseKey) => {
+  const databaseName = toWorshipSyncBoardsDbName(contentDatabaseKey);
+  const tenantId = createHash("sha256").update(databaseName).digest("hex");
+  return {
+    databaseName,
+    tenantId,
+    reader: `ws:boards:${tenantId}:reader`,
   };
 };
 
@@ -86,6 +96,7 @@ export const issueCouchDbJwt = ({
   audience = process.env.COUCHDB_JWT_AUDIENCE,
   lifetimeSeconds = process.env.COUCHDB_JWT_TTL_SECONDS,
   includeBibleDatabase = true,
+  includeBoardDatabase = false,
   now = Date.now(),
   id = randomUUID,
 } = {}) => {
@@ -110,8 +121,10 @@ export const issueCouchDbJwt = ({
   const expiresAtSeconds = issuedAt + ttl;
   const roles = getCouchDbTenantRoles(resolved.database);
   const canReadBible = includeBibleDatabase === true;
+  const canReadBoards = includeBoardDatabase === true;
   const couchRoles = [roles.member];
   if (canReadBible) couchRoles.push(BIBLE_READER_ROLE);
+  if (canReadBoards) couchRoles.push(getCouchDbBoardRole(resolved.database).reader);
   if (resolved.access === "full") couchRoles.push(roles.full);
   if (resolved.access === "music") couchRoles.push(roles.music);
 
@@ -135,9 +148,11 @@ export const issueCouchDbJwt = ({
 
   return {
     database: resolved.database,
-    authorizedDatabases: canReadBible
-      ? [resolved.database, BIBLE_DATABASE_NAME]
-      : [resolved.database],
+    authorizedDatabases: [
+      resolved.database,
+      ...(canReadBible ? [BIBLE_DATABASE_NAME] : []),
+      ...(canReadBoards ? [getCouchDbBoardRole(resolved.database).databaseName] : []),
+    ],
     token,
     expiresAt: new Date(expiresAtSeconds * 1000).toISOString(),
   };

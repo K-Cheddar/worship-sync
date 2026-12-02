@@ -8,11 +8,10 @@ import {
   useState,
 } from "react";
 import PouchDB from "pouchdb-browser";
-import { createLocalPouchDatabase } from "../utils/localPouchDatabase";
+import { createLocalPouchDatabase, releaseLocalPouchDatabase } from "../utils/localPouchDatabase";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
-import { BOARD_REMOTE_DB_NAME } from "./boardUtils";
+import { BOARD_REMOTE_DB_NAME, getTenantBoardRemoteDbName } from "./boardUtils";
 import { GlobalInfoContext } from "../context/globalInfo";
-import { isCapacitorNative } from "../utils/environment";
 import {
   MAX_INITIAL_SESSION_RETRIES,
   MAX_REPLICATION_AUTH_RETRIES,
@@ -21,7 +20,11 @@ import type { BoardConnectionStatus } from "./useBoardData";
 import { createBoardRequestHeaders } from "./api";
 import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
-import { isScopedCouchDbAuthEnabled } from "../utils/couchDbCredentials";
+import {
+  createScopedCouchDbFetch,
+  isScopedCouchDbAuthEnabled,
+  subscribeToCouchDbCredentialUpdates,
+} from "../utils/couchDbCredentials";
 
 const BOARD_SESSION_TIMEOUT_MS = 15000;
 const getRetryDelay = (attempt: number) => Math.min(30000, 5000 * 2 ** attempt);
@@ -93,7 +96,7 @@ export const BoardSyncContext = createContext<BoardSyncContextType | null>(null)
 
 export const useBoardSync = () => useContext(BoardSyncContext);
 
-const getBoardSession = async () => {
+const getBoardSession = async (scoped: boolean) => {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), BOARD_SESSION_TIMEOUT_MS);
   try {
@@ -113,6 +116,7 @@ const getBoardSession = async () => {
       }
       throw new Error("Could not prepare discussion boards.");
     }
+    if (scoped) return;
     const response = await authenticatedApiFetchWithRecovery("api/getDbSession", {
       credentials: "include",
       headers: createBoardRequestHeaders(),
@@ -144,7 +148,7 @@ const getBoardSession = async () => {
 };
 
 const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
-  const { database, loginState } = useContext(GlobalInfoContext) || {};
+  const { database, churchId, userId, loginState } = useContext(GlobalInfoContext) || {};
   const isAuthenticated = loginState === "success";
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
@@ -159,6 +163,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const localDbRef = useRef<PouchDB.Database | null>(null);
   const retryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryCountRef = useRef(0);
+  const authorizationRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const authorizationRetryCountRef = useRef(0);
+  const boardAuthorizationKnownRef = useRef(false);
+  const boardAuthorizationBlockedRef = useRef(false);
+  const credentialScopeKeyRef = useRef("");
   const changeListenersRef = useRef(new Set<BoardSyncChangeListener>());
 
   const clearRetryTimeout = useCallback(() => {
@@ -168,20 +177,93 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     }
   }, []);
 
+  const clearAuthorizationRetryTimeout = useCallback(() => {
+    if (authorizationRetryTimeoutRef.current) {
+      clearTimeout(authorizationRetryTimeoutRef.current);
+      authorizationRetryTimeoutRef.current = null;
+    }
+  }, []);
+
+  const scheduleAuthorizationRetry = useCallback(() => {
+    if (!scopedCouchDbAuthEnabled || !isAuthenticated) return;
+    clearAuthorizationRetryTimeout();
+    const retryNumber = ++authorizationRetryCountRef.current;
+    const delayMs = Math.min(30_000, 1_000 * 2 ** Math.min(retryNumber - 1, 5));
+    authorizationRetryTimeoutRef.current = setTimeout(() => {
+      authorizationRetryTimeoutRef.current = null;
+      if (isAuthenticated) setRetryNonce((current) => current + 1);
+    }, delayMs);
+  }, [clearAuthorizationRetryTimeout, isAuthenticated, scopedCouchDbAuthEnabled]);
+
   const closeConnections = useCallback(async () => {
     syncRef.current?.cancel();
     syncRef.current = null;
 
-    if (remoteDbRef.current) {
-      await remoteDbRef.current.close();
-      remoteDbRef.current = null;
-    }
-
-    if (localDbRef.current && !isCapacitorNative()) {
-      await localDbRef.current.close();
-    }
+    const remoteDb = remoteDbRef.current;
+    const localDb = localDbRef.current;
+    remoteDbRef.current = null;
     localDbRef.current = null;
+    await Promise.resolve(remoteDb?.close?.()).catch(() => undefined);
+    if (localDb) {
+      await releaseLocalPouchDatabase(localDb.name, localDb);
+    }
   }, []);
+
+  useEffect(() => {
+    if (!scopedCouchDbAuthEnabled || !isAuthenticated) {
+      boardAuthorizationKnownRef.current = false;
+      boardAuthorizationBlockedRef.current = false;
+      return;
+    }
+    const scopeKey = JSON.stringify([
+      churchId || "",
+      userId || "",
+      String(database || "").toLowerCase(),
+    ]);
+    if (credentialScopeKeyRef.current !== scopeKey) {
+      credentialScopeKeyRef.current = scopeKey;
+      boardAuthorizationKnownRef.current = false;
+      boardAuthorizationBlockedRef.current = false;
+      authorizationRetryCountRef.current = 0;
+      clearAuthorizationRetryTimeout();
+    }
+    return subscribeToCouchDbCredentialUpdates((update) => {
+      if (!update.includeBoardDatabase) return;
+      const sameScope = update.scope.churchId === (churchId || "") &&
+        update.scope.accountId === (userId || "") &&
+        String(update.scope.databaseKey || "").toLowerCase() === String(database || "").toLowerCase();
+      if (!sameScope) return;
+      const authorized = update.authorizedDatabases.includes(getTenantBoardRemoteDbName(database || ""));
+      if (!authorized) {
+        if (!boardAuthorizationKnownRef.current || boardAuthorizationBlockedRef.current) return;
+        boardAuthorizationKnownRef.current = false;
+        boardAuthorizationBlockedRef.current = true;
+        syncRef.current?.cancel();
+        syncRef.current = null;
+        setDb(undefined);
+        setConnectionStatus({ status: "paused", retryCount: 0 });
+        void closeConnections();
+        scheduleAuthorizationRetry();
+        return;
+      }
+      boardAuthorizationKnownRef.current = true;
+      if (boardAuthorizationBlockedRef.current) {
+        boardAuthorizationBlockedRef.current = false;
+        authorizationRetryCountRef.current = 0;
+        clearAuthorizationRetryTimeout();
+        setRetryNonce((current) => current + 1);
+      }
+    });
+  }, [
+    scopedCouchDbAuthEnabled,
+    isAuthenticated,
+    churchId,
+    userId,
+    database,
+    closeConnections,
+    scheduleAuthorizationRetry,
+    clearAuthorizationRetryTimeout,
+  ]);
 
   const pullFromRemote = useCallback(() => {
     const localDb = localDbRef.current;
@@ -195,10 +277,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
   const retryNow = useCallback(() => {
     clearRetryTimeout();
+    clearAuthorizationRetryTimeout();
     retryCountRef.current = 0;
+    authorizationRetryCountRef.current = 0;
+    boardAuthorizationBlockedRef.current = false;
     setConnectionStatus({ status: "connecting", retryCount: 0 });
     setRetryNonce((current) => current + 1);
-  }, [clearRetryTimeout]);
+  }, [clearRetryTimeout, clearAuthorizationRetryTimeout]);
 
   useEffect(
     () => subscribeToNativeRecovery(retryNow),
@@ -232,27 +317,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   }, [db]);
 
   useEffect(() => {
-    if (scopedCouchDbAuthEnabled) {
-      clearRetryTimeout();
-      retryCountRef.current = 0;
-      setDb(undefined);
-      void closeConnections();
-      setConnectionStatus({
-        status: "failed",
-        retryCount: 0,
-        message: "Discussion boards are unavailable in scoped authentication mode. Board database authorization is planned for a later phase.",
-      });
-      return () => {
-        clearRetryTimeout();
-        void closeConnections();
-      };
-    }
     // Still loading the church context — genuinely mid-connect.
     if (!database) {
       setConnectionStatus({ status: "connecting", retryCount: 0 });
       return;
     }
-    // Board replication rides the operator's session cookie. Until they're signed
+    // Board replication requires an authenticated app session. Legacy mode uses
+    // the session cookie; scoped mode resolves a tenant-scoped JWT. Until signed
     // in, don't attempt it — a stale/absent session just 401s and loops (the
     // "Board sync setup failed: {}" spam after a session expires on refresh).
     // Surface a distinct "paused" state so the UI reads "waiting for sign-in"
@@ -296,6 +367,20 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       failedSync: PouchDB.Replication.Sync<{}>,
     ) => {
       if (!isBoardAuthError(error) || runtimeAuthRecovery) return;
+      const status = (error as { status?: number } | null)?.status;
+      if (scopedCouchDbAuthEnabled && status === 403) {
+        if (!boardAuthorizationBlockedRef.current) {
+          boardAuthorizationKnownRef.current = false;
+          boardAuthorizationBlockedRef.current = true;
+          scheduleAuthorizationRetry();
+        }
+        syncRef.current?.cancel();
+        syncRef.current = null;
+        setDb(undefined);
+        setConnectionStatus({ status: "paused", retryCount: 0 });
+        void closeConnections();
+        return;
+      }
 
       const nextRetryCount = runtimeAuthRetryCount + 1;
       runtimeAuthRetryCount = nextRetryCount;
@@ -309,7 +394,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
           // /api/getDbSession renews the browser's CouchDB session cookie while
           // the app session is still valid. Recreate the live handle afterward;
           // PouchDB's failed handle will not reliably pick up the new cookie.
-          await getBoardSession();
+          await getBoardSession(scopedCouchDbAuthEnabled);
 
           if (
             cancelled ||
@@ -396,8 +481,10 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         });
     }
 
+    const openController = new AbortController();
     const setup = async () => {
       clearRetryTimeout();
+      clearAuthorizationRetryTimeout();
       setConnectionStatus({
         status: retryCountRef.current > 0 ? "retrying" : "connecting",
         retryCount: retryCountRef.current,
@@ -405,21 +492,33 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
       try {
         await closeConnections();
-        await getBoardSession();
+        await getBoardSession(scopedCouchDbAuthEnabled);
 
         if (cancelled) return;
 
         const localDb = await createLocalPouchDatabase(
           `${BOARD_REMOTE_DB_NAME}-${database}`,
+          { signal: openController.signal },
         );
+        if (cancelled) {
+          await releaseLocalPouchDatabase(localDb.name, localDb);
+          return;
+        }
+        const remoteDatabaseName = scopedCouchDbAuthEnabled
+          ? getTenantBoardRemoteDbName(database)
+          : BOARD_REMOTE_DB_NAME;
+        const credentialScope = {
+          churchId: churchId || "",
+          accountId: userId || "",
+          databaseKey: database,
+        };
         const remoteDb = new PouchDB(
-          `${import.meta.env.VITE_COUCHDB_HOST}/${BOARD_REMOTE_DB_NAME}`,
+          `${import.meta.env.VITE_COUCHDB_HOST}/${remoteDatabaseName}`,
           {
-            fetch: (url, options: RequestInit = {}) =>
-              fetch(url, {
-                ...options,
-                credentials: "include",
-              }),
+            fetch: scopedCouchDbAuthEnabled
+              ? createScopedCouchDbFetch(credentialScope)
+              : (url, options: RequestInit = {}) =>
+                  fetch(url, { ...options, credentials: "include" }),
           },
         );
 
@@ -444,6 +543,9 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
         setDb(localDb);
         retryCountRef.current = 0;
+        authorizationRetryCountRef.current = 0;
+        boardAuthorizationBlockedRef.current = false;
+        clearAuthorizationRetryTimeout();
         setConnectionStatus({ status: "connected", retryCount: 0 });
       } catch (error) {
         if (cancelled) return;
@@ -459,6 +561,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
             describeBoardSyncError(error),
           );
           retryCountRef.current = 0;
+          if (scopedCouchDbAuthEnabled) {
+            boardAuthorizationKnownRef.current = false;
+            boardAuthorizationBlockedRef.current = true;
+            scheduleAuthorizationRetry();
+          }
           setConnectionStatus({ status: "paused", retryCount: 0 });
           return;
         }
@@ -475,11 +582,13 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
     return () => {
       cancelled = true;
+      openController.abort();
       clearRetryTimeout();
+      clearAuthorizationRetryTimeout();
       void closeConnections();
       setDb(undefined);
     };
-  }, [database, isAuthenticated, retryNonce, clearRetryTimeout, closeConnections, scopedCouchDbAuthEnabled]);
+  }, [database, churchId, userId, isAuthenticated, retryNonce, clearRetryTimeout, clearAuthorizationRetryTimeout, closeConnections, scheduleAuthorizationRetry, scopedCouchDbAuthEnabled]);
 
   const value = useMemo(
     () => ({

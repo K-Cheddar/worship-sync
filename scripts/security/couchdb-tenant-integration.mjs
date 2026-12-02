@@ -9,12 +9,29 @@ import {
   ensureNewWorshipSyncContentDatabaseSecure,
 } from "../../server/couchContentDatabase.js";
 import {
+  ensureNewWorshipSyncBoardDatabaseSecure,
+  inspectWorshipSyncBoardDatabaseSecurity,
+} from "../../server/couchBoardDatabase.js";
+import {
   applyWorshipSyncBibleDatabaseSecurity,
   BIBLE_DATABASE_NAME,
   BIBLE_READER_ROLE,
   inspectWorshipSyncBibleDatabaseSecurity,
 } from "../../server/couchBibleDatabase.js";
-import { issueCouchDbJwt } from "../../server/couchDbJwt.js";
+import { getCouchDbBoardRole, getCouchDbTenantRoles, issueCouchDbJwt } from "../../server/couchDbJwt.js";
+import { toWorshipSyncBoardsDbName } from "../../server/couchDatabaseName.js";
+import {
+  archiveBoardDoc,
+  createAliasDoc,
+  createBoardDoc,
+  createBoardPostDoc,
+  rotateAliasDoc,
+} from "../../server/boardService.js";
+import {
+  classifyBoardMigrationInventory,
+  replicateBoardDocumentIds,
+  verifyBoardDocumentIdentities,
+} from "../../server/boardMigration.js";
 
 const { createScopedCouchDbCredentialTransport } = await tsImport(
   "../../client/src/utils/couchDbCredentialTransport.ts",
@@ -181,6 +198,26 @@ const waitForDocumentValue = async (db, id, readValue, expected, timeoutMs = 150
   throw new Error(`Timed out waiting for the expected value in ${id}.`);
 };
 
+const seedCouchDocument = async (base, database, document, auth) => {
+  const result = await couchRequest(
+    base,
+    `/${encodeURIComponent(database)}/${encodeURIComponent(document._id)}`,
+    { method: "PUT", auth, headers: { "Content-Type": "application/json" }, body: document },
+  );
+  assert.equal(result.response.status, 201, `could not seed ${document._id}`);
+  return result.json;
+};
+
+const readRevisionLeaves = async (base, database, documentId, auth) => {
+  const result = await couchRequest(
+    base,
+    `/${encodeURIComponent(database)}/${encodeURIComponent(documentId)}?open_revs=all&revs=true`,
+    { auth },
+  );
+  assert.equal(result.response.status, 200, `could not inspect revision leaves for ${documentId}`);
+  return Array.isArray(result.json) ? result.json.flatMap((entry) => entry?.ok ? [entry.ok] : []) : [];
+};
+
 export const runCouchDbTenantIntegration = async ({
   couchDbUrl,
   adminUser,
@@ -214,7 +251,9 @@ export const runCouchDbTenantIntegration = async ({
   const churchBKey = `integration-b-${suffix}`;
   const dbA = `worship-sync-${churchAKey}`;
   const dbB = `worship-sync-${churchBKey}`;
-  const boardDb = `worship-sync-boards-integration-${suffix}`;
+  const boardDb = "worship-sync-boards";
+  const boardDbA = toWorshipSyncBoardsDbName(churchAKey);
+  const boardDbB = toWorshipSyncBoardsDbName(churchBKey);
   const bibleDbUrl = `${couchDbUrl}/${encodeURIComponent(BIBLE_DATABASE_NAME)}`;
   if (typeof localDbDirectory !== "string" || !path.isAbsolute(localDbDirectory)) {
     throw new Error("CouchDB integration requires an absolute temporary directory for local PouchDB data.");
@@ -235,6 +274,10 @@ export const runCouchDbTenantIntegration = async ({
     `scoped-integration-bible-network-${suffix}`,
     `scoped-integration-bible-renewal-${suffix}`,
     `scoped-integration-bible-switch-${suffix}`,
+    `scoped-integration-board-a-${suffix}`,
+    `scoped-integration-board-b-${suffix}`,
+    `scoped-integration-board-network-${suffix}`,
+    `scoped-integration-board-renewal-${suffix}`,
   ].map((name) => path.join(localDbDirectory, name));
   const localDbs = [];
   let integrationFailure;
@@ -242,6 +285,10 @@ export const runCouchDbTenantIntegration = async ({
   let remoteB;
   let remoteBibleA;
   let remoteBibleB;
+  let remoteBoardA;
+  let remoteBoardB;
+  let localBoardA;
+  let localBoardB;
   let bibleLocal;
   let bibleLocalB;
   let readerDb;
@@ -252,8 +299,11 @@ export const runCouchDbTenantIntegration = async ({
   let renewalBibleRemote;
   let liveSync;
   let bibleLiveSync;
+  let boardLiveSync;
+  let boardRenewalRemote;
+  let boardRenewalLiveSync;
 
-  const getCredential = (churchId, database, userId, access, sessionKind = "human", role = "member") =>
+  const getCredential = (churchId, database, userId, access, sessionKind = "human", role = "member", includeBoardDatabase = false) =>
     issueCouchDbJwt({
       bootstrap: makeBootstrap({ churchId, database, userId, access, sessionKind, role }),
       privateKey,
@@ -261,12 +311,17 @@ export const runCouchDbTenantIntegration = async ({
       issuer,
       audience,
       lifetimeSeconds: 300,
+      includeBoardDatabase,
     });
 
   const credentialsA = getCredential(`church-${suffix}-a`, churchAKey, `user-a-${suffix}`, "full");
   const credentialsB = getCredential(`church-${suffix}-b`, churchBKey, `user-b-${suffix}`, "full");
+  const boardCredentialsA = getCredential(`church-${suffix}-a`, churchAKey, `board-user-a-${suffix}`, "full", "human", "member", true);
+  const boardCredentialsB = getCredential(`church-${suffix}-b`, churchBKey, `board-user-b-${suffix}`, "full", "human", "member", true);
   const dbUrlA = `${couchDbUrl}/${encodeURIComponent(dbA)}`;
   const dbUrlB = `${couchDbUrl}/${encodeURIComponent(dbB)}`;
+  const boardDbUrlA = `${couchDbUrl}/${encodeURIComponent(boardDbA)}`;
+  const boardDbUrlB = `${couchDbUrl}/${encodeURIComponent(boardDbB)}`;
   const traceA = [];
   const tokenA = {
     scope: { churchId: `church-${suffix}-a`, accountId: `user-a-${suffix}`, databaseKey: churchAKey },
@@ -275,6 +330,14 @@ export const runCouchDbTenantIntegration = async ({
   const tokenB = {
     scope: { churchId: `church-${suffix}-b`, accountId: `user-b-${suffix}`, databaseKey: churchBKey },
     current: async () => credentialsB,
+  };
+  const boardTokenA = {
+    scope: { churchId: `church-${suffix}-a`, accountId: `board-user-a-${suffix}`, databaseKey: churchAKey },
+    current: async () => boardCredentialsA,
+  };
+  const boardTokenB = {
+    scope: { churchId: `church-${suffix}-b`, accountId: `board-user-b-${suffix}`, databaseKey: churchBKey },
+    current: async () => boardCredentialsB,
   };
 
   try {
@@ -315,9 +378,150 @@ export const runCouchDbTenantIntegration = async ({
       headers: { "Content-Type": "application/json" },
     });
     assert.ok([201, 202, 412].includes(boardCreate.response.status), "shared boards test DB should exist");
+    const securedBoardA = await ensureNewWorshipSyncBoardDatabaseSecure(churchAKey, provisioner);
+    const securedBoardB = await ensureNewWorshipSyncBoardDatabaseSecure(churchBKey, provisioner);
+    assert.equal(securedBoardA.dbName, boardDbA);
+    assert.equal(securedBoardB.dbName, boardDbB);
+    assert.equal(securedBoardA.created, true);
+    assert.equal(securedBoardB.created, true);
+    assert.equal((await ensureNewWorshipSyncBoardDatabaseSecure(churchAKey, provisioner)).created, false);
+    assert.equal((await inspectWorshipSyncBoardDatabaseSecurity(churchAKey, provisioner)).secured, true);
+
+    // Seed representative legacy shapes, including archived history, moderation,
+    // attachments, a conflicted post, a tombstone and an unknown document.
+    const aliasAId = `integration-a-${suffix}`;
+    const boardAHistory = createBoardDoc({ aliasId: aliasAId, database: churchAKey, timestamp: 1000 });
+    const boardACurrent = createBoardDoc({ aliasId: aliasAId, database: churchAKey, timestamp: 2000 });
+    const aliasA = rotateAliasDoc({
+      aliasDoc: createAliasDoc({ aliasId: aliasAId, title: "Integration Church A", database: churchAKey, boardId: boardAHistory.id, timestamp: 1000 }),
+      nextBoardId: boardACurrent.id,
+      timestamp: 2000,
+    });
+    await seedCouchDocument(couchDbUrl, boardDb, archiveBoardDoc(boardAHistory, 2000), adminAuth);
+    await seedCouchDocument(couchDbUrl, boardDb, boardACurrent, adminAuth);
+    await seedCouchDocument(couchDbUrl, boardDb, aliasA, adminAuth);
+    const postA = {
+      ...createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Synthetic hidden post with an attachment", postId: "current-post-a", timestamp: 3000 }),
+      hidden: true,
+      _attachments: { image: { content_type: "text/plain", data: Buffer.from("synthetic board attachment").toString("base64") } },
+    };
+    const postASeed = await seedCouchDocument(couchDbUrl, boardDb, postA, adminAuth);
+    const [, previousHash] = postASeed.rev.split("-");
+    const conflictHash = randomBytes(16).toString("hex");
+    const conflictPost = {
+      ...postA,
+      hidden: false,
+      _rev: `2-${conflictHash}`,
+      _revisions: { start: 2, ids: [conflictHash, previousHash] },
+    };
+    const conflictSeed = await couchRequest(couchDbUrl, `/${boardDb}/_bulk_docs`, {
+      method: "POST",
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+      body: { docs: [conflictPost], new_edits: false },
+    });
+    assert.equal(conflictSeed.response.status, 201);
+    assert.equal(conflictSeed.json[0]?.ok, true, "legacy board conflict revision should seed");
+    const deletedPost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardAHistory.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Deleted historical post", postId: "deleted-post-a", timestamp: 1500 });
+    const deletedPostSeed = await seedCouchDocument(couchDbUrl, boardDb, deletedPost, adminAuth);
+    const deletedPostResult = await couchRequest(couchDbUrl, `/${boardDb}/${encodeURIComponent(deletedPost._id)}?rev=${encodeURIComponent(deletedPostSeed.rev)}`, {
+      method: "DELETE",
+      auth: adminAuth,
+    });
+    assert.equal(deletedPostResult.response.status, 200, "historical post tombstone should seed");
+    const aliasBId = `integration-b-${suffix}`;
+    const boardBCurrent = createBoardDoc({ aliasId: aliasBId, database: churchBKey, timestamp: 4000 });
+    const aliasB = createAliasDoc({ aliasId: aliasBId, title: "Integration Church B", database: churchBKey, boardId: boardBCurrent.id, timestamp: 4000 });
+    await seedCouchDocument(couchDbUrl, boardDb, boardBCurrent, adminAuth);
+    await seedCouchDocument(couchDbUrl, boardDb, aliasB, adminAuth);
+    await seedCouchDocument(couchDbUrl, boardDb, createBoardPostDoc({ aliasId: aliasBId, boardId: boardBCurrent.id, database: churchBKey, author: "B attendee", authorId: `attendee-b-${suffix}`, text: "Synthetic church B post", postId: "current-post-b", timestamp: 5000 }), adminAuth);
+    await seedCouchDocument(couchDbUrl, boardDb, { _id: `future-board-doc:${suffix}`, docType: "future-board-document", database: churchAKey, payload: "not classified as a board owner" }, adminAuth);
+
+    const legacyRows = await couchRequest(couchDbUrl, `/${boardDb}/_all_docs?include_docs=true&conflicts=true`, { auth: adminAuth });
+    assert.equal(legacyRows.response.status, 200);
+    const legacyDocs = legacyRows.json.rows.flatMap((row) => row.doc ? [row.doc] : []);
+    const legacyChanges = await couchRequest(couchDbUrl, `/${boardDb}/_changes?style=all_docs&include_docs=true`, { auth: adminAuth });
+    assert.equal(legacyChanges.response.status, 200);
+    const legacyTombstones = legacyChanges.json.results.filter((row) => row.deleted || row.doc?._deleted).map((row) => ({ id: row.id }));
+    const conflictDocsById = new Map();
+    for (const doc of legacyDocs.filter((item) => item._conflicts?.length)) {
+      conflictDocsById.set(doc._id, await readRevisionLeaves(couchDbUrl, boardDb, doc._id, adminAuth));
+    }
+    const migrationInventory = classifyBoardMigrationInventory({
+      documents: legacyDocs,
+      tombstones: legacyTombstones,
+      conflictDocsById,
+    });
+    assert.deepEqual(migrationInventory.report.churches, [churchAKey, churchBKey].sort());
+    assert.ok(migrationInventory.report.unknownDocuments.some((item) => item.id.startsWith("future-board-doc:")));
+    assert.ok(migrationInventory.report.ambiguousDocuments.some((item) => item.id === deletedPost._id) === false, "tombstones with a board relationship have safe ownership");
+    assert.ok(migrationInventory.groups.get(churchAKey).includes(deletedPost._id), "historical tombstones should follow their board owner");
+    assert.equal(migrationInventory.groups.get(churchAKey).includes(`future-board-doc:${suffix}`), false, "unknown documents must not be guessed into a tenant database");
+
+    for (const [databaseKey, documentIds] of migrationInventory.groups) {
+      const destination = toWorshipSyncBoardsDbName(databaseKey);
+      let requestCount = 0;
+      if (databaseKey === churchAKey) {
+        await assert.rejects(() => replicateBoardDocumentIds({
+          targetDatabase: destination,
+          documentIds,
+          batchSize: 1,
+          request: async (method, endpoint, body) => {
+            requestCount += 1;
+            if (requestCount === 2) throw new Error("synthetic interruption after first batch");
+            const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
+            assert.equal(response.response.status, 200);
+            return response.json;
+          },
+        }), /synthetic interruption/);
+      }
+      await replicateBoardDocumentIds({
+        targetDatabase: destination,
+        documentIds,
+        batchSize: 2,
+        request: async (method, endpoint, body) => {
+          const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
+          assert.equal(response.response.status, 200);
+          return response.json;
+        },
+      });
+      const verification = await verifyBoardDocumentIdentities({
+        documentIds,
+        fetchSourceLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDb, id, adminAuth),
+        fetchTargetLeaves: (id) => readRevisionLeaves(couchDbUrl, destination, id, adminAuth),
+      });
+      assert.equal(verification.filter((item) => !item.matches).length, 0, `all board revisions and attachment digests should migrate to ${destination}`);
+      const destinationRows = await couchRequest(couchDbUrl, `/${destination}/_all_docs?include_docs=true`, { auth: adminAuth });
+      assert.equal(destinationRows.response.status, 200);
+      const destinationDocs = destinationRows.json.rows.flatMap((row) => row.doc ? [row.doc] : []).filter((doc) => !doc._id.startsWith("_design/"));
+      const liveDocumentIds = documentIds.filter((id) => legacyDocs.some((doc) => doc._id === id));
+      assert.deepEqual(destinationDocs.map((doc) => doc._id).sort(), liveDocumentIds.sort(), "tenant destinations must contain only their classified live source IDs");
+      assert.ok(destinationDocs.every((doc) => doc.database === databaseKey), "board ownership fields must remain unchanged through migration");
+    }
+
+    const deltaPostA = createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Final delta post", postId: "delta-post-a", timestamp: 6000 });
+    await seedCouchDocument(couchDbUrl, boardDb, deltaPostA, adminAuth);
+    await replicateBoardDocumentIds({
+      targetDatabase: boardDbA,
+      documentIds: [deltaPostA._id],
+      request: async (method, endpoint, body) => {
+        const response = await couchRequest(couchDbUrl, `/${endpoint}`, { method, body, auth: adminAuth });
+        assert.equal(response.response.status, 200);
+        return response.json;
+      },
+    });
+    const deltaVerification = await verifyBoardDocumentIdentities({
+      documentIds: [deltaPostA._id],
+      fetchSourceLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDb, id, adminAuth),
+      fetchTargetLeaves: (id) => readRevisionLeaves(couchDbUrl, boardDbA, id, adminAuth),
+    });
+    assert.equal(deltaVerification[0].matches, true, "final delta replication should reconcile new legacy posts");
 
     remoteA = new PouchDB(dbUrlA, { fetch: createPouchFetch(new URL(dbUrlA).origin, tokenA, traceA) });
     remoteB = new PouchDB(dbUrlB, { fetch: createPouchFetch(new URL(dbUrlB).origin, tokenB) });
+    const boardTraceA = [];
+    remoteBoardA = new PouchDB(boardDbUrlA, { fetch: createPouchFetch(new URL(boardDbUrlA).origin, boardTokenA, boardTraceA) });
+    remoteBoardB = new PouchDB(boardDbUrlB, { fetch: createPouchFetch(new URL(boardDbUrlB).origin, boardTokenB) });
     const bibleTrace = [];
     remoteBibleA = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenA, bibleTrace) });
     remoteBibleB = new PouchDB(bibleDbUrl, { fetch: createPouchFetch(new URL(bibleDbUrl).origin, tokenB) });
@@ -328,6 +532,13 @@ export const runCouchDbTenantIntegration = async ({
     assert.equal(tokenAResponse.json?.userCtx?.name, `user-a-${suffix}`);
     assert.ok(tokenAResponse.json?.userCtx?.roles?.includes(ensuredA.expectedMemberRole));
     assert.ok(tokenAResponse.json?.userCtx?.roles?.includes(BIBLE_READER_ROLE));
+    assert.ok(boardCredentialsA.authorizedDatabases.includes(boardDbA));
+    assert.ok(boardCredentialsB.authorizedDatabases.includes(boardDbB));
+    assert.ok(boardCredentialsA.authorizedDatabases.includes(dbA));
+    assert.equal(boardCredentialsA.authorizedDatabases.includes(boardDbB), false);
+    const boardTokenSession = await couchRequest(couchDbUrl, "/_session", { auth: authenticate(boardCredentialsA.token) });
+    assert.ok(boardTokenSession.json?.userCtx?.roles?.includes(getCouchDbBoardRole(churchAKey).reader));
+    assert.equal(boardTokenSession.json?.userCtx?.roles?.includes(getCouchDbBoardRole(churchBKey).reader), false);
     assert.equal(tokenBResponse.response.status, 200);
     assert.equal(tokenBResponse.json?.userCtx?.name, `user-b-${suffix}`);
     const workstationCredential = getCredential(`church-${suffix}-a`, churchAKey, `device-${suffix}`, "music", "workstation");
@@ -345,7 +556,18 @@ export const runCouchDbTenantIntegration = async ({
     await expectDenied(couchDbUrl, `/${dbB}/_all_docs?limit=0`, authenticate(credentialsA.token), "A to B");
     await expectDenied(couchDbUrl, `/${dbA}/_all_docs?limit=0`, authenticate(credentialsB.token), "B to A");
     await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, authenticate(credentialsA.token), "tenant JWT to shared boards");
+    await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, authenticate(boardCredentialsA.token), "tenant board JWT to legacy shared boards");
     await expectDenied(couchDbUrl, `/${boardDb}/_all_docs?limit=0`, authenticate(credentialsB.token), "Church B JWT to shared boards");
+    await expectDenied(couchDbUrl, `/${boardDbA}/_all_docs?limit=0`, undefined, "anonymous tenant A boards");
+    await expectDenied(couchDbUrl, `/${boardDbB}/_all_docs?limit=0`, undefined, "anonymous tenant B boards");
+    await expectDenied(couchDbUrl, `/${boardDbA}/_all_docs?limit=0`, authenticate(credentialsA.token), "Bible/content credential without board role");
+    await expectDenied(couchDbUrl, `/${boardDbA}/_all_docs?limit=0`, authenticate(boardCredentialsB.token), "Church B to Church A boards");
+    await expectDenied(couchDbUrl, `/${boardDbB}/_all_docs?limit=0`, authenticate(boardCredentialsA.token), "Church A to Church B boards");
+    await expectDenied(couchDbUrl, `/${dbB}/_all_docs?limit=0`, authenticate(boardCredentialsA.token), "Church A board credential to Church B content");
+    const boardReadA = await couchRequest(couchDbUrl, `/${boardDbA}/_all_docs?include_docs=true`, { auth: authenticate(boardCredentialsA.token) });
+    const boardReadB = await couchRequest(couchDbUrl, `/${boardDbB}/_all_docs?include_docs=true`, { auth: authenticate(boardCredentialsB.token) });
+    assert.equal(boardReadA.response.status, 200, "Church A's scoped board role can read only Church A's board DB");
+    assert.equal(boardReadB.response.status, 200, "Church B's scoped board role can read only Church B's board DB");
     const bibleReadByA = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(credentialsA.token) });
     const bibleReadByB = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(credentialsB.token) });
     const bibleReadByWorkstation = await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}/_all_docs?limit=0`, { auth: authenticate(workstationCredential.token) });
@@ -560,9 +782,12 @@ export const runCouchDbTenantIntegration = async ({
     localDbs.push(localPull);
     bibleLocal = new PouchDB(localNames[8]);
     localDbs.push(bibleLocal);
-    const [initialPull, initialBiblePull] = await Promise.all([
+    localBoardA = new PouchDB(localNames[14]);
+    localDbs.push(localBoardA);
+    const [initialPull, initialBiblePull, initialBoardPull] = await Promise.all([
       remoteA.replicate.to(localPull, { retry: false }),
       remoteBibleA.replicate.to(bibleLocal, { retry: false }),
+      remoteBoardA.replicate.to(localBoardA, { retry: false, selector: { database: churchAKey } }),
     ]);
     assert.equal((await localPull.get("legacy-song")).name, "Synthetic hymn");
     assert.ok(traceA.some((entry) => entry.includes("/_local/")), "replication should create CouchDB checkpoints");
@@ -572,6 +797,16 @@ export const runCouchDbTenantIntegration = async ({
     assert.equal((await bibleLocal.get("asv-John-1")).book, "John");
     assert.ok(bibleTrace.some((entry) => entry.includes("/_local/")), "Bible replication should create CouchDB checkpoints");
     assert.ok(bibleTrace.some((entry) => entry.includes("/_changes")), "Bible PouchDB should use CouchDB changes feed");
+    assert.equal(initialBoardPull.ok, true, "scoped board replication should pull successfully");
+    assert.equal((await localBoardA.get(aliasA._id)).title, "Integration Church A", "board pull should preserve the public alias document");
+    assert.equal((await localBoardA.get(boardAHistory._id)).archived, true, "board pull should preserve historical board records");
+    assert.equal((await localBoardA.get(postA._id)).hidden, true, "board pull should preserve moderation state");
+    assert.equal((await localBoardA.get(deltaPostA._id)).text, "Final delta post", "board pull should include the final delta batch");
+    const boardAttachment = await localBoardA.getAttachment(postA._id, "image");
+    const boardAttachmentText = Buffer.isBuffer(boardAttachment) ? boardAttachment.toString("utf8") : await boardAttachment.text();
+    assert.equal(boardAttachmentText, "synthetic board attachment", "board pull should preserve attachment bytes");
+    assert.ok(boardTraceA.some((entry) => entry.includes("/_local/")), "board replication should create CouchDB checkpoints");
+    assert.ok(boardTraceA.some((entry) => entry.includes("/_changes")), "board PouchDB should use the scoped changes feed");
 
     const bibleMaintenanceDoc = await couchRequest(
       couchDbUrl,
@@ -610,14 +845,80 @@ export const runCouchDbTenantIntegration = async ({
     localDbs.push(localPullB);
     bibleLocalB = new PouchDB(localNames[9]);
     localDbs.push(bibleLocalB);
-    const [initialPullB, initialBiblePullB] = await Promise.all([
+    localBoardB = new PouchDB(localNames[15]);
+    localDbs.push(localBoardB);
+    const [initialPullB, initialBiblePullB, initialBoardPullB] = await Promise.all([
       remoteB.replicate.to(localPullB, { retry: false }),
       remoteBibleB.replicate.to(bibleLocalB, { retry: false }),
+      remoteBoardB.replicate.to(localBoardB, { retry: false, selector: { database: churchBKey } }),
     ]);
     assert.equal(initialPullB.ok, true);
     assert.equal((await localPullB.get("church-b-seed")).text, "Synthetic church B");
     assert.equal(initialBiblePullB.ok, true);
     assert.equal((await bibleLocalB.get("asv-Genesis-1")).book, "Genesis");
+    assert.equal(initialBoardPullB.ok, true, "Church B PouchDB should pull Church B boards");
+    assert.equal((await localBoardB.get(aliasB._id)).title, "Integration Church B");
+    assert.equal((await localBoardB.get(boardBCurrent._id)).database, churchBKey);
+
+    const deltaCurrent = await couchRequest(couchDbUrl, `/${boardDbA}/${encodeURIComponent(deltaPostA._id)}`, { auth: adminAuth });
+    const deltaUpdate = await couchRequest(couchDbUrl, `/${boardDbA}/${encodeURIComponent(deltaPostA._id)}`, {
+      method: "PUT",
+      auth: adminAuth,
+      headers: { "Content-Type": "application/json" },
+      body: { ...deltaCurrent.json, text: "Incremental board update" },
+    });
+    assert.equal(deltaUpdate.response.status, 201);
+    const incrementalBoardPull = await remoteBoardA.replicate.to(localBoardA, { retry: false, selector: { database: churchAKey } });
+    assert.equal(incrementalBoardPull.ok, true);
+    assert.equal((await localBoardA.get(deltaPostA._id)).text, "Incremental board update", "board checkpoint should pull incremental updates");
+
+    boardLiveSync = remoteBoardA.replicate.to(localBoardA, {
+      live: true,
+      retry: true,
+      selector: { database: churchAKey },
+    });
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("Tenant board live replication did not become active.")), 10000);
+      boardLiveSync.once("active", () => { clearTimeout(timeout); resolve(); });
+      boardLiveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
+    });
+    const livePost = createBoardPostDoc({ aliasId: aliasAId, boardId: boardACurrent.id, database: churchAKey, author: "A attendee", authorId: `attendee-a-${suffix}`, text: "Live board update", postId: "live-post-a", timestamp: 7000 });
+    await seedCouchDocument(couchDbUrl, boardDbA, livePost, adminAuth);
+    await waitForDocumentValue(localBoardA, livePost._id, (document) => document.text, "Live board update");
+    boardLiveSync.cancel();
+    await boardLiveSync;
+
+    const directBoardWrite = await remoteBoardA.put({
+      _id: `post:${boardACurrent.id}:client-put-${suffix}`,
+      docType: "board-post",
+      type: "post",
+      database: churchAKey,
+    }).catch((error) => error);
+    assert.ok(deniedStatus.has(directBoardWrite.status), "tenant board readers cannot directly create posts");
+    const deniedBoardPushLocal = new PouchDB(localNames[18]);
+    localDbs.push(deniedBoardPushLocal);
+    const clientBoardDocId = `post:${boardACurrent.id}:client-push-${suffix}`;
+    await deniedBoardPushLocal.put({ _id: clientBoardDocId, docType: "board-post", type: "post", database: churchAKey });
+    const deniedBoardPush = deniedBoardPushLocal.replicate.to(remoteBoardA, { retry: false });
+    const deniedBoardEvents = [];
+    deniedBoardPush.on("denied", (error) => deniedBoardEvents.push(error));
+    const deniedBoardOutcome = await deniedBoardPush.then((result) => ({ result }), (error) => ({ error }));
+    assert.ok(
+      deniedBoardEvents.length > 0 || deniedBoardOutcome.error || deniedBoardOutcome.result?.docs_written < 1,
+      "PouchDB replicated bulk writes must be rejected per document for board readers",
+    );
+    assert.equal(await remoteBoardA.get(clientBoardDocId).then(() => true, () => false), false);
+    await expectDenied(couchDbUrl, `/${boardDbA}`, authenticate(boardCredentialsA.token), "tenant board database delete", { method: "DELETE" });
+    await expectSecurityWriteDenied(couchDbUrl, boardDbA, authenticate(boardCredentialsA.token), adminAuth, "tenant board _security write");
+    const boardValidator = await couchRequest(couchDbUrl, `/${boardDbA}/_design/worshipsync_board_security`, { auth: adminAuth });
+    assert.equal(boardValidator.response.status, 200);
+    const boardValidatorAttack = await couchRequest(couchDbUrl, `/${boardDbA}/_design/worshipsync_board_security`, {
+      method: "PUT",
+      auth: authenticate(boardCredentialsA.token),
+      headers: { "Content-Type": "application/json" },
+      body: { ...boardValidator.json, validate_doc_update: "function(){return;}" },
+    });
+    assert.ok(deniedStatus.has(boardValidatorAttack.response.status), "board readers cannot modify the server-owned validator");
 
     const deniedBibleLocal = new PouchDB(localNames[10]);
     localDbs.push(deniedBibleLocal);
@@ -699,6 +1000,36 @@ export const runCouchDbTenantIntegration = async ({
     await networkRemote.close();
     networkTransport.clearScope();
 
+    let boardNetworkFailures = 0;
+    const boardNetworkTransport = createPouchTransport(
+      new URL(boardDbUrlA).origin,
+      boardTokenA,
+      [],
+      async (request) => {
+        if (new URL(request.url).pathname.endsWith("/_changes") && boardNetworkFailures === 0) {
+          boardNetworkFailures += 1;
+          throw new TypeError("synthetic temporary board network failure");
+        }
+        return fetch(request);
+      },
+    );
+    const boardNetworkRemote = new PouchDB(boardDbUrlA, {
+      fetch: boardNetworkTransport.createFetch(boardTokenA.scope, new URL(boardDbUrlA).origin),
+    });
+    const boardNetworkLocal = new PouchDB(localNames[16]);
+    localDbs.push(boardNetworkLocal);
+    const boardNetworkPull = boardNetworkRemote.replicate.to(boardNetworkLocal, { retry: true });
+    const boardNetworkResult = await withTimeout(
+      boardNetworkPull,
+      25_000,
+      "Tenant board replication did not recover from a temporary network failure.",
+    );
+    assert.ok(boardNetworkFailures > 0, "the first board pull must encounter the injected network failure");
+    assert.equal(boardNetworkResult.ok, true);
+    assert.equal((await boardNetworkLocal.get(aliasA._id)).title, "Integration Church A");
+    await boardNetworkRemote.close();
+    boardNetworkTransport.clearScope();
+
     const switchTrace = [];
     const switchTransport = createPouchTransport(new URL(bibleDbUrl).origin, tokenA, switchTrace);
     const switchRemote = new PouchDB(bibleDbUrl, {
@@ -721,6 +1052,28 @@ export const runCouchDbTenantIntegration = async ({
     assert.ok(switchTrace.some((entry) => entry.includes("/_changes")), "the cancelled switch pull should have used the real changes feed");
     await switchRemote.close();
     switchTransport.clearScope();
+
+    const boardSwitchTrace = [];
+    const boardSwitchTransport = createPouchTransport(new URL(boardDbUrlA).origin, boardTokenA, boardSwitchTrace);
+    const boardSwitchRemote = new PouchDB(boardDbUrlA, {
+      fetch: boardSwitchTransport.createFetch(boardTokenA.scope, new URL(boardDbUrlA).origin),
+    });
+    const boardSwitchPull = boardSwitchRemote.replicate.to(localBoardA, { live: true, retry: true });
+    await withTimeout(
+      (async () => {
+        while (!boardSwitchTrace.some((entry) => entry.includes("/_changes"))) await delay(10);
+      })(),
+      10_000,
+      "Tenant board live pull did not issue its changes request before session switching.",
+    );
+    boardSwitchPull.cancel();
+    boardSwitchTransport.setScope(boardTokenB.scope);
+    const boardSwitchResult = await boardSwitchPull;
+    assert.equal(boardSwitchResult.status, "cancelled", "board replication should retire on session switching");
+    assert.equal((await localBoardA.get(aliasA._id)).title, "Integration Church A", "session switching must preserve the local board cache");
+    assert.ok(boardSwitchTrace.some((entry) => entry.includes("/_changes")));
+    await boardSwitchRemote.close();
+    boardSwitchTransport.clearScope();
 
     await localPull.put({ _id: "full-write", type: "free", docType: "item", text: "kept local and synced" });
     const fullPush = await localPull.replicate.to(remoteA, { retry: false });
@@ -1379,11 +1732,83 @@ export const runCouchDbTenantIntegration = async ({
       "Updated after Bible token expiry.",
     );
     assert.ok(bibleRenewalCount > 1, "Bible replication should renew its credential after an expired JWT is rejected");
+
+    let boardRenewalCount = 0;
+    const renewedBoardCredential = () => getCredential(
+      `church-${suffix}-a`,
+      churchAKey,
+      `board-renewal-${suffix}`,
+      "full",
+      "human",
+      "member",
+      true,
+    );
+    const boardRenewalState = {
+      scope: { churchId: `church-${suffix}-a`, accountId: `board-renewal-${suffix}`, databaseKey: churchAKey },
+      current: async () => {
+        boardRenewalCount += 1;
+        return boardRenewalCount === 1 ? {
+          database: dbA,
+          authorizedDatabases: [dbA, BIBLE_DATABASE_NAME, boardDbA],
+          token: boardRenewalState.token,
+          expiresAt: new Date(Date.now() + 4 * 60_000).toISOString(),
+        } : renewedBoardCredential();
+      },
+      token: "",
+    };
+    const tenantRolesA = getCouchDbTenantRoles(dbA);
+    const boardShortPayload = {
+      sub: `board-renewal-${suffix}`,
+      iss: issuer,
+      aud: audience,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 2,
+      jti: randomUUID(),
+      "_couchdb.roles": [
+        tenantRolesA.member,
+        tenantRolesA.full,
+        BIBLE_READER_ROLE,
+        getCouchDbBoardRole(churchAKey).reader,
+      ],
+    };
+    boardRenewalState.token = makeRawJwt({ privateKey, kid, payload: boardShortPayload });
+    boardRenewalRemote = new PouchDB(boardDbUrlA, {
+      fetch: createPouchFetch(new URL(boardDbUrlA).origin, boardRenewalState),
+    });
+    const boardRenewalLocal = new PouchDB(localNames[17]);
+    localDbs.push(boardRenewalLocal);
+    boardRenewalLiveSync = boardRenewalRemote.replicate.to(boardRenewalLocal, {
+      live: true,
+      retry: true,
+      selector: { database: churchAKey },
+    });
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("Tenant board live replication did not become active.")), 10000);
+      boardRenewalLiveSync.once("active", () => { clearTimeout(timeout); resolve(); });
+      boardRenewalLiveSync.once("error", (error) => { clearTimeout(timeout); reject(error); });
+    });
+    await delay(2500);
+    const renewedBoardPost = createBoardPostDoc({
+      aliasId: aliasAId,
+      boardId: boardACurrent.id,
+      database: churchAKey,
+      author: "A attendee",
+      authorId: `attendee-a-${suffix}`,
+      text: "Updated after board token expiry",
+      postId: "renewed-board-post-a",
+      timestamp: 8000,
+    });
+    await seedCouchDocument(couchDbUrl, boardDbA, renewedBoardPost, adminAuth);
+    await waitForDocumentValue(boardRenewalLocal, renewedBoardPost._id, (document) => document.text, "Updated after board token expiry");
+    assert.ok(boardRenewalCount > 1, "live board replication should renew an expired board-scoped JWT");
     liveSync.cancel();
     bibleLiveSync.cancel();
+    boardRenewalLiveSync.cancel();
 
     console.log("PASS anonymous and tenant-scoped authorization matrix");
     console.log("PASS shared Bible authorization, read-only validation, maintenance access, and tenant/board isolation");
+    console.log("PASS tenant board provisioning, alias/history/post migration, conflict/tombstone/attachment verification, and safe reruns");
+    console.log("PASS scoped board authorization, read-only PouchDB pulls, live updates, renewal, and network/session recovery");
     console.log("PASS capability validation, protected CouchDB endpoints, JWT expiry, and trusted signing key checks");
     console.log("PASS concurrent Bible/content pulls, incremental updates, checkpoints, denied writes, network recovery, cancellation, and session switching");
     console.log("PASS live Bible/content credential renewal and preservation of offline data");
@@ -1398,15 +1823,21 @@ export const runCouchDbTenantIntegration = async ({
     };
     liveSync?.cancel();
     bibleLiveSync?.cancel();
+    boardLiveSync?.cancel();
+    boardRenewalLiveSync?.cancel();
     cleanupProgress("closing reader database");
     await readerDb?.close().catch(() => undefined);
     cleanupProgress("closing renewal database");
     await renewalRemote?.close().catch(() => undefined);
     await renewalBibleRemote?.close().catch(() => undefined);
+    await boardRenewalRemote?.close().catch(() => undefined);
     cleanupProgress("closing Church A database");
     await remoteA?.close().catch(() => undefined);
     cleanupProgress("closing Church B database");
     await remoteB?.close().catch(() => undefined);
+    cleanupProgress("closing tenant board databases");
+    await remoteBoardA?.close().catch(() => undefined);
+    await remoteBoardB?.close().catch(() => undefined);
     cleanupProgress("closing shared Bible database connections");
     await remoteBibleA?.close().catch(() => undefined);
     await remoteBibleB?.close().catch(() => undefined);
@@ -1420,6 +1851,8 @@ export const runCouchDbTenantIntegration = async ({
     cleanupProgress("deleting synthetic tenant databases");
     await couchRequest(couchDbUrl, `/${dbA}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
     await couchRequest(couchDbUrl, `/${dbB}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
+    await couchRequest(couchDbUrl, `/${boardDbA}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
+    await couchRequest(couchDbUrl, `/${boardDbB}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
     await couchRequest(couchDbUrl, `/${boardDb}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
     await couchRequest(couchDbUrl, `/${BIBLE_DATABASE_NAME}`, { method: "DELETE", auth: adminAuth }).catch(() => undefined);
   }

@@ -9,3 +9,12 @@ export const toWorshipSyncContentDbName = (contentDatabaseKey) => {
   }
   return key.startsWith("worship-sync-") ? key : `worship-sync-${key}`;
 };
+
+/** Derive the boards database only from the canonical server tenant key. */
+export const toWorshipSyncBoardsDbName = (contentDatabaseKey) => {
+  const contentName = toWorshipSyncContentDbName(contentDatabaseKey);
+  const canonicalKey = contentName.startsWith("worship-sync-")
+    ? contentName.slice("worship-sync-".length)
+    : contentName;
+  return `worship-sync-boards-${canonicalKey}`;
+};

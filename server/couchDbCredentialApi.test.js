@@ -176,6 +176,77 @@ test("Bible security failure keeps a scoped church content credential available 
   }
 });
 
+test("requested board access is tenant-scoped and does not depend on Bible readiness", async () => {
+  let issued;
+  let ensuredBoard;
+  const handler = createCouchDbCredentialsHandler({
+    resolveRequestBootstrap: async () => ({
+      authenticated: true,
+      sessionKind: "human",
+      churchId: "church-a",
+      churchStatus: "active",
+      database: "church-a",
+      role: "member",
+      controllerAccess: "full",
+      user: { uid: "user-a" },
+    }),
+    ensureDatabaseSecure: async () => undefined,
+    ensureBibleDatabaseSecure: async () => { throw Object.assign(new Error("not ready"), { statusCode: 503 }); },
+    ensureBoardDatabaseSecure: async (database) => { ensuredBoard = database; },
+    issueCredential: (options) => {
+      issued = options;
+      return {
+        database: "worship-sync-church-a",
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-boards-church-a"],
+        token: "tenant-board-token",
+        expiresAt: "2030-01-01T00:00:00.000Z",
+      };
+    },
+  });
+  const response = createResponse();
+  await handler({ query: { includeBoardDatabase: "true" } }, response);
+  assert.equal(ensuredBoard, "worship-sync-church-a");
+  assert.equal(issued.includeBoardDatabase, true);
+  assert.equal(issued.includeBibleDatabase, false);
+  assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a", "worship-sync-boards-church-a"]);
+});
+
+test("board authorization failure does not prevent content and Bible credentials", async () => {
+  let issued;
+  const handler = createCouchDbCredentialsHandler({
+    resolveRequestBootstrap: async () => ({
+      authenticated: true,
+      sessionKind: "human",
+      churchId: "church-a",
+      churchStatus: "active",
+      database: "church-a",
+      role: "member",
+      controllerAccess: "full",
+      user: { uid: "user-a" },
+    }),
+    ensureDatabaseSecure: async () => undefined,
+    ensureBibleDatabaseSecure: async () => undefined,
+    ensureBoardDatabaseSecure: async () => { throw Object.assign(new Error("board not ready"), { statusCode: 503 }); },
+    issueCredential: (options) => {
+      issued = options;
+      return {
+        database: "worship-sync-church-a",
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles"],
+        token: "content-and-bible-token",
+        expiresAt: "2030-01-01T00:00:00.000Z",
+      };
+    },
+  });
+  const response = createResponse();
+  const originalWarn = console.warn;
+  console.warn = () => undefined;
+  try { await handler({ query: { includeBoardDatabase: "true" } }, response); }
+  finally { console.warn = originalWarn; }
+  assert.equal(issued.includeBoardDatabase, false);
+  assert.equal(issued.includeBibleDatabase, true);
+  assert.deepEqual(response.body.authorizedDatabases, ["worship-sync-church-a", "worship-sync-bibles"]);
+});
+
 test("credential handler rejects paths outside the server-authorized content and Bible databases", async () => {
   const handler = createCouchDbCredentialsHandler({
     resolveRequestBootstrap: async () => ({

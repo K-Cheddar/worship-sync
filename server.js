@@ -69,6 +69,17 @@ import {
   createCouchDbCredentialsHandler,
   setNoStoreHeaders,
 } from "./server/couchDbCredentialApi.js";
+import { createBoardAliasRegistry } from "./server/boardAliasRegistry.js";
+import {
+  getBoardDatabaseNameForMode,
+  hasBoardDatabaseSessionAccess,
+  resolveBoardAliasDocument,
+} from "./server/boardRouting.js";
+import {
+  ensureNewWorshipSyncBoardDatabaseSecure,
+  ensureWorshipSyncBoardDatabaseSecure,
+} from "./server/couchBoardDatabase.js";
+import { toWorshipSyncBoardsDbName } from "./server/couchDatabaseName.js";
 import {
   createRestreamService,
   normalizeRestreamPostedAtMs,
@@ -227,7 +238,7 @@ const sendPublicShareMetaPage = async (req, res, matched) => {
       const aliasId = normalizeAliasId(matched.param);
       if (aliasId) {
         const aliasDoc = await withTimeout(
-          getBoardDoc(getAliasDocId(aliasId)),
+          getBoardAliasDoc(aliasId),
           BOARD_SHARE_PREVIEW_TIMEOUT_MS,
           "Board share preview timed out",
         );
@@ -483,7 +494,7 @@ const respondSongAudioError = (res, context, error) => {
 };
 
 const requireBoardDatabaseAccess = (req, res, database) => {
-  if (!database || req.appSession?.database !== database) {
+  if (!hasBoardDatabaseSessionAccess(req.appSession, database)) {
     res.status(403).json({ error: "That discussion board is not available." });
     return false;
   }
@@ -500,25 +511,54 @@ const buildCouchAdminHeaders = (contentType = "application/json") => ({
   "Content-Type": contentType,
 });
 
-const getBoardDbUrl = () =>
-  `https://${process.env.COUCHDB_HOST}/${BOARD_DB_NAME}`;
+const boardAliasRegistry = createBoardAliasRegistry({
+  getFirestore: getServerFirestore,
+  getDoc,
+  setDoc,
+  deleteDoc,
+  requireFirestore: couchDbAuthMode === "scoped",
+});
 
-let boardDbEnsurePromise;
+const getBoardDatabaseName = (databaseKey) =>
+  getBoardDatabaseNameForMode(couchDbAuthMode, databaseKey);
 
-const ensureBoardDbExists = async () => {
-  if (!boardDbEnsurePromise) {
-    boardDbEnsurePromise = axios({
+const getBoardDbUrl = (databaseKey) =>
+  `https://${process.env.COUCHDB_HOST}/${getBoardDatabaseName(databaseKey)}`;
+
+const boardDbEnsurePromises = new Map();
+
+const ensureBoardDbExists = async (databaseKey) => {
+  if (couchDbAuthMode === "scoped") {
+    const dbName = toWorshipSyncBoardsDbName(databaseKey);
+    let promise = boardDbEnsurePromises.get(dbName);
+    if (!promise) {
+      promise = ensureNewWorshipSyncBoardDatabaseSecure(databaseKey, {
+        host: process.env.COUCHDB_HOST,
+        user: process.env.COUCHDB_PROVISIONER_USER,
+        password: process.env.COUCHDB_PROVISIONER_PASSWORD,
+      }).catch((error) => {
+        boardDbEnsurePromises.delete(dbName);
+        throw error;
+      });
+      boardDbEnsurePromises.set(dbName, promise);
+    }
+    await promise;
+    return;
+  }
+  let promise = boardDbEnsurePromises.get(BOARD_DB_NAME);
+  if (!promise) {
+    promise = axios({
       method: "PUT",
       url: getBoardDbUrl(),
       headers: buildCouchAdminHeaders(),
     }).catch((error) => {
       if (error?.response?.status === 412) return;
-      boardDbEnsurePromise = undefined;
+      boardDbEnsurePromises.delete(BOARD_DB_NAME);
       throw error;
     });
+    boardDbEnsurePromises.set(BOARD_DB_NAME, promise);
   }
-
-  await boardDbEnsurePromise;
+  await promise;
 };
 
 const boardSseClients = new Map();
@@ -582,12 +622,12 @@ const runExclusiveBoardPostCreate = (boardId, fn) => {
   });
 };
 
-const boardDbRequest = async ({ method, path = "", params, data, headers }) => {
-  await ensureBoardDbExists();
+const boardDbRequest = async ({ method, path = "", params, data, headers, databaseKey }) => {
+  await ensureBoardDbExists(databaseKey);
 
   const response = await axios({
     method,
-    url: `${getBoardDbUrl()}${path}`,
+    url: `${getBoardDbUrl(databaseKey)}${path}`,
     params,
     data,
     headers: headers || buildCouchAdminHeaders(),
@@ -596,11 +636,12 @@ const boardDbRequest = async ({ method, path = "", params, data, headers }) => {
   return response.data;
 };
 
-const getBoardDoc = async (docId) => {
+const getBoardDoc = async (docId, databaseKey) => {
   try {
     return await boardDbRequest({
       method: "GET",
       path: `/${encodeURIComponent(docId)}`,
+      databaseKey,
     });
   } catch (error) {
     if (error?.response?.status === 404) return null;
@@ -608,11 +649,12 @@ const getBoardDoc = async (docId) => {
   }
 };
 
-const putBoardDoc = (doc) =>
+const putBoardDoc = (doc, databaseKey = doc?.database) =>
   boardDbRequest({
     method: "PUT",
     path: `/${encodeURIComponent(doc._id)}`,
     data: doc,
+    databaseKey,
   });
 
 const getBoardDocsByRange = async ({
@@ -620,6 +662,7 @@ const getBoardDocsByRange = async ({
   endkey,
   keys,
   includeDocs = true,
+  databaseKey,
 }) => {
   if (keys) {
     const result = await boardDbRequest({
@@ -627,6 +670,7 @@ const getBoardDocsByRange = async ({
       path: "/_all_docs",
       params: { include_docs: includeDocs },
       data: { keys },
+      databaseKey,
     });
     return result.rows ?? [];
   }
@@ -639,11 +683,12 @@ const getBoardDocsByRange = async ({
       startkey: JSON.stringify(startkey),
       endkey: JSON.stringify(endkey),
     },
+    databaseKey,
   });
   return result.rows ?? [];
 };
 
-const bulkDeleteBoardDocs = async (docs) => {
+const bulkDeleteBoardDocs = async (docs, databaseKey = docs[0]?.database) => {
   if (!docs.length) return;
 
   await boardDbRequest({
@@ -652,6 +697,18 @@ const bulkDeleteBoardDocs = async (docs) => {
     data: {
       docs: docs.map((doc) => ({ ...doc, _deleted: true })),
     },
+    databaseKey,
+  });
+};
+
+const getBoardAliasDoc = async (aliasId) => {
+  return resolveBoardAliasDocument({
+    authMode: couchDbAuthMode,
+    aliasId,
+    registry: boardAliasRegistry,
+    getBoardDoc,
+    getAliasDocId,
+    normalizeAliasId,
   });
 };
 
@@ -731,17 +788,18 @@ const respondYouTubeJsonError = (res, logLabel, error) => {
 };
 
 const boardAliasIdsByDatabase = new Map();
-let boardAliasCacheBuilt = false;
+const boardAliasCacheBuiltFor = new Set();
 
-const rebuildBoardAliasIdsByDatabaseCache = async () => {
-  boardAliasIdsByDatabase.clear();
+const rebuildBoardAliasIdsByDatabaseCache = async (database) => {
   const rows = await getBoardDocsByRange({
     startkey: "alias:",
     endkey: "alias:\ufff0",
+    databaseKey: couchDbAuthMode === "scoped" ? database : undefined,
   });
   for (const row of rows) {
     const doc = row.doc;
     if (!doc?.database || !doc?.aliasId) continue;
+    if (database && doc.database !== database) continue;
     let set = boardAliasIdsByDatabase.get(doc.database);
     if (!set) {
       set = new Set();
@@ -749,18 +807,19 @@ const rebuildBoardAliasIdsByDatabaseCache = async () => {
     }
     set.add(doc.aliasId);
   }
-  boardAliasCacheBuilt = true;
+  boardAliasCacheBuiltFor.add(database || "legacy");
 };
 
 const invalidateBoardAliasIdsByDatabaseCache = () => {
-  boardAliasCacheBuilt = false;
+  boardAliasCacheBuiltFor.clear();
   boardAliasIdsByDatabase.clear();
 };
 
 const emitBoardEventForDatabase = async (database, type, payload = {}) => {
   if (!database) return;
-  if (!boardAliasCacheBuilt) {
-    await rebuildBoardAliasIdsByDatabaseCache();
+  const cacheKey = couchDbAuthMode === "scoped" ? database : "legacy";
+  if (!boardAliasCacheBuiltFor.has(cacheKey)) {
+    await rebuildBoardAliasIdsByDatabaseCache(couchDbAuthMode === "scoped" ? database : undefined);
   }
   const aliasIds = boardAliasIdsByDatabase.get(database);
   if (!aliasIds?.size) return;
@@ -2994,7 +3053,7 @@ app.get(
 
 app.get("/api/boards/admin/bootstrap", async (req, res) => {
   try {
-    await ensureBoardDbExists();
+    await ensureBoardDbExists(req.appSession.database);
     res.json({ success: true });
   } catch (error) {
     console.error("Error bootstrapping board database:", error);
@@ -3004,18 +3063,29 @@ app.get("/api/boards/admin/bootstrap", async (req, res) => {
 
 app.get("/api/boards/admin/aliases", async (req, res) => {
   try {
-    await ensureBoardDbExists();
     const database = req.appSession.database;
+    await ensureBoardDbExists(database);
     const rows = await getBoardDocsByRange({
       startkey: "alias:",
       endkey: `alias:${String.fromCharCode(0xfff0)}`,
+      databaseKey: database,
     });
-    const aliases = rows
+    const candidateAliases = rows
       .map((row) => row.doc)
-      .filter((doc) => doc?.aliasId && doc.database === database)
+      .filter((doc) => doc?.aliasId && doc.database === database);
+    const aliases = [];
+    for (const doc of candidateAliases) {
+      if (couchDbAuthMode !== "scoped") {
+        aliases.push(doc);
+        continue;
+      }
+      const resolved = await getBoardAliasDoc(doc.aliasId);
+      if (resolved?.database === database) aliases.push(resolved);
+    }
+    const serializedAliases = aliases
       .sort((a, b) => String(a.title).localeCompare(String(b.title)))
       .map(serializeBoardAlias);
-    res.json({ aliases });
+    res.json({ aliases: serializedAliases });
   } catch (error) {
     console.error("Error listing board aliases:", error);
     res.status(500).json({ error: "Could not load discussion boards." });
@@ -3024,18 +3094,40 @@ app.get("/api/boards/admin/aliases", async (req, res) => {
 
 app.post("/api/boards/admin/aliases", async (req, res) => {
   try {
-    const validation = validateAliasInput(req.body || {});
+    const database = req.appSession.database;
+    const validation = validateAliasInput({ ...(req.body || {}), database });
     if (!validation.ok) {
       return res.status(400).json({ error: validation.error });
     }
 
     const { aliasId, title } = validation.value;
-    const database = req.appSession.database;
-    const existingAlias = await getBoardDoc(getAliasDocId(aliasId));
+    await ensureBoardDbExists(database);
+    const existingAlias = await getBoardDoc(getAliasDocId(aliasId), database);
     if (existingAlias) {
       return res
         .status(409)
         .json({ error: "That link name is already in use." });
+    }
+
+    let reservation = couchDbAuthMode === "scoped"
+      ? await boardAliasRegistry.claim(aliasId, database)
+      : null;
+    if (
+      reservation && !reservation.claimed && reservation.owner?.state === "active" &&
+      reservation.owner.database === database
+    ) {
+      // Recover a prior successful delete whose registry cleanup was interrupted.
+      const staleAlias = await getBoardDoc(getAliasDocId(aliasId), database);
+      if (!staleAlias) {
+        await boardAliasRegistry.release(aliasId, {
+          database,
+          expectedReservationId: reservation.owner.reservationId,
+        });
+        reservation = await boardAliasRegistry.claim(aliasId, database);
+      }
+    }
+    if (reservation && !reservation.claimed) {
+      return res.status(409).json({ error: "That link name is already in use." });
     }
 
     const boardDoc = createBoardDoc({ aliasId, database });
@@ -3046,8 +3138,36 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
       boardId: boardDoc.id,
     });
 
-    await putBoardDoc(boardDoc);
-    await putBoardDoc(aliasDoc);
+    let boardWrite;
+    let aliasWritten = false;
+    try {
+      boardWrite = await putBoardDoc(boardDoc);
+      await putBoardDoc(aliasDoc);
+      aliasWritten = true;
+      if (reservation) await boardAliasRegistry.activate(aliasId, reservation.ownerToken);
+    } catch (error) {
+      if (reservation && !aliasWritten) {
+        // CouchDB may have committed the alias even if the HTTP response was lost.
+        // Leave a pending reservation for read repair instead of freeing the name.
+        try {
+          const persistedAlias = await getBoardDoc(getAliasDocId(aliasId), database);
+          aliasWritten = Boolean(
+            persistedAlias?.database === database &&
+            normalizeAliasId(persistedAlias.aliasId || "") === aliasId,
+          );
+        } catch {
+          // Keep the reservation pending when CouchDB's commit state is unknown.
+          aliasWritten = true;
+        }
+      }
+      if (reservation && !aliasWritten) {
+        if (boardWrite?.rev) {
+          await bulkDeleteBoardDocs([{ ...boardDoc, _rev: boardWrite.rev }], database).catch(() => undefined);
+        }
+        await boardAliasRegistry.release(aliasId, { ownerToken: reservation.ownerToken });
+      }
+      throw error;
+    }
 
     emitBoardEvent(aliasId, "alias-created");
     invalidateBoardAliasIdsByDatabaseCache();
@@ -3065,17 +3185,17 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
 app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
 
     const range = getBoardPostRange(aliasDoc.currentBoardId);
-    const rows = await getBoardDocsByRange(range);
+    const rows = await getBoardDocsByRange({ ...range, databaseKey: aliasDoc.database });
     const docs = rows.flatMap((row) => (row.doc ? [row.doc] : []));
 
-    await bulkDeleteBoardDocs(docs);
+    await bulkDeleteBoardDocs(docs, aliasDoc.database);
     emitBoardEvent(aliasId, "board-soft-reset");
 
     res.json({ deletedCount: docs.length });
@@ -3088,7 +3208,7 @@ app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
 app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
@@ -3107,6 +3227,7 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
 
     const currentBoardDoc = await getBoardDoc(
       `board:${aliasDoc.currentBoardId}`,
+      aliasDoc.database,
     );
     const nextBoardDoc = createBoardDoc({
       aliasId: aliasDoc.aliasId,
@@ -3138,7 +3259,7 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
 app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
@@ -3170,11 +3291,14 @@ app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
 app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
     if (!requireBoardDatabaseAccess(req, res, aliasDoc.database)) return;
+    const aliasReservation = couchDbAuthMode === "scoped"
+      ? await boardAliasRegistry.get(aliasId)
+      : null;
 
     const boardIds = Array.from(
       new Set([aliasDoc.currentBoardId, ...(aliasDoc.history || [])]),
@@ -3182,19 +3306,26 @@ app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
 
     const boardRows = await getBoardDocsByRange({
       keys: boardIds.map((boardId) => `board:${boardId}`),
+      databaseKey: aliasDoc.database,
     });
     const boardDocs = boardRows.flatMap((row) => (row.doc ? [row.doc] : []));
 
     const postRowsByBoard = await Promise.all(
       boardIds.map((boardId) =>
-        getBoardDocsByRange(getBoardPostRange(boardId)),
+        getBoardDocsByRange({ ...getBoardPostRange(boardId), databaseKey: aliasDoc.database }),
       ),
     );
     const postDocs = postRowsByBoard.flatMap((rows) =>
       rows.flatMap((row) => (row.doc ? [row.doc] : [])),
     );
 
-    await bulkDeleteBoardDocs([...postDocs, ...boardDocs, aliasDoc]);
+    await bulkDeleteBoardDocs([...postDocs, ...boardDocs, aliasDoc], aliasDoc.database);
+    if (couchDbAuthMode === "scoped") {
+      await boardAliasRegistry.release(aliasId, {
+        database: aliasDoc.database,
+        expectedReservationId: aliasReservation?.reservationId,
+      });
+    }
     emitBoardEvent(aliasId, "alias-deleted");
     invalidateBoardAliasIdsByDatabaseCache();
     closeBoardSseClients(aliasId);
@@ -3211,7 +3342,7 @@ app.post(
   async (req, res) => {
     try {
       const aliasId = normalizeAliasId(req.params.aliasId || "");
-      const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+      const aliasDoc = await getBoardAliasDoc(aliasId);
       if (!aliasDoc) {
         return res.status(404).json({ error: "Discussion board not found." });
       }
@@ -3242,7 +3373,7 @@ app.post(
 app.post("/api/boards/admin/posts/:postId/hidden", async (req, res) => {
   try {
     const postId = req.params.postId;
-    const postDoc = await getBoardDoc(postId);
+    const postDoc = await getBoardDoc(postId, req.appSession.database);
     if (!postDoc) {
       return res.status(404).json({ error: "Post not found." });
     }
@@ -3271,7 +3402,7 @@ app.post("/api/boards/admin/posts/:postId/hidden", async (req, res) => {
 app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
   try {
     const postId = req.params.postId;
-    const postDoc = await getBoardDoc(postId);
+    const postDoc = await getBoardDoc(postId, req.appSession.database);
     if (!postDoc) {
       return res.status(404).json({ error: "Post not found." });
     }
@@ -3301,7 +3432,7 @@ app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
 app.get("/api/boards/:aliasId/posts", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
@@ -3320,7 +3451,7 @@ app.get("/api/boards/:aliasId/posts", async (req, res) => {
     }
 
     const range = getBoardPostRange(requestedBoardId);
-    const rows = await getBoardDocsByRange(range);
+    const rows = await getBoardDocsByRange({ ...range, databaseKey: aliasDoc.database });
     const includeHidden = String(req.query.includeHidden || "") === "true";
     const viewerAuthorId = normalizeBoardParticipantId(
       req.query.viewerAuthorId,
@@ -3363,13 +3494,13 @@ app.get("/api/boards/:aliasId/posts", async (req, res) => {
 app.get("/api/boards/:aliasId/display-items", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
 
     const boardRows = await getBoardDocsByRange(
-      getBoardPostRange(aliasDoc.currentBoardId),
+      { ...getBoardPostRange(aliasDoc.currentBoardId), databaseKey: aliasDoc.database },
     );
     const boardPosts = boardRows
       .flatMap((row) => (row.doc ? [row.doc] : []))
@@ -3422,7 +3553,7 @@ app.get("/api/boards/:aliasId/display-items", async (req, res) => {
 app.post("/api/boards/:aliasId/posts", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
@@ -3443,7 +3574,7 @@ app.post("/api/boards/:aliasId/posts", async (req, res) => {
 
     const outcome = await runExclusiveBoardPostCreate(boardId, async () => {
       const existingRows = await getBoardDocsByRange(
-        getBoardPostRange(boardId),
+        { ...getBoardPostRange(boardId), databaseKey: aliasDoc.database },
       );
       const existingPosts = existingRows.flatMap((row) =>
         row.doc ? [row.doc] : [],
@@ -3489,12 +3620,12 @@ app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const postDocId = decodeURIComponent(req.params.postDocId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
 
-    const postDoc = await getBoardDoc(postDocId);
+    const postDoc = await getBoardDoc(postDocId, aliasDoc.database);
     const authz = assertAttendeeCanMutateBoardPost({
       aliasDoc,
       postDoc,
@@ -3540,12 +3671,12 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const postDocId = decodeURIComponent(req.params.postDocId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
 
-    const postDoc = await getBoardDoc(postDocId);
+    const postDoc = await getBoardDoc(postDocId, aliasDoc.database);
     if (!postDoc || postDoc.docType !== "board-post") {
       return res.status(404).json({ error: "Post not found." });
     }
@@ -3604,12 +3735,12 @@ app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
 app.get("/api/boards/:aliasId", async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
+    const aliasDoc = await getBoardAliasDoc(aliasId);
     if (!aliasDoc) {
       return res.status(404).json({ error: "Discussion board not found." });
     }
 
-    const boardDoc = await getBoardDoc(`board:${aliasDoc.currentBoardId}`);
+    const boardDoc = await getBoardDoc(`board:${aliasDoc.currentBoardId}`, aliasDoc.database);
     if (!boardDoc) {
       return res.status(404).json({ error: "Current session was not found." });
     }
@@ -4178,6 +4309,12 @@ app.get(
       }),
     ensureBibleDatabaseSecure: () =>
       ensureWorshipSyncBibleDatabaseSecure({
+        host: process.env.COUCHDB_HOST,
+        user: process.env.COUCHDB_PROVISIONER_USER,
+        password: process.env.COUCHDB_PROVISIONER_PASSWORD,
+      }),
+    ensureBoardDatabaseSecure: (database) =>
+      ensureNewWorshipSyncBoardDatabaseSecure(database, {
         host: process.env.COUCHDB_HOST,
         user: process.env.COUCHDB_PROVISIONER_USER,
         password: process.env.COUCHDB_PROVISIONER_PASSWORD,

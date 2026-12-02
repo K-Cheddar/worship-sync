@@ -7,6 +7,8 @@ import BoardSyncProvider, {
 import { AUTH_SIGN_IN_AGAIN_MESSAGE } from "../utils/authUserMessages";
 import { GlobalInfoContext } from "../context/globalInfo";
 
+const mockCredentialListeners: Array<(update: any) => void> = [];
+
 jest.mock("../context/globalInfo", () => {
   const ReactModule = jest.requireActual("react");
   return { GlobalInfoContext: ReactModule.createContext(null) };
@@ -23,6 +25,14 @@ jest.mock("../utils/environment", () => ({
 jest.mock("../utils/couchDbCredentials", () => ({
   isScopedCouchDbAuthEnabled: () =>
     (globalThis as any).__worshipSyncScopedCouchDbAuth === true,
+  createScopedCouchDbFetch: jest.fn(() => global.fetch),
+  subscribeToCouchDbCredentialUpdates: jest.fn((listener: (update: any) => void) => {
+    mockCredentialListeners.push(listener);
+    return () => {
+      const index = mockCredentialListeners.indexOf(listener);
+      if (index >= 0) mockCredentialListeners.splice(index, 1);
+    };
+  }),
 }));
 
 jest.mock("./api", () => ({
@@ -115,6 +125,7 @@ describe("BoardSyncProvider auth gating", () => {
 
   beforeEach(() => {
     (globalThis as any).__worshipSyncScopedCouchDbAuth = false;
+    mockCredentialListeners.length = 0;
     mockPouchDB.mockReset();
     mockPouchDB.mockImplementation(() => ({
       close: jest.fn(),
@@ -150,19 +161,88 @@ describe("BoardSyncProvider auth gating", () => {
     expect(screen.getByTestId("status")).toHaveTextContent("connecting");
   });
 
-  it("does not access the shared boards database in scoped mode", async () => {
+  it("uses the tenant board database and shared scoped credential transport", async () => {
     (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialReplication = createMockPouchEvent();
+    const localDb = {
+      close: jest.fn(),
+      changes: jest.fn(() => createMockPouchEvent()),
+      sync: jest.fn(() => createMockPouchEvent()),
+    };
+    const remoteDb = {
+      close: jest.fn(),
+      replicate: { to: jest.fn(() => initialReplication) },
+    };
+    mockPouchDB
+      .mockImplementationOnce(() => localDb)
+      .mockImplementationOnce(() => remoteDb);
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
 
-    renderProvider({ database: "church-db", loginState: "success" });
+    renderProvider({ database: "church-db", churchId: "church-1", userId: "user-1", loginState: "success" });
 
-    await waitFor(() =>
-      expect(screen.getByTestId("status")).toHaveTextContent("failed"),
-    );
-    expect(screen.getByTestId("message")).toHaveTextContent(
-      "Discussion boards are unavailable in scoped authentication mode",
-    );
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(mockPouchDB).not.toHaveBeenCalled();
+    await waitFor(() => expect(remoteDb.replicate.to).toHaveBeenCalled());
+    expect(mockPouchDB).toHaveBeenNthCalledWith(1, "worship-sync-boards-church-db", expect.anything());
+    expect(mockPouchDB).toHaveBeenNthCalledWith(2, expect.stringMatching(/worship-sync-boards-church-db$/), expect.objectContaining({ fetch: expect.any(Function) }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => initialReplication.emit("complete"));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("connected"));
+  });
+
+  it("pauses board replication when scoped board authorization is removed and resumes when restored", async () => {
+    (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
+    const initialReplications: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{ name: string; close: jest.Mock; changes: jest.Mock; sync: jest.Mock }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialReplication = createMockPouchEvent();
+        initialReplications.push(initialReplication);
+        const remote = {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialReplication) },
+        };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const liveSync = createMockPouchEvent();
+          liveSyncs.push(liveSync);
+          return liveSync;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", churchId: "church-1", userId: "user-1", loginState: "success" });
+    await waitFor(() => expect(remoteDbs).toHaveLength(1));
+    await act(async () => initialReplications[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    const update = (authorizedDatabases: string[]) => mockCredentialListeners[0]?.({
+      scope: { churchId: "church-1", accountId: "user-1", databaseKey: "church-db" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: true,
+    });
+    act(() => update(["worship-sync-church-db", "worship-sync-boards-church-db"]));
+    act(() => update(["worship-sync-church-db"]));
+    await waitFor(() => expect(screen.getByTestId("status")).toHaveTextContent("paused"));
+    expect(localDbs[0].close).toHaveBeenCalled();
+
+    act(() => update(["worship-sync-church-db", "worship-sync-boards-church-db"]));
+    await waitFor(() => expect(remoteDbs).toHaveLength(2));
+    await act(async () => initialReplications[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    expect(mockPouchDB).toHaveBeenNthCalledWith(3, "worship-sync-boards-church-db", { adapter: "idb" });
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
   });
 
   it("stops (rather than retry-loops) when the session has expired", async () => {

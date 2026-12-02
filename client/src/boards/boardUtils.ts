@@ -5,6 +5,16 @@ import {
 } from "../utils/environment";
 
 export const BOARD_REMOTE_DB_NAME = "worship-sync-boards";
+export const getTenantBoardRemoteDbName = (databaseKey: string): string => {
+  const normalized = String(databaseKey || "").trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]{0,198}$/.test(normalized)) {
+    throw new Error("The active content database is invalid.");
+  }
+  const contentName = normalized.startsWith("worship-sync-")
+    ? normalized
+    : `worship-sync-${normalized}`;
+  return `worship-sync-boards-${contentName.slice("worship-sync-".length)}`;
+};
 export const BOARD_ALIAS_ID_PREFIX = "alias:";
 export const BOARD_ID_PREFIX = "board:";
 export const BOARD_POST_ID_PREFIX = "post:";

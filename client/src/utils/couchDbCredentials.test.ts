@@ -161,6 +161,50 @@ describe("scoped CouchDB credential manager", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("requests the tenant board path through the shared credential endpoint", async () => {
+    setCouchDbCredentialScope(scopeA);
+    mockAuthenticatedApiFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        ...credentialPayload("board-token"),
+        authorizedDatabases: ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-boards-church-a"],
+      }),
+    });
+    const fetchMock = jest.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    global.fetch = fetchMock as typeof fetch;
+    const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
+    const response = await scopedFetch("https://couch.example.test/worship-sync-boards-church-a/_changes?feed=longpoll");
+    expect(response.status).toBe(200);
+    expect(mockAuthenticatedApiFetch).toHaveBeenCalledWith(
+      "api/couchdb/credentials?includeBoardDatabase=true",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect((fetchMock.mock.calls[0][0] as Request).headers.get("Authorization")).toBe("Bearer board-token");
+  });
+
+  it("does not retry a request with a refreshed credential that no longer authorizes its database", async () => {
+    setCouchDbCredentialScope(scopeA);
+    mockAuthenticatedApiFetch
+      .mockResolvedValueOnce(credentialResponse("bible-token"))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          database: "worship-sync-church-a",
+          authorizedDatabases: ["worship-sync-church-a"],
+          token: "restricted-token",
+          expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        }),
+      });
+    const fetchMock = jest.fn().mockResolvedValue(new Response("unauthorized", { status: 401 }));
+    global.fetch = fetchMock as typeof fetch;
+    const scopedFetch = createScopedCouchDbFetch(scopeA, "https://couch.example.test");
+
+    await expect(scopedFetch("https://couch.example.test/worship-sync-bibles/_all_docs"))
+      .rejects.toMatchObject({ status: 403, name: "forbidden" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(2);
+  });
+
   it("refreshes one time after a 401 and keeps denied local writes for the caller", async () => {
     setCouchDbCredentialScope(scopeA);
     mockAuthenticatedApiFetch
@@ -358,6 +402,37 @@ describe("scoped CouchDB credential manager", () => {
     expect(acquireCredential).toHaveBeenCalledTimes(2);
     await jest.advanceTimersByTimeAsync(30_000);
     expect(acquireCredential).toHaveBeenCalledTimes(3);
+    transport.clearScope();
+  });
+
+  it("keeps board authorization on proactive renewal and resets it when the church changes", async () => {
+    jest.useFakeTimers();
+    const acquireCredential = jest.fn(async (_scope: typeof scopeA, options: { includeBoardDatabase: boolean }) => ({
+      ...credentialPayload("board-token", 60_000),
+      authorizedDatabases: options.includeBoardDatabase
+        ? ["worship-sync-church-a", "worship-sync-bibles", "worship-sync-boards-church-a"]
+        : ["worship-sync-church-b", "worship-sync-bibles"],
+      database: options.includeBoardDatabase ? "worship-sync-church-a" : "worship-sync-church-b",
+    }));
+    const fetchImpl = jest.fn().mockResolvedValue(new Response("ok", { status: 200 }));
+    const transport = createScopedCouchDbCredentialTransport({
+      acquireCredential,
+      fetchImpl: fetchImpl as typeof fetch,
+      earlyRenewalMs: 15_000,
+    });
+    transport.setScope(scopeA);
+
+    const boardFetch = transport.createFetch(scopeA, "https://couch.example.test");
+    await boardFetch("https://couch.example.test/worship-sync-boards-church-a/_changes");
+    expect(acquireCredential.mock.calls[0][1].includeBoardDatabase).toBe(true);
+
+    await jest.advanceTimersByTimeAsync(45_000);
+    expect(acquireCredential).toHaveBeenCalledTimes(2);
+    expect(acquireCredential.mock.calls[1][1].includeBoardDatabase).toBe(true);
+
+    transport.setScope(scopeB);
+    await transport.ensureCredential(scopeB);
+    expect(acquireCredential.mock.calls[2][1].includeBoardDatabase).toBe(false);
     transport.clearScope();
   });
 

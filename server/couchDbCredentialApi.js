@@ -1,5 +1,6 @@
 import { resolveCouchDbCapabilities } from "./couchDbJwt.js";
 import { BIBLE_DATABASE_NAME } from "./couchDbConstants.js";
+import { toWorshipSyncBoardsDbName } from "./couchDatabaseName.js";
 
 export const setNoStoreHeaders = (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store");
@@ -11,26 +12,47 @@ export const createCouchDbCredentialsHandler = ({
   resolveRequestBootstrap,
   ensureDatabaseSecure,
   ensureBibleDatabaseSecure,
+  ensureBoardDatabaseSecure,
   issueCredential,
 }) => async (req, res) => {
   try {
     const bootstrap = await resolveRequestBootstrap(req);
     const resolved = resolveCouchDbCapabilities(bootstrap);
     await ensureDatabaseSecure(resolved.database);
-    let includeBibleDatabase = false;
-    try {
-      await ensureBibleDatabaseSecure();
-      includeBibleDatabase = true;
-    } catch (error) {
-      console.warn("Shared Bible authorization is unavailable; issuing content-only scoped credentials.", {
-        statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : 0,
-        reason: typeof error?.securityInspection?.reason === "string" ? error.securityInspection.reason : "",
-      });
-    }
-    const credential = issueCredential({ bootstrap, includeBibleDatabase });
-    const expectedDatabases = includeBibleDatabase
-      ? [resolved.database, BIBLE_DATABASE_NAME]
-      : [resolved.database];
+    const includeBoardRequested = req.query?.includeBoardDatabase === "true";
+    const [includeBibleDatabase, includeBoardDatabase] = await Promise.all([
+      (async () => {
+        try {
+          await ensureBibleDatabaseSecure();
+          return true;
+        } catch (error) {
+          console.warn("Shared Bible authorization is unavailable; issuing credentials without Bible access.", {
+            statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : 0,
+            reason: typeof error?.securityInspection?.reason === "string" ? error.securityInspection.reason : "",
+          });
+          return false;
+        }
+      })(),
+      (async () => {
+        if (!includeBoardRequested || typeof ensureBoardDatabaseSecure !== "function") return false;
+        try {
+          await ensureBoardDatabaseSecure(resolved.database);
+          return true;
+        } catch (error) {
+          console.warn("Tenant board authorization is unavailable; issuing credentials without board access.", {
+            statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : 0,
+            reason: typeof error?.securityInspection?.reason === "string" ? error.securityInspection.reason : "",
+          });
+          return false;
+        }
+      })(),
+    ]);
+    const credential = issueCredential({ bootstrap, includeBibleDatabase, includeBoardDatabase });
+    const expectedDatabases = [
+      resolved.database,
+      ...(includeBibleDatabase ? [BIBLE_DATABASE_NAME] : []),
+      ...(includeBoardDatabase ? [toWorshipSyncBoardsDbName(resolved.database)] : []),
+    ];
     if (
       credential.database !== resolved.database ||
       !Array.isArray(credential.authorizedDatabases) ||

@@ -208,6 +208,7 @@ export const createCouchDbProvisioningClient = (options = {}) => {
     call: (method, dbName, suffix = "", data) =>
       callCouch(config, method, dbName, suffix, data),
     assertSuccess: assertCouchSuccess,
+    assertRestrictiveDefaultSecurity: () => assertRestrictiveDefaultSecurity(config),
   };
 };
 

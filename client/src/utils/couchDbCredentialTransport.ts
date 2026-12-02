@@ -26,6 +26,13 @@ type CachedCredential = {
   scopeId: string;
 };
 
+export type ScopedCouchDbCredentialUpdate = {
+  scope: CouchDbCredentialScope;
+  authorizedDatabases: string[];
+  expiresAt: number;
+  includeBoardDatabase: boolean;
+};
+
 type RequestFactory = (input: RequestInfo | URL, init?: RequestInit) => Request;
 
 export class CouchDbCredentialScopeChangedError extends Error {
@@ -41,6 +48,11 @@ const normalizeDatabaseName = (databaseKey: string) => {
     throw new Error("The active content database is invalid.");
   }
   return key.startsWith("worship-sync-") ? key : `worship-sync-${key}`;
+};
+
+const boardDatabaseName = (databaseKey: string) => {
+  const database = normalizeDatabaseName(databaseKey);
+  return `worship-sync-boards-${database.slice("worship-sync-".length)}`;
 };
 
 const getScopeId = (scope: CouchDbCredentialScope) => JSON.stringify([
@@ -99,6 +111,7 @@ const combineAbortSignals = (signals: Array<AbortSignal | null | undefined>) => 
 const validateCredential = (
   value: ScopedCredentialResponse,
   database: string,
+  boardDatabase: string,
   now: number,
 ) => {
   const authorizedDatabases = Array.isArray(value?.authorizedDatabases)
@@ -108,6 +121,8 @@ const validateCredential = (
     [
       [database],
       [database, BIBLE_DATABASE_NAME],
+      [database, boardDatabase],
+      [database, BIBLE_DATABASE_NAME, boardDatabase],
     ].some((expected) =>
       authorizedDatabases.length === expected.length &&
       expected.every((name) => authorizedDatabases.includes(name)),
@@ -142,7 +157,7 @@ export const createScopedCouchDbCredentialTransport = ({
   requestRenewalMarginMs = REQUEST_RENEWAL_MARGIN_MS,
   requestTimeoutMs = CREDENTIAL_REQUEST_TIMEOUT_MS,
 }: {
-  acquireCredential: (scope: CouchDbCredentialScope, options: { signal: AbortSignal }) => Promise<ScopedCredentialResponse>;
+  acquireCredential: (scope: CouchDbCredentialScope, options: { signal: AbortSignal; includeBoardDatabase: boolean }) => Promise<ScopedCredentialResponse>;
   fetchImpl?: typeof fetch;
   RequestImpl?: RequestFactory;
   now?: () => number;
@@ -163,8 +178,16 @@ export const createScopedCouchDbCredentialTransport = ({
   let activeScopeController: AbortController | null = null;
   let cachedCredential: CachedCredential | null = null;
   let refreshPromise: Promise<CachedCredential> | null = null;
+  let refreshIncludesBoards = false;
+  let boardAuthorizationRequested = false;
   let refreshController: AbortController | null = null;
   let renewalTimer: ReturnType<typeof setTimeout> | null = null;
+  const credentialListeners = new Set<(update: ScopedCouchDbCredentialUpdate) => void>();
+
+  const subscribe = (listener: (update: ScopedCouchDbCredentialUpdate) => void) => {
+    credentialListeners.add(listener);
+    return () => { credentialListeners.delete(listener); };
+  };
 
   const clearRenewalTimer = () => {
     if (renewalTimer !== null) clearTimer(renewalTimer);
@@ -175,6 +198,8 @@ export const createScopedCouchDbCredentialTransport = ({
     generation += 1;
     cachedCredential = null;
     refreshPromise = null;
+    refreshIncludesBoards = false;
+    boardAuthorizationRequested = false;
     clearRenewalTimer();
     activeScopeController?.abort();
     activeScopeController = null;
@@ -206,6 +231,7 @@ export const createScopedCouchDbCredentialTransport = ({
     scopeId: string,
     expectedGeneration: number,
     force: boolean,
+    includeBoardDatabase?: boolean,
   ) => Promise<CachedCredential>;
   const scheduleRenewal = (
     scope: CouchDbCredentialScope,
@@ -229,28 +255,50 @@ export const createScopedCouchDbCredentialTransport = ({
     }, Math.max(0, delayMs));
   };
 
-  requestCredential = async (scope, scopeId, expectedGeneration, force) => {
+  requestCredential = async (scope, scopeId, expectedGeneration, force, includeBoardDatabase = false) => {
     assertCurrentScope(scopeId, expectedGeneration);
+    includeBoardDatabase = includeBoardDatabase || boardAuthorizationRequested;
+    const expectedBoardDatabase = boardDatabaseName(scope.databaseKey);
     if (
       !force && cachedCredential?.scopeId === scopeId &&
-      cachedCredential.expiresAt - now() > requestRenewalMarginMs
+      cachedCredential.expiresAt - now() > requestRenewalMarginMs &&
+      (!includeBoardDatabase || cachedCredential.authorizedDatabases.includes(expectedBoardDatabase))
     ) return cachedCredential;
-    if (refreshPromise) return refreshPromise;
+    if (refreshPromise) {
+      const inFlight = refreshPromise;
+      const canSatisfy = !includeBoardDatabase || refreshIncludesBoards;
+      if (canSatisfy) return inFlight;
+      try { await inFlight; } catch { /* A board-scoped refresh still gets its own attempt. */ }
+      return requestCredential(scope, scopeId, expectedGeneration, force, includeBoardDatabase);
+    }
 
     const controller = new AbortController();
     const timeoutId = setTimer(() => controller.abort(), requestTimeoutMs);
     refreshController = controller;
+    refreshIncludesBoards = includeBoardDatabase;
     const promise = (async () => {
       let data: ScopedCredentialResponse;
       try {
-        data = await acquireCredential(scope, { signal: controller.signal });
+        data = await acquireCredential(scope, { signal: controller.signal, includeBoardDatabase });
       } finally {
         clearTimer(timeoutId);
       }
       assertCurrentScope(scopeId, expectedGeneration);
-      const credential = validateCredential(data, normalizeDatabaseName(scope.databaseKey), now());
+      const credential = validateCredential(data, normalizeDatabaseName(scope.databaseKey), expectedBoardDatabase, now());
       const scopedCredential = { ...credential, scopeId };
       cachedCredential = scopedCredential;
+      credentialListeners.forEach((listener) => {
+        try {
+          listener({
+            scope: { ...scope },
+            authorizedDatabases: [...scopedCredential.authorizedDatabases],
+            expiresAt: scopedCredential.expiresAt,
+            includeBoardDatabase,
+          });
+        } catch {
+          // A UI observer must not fail credential acquisition or replication.
+        }
+      });
       const renewalDelay = scopedCredential.expiresAt - now() - earlyRenewalMs;
       scheduleRenewal(scope, scopeId, expectedGeneration, scopedCredential, renewalDelay);
       return scopedCredential;
@@ -261,6 +309,7 @@ export const createScopedCouchDbCredentialTransport = ({
     } finally {
       if (refreshPromise === promise) refreshPromise = null;
       if (refreshController === controller) refreshController = null;
+      if (!refreshPromise) refreshIncludesBoards = false;
     }
   };
 
@@ -269,12 +318,13 @@ export const createScopedCouchDbCredentialTransport = ({
     expectedGeneration: number,
     signal?: AbortSignal | null,
     force = false,
+    includeBoardDatabase = false,
   ) => {
     const scopeId = getScopeId(scope);
     assertCurrentScope(scopeId, expectedGeneration);
     throwIfAborted(signal);
     const current = await waitForSignal(
-      requestCredential(scope, scopeId, expectedGeneration, force),
+      requestCredential(scope, scopeId, expectedGeneration, force, includeBoardDatabase),
       signal,
     );
     assertCurrentScope(scopeId, expectedGeneration);
@@ -307,6 +357,7 @@ export const createScopedCouchDbCredentialTransport = ({
       `/${encodeURIComponent(name)}`,
       name,
     ]));
+    candidatePaths.set(`/${encodeURIComponent(boardDatabaseName(scope.databaseKey))}`, boardDatabaseName(scope.databaseKey));
     const scopeId = getScopeId(scope);
     const handleGeneration = generation;
 
@@ -331,7 +382,9 @@ export const createScopedCouchDbCredentialTransport = ({
       const scopeSignal = activeScopeController?.signal;
       const waitSignal = combineAbortSignals([template.signal, scopeSignal]);
       try {
-        let credential = await currentCredential(scope, handleGeneration, waitSignal.signal);
+        const requiresBoardDatabase = authorizedDatabase === boardDatabaseName(scope.databaseKey);
+        if (requiresBoardDatabase) boardAuthorizationRequested = true;
+        let credential = await currentCredential(scope, handleGeneration, waitSignal.signal, false, requiresBoardDatabase);
         if (!credential.authorizedDatabases.includes(authorizedDatabase)) {
           const error = new Error("The scoped CouchDB credential does not authorize this database path.");
           Object.assign(error, { status: 403, name: "forbidden" });
@@ -358,13 +411,19 @@ export const createScopedCouchDbCredentialTransport = ({
           assertCurrentScope(scopeId, handleGeneration);
           const reusable = cachedCredential?.scopeId === scopeId &&
             cachedCredential.token !== credential.token &&
-            cachedCredential.expiresAt - now() > requestRenewalMarginMs
+            cachedCredential.expiresAt - now() > requestRenewalMarginMs &&
+            (!requiresBoardDatabase || cachedCredential.authorizedDatabases.includes(boardDatabaseName(scope.databaseKey)))
             ? cachedCredential
             : null;
           if (reusable) credential = reusable;
           else {
             if (cachedCredential?.token === credential.token) cachedCredential = null;
-            credential = await currentCredential(scope, handleGeneration, waitSignal.signal, true);
+            credential = await currentCredential(scope, handleGeneration, waitSignal.signal, true, requiresBoardDatabase);
+          }
+          if (!credential.authorizedDatabases.includes(authorizedDatabase)) {
+            const error = new Error("The refreshed scoped CouchDB credential no longer authorizes this database path.");
+            Object.assign(error, { status: 403, name: "forbidden" });
+            throw error;
           }
           response = await send(credential.token);
         }
@@ -375,5 +434,5 @@ export const createScopedCouchDbCredentialTransport = ({
     };
   };
 
-  return { setScope, clearScope, ensureCredential, createFetch };
+  return { setScope, clearScope, ensureCredential, createFetch, subscribe };
 };
