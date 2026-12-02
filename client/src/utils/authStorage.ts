@@ -1,3 +1,4 @@
+import { Capacitor } from "@capacitor/core";
 import { isCapacitorNative } from "./environment";
 import {
   getNativeSecureString,
@@ -5,6 +6,9 @@ import {
   removeNativeSecureValue,
   setNativeSecureString,
 } from "./secureNativeStorage";
+
+const isNativeStorageDiagnosticsEnabled =
+  import.meta.env.DEV || import.meta.env.MODE === "capacitor-development";
 
 const DEVICE_ID_KEY = "worshipsync_device_id";
 const WORKSTATION_TOKEN_KEY = "worshipsync_workstation_token";
@@ -41,10 +45,19 @@ let nativeAuthStorageInitialization: Promise<void> | null = null;
 export const initializeAuthStorage = async (): Promise<void> => {
   if (!isCapacitorNative()) return;
   if (!nativeAuthStorageInitialization) {
+    let initializationStage = "initialize secure storage";
     nativeAuthStorageInitialization = (async () => {
       await initializeNativeSecureStorage();
+      initializationStage = "restore native authentication credential";
       nativeHumanApiToken = await getNativeSecureString(HUMAN_API_TOKEN_KEY);
     })().catch((error: unknown) => {
+      if (isNativeStorageDiagnosticsEnabled) {
+        console.warn("[auth-storage] Native storage initialization failed", {
+          platform: Capacitor.getPlatform(),
+          stage: initializationStage,
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+      }
       nativeAuthStorageInitialization = null;
       throw error;
     });
