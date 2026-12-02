@@ -205,6 +205,53 @@ describe("ScheduleMessagesPanel", () => {
     expect(screen.getByText(/Delivery checks current eligibility again before sending/)).toBeInTheDocument();
   });
 
+  it("separates published SMS eligibility, failures, uncertainty, exclusions, and delivery", () => {
+    render(
+      <ScheduleMessagesPanel
+        open
+        onOpenChange={jest.fn()}
+        publishedScheduleNotification={{
+          enabled: true,
+          channels: { email: false, sms: true },
+          effectiveChannel: "sms",
+          smsAuthorizationEnabled: true,
+          smsServerGateEnabled: true,
+          smsMessagingReady: true,
+          published: true,
+          actionState: "completed",
+          result: {
+            smsRecipientCount: 6,
+            smsEligibleCount: 5,
+            smsAcceptedCount: 3,
+            smsDeliveredCount: 2,
+            smsFailedCount: 1,
+            smsUncertainCount: 1,
+            smsReviewRequiredCount: 1,
+            smsExcludedCount: 1,
+            smsFailureReasons: ["Provider temporarily unavailable."],
+          },
+        }}
+        intents={[]}
+        members={[]}
+        duplicateFirstNames={new Set()}
+        counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0,
+          waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
+        loading={false}
+        nextCursor=""
+        sendingIntentId=""
+        getVolunteerResponse={() => "waiting"}
+        onSend={jest.fn()}
+        onCloseInvitation={jest.fn()}
+        onLoadOlder={jest.fn()}
+      />,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("5 eligible of 6 recipients");
+    expect(screen.getByRole("status")).toHaveTextContent("1 failed; 1 uncertain; 1 require review; 1 excluded");
+    expect(screen.getByRole("status")).toHaveTextContent("2 delivered");
+    expect(screen.getByRole("status")).toHaveTextContent("Provider temporarily unavailable.");
+  });
+
   it("shows follow-up volunteer and assignment counts with their schedule status", () => {
     render(
       <ScheduleMessagesPanel

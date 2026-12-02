@@ -1696,6 +1696,21 @@ const ScheduleTab = ({
       emailAccepted: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && intent.status === "sent").length,
       emailPending: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["ready", "sending", "retryable_failure"].includes(intent.status)).length,
       emailNeedsReview: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)).length,
+      smsAccepted: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "sent" || ["accepted", "sent", "delivered"].includes(intent.attemptStatus || ""))).length,
+      smsPending: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["ready", "sending", "retryable_failure"].includes(intent.status)).length,
+      smsNeedsReview: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["unknown", "review_required", "failed"].includes(intent.status)).length,
+      smsFailed: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "failed" || ["failed", "undelivered"].includes(intent.attemptStatus || ""))).length,
+      smsUncertain: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "unknown" || intent.attemptOutcome === "unknown")).length,
+      smsReviewRequired: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        intent.status === "review_required").length,
+      smsSegments: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["ready", "sending", "sent", "unknown", "failed", "review_required"].includes(intent.status))
+        .reduce((total, intent) => total + Number(intent.segmentCount || 0), 0),
       delivered: scheduleNotificationIntents.filter((intent) => intent.attemptStatus === "delivered").length,
       failed: scheduleNotificationIntents.filter((intent) => ["failed", "undelivered"].includes(intent.attemptStatus || "")).length,
       uncertain: scheduleNotificationIntents.filter((intent) => intent.status === "unknown" || intent.attemptOutcome === "unknown").length,

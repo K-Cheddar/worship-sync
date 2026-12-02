@@ -60,8 +60,11 @@ import {
 import { primaryAssignmentCreatedAtForChange } from "./schedulingAssignmentTiming.js";
 import { createVolunteerOperations } from "./volunteerOperations.js";
 import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
+import { isChurchMessagingReady, normalizeChurchMessagingConfig } from "./churchMessagingConfig.js";
+import { resolveScheduleSmsDispatchConfig } from "./scheduleSmsDispatchConfig.js";
 import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailabilityEmailOperations.js";
-import { resolveEffectiveSchedulingSettings, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { resolveEffectiveSchedulingSettings, resolvePublishedScheduleNotificationChannel,
+  publishedScheduleNotificationChannelIncludes, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
 import { scheduleAssignmentIssue } from "../client/src/pages/Teams/schedule/scheduleRoster.ts";
@@ -336,6 +339,7 @@ export const createTeamsAuthHandlers = ({
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
   saveNotificationEventIntents = async () => [],
+  dispatchAutomaticScheduleSms = async () => ({ blocked: true, completed: false, reason: "Automatic schedule SMS delivery is unavailable." }),
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
   setDoc,
@@ -14002,11 +14006,23 @@ export const createTeamsAuthHandlers = ({
         personalLink = { token: url.hash.slice(1), ...validated.identity };
       } else personalLink = await personalAccess.current(identity);
       if (!personalLink) throw httpError(409, "Prepare and review this schedule message again.");
+      const assignmentSchedule = intent.automaticAuthorization
+        ? (() => {
+            const upcomingIds = new Set((schedule.occurrences || []).filter((occurrence) => {
+              const startsAt = Date.parse(occurrence?.startsAt || "");
+              return Number.isFinite(startsAt) && startsAt > Date.now();
+            }).map((occurrence) => occurrence.occurrenceId));
+            return { ...schedule,
+              occurrences: (schedule.occurrences || []).filter((occurrence) => upcomingIds.has(occurrence.occurrenceId)),
+              assignments: Object.fromEntries(Object.entries(schedule.assignments || {}).filter(([occurrenceId]) => upcomingIds.has(occurrenceId))),
+            };
+          })()
+        : schedule;
       return {
         schedule,
         member,
         church,
-        assignments: getScheduleMemberAssignments({ schedule, memberId: intent.memberId, positions }),
+        assignments: getScheduleMemberAssignments({ schedule: assignmentSchedule, memberId: intent.memberId, positions }),
         serviceTimeZone: church.serviceTimeZone,
         personalAccessExpiresAt: personalLink.expiresAt,
         responseUrl: `${APP_BASE_URL}/s#${personalLink.token}`,
@@ -14037,17 +14053,32 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
-  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule }) => {
-    const [members, positions] = await Promise.all([
+  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule, automatic = false, now = () => new Date() }) => {
+    const [members, positions, team] = await Promise.all([
       listTeamCollectionForChurch(COLLECTIONS.teamRosterMembers, "memberId", churchId),
       listTeamCollectionForChurch(COLLECTIONS.teamPositions, "positionId", churchId),
+      getDoc(COLLECTIONS.teams, schedule.teamId),
     ]);
+    const upcomingIds = automatic ? new Set((schedule.occurrences || []).filter((occurrence) => {
+      const startsAt = Date.parse(occurrence?.startsAt || "");
+      return Number.isFinite(startsAt) && startsAt > now().getTime();
+    }).map((occurrence) => occurrence.occurrenceId)) : null;
+    const audienceSchedule = automatic ? { ...schedule,
+      occurrences: (schedule.occurrences || []).filter((occurrence) => upcomingIds.has(occurrence.occurrenceId)),
+      assignments: Object.fromEntries(Object.entries(schedule.assignments || {}).filter(([occurrenceId]) => upcomingIds.has(occurrenceId))),
+    } : schedule;
     const memberById = new Map(members.map((member) => [member.memberId, member]));
     const guests = new Map((schedule.guests || []).filter((guest) => guest?.guestId).map((guest) => [guest.guestId, guest]));
-    return mapWithConcurrency(getScheduleAssignedMemberIds(schedule), 8, async (memberId) => {
+    const phoneOwnerCount = new Map();
+    if (automatic) for (const member of members) {
+      if (member.archivedAt || member.status && ["inactive", "archived"].includes(member.status)) continue;
+      const phone = resolveSmsMemberEligibility({ member, churchId, consent: { churchId, status: "opted_in" } }).phoneNumber;
+      if (phone) phoneOwnerCount.set(phone, (phoneOwnerCount.get(phone) || 0) + 1);
+    }
+    return mapWithConcurrency(getScheduleAssignedMemberIds(audienceSchedule), 8, async (memberId) => {
       const member = memberById.get(memberId) || null;
       const guest = guests.get(memberId) || null;
-      const assignments = getScheduleMemberAssignments({ schedule, memberId, positions });
+      const assignments = getScheduleMemberAssignments({ schedule: audienceSchedule, memberId, positions });
       let eligibility = { status: "no_mobile", eligible: false, phoneNumber: "" };
       let exclusionReason = "";
       let exclusionKind = "";
@@ -14057,25 +14088,48 @@ export const createTeamsAuthHandlers = ({
       } else if (!member || member.churchId !== churchId) {
         exclusionKind = "unlinked";
         exclusionReason = "This assignment is not linked to an active roster member.";
-      } else if (member.archivedAt) {
+      } else if (member.archivedAt || member.status && ["inactive", "archived"].includes(member.status)) {
         exclusionKind = "archived";
         exclusionReason = "Archived roster members cannot receive schedule SMS.";
+      } else if (automatic && (!team || team.churchId !== churchId || team.archivedAt ||
+          !Array.isArray(team.memberIds) || !team.memberIds.includes(memberId) ||
+          (member.teamMemberships?.[schedule.teamId] &&
+            (member.teamMemberships[schedule.teamId].active === false || member.teamMemberships[schedule.teamId].status === "inactive")))) {
+        exclusionKind = "inactive_team_member";
+        exclusionReason = "This volunteer is no longer active on the schedule's team.";
       } else if (!assignments.length) {
         exclusionKind = "team_mismatch";
         exclusionReason = "No current assignment belongs to this schedule's Team.";
       } else {
+        if (automatic && member.userId) {
+          const [membership, user] = await Promise.all([
+            getMembershipForUser(member.userId, churchId), getUserByUid(member.userId),
+          ]);
+          if (!membership || membership.status !== "active" || !user || user.disabled === true || user.disabledAt || user.archivedAt) {
+            exclusionKind = "inactive_account";
+            exclusionReason = "The linked volunteer account is inactive.";
+          } else if (!isNotificationEnabled("scheduleAssignments",
+            normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) {
+            exclusionKind = "preference_disabled";
+            exclusionReason = "Schedule assignments are turned off in this account's notification preferences.";
+          }
+        }
         const preliminary = resolveSmsMemberEligibility({ member, churchId, consent: null });
         const consent = preliminary.phoneNumber
           ? await getSmsConsentForChurchPhone(churchId, preliminary.phoneNumber)
           : null;
         eligibility = resolveSmsMemberEligibility({ member, churchId, consent });
-        exclusionReason = eligibility.eligible
-          ? ""
-          : {
-              no_mobile: "No valid mobile number.",
-              consent_needed: "SMS consent is needed for this phone number.",
-              opted_out: "This phone number opted out of SMS.",
-            }[eligibility.status];
+        if (automatic && eligibility.eligible && (phoneOwnerCount.get(eligibility.phoneNumber) || 0) > 1) {
+          exclusionKind = "shared_mobile_number";
+          exclusionReason = "This mobile number is shared by more than one active church volunteer.";
+          eligibility = { ...eligibility, status: "shared_number", eligible: false };
+        }
+        if (automatic && exclusionReason) eligibility = { ...eligibility, eligible: false };
+        exclusionReason = eligibility.eligible ? "" : exclusionReason || ({
+          no_mobile: "No valid mobile number.",
+          consent_needed: "SMS consent is needed for this phone number.",
+          opted_out: "This phone number opted out of SMS.",
+        }[eligibility.status] || "This volunteer is not currently eligible for SMS.");
       }
       const displayName = member
         ? `${member.firstName || ""} ${member.lastName || ""}`.trim() || "Roster member"
@@ -14089,7 +14143,7 @@ export const createTeamsAuthHandlers = ({
         assignments,
         eligibilityStatus: eligibility.status,
         phoneNumber: eligibility.phoneNumber || "",
-        eligible: Boolean(member && !member.archivedAt && assignments.length && eligibility.eligible),
+        eligible: Boolean(member && !member.archivedAt && assignments.length && eligibility.eligible && !exclusionReason),
         exclusionReason,
       };
     });
@@ -15458,13 +15512,24 @@ export const createTeamsAuthHandlers = ({
       `${churchId}|published_schedule_assignment_email|${scheduleId}`,
     );
     const buildPublishedNotificationAction = ({ schedule, defaults, override, church }) => {
-      const activationBoundaryAt = defaults?.automaticPublishedScheduleNotificationsActivatedAt || "";
-      const activationAt = Date.parse(activationBoundaryAt);
-      if (defaults?.availabilityAutomationEnabled !== true ||
-          defaults?.automaticPublishedScheduleNotificationsEnabled !== true ||
-          defaults?.availabilityEmailDeliveryEnabled !== true ||
-          !Number.isFinite(activationAt) || activationAt > Date.parse(updatedAt) ||
-          (override?.automaticPublishedScheduleNotificationsMode || "inherit") === "disabled") return null;
+      const selectedChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
+      const publishedAtMs = Date.parse(updatedAt);
+      const masterEnabled = defaults?.availabilityAutomationEnabled === true;
+      const emailBoundary = defaults?.automaticPublishedScheduleNotificationsActivatedAt || "";
+      const emailActivationAt = Date.parse(emailBoundary);
+      const emailAuthorized = masterEnabled &&
+        publishedScheduleNotificationChannelIncludes(selectedChannel, "email") &&
+        defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
+        defaults?.availabilityEmailDeliveryEnabled === true &&
+        Number.isFinite(emailActivationAt) && emailActivationAt <= publishedAtMs;
+      const smsBoundary = defaults?.automaticSmsDeliveryActivatedAt || "";
+      const smsActivationAt = Date.parse(smsBoundary);
+      const smsAuthorized = masterEnabled &&
+        publishedScheduleNotificationChannelIncludes(selectedChannel, "sms") &&
+        defaults?.automaticSmsDeliveryEnabled === true &&
+        Boolean(String(defaults?.automaticSmsDeliveryAuthorizedBy || "").trim()) &&
+        Number.isFinite(smsActivationAt) && smsActivationAt <= publishedAtMs;
+      if (!emailAuthorized && !smsAuthorized) return null;
       const dates = (schedule.occurrences || []).map((occurrence) => {
         if (/^\d{4}-\d{2}-\d{2}$/.test(String(occurrence?.serviceDate || ""))) return occurrence.serviceDate;
         if (isValidPortableTimeZone(church?.serviceTimeZone) && occurrence?.startsAt) {
@@ -15487,14 +15552,38 @@ export const createTeamsAuthHandlers = ({
         state: "pending",
         attemptCount: 0,
         assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(schedule, hashValue),
-        notificationActivationBoundaryAt: activationBoundaryAt,
+        notificationActivationBoundaryAt: emailAuthorized ? emailBoundary : "",
         availabilityAutomationActivationBoundaryAt: defaults.availabilityAutomationActivatedAt || "",
-        availabilityEmailActivationBoundaryAt: defaults.availabilityEmailDeliveryActivatedAt || "",
+        availabilityEmailActivationBoundaryAt: emailAuthorized ? defaults.availabilityEmailDeliveryActivatedAt || "" : "",
+        notificationChannels: { email: emailAuthorized, sms: smsAuthorized },
+        notificationSettingsRevision: {
+          church: Number(defaults?.revision || 0),
+          team: Number(override?.revision || 0),
+          channel: Number(defaults?.publishedScheduleNotificationChannelRevision || 0),
+        },
+        emailAuthorization: emailAuthorized ? {
+          activationBoundaryAt: emailBoundary,
+          deliveryActivationBoundaryAt: defaults.availabilityEmailDeliveryActivatedAt || "",
+        } : null,
+        smsAuthorization: smsAuthorized ? {
+          kind: "church_admin",
+          publicationEventId: publicationId,
+          authorizedBy: defaults.automaticSmsDeliveryAuthorizedBy,
+          authorizedAt: defaults.automaticSmsDeliveryAuthorizedAt || smsBoundary,
+          activationBoundaryAt: smsBoundary,
+          authorizationRevision: Number(defaults.automaticSmsDeliveryAuthorizationRevision || 0),
+          churchSettingsRevision: Number(defaults.revision || 0),
+          teamSettingsRevision: Number(override?.revision || 0),
+          channelSettingsRevision: Number(defaults?.publishedScheduleNotificationChannelRevision || 0),
+          teamChannelOverride: override?.publishedScheduleNotificationChannelMode === "override"
+            ? override.publishedScheduleNotificationChannel : "inherit",
+          effectiveChannel: selectedChannel,
+        } : null,
         publicationTransitionAt: updatedAt,
         publicationEventId: publicationId,
         createdAt: updatedAt,
         updatedAt,
-        result: { lifecycle: "awaiting_published_schedule_notification" },
+        result: { lifecycle: "awaiting_published_schedule_notification", channels: { email: emailAuthorized, sms: smsAuthorized } },
       };
     };
 
@@ -16080,6 +16169,7 @@ export const createTeamsAuthHandlers = ({
     automaticEmailDeliveryEnabled,
     renderScheduleAssignmentEmail,
     buildAssignmentResponseUrl,
+    dispatchAutomaticScheduleSms,
     appBaseUrl: APP_BASE_URL,
   });
 
@@ -16234,6 +16324,25 @@ export const createTeamsAuthHandlers = ({
       requireTeamsEditForTeamSession: requireTeamsEditForTeam,
       requireFirestore,
       setDoc,
+      getSmsDeliveryReadiness: async (churchId) => {
+        const config = normalizeChurchMessagingConfig(
+          await getDoc(COLLECTIONS.churchMessagingConfigs, churchId), churchId,
+        );
+        const smsMessagingReady = Boolean(config && isChurchMessagingReady(config));
+        const smsDispatchConfig = resolveScheduleSmsDispatchConfig();
+        const serverEnvironmentEnabled = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED === "true";
+        return {
+          smsMessagingReady,
+          smsMessagingReadinessMessage: smsMessagingReady
+            ? "" : "Church SMS messaging is not configured and ready.",
+          smsServerGateEnabled: serverEnvironmentEnabled && smsDispatchConfig.enabled,
+          smsServerGateReadinessMessage: !serverEnvironmentEnabled
+            ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
+            : !smsDispatchConfig.enabled
+              ? smsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server."
+              : "",
+        };
+      },
     }),
     ...createVolunteerPortalHandlers({
       getAccessStore: getVolunteerAccessStore, appBaseUrl: APP_BASE_URL,

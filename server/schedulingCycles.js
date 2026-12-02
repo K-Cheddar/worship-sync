@@ -4,6 +4,30 @@ import { isValidPortableTimeZone } from "./dataTransfer/time.js";
 
 export const SCHEDULING_CYCLE_SCHEMA_VERSION = 1;
 export const DEFAULT_AVAILABILITY_RESPONSE_LEAD_DAYS = 3;
+export const PUBLISHED_SCHEDULE_NOTIFICATION_CHANNELS = Object.freeze(["off", "email", "sms", "both"]);
+
+export const normalizePublishedScheduleNotificationChannel = (value, fallback = "off") =>
+  PUBLISHED_SCHEDULE_NOTIFICATION_CHANNELS.includes(String(value || "").trim().toLowerCase())
+    ? String(value).trim().toLowerCase()
+    : fallback;
+
+export const publishedScheduleNotificationChannelIncludes = (channel, requested) => {
+  const normalized = normalizePublishedScheduleNotificationChannel(channel);
+  return normalized === "both" || normalized === requested;
+};
+
+/** Legacy records with the original email switch keep their former effective behavior. */
+export const resolvePublishedScheduleNotificationChannel = ({ defaults, override } = {}) => {
+  const churchChannel = normalizePublishedScheduleNotificationChannel(
+    defaults?.publishedScheduleNotificationChannel,
+    defaults?.automaticPublishedScheduleNotificationsEnabled === true ? "email" : "off",
+  );
+  if (override?.publishedScheduleNotificationChannelMode === "override") {
+    return normalizePublishedScheduleNotificationChannel(override.publishedScheduleNotificationChannel, "off");
+  }
+  if (override?.automaticPublishedScheduleNotificationsMode === "disabled") return "off";
+  return churchChannel;
+};
 
 export const DEFAULT_SCHEDULING_AUTOMATION_SETTINGS = Object.freeze({
   frequency: "monthly",

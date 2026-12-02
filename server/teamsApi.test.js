@@ -13030,6 +13030,120 @@ test("published schedule email is explicitly activated, team opt-out is honored,
     "republishing cannot revive unsent work from the prior publication");
 });
 
+test("published schedule SMS authorization is admin-confirmed, default-off, channel-scoped, and never backfills", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("published_schedule_sms_settings");
+  const fresh = await callHandler(authHandlers.getSchedulingAutomation, {
+    context, params: { churchId: context.churchId }, query: {},
+  });
+  assert.equal(fresh.statusCode, 200);
+  assert.equal(fresh.payload.defaults.automaticSmsDeliveryEnabled, false);
+  assert.equal(fresh.payload.defaults.publishedScheduleNotificationChannel, "off");
+
+  const unauthorized = await createHumanContext("published_schedule_sms_member", {
+    churchId: context.churchId, role: "member",
+  });
+  const deniedSmsAuthorization = await callHandler(authHandlers.setAutomaticSmsDeliveryAuthorization, {
+    context: unauthorized, params: { churchId: context.churchId },
+    body: { enabled: true, revision: 0, confirmed: true },
+  });
+  assert.equal(deniedSmsAuthorization.statusCode, 403);
+
+  const settingsId = schedulingSettingsIdFor({ churchId: context.churchId });
+  const masterActivatedAt = new Date(Date.now() - 60_000).toISOString();
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, settingsId, {
+    settingsId, churchId: context.churchId, teamId: null, scopeType: "church_defaults", revision: 0,
+    availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: masterActivatedAt,
+    availabilityEmailDeliveryEnabled: false, automaticSmsDeliveryEnabled: false,
+    publishedScheduleNotificationChannel: "off", publishedScheduleNotificationChannelRevision: 0,
+  }, { merge: false });
+  const missingChannelConfirmation = await callHandler(authHandlers.setAutomaticPublishedScheduleNotifications, {
+    context, params: { churchId: context.churchId },
+    body: { channel: "sms", revision: 0, confirmed: false },
+  });
+  assert.equal(missingChannelConfirmation.statusCode, 409);
+  const channelEnabled = await callHandler(authHandlers.setAutomaticPublishedScheduleNotifications, {
+    context, params: { churchId: context.churchId },
+    body: { channel: "sms", revision: 0, confirmed: true },
+  });
+  assert.equal(channelEnabled.statusCode, 200, JSON.stringify(channelEnabled.payload));
+  assert.equal(channelEnabled.payload.defaults.availabilityEmailDeliveryEnabled, false,
+    "SMS-only channel setup does not require email authorization");
+
+  const missingSmsConfirmation = await callHandler(authHandlers.setAutomaticSmsDeliveryAuthorization, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: channelEnabled.payload.defaults.revision, confirmed: false },
+  });
+  assert.equal(missingSmsConfirmation.statusCode, 409);
+
+  const preActivation = await seedAssignedSchedule(context, "published_sms_before_activation");
+  await publishTestSchedule(context, preActivation.scheduleId);
+  const actionIdFor = (scheduleId) => createHash("sha256")
+    .update(`${context.churchId}|published_schedule_assignment_email|${scheduleId}`).digest("hex");
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(preActivation.scheduleId)), null,
+    "publishing before SMS authorization creates no catch-up action");
+
+  const authorized = await callHandler(authHandlers.setAutomaticSmsDeliveryAuthorization, {
+    context, params: { churchId: context.churchId },
+    body: { enabled: true, revision: channelEnabled.payload.defaults.revision, confirmed: true },
+  });
+  assert.equal(authorized.statusCode, 200, JSON.stringify(authorized.payload));
+  assert.equal(authorized.payload.defaults.automaticSmsDeliveryEnabled, true);
+  assert.ok(authorized.payload.defaults.automaticSmsDeliveryAuthorizedBy);
+  assert.ok(authorized.payload.defaults.automaticSmsDeliveryAuthorizedAt);
+  await publishTestSchedule(context, preActivation.scheduleId);
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(preActivation.scheduleId)), null,
+    "repeating publication after activation does not backfill a prior transition");
+
+  const teamOff = await seedAssignedSchedule(context, "published_sms_team_off");
+  const teamOverride = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { churchId: context.churchId, teamId: teamOff.media.teamId },
+    body: { mode: "inherit", revision: 0, publishedScheduleNotificationChannelMode: "override",
+      publishedScheduleNotificationChannel: "off" },
+  });
+  assert.equal(teamOverride.statusCode, 200, JSON.stringify(teamOverride.payload));
+  assert.equal(teamOverride.payload.override.publishedScheduleNotificationChannel, "off");
+  await publishTestSchedule(context, teamOff.scheduleId);
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(teamOff.scheduleId)), null,
+    "an explicit team Off override suppresses SMS");
+  const inherit = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context, params: { churchId: context.churchId, teamId: teamOff.media.teamId },
+    body: { mode: "inherit", revision: teamOverride.payload.override.revision,
+      publishedScheduleNotificationChannelMode: "inherit" },
+  });
+  assert.equal(inherit.statusCode, 200, JSON.stringify(inherit.payload));
+  await publishTestSchedule(context, teamOff.scheduleId);
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(teamOff.scheduleId)), null,
+    "changing a prior publication from team Off to inherit does not create catch-up work");
+
+  const smsOnly = await seedAssignedSchedule(context, "published_sms_only");
+  await publishTestSchedule(context, smsOnly.scheduleId);
+  const smsAction = await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(smsOnly.scheduleId));
+  assert.equal(smsAction.notificationChannels.email, false);
+  assert.equal(smsAction.notificationChannels.sms, true);
+  assert.equal(smsAction.smsAuthorization.authorizedBy, authorized.payload.defaults.automaticSmsDeliveryAuthorizedBy);
+  assert.equal(smsAction.smsAuthorization.publicationEventId, smsAction.publicationEventId);
+  assert.equal(smsAction.state, "pending");
+  const repeated = await publishTestSchedule(context, smsOnly.scheduleId);
+  assert.equal(repeated.published, true);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(smsOnly.scheduleId))).createdAt, smsAction.createdAt);
+
+  const defaults = await getDoc(COLLECTIONS.teamSchedulingAutomationSettings, settingsId);
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, settingsId, {
+    availabilityEmailDeliveryEnabled: true,
+    availabilityEmailDeliveryActivatedAt: masterActivatedAt,
+  }, { merge: true });
+  const bothEnabled = await callHandler(authHandlers.setAutomaticPublishedScheduleNotifications, {
+    context, params: { churchId: context.churchId },
+    body: { channel: "both", revision: defaults.revision, confirmed: true },
+  });
+  assert.equal(bothEnabled.statusCode, 200, JSON.stringify(bothEnabled.payload));
+  const both = await seedAssignedSchedule(context, "published_schedule_both");
+  await publishTestSchedule(context, both.scheduleId);
+  const bothAction = await getDoc(COLLECTIONS.teamSchedulingActions, actionIdFor(both.scheduleId));
+  assert.deepEqual(bothAction.notificationChannels, { email: true, sms: true });
+});
+
 test("assignment confirmation follow-ups require explicit activation and support bounded team timing", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("assignment_confirmation_follow_ups_settings");

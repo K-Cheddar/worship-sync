@@ -2712,6 +2712,10 @@ export type SchedulingAutomationResponse = {
   defaults: SchedulingSettingsRecord;
   override: SchedulingSettingsRecord | null;
   effective: SchedulingEffectiveSettings;
+  smsMessagingReady?: boolean;
+  smsMessagingReadinessMessage?: string;
+  smsServerGateEnabled?: boolean;
+  smsServerGateReadinessMessage?: string;
   savedCycle: SchedulingCycleRecord | null;
   savedActions: SchedulingCycleAction[];
   upcomingServiceReminderSummary?: {
@@ -2824,12 +2828,23 @@ export const setAvailabilityEmailDelivery = async (
 
 export const setAutomaticPublishedScheduleNotifications = async (
   churchId: string,
-  body: { enabled: boolean; revision: number; confirmed: boolean },
+  body: { channel?: "off" | "email" | "sms" | "both"; enabled?: boolean; revision: number; confirmed: boolean },
 ) => apiFetch<{
   success: boolean;
   defaults: import("./authTypes").SchedulingSettingsRecord;
   availabilitySmsDeliveryEnabled: false;
 }>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/published-schedule-notifications`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setAutomaticSmsDeliveryAuthorization = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>("api/churches/" + encodeURIComponent(churchId) + "/scheduling-automation/sms-delivery", {
   method: "POST",
   body: JSON.stringify(body),
 });
@@ -2877,6 +2892,8 @@ export const saveTeamSchedulingOverride = async (
     settings?: SchedulingAutomationSettings | null;
     automaticDraftPreparationMode?: "inherit" | "disabled";
     automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+    publishedScheduleNotificationChannelMode?: "inherit" | "override";
+    publishedScheduleNotificationChannel?: "off" | "email" | "sms" | "both" | null;
     automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
     automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
     automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";

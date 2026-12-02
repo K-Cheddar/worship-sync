@@ -18,6 +18,13 @@ type ScheduleMessageCounts = {
   emailAccepted: number;
   emailPending: number;
   emailNeedsReview: number;
+  smsAccepted?: number;
+  smsPending?: number;
+  smsNeedsReview?: number;
+  smsFailed?: number;
+  smsUncertain?: number;
+  smsReviewRequired?: number;
+  smsSegments?: number;
 };
 
 type ScheduleMessagesPanelProps = {
@@ -111,7 +118,7 @@ const ScheduleMessagesPanel = ({
   >
     <div className="mb-4 space-y-1">
       <p className="text-sm text-gray-300">
-        Text messages stay in draft until you review and send them. Published schedule email follows the church and team settings.
+        Manual schedule texts stay in draft until you review and send them. Published schedule email and SMS follow the church and team settings.
       </p>
       {publishedScheduleNotification ? (
         <>
@@ -134,6 +141,12 @@ const ScheduleMessagesPanel = ({
         <span>Schedule email accepted by provider {counts.emailAccepted}</span>
         <span>Schedule email pending {counts.emailPending}</span>
         <span>Schedule email needs review {counts.emailNeedsReview}</span>
+        <span>Schedule SMS accepted by provider {counts.smsAccepted || 0}</span>
+        <span>Schedule SMS queued {counts.smsPending || 0}</span>
+        <span>Schedule SMS failed {counts.smsFailed || 0}</span>
+        <span>Schedule SMS uncertain {counts.smsUncertain || 0}</span>
+        <span>Schedule SMS needs review {counts.smsReviewRequired || 0}</span>
+        <span>Schedule SMS estimated segments {counts.smsSegments || 0}</span>
         <span>Delivered {counts.delivered}</span>
         <span>Failed {counts.failed}</span>
         <span>Needs a status check {counts.uncertain}</span>
@@ -300,6 +313,48 @@ const publishedScheduleStatusText = (status: PublishedScheduleNotificationStatus
   ].filter(Boolean).join(", ");
   const skippedSummary = skippedCount ? `${skippedCount} skipped (${skippedReasons})` : "";
   const skippedSuffix = skippedSummary ? `; ${skippedSummary}` : "";
+  if (status.channels?.sms) {
+    const smsAccepted = Number(result.smsAcceptedCount || 0);
+    const smsDelivered = Number(result.smsDeliveredCount || 0);
+    const smsQueued = Number(result.smsQueuedCount || 0);
+    const smsRecipientCount = Number(result.smsRecipientCount || result.smsEligibleCount || 0);
+    const smsEligible = Number(result.smsEligibleCount || 0);
+    const smsFailed = Number(result.smsFailedCount || 0);
+    const smsUncertain = Number(result.smsUncertainCount || 0);
+    const smsReview = Number(result.smsReviewRequiredCount || 0);
+    const smsExcluded = Number(result.smsExcludedCount || 0);
+    const smsFailureReasons = (result.smsFailureReasons || []).filter(Boolean).slice(0, 3);
+    const smsDetails = "SMS: " + smsEligible + " eligible of " + smsRecipientCount + " recipients; " + smsAccepted + " accepted by provider; provider reports " + smsDelivered + " delivered; " + smsQueued + " queued; " +
+      smsFailed + " failed; " + smsUncertain + " uncertain; " + smsReview + " require review; " + smsExcluded + " excluded; " +
+      Number(result.smsMissingConsentCount || 0) + " missing consent; " +
+      Number(result.smsOptedOutCount || 0) + " opted out; " +
+      Number(result.smsNoMobileCount || 0) + " without a mobile; " +
+      Number(result.smsSharedNumberCount || 0) + " shared numbers excluded; " +
+      Number(result.smsSegmentCount || 0) + " estimated segments." +
+      (smsFailureReasons.length ? " Reasons: " + smsFailureReasons.join("; ") + "." : "");
+    const readiness = !status.smsMessagingReady ? " " + (status.smsMessagingReadinessMessage || "Church SMS messaging is not ready.") :
+      !status.smsServerGateEnabled ? " The automatic SMS server gate is off." : "";
+    if (status.actionState === "completed") {
+      return (status.channels.email
+        ? accepted + " email" + (accepted === 1 ? "" : "s") + " accepted by provider; "
+        : "Email not selected; ") + smsDetails + readiness +
+        " Provider acceptance does not confirm handset delivery.";
+    }
+    if (status.actionState === "claimed" || status.actionState === "pending" ||
+        status.actionState === "retryable_failure") {
+      return "Published schedule notification is queued. " + smsDetails + readiness;
+    }
+    if (status.actionState === "review_required") {
+      return smsDetails + " " + (status.lastError || result.reason || "Review delivery history.") + readiness;
+    }
+    if (status.actionState === "skipped") {
+      return "No published schedule notification remains queued. " +
+        (status.lastError || result.reason || "The notification was skipped.") + readiness;
+    }
+    return status.published === false
+      ? "SMS will be considered when a leader publishes this schedule. " + smsDetails + readiness
+      : "No SMS was queued for this publication. Enabling channels does not catch up earlier publications. " + readiness;
+  }
   if (status.actionState === "completed") {
     return `${accepted} schedule email${accepted === 1 ? "" : "s"} accepted by the provider${skippedSuffix}. Provider acceptance does not confirm inbox delivery.`;
   }

@@ -6,8 +6,11 @@ import {
   SchedulingCycleValidationError,
   firstInstantOfLocalDate,
   normalizeSchedulingAutomationSettings,
+  normalizePublishedScheduleNotificationChannel,
+  publishedScheduleNotificationChannelIncludes,
   planSchedulingCycle,
   resolveEffectiveSchedulingSettings,
+  resolvePublishedScheduleNotificationChannel,
   schedulingActionIdFor,
   schedulingCycleIdFor,
 } from "./schedulingCycles.js";
@@ -173,4 +176,27 @@ test("team modes resolve overrides explicitly and retain inherited defaults", ()
   assert.equal(customized.source, "team");
   assert.equal(disabled.enabled, false);
   assert.equal(disabled.source, "disabled");
+});
+
+test("published schedule channels preserve legacy email behavior and resolve team overrides", () => {
+  assert.equal(normalizePublishedScheduleNotificationChannel("SMS"), "sms");
+  assert.equal(normalizePublishedScheduleNotificationChannel("unsupported"), "off");
+  assert.equal(resolvePublishedScheduleNotificationChannel({ defaults: {} }), "off");
+  assert.equal(resolvePublishedScheduleNotificationChannel({
+    defaults: { automaticPublishedScheduleNotificationsEnabled: true },
+  }), "email", "legacy email settings retain their prior effective channel");
+  assert.equal(resolvePublishedScheduleNotificationChannel({
+    defaults: { publishedScheduleNotificationChannel: "both" },
+    override: { publishedScheduleNotificationChannelMode: "inherit" },
+  }), "both");
+  assert.equal(resolvePublishedScheduleNotificationChannel({
+    defaults: { publishedScheduleNotificationChannel: "both" },
+    override: { publishedScheduleNotificationChannelMode: "override", publishedScheduleNotificationChannel: "sms" },
+  }), "sms");
+  assert.equal(resolvePublishedScheduleNotificationChannel({
+    defaults: { publishedScheduleNotificationChannel: "both" },
+    override: { automaticPublishedScheduleNotificationsMode: "disabled" },
+  }), "off");
+  assert.equal(publishedScheduleNotificationChannelIncludes("both", "email"), true);
+  assert.equal(publishedScheduleNotificationChannelIncludes("sms", "email"), false);
 });

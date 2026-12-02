@@ -2,7 +2,7 @@ import "dotenv/config";
 import { serializeAuthError } from "./server/authErrorResponse.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
-import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
+import { changesVolunteerContactOwnership, volunteerContactIndexFields, createVolunteerContactIndex } from "./server/volunteerContactIndex.js";
 import { FieldPath, FieldValue, Timestamp } from "firebase-admin/firestore";
 import { Resend } from "resend";
 import {
@@ -7500,6 +7500,8 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   requireFirestore,
   saveNotificationEventIntents: (...args) =>
     notificationIntentHandlers.saveEventIntents(...args),
+  dispatchAutomaticScheduleSms: (...args) =>
+    notificationIntentHandlers.dispatchAutomatically(...args),
   sendTeamIntakeNotificationIntent: (...args) =>
     notificationIntentHandlers.sendTeamIntakeIntent(...args),
   prepareTeamIntakeNotificationIntent: (...args) =>
@@ -7623,6 +7625,16 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
     teamsAuthHandlers.resolveScheduleNotificationContext(...args),
   prepareScheduleInitialSmsRecipients: (...args) =>
     teamsAuthHandlers.prepareScheduleInitialSmsRecipients(...args),
+  isUniqueSmsMemberPhone: async ({ churchId, memberId, phoneNumber, transaction } = {}) => {
+    const db = requireFirestore();
+    const secret = process.env.AUTH_VOLUNTEER_PORTAL_SECRET;
+    if (!db || !secret || !churchId || !memberId || !phoneNumber) return false;
+    return createVolunteerContactIndex({
+      db, memberCollection: COLLECTIONS.teamRosterMembers, secret,
+    }).hasUniqueOwner({ churchId, memberId }, "sms", normalizeUsPhoneNumber(phoneNumber), transaction);
+  },
+  isNotificationEnabled,
+  normalizeNotificationPreferences,
   validateReplacementCandidate: (...args) =>
     teamsAuthHandlers.validateReplacementCandidate(...args),
 });

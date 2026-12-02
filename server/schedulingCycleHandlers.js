@@ -3,6 +3,8 @@ import { calendarDateInTimeZone } from "../shared/teamScheduleOccurrences.ts";
 import { canAuthorizeHistoricalEmail, evaluateAvailabilityRequestTiming } from "../shared/schedulingAutomationPolicy.ts";
 import {
   DEFAULT_SCHEDULING_AUTOMATION_SETTINGS,
+  normalizePublishedScheduleNotificationChannel,
+  publishedScheduleNotificationChannelIncludes,
   SchedulingCycleValidationError,
   normalizeSchedulingAutomationSettings,
   planSchedulingCycle,
@@ -50,6 +52,12 @@ export const createSchedulingCycleHandlers = ({
   requireTeamsEditForTeamSession,
   requireFirestore,
   setDoc,
+  getSmsDeliveryReadiness = async () => ({
+    smsMessagingReady: false,
+    smsMessagingReadinessMessage: "Church SMS messaging is not configured and ready.",
+    smsServerGateEnabled: false,
+    smsServerGateReadinessMessage: "The automatic SMS server gate is off.",
+  }),
 }) => {
   const defaultsId = (churchId) => schedulingSettingsIdFor({ churchId });
   const overrideId = (churchId, teamId) => schedulingSettingsIdFor({ churchId, teamId });
@@ -104,6 +112,14 @@ export const createSchedulingCycleHandlers = ({
       automaticPublishedScheduleNotificationsEnabled: false,
       automaticPublishedScheduleNotificationsActivatedAt: null,
       automaticPublishedScheduleNotificationsDisabledAt: null,
+      publishedScheduleNotificationChannel: "off",
+      publishedScheduleNotificationChannelRevision: 0,
+      automaticSmsDeliveryEnabled: false,
+      automaticSmsDeliveryActivatedAt: null,
+      automaticSmsDeliveryDisabledAt: null,
+      automaticSmsDeliveryAuthorizedBy: null,
+      automaticSmsDeliveryAuthorizedAt: null,
+      automaticSmsDeliveryAuthorizationRevision: 0,
       automaticAssignmentConfirmationFollowUpsEnabled: false,
       automaticAssignmentConfirmationFollowUpsActivatedAt: null,
       automaticAssignmentConfirmationFollowUpsDisabledAt: null,
@@ -130,6 +146,8 @@ export const createSchedulingCycleHandlers = ({
       settings: null,
       automaticDraftPreparationMode: "inherit",
       automaticPublishedScheduleNotificationsMode: "inherit",
+      publishedScheduleNotificationChannelMode: "inherit",
+      publishedScheduleNotificationChannel: null,
       automaticAssignmentConfirmationFollowUpsMode: "inherit",
       automaticAssignmentConfirmationFollowUpAfterDays: null,
       automaticUpcomingServiceRemindersMode: "inherit",
@@ -173,6 +191,12 @@ export const createSchedulingCycleHandlers = ({
           throw httpError(409, "Scheduling settings changed in another session. Reload them before saving.");
         }
         const next = buildNext(current, actualRevision + 1, currentTime);
+        for (const field of ["publishedScheduleNotificationChannel", "publishedScheduleNotificationChannelRevision",
+          "publishedScheduleNotificationChannelUpdatedAt", "automaticSmsDeliveryEnabled",
+          "automaticSmsDeliveryActivatedAt", "automaticSmsDeliveryDisabledAt",
+          "automaticSmsDeliveryAuthorizedBy", "automaticSmsDeliveryAuthorizedAt", "automaticSmsDeliveryAuthorizationRevision"]) {
+          if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
+        }
         transaction.set(ref, next, { merge: false });
         return next;
       });
@@ -184,6 +208,12 @@ export const createSchedulingCycleHandlers = ({
         throw httpError(409, "Scheduling settings changed in another session. Reload them before saving.");
       }
       const next = buildNext(current, actualRevision + 1, currentTime);
+      for (const field of ["publishedScheduleNotificationChannel", "publishedScheduleNotificationChannelRevision",
+        "publishedScheduleNotificationChannelUpdatedAt", "automaticSmsDeliveryEnabled",
+        "automaticSmsDeliveryActivatedAt", "automaticSmsDeliveryDisabledAt",
+        "automaticSmsDeliveryAuthorizedBy", "automaticSmsDeliveryAuthorizedAt", "automaticSmsDeliveryAuthorizationRevision"]) {
+        if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
+      }
       await setDoc(collection, id, next, { merge: false });
       return next;
     });
@@ -195,6 +225,7 @@ export const createSchedulingCycleHandlers = ({
       const teamId = String(req.query?.teamId || "").trim();
       const { church, team } = await authorizeScope(req, churchId, teamId);
       const { defaults, override, effective } = await readSettings(churchId, teamId);
+      const smsDeliveryReadiness = await getSmsDeliveryReadiness(churchId);
       const periodId = String(req.query?.period || "").trim();
       const savedCycle = teamId && /^\d{4}-(0[1-9]|1[0-2])$/.test(periodId)
         ? await getDoc(COLLECTIONS.teamSchedulingCycles, cycleId(churchId, teamId, periodId))
@@ -260,6 +291,7 @@ export const createSchedulingCycleHandlers = ({
         defaults,
         override,
         effective,
+        ...smsDeliveryReadiness,
         savedCycle,
         savedActions,
         upcomingServiceReminderSummary,
@@ -425,6 +457,14 @@ export const createSchedulingCycleHandlers = ({
       if (publishedNotificationsMode !== undefined && !["inherit", "disabled"].includes(publishedNotificationsMode)) {
         throw httpError(400, "Choose inherited published schedule notifications or disable them for this team.");
       }
+      const publishedChannelMode = req.body?.publishedScheduleNotificationChannelMode;
+      if (publishedChannelMode !== undefined && !["inherit", "override"].includes(publishedChannelMode)) {
+        throw httpError(400, "Choose inherited published schedule channels or set a team override.");
+      }
+      const publishedChannel = req.body?.publishedScheduleNotificationChannel;
+      if (publishedChannel !== undefined && !["off", "email", "sms", "both"].includes(publishedChannel)) {
+        throw httpError(400, "Choose Off, Email, SMS, or Both for this team's published schedule notifications.");
+      }
       const confirmationFollowUpsMode = req.body?.automaticAssignmentConfirmationFollowUpsMode;
       if (confirmationFollowUpsMode !== undefined && !["inherit", "customize", "disabled"].includes(confirmationFollowUpsMode)) {
         throw httpError(400, "Choose inherited, customized, or disabled assignment confirmation follow-ups.");
@@ -472,7 +512,12 @@ export const createSchedulingCycleHandlers = ({
           mode,
           settings,
           automaticDraftPreparationMode: draftPreparationMode || current?.automaticDraftPreparationMode || "inherit",
-          automaticPublishedScheduleNotificationsMode: publishedNotificationsMode || current?.automaticPublishedScheduleNotificationsMode || "inherit",
+          automaticPublishedScheduleNotificationsMode: publishedChannelMode
+            ? "inherit" : publishedNotificationsMode || current?.automaticPublishedScheduleNotificationsMode || "inherit",
+          publishedScheduleNotificationChannelMode: publishedChannelMode || current?.publishedScheduleNotificationChannelMode || "inherit",
+          publishedScheduleNotificationChannel: (publishedChannelMode || current?.publishedScheduleNotificationChannelMode) === "override"
+            ? normalizePublishedScheduleNotificationChannel(publishedChannel ?? current?.publishedScheduleNotificationChannel, "off")
+            : null,
           automaticAssignmentConfirmationFollowUpsMode: nextConfirmationMode,
           automaticAssignmentConfirmationFollowUpAfterDays: nextConfirmationMode === "customize"
             ? Number(confirmationFollowUpAfterDays ?? current?.automaticAssignmentConfirmationFollowUpAfterDays ?? 3)
@@ -500,7 +545,10 @@ export const createSchedulingCycleHandlers = ({
         },
       });
       await recordSettingsAudit({ actor, churchId, teamId, revision: saved.revision,
-        details: { automaticAssignmentConfirmationFollowUpsMode: saved.automaticAssignmentConfirmationFollowUpsMode,
+        details: { automaticPublishedScheduleNotificationsMode: saved.automaticPublishedScheduleNotificationsMode,
+          publishedScheduleNotificationChannelMode: saved.publishedScheduleNotificationChannelMode,
+          publishedScheduleNotificationChannel: saved.publishedScheduleNotificationChannel,
+          automaticAssignmentConfirmationFollowUpsMode: saved.automaticAssignmentConfirmationFollowUpsMode,
           automaticAssignmentConfirmationFollowUpAfterDays: saved.automaticAssignmentConfirmationFollowUpAfterDays,
           automaticUpcomingServiceRemindersMode: saved.automaticUpcomingServiceRemindersMode,
           automaticUpcomingServiceReminderAfterDays: saved.automaticUpcomingServiceReminderAfterDays } });
@@ -775,12 +823,21 @@ export const createSchedulingCycleHandlers = ({
       const churchId = String(req.params.churchId || "").trim();
       const actor = await requireAdminSession(req, churchId);
       await readChurch(churchId);
-      const enabled = req.body?.enabled;
-      if (typeof enabled !== "boolean") {
-        throw httpError(400, "Choose whether published schedule email notifications are enabled.");
+      const legacyEnabled = req.body?.enabled;
+      if (legacyEnabled !== undefined && typeof legacyEnabled !== "boolean") {
+        throw httpError(400, "Choose whether published schedule notifications are enabled.");
       }
-      if (enabled && req.body?.confirmed !== true) {
-        throw httpError(409, "Confirm that newly published schedules should email eligible assigned volunteers.");
+      if (legacyEnabled === undefined && req.body?.channel === undefined) {
+        throw httpError(400, "Choose Off, Email, SMS, or Both for published schedule notifications.");
+      }
+      if (req.body?.channel !== undefined && !["off", "email", "sms", "both"].includes(req.body.channel)) {
+        throw httpError(400, "Choose Off, Email, SMS, or Both for published schedule notifications.");
+      }
+      const channel = normalizePublishedScheduleNotificationChannel(
+        req.body?.channel ?? (legacyEnabled ? "email" : "off"), "off");
+      const selectsEmail = publishedScheduleNotificationChannelIncludes(channel, "email");
+      if (channel !== "off" && req.body?.confirmed !== true) {
+        throw httpError(409, "Confirm the selected channels for newly published schedules.");
       }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = defaultsId(churchId);
@@ -790,12 +847,15 @@ export const createSchedulingCycleHandlers = ({
         churchId,
         expectedRevision,
         buildNext: (current, revision, timestamp) => {
-          if (enabled && current?.availabilityAutomationEnabled !== true) {
+          if (selectsEmail && current?.availabilityAutomationEnabled !== true) {
             throw httpError(409, "Enable church scheduling automation before enabling published schedule notifications.");
           }
-          if (enabled && current?.availabilityEmailDeliveryEnabled !== true) {
+          if (selectsEmail && current?.availabilityEmailDeliveryEnabled !== true) {
             throw httpError(409, "Enable automatic email delivery before enabling published schedule notifications.");
           }
+          const currentChannel = normalizePublishedScheduleNotificationChannel(current?.publishedScheduleNotificationChannel,
+            current?.automaticPublishedScheduleNotificationsEnabled === true ? "email" : "off");
+          const previouslySelectedEmail = publishedScheduleNotificationChannelIncludes(currentChannel, "email");
           return {
             ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
             settingsId: id,
@@ -813,13 +873,16 @@ export const createSchedulingCycleHandlers = ({
             availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
             availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
             availabilitySmsDeliveryEnabled: false,
-            automaticPublishedScheduleNotificationsEnabled: enabled,
-            automaticPublishedScheduleNotificationsActivatedAt: enabled
-              ? (current?.automaticPublishedScheduleNotificationsEnabled
+            automaticPublishedScheduleNotificationsEnabled: selectsEmail,
+            automaticPublishedScheduleNotificationsActivatedAt: selectsEmail
+              ? (previouslySelectedEmail
                 ? current.automaticPublishedScheduleNotificationsActivatedAt || timestamp
                 : timestamp)
               : null,
-            automaticPublishedScheduleNotificationsDisabledAt: enabled ? null : timestamp,
+            automaticPublishedScheduleNotificationsDisabledAt: selectsEmail ? null : (previouslySelectedEmail ? timestamp : current?.automaticPublishedScheduleNotificationsDisabledAt || timestamp),
+            publishedScheduleNotificationChannel: channel,
+            publishedScheduleNotificationChannelRevision: Number(current?.publishedScheduleNotificationChannelRevision || 0) + (currentChannel === channel ? 0 : 1),
+            publishedScheduleNotificationChannelUpdatedAt: currentChannel === channel ? current?.publishedScheduleNotificationChannelUpdatedAt || timestamp : timestamp,
             automaticAssignmentConfirmationFollowUpsEnabled: current?.automaticAssignmentConfirmationFollowUpsEnabled === true,
             automaticAssignmentConfirmationFollowUpsActivatedAt: current?.automaticAssignmentConfirmationFollowUpsActivatedAt || null,
             automaticAssignmentConfirmationFollowUpsDisabledAt: current?.automaticAssignmentConfirmationFollowUpsDisabledAt || null,
@@ -842,11 +905,11 @@ export const createSchedulingCycleHandlers = ({
         actor,
         churchId,
         revision: saved.revision,
-        type: enabled
-          ? "published_schedule_notifications_enabled"
-          : "published_schedule_notifications_disabled",
+        type: channel === "off" ? "published_schedule_notifications_disabled" : "published_schedule_notification_channels_updated",
         details: {
-          automaticPublishedScheduleNotificationsEnabled: enabled,
+          automaticPublishedScheduleNotificationsEnabled: saved.automaticPublishedScheduleNotificationsEnabled === true,
+          publishedScheduleNotificationChannel: channel,
+          publishedScheduleNotificationChannelRevision: saved.publishedScheduleNotificationChannelRevision,
           availabilityAutomationEnabled: saved.availabilityAutomationEnabled === true,
           availabilityEmailDeliveryEnabled: saved.availabilityEmailDeliveryEnabled === true,
           availabilitySmsDeliveryEnabled: false,
@@ -855,6 +918,51 @@ export const createSchedulingCycleHandlers = ({
       return res.json({ success: true, defaults: saved, availabilitySmsDeliveryEnabled: false });
     } catch (error) {
       return sendError(res, error, "Could not update published schedule notifications.");
+    }
+  };
+
+  const setAutomaticSmsDeliveryAuthorization = async (req, res) => {
+    try {
+      await assertCsrf(req);
+      const churchId = String(req.params.churchId || "").trim();
+      const actor = await requireAdminSession(req, churchId);
+      await readChurch(churchId);
+      const enabled = req.body?.enabled;
+      if (typeof enabled !== "boolean") throw httpError(400, "Choose whether automatic schedule SMS is authorized.");
+      if (enabled && req.body?.confirmed !== true) {
+        throw httpError(409, "Confirm that new published schedules may send SMS to eligible volunteers.");
+      }
+      const expectedRevision = revisionNumber(req.body?.revision);
+      const id = defaultsId(churchId);
+      const saved = await saveRevisionedSettings({ collection: COLLECTIONS.teamSchedulingAutomationSettings,
+        id, churchId, expectedRevision,
+        buildNext: (current, revision, timestamp) => ({
+          ...(current || {}), settingsId: id, churchId, teamId: null, scopeType: "church_defaults",
+          automaticSmsDeliveryEnabled: enabled,
+          automaticSmsDeliveryActivatedAt: enabled
+            ? (current?.automaticSmsDeliveryEnabled === true ? current.automaticSmsDeliveryActivatedAt || timestamp : timestamp)
+            : null,
+          automaticSmsDeliveryDisabledAt: enabled ? null : timestamp,
+          automaticSmsDeliveryAuthorizedBy: enabled ? actorUid(actor) : null,
+          automaticSmsDeliveryAuthorizedAt: enabled
+            ? (current?.automaticSmsDeliveryEnabled === true
+              ? current.automaticSmsDeliveryAuthorizedAt || current.automaticSmsDeliveryActivatedAt || timestamp : timestamp)
+            : null,
+          automaticSmsDeliveryAuthorizationRevision: Number(current?.automaticSmsDeliveryAuthorizationRevision || 0) + 1,
+          revision, updatedAt: timestamp,
+          audit: { ...(current?.audit || {}), updatedBy: actorUid(actor) },
+        }),
+      });
+      await recordSettingsAudit({ actor, churchId, revision: saved.revision,
+        type: enabled ? "automatic_schedule_sms_authorized" : "automatic_schedule_sms_authorization_revoked",
+        details: { automaticSmsDeliveryEnabled: enabled,
+          automaticSmsDeliveryAuthorizedBy: saved.automaticSmsDeliveryAuthorizedBy,
+          automaticSmsDeliveryAuthorizedAt: saved.automaticSmsDeliveryAuthorizedAt,
+          automaticSmsDeliveryActivatedAt: saved.automaticSmsDeliveryActivatedAt,
+          automaticSmsDeliveryAuthorizationRevision: saved.automaticSmsDeliveryAuthorizationRevision } });
+      return res.json({ success: true, defaults: saved });
+    } catch (error) {
+      return sendError(res, error, "Could not update automatic SMS authorization.");
     }
   };
 
@@ -1333,6 +1441,7 @@ export const createSchedulingCycleHandlers = ({
     setAvailabilityEmailDelivery,
     setAutomaticDraftPreparation,
     setAutomaticPublishedScheduleNotifications,
+    setAutomaticSmsDeliveryAuthorization,
     setAssignmentConfirmationFollowUps,
     setUpcomingServiceReminders,
     authorizeSchedulingEmailCatchUp,

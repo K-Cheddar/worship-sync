@@ -19,7 +19,8 @@ import {
   mapWithConcurrency,
   scheduleSlotMemberId,
 } from "./scheduleInitialSms.js";
-import { schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { publishedScheduleNotificationChannelIncludes, resolvePublishedScheduleNotificationChannel,
+  schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 
 const MAX_RECIPIENTS = 200;
@@ -67,6 +68,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
   sendEmail,
   emailDeliveryConfigured,
   automaticEmailDeliveryEnabled,
+  dispatchAutomaticScheduleSms = async () => ({ blocked: true, completed: false,
+    reason: "Automatic schedule SMS delivery is unavailable." }),
   renderScheduleAssignmentEmail,
   buildAssignmentResponseUrl,
   appBaseUrl,
@@ -161,6 +164,13 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         !schedule || schedule.churchId !== action.churchId || schedule.teamId !== action.teamId || schedule.archivedAt ||
         schedule.published === false) {
       return { eligible: false, obsolete: true, reason: "The published schedule is no longer active for this team." };
+    }
+    const effectiveChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
+    const actionIncludesEmail = action.notificationChannels?.email !== false;
+    if (!actionIncludesEmail || !publishedScheduleNotificationChannelIncludes(effectiveChannel, "email") ||
+        Number(defaults?.publishedScheduleNotificationChannelRevision || 0) !==
+          Number(action.notificationSettingsRevision?.channel || defaults?.publishedScheduleNotificationChannelRevision || 0)) {
+      return { eligible: false, obsolete: true, reason: "Published schedule email is no longer selected for this team." };
     }
     if (!defaults || defaults.availabilityAutomationEnabled !== true ||
         defaults.automaticPublishedScheduleNotificationsEnabled !== true ||
@@ -576,7 +586,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     }
   };
 
-  const deliver = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
+  const deliverEmail = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
     const db = requireFirestore?.();
     const counts = { recipientCount: 0, emailEligibleCount: 0, acceptedCount: 0, suppressedCount: 0,
       noEmailContactCount: 0, preferenceSkippedCount: 0, failedCount: 0, pendingCount: 0,
@@ -720,6 +730,74 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         reason: "At least one schedule notification needs review.", ...counts };
     }
     return { completed: true, lifecycle: "published_schedule_notifications_complete", ...counts };
+  };
+
+  const deliver = async (options = {}) => {
+    const { action, churchId, teamId, claimToken, mode, runId, now = () => new Date() } = options;
+    const emailSelected = action?.notificationChannels?.email !== false;
+    const smsSelected = action?.notificationChannels?.sms === true;
+    let email = { completed: true, skipped: true, lifecycle: "published_schedule_email_not_selected" };
+    if (emailSelected) {
+      try {
+        email = await deliverEmail({ churchId, teamId, action, claimToken, mode, runId, now });
+      } catch {
+        email = { blocked: true, completed: false, reason: "Published schedule email delivery could not complete." };
+      }
+    }
+    // Channels advance independently: an email failure or review never blocks
+    // the explicitly authorized initial SMS operation.
+    let sms = { completed: true, skipped: true, lifecycle: "published_schedule_sms_not_selected" };
+    if (smsSelected) {
+      try {
+        sms = await dispatchAutomaticScheduleSms({ churchId, teamId, scheduleId: action.scheduleId,
+          action, claimToken, mode, runId, now });
+      } catch {
+        sms = { blocked: true, completed: false, reason: "Published schedule SMS delivery could not complete." };
+      }
+    }
+    const emailTerminal = email?.completed === true || email?.reviewRequired === true || email?.skipped === true;
+    const smsTerminal = sms?.completed === true || sms?.reviewRequired === true || sms?.skipped === true;
+    const emailDone = email?.completed === true || email?.skipped === true;
+    const smsDone = sms?.completed === true || sms?.skipped === true;
+    const retryTimes = [email?.retryAt, sms?.retryAt].filter(Boolean).map((value) => Date.parse(value)).filter(Number.isFinite);
+    const retryAt = retryTimes.length ? new Date(Math.min(...retryTimes)).toISOString() : null;
+    const smsFailureReasons = [...new Set((Array.isArray(sms?.smsFailureReasons) ? sms.smsFailureReasons : [])
+      .map((value) => String(value || "").slice(0, 240)).filter(Boolean))].slice(0, 5);
+    const reasons = [email?.reason, sms?.reason, ...smsFailureReasons].filter(Boolean);
+    const blocked = Boolean(email?.blocked || sms?.blocked);
+    const reviewRequired = Boolean((email?.reviewRequired && smsTerminal) || (sms?.reviewRequired && emailTerminal));
+    const preparedOnly = Boolean(email?.preparedOnly || sms?.preparedOnly);
+    return {
+      ...email,
+      completed: emailDone && smsDone,
+      ...(retryAt ? { retryAt } : {}),
+      ...(blocked ? { blocked: true } : {}),
+      ...(reviewRequired ? { reviewRequired: true } : {}),
+      ...(preparedOnly ? { preparedOnly: true } : {}),
+      ...(reasons.length ? { reason: reasons.join(" ") } : {}),
+      lifecycle: emailDone && smsDone ? "published_schedule_notifications_complete"
+        : retryAt ? "published_schedule_notifications_pending"
+          : preparedOnly ? "published_schedule_notifications_prepared"
+            : reviewRequired ? "published_schedule_notification_review_required"
+              : "published_schedule_notifications_pending",
+      emailResult: email,
+      smsResult: sms,
+      smsRecipientCount: Number(sms?.smsRecipientCount || 0),
+      smsEligibleCount: Number(sms?.smsEligibleCount || 0),
+      smsQueuedCount: Number(sms?.smsQueuedCount || 0),
+      smsAcceptedCount: Number(sms?.smsAcceptedCount || 0),
+      smsDeliveredCount: Number(sms?.smsDeliveredCount || 0),
+      smsFailedCount: Number(sms?.smsFailedCount || 0),
+      smsUncertainCount: Number(sms?.smsUncertainCount || 0),
+      smsExcludedCount: Number(sms?.smsExcludedCount || 0),
+      smsMissingConsentCount: Number(sms?.smsMissingConsentCount || 0),
+      smsOptedOutCount: Number(sms?.smsOptedOutCount || 0),
+      smsNoMobileCount: Number(sms?.smsNoMobileCount || 0),
+      smsSharedNumberCount: Number(sms?.smsSharedNumberCount || 0),
+      smsSegmentCount: Number(sms?.smsSegmentCount || 0),
+      smsReviewRequiredCount: Number(sms?.smsReviewRequiredCount || 0),
+      smsFailureReasons,
+    };
   };
 
   return { deliver, suppressOperationIntents };

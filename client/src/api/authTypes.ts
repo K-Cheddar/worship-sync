@@ -418,6 +418,15 @@ export type SchedulingSettingsRecord = {
   automaticPublishedScheduleNotificationsActivatedAt?: string | null;
   automaticPublishedScheduleNotificationsDisabledAt?: string | null;
   automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+  publishedScheduleNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  publishedScheduleNotificationChannelMode?: "inherit" | "override";
+  publishedScheduleNotificationChannelRevision?: number;
+  automaticSmsDeliveryEnabled?: boolean;
+  automaticSmsDeliveryActivatedAt?: string | null;
+  automaticSmsDeliveryDisabledAt?: string | null;
+  automaticSmsDeliveryAuthorizedBy?: string | null;
+  automaticSmsDeliveryAuthorizedAt?: string | null;
+  automaticSmsDeliveryAuthorizationRevision?: number;
   automaticAssignmentConfirmationFollowUpsEnabled?: boolean;
   automaticAssignmentConfirmationFollowUpsActivatedAt?: string | null;
   automaticAssignmentConfirmationFollowUpsDisabledAt?: string | null;
@@ -1026,6 +1035,12 @@ export type NotificationIntent = {
 
 export type PublishedScheduleNotificationStatus = {
   enabled: boolean;
+  channels?: { email: boolean; sms: boolean };
+  effectiveChannel?: "off" | "email" | "sms" | "both";
+  smsAuthorizationEnabled?: boolean;
+  smsServerGateEnabled?: boolean;
+  smsMessagingReady?: boolean;
+  smsMessagingReadinessMessage?: string;
   published?: boolean;
   actionState: "pending" | "claimed" | "completed" | "skipped" | "retryable_failure" | "review_required" | "";
   lastError?: string;
@@ -1044,6 +1059,21 @@ export type PublishedScheduleNotificationStatus = {
     intentCount?: number;
     lifecycle?: string;
     reason?: string;
+    smsRecipientCount?: number;
+    smsEligibleCount?: number;
+    smsQueuedCount?: number;
+    smsAcceptedCount?: number;
+    smsDeliveredCount?: number;
+    smsFailedCount?: number;
+    smsUncertainCount?: number;
+    smsExcludedCount?: number;
+    smsMissingConsentCount?: number;
+    smsOptedOutCount?: number;
+    smsNoMobileCount?: number;
+    smsSharedNumberCount?: number;
+    smsSegmentCount?: number;
+    smsReviewRequiredCount?: number;
+    smsFailureReasons?: string[];
   } | null;
   confirmationFollowUps?: {
     enabled: boolean;

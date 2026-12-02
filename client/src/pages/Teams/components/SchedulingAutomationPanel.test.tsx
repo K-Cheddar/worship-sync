@@ -10,6 +10,7 @@ import {
   setAvailabilityAutomation,
   setAvailabilityEmailDelivery,
   setAutomaticPublishedScheduleNotifications,
+  setAutomaticSmsDeliveryAuthorization,
   saveTeamSchedulingOverride,
   setAssignmentConfirmationFollowUps,
   setUpcomingServiceReminders,
@@ -29,6 +30,7 @@ jest.mock("../../../api/auth", () => ({
   setAvailabilityAutomation: jest.fn(),
   setAvailabilityEmailDelivery: jest.fn(),
   setAutomaticPublishedScheduleNotifications: jest.fn(),
+  setAutomaticSmsDeliveryAuthorization: jest.fn(),
   saveTeamSchedulingOverride: jest.fn(),
   setAssignmentConfirmationFollowUps: jest.fn(),
   setUpcomingServiceReminders: jest.fn(),
@@ -161,6 +163,9 @@ const renderPanel = (data: SchedulingAutomationResponse = response()) => {
     defaults: { ...data.defaults, automaticPublishedScheduleNotificationsEnabled: true },
     availabilitySmsDeliveryEnabled: false,
   });
+  jest.mocked(setAutomaticSmsDeliveryAuthorization).mockResolvedValue({
+    success: true, defaults: { ...data.defaults, automaticSmsDeliveryEnabled: true },
+  });
   jest.mocked(setAssignmentConfirmationFollowUps).mockResolvedValue({ success: true,
     defaults: { ...data.defaults, automaticAssignmentConfirmationFollowUpsEnabled: true } });
   jest.mocked(setUpcomingServiceReminders).mockResolvedValue({ success: true,
@@ -214,7 +219,7 @@ it("previews unsaved church defaults without saving a cycle or triggering schedu
   expect(setAutomaticPublishedScheduleNotifications).not.toHaveBeenCalled();
 });
 
-it("requires explicit church confirmation to enable email for newly published schedules", async () => {
+it("requires explicit church confirmation to select email for newly published schedules", async () => {
   const interaction = userEvent.setup();
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
   const current = response();
@@ -225,13 +230,57 @@ it("requires explicit church confirmation to enable email for newly published sc
   };
   renderPanel({ ...current, defaults: enabledDefaults });
   await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
-  await interaction.click(await screen.findByRole("button", { name: "Enable notifications" }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church default channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "Email" }));
 
-  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("schedules that are already published"));
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("new publications only"));
   await waitFor(() => expect(setAutomaticPublishedScheduleNotifications).toHaveBeenCalledWith("church-1", {
-    enabled: true, revision: 1, confirmed: true,
+    channel: "email", revision: 1, confirmed: true,
   }));
-  expect(screen.getByText(/Each eligible volunteer receives one email/)).toBeInTheDocument();
+  expect(setAvailabilityEmailDelivery).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+it("shows SMS readiness and keeps channel selection separate from church SMS authorization", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const current = response();
+  const smsDefaults = {
+    ...current.defaults,
+    publishedScheduleNotificationChannel: "sms" as const,
+    publishedScheduleNotificationChannelRevision: 1,
+    automaticSmsDeliveryEnabled: false,
+    revision: 2,
+  };
+  renderPanel({ ...current,
+    smsMessagingReady: false,
+    smsMessagingReadinessMessage: "Church SMS messaging is not configured and ready.",
+    smsServerGateEnabled: false,
+    smsServerGateReadinessMessage: "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off.",
+  });
+  jest.mocked(setAutomaticPublishedScheduleNotifications).mockResolvedValue({
+    success: true, defaults: smsDefaults, availabilitySmsDeliveryEnabled: false,
+  });
+  jest.mocked(setAutomaticSmsDeliveryAuthorization).mockResolvedValue({
+    success: true, defaults: { ...smsDefaults, automaticSmsDeliveryEnabled: true, revision: 3 },
+  });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church default channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "SMS" }));
+
+  await waitFor(() => expect(setAutomaticPublishedScheduleNotifications).toHaveBeenCalledWith("church-1", {
+    channel: "sms", revision: 1, confirmed: true,
+  }));
+  const readiness = await screen.findByLabelText("Published schedule SMS readiness");
+  expect(readiness).toHaveTextContent(/Church SMS messaging: Church SMS messaging is not configured and ready\./);
+  expect(readiness).toHaveTextContent(/Automatic SMS delivery: The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off\./);
+  expect(screen.getByRole("button", { name: "Authorize SMS" })).toBeInTheDocument();
+
+  await interaction.click(screen.getByRole("button", { name: "Authorize SMS" }));
+  await waitFor(() => expect(setAutomaticSmsDeliveryAuthorization).toHaveBeenCalledWith("church-1", {
+    enabled: true, revision: 2, confirmed: true,
+  }));
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("does not select SMS"));
   confirm.mockRestore();
 });
 

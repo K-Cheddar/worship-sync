@@ -1760,6 +1760,10 @@ app.post(
   authHandlers.setAutomaticPublishedScheduleNotifications,
 );
 app.post(
+  "/api/churches/:churchId/scheduling-automation/sms-delivery",
+  authHandlers.setAutomaticSmsDeliveryAuthorization,
+);
+app.post(
   "/api/churches/:churchId/scheduling-automation/assignment-confirmation-follow-ups",
   authHandlers.setAssignmentConfirmationFollowUps,
 );
