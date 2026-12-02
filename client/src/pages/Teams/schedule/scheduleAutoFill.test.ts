@@ -5,7 +5,7 @@ import type {
   TeamScheduleAssignments,
 } from "../../../api/authTypes";
 import { buildScheduleColumns } from "./scheduleRequirements";
-import { buildAutoFillPlan } from "./scheduleAutoFill";
+import { buildAutoFillPlan, buildReplacementCandidateRecommendations } from "./scheduleAutoFill";
 
 const duplicateFirstNames = new Set<string>();
 
@@ -495,5 +495,101 @@ describe("buildAutoFillPlan", () => {
       { occurrenceId: "occ1", columnKey: "vocal::0", positionId: "vocal", memberId: "unanswered" },
     ]);
     expect(plan.unfilledSlots).toEqual([]);
+  });
+});
+
+describe("replacement candidate recommendations", () => {
+  it("reuses ranked eligibility, excludes the decliner, and explains availability and workload", () => {
+    const positions = [position("camera")];
+    const members = [
+      member("decliner", ["camera"]),
+      member("fair", ["camera"]),
+      member("available", ["camera"], { desiredPositionIds: ["camera"] }),
+      member("unavailable", ["camera"]),
+      member("unqualified", []),
+      member("archived", ["camera"], { archivedAt: "archived" }),
+      member("conflict", ["camera"]),
+      member("already-serving", ["camera"]),
+    ];
+    const occurrences = [
+      { occurrenceId: "previous", startsAt: "2026-11-01T15:00:00.000Z" },
+      { occurrenceId: "vacancy", startsAt: "2026-12-13T15:00:00.000Z" },
+    ];
+    const assignments: TeamScheduleAssignments = {
+      previous: { "camera::0": { primaryMemberId: "fair" } },
+      vacancy: { "camera::0": { primaryMemberId: "decliner" }, "camera::1": { primaryMemberId: "already-serving" } },
+    };
+    const columns = buildScheduleColumns({
+      occurrences: [occurrences[1]],
+      requirementsByOccurrence: new Map([["vacancy", [{ positionId: "camera", count: 2 }]]]),
+      positions,
+      teamPositionIds: ["camera"],
+    });
+    const recommendations = buildReplacementCandidateRecommendations({
+      occurrence: occurrences[1],
+      column: columns[0],
+      columns,
+      requirements: [{ positionId: "camera", count: 2 }],
+      assignments,
+      occurrences,
+      members,
+      positions,
+      qualificationLevels: [],
+      duplicateFirstNames,
+      originalMemberId: "decliner",
+      getAssignmentIssue: (memberId, _occurrenceId, positionId) => {
+        const current = members.find((item) => item.memberId === memberId);
+        if (!current || current.archivedAt) return "Archived";
+        if (!current.positionIds.includes(positionId)) return "Not eligible for this position";
+        return "";
+      },
+      getServiceAvailabilityWarning: (memberId) => memberId === "unavailable" ? "Marked unavailable" : "",
+      getAvailabilityAnswer: (memberId) => memberId === "available" ? "available" : undefined,
+      getCrossTeamConflictWarning: (memberId) => memberId === "conflict" ? "Overlapping service" : "",
+      getLastServedDate: (memberId) => memberId === "fair" ? "2026-11-01" : undefined,
+    });
+
+    expect(recommendations.map((row) => row.member.memberId)).toEqual(["available", "fair"]);
+    expect(recommendations[0]).toMatchObject({
+      availabilityAnswer: "available",
+      assignmentCount: 0,
+      desiresPosition: true,
+      lastServedDate: undefined,
+    });
+    expect(recommendations[1]).toMatchObject({
+      availabilityAnswer: undefined,
+      assignmentCount: 1,
+      lastServedDate: "2026-11-01",
+    });
+  });
+
+  it("returns no candidates when current hard eligibility checks reject everyone", () => {
+    const positions = [position("camera")];
+    const members = [member("only", ["camera"])];
+    const occurrence = { occurrenceId: "vacancy", startsAt: "2026-12-13T15:00:00.000Z" };
+    const columns = buildScheduleColumns({
+      occurrences: [occurrence],
+      requirementsByOccurrence: new Map([["vacancy", [{ positionId: "camera", count: 1 }]]]),
+      positions,
+      teamPositionIds: ["camera"],
+    });
+    expect(buildReplacementCandidateRecommendations({
+      occurrence,
+      column: columns[0],
+      columns,
+      requirements: [{ positionId: "camera", count: 1 }],
+      assignments: {},
+      occurrences: [occurrence],
+      members,
+      positions,
+      qualificationLevels: [],
+      duplicateFirstNames,
+      originalMemberId: "decliner",
+      getAssignmentIssue: () => "Unavailable this week of the month",
+      getServiceAvailabilityWarning: noWarning,
+      getAvailabilityAnswer: () => undefined,
+      getCrossTeamConflictWarning: noWarning,
+      getLastServedDate: () => undefined,
+    })).toEqual([]);
   });
 });

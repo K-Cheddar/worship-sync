@@ -36,6 +36,7 @@ type ScheduleMessagesPanelProps = {
   onLoadOlder: () => void;
   replacementVacancies?: ScheduleReplacementVacancy[];
   onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string) => Promise<void>;
+  replacementPrefill?: { occurrenceId: string; cellKey: string; memberId: string };
 };
 
 const deliveryStatusLabel = (intent: NotificationIntent) => {
@@ -92,6 +93,7 @@ const ScheduleMessagesPanel = ({
   onLoadOlder,
   replacementVacancies = [],
   onPrepareReplacement,
+  replacementPrefill,
 }: ScheduleMessagesPanelProps) => (
   <Drawer
     isOpen={open}
@@ -138,7 +140,7 @@ const ScheduleMessagesPanel = ({
       </div>
     </div>
 
-    {onPrepareReplacement ? <ScheduleReplacementInvitationForm vacancies={replacementVacancies} members={members} duplicateFirstNames={duplicateFirstNames} onPrepare={onPrepareReplacement} /> : null}
+    {onPrepareReplacement ? <ScheduleReplacementInvitationForm vacancies={replacementVacancies} members={members} duplicateFirstNames={duplicateFirstNames} onPrepare={onPrepareReplacement} prefill={replacementPrefill} /> : null}
     {loading && intents.length === 0 ? (
       <p className="text-sm text-gray-400" role="status">Loading schedule messages…</p>
     ) : intents.length === 0 ? (

@@ -58,13 +58,14 @@ export const createVolunteerMutations = ({
       const currentTargets = targets || Object.entries(schedule.assignments || {})
         .flatMap(([occurrenceId, row]) => Object.keys(row || {})
           .map((cellKey) => ({ occurrenceId, cellKey })));
-      const { responses, applied } = applyAssignmentResponses(schedule, {
+      const { responses, applied, changed, changedTargets } = applyAssignmentResponses(schedule, {
         memberId, targets: currentTargets, response,
         respondedAt: nowIso(), readHolder: readAssignmentCellHolderId,
       });
       if (!applied) {
         throw httpError(409, "This assignment changed. Your team lead will be in touch.");
       }
+      if (!changed) return { schedule: { scheduleId, ...schedule }, applied, changed, changedTargets };
       const patch = {
         responses, updatedAt: nextUpdatedAt(schedule.updatedAt),
         ...(actorUid || actorId ? { updatedByUid: actorUid || actorId } : {}),
@@ -72,7 +73,7 @@ export const createVolunteerMutations = ({
       // Replace the field, not a recursive merge of response rows.
       if (transaction) transaction.update(scheduleRef, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
-      return { schedule: { scheduleId, ...schedule, ...patch }, applied };
+      return { schedule: { scheduleId, ...schedule, ...patch }, applied, changed, changedTargets };
     };
     return db
       ? db.runTransaction(mutate)

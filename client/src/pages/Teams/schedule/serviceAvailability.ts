@@ -21,13 +21,24 @@ export const hasUnavailableAvailabilityAnswer = (
   member: AvailabilityMember | undefined,
   occurrence: SchedulingOccurrence | undefined,
   serviceTimeZone: string,
-) => {
-  if (!member || !occurrence) return false;
-  if (member.serviceAvailability?.[occurrence.occurrenceId] === "unavailable") return true;
-  if (!occurrence.groupId) return false;
+) => getServiceAvailabilityAnswer(member, occurrence, serviceTimeZone) === "unavailable";
+
+export const getServiceAvailabilityAnswer = (
+  member: AvailabilityMember | undefined,
+  occurrence: SchedulingOccurrence | undefined,
+  serviceTimeZone: string,
+): "available" | "unavailable" | undefined => {
+  if (!member || !occurrence) return undefined;
+  const direct = member.serviceAvailability?.[occurrence.occurrenceId];
+  if (direct === "available" || direct === "unavailable") return direct;
+  if (!occurrence.groupId) return undefined;
   const identity = resolveOccurrenceIdentity(occurrence, serviceTimeZone);
-  if (!identity?.groupId) return false;
-  return identity.serviceIds.some((serviceId) =>
-    member.serviceAvailability?.[`${serviceId}@${identity.serviceDate}`] === "unavailable",
-  );
+  if (!identity?.groupId) return undefined;
+  const answers = identity.serviceIds
+    .map((serviceId) => member.serviceAvailability?.[`${serviceId}@${identity.serviceDate}`])
+    .filter((answer): answer is "available" | "unavailable" =>
+      answer === "available" || answer === "unavailable",
+    );
+  if (answers.includes("unavailable")) return "unavailable";
+  return answers.includes("available") ? "available" : undefined;
 };

@@ -187,6 +187,29 @@
       ]
     },
     {
+      "collectionGroup": "notificationIntents",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "churchId", "order": "ASCENDING" },
+        { "fieldPath": "sourceId", "order": "ASCENDING" },
+        { "fieldPath": "sourceType", "order": "ASCENDING" },
+        { "fieldPath": "intentType", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "notificationIntents",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "churchId", "order": "ASCENDING" },
+        { "fieldPath": "sourceId", "order": "ASCENDING" },
+        { "fieldPath": "sourceType", "order": "ASCENDING" },
+        { "fieldPath": "intentType", "order": "ASCENDING" },
+        { "fieldPath": "occurrenceId", "order": "ASCENDING" },
+        { "fieldPath": "cellKey", "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "teamSchedules",
       "queryScope": "COLLECTION",
       "fields": [

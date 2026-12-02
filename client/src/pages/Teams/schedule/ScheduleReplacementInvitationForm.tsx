@@ -12,11 +12,12 @@ export type ScheduleReplacementVacancy = {
   memberIds: string[];
 };
 
-const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstNames, onPrepare }: {
+const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstNames, onPrepare, prefill }: {
   vacancies: ScheduleReplacementVacancy[];
   members: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   onPrepare: (vacancy: ScheduleReplacementVacancy, memberId: string) => Promise<void>;
+  prefill?: { occurrenceId: string; cellKey: string; memberId: string };
 }) => {
   const [vacancyKey, setVacancyKey] = useState("");
   const [memberId, setMemberId] = useState("");
@@ -25,6 +26,12 @@ const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstN
   const active = useRef(true);
   const preparing = useRef(false);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  useEffect(() => {
+    if (!prefill) return;
+    setVacancyKey(JSON.stringify([prefill.occurrenceId, prefill.cellKey]));
+    setMemberId(prefill.memberId);
+    setError("");
+  }, [prefill]);
   const keyFor = (item: ScheduleReplacementVacancy) => JSON.stringify([item.occurrenceId, item.cellKey]);
   const vacancy = vacancies.find((item) => keyFor(item) === vacancyKey);
   const candidates = members.filter((member) => vacancy?.memberIds.includes(member.memberId));
@@ -39,7 +46,7 @@ const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstN
   };
   if (vacancies.length === 0) return null;
   return (
-    <details className="mb-4 border-b border-gray-700 pb-4">
+    <details open={Boolean(prefill)} className="mb-4 border-b border-gray-700 pb-4">
       <summary className="cursor-pointer text-sm text-gray-100">Invite a replacement by text message</summary>
       <div className="mt-3 space-y-3">
         <p className="text-xs text-gray-400">Review one invitation before sending. Assign the volunteer separately after they reply.</p>

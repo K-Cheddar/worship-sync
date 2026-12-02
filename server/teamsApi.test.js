@@ -14985,6 +14985,297 @@ test("declining an assignment records a vacancy without messaging the volunteer 
   );
 });
 
+test("identical declines do not rewrite response history or queue duplicate leader digests", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  const context = await createAdminContext("decline_idempotent");
+  const { memberId, scheduleId, occurrenceId, cellKey } = await seedPublishedAssignedSchedule(context, "decline_idempotent");
+  const url = authHandlers.buildAssignmentResponseUrl({ churchId: context.churchId, scheduleId, memberId });
+  const token = decodeURIComponent(url.split("/schedule-response/")[1]);
+  const queued = [];
+  setScheduleAssignmentResponseDigestForServerTests(async (changedScheduleId) => queued.push(changedScheduleId));
+  try {
+    const respond = (response) => callHandler(authHandlers.respondToAssignmentByToken, {
+      context: { churchId: context.churchId, headers: {}, session: {} },
+      body: { token, response },
+    });
+    assert.equal((await respond("declined")).statusCode, 200);
+    const first = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+    const originalResponse = first.responses[occurrenceId][cellKey];
+    const updatedAt = first.updatedAt;
+    assert.equal((await respond("declined")).statusCode, 200);
+    const repeated = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+    assert.deepEqual(repeated.responses[occurrenceId][cellKey], originalResponse);
+    assert.equal(repeated.updatedAt, updatedAt);
+    assert.deepEqual(queued, [scheduleId]);
+
+    await setDoc(COLLECTIONS.notificationIntents, "active_replacement_for_acceptance", {
+      intentId: "active_replacement_for_acceptance",
+      churchId: context.churchId,
+      intentType: "replacement_request",
+      sourceType: "team_schedule",
+      sourceId: scheduleId,
+      occurrenceId,
+      cellKey,
+      memberId: "replacement-candidate",
+      status: "sent",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    assert.equal((await respond("accepted")).statusCode, 200);
+    const accepted = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+    assert.equal(accepted.responses[occurrenceId][cellKey].response, "accepted");
+    const invitation = await getDoc(COLLECTIONS.notificationIntents, "active_replacement_for_acceptance");
+    assert.ok(invitation.replacementResolvedAt);
+    assert.deepEqual(queued, [scheduleId, scheduleId]);
+  } finally {
+    setScheduleAssignmentResponseDigestForServerTests(null);
+  }
+});
+
+test("Phase 6A replacement preparation rechecks vacancy, eligibility, conflicts, and keeps review advisory", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+    t.skip("Requires the Firestore emulator for replacement vacancy claims and bounded conflict reads.");
+    return;
+  }
+  const { initializeApp, deleteApp } = await import("firebase-admin/app");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  const projectId = `demo-phase6a-replacement-${Date.now().toString(36)}`;
+  const app = initializeApp({ projectId }, projectId);
+  const db = getFirestore(app);
+  setServerFirestoreForTests(db);
+  t.after(async () => {
+    setAuthReadObserverForServerTests(null);
+    setServerFirestoreForTests(null);
+    for (const collection of await db.listCollections()) await db.recursiveDelete(collection);
+    await db.terminate();
+    await deleteApp(app);
+  });
+
+  const context = await createAdminContext("phase6a_replacement");
+  const assigned = await seedPublishedAssignedSchedule(context, "phase6a_replacement", { link: false });
+  const serviceId = "svc-phase6a_replacement";
+  seedChurchServiceTimesForServerTests({
+    churchId: context.churchId,
+    services: [{
+      id: serviceId,
+      name: "Sunday Gathering",
+      reccurence: "one_time",
+      dateTimeISO: `${assigned.serviceDate}T14:00:00.000Z`,
+    }],
+  });
+  const schedule = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    responses: {
+      ...schedule.responses,
+      [assigned.occurrenceId]: {
+        ...schedule.responses?.[assigned.occurrenceId],
+        [assigned.cellKey]: {
+          memberId: assigned.memberId,
+          response: "declined",
+          respondedAt: new Date().toISOString(),
+        },
+      },
+    },
+  }, { merge: true });
+
+  const addCandidate = async (suffix, positionIds = [assigned.media.positionIds.Camera]) => {
+    const response = await callHandler(authHandlers.createTeamRosterMember, {
+      context,
+      body: { firstName: suffix, lastName: "Replacement", positionIds, blockoutDates: [] },
+    });
+    assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
+    return response.payload.member.memberId;
+  };
+  const qualifiedId = await addCandidate("Qualified");
+  const unqualifiedId = await addCandidate("Unqualified", []);
+  const unavailableId = await addCandidate("Unavailable");
+  const blockoutId = await addCandidate("Blockout");
+  const recurringId = await addCandidate("Recurring");
+  const church = await getDoc(COLLECTIONS.churches, context.churchId);
+  await setDoc(COLLECTIONS.churches, context.churchId, { serviceTimeZone: "Not/A_Time_Zone" }, { merge: true });
+  const timezoneMissing = await callHandler(authHandlers.prepareReplacementInvitation, {
+    context,
+    body: {
+      scheduleId: assigned.scheduleId,
+      occurrenceId: assigned.occurrenceId,
+      cellKey: assigned.cellKey,
+      memberId: qualifiedId,
+      teamId: assigned.media.teamId,
+    },
+  });
+  assert.equal(timezoneMissing.statusCode, 409);
+  assert.match(timezoneMissing.payload.errorMessage, /valid church time zone/i);
+  await setDoc(COLLECTIONS.churches, context.churchId, { serviceTimeZone: church.serviceTimeZone }, { merge: true });
+  const prepare = (memberId) => callHandler(authHandlers.prepareReplacementInvitation, {
+    context,
+    body: {
+      scheduleId: assigned.scheduleId,
+      occurrenceId: assigned.occurrenceId,
+      cellKey: assigned.cellKey,
+      memberId,
+      teamId: assigned.media.teamId,
+    },
+  });
+
+  const unqualified = await prepare(unqualifiedId);
+  assert.ok([400, 409].includes(unqualified.statusCode), JSON.stringify(unqualified.payload));
+  await setDoc(COLLECTIONS.teamRosterMembers, unavailableId, {
+    serviceAvailability: { [assigned.occurrenceId]: "unavailable" },
+  }, { merge: true });
+  const unavailable = await prepare(unavailableId);
+  assert.equal(unavailable.statusCode, 409, JSON.stringify(unavailable.payload));
+  assert.match(unavailable.payload.errorMessage, /marked the service unavailable/i);
+  await setDoc(COLLECTIONS.teamRosterMembers, unavailableId, { serviceAvailability: {} }, { merge: true });
+
+  await setDoc(COLLECTIONS.teamRosterMembers, blockoutId, {
+    blockoutDates: [{ startDate: assigned.serviceDate, endDate: assigned.serviceDate }],
+  }, { merge: true });
+  const blockout = await prepare(blockoutId);
+  assert.equal(blockout.statusCode, 400);
+  assert.match(blockout.payload.errorMessage, /unavailable for this service/i);
+  await setDoc(COLLECTIONS.teamRosterMembers, blockoutId, { blockoutDates: [] }, { merge: true });
+
+  const week = Math.floor((Number(assigned.serviceDate.slice(-2)) - 1) / 7) + 1;
+  const otherWeek = week === 5 ? 1 : week + 1;
+  await setDoc(COLLECTIONS.teamRosterMembers, recurringId, {
+    recurringAvailability: { weeksOfMonth: [otherWeek], includeLastWeekOfMonth: false },
+  }, { merge: true });
+  const recurring = await prepare(recurringId);
+  assert.equal(recurring.statusCode, 400);
+  assert.match(recurring.payload.errorMessage, /unavailable during this week of the month/i);
+  await setDoc(COLLECTIONS.teamRosterMembers, recurringId, { recurringAvailability: {} }, { merge: true });
+
+  const phoneNumber = "+19545551377";
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, {
+    churchId: context.churchId,
+    provider: "twilio",
+    providerAccountId: "AC_test",
+    messagingServiceId: "MG_test",
+    registrationStatus: "approved",
+    enabled: true,
+  });
+  await setDoc(COLLECTIONS.teamRosterMembers, qualifiedId, { phoneNumber }, { merge: true });
+  await seedSmsConsentForServerTests({ churchId: context.churchId, phoneNumber, status: "opted_in" });
+  const provider = createFakeSmsProvider({ response: { providerMessageId: "SM_phase6a", status: "accepted" } });
+  setSmsProviderForServerTests(provider);
+  t.after(() => setSmsProviderForServerTests(null));
+
+  const reads = [];
+  setAuthReadObserverForServerTests((read) => reads.push(read));
+  let prepared;
+  try {
+    prepared = await prepare(qualifiedId);
+  } finally {
+    setAuthReadObserverForServerTests(null);
+  }
+  assert.equal(prepared.statusCode, 200, JSON.stringify(prepared.payload));
+  assert.equal(provider.calls.length, 0, "preparation remains an explicit review step and never dispatches SMS");
+  const readCounts = reads.reduce((counts, { type, collectionName }) => {
+    const key = `${type}:${collectionName}`;
+    counts[key] = (counts[key] || 0) + 1;
+    return counts;
+  }, {});
+  const overlapSnapshot = await db.collection(COLLECTIONS.teamSchedules)
+    .where("churchId", "==", context.churchId)
+    .where("endDate", ">=", assigned.serviceDate)
+    .where("startDate", "<=", assigned.serviceDate)
+    .orderBy("endDate")
+    .orderBy("startDate")
+    .limit(501)
+    .get();
+  assert.equal(overlapSnapshot.size, 1);
+  t.diagnostic(`Phase 6A successful preparation: ${reads.length} observed get/query operations (${reads.filter((read) => read.type === "getDoc").length} point gets); active-invitation query returned 0 rows; bounded overlap query returned ${overlapSnapshot.size} schedule; 2 transactions each read 1 document (vacancy claim and intent identity). Operation breakdown: ${JSON.stringify(readCounts)}.`);
+
+  const afterPreparation = await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId);
+  assert.equal(afterPreparation.assignments[assigned.occurrenceId][assigned.cellKey].primaryMemberId, assigned.memberId);
+  assert.equal(afterPreparation.responses[assigned.occurrenceId][assigned.cellKey].response, "declined");
+
+  const staleCandidateId = await addCandidate("Stale");
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    assignments: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { primaryMemberId: qualifiedId },
+      },
+    },
+  }, { merge: true });
+  const staleRecommendation = await callHandler(authHandlers.updateTeamScheduleAssignment, {
+    context,
+    params: { scheduleId: assigned.scheduleId },
+    body: {
+      serviceId: assigned.occurrenceId,
+      positionSlotKey: assigned.cellKey,
+      memberId: staleCandidateId,
+      serviceDate: assigned.serviceDate,
+      expectedDeclinedAssignment: {
+        occurrenceId: assigned.occurrenceId,
+        cellKey: assigned.cellKey,
+        originalMemberId: assigned.memberId,
+      },
+    },
+  });
+  assert.equal(staleRecommendation.statusCode, 409);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).assignments[assigned.occurrenceId][assigned.cellKey].primaryMemberId, qualifiedId);
+
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    assignments: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { primaryMemberId: assigned.memberId },
+      },
+    },
+    responses: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { memberId: assigned.memberId, response: "declined", respondedAt: new Date().toISOString() },
+      },
+    },
+  }, { merge: true });
+  const manualAssignment = await callHandler(authHandlers.updateTeamScheduleAssignment, {
+    context,
+    params: { scheduleId: assigned.scheduleId },
+    body: {
+      serviceId: assigned.occurrenceId,
+      positionSlotKey: assigned.cellKey,
+      memberId: qualifiedId,
+      serviceDate: assigned.serviceDate,
+      expectedDeclinedAssignment: {
+        occurrenceId: assigned.occurrenceId,
+        cellKey: assigned.cellKey,
+        originalMemberId: assigned.memberId,
+      },
+    },
+  });
+  assert.equal(manualAssignment.statusCode, 200, JSON.stringify(manualAssignment.payload));
+  const preparedInvitation = await getDoc(COLLECTIONS.notificationIntents, prepared.payload.intent.intentId);
+  assert.ok(preparedInvitation.replacementResolvedAt, "manual reassignment closes the invitation even when the schedule was never sent");
+
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    assignments: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { primaryMemberId: qualifiedId },
+      },
+    },
+  }, { merge: true });
+  const reassigned = await prepare(staleCandidateId);
+  assert.equal(reassigned.statusCode, 409);
+  assert.match(reassigned.payload.errorMessage, /vacant or declined/i);
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    assignments: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { primaryMemberId: assigned.memberId },
+      },
+    },
+    responses: {
+      [assigned.occurrenceId]: {
+        [assigned.cellKey]: { memberId: assigned.memberId, response: "accepted", respondedAt: new Date().toISOString() },
+      },
+    },
+  }, { merge: true });
+  const stale = await prepare(staleCandidateId);
+  assert.equal(stale.statusCode, 409);
+  assert.match(stale.payload.errorMessage, /vacant or declined/i);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).assignments[assigned.occurrenceId][assigned.cellKey].primaryMemberId, assigned.memberId);
+});
+
 test("Phase 3B schedule messaging uses current Team ownership through production composition", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   if (skipUnlessDurableDeliveryStorage(t)) return;

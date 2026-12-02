@@ -86,6 +86,7 @@ import {
   scheduleDigestSubject,
 } from "./server/scheduleDigestEntries.js";
 import { readAssignmentCellHolderId } from "./server/scheduleResponses.js";
+import { isValidPortableTimeZone } from "./server/dataTransfer/time.js";
 import {
   getChurchBrandingPath,
   normalizeChurchBrandingForStorage,
@@ -7105,6 +7106,8 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
       readHolder: readAssignmentCellHolderId,
     },
   );
+  const church = await getChurchById(schedule.churchId);
+  const serviceTimeZone = church?.serviceTimeZone;
   const entries = buildScheduleDigestEntries({
     schedule: { ...schedule, responses: Object.fromEntries(
       Object.entries(schedule.responses || {}).map(([id, row]) => [id,
@@ -7115,6 +7118,7 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
     blockoutConflicts,
     nameById,
     positionNameById,
+    serviceTimeZone,
   });
 
   if (entries.length === 0) {
@@ -7123,11 +7127,17 @@ const sendScheduleResponseDigestInner = async (scheduleId) => {
     return deliverResponseDigest(scheduleId, batch);
   }
 
-  const church = await getChurchById(schedule.churchId);
+  if (!isValidPortableTimeZone(serviceTimeZone)) {
+    logAuthEvent("warn", "schedule.responses.digest.invalid_timezone", {
+      scheduleId,
+    });
+    return;
+  }
+
   const { html, text } = await renderScheduleResponsesDigestEmail({
     churchName: church?.name || "",
     scheduleName: schedule.name || "",
-    reviewUrl: `${APP_BASE_URL}/#/teams`,
+    reviewUrl: `${APP_BASE_URL}/#/teams-and-services/schedules?scheduleId=${encodeURIComponent(scheduleId)}&teamId=${encodeURIComponent(schedule.teamId || "")}`,
     responses: entries,
   });
   const subject = scheduleDigestSubject(entries, schedule.name);

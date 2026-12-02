@@ -152,7 +152,13 @@ export const applyAssignmentResponses = (
       readHolder(schedule?.assignments?.[occurrenceId]?.[cellKey]) === memberId,
   );
   let responses = schedule?.responses;
+  const changedTargets = [];
   applicable.forEach(({ occurrenceId, cellKey }) => {
+    const current = readAssignmentResponse(
+      responses?.[occurrenceId]?.[cellKey],
+      memberId,
+    );
+    if (current.response === normalizeAssignmentResponse(response)) return;
     responses = withAssignmentResponse(responses, {
       occurrenceId,
       cellKey,
@@ -160,10 +166,13 @@ export const applyAssignmentResponses = (
       response,
       respondedAt,
     });
+    changedTargets.push({ occurrenceId, cellKey });
   });
   return {
     responses: responses || normalizeScheduleResponses(schedule?.responses),
     applied: applicable.length,
+    changed: changedTargets.length > 0,
+    changedTargets,
   };
 };
 

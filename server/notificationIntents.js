@@ -850,14 +850,22 @@ export const createNotificationIntentHandlers = ({
       const churchId = normalize(req.params.churchId);
       const formId = normalize(req.query?.formId);
       const scheduleId = normalize(req.query?.scheduleId);
+      const intentType = normalize(req.query?.intentType);
       if (formId && scheduleId) throw httpError(400, "Choose an intake form or schedule history view.");
+      if (intentType && (intentType !== "replacement_request" || !scheduleId)) {
+        throw httpError(400, "Only schedule replacement invitation history can be filtered by type.");
+      }
       const formAccess = formId ? await authorizeForm(req, churchId, formId) : null;
       let scheduleAccess = scheduleId ? await authorizeScheduleSource(req, churchId, scheduleId) : null;
       if (!formId && !scheduleId) await requireTeamsEdit(req, churchId);
       const filters = formId
         ? [{ field: "formId", value: formId }, { field: "channel", value: "sms" }]
         : scheduleId
-          ? [{ field: "sourceId", value: scheduleId }, { field: "sourceType", value: "team_schedule" }]
+          ? [
+              { field: "sourceId", value: scheduleId },
+              { field: "sourceType", value: "team_schedule" },
+              ...(intentType ? [{ field: "intentType", value: intentType }] : []),
+            ]
           : [{ field: "channel", value: "sms" }];
       const limit = Math.max(1, Math.min(100, Number.parseInt(req.query?.limit, 10) || 50));
       const cursor = normalize(req.query?.cursor);
@@ -1663,7 +1671,7 @@ export const createNotificationIntentHandlers = ({
       const admin = access.admin;
       const context = await validateReplacementCandidate({ churchId, scheduleId, occurrenceId, cellKey, memberId });
       const schedule = context.schedule;
-      const church = await getDoc(COLLECTIONS.churches, churchId);
+      const church = context.church;
       if (!schedule || !church) throw httpError(404, "Schedule not found.");
       const key = `replacement_request|${scheduleId}|${occurrenceId}|${cellKey}|${memberId}`;
       const intentId = intentIdFor(hashValue, churchId, key);
@@ -1676,7 +1684,10 @@ export const createNotificationIntentHandlers = ({
       const otherVacancyIntent = (await listChurchDocs(COLLECTIONS.notificationIntents, churchId, [
         { field: "sourceId", value: scheduleId },
         { field: "sourceType", value: "team_schedule" },
-      ], 250)).find((item) => item.intentType === "replacement_request" && !item.replacementResolvedAt && item.occurrenceId === occurrenceId && item.cellKey === cellKey && ["preview", "ready", "sending", "sent", "unknown"].includes(item.status));
+        { field: "intentType", value: "replacement_request" },
+        { field: "occurrenceId", value: occurrenceId },
+        { field: "cellKey", value: cellKey },
+      ], 250)).find((item) => !item.replacementResolvedAt);
       if (otherVacancyIntent) throw httpError(409, "A replacement invitation is already active for this vacancy. Resolve it in the schedule before inviting another volunteer.");
       const vacancyClaimId = hashValue(`${churchId}|replacement-vacancy|${scheduleId}|${occurrenceId}|${cellKey}`);
       let acquiredVacancyClaim = false;

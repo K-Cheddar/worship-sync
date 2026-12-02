@@ -1780,6 +1780,40 @@ test("schedule message history includes published email status without exposing 
   });
 });
 
+test("schedule history can narrowly page replacement invitations for Needs Attention", async () => {
+  const h = createHarness();
+  h.storeFor("notificationIntents").set("replacement-history", {
+    intentId: "replacement-history", churchId: h.churchId,
+    intentType: "replacement_request", channel: "sms", status: "unknown",
+    sourceType: "team_schedule", sourceId: h.schedule.scheduleId,
+    memberId: "candidate", originalMemberId: h.member.memberId,
+    occurrenceId: "occ_1", cellKey: "position::0", createdAt: "2026-11-30T16:00:00.000Z",
+  });
+  h.storeFor("notificationIntents").set("other-message", {
+    intentId: "other-message", churchId: h.churchId,
+    intentType: "assignment_notification", channel: "sms", status: "sent",
+    sourceType: "team_schedule", sourceId: h.schedule.scheduleId,
+    memberId: h.member.memberId, occurrenceId: "occ_1", cellKey: "position::0",
+    createdAt: "2026-11-30T17:00:00.000Z",
+  });
+  const response = h.makeResponse();
+  await h.handler.listIntents({
+    params: { churchId: h.churchId },
+    query: { scheduleId: h.schedule.scheduleId, intentType: "replacement_request", limit: "100" },
+  }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.payload.intents.map((intent) => intent.intentId), ["replacement-history"]);
+  assert.equal(response.payload.intents[0].status, "unknown");
+
+  const invalid = h.makeResponse();
+  await h.handler.listIntents({
+    params: { churchId: h.churchId },
+    query: { intentType: "assignment_notification" },
+  }, invalid);
+  assert.equal(invalid.statusCode, 400);
+});
+
 test("notification intent creation retains the original declining assignment holder", () => {
   const intent = createNotificationIntent({
     churchId: "church_a", intentType: "replacement_request", sourceType: "team_schedule",

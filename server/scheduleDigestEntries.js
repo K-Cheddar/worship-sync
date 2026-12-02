@@ -1,3 +1,5 @@
+import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
+
 /**
  * What the owner digest actually says.
  *
@@ -15,16 +17,23 @@
  * to an owner, "declined" and "marked time off" are the same job.
  */
 
-const formatOccurrenceWhen = (startsAt) => {
+const formatOccurrenceWhen = (startsAt, timeZone = "UTC") => {
   const parsed = startsAt ? new Date(startsAt) : null;
   if (!parsed || Number.isNaN(parsed.getTime())) return "Date to be confirmed";
-  return parsed.toLocaleString("en-US", {
+  const options = {
+    timeZone,
     weekday: "short",
     month: "short",
     day: "numeric",
-  });
+    hour: "numeric",
+    minute: "2-digit",
+  };
+  try {
+    return parsed.toLocaleString("en-US", options);
+  } catch {
+    return parsed.toLocaleString("en-US", { ...options, timeZone: "UTC" });
+  }
 };
-
 /**
  * Build the digest lines, oldest first.
  *
@@ -35,6 +44,7 @@ const formatOccurrenceWhen = (startsAt) => {
  *        Already verified against live state by the caller.
  * @param {Map<string, string>} params.nameById Roster members *and* schedule guests.
  * @param {Map<string, string>} params.positionNameById
+ * @param {string} params.serviceTimeZone
  * @returns {Array<{ at: string, name: string, serviceName: string, when: string, positionName: string, kind: "accepted" | "declined" | "blockout" }>}
  */
 export const buildScheduleDigestEntries = ({
@@ -43,6 +53,7 @@ export const buildScheduleDigestEntries = ({
   blockoutConflicts = [],
   nameById = new Map(),
   positionNameById = new Map(),
+  serviceTimeZone = "UTC",
 }) => {
   const occurrenceById = new Map(
     (schedule?.occurrences || [])
@@ -58,7 +69,7 @@ export const buildScheduleDigestEntries = ({
       // vague one, because the owner cannot tell which slot to look at.
       name: nameById.get(memberId) || "Someone",
       serviceName: occurrence?.name || "Service",
-      when: formatOccurrenceWhen(occurrence?.startsAt || ""),
+      when: formatOccurrenceWhen(occurrence?.startsAt || "", serviceTimeZone),
       // Cell keys are `positionId::slot`.
       positionName: positionNameById.get(String(cellKey).split("::")[0]) || "",
       kind,
@@ -67,17 +78,22 @@ export const buildScheduleDigestEntries = ({
 
   const entries = [];
   Object.entries(schedule?.responses || {}).forEach(([occurrenceId, row]) => {
+    if (!occurrenceById.has(occurrenceId)) return;
     Object.entries(row || {}).forEach(([cellKey, record]) => {
       // No timestamp means it predates response tracking; sending it now would
       // report an old answer as news.
-      if (!record?.respondedAt || record.respondedAt < since) return;
+      const holderId = readAssignmentCellHolderId(
+        schedule?.assignments?.[occurrenceId]?.[cellKey],
+      );
+      const response = readAssignmentResponse(record, holderId);
+      if (!holderId || response.response === "pending" || !response.respondedAt || response.respondedAt < since) return;
       entries.push(
         describe({
           occurrenceId,
           cellKey,
-          memberId: record.memberId,
-          kind: record.response === "accepted" ? "accepted" : "declined",
-          at: record.respondedAt,
+          memberId: holderId,
+          kind: response.response === "accepted" ? "accepted" : "declined",
+          at: response.respondedAt,
         }),
       );
     });

@@ -1493,6 +1493,7 @@ export const getNotificationIntents = async (
   filter: {
     formId?: string;
     scheduleId?: string;
+    intentType?: "replacement_request";
     limit?: number;
     cursor?: string;
   } = {},
@@ -1500,6 +1501,7 @@ export const getNotificationIntents = async (
   const query = new URLSearchParams();
   if (filter.formId) query.set("formId", filter.formId);
   if (filter.scheduleId) query.set("scheduleId", filter.scheduleId);
+  if (filter.intentType) query.set("intentType", filter.intentType);
   if (filter.limit) query.set("limit", String(filter.limit));
   if (filter.cursor) query.set("cursor", filter.cursor);
   return apiFetch<{
@@ -2938,6 +2940,12 @@ export const updateTeamScheduleAssignment = async (
     allowRecurringAvailability?: boolean;
     /** A server-issued fingerprint for the exact occurrence conflicts reviewed by the operator. */
     confirmedOccurrenceConflictFingerprint?: string;
+    /** Restricts a recommendation-based replacement to the same declined primary holder. */
+    expectedDeclinedAssignment?: {
+      occurrenceId: string;
+      cellKey: string;
+      originalMemberId: string;
+    };
   },
 ) =>
   apiFetch<{ success: boolean; schedule: TeamSchedule }>(

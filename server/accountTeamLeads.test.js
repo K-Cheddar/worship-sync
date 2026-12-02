@@ -51,6 +51,7 @@ const account = async (churchId, name, role = "member", permissions = {}) => {
 };
 const teams = async () => {
   const churchId = `account_leads_${++counter}`;
+  await setDoc(C.churches, churchId, { churchId, serviceTimeZone: "America/New_York" });
   for (const [suffix, extra] of [["media", {}], ["praise", {}],
     ["archived", { archivedAt: new Date().toISOString() }], ["foreign", { churchId: "other" }]]) {
     const teamId = `${churchId}_${suffix}`;
@@ -493,7 +494,10 @@ test("both digests use active account scopes, deduplicate teams, and honor perso
   sent.length = 0;
   const scheduleId = `${churchId}_schedule`;
   await setDoc(C.teamSchedules, scheduleId, { churchId, teamId: media, scheduleId,
-    pendingResponseDigestSince: since, responses: { occurrence: { cell: {
+    pendingResponseDigestSince: since,
+    occurrences: [{ occurrenceId: "occurrence", name: "Sunday", startsAt: "2026-12-06T14:00:00.000Z" }],
+    assignments: { occurrence: { cell: "unlinked" } },
+    responses: { occurrence: { cell: {
       memberId: "unlinked", response: "accepted", respondedAt: since,
     } } } });
   await auth.sendScheduleResponseDigest(scheduleId);

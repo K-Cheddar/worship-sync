@@ -170,7 +170,7 @@ export const createVolunteerOperations = ({
         throw memberNotAvailable();
       }
 
-      const { responses, applied } = applyAssignmentResponses(schedule, {
+      const { responses, applied, changed, changedTargets } = applyAssignmentResponses(schedule, {
         memberId,
         targets,
         response,
@@ -180,6 +180,7 @@ export const createVolunteerOperations = ({
       if (!applied) {
         throw error(409, "This assignment changed. Your team lead will be in touch.");
       }
+      if (!changed) return { schedule: { scheduleId, ...schedule }, applied, changed, changedTargets };
 
       const patch = {
         responses,
@@ -188,7 +189,7 @@ export const createVolunteerOperations = ({
       };
       if (transaction) transaction.update(scheduleRef, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
-      return { schedule: { scheduleId, ...schedule, ...patch }, applied };
+      return { schedule: { scheduleId, ...schedule, ...patch }, applied, changed, changedTargets };
     };
 
     return db

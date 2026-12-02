@@ -1105,13 +1105,32 @@ export const createTeamsAuthHandlers = ({
 
     // Same writer as the emailed path, so the two can never disagree about
     // who may answer or how a concurrent answer is handled.
-    const { schedule } = await writeAssignmentResponses({
+    const { schedule, changed, changedTargets } = await writeAssignmentResponses({
       ...identity,
       scheduleId,
       targets: [{ occurrenceId, cellKey }],
       response,
     });
-    await notifyAssignmentResponse(schedule);
+    if (changed && response === "accepted") {
+      for (const target of changedTargets) {
+        try {
+          await closeResolvedReplacementInvitations({
+            churchId: schedule.churchId,
+            scheduleId: schedule.scheduleId,
+            ...target,
+          });
+        } catch (error) {
+          logAuthEvent("warn", "schedule.replacement.close-after-accept-error", {
+            churchId: schedule.churchId,
+            scheduleId: schedule.scheduleId,
+            occurrenceId: target.occurrenceId,
+            cellKey: target.cellKey,
+            errorMessage: error?.message || "close failed",
+          });
+        }
+      }
+    }
+    if (changed) await notifyAssignmentResponse(schedule);
     return { success: true, response };
   };
 
@@ -11994,8 +12013,33 @@ export const createTeamsAuthHandlers = ({
     allowBlockout,
     allowRecurringAvailability,
     allowCrossTeamConflict,
+    expectedDeclinedAssignment,
     adminUserId,
   }) => {
+    const assertExpectedDeclinedAssignment = (schedule) => {
+      if (!expectedDeclinedAssignment) return;
+      const occurrence = (schedule.occurrences || []).find(
+        (item) => item?.occurrenceId === expectedDeclinedAssignment.occurrenceId,
+      );
+      const startsAt = Date.parse(occurrence?.startsAt || "");
+      const holderId = readAssignmentCellHolderId(
+        schedule.assignments?.[expectedDeclinedAssignment.occurrenceId]?.[expectedDeclinedAssignment.cellKey],
+      );
+      if (
+        schedule.published === false ||
+        schedule.archivedAt ||
+        !occurrence ||
+        !Number.isFinite(startsAt) ||
+        startsAt <= Date.now() ||
+        holderId !== expectedDeclinedAssignment.originalMemberId ||
+        readAssignmentResponse(
+          schedule.responses?.[expectedDeclinedAssignment.occurrenceId]?.[expectedDeclinedAssignment.cellKey],
+          holderId,
+        ).response !== "declined"
+      ) {
+        throw httpError(409, "This declined assignment changed. Refresh the schedule before choosing a replacement.");
+      }
+    };
     const db = requireFirestore();
     if (!db) {
       return enqueueInMemoryScheduleSave(scheduleId, async () => {
@@ -12005,6 +12049,7 @@ export const createTeamsAuthHandlers = ({
           churchId,
           { label: "Schedule" },
         );
+        assertExpectedDeclinedAssignment(current);
         const { assignments, guests } = await validateScheduleAssignment({
           churchId,
           scheduleId,
@@ -12058,6 +12103,7 @@ export const createTeamsAuthHandlers = ({
       if (schedule.churchId !== churchId) {
         throw httpError(404, "Schedule not found.");
       }
+      assertExpectedDeclinedAssignment(schedule);
 
       const teamSnap = await transaction.get(
         db.collection(COLLECTIONS.teams).doc(schedule.teamId),
@@ -13536,15 +13582,15 @@ export const createTeamsAuthHandlers = ({
         { field: "churchId", value: churchId },
         { field: "sourceId", value: scheduleId },
         { field: "sourceType", value: "team_schedule" },
+        { field: "intentType", value: "replacement_request" },
+        { field: "occurrenceId", value: occurrenceId },
+        { field: "cellKey", value: cellKey },
       ],
       { limit: 250 },
     );
     const now = nowIso();
     for (const intent of intents) {
       if (
-        intent.intentType !== "replacement_request" ||
-        intent.occurrenceId !== occurrenceId ||
-        intent.cellKey !== cellKey ||
         intent.replacementResolvedAt
       )
         continue;
@@ -13592,9 +13638,17 @@ export const createTeamsAuthHandlers = ({
       );
     const positionId = String(cellKey || "").split("::")[0];
     const cell = schedule.assignments?.[occurrenceId]?.[cellKey];
-    const holderId =
-      typeof cell === "string" ? cell : cell?.primaryMemberId || "";
-    const response = schedule.responses?.[occurrenceId]?.[cellKey]?.response;
+      const holderId = readAssignmentCellHolderId(cell);
+      const response = readAssignmentResponse(
+        schedule.responses?.[occurrenceId]?.[cellKey],
+        holderId,
+      ).response;
+      if (schedule.published === false) {
+        throw httpError(409, "Replacement invitations are available only for published schedules.");
+      }
+      if (!Number.isFinite(Date.parse(occurrence.startsAt || "")) || Date.parse(occurrence.startsAt) <= Date.now()) {
+        throw httpError(409, "Replacement invitations are available only for upcoming services.");
+      }
     if (holderId && response !== "declined") {
       throw httpError(
         409,
@@ -13610,9 +13664,12 @@ export const createTeamsAuthHandlers = ({
         "The volunteer who declined cannot receive the replacement invitation.",
       );
     }
-    const churchTeam = await getDoc(COLLECTIONS.teams, schedule.teamId);
-    const position = await getDoc(COLLECTIONS.teamPositions, positionId);
-    const member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+    const [churchTeam, position, member, church] = await Promise.all([
+      getDoc(COLLECTIONS.teams, schedule.teamId),
+      getDoc(COLLECTIONS.teamPositions, positionId),
+      getDoc(COLLECTIONS.teamRosterMembers, memberId),
+      getDoc(COLLECTIONS.churches, churchId),
+    ]);
     if (
       !churchTeam ||
       churchTeam.churchId !== churchId ||
@@ -13627,7 +13684,44 @@ export const createTeamsAuthHandlers = ({
         "Replacement candidate or schedule position not found in this church.",
       );
     }
-    if (member.serviceAvailability?.[occurrenceId] === "unavailable") {
+    if (churchTeam.archivedAt || !churchTeam.memberIds?.includes(memberId)) {
+      throw httpError(409, "This volunteer is no longer an active member of the schedule team.");
+    }
+    if (position.teamId !== schedule.teamId) {
+      throw httpError(409, "This position is no longer part of the schedule team.");
+    }
+    const serviceIds = Array.isArray(occurrence.serviceIds) && occurrence.serviceIds.length
+      ? occurrence.serviceIds
+      : [occurrence.serviceId];
+    if (!serviceIds.every((serviceId) => (schedule.serviceIds || []).includes(serviceId))) {
+      throw httpError(409, "This service occurrence is no longer part of the schedule.");
+    }
+    if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
+      throw httpError(409, "Set a valid church time zone in Service setup before scheduling.");
+    }
+    const timeZone = church.serviceTimeZone;
+    const servicesById = new Map(
+      (await readChurchServiceTimes(churchId))
+        .filter((service) => !service?.archivedAt)
+        .map((service) => [normalizeShortText(service?.serviceId || service?.id, { max: 160 }), service]),
+    );
+    if (!serviceIds.every((serviceId) => servicesById.has(serviceId))) {
+      throw httpError(409, "This service is no longer active. Refresh the schedule before preparing an invitation.");
+    }
+    const localParts = getOccurrenceCalendarParts(occurrence.startsAt, timeZone);
+    assertOccurrenceServiceGroup({
+      serviceId: occurrence.serviceId,
+      serviceIds,
+      groupId: normalizeShortText(occurrence.groupId, { max: 160 }) || undefined,
+      logicalOccurrenceId: normalizeShortText(occurrence.logicalOccurrenceId, { max: 260 }) || undefined,
+      occurrenceId,
+      startsAt: occurrence.startsAt,
+      serviceDate: occurrence.serviceDate,
+      localParts,
+      timeZone,
+      servicesById,
+    });
+    if (hasUnavailableAvailabilityAnswer(member, occurrence, timeZone)) {
       throw httpError(
         409,
         "This volunteer marked the service unavailable on intake.",
@@ -13663,11 +13757,12 @@ export const createTeamsAuthHandlers = ({
       allowRecurringAvailability: false,
       allowOccurrenceConflict: false,
     });
-    const schedules = await listTeamCollectionForChurch(
-      COLLECTIONS.teamSchedules,
-      "scheduleId",
+    const schedules = await listScheduleConflictCandidates({
       churchId,
-    );
+      schedule,
+      occurrenceId,
+      boundedForPreparation: true,
+    });
     assertNoCrossTeamScheduleAssignmentConflicts({
       schedule: vacancySchedule,
       assignments: validated.assignments,
@@ -13684,6 +13779,7 @@ export const createTeamsAuthHandlers = ({
       team: churchTeam,
       position,
       holderId,
+      church,
     };
   };
 
@@ -20246,7 +20342,7 @@ export const createTeamsAuthHandlers = ({
         const rosterMember = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
         if (rosterMember?.archivedAt) throw httpError(404, "That schedule is no longer available.");
 
-        const { schedule, applied } = await writeAssignmentResponses({
+        const { schedule, applied, changed, changedTargets } = await writeAssignmentResponses({
           churchId,
           scheduleId,
           memberId,
@@ -20256,7 +20352,7 @@ export const createTeamsAuthHandlers = ({
         // A response updates the schedule response record only. Declines expose
         // a vacancy to the scheduler; they never address a replacement message
         // to the volunteer who declined, and accepts do not send confirmations.
-        if (response === "accepted") {
+        if (changed && response === "accepted") {
           try {
             await saveNotificationEventIntents({
               churchId,
@@ -20274,8 +20370,25 @@ export const createTeamsAuthHandlers = ({
               error,
             );
           }
+          for (const target of changedTargets) {
+            try {
+              await closeResolvedReplacementInvitations({
+                churchId,
+                scheduleId,
+                ...target,
+              });
+            } catch (error) {
+              logAuthEvent("warn", "schedule.replacement.close-after-accept-error", {
+                churchId,
+                scheduleId,
+                occurrenceId: target.occurrenceId,
+                cellKey: target.cellKey,
+                errorMessage: error?.message || "close failed",
+              });
+            }
+          }
         }
-        await notifyAssignmentResponse(schedule);
+        if (changed) await notifyAssignmentResponse(schedule);
 
         return res.json({
           success: true,
@@ -23077,6 +23190,7 @@ export const createTeamsAuthHandlers = ({
         const schedule = await syncScheduleResponsesToAssignments(saved);
         const removedEntries = [];
         const addedEntries = [];
+        const changedCells = [];
         for (const occurrenceId of new Set([
           ...Object.keys(existing.assignments || {}),
           ...Object.keys(schedule.assignments || {}),
@@ -23098,6 +23212,7 @@ export const createTeamsAuthHandlers = ({
                 ? afterCell
                 : afterCell?.primaryMemberId || "";
             if (beforeId === afterId) continue;
+            changedCells.push({ occurrenceId, cellKey });
             if (beforeId)
               removedEntries.push({
                 memberId: beforeId,
@@ -23133,21 +23248,19 @@ export const createTeamsAuthHandlers = ({
             error,
           );
         }
-        if (schedule.sentAt) {
-          for (const entry of addedEntries) {
-            try {
-              await closeResolvedReplacementInvitations({
-                churchId: req.params.churchId,
-                scheduleId: schedule.scheduleId,
-                occurrenceId: entry.occurrenceId,
-                cellKey: entry.cellKey,
-              });
-            } catch (error) {
-              console.error(
-                "Could not close resolved replacement invitation",
-                error,
-              );
-            }
+        for (const entry of changedCells) {
+          try {
+            await closeResolvedReplacementInvitations({
+              churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId,
+              occurrenceId: entry.occurrenceId,
+              cellKey: entry.cellKey,
+            });
+          } catch (error) {
+            console.error(
+              "Could not close resolved replacement invitation",
+              error,
+            );
           }
         }
         await addSecurityEvent({
@@ -24968,12 +25081,44 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           existing.teamId,
         );
+        const expectedDeclinedAssignment = req.body?.expectedDeclinedAssignment
+          ? {
+              occurrenceId: normalizeShortText(req.body.expectedDeclinedAssignment.occurrenceId, { max: 260 }),
+              cellKey: normalizeShortText(req.body.expectedDeclinedAssignment.cellKey, { max: 260 }),
+              originalMemberId: normalizeShortText(req.body.expectedDeclinedAssignment.originalMemberId, { max: 160 }),
+            }
+          : null;
+        const serviceId = String(req.body?.serviceId || "").trim();
+        const positionSlotKey = String(req.body?.positionSlotKey || "").trim();
+        const requestedMemberId = req.body?.memberId == null ? "" : String(req.body.memberId);
+        if (expectedDeclinedAssignment) {
+          if (
+            !expectedDeclinedAssignment.occurrenceId ||
+            !expectedDeclinedAssignment.cellKey ||
+            !expectedDeclinedAssignment.originalMemberId ||
+            expectedDeclinedAssignment.occurrenceId !== serviceId ||
+            expectedDeclinedAssignment.cellKey !== positionSlotKey ||
+            !requestedMemberId ||
+            req.body?.guest ||
+            req.body?.shadowAction
+          ) {
+            throw httpError(400, "The declined assignment review is invalid. Reopen the recommendation and try again.");
+          }
+          await validateReplacementCandidate({
+            churchId: req.params.churchId,
+            scheduleId: req.params.scheduleId,
+            occurrenceId: serviceId,
+            cellKey: positionSlotKey,
+            memberId: requestedMemberId,
+            originalMemberId: expectedDeclinedAssignment.originalMemberId,
+          });
+        }
         const schedule = await updateTeamScheduleAssignmentInStore({
           churchId: req.params.churchId,
           scheduleId: req.params.scheduleId,
-          serviceId: String(req.body?.serviceId || "").trim(),
-          positionSlotKey: String(req.body?.positionSlotKey || "").trim(),
-          memberId: req.body?.memberId == null ? "" : String(req.body.memberId),
+          serviceId,
+          positionSlotKey,
+          memberId: requestedMemberId,
           guest: req.body?.guest,
           serviceDate: normalizeOptionalPlainDate(
             req.body?.serviceDate,
@@ -24988,6 +25133,7 @@ export const createTeamsAuthHandlers = ({
             req.body?.allowRecurringAvailability,
           ),
           allowCrossTeamConflict: normalizeAllowOccurrenceConflict(req.body),
+          expectedDeclinedAssignment,
           adminUserId: admin.user.uid,
         });
         const changedOccurrenceId = String(req.body?.serviceId || "").trim();
@@ -25004,22 +25150,22 @@ export const createTeamsAuthHandlers = ({
           typeof currentCell === "string"
             ? currentCell
             : currentCell?.primaryMemberId || "";
-        if (schedule.sentAt && currentMemberId !== previousMemberId) {
-          if (currentMemberId) {
-            try {
-              await closeResolvedReplacementInvitations({
-                churchId: req.params.churchId,
-                scheduleId: schedule.scheduleId,
-                occurrenceId: changedOccurrenceId,
-                cellKey: changedCellKey,
-              });
-            } catch (error) {
-              console.error(
-                "Could not close resolved replacement invitation",
-                error,
-              );
-            }
+        if (currentMemberId !== previousMemberId) {
+          try {
+            await closeResolvedReplacementInvitations({
+              churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId,
+              occurrenceId: changedOccurrenceId,
+              cellKey: changedCellKey,
+            });
+          } catch (error) {
+            console.error(
+              "Could not close resolved replacement invitation",
+              error,
+            );
           }
+        }
+        if (schedule.sentAt && currentMemberId !== previousMemberId) {
           try {
             if (previousMemberId) {
               await saveNotificationEventIntents({
