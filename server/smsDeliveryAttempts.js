@@ -61,6 +61,7 @@ export const createSmsDeliveryReconciler = ({
   COLLECTIONS = {
     smsDeliveryAttempts: "smsDeliveryAttempts", notificationIntents: "notificationIntents",
     notificationBatches: "notificationBatches", teamSchedules: "teamSchedules",
+    notificationDeliveryFences: "notificationDeliveryFences",
   },
   getDoc, setDoc, requireFirestore = () => null, nowIso,
   hashValue = (value) => createHash("sha256").update(String(value)).digest("hex"),
@@ -70,6 +71,14 @@ export const createSmsDeliveryReconciler = ({
     const attempt = attemptId ? await read(COLLECTIONS.smsDeliveryAttempts, attemptId) : null;
     const relatedId = intentId || attempt?.notificationIntentId;
     const intent = relatedId ? await read(COLLECTIONS.notificationIntents, relatedId) : null;
+    const isAvailabilitySms = intent?.sourceType === "team_intake_recipient" &&
+      ["availability_request", "availability_reminder"].includes(intent.intentType) &&
+      intent.formId && intent.recipientId;
+    const availabilityFenceId = isAvailabilitySms
+      ? hashValue(`${intent.churchId}|availability-sms-fence|${intent.formId}|${intent.recipientId}|${intent.intentType}`)
+      : "";
+    const availabilityFence = availabilityFenceId
+      ? await read(COLLECTIONS.notificationDeliveryFences, availabilityFenceId) : null;
     let replacementClaim = null;
     let replacementSchedule = null;
     let replacementClaimId = "";
@@ -207,6 +216,24 @@ export const createSmsDeliveryReconciler = ({
     if (intent && attempt && intent.attemptId !== attemptId && hasConfirmedSmsEvidence(nextAttempt) && !intent.providerAcceptedAttemptId) {
       nextIntent = { ...intent, providerAcceptedAttemptId: attemptId, updatedAt: now };
       await write(COLLECTIONS.notificationIntents, relatedId, { providerAcceptedAttemptId: attemptId, updatedAt: now });
+    }
+    if (isAvailabilitySms && nextIntent && attempt) {
+      const accepted = Boolean(nextIntent.providerAcceptedAttemptId || nextIntent.status === "sent" ||
+        hasConfirmedSmsEvidence(nextAttempt));
+      const uncertain = nextIntent.status === "unknown" || nextIntent.status === "sending" || nextAttempt?.outcome === "unknown";
+      const status = accepted ? "accepted" : uncertain ? "unknown" : "failed";
+      const fenceAttemptId = nextIntent.providerAcceptedAttemptId || attemptId;
+      const preservesPriorAcceptance = availabilityFence?.status === "accepted" &&
+        availabilityFence.intentId !== relatedId && status !== "accepted";
+      if (!preservesPriorAcceptance && (!availabilityFence || availabilityFence.intentId !== relatedId ||
+          availabilityFence.attemptId !== fenceAttemptId || availabilityFence.status !== status)) {
+        await write(COLLECTIONS.notificationDeliveryFences, availabilityFenceId, {
+          churchId: intent.churchId, formId: intent.formId, recipientId: intent.recipientId,
+          intentType: intent.intentType, intentId: relatedId, attemptId: fenceAttemptId,
+          status, providerMessageId: nextAttempt?.providerMessageId || nextIntent.providerMessageId || "",
+          updatedAt: now,
+        });
+      }
     }
     return { updated: nextIntent !== intent || nextAttempt !== attempt, intent: nextIntent, attempt: nextAttempt };
   };

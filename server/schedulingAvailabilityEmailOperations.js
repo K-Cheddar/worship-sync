@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { publishedScheduleNotificationChannelIncludes, resolveAvailabilityNotificationChannel,
+  resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { finalizeSchedulingEmail, readSchedulingEmailPages as readPages,
   readSchedulingLeaderMemberships, suppressUnclaimedSchedulingEmail } from "./schedulingEmailIntentLifecycle.js";
 
@@ -86,6 +87,50 @@ export const createSchedulingAvailabilityEmailOperations = ({
   const initialWorkPending = (action) => !action ||
     ["planned", "pending", "claimed", "retryable_failure"].includes(action.state);
 
+  const getAcceptedInitialContact = async ({ churchId, cycleId, formId, recipientId }) => {
+    const db = requireFirestore?.();
+    if (!db || !recipientId) return { status: "none", acceptedAt: "" };
+    const emailIdentity = notificationIdentity({ churchId, cycleId, formId, recipientId, purpose: "availability_request" });
+    const [emailSnapshot, smsSnapshot] = await Promise.all([
+      db.collection(COLLECTIONS.notificationIntents).doc(emailIdentity.intentId).get(),
+      db.collection(COLLECTIONS.notificationIntents).where("churchId", "==", churchId)
+        .where("formId", "==", formId).where("recipientId", "==", recipientId)
+        .where("intentType", "==", "availability_request").where("channel", "==", "sms").limit(100).get(),
+    ]);
+    const intents = [];
+    if (emailSnapshot.exists) intents.push({ intentId: emailSnapshot.id, ...emailSnapshot.data() });
+    intents.push(...smsSnapshot.docs.map((doc) => ({ intentId: doc.id, ...doc.data() })));
+    const acceptedTimes = [];
+    let uncertain = false;
+    let pending = false;
+    for (const intent of intents) {
+      if (intent.channel === "email") {
+        if (intent.status === "sent") {
+          const acceptedAt = Date.parse(intent.providerAcceptedAt || intent.sentAt || "");
+          if (Number.isFinite(acceptedAt)) acceptedTimes.push(acceptedAt);
+          else uncertain = true;
+        } else if (["unknown", "review_required"].includes(intent.status)) uncertain = true;
+        else if (["ready", "sending", "retryable_failure"].includes(intent.status)) pending = true;
+        continue;
+      }
+      if (intent.channel !== "sms") continue;
+      const attemptIds = [...new Set([intent.providerAcceptedAttemptId, intent.attemptId].filter(Boolean))];
+      const attempts = await Promise.all(attemptIds.map((attemptId) => getDoc(COLLECTIONS.smsDeliveryAttempts, attemptId)));
+      const acceptedAttempt = attempts.find((attempt) => attempt &&
+        (attempt.outcome === "confirmed" || attempt.providerMessageId || ["accepted", "sent", "delivered"].includes(attempt.status)));
+      if (intent.status === "sent" || acceptedAttempt) {
+        const acceptedAt = Date.parse(intent.providerAcceptedAt || intent.sentAt || acceptedAttempt?.acceptedAt || acceptedAttempt?.sentAt || "");
+        if (Number.isFinite(acceptedAt)) acceptedTimes.push(acceptedAt);
+        else uncertain = true;
+      } else if (["unknown", "sending", "review_required"].includes(intent.status) || attempts.some((attempt) => attempt?.outcome === "unknown")) {
+        uncertain = true;
+      } else if (["ready", "retryable_failure"].includes(intent.status)) pending = true;
+    }
+    if (acceptedTimes.length) return { status: "accepted", acceptedAt: new Date(Math.max(...acceptedTimes)).toISOString() };
+    if (uncertain) return { status: "uncertain", acceptedAt: "" };
+    return { status: pending ? "pending" : "none", acceptedAt: "" };
+  };
+
   const resolveSubmission = async ({ recipient, churchId, formId, memberId }) => {
     const submissionId = recipient?.submissionId ||
       `teamIntakeSubmission_${hashValue(recipient?.recipientId || "").slice(0, 32)}`;
@@ -101,7 +146,7 @@ export const createSchedulingAvailabilityEmailOperations = ({
     };
   };
 
-  const readCurrentAuthorization = async ({ churchId, teamId, cycle, formId }) => {
+  const readCurrentAuthorization = async ({ churchId, teamId, cycle, formId, purpose }) => {
     const db = requireFirestore?.();
     if (!db) return { eligible: false, reason: "Durable email delivery state is unavailable." };
     const [church, defaults, team, override, savedCycle, form] = await Promise.all([
@@ -123,6 +168,10 @@ export const createSchedulingAvailabilityEmailOperations = ({
     }
     const effective = resolveEffectiveSchedulingSettings({ defaults, override: override || { mode: "inherit" } });
     if (!effective.enabled) return { eligible: false, reason: "Availability automation is disabled for this team." };
+    if (purpose !== "leader_summary" &&
+        !publishedScheduleNotificationChannelIncludes(resolveAvailabilityNotificationChannel({ defaults, override, purpose }), "email")) {
+      return { eligible: false, reason: "Email is not selected for this availability purpose." };
+    }
     if (!savedCycle || savedCycle.churchId !== churchId || savedCycle.teamId !== teamId || !savedCycle.automationEnabled) {
       return { eligible: false, reason: "The saved cycle is no longer active." };
     }
@@ -241,7 +290,7 @@ export const createSchedulingAvailabilityEmailOperations = ({
     if (!AUTOMATED_EMAIL_PURPOSES.has(purpose)) return { eligible: false, reason: "Unsupported email purpose.", ...counts };
     const db = requireFirestore?.();
     if (!db || !formId) return { eligible: false, reason: "A form and personalized requests must be prepared first.", ...counts };
-    const auth = await readCurrentAuthorization({ churchId, teamId, cycle, formId });
+    const auth = await readCurrentAuthorization({ churchId, teamId, cycle, formId, purpose });
     if (!auth.eligible) return { eligible: false, reason: auth.reason, ...counts };
     const roster = await getFormRoster({ churchId, teamId, form: auth.form });
     const eligibleRows = roster.filter((row) => row.inTargetScope && !row.recipient.revokedAt);
@@ -269,27 +318,24 @@ export const createSchedulingAvailabilityEmailOperations = ({
     counts.recipientCount = unanswered.length;
     if (purpose === "availability_follow_up") {
       const initialAction = await readInitialAction(cycle.cycleId);
-      const initialStates = await mapWithConcurrency(unanswered, EMAIL_DISPATCH_CONCURRENCY, async (row) => {
-        const identity = notificationIdentity({ churchId, cycleId: cycle.cycleId, formId,
-          recipientId: row.recipient.recipientId, purpose: "availability_request" });
-        const snapshot = await db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId).get();
-        return snapshot.exists ? snapshot.data() : null;
-      });
+      const initialStates = await mapWithConcurrency(unanswered, EMAIL_DISPATCH_CONCURRENCY, async (row) =>
+        getAcceptedInitialContact({ churchId, cycleId: cycle.cycleId, formId,
+          recipientId: row.recipient.recipientId }));
       const intervalMs = Math.max(1, Number(cycle.effectiveConfiguration?.followUpAfterDays || 3)) * 24 * 60 * 60 * 1000;
       const deadlineAt = Date.parse(cycle.deadlines?.availabilityResponse?.dueAt || "");
       const eligibleIds = new Set();
-      initialStates.forEach((intent, index) => {
-        const acceptedAt = Date.parse(intent?.providerAcceptedAt || intent?.sentAt || "");
-        if (intent?.status === "sent" && Number.isFinite(acceptedAt)) {
+      initialStates.forEach((contact, index) => {
+        const acceptedAt = Date.parse(contact?.acceptedAt || "");
+        if (contact?.status === "accepted" && Number.isFinite(acceptedAt)) {
           const dueAt = acceptedAt + intervalMs;
           if (dueAt >= deadlineAt) counts.lateInitialNotificationSkippedCount += 1;
           else if (now().getTime() < dueAt) counts.pendingCount += 1;
           else eligibleIds.add(unanswered[index].recipient.recipientId);
-        } else if (["unknown", "review_required"].includes(intent?.status)) {
+        } else if (contact?.status === "uncertain") {
           counts.initialNotificationUncertainCount += 1;
-        } else if (["ready", "sending", "retryable_failure"].includes(intent?.status) || (!intent && initialWorkPending(initialAction))) {
+        } else if (contact?.status === "pending" || initialWorkPending(initialAction)) {
           counts.pendingCount += 1;
-        } else if (!intent && initialAction?.state === "review_required") {
+        } else if (initialAction?.state === "review_required") {
           counts.initialNotificationUncertainCount += 1;
         } else {
           counts.initialNotificationNotAcceptedCount += 1;
@@ -341,7 +387,7 @@ export const createSchedulingAvailabilityEmailOperations = ({
     }
     const timeNow = () => now().getTime();
     const timestamp = () => now().toISOString();
-    const currentAuthorization = async () => readCurrentAuthorization({ churchId, teamId, cycle, formId });
+    const currentAuthorization = async () => readCurrentAuthorization({ churchId, teamId, cycle, formId, purpose });
     const initialAuthorization = await currentAuthorization();
     if (!initialAuthorization.eligible) return blocked(initialAuthorization.reason);
     const form = initialAuthorization.form;
@@ -384,25 +430,22 @@ export const createSchedulingAvailabilityEmailOperations = ({
         const expiryAt = Date.parse(cycle.deadlines?.availabilityResponse?.dueAt || "");
         const initialAction = await readInitialAction(cycle.cycleId);
         const initialStatuses = await mapWithConcurrency(unanswered, EMAIL_DISPATCH_CONCURRENCY, async (row) => {
-          const identity = notificationIdentity({ churchId, cycleId: cycle.cycleId, formId,
-            recipientId: row.recipient.recipientId, purpose: "availability_request" });
-          const snapshot = await db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId).get();
-          const intent = snapshot.exists ? snapshot.data() : null;
-          if (intent?.status === "sent") {
-            const acceptedAt = Date.parse(intent.providerAcceptedAt || intent.sentAt || "");
+          const contact = await getAcceptedInitialContact({ churchId, cycleId: cycle.cycleId, formId,
+            recipientId: row.recipient.recipientId });
+          if (contact.status === "accepted") {
+            const acceptedAt = Date.parse(contact.acceptedAt || "");
             if (!Number.isFinite(acceptedAt)) return { row, status: "uncertain" };
             const earliestAt = acceptedAt + minimumIntervalMs;
             if (earliestAt >= expiryAt) return { row, status: "too_late" };
             if (timeNow() < earliestAt) return { row, status: "deferred", nextAt: earliestAt };
             return { row, status: "eligible", acceptedAt };
           }
-          if (["unknown", "review_required"].includes(intent?.status)) return { row, status: "uncertain" };
-          if (["ready", "sending", "retryable_failure"].includes(intent?.status)) {
-            const nextAt = intent.nextAttemptAt || intent.sendLeaseExpiresAt || new Date(timeNow() + 60_000).toISOString();
-            return { row, status: "waiting_initial", nextAt: Math.max(Date.parse(nextAt) || 0, timeNow() + 60_000) };
+          if (contact.status === "uncertain") return { row, status: "uncertain" };
+          if (contact.status === "pending") {
+            return { row, status: "waiting_initial", nextAt: timeNow() + 60_000 };
           }
-          if (!intent && initialWorkPending(initialAction)) return { row, status: "waiting_initial", nextAt: timeNow() + 60_000 };
-          if (!intent && initialAction?.state === "review_required") return { row, status: "uncertain" };
+          if (initialWorkPending(initialAction)) return { row, status: "waiting_initial", nextAt: timeNow() + 60_000 };
+          if (initialAction?.state === "review_required") return { row, status: "uncertain" };
           return { row, status: "not_accepted" };
         });
         eligibleReminderRows = [];
@@ -562,16 +605,18 @@ export const createSchedulingAvailabilityEmailOperations = ({
       if (response.metadataNeedsReview) return { eligible: false, reason: "response_metadata_needs_review" };
       if (response.responded) return { eligible: false, reason: "volunteer_responded" };
       if (purpose === "availability_follow_up") {
-        const identity = notificationIdentity({ churchId, cycleId: cycle.cycleId, formId,
-          recipientId: fresh.recipient.recipientId, purpose: "availability_request" });
-        const initial = await db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId).get();
-        const intent = initial.exists ? initial.data() : null;
-        const acceptedAt = Date.parse(intent?.providerAcceptedAt || intent?.sentAt || "");
+        const contact = await getAcceptedInitialContact({ churchId, cycleId: cycle.cycleId, formId,
+          recipientId: fresh.recipient.recipientId });
+        const acceptedAt = Date.parse(contact.acceptedAt || "");
         const interval = Math.max(1, Number(cycle.effectiveConfiguration?.followUpAfterDays || 3)) * 24 * 60 * 60 * 1000;
-        if (intent?.status !== "sent" || !Number.isFinite(acceptedAt)) {
-          return { eligible: false, reason: "initial_notification_not_accepted" };
+        if (contact.status !== "accepted" || !Number.isFinite(acceptedAt)) {
+          return { eligible: false, reason: contact.status === "uncertain"
+            ? "initial_notification_uncertain" : "initial_notification_not_accepted" };
         }
-        if (timeNow() < acceptedAt + interval) return { eligible: false, reason: "follow_up_interval_not_elapsed" };
+        const followUpAt = acceptedAt + interval;
+        const deadlineAt = Date.parse(cycle.deadlines?.availabilityResponse?.dueAt || "");
+        if (!Number.isFinite(deadlineAt) || followUpAt >= deadlineAt) return { eligible: false, reason: "initial_notification_too_late" };
+        if (timeNow() < followUpAt) return { eligible: false, reason: "follow_up_interval_not_elapsed" };
       }
       const address = await getEmailAddress({ member: fresh.member, category: "availabilityRequests" });
       if (!address.eligible) return { eligible: false, reason: address.reason };
@@ -770,5 +815,5 @@ export const createSchedulingAvailabilityEmailOperations = ({
     return { completed: true, lifecycle: `${purpose}_complete`, ...counts };
   };
 
-  return { deliver, preview };
+  return { deliver, preview, getAcceptedInitialContact };
 };

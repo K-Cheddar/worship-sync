@@ -413,6 +413,14 @@ export type SchedulingSettingsRecord = {
   availabilityEmailDeliveryEnabled?: boolean;
   availabilityEmailDeliveryActivatedAt?: string | null;
   availabilityEmailDeliveryDisabledAt?: string | null;
+  availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  availabilityRequestNotificationChannelMode?: "inherit" | "override";
+  availabilityRequestNotificationChannelRevision?: number;
+  availabilityRequestNotificationChannelUpdatedAt?: string | null;
+  availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  availabilityFollowUpNotificationChannelMode?: "inherit" | "override";
+  availabilityFollowUpNotificationChannelRevision?: number;
+  availabilityFollowUpNotificationChannelUpdatedAt?: string | null;
   availabilitySmsDeliveryEnabled?: boolean;
   automaticPublishedScheduleNotificationsEnabled?: boolean;
   automaticPublishedScheduleNotificationsActivatedAt?: string | null;

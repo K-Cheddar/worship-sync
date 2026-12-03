@@ -75,6 +75,18 @@ const fixture = (transactional) => {
 
 for (const transactional of [false, true]) {
   const mode = transactional ? "optimistic transactions" : "memory";
+  test(`accepted availability SMS reconciliation updates its durable purpose fence (${mode})`, async () => {
+    const h = fixture(transactional);
+    h.put("notificationIntents/i", { ...h.intent, sourceType: "team_intake_recipient",
+      intentType: "availability_request", sourceId: "recipient-a", formId: "form-a", recipientId: "recipient-a", channel: "sms" });
+    h.put("smsDeliveryAttempts/a", { ...h.attempt, sourceId: "recipient-a", sourceType: "team_intake_recipient",
+      intentType: "availability_request", formId: "form-a", recipientId: "recipient-a" });
+    await h.accepted();
+    const fenceId = createHash("sha256").update("c|availability-sms-fence|form-a|recipient-a|availability_request").digest("hex");
+    assert.equal(h.docs.get(`notificationDeliveryFences/${fenceId}`)?.status, "accepted", JSON.stringify([...h.docs.entries()]));
+    assert.equal(h.docs.get(`notificationDeliveryFences/${fenceId}`).attemptId, "a");
+  });
+
   test(`late SMS receipts preserve expired and canceled replacement invitation states (${mode})`, async () => {
     const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
     const makeReplacement = (replacementState, expiresAt) => {

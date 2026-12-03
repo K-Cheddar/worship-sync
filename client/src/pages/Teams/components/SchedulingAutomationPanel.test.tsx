@@ -212,7 +212,7 @@ it("previews unsaved church defaults without saving a cycle or triggering schedu
   expect(await timeline.findByText("Request availability")).toBeInTheDocument();
   expect(timeline.getAllByText("Upcoming")).toHaveLength(2);
   expect(timeline.getByText(/Manual.*review and publish/)).toBeInTheDocument();
-  expect(screen.getByText("Disabled. Existing manual SMS and consent checks are unchanged.")).toBeInTheDocument();
+  expect(screen.getByRole("combobox", { name: /initial request/ })).toHaveTextContent("Off");
   expect(timeline.getByText(/Respond through November 21, 2026/)).toBeInTheDocument();
   expect(saveChurchSchedulingDefaults).not.toHaveBeenCalled();
   expect(setAvailabilityAutomation).not.toHaveBeenCalled();
@@ -271,7 +271,7 @@ it("shows SMS readiness and keeps channel selection separate from church SMS aut
   await waitFor(() => expect(setAutomaticPublishedScheduleNotifications).toHaveBeenCalledWith("church-1", {
     channel: "sms", revision: 1, confirmed: true,
   }));
-  const readiness = await screen.findByLabelText("Published schedule SMS readiness");
+  const readiness = await screen.findByLabelText("Automatic SMS readiness");
   expect(readiness).toHaveTextContent(/Church SMS messaging: Church SMS messaging is not configured and ready\./);
   expect(readiness).toHaveTextContent(/Automatic SMS delivery: The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off\./);
   expect(screen.getByRole("button", { name: "Authorize SMS" })).toBeInTheDocument();
@@ -281,6 +281,30 @@ it("shows SMS readiness and keeps channel selection separate from church SMS aut
     enabled: true, revision: 2, confirmed: true,
   }));
   expect(confirm).toHaveBeenCalledWith(expect.stringContaining("does not select SMS"));
+  confirm.mockRestore();
+});
+
+it("saves independent availability SMS channel choices without granting SMS authorization", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  const current = response();
+  renderPanel({ ...current, defaults: { ...current.defaults, availabilityAutomationEnabled: true } });
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+
+  await interaction.click(screen.getByRole("combobox", { name: /initial request/ }));
+  await interaction.click(await screen.findByRole("option", { name: "SMS" }));
+  await interaction.click(screen.getByRole("combobox", { name: /follow-up/ }));
+  await interaction.click(await screen.findByRole("option", { name: "Both" }));
+  await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("This does not authorize SMS"));
+  await waitFor(() => expect(saveChurchSchedulingDefaults).toHaveBeenCalledWith("church-1", expect.objectContaining({
+    availabilityRequestNotificationChannel: "sms",
+    availabilityFollowUpNotificationChannel: "both",
+    revision: 1,
+  })));
+  expect(setAutomaticSmsDeliveryAuthorization).not.toHaveBeenCalled();
+  expect(setAvailabilityEmailDelivery).not.toHaveBeenCalled();
   confirm.mockRestore();
 });
 
@@ -336,6 +360,8 @@ it("requires church confirmation and enables only upcoming service reminders", a
   await interaction.type(leadDays, "5");
   await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
   await waitFor(() => expect(saveChurchSchedulingDefaults).toHaveBeenCalledWith("church-1", {
+    availabilityRequestNotificationChannel: "email",
+    availabilityFollowUpNotificationChannel: "email",
     settings: updatedDefaults.settings, revision: 1,
   }));
   await interaction.click(await screen.findByRole("button", { name: "Enable reminders" }));

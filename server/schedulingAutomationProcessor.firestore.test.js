@@ -419,6 +419,59 @@ test("email rediscovery preserves a future retry and an active claim across live
   }
 });
 
+test("an availability email exception does not prevent its selected SMS channel from running", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  const defaultsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+    .doc(schedulingSettingsIdFor({ churchId: fixture.churchId }));
+  await defaultsRef.set({ availabilityEmailDeliveryEnabled: true,
+    availabilityEmailDeliveryActivatedAt: fixture.activationAt,
+    availabilityRequestNotificationChannel: "both", availabilityRequestNotificationChannelRevision: 1,
+    availabilityFollowUpNotificationChannel: "both", availabilityFollowUpNotificationChannelRevision: 1,
+    automaticSmsDeliveryEnabled: true, automaticSmsDeliveryActivatedAt: fixture.activationAt,
+    automaticSmsDeliveryAuthorizedAt: fixture.activationAt, automaticSmsDeliveryAuthorizedBy: "admin-a",
+    automaticSmsDeliveryAuthorizationRevision: 1 }, { merge: true });
+  const defaults = (await defaultsRef.get()).data();
+  const planned = planSchedulingCycle({ churchId: fixture.churchId, teamId: fixture.teamId,
+    periodId: "2027-02", serviceTimeZone: "America/New_York",
+    effective: resolveEffectiveSchedulingSettings({ defaults, override: { mode: "inherit" } }),
+    createdAt: fixedNow().toISOString(), createdBy: null });
+  Object.assign(planned.cycle, { automationEnabled: true, availabilityFormCreationEnabled: true,
+    activationBoundaryAt: fixture.activationAt, availabilityFormIds: ["existing-form"] });
+  const request = planned.actions.find((action) => action.actionType === "availability_request");
+  Object.assign(request, { state: "completed", enabled: false, relatedFormId: "existing-form" });
+  const emailAction = planned.actions.find((action) => action.actionType === "availability_email_delivery");
+  Object.assign(emailAction, { state: "pending", enabled: true, relatedFormId: "existing-form",
+    dueAt: new Date(fixedNow().getTime() - 60_000).toISOString(),
+    deliveryAuthorization: { kind: "automatic", authorizedAt: fixture.activationAt,
+      activationBoundaryAt: fixture.activationAt, authorizedBy: null } });
+  for (const action of planned.actions.filter((row) => ["availability_follow_up", "leader_summary"].includes(row.actionType))) {
+    Object.assign(action, { state: "completed", enabled: false });
+  }
+  await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).doc(planned.cycle.cycleId).set(planned.cycle);
+  await Promise.all(planned.actions.map((action) => fixture.db.collection(COLLECTIONS.teamSchedulingActions)
+    .doc(action.actionId).set(action)));
+  let emailCalls = 0;
+  let smsCalls = 0;
+  const processor = createSchedulingAutomationProcessor({ firestore: fixture.db, collections: COLLECTIONS,
+    createAvailabilityRequest: async () => { throw new Error("must not recreate form"); },
+    deliverAvailabilityEmails: async () => { emailCalls += 1; throw new Error("Email provider temporarily unavailable."); },
+    deliverAvailabilitySms: async () => { smsCalls += 1; return { completed: true, smsAcceptedCount: 1 }; },
+    automaticEmailDeliveryEnabled: true, emailDeliveryConfigured: true,
+    now: fixedNow, processorStateNamespace: fixture.namespace, logger: { info() {}, error() {} } });
+  try {
+    await processor.run({ mode: "live", churchId: fixture.churchId,
+      teamId: fixture.teamId, periodId: "2027-02", limit: 10 });
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1);
+    const saved = (await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(emailAction.actionId).get()).data();
+    assert.equal(saved.state, "retryable_failure");
+    assert.ok(saved.nextAttemptAt);
+    assert.equal(saved.result.channels.sms.smsAcceptedCount, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("an expired claim at the attempt limit is disabled for leader review", { skip: !enabled }, async () => {
   const fixture = await createFixture(randomUUID());
   const now = fixedNow();

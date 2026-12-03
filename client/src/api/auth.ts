@@ -2712,6 +2712,10 @@ export type SchedulingAutomationResponse = {
   defaults: SchedulingSettingsRecord;
   override: SchedulingSettingsRecord | null;
   effective: SchedulingEffectiveSettings;
+  availabilityNotificationChannels?: {
+    availabilityRequest: "off" | "email" | "sms" | "both";
+    availabilityFollowUp: "off" | "email" | "sms" | "both";
+  };
   smsMessagingReady?: boolean;
   smsMessagingReadinessMessage?: string;
   smsServerGateEnabled?: boolean;
@@ -2782,7 +2786,12 @@ export const previewSchedulingCycle = async (
 
 export const saveChurchSchedulingDefaults = async (
   churchId: string,
-  body: { settings: SchedulingAutomationSettings; revision: number },
+  body: {
+    settings: SchedulingAutomationSettings;
+    revision: number;
+    availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both";
+    availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both";
+  },
 ) => apiFetch<{ success: boolean; defaults: SchedulingSettingsRecord }>(
   `api/churches/${encodeURIComponent(churchId)}/scheduling-automation/defaults`,
   { method: "POST", body: JSON.stringify(body) },
@@ -2894,6 +2903,10 @@ export const saveTeamSchedulingOverride = async (
     automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
     publishedScheduleNotificationChannelMode?: "inherit" | "override";
     publishedScheduleNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    availabilityRequestNotificationChannelMode?: "inherit" | "override";
+    availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    availabilityFollowUpNotificationChannelMode?: "inherit" | "override";
+    availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
     automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
     automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
     automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";

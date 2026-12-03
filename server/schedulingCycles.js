@@ -29,6 +29,20 @@ export const resolvePublishedScheduleNotificationChannel = ({ defaults, override
   return churchChannel;
 };
 
+export const resolveAvailabilityNotificationChannel = ({ defaults, override, purpose } = {}) => {
+  const field = purpose === "availability_follow_up"
+    ? "availabilityFollowUpNotificationChannel"
+    : "availabilityRequestNotificationChannel";
+  const modeField = `${field}Mode`;
+  const legacyChannel = defaults?.availabilityEmailDeliveryEnabled === true ? "email" : "off";
+  const churchChannel = normalizePublishedScheduleNotificationChannel(defaults?.[field], legacyChannel);
+  if (override?.[modeField] === "override") {
+    return normalizePublishedScheduleNotificationChannel(override[field], "off");
+  }
+  if (override?.[modeField] === "disabled") return "off";
+  return churchChannel;
+};
+
 export const DEFAULT_SCHEDULING_AUTOMATION_SETTINGS = Object.freeze({
   frequency: "monthly",
   preparationDay: 24,

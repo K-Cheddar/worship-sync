@@ -4,6 +4,8 @@ import { calendarDateInTimeZone, resolveOccurrenceIdentity } from "../shared/tea
 import { canAuthorizeHistoricalEmail, evaluateAvailabilityRequestTiming } from "../shared/schedulingAutomationPolicy.ts";
 import {
   planSchedulingCycle,
+  publishedScheduleNotificationChannelIncludes,
+  resolveAvailabilityNotificationChannel,
   resolveEffectiveSchedulingSettings,
   schedulingActionIdFor,
   schedulingCycleIdFor,
@@ -79,6 +81,7 @@ export const createSchedulingAutomationProcessor = ({
   collections,
   createAvailabilityRequest,
   deliverAvailabilityEmails = async () => ({ blocked: true, reason: "Email delivery is unavailable." }),
+  deliverAvailabilitySms = async () => ({ blocked: true, reason: "SMS delivery is unavailable." }),
   deliverDraftReadyNotification = async () => ({ blocked: true, reason: "Draft notification delivery is unavailable." }),
   deliverPublishedScheduleNotification = async () => ({ blocked: true, reason: "Published schedule notification delivery is unavailable." }),
   deliverAssignmentConfirmationFollowUp = async () => ({ blocked: true, reason: "Assignment confirmation follow-up delivery is unavailable." }),
@@ -136,6 +139,13 @@ export const createSchedulingAutomationProcessor = ({
   const automaticDraftPreparationEnabled = (defaults, override) =>
     defaults?.automaticDraftPreparationEnabled === true &&
     (override?.automaticDraftPreparationMode || "inherit") !== "disabled";
+
+  const availabilityChannels = (defaults, override, purpose) => {
+    const channel = resolveAvailabilityNotificationChannel({ defaults, override, purpose });
+    return { channel,
+      email: publishedScheduleNotificationChannelIncludes(channel, "email"),
+      sms: publishedScheduleNotificationChannelIncludes(channel, "sms") };
+  };
 
   const preparationNeedsAuthorization = ({ action, cycle, activationAt, localDate }) =>
     !Number.isFinite(Date.parse(activationAt || "")) ||
@@ -211,32 +221,48 @@ const hasPreparationAuthorization = (action, activationAt) =>
           }
           if (!runnableTypes.has(action.actionType)) return action;
           const emailActivatedAt = Date.parse(latestDefaults.availabilityEmailDeliveryActivatedAt || "");
-          const emailAction = ["availability_follow_up", "leader_summary"].includes(action.actionType);
+          const smsActivatedAt = Date.parse(latestDefaults.automaticSmsDeliveryActivatedAt || "");
+          const purpose = action.actionType === "availability_follow_up" ? "availability_follow_up" : "availability_request";
+          const channels = availabilityChannels(latestDefaults, latestOverride, purpose);
+          const leaderEmailAction = action.actionType === "leader_summary";
+          const emailAction = leaderEmailAction || (action.actionType === "availability_follow_up" && channels.email);
+          const emailEligible = emailAction && latestDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailActivatedAt) && Date.parse(action.dueAt || "") >= emailActivatedAt;
+          const smsEligible = action.actionType === "availability_follow_up" && channels.sms &&
+            latestDefaults.automaticSmsDeliveryEnabled === true && Boolean(latestDefaults.automaticSmsDeliveryAuthorizedBy) &&
+            Number.isFinite(smsActivatedAt) && Date.parse(action.dueAt || "") >= smsActivatedAt;
           const timing = action.actionType === "availability_request"
             ? timingForAction({ action, cycle: fresh.cycle, activationAt, now: now() })
-            : emailAction
-              ? { eligible: latestDefaults.availabilityEmailDeliveryEnabled === true &&
-                  Number.isFinite(emailActivatedAt) && Date.parse(action.dueAt || "") >= emailActivatedAt,
+            : action.actionType === "leader_summary"
+              ? { eligible: emailEligible,
                 reason: "This action predates email activation and needs explicit administrator catch-up authorization." }
-              : { eligible: false, reason: "This action requires a separate manual workflow." };
+              : { eligible: emailEligible || smsEligible,
+                reason: channels.sms && !smsEligible
+                  ? "Automatic SMS is not authorized for this action date; historical SMS catch-up is withheld."
+                  : "No selected availability channel is currently authorized for this action." };
           const formCreationPaused = action.actionType === "availability_request" &&
             latestDefaults.availabilityFormCreationEnabled !== true;
-          const emailPaused = emailAction && latestDefaults.availabilityEmailDeliveryEnabled !== true;
-          const needsCatchUp = emailAction && latestDefaults.availabilityEmailDeliveryEnabled === true && Number.isFinite(emailActivatedAt) && !timing.eligible;
-          const state = formCreationPaused || emailPaused ? "pending" : timing.eligible ? "pending" : "review_required";
+          const emailPaused = emailAction && !emailEligible;
+          const needsCatchUp = emailAction && latestDefaults.availabilityEmailDeliveryEnabled === true && Number.isFinite(emailActivatedAt) &&
+            Date.parse(action.dueAt || "") < emailActivatedAt && !smsEligible;
+          const noChannel = action.actionType === "availability_follow_up" && !channels.email && !channels.sms;
+          const state = formCreationPaused || emailPaused && leaderEmailAction || noChannel ? "pending" :
+            timing.eligible ? "pending" : needsCatchUp ? "review_required" : "pending";
           const reason = timing.eligible ? null : timing.reason;
-          const deliveryAuthorization = emailAction && timing.eligible ? {
+          const deliveryAuthorization = emailAction && emailEligible ? {
             kind: "automatic",
             authorizedAt: now().toISOString(),
             activationBoundaryAt: latestDefaults.availabilityEmailDeliveryActivatedAt,
             authorizedBy: null,
           } : undefined;
-          return { ...action, enabled: state === "pending" && !formCreationPaused && !emailPaused, state,
+          const enabled = state === "pending" && !formCreationPaused && !noChannel &&
+            (action.actionType === "availability_request" || timing.eligible && (!leaderEmailAction || emailEligible));
+          return { ...action, enabled, state,
             ...(deliveryAuthorization ? { deliveryAuthorization } : {}),
             ...(needsCatchUp ? { requiresCatchUpAuthorization: true } : {}),
             ...(formCreationPaused ? { lastError: "Automatic availability form creation is disabled." } : {}),
-            ...(emailPaused ? { lastError: "Automatic availability email is disabled." } : {}),
-            ...(!formCreationPaused && !emailPaused && reason ? { lastError: reason } : {}) };
+            ...(emailPaused && leaderEmailAction ? { lastError: "Automatic availability email is disabled." } : {}),
+            ...(!formCreationPaused && !(emailPaused && leaderEmailAction) && reason ? { lastError: reason } : {}) };
         });
         transaction.create(cycleRef, fresh.cycle);
         fresh.actions.forEach((action) => transaction.create(
@@ -269,13 +295,20 @@ const hasPreparationAuthorization = (action, activationAt) =>
         const plannedDelivery = planned.actions.find((action) => action.actionType === "availability_email_delivery");
         const requestAction = actions.find((action) => action.actionType === "availability_request");
         const hasCompletedRequest = requestAction?.state === "completed" && Boolean(requestAction.relatedFormId);
+        const channels = availabilityChannels(currentDefaults, currentOverride, "availability_request");
+        const emailBoundary = Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+        const smsBoundary = Date.parse(currentDefaults.automaticSmsDeliveryActivatedAt || "");
+        const emailReady = channels.email && currentDefaults.availabilityEmailDeliveryEnabled === true &&
+          Number.isFinite(emailBoundary) && Date.parse(plannedDelivery?.dueAt || "") >= emailBoundary;
+        const smsReady = channels.sms && currentDefaults.automaticSmsDeliveryEnabled === true &&
+          Boolean(currentDefaults.automaticSmsDeliveryAuthorizedBy) && Number.isFinite(smsBoundary) &&
+          Date.parse(plannedDelivery?.dueAt || "") >= smsBoundary;
         const compatibleDelivery = {
           ...plannedDelivery,
           state: hasCompletedRequest ? "pending" : "planned",
-          enabled: hasCompletedRequest && mode === "live" && automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
-            currentDefaults.availabilityEmailDeliveryEnabled === true,
+          enabled: hasCompletedRequest && (emailReady || smsReady && mode !== "dry-run"),
           relatedFormId: hasCompletedRequest ? requestAction.relatedFormId : null,
-          result: hasCompletedRequest ? { lifecycle: "awaiting_email_delivery", compatibilityUpgrade: true } : null,
+          result: hasCompletedRequest ? { lifecycle: "awaiting_availability_delivery", compatibilityUpgrade: true } : null,
           createdAt: cycle.createdAt || now().toISOString(),
           updatedAt: now().toISOString(),
         };
@@ -411,12 +444,19 @@ const hasPreparationAuthorization = (action, activationAt) =>
         }
         if (action.actionType === "availability_email_delivery") {
           if (["completed", "skipped", "canceled", "permanent_failure"].includes(action.state)) return action;
-          const eligibleState = ["pending", "retryable_failure", "claimed"].includes(action.state);
+          const eligibleState = ["planned", "pending", "retryable_failure", "claimed"].includes(action.state);
+          const channels = availabilityChannels(currentDefaults, currentOverride, "availability_request");
           const emailBoundary = Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+          const smsBoundary = Date.parse(currentDefaults.automaticSmsDeliveryActivatedAt || "");
           const dueAt = Date.parse(action.dueAt || "");
-          const canAuthorizeAutomatically = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+          const emailEligible = channels.email && currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && dueAt >= emailBoundary;
+          const smsEligible = channels.sms && currentDefaults.automaticSmsDeliveryEnabled === true &&
+            Boolean(currentDefaults.automaticSmsDeliveryAuthorizedBy) && Number.isFinite(smsBoundary) && dueAt >= smsBoundary;
+          const canAuthorizeAutomatically = emailEligible &&
             Number.isFinite(emailBoundary) && dueAt >= emailBoundary && eligibleState &&
-            (action.enabled || action.lastError === "Email delivery remains disabled until an authorized live run.") &&
+            (action.enabled || ["No authorized availability delivery channel is selected.",
+              "Email delivery remains disabled until an authorized live run."].includes(action.lastError)) &&
             !action.deliveryAuthorization;
           const deliveryAuthorization = canAuthorizeAutomatically ? {
             kind: "automatic",
@@ -424,13 +464,12 @@ const hasPreparationAuthorization = (action, activationAt) =>
             activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt,
             authorizedBy: null,
           } : action.deliveryAuthorization;
-          const enabled = action.state === "claimed" ? action.enabled :
-            currentDefaults.availabilityEmailDeliveryEnabled === true && eligibleState &&
-            Boolean(action.relatedFormId) && Boolean(deliveryAuthorization);
-          const needsCatchUp = currentDefaults.availabilityEmailDeliveryEnabled === true &&
+          const needsCatchUp = channels.email && currentDefaults.availabilityEmailDeliveryEnabled === true &&
             canAuthorizeHistoricalEmail(action) && Boolean(action.relatedFormId) &&
             Number.isFinite(emailBoundary) && dueAt < emailBoundary &&
-            !deliveryAuthorization;
+            !deliveryAuthorization && !smsEligible;
+          const enabled = action.state === "claimed" ? action.enabled :
+            eligibleState && Boolean(action.relatedFormId) && (emailEligible && Boolean(deliveryAuthorization) || smsEligible);
           const hasNewAuthorization = Boolean(deliveryAuthorization && !action.deliveryAuthorization);
           const clearCatchUpRequirement = Boolean(!needsCatchUp && action.requiresCatchUpAuthorization);
           const clearDeliveryGateError = Boolean(deliveryAuthorization && [
@@ -438,15 +477,20 @@ const hasPreparationAuthorization = (action, activationAt) =>
             "This open availability request predates email activation and needs explicit administrator catch-up authorization.",
           ].includes(action.lastError));
           const patch = {
+            notificationChannels: { email: channels.email, sms: channels.sms },
             ...(enabled !== action.enabled ? { enabled } : {}),
             ...(hasNewAuthorization ? { deliveryAuthorization } : {}),
             ...(needsCatchUp ? { requiresCatchUpAuthorization: true,
               lastError: "This open availability request predates email activation and needs explicit administrator catch-up authorization." } : {}),
             ...(!needsCatchUp && clearCatchUpRequirement ? { requiresCatchUpAuthorization: false } : {}),
             ...(!needsCatchUp && clearDeliveryGateError ? { lastError: null } : {}),
+            ...(needsCatchUp ? { state: "review_required" } :
+              action.state === "review_required" && !action.result?.uncertainCount && smsEligible
+                ? { state: "pending", result: { lifecycle: "availability_sms_ready_after_email_catch_up_hold" } } : {}),
             ...((enabled !== action.enabled || hasNewAuthorization || needsCatchUp || clearCatchUpRequirement || clearDeliveryGateError)
               ? { updatedAt: now().toISOString() } : {}),
           };
+          if (action.state === "review_required" && smsEligible && !needsCatchUp) patch.enabled = true;
           if (Object.keys(patch).length) transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
           return { ...action, ...patch };
         }
@@ -480,6 +524,50 @@ const hasPreparationAuthorization = (action, activationAt) =>
             return { ...action, enabled: true, lastError: null };
           }
           return action;
+        }
+        if (action.actionType === "availability_follow_up") {
+          if (["completed", "skipped", "canceled", "permanent_failure"].includes(action.state)) return action;
+          const channels = availabilityChannels(currentDefaults, currentOverride, "availability_follow_up");
+          const emailBoundary = Date.parse(currentDefaults.availabilityEmailDeliveryActivatedAt || "");
+          const smsBoundary = Date.parse(currentDefaults.automaticSmsDeliveryActivatedAt || "");
+          const dueAt = Date.parse(action.dueAt || "");
+          const eligibleState = ["planned", "pending", "retryable_failure", "claimed"].includes(action.state);
+          const emailEligible = channels.email && currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && dueAt >= emailBoundary;
+          const smsEligible = channels.sms && currentDefaults.automaticSmsDeliveryEnabled === true &&
+            Boolean(currentDefaults.automaticSmsDeliveryAuthorizedBy) && Number.isFinite(smsBoundary) && dueAt >= smsBoundary;
+          const emailAuthorization = action.deliveryAuthorization || (emailEligible && eligibleState ? {
+            kind: "automatic", authorizedAt: now().toISOString(),
+            activationBoundaryAt: currentDefaults.availabilityEmailDeliveryActivatedAt, authorizedBy: null,
+          } : null);
+          const legacyCatchUp = channels.email && currentDefaults.availabilityEmailDeliveryEnabled === true &&
+            Number.isFinite(emailBoundary) && dueAt < emailBoundary &&
+            Boolean(action.relatedFormId || cycle.availabilityFormIds?.length) && !emailAuthorization && canAuthorizeHistoricalEmail(action);
+          const hasSmsPath = smsEligible && Boolean(action.relatedFormId || cycle.availabilityFormIds?.length);
+          const nextState = legacyCatchUp && !hasSmsPath ? "review_required"
+            : action.state === "review_required" && hasSmsPath ? "pending"
+              : action.state === "planned" ? "pending" : action.state;
+          const enabled = action.state === "claimed" ? action.enabled
+            : eligibleState && Boolean(action.relatedFormId || cycle.availabilityFormIds?.length) &&
+              (emailEligible && Boolean(emailAuthorization) || smsEligible);
+          const canRun = ["pending", "retryable_failure"].includes(nextState) && enabled;
+          const patch = {
+            notificationChannels: { email: channels.email, sms: channels.sms },
+            ...(emailAuthorization ? { deliveryAuthorization: emailAuthorization } : {}),
+            state: nextState,
+            enabled: canRun,
+            ...(legacyCatchUp && !hasSmsPath ? { requiresCatchUpAuthorization: true,
+              lastError: "This action predates email activation and needs explicit administrator catch-up authorization." }
+              : hasSmsPath ? { requiresCatchUpAuthorization: false, lastError: null }
+                : channels.sms && !smsEligible ? { lastError: "Automatic SMS is not authorized for this action date; historical SMS catch-up is withheld." }
+                  : {}),
+            ...((action.state !== nextState || action.enabled !== canRun ||
+              JSON.stringify(action.notificationChannels || {}) !== JSON.stringify({ email: channels.email, sms: channels.sms }) ||
+              (emailAuthorization && JSON.stringify(action.deliveryAuthorization || {}) !== JSON.stringify(emailAuthorization)))
+              ? { updatedAt: now().toISOString() } : {}),
+          };
+          transaction.set(firestore.collection(collections.teamSchedulingActions).doc(action.actionId), patch, { merge: true });
+          return { ...action, ...patch };
         }
         if (!runnableTypes.has(action.actionType)) return action;
         if (["availability_follow_up", "leader_summary"].includes(action.actionType)) {
@@ -662,7 +750,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
   };
 
   const finalizeAction = async ({ action, claimToken, state, result = null, error = null, retryAt = null,
-    enabledOverride, releaseAttempt = false, enableEmailDelivery = false, deliveryAuthorization = null,
+    enabledOverride, releaseAttempt = false, enableEmailDelivery = false, enableAvailabilitySms = false, deliveryAuthorization = null,
     requiresCatchUpAuthorization = false, enableDraftReadyNotification = false,
     draftReadyNotificationAuthorization = null }) => {
     const actionRef = firestore.collection(collections.teamSchedulingActions).doc(action.actionId);
@@ -733,16 +821,16 @@ const hasPreparationAuthorization = (action, activationAt) =>
         if (["planned", "pending"].includes(currentDelivery.state) && !currentDelivery.lastFailureClassification) {
           transaction.set(emailDeliveryRef, {
             state: currentDelivery.state === "retryable_failure" ? "retryable_failure" : "pending",
-            enabled: enableEmailDelivery && Boolean(deliveryAuthorization),
+            enabled: (enableEmailDelivery && Boolean(deliveryAuthorization)) || enableAvailabilitySms,
             relatedFormId: result.formId,
             dueAt: currentDelivery.dueAt || action.dueAt,
             ...(deliveryAuthorization && !currentDelivery.deliveryAuthorization ? { deliveryAuthorization } : {}),
             requiresCatchUpAuthorization,
-            result: { ...(currentDelivery.result || {}), lifecycle: "awaiting_email_delivery",
+            result: { ...(currentDelivery.result || {}), lifecycle: "awaiting_availability_delivery",
               ...(requiresCatchUpAuthorization ? { reason: "catch_up_authorization_required" } : {}) },
-            lastError: deliveryAuthorization ? null : requiresCatchUpAuthorization
+            lastError: deliveryAuthorization || enableAvailabilitySms ? null : requiresCatchUpAuthorization
               ? "This open availability request needs explicit administrator catch-up authorization."
-              : "Email delivery remains disabled until an authorized live run.",
+              : "No authorized availability delivery channel is selected.",
             updatedAt: timestamp,
           }, { merge: true });
         } else if (currentDelivery.state === "claimed" && !currentDelivery.relatedFormId) {
@@ -837,11 +925,12 @@ const hasPreparationAuthorization = (action, activationAt) =>
       }
       return { eligible: true, church, defaults, team, cycle };
     }
+    const leaderSummary = action.actionType === "leader_summary";
     const emailAction = ["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType);
-    if (emailAction && defaults.availabilityEmailDeliveryEnabled !== true) {
+    if (leaderSummary && defaults.availabilityEmailDeliveryEnabled !== true) {
       return { eligible: false, reason: "Automatic availability email is disabled for this church." };
     }
-    if (emailAction && (!action.deliveryAuthorization ||
+    if (leaderSummary && (!action.deliveryAuthorization ||
         !["automatic", "catch_up"].includes(action.deliveryAuthorization.kind) ||
         !Number.isFinite(Date.parse(action.deliveryAuthorization.authorizedAt || "")) ||
         !Number.isFinite(Date.parse(action.deliveryAuthorization.activationBoundaryAt || "")))) {
@@ -881,7 +970,13 @@ const hasPreparationAuthorization = (action, activationAt) =>
       });
     });
     if (published) return { eligible: false, reason: "A published schedule already exists for this period." };
-    return { eligible: true, church, defaults, team, cycle };
+    const notificationPurpose = action.actionType === "availability_follow_up" ? "availability_follow_up" : "availability_request";
+    const selectedChannels = emailAction && !leaderSummary
+      ? availabilityChannels(defaults, override, notificationPurpose)
+      : { email: leaderSummary, sms: false, channel: leaderSummary ? "email" : "off" };
+    return { eligible: true, church, defaults, team, cycle, selectedChannels,
+      automaticEmailAuthorized: Boolean(action.deliveryAuthorization && ["automatic", "catch_up"].includes(action.deliveryAuthorization.kind)),
+      automaticSmsAuthorized: defaults.automaticSmsDeliveryEnabled === true && Boolean(defaults.automaticSmsDeliveryAuthorizedBy) };
   };
 
   const discoverAndEnsure = async ({ dryRun, churchId, teamId, periodId, requestedCycleId, deadlineAt, signal, mode }) => {
@@ -1573,7 +1668,15 @@ const hasPreparationAuthorization = (action, activationAt) =>
     for (const candidate of candidates) {
       if (signal?.aborted || now().getTime() >= stopAt || now().getTime() - startedAt >= limits.budgetMs) break;
       if (counts.claimed >= maxActions) break;
-      if (["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(candidate.actionType) && mode !== "live") continue;
+      if (["leader_summary", "draft_ready_notification"].includes(candidate.actionType) && mode !== "live") continue;
+      if (["availability_email_delivery", "availability_follow_up"].includes(candidate.actionType) && mode !== "live") {
+        const [defaults, override] = await Promise.all([
+          getData(collections.teamSchedulingAutomationSettings, settingsId(candidate.churchId)),
+          getData(collections.teamSchedulingAutomationSettings, settingsId(candidate.churchId, candidate.teamId)),
+        ]);
+        const purpose = candidate.actionType === "availability_follow_up" ? "availability_follow_up" : "availability_request";
+        if (!availabilityChannels(defaults, override, purpose).sms) continue;
+      }
       const runClaimToken = randomUUID();
       const action = await claimAction({ candidate, runId, claimToken: runClaimToken, scope: candidate.scope });
       if (!action) continue;
@@ -1932,16 +2035,6 @@ const hasPreparationAuthorization = (action, activationAt) =>
             continue;
           }
           if (["availability_email_delivery", "availability_follow_up", "leader_summary"].includes(action.actionType)) {
-            if (mode !== "live") continue;
-            if (!automaticEmailDeliveryEnabled || !emailDeliveryConfigured) {
-              const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending", enabledOverride: false,
-                error: !automaticEmailDeliveryEnabled ? "The server automatic email gate is disabled." : "Resend email delivery is not configured.",
-                result: { lifecycle: "email_delivery_blocked", reason: !automaticEmailDeliveryEnabled ? "environment_gate_disabled" : "provider_unavailable" },
-                releaseAttempt: true });
-              if (finalized) counts.waitingForDelivery += 1;
-              else counts.staleClaims += 1;
-              continue;
-            }
             if (!await renewClaim({ action, claimToken: runClaimToken })) {
               heartbeatLost = true;
               counts.staleClaims += 1;
@@ -1962,54 +2055,119 @@ const hasPreparationAuthorization = (action, activationAt) =>
               continue;
             }
             const purpose = action.actionType === "availability_email_delivery" ? "availability_request" : action.actionType;
-            const delivery = await deliverAvailabilityEmails({
-              churchId: action.churchId,
-              teamId: action.teamId,
-              cycle: current.cycle,
-              formId,
-              purpose,
-              action,
-              now,
-              operationId: `scheduling-${purpose}-${action.cycleId}`,
-              runId,
-            });
-            if (delivery?.blocked) {
-              const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending", enabledOverride: false,
-                error: delivery.reason || "Automatic email delivery is temporarily blocked.",
-                result: { lifecycle: "email_delivery_blocked", ...delivery }, releaseAttempt: true });
-              if (finalized) counts.waitingForDelivery += 1;
-              else counts.staleClaims += 1;
-              logger.info({ event: "scheduling_processor.availability_email_delivery", runId, operationMode: mode,
-                churchId: action.churchId, teamId: action.teamId, periodId: action.periodId,
-                cycleId: action.cycleId, actionId: action.actionId, lifecycle: "blocked",
-                reason: delivery.reason || "delivery_blocked" });
+            const emailSelected = action.actionType === "leader_summary" || current.selectedChannels?.email === true;
+            const smsSelected = action.actionType !== "leader_summary" && current.selectedChannels?.sms === true;
+            let emailDelivery;
+            if (!emailSelected) emailDelivery = { completed: true, skipped: true, neutral: true };
+            else if (mode !== "live") emailDelivery = { completed: false, blocked: true, executeDeferred: true,
+              reason: "The existing execute-mode email contract defers provider delivery until a live run." };
+            else {
+              try {
+                emailDelivery = await deliverAvailabilityEmails({ churchId: action.churchId, teamId: action.teamId,
+                  cycle: current.cycle, formId, purpose, action, now,
+                  operationId: `scheduling-${purpose}-${action.cycleId}`, runId });
+              } catch (error) {
+                emailDelivery = { completed: false, blocked: true,
+                  retryAt: new Date(now().getTime() + 30_000).toISOString(),
+                  reason: error?.message || "Availability email delivery could not be completed." };
+              }
+            }
+            let smsDelivery = { completed: true, skipped: true, neutral: true };
+            if (smsSelected) {
+              if (!await renewClaim({ action, claimToken: runClaimToken })) {
+                heartbeatLost = true;
+                counts.staleClaims += 1;
+                continue;
+              }
+              smsDelivery = await deliverAvailabilitySms({ churchId: action.churchId, teamId: action.teamId,
+                cycle: current.cycle, formId, purpose, action, claimToken: runClaimToken,
+                mode, runId, now, smsRunContext });
+            }
+            if (heartbeatLost) {
+              counts.staleClaims += 1;
               continue;
             }
-            const completed = Boolean(delivery?.completed);
-            const finalized = await finalizeAction({ action, claimToken: runClaimToken,
-              state: delivery?.reviewRequired ? "review_required" : delivery?.skipped ? "skipped" : completed ? "completed" : delivery?.retryAt ? "retryable_failure" : "pending",
-              enabledOverride: delivery?.reviewRequired ? false : !completed,
-              error: delivery?.reason || null,
-              result: { lifecycle: "availability_email_delivery", ...delivery },
-              retryAt: delivery?.retryAt || null,
-              releaseAttempt: Boolean(delivery?.retryAt),
+            const selected = [emailSelected ? emailDelivery : null, smsSelected ? smsDelivery : null].filter(Boolean);
+            const pending = selected.some((delivery) => !delivery.completed &&
+              !delivery.reviewRequired && !delivery.catchUpRequired);
+            const reviewRequired = selected.some((delivery) => delivery.reviewRequired === true);
+            const retryAtValues = selected.map((delivery) => Date.parse(delivery.retryAt || "")).filter(Number.isFinite);
+            const retryAt = retryAtValues.length ? new Date(Math.min(...retryAtValues)).toISOString() : null;
+            const allSkipped = selected.length > 0 && selected.every((delivery) => delivery.skipped === true || delivery.neutral === true);
+            const completed = !pending && !reviewRequired;
+            const emailLifecycle = emailDelivery.lifecycle ||
+              (Number(emailDelivery.responseMetadataReviewCount || 0) > 0 ? "response_metadata_review_required"
+                : Number(emailDelivery.initialNotificationUncertainCount || 0) > 0 ? "initial_notification_uncertain"
+                  : emailDelivery.reviewRequired ? "email_review_required" : "availability_email_delivery");
+            const lifecycle = action.actionType === "leader_summary" ? emailLifecycle
+              : emailSelected && !smsSelected ? emailLifecycle
+              : smsSelected && !emailSelected ? smsDelivery.lifecycle || "availability_sms_delivery"
+                : "availability_channel_delivery";
+            const state = reviewRequired && !pending ? "review_required"
+              : allSkipped ? "skipped" : completed ? "completed"
+                : retryAt ? "retryable_failure" : "pending";
+            const errors = selected.map((delivery) => delivery.reason).filter(Boolean);
+            const error = errors[0] || null;
+            const combined = { lifecycle, purpose,
+              channels: { email: emailSelected ? emailDelivery : { selected: false, completed: true },
+                sms: smsSelected ? smsDelivery : { selected: false, completed: true } },
+              emailSelected, smsSelected,
+              recipientCount: Number(emailDelivery.recipientCount || 0),
+              acceptedCount: Number(emailDelivery.acceptedCount || 0),
+              emailEligibleCount: Number(emailDelivery.emailEligibleCount || 0),
+              noEmailContactCount: Number(emailDelivery.noEmailContactCount || 0),
+              preferenceSkippedCount: Number(emailDelivery.preferenceSkippedCount || 0),
+              failedCount: Number(emailDelivery.failedCount || 0),
+              suppressedCount: Number(emailDelivery.suppressedCount || 0),
+              retryableFailureCount: Number(emailDelivery.retryableFailureCount || 0),
+              uncertainCount: Number(emailDelivery.uncertainCount || 0),
+              pendingCount: Number(emailDelivery.pendingCount || 0),
+              intentCount: Number(emailDelivery.intentCount || 0),
+              responsesReceived: Number(emailDelivery.responsesReceived || 0),
+              responsesOutstanding: Number(emailDelivery.responsesOutstanding || 0),
+              volunteersRequested: Number(emailDelivery.volunteersRequested || 0),
+              initialNotificationUncertainCount: Number(emailDelivery.initialNotificationUncertainCount || 0),
+              initialNotificationNotAcceptedCount: Number(emailDelivery.initialNotificationNotAcceptedCount || 0),
+              lateInitialNotificationSkippedCount: Number(emailDelivery.lateInitialNotificationSkippedCount || 0),
+              responseMetadataReviewCount: Number(emailDelivery.responseMetadataReviewCount || 0),
+              smsRecipientCount: Number(smsDelivery.smsRecipientCount || 0),
+              smsEligibleCount: Number(smsDelivery.smsEligibleCount || 0),
+              smsPreparedCount: Number(smsDelivery.smsPreparedCount || 0),
+              smsPendingCount: Number(smsDelivery.smsPendingCount || 0),
+              smsSegmentCount: Number(smsDelivery.smsSegmentCount || 0),
+              smsAcceptedCount: Number(smsDelivery.smsAcceptedCount || 0),
+              smsAcceptedSegmentCount: Number(smsDelivery.smsAcceptedSegmentCount || 0),
+              smsDeliveredCount: Number(smsDelivery.smsDeliveredCount || 0),
+              smsFailedCount: Number(smsDelivery.smsFailedCount || 0),
+              smsRetryableFailureCount: Number(smsDelivery.smsRetryableFailureCount || 0),
+              smsUncertainCount: Number(smsDelivery.smsUncertainCount || 0),
+              smsReviewRequiredCount: Number(smsDelivery.smsReviewRequiredCount || 0),
+              smsExcludedCount: Number(smsDelivery.smsExcludedCount || 0),
+              smsMissingConsentCount: Number(smsDelivery.smsMissingConsentCount || 0),
+              smsOptedOutCount: Number(smsDelivery.smsOptedOutCount || 0),
+              smsNoMobileCount: Number(smsDelivery.smsNoMobileCount || 0),
+              smsSharedNumberCount: Number(smsDelivery.smsSharedNumberCount || 0),
+              ...(errors.length ? { reason: error } : {}) };
+            const blockedWithoutRetry = selected.some((delivery) => delivery.blocked && !delivery.retryAt);
+            const finalized = await finalizeAction({ action, claimToken: runClaimToken, state,
+              enabledOverride: state === "retryable_failure" || state === "pending" && !blockedWithoutRetry,
+              error, result: combined, retryAt,
+              releaseAttempt: Boolean(retryAt || blockedWithoutRetry || smsDelivery.preparedOnly || emailDelivery.executeDeferred),
             });
-            if (finalized && delivery?.skipped) counts.skipped += 1;
-            else if (finalized && completed) counts.completed += 1;
-            else if (finalized && delivery?.reviewRequired) counts.reviewRequired += 1;
-            else if (finalized) counts.waitingForDelivery += 1;
-            else counts.staleClaims += 1;
-            logger.info({ event: "scheduling_processor.availability_email_delivery", runId, operationMode: mode,
+            if (!finalized) counts.staleClaims += 1;
+            else if (state === "skipped") counts.skipped += 1;
+            else if (state === "completed") counts.completed += 1;
+            else if (state === "review_required") counts.reviewRequired += 1;
+            else if (state === "retryable_failure" && purpose === "availability_follow_up" &&
+              emailDelivery.lifecycle === "waiting_for_initial_acceptance_interval") counts.waitingForDelivery += 1;
+            else if (state === "retryable_failure") counts.retryableFailures += 1;
+            else counts.waitingForDelivery += 1;
+            logger.info({ event: "scheduling_processor.availability_channel_delivery", runId, operationMode: mode,
               churchId: action.churchId, teamId: action.teamId, periodId: action.periodId,
-              cycleId: action.cycleId, actionId: action.actionId,
-              lifecycle: delivery?.lifecycle || (delivery?.reviewRequired ? "review_required" : completed ? "completed" : "pending"),
-              recipientCount: Number(delivery?.recipientCount || 0),
-              emailEligibleCount: Number(delivery?.emailEligibleCount || 0),
-              acceptedCount: Number(delivery?.acceptedCount || 0),
-              noEmailContactCount: Number(delivery?.noEmailContactCount || 0),
-              failedCount: Number(delivery?.failedCount || 0),
-              uncertainCount: Number(delivery?.uncertainCount || 0),
-              pendingCount: Number(delivery?.pendingCount || 0) });
+              cycleId: action.cycleId, actionId: action.actionId, purpose, emailSelected, smsSelected,
+              lifecycle: state, acceptedCount: combined.acceptedCount,
+              smsAcceptedCount: combined.smsAcceptedCount, smsPendingCount: combined.smsPendingCount,
+              smsEligibleCount: combined.smsEligibleCount, smsReviewRequiredCount: combined.smsReviewRequiredCount });
             continue;
           }
           const waitingReason = "This action is waiting for availability notification delivery to be enabled.";
@@ -2033,11 +2191,18 @@ const hasPreparationAuthorization = (action, activationAt) =>
         const emailActivatedAt = Date.parse(current.defaults?.availabilityEmailDeliveryActivatedAt || "");
         const emailDeliveryActive = current.defaults?.availabilityEmailDeliveryEnabled === true;
         const emailActionDateIsFuture = Number.isFinite(emailActivatedAt) && Date.parse(action.dueAt || "") >= emailActivatedAt;
+        const selectedChannels = availabilityChannels(current.defaults, current.override, "availability_request");
         const emailAuthorizedThisRun = mode === "live" && automaticEmailDeliveryEnabled && emailDeliveryConfigured &&
-          emailDeliveryActive && emailActionDateIsFuture;
+          emailDeliveryActive && emailActionDateIsFuture && selectedChannels.email;
+        const smsActivatedAt = Date.parse(current.defaults?.automaticSmsDeliveryActivatedAt || "");
+        const smsActionDateIsFuture = Number.isFinite(smsActivatedAt) && Date.parse(action.dueAt || "") >= smsActivatedAt;
+        const smsAuthorizedThisRun = mode !== "dry-run" && selectedChannels.sms &&
+          current.defaults?.automaticSmsDeliveryEnabled === true && Boolean(current.defaults?.automaticSmsDeliveryAuthorizedBy) &&
+          smsActionDateIsFuture;
         const finalized = await finalizeAction({ action, claimToken: runClaimToken,
           state: result.skipped ? "skipped" : "completed",
           enableEmailDelivery: emailAuthorizedThisRun,
+          enableAvailabilitySms: smsAuthorizedThisRun,
           deliveryAuthorization: emailAuthorizedThisRun
             ? { kind: "automatic", authorizedAt: now().toISOString(),
                 activationBoundaryAt: current.defaults.availabilityEmailDeliveryActivatedAt, authorizedBy: null }
@@ -2191,7 +2356,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
     const startedAt = now().getTime();
     const startIso = now().toISOString();
     const safeLimit = Number(limit ?? limits.actionsPerRun);
-    const smsRunContext = mode === "live" ? createSmsRunContext() : null;
+    const smsRunContext = mode !== "dry-run" ? createSmsRunContext() : null;
     let selectedCycle = null;
     const selectedCycleLookupId = requestedCycleId || (churchId && teamId && periodId
       ? cycleId(churchId, teamId, periodId) : "");

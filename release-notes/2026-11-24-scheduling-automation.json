@@ -3,5 +3,5 @@
   "date": "2026-11-24",
   "type": "improved",
   "title": "Automatic availability collection",
-  "description": "Churches can prepare availability forms and, when enabled, send initial requests, nonresponder reminders, and leader summaries while tracking each result; email stays opt-in and manual SMS is unchanged."
+  "description": "Churches can prepare availability forms and, when enabled, send initial requests, nonresponder reminders, and leader summaries while tracking each result; email remains opt-in, and initial requests and follow-ups can use separately authorized SMS."
 }

@@ -240,6 +240,7 @@ export const COLLECTIONS = {
   notificationDeliveries: "notificationDeliveries",
   notificationIntents: "notificationIntents",
   notificationBatches: "notificationBatches",
+  notificationDeliveryFences: "notificationDeliveryFences",
   smsInboundCommands: "smsInboundCommands",
   smsConsents: "smsConsents",
   churchMessagingConfigs: "churchMessagingConfigs",
@@ -7561,6 +7562,7 @@ export const runSchedulingAutomationProcessor = (options = {}) => {
     createAvailabilityRequest: teamsAuthHandlers.createAutomatedAvailabilityRequest,
     prepareScheduleDraft: teamsAuthHandlers.prepareAutomatedDraftSchedule,
     deliverAvailabilityEmails: teamsAuthHandlers.deliverAutomatedAvailabilityEmails,
+    deliverAvailabilitySms: (options = {}) => notificationIntentHandlers.dispatchAvailabilityAutomatically(options),
     deliverDraftReadyNotification: teamsAuthHandlers.deliverAutomatedDraftReadyNotification,
     deliverPublishedScheduleNotification: teamsAuthHandlers.deliverAutomatedPublishedScheduleNotification,
     createSmsRunContext: notificationIntentHandlers.createAutomaticScheduleSmsRunContext,
@@ -7632,6 +7634,8 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
     teamsAuthHandlers.prepareAvailabilityNotificationRecipients(...args),
   resolveAvailabilityNotificationContext: (...args) =>
     teamsAuthHandlers.resolveAvailabilityNotificationContext(...args),
+  getAvailabilityEmailInitialAcceptance: (...args) =>
+    teamsAuthHandlers.getAutomatedAvailabilityEmailInitialAcceptance(...args),
   resolveScheduleNotificationContext: (...args) =>
     teamsAuthHandlers.resolveScheduleNotificationContext(...args),
   prepareScheduleInitialSmsRecipients: (...args) =>

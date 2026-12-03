@@ -8,6 +8,7 @@ import {
   SchedulingCycleValidationError,
   normalizeSchedulingAutomationSettings,
   planSchedulingCycle,
+  resolveAvailabilityNotificationChannel,
   resolveEffectiveSchedulingSettings,
   schedulingActionIdFor,
   schedulingCycleIdFor,
@@ -114,6 +115,10 @@ export const createSchedulingCycleHandlers = ({
       automaticPublishedScheduleNotificationsDisabledAt: null,
       publishedScheduleNotificationChannel: "off",
       publishedScheduleNotificationChannelRevision: 0,
+      availabilityRequestNotificationChannel: "off",
+      availabilityFollowUpNotificationChannel: "off",
+      availabilityRequestNotificationChannelRevision: 0,
+      availabilityFollowUpNotificationChannelRevision: 0,
       automaticSmsDeliveryEnabled: false,
       automaticSmsDeliveryActivatedAt: null,
       automaticSmsDeliveryDisabledAt: null,
@@ -148,6 +153,10 @@ export const createSchedulingCycleHandlers = ({
       automaticPublishedScheduleNotificationsMode: "inherit",
       publishedScheduleNotificationChannelMode: "inherit",
       publishedScheduleNotificationChannel: null,
+      availabilityRequestNotificationChannelMode: "inherit",
+      availabilityRequestNotificationChannel: null,
+      availabilityFollowUpNotificationChannelMode: "inherit",
+      availabilityFollowUpNotificationChannel: null,
       automaticAssignmentConfirmationFollowUpsMode: "inherit",
       automaticAssignmentConfirmationFollowUpAfterDays: null,
       automaticUpcomingServiceRemindersMode: "inherit",
@@ -157,8 +166,20 @@ export const createSchedulingCycleHandlers = ({
       createdAt: null,
       updatedAt: null,
     } : null;
+    for (const [purpose, field] of [
+      ["availability_request", "availabilityRequestNotificationChannel"],
+      ["availability_follow_up", "availabilityFollowUpNotificationChannel"],
+    ]) {
+      if (!Object.hasOwn(defaults, field)) {
+        defaults[field] = resolveAvailabilityNotificationChannel({ defaults, purpose });
+      }
+    }
     const effective = resolveEffectiveSchedulingSettings({ defaults, override });
-    return { defaults, override, effective };
+    const availabilityNotificationChannels = {
+      availabilityRequest: resolveAvailabilityNotificationChannel({ defaults, override, purpose: "availability_request" }),
+      availabilityFollowUp: resolveAvailabilityNotificationChannel({ defaults, override, purpose: "availability_follow_up" }),
+    };
+    return { defaults, override, effective, availabilityNotificationChannels };
   };
 
   const sendError = (res, error, fallback) => res
@@ -197,6 +218,11 @@ export const createSchedulingCycleHandlers = ({
           "automaticSmsDeliveryAuthorizedBy", "automaticSmsDeliveryAuthorizedAt", "automaticSmsDeliveryAuthorizationRevision"]) {
           if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
         }
+        for (const field of ["availabilityRequestNotificationChannel", "availabilityFollowUpNotificationChannel",
+          "availabilityRequestNotificationChannelRevision", "availabilityFollowUpNotificationChannelRevision",
+          "availabilityRequestNotificationChannelUpdatedAt", "availabilityFollowUpNotificationChannelUpdatedAt"]) {
+          if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
+        }
         transaction.set(ref, next, { merge: false });
         return next;
       });
@@ -214,6 +240,11 @@ export const createSchedulingCycleHandlers = ({
         "automaticSmsDeliveryAuthorizedBy", "automaticSmsDeliveryAuthorizedAt", "automaticSmsDeliveryAuthorizationRevision"]) {
         if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
       }
+      for (const field of ["availabilityRequestNotificationChannel", "availabilityFollowUpNotificationChannel",
+        "availabilityRequestNotificationChannelRevision", "availabilityFollowUpNotificationChannelRevision",
+        "availabilityRequestNotificationChannelUpdatedAt", "availabilityFollowUpNotificationChannelUpdatedAt"]) {
+        if (!Object.hasOwn(next, field) && Object.hasOwn(current || {}, field)) next[field] = current[field];
+      }
       await setDoc(collection, id, next, { merge: false });
       return next;
     });
@@ -224,7 +255,7 @@ export const createSchedulingCycleHandlers = ({
       const churchId = String(req.params.churchId || "").trim();
       const teamId = String(req.query?.teamId || "").trim();
       const { church, team } = await authorizeScope(req, churchId, teamId);
-      const { defaults, override, effective } = await readSettings(churchId, teamId);
+      const { defaults, override, effective, availabilityNotificationChannels } = await readSettings(churchId, teamId);
       const smsDeliveryReadiness = await getSmsDeliveryReadiness(churchId);
       const periodId = String(req.query?.period || "").trim();
       const savedCycle = teamId && /^\d{4}-(0[1-9]|1[0-2])$/.test(periodId)
@@ -291,6 +322,7 @@ export const createSchedulingCycleHandlers = ({
         defaults,
         override,
         effective,
+        availabilityNotificationChannels,
         ...smsDeliveryReadiness,
         savedCycle,
         savedActions,
@@ -378,6 +410,14 @@ export const createSchedulingCycleHandlers = ({
       const actor = await requireAdminSession(req, churchId);
       await readChurch(churchId);
       const settings = normalizeSchedulingAutomationSettings(req.body?.settings);
+      const requestChannel = req.body?.availabilityRequestNotificationChannel;
+      const followUpChannel = req.body?.availabilityFollowUpNotificationChannel;
+      for (const [channel, label] of [[requestChannel, "Initial availability requests"],
+        [followUpChannel, "Availability follow-ups"]]) {
+        if (channel !== undefined && !["off", "email", "sms", "both"].includes(channel)) {
+          throw httpError(400, `${label} must use Off, Email, SMS, or Both.`);
+        }
+      }
       const expectedRevision = revisionNumber(req.body?.revision);
       const id = defaultsId(churchId);
       const saved = await saveRevisionedSettings({
@@ -389,6 +429,10 @@ export const createSchedulingCycleHandlers = ({
           const reminderTimingChanged = !current ||
             Number(current.settings?.upcomingServiceReminderAfterDays ?? 7) !== settings.upcomingServiceReminderAfterDays ||
             String(current.settings?.localExecutionTime || "09:00") !== settings.localExecutionTime;
+          const nextRequestChannel = requestChannel ?? current?.availabilityRequestNotificationChannel ??
+            (current?.availabilityEmailDeliveryEnabled === true ? "email" : "off");
+          const nextFollowUpChannel = followUpChannel ?? current?.availabilityFollowUpNotificationChannel ??
+            (current?.availabilityEmailDeliveryEnabled === true ? "email" : "off");
           return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
@@ -405,6 +449,16 @@ export const createSchedulingCycleHandlers = ({
           availabilityEmailDeliveryEnabled: current?.availabilityEmailDeliveryEnabled === true,
           availabilityEmailDeliveryActivatedAt: current?.availabilityEmailDeliveryActivatedAt || null,
           availabilityEmailDeliveryDisabledAt: current?.availabilityEmailDeliveryDisabledAt || null,
+          availabilityRequestNotificationChannel: nextRequestChannel,
+          availabilityFollowUpNotificationChannel: nextFollowUpChannel,
+          availabilityRequestNotificationChannelRevision: Number(current?.availabilityRequestNotificationChannelRevision || 0) +
+            (nextRequestChannel === resolveAvailabilityNotificationChannel({ defaults: current, purpose: "availability_request" }) ? 0 : 1),
+          availabilityFollowUpNotificationChannelRevision: Number(current?.availabilityFollowUpNotificationChannelRevision || 0) +
+            (nextFollowUpChannel === resolveAvailabilityNotificationChannel({ defaults: current, purpose: "availability_follow_up" }) ? 0 : 1),
+          availabilityRequestNotificationChannelUpdatedAt: nextRequestChannel === resolveAvailabilityNotificationChannel({ defaults: current, purpose: "availability_request" })
+            ? current?.availabilityRequestNotificationChannelUpdatedAt || timestamp : timestamp,
+          availabilityFollowUpNotificationChannelUpdatedAt: nextFollowUpChannel === resolveAvailabilityNotificationChannel({ defaults: current, purpose: "availability_follow_up" })
+            ? current?.availabilityFollowUpNotificationChannelUpdatedAt || timestamp : timestamp,
           availabilitySmsDeliveryEnabled: false,
           automaticPublishedScheduleNotificationsEnabled: current?.automaticPublishedScheduleNotificationsEnabled === true,
           automaticPublishedScheduleNotificationsActivatedAt: current?.automaticPublishedScheduleNotificationsActivatedAt || null,
@@ -429,7 +483,11 @@ export const createSchedulingCycleHandlers = ({
           });
         },
       });
-      await recordSettingsAudit({ actor, churchId, revision: saved.revision });
+      await recordSettingsAudit({ actor, churchId, revision: saved.revision,
+        details: { availabilityRequestNotificationChannel: saved.availabilityRequestNotificationChannel,
+          availabilityRequestNotificationChannelRevision: saved.availabilityRequestNotificationChannelRevision,
+          availabilityFollowUpNotificationChannel: saved.availabilityFollowUpNotificationChannel,
+          availabilityFollowUpNotificationChannelRevision: saved.availabilityFollowUpNotificationChannelRevision } });
       return res.json({ success: true, defaults: saved });
     } catch (error) {
       return sendError(res, error, "Could not save church scheduling defaults.");
@@ -464,6 +522,22 @@ export const createSchedulingCycleHandlers = ({
       const publishedChannel = req.body?.publishedScheduleNotificationChannel;
       if (publishedChannel !== undefined && !["off", "email", "sms", "both"].includes(publishedChannel)) {
         throw httpError(400, "Choose Off, Email, SMS, or Both for this team's published schedule notifications.");
+      }
+      const requestChannelMode = req.body?.availabilityRequestNotificationChannelMode;
+      const requestChannel = req.body?.availabilityRequestNotificationChannel;
+      const followUpChannelMode = req.body?.availabilityFollowUpNotificationChannelMode;
+      const followUpChannel = req.body?.availabilityFollowUpNotificationChannel;
+      if (requestChannelMode !== undefined && !["inherit", "override"].includes(requestChannelMode)) {
+        throw httpError(400, "Choose inherited initial availability request channels or set a team override.");
+      }
+      if (followUpChannelMode !== undefined && !["inherit", "override"].includes(followUpChannelMode)) {
+        throw httpError(400, "Choose inherited availability follow-up channels or set a team override.");
+      }
+      for (const [channel, label] of [[requestChannel, "Initial availability requests"],
+        [followUpChannel, "Availability follow-ups"]]) {
+        if (channel !== undefined && channel !== null && !["off", "email", "sms", "both"].includes(channel)) {
+          throw httpError(400, `${label} must use Off, Email, SMS, or Both.`);
+        }
       }
       const confirmationFollowUpsMode = req.body?.automaticAssignmentConfirmationFollowUpsMode;
       if (confirmationFollowUpsMode !== undefined && !["inherit", "customize", "disabled"].includes(confirmationFollowUpsMode)) {
@@ -503,6 +577,16 @@ export const createSchedulingCycleHandlers = ({
           const reminderTimingChanged = nextReminderMode !== previousReminderMode ||
             (nextReminderMode === "customize" && Number(upcomingServiceReminderAfterDays ??
               current?.automaticUpcomingServiceReminderAfterDays ?? 7) !== Number(current?.automaticUpcomingServiceReminderAfterDays ?? 7));
+          const nextRequestChannelMode = requestChannelMode || current?.availabilityRequestNotificationChannelMode || "inherit";
+          const nextRequestChannel = nextRequestChannelMode === "override"
+            ? normalizePublishedScheduleNotificationChannel(requestChannel ?? current?.availabilityRequestNotificationChannel, "off") : null;
+          const nextFollowUpChannelMode = followUpChannelMode || current?.availabilityFollowUpNotificationChannelMode || "inherit";
+          const nextFollowUpChannel = nextFollowUpChannelMode === "override"
+            ? normalizePublishedScheduleNotificationChannel(followUpChannel ?? current?.availabilityFollowUpNotificationChannel, "off") : null;
+          const previousRequestChannel = current?.availabilityRequestNotificationChannelMode === "override"
+            ? current.availabilityRequestNotificationChannel || "off" : null;
+          const previousFollowUpChannel = current?.availabilityFollowUpNotificationChannelMode === "override"
+            ? current.availabilityFollowUpNotificationChannel || "off" : null;
           return ({
           ...(current?.createdAt ? { createdAt: current.createdAt } : { createdAt: timestamp }),
           settingsId: id,
@@ -518,6 +602,20 @@ export const createSchedulingCycleHandlers = ({
           publishedScheduleNotificationChannel: (publishedChannelMode || current?.publishedScheduleNotificationChannelMode) === "override"
             ? normalizePublishedScheduleNotificationChannel(publishedChannel ?? current?.publishedScheduleNotificationChannel, "off")
             : null,
+          availabilityRequestNotificationChannelMode: nextRequestChannelMode,
+          availabilityRequestNotificationChannel: nextRequestChannel,
+          availabilityRequestNotificationChannelRevision: Number(current?.availabilityRequestNotificationChannelRevision || 0) +
+            (previousRequestChannel === nextRequestChannel && (current?.availabilityRequestNotificationChannelMode || "inherit") === nextRequestChannelMode ? 0 : 1),
+          availabilityRequestNotificationChannelUpdatedAt: previousRequestChannel === nextRequestChannel &&
+            (current?.availabilityRequestNotificationChannelMode || "inherit") === nextRequestChannelMode
+            ? current?.availabilityRequestNotificationChannelUpdatedAt || timestamp : timestamp,
+          availabilityFollowUpNotificationChannelMode: nextFollowUpChannelMode,
+          availabilityFollowUpNotificationChannel: nextFollowUpChannel,
+          availabilityFollowUpNotificationChannelRevision: Number(current?.availabilityFollowUpNotificationChannelRevision || 0) +
+            (previousFollowUpChannel === nextFollowUpChannel && (current?.availabilityFollowUpNotificationChannelMode || "inherit") === nextFollowUpChannelMode ? 0 : 1),
+          availabilityFollowUpNotificationChannelUpdatedAt: previousFollowUpChannel === nextFollowUpChannel &&
+            (current?.availabilityFollowUpNotificationChannelMode || "inherit") === nextFollowUpChannelMode
+            ? current?.availabilityFollowUpNotificationChannelUpdatedAt || timestamp : timestamp,
           automaticAssignmentConfirmationFollowUpsMode: nextConfirmationMode,
           automaticAssignmentConfirmationFollowUpAfterDays: nextConfirmationMode === "customize"
             ? Number(confirmationFollowUpAfterDays ?? current?.automaticAssignmentConfirmationFollowUpAfterDays ?? 3)
@@ -551,7 +649,13 @@ export const createSchedulingCycleHandlers = ({
           automaticAssignmentConfirmationFollowUpsMode: saved.automaticAssignmentConfirmationFollowUpsMode,
           automaticAssignmentConfirmationFollowUpAfterDays: saved.automaticAssignmentConfirmationFollowUpAfterDays,
           automaticUpcomingServiceRemindersMode: saved.automaticUpcomingServiceRemindersMode,
-          automaticUpcomingServiceReminderAfterDays: saved.automaticUpcomingServiceReminderAfterDays } });
+          automaticUpcomingServiceReminderAfterDays: saved.automaticUpcomingServiceReminderAfterDays,
+          availabilityRequestNotificationChannelMode: saved.availabilityRequestNotificationChannelMode,
+          availabilityRequestNotificationChannel: saved.availabilityRequestNotificationChannel,
+          availabilityRequestNotificationChannelRevision: saved.availabilityRequestNotificationChannelRevision,
+          availabilityFollowUpNotificationChannelMode: saved.availabilityFollowUpNotificationChannelMode,
+          availabilityFollowUpNotificationChannel: saved.availabilityFollowUpNotificationChannel,
+          availabilityFollowUpNotificationChannelRevision: saved.availabilityFollowUpNotificationChannelRevision } });
       return res.json({ success: true, override: saved });
     } catch (error) {
       return sendError(res, error, "Could not save team scheduling settings.");

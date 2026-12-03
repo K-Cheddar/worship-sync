@@ -13694,6 +13694,7 @@ export const createTeamsAuthHandlers = ({
     actorUid,
     scopeData = null,
     channel = "sms",
+    skipResponseDeadlineCheck = false,
   }) => {
     const form = await getDoc(COLLECTIONS.teamIntakeForms, formId);
     if (!form || form.churchId !== churchId || form.archivedAt) {
@@ -13703,7 +13704,7 @@ export const createTeamsAuthHandlers = ({
     // check ensures every requested member still belongs to a Team in its
     // explicit scope when notification recipients are materialized.
     assertTeamIntakeFormIsOpen(form);
-    assertTeamIntakeFormResponseDeadline(form);
+    if (!skipResponseDeadlineCheck) assertTeamIntakeFormResponseDeadline(form);
     const selectedMemberIds = normalizeIdArray(memberIds);
     if (selectedMemberIds.length > 500) {
       throw httpError(400, "Select 500 or fewer volunteers, then try again.");
@@ -13907,6 +13908,8 @@ export const createTeamsAuthHandlers = ({
       ...options,
       now: options.now || (() => new Date()),
     });
+  const getAutomatedAvailabilityEmailInitialAcceptance = (options = {}) =>
+    automatedAvailabilityEmailOperations.getAcceptedInitialContact(options);
   const resolveAvailabilityNotificationContext = async (
     intent,
     actorUid = "",
@@ -13937,7 +13940,9 @@ export const createTeamsAuthHandlers = ({
       }
     }
     assertTeamIntakeFormIsOpen(form);
-    assertTeamIntakeFormResponseDeadline(form);
+    if (intent.automaticAuthorization?.kind !== "automatic_availability") {
+      assertTeamIntakeFormResponseDeadline(form);
+    }
     if (recipient.revokedAt)
       throw httpError(409, "This intake request was revoked.");
     if (recipient.respondedAt && intent.audienceType !== "specific")
@@ -16335,6 +16340,7 @@ export const createTeamsAuthHandlers = ({
     deliverAutomatedUpcomingServiceReminder: (options = {}) => automatedUpcomingServiceReminder.deliver(options),
     deliverAutomatedAvailabilityEmails,
     previewAutomatedAvailabilityEmails,
+    getAutomatedAvailabilityEmailInitialAcceptance,
     ...createSchedulingCycleHandlers({
       COLLECTIONS,
       assertCsrf,

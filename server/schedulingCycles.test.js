@@ -9,11 +9,44 @@ import {
   normalizePublishedScheduleNotificationChannel,
   publishedScheduleNotificationChannelIncludes,
   planSchedulingCycle,
+  resolveAvailabilityNotificationChannel,
   resolveEffectiveSchedulingSettings,
   resolvePublishedScheduleNotificationChannel,
   schedulingActionIdFor,
   schedulingCycleIdFor,
 } from "./schedulingCycles.js";
+
+test("availability notification channels inherit legacy email defaults and allow purpose-specific overrides", () => {
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityEmailDeliveryEnabled: true }, purpose: "availability_request",
+  }), "email");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityEmailDeliveryEnabled: false }, purpose: "availability_request",
+  }), "off");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityRequestNotificationChannel: "sms", availabilityFollowUpNotificationChannel: "both" },
+    purpose: "availability_request",
+  }), "sms");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityRequestNotificationChannel: "sms", availabilityFollowUpNotificationChannel: "both" },
+    purpose: "availability_follow_up",
+  }), "both");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityRequestNotificationChannel: "both" },
+    override: { availabilityRequestNotificationChannelMode: "override", availabilityRequestNotificationChannel: "off" },
+    purpose: "availability_request",
+  }), "off");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityRequestNotificationChannel: "sms" },
+    override: { availabilityRequestNotificationChannelMode: "disabled", availabilityRequestNotificationChannel: "both" },
+    purpose: "availability_request",
+  }), "off");
+  assert.equal(resolveAvailabilityNotificationChannel({
+    defaults: { availabilityRequestNotificationChannel: "sms" },
+    override: { availabilityRequestNotificationChannelMode: "inherit", availabilityRequestNotificationChannel: "both" },
+    purpose: "availability_request",
+  }), "sms");
+});
 
 const effective = (settings = DEFAULT_SCHEDULING_AUTOMATION_SETTINGS, configurationRevision = "church:1") => ({
   mode: "inherit",
