@@ -65,9 +65,10 @@ import mediaCacheMapReducer, { setMediaCacheMap } from "./mediaCacheMapSlice";
 import { overlaySlice } from "./overlaySlice";
 import {
   globalDb as db,
+  globalRemoteContentDb as remoteContentDb,
   globalBroadcastRef,
 } from "../context/controllerInfo";
-import { globalFireDbInfo, globalHostId } from "../context/globalInfo";
+import { getWriteAuthorityRevision, globalFireDbInfo, globalHostId } from "../context/globalInfo";
 import { ref, set, runTransaction, update } from "firebase/database";
 import {
   BibleDisplayInfo,
@@ -139,7 +140,9 @@ import {
 } from "../utils/bibleItemCleanup";
 import {
   getContentDatabaseSessionToken,
+  getLiveContentReplicationFence,
   hasSuccessfulInitialContentReplication,
+  isLiveContentReplicationFenceCurrent,
   isBibleDocumentActivityIdle,
   isContentReplicationIdle,
   subscribeToContentActivity,
@@ -195,7 +198,18 @@ import {
   acknowledgePreferenceMutations,
   enqueuePreferenceMutation,
   getPendingPreferenceMutations,
+  retirePreferenceMutations,
+  setPreferenceFirebasePublicationSequence,
 } from "../utils/preferenceMutationQueue";
+import {
+  allocateMonitorSettingsPublicationSequence,
+  publishMonitorSettingsIfCurrent,
+  readFreshSavedMonitorSettings,
+} from "../utils/monitorSettingsPublication";
+import {
+  getFirebaseWriteSessionRevision,
+  subscribeToFirebaseWriteSession,
+} from "../utils/firebaseWriteSession";
 import {
   sameSongV2AuthoredContent,
   SongV2MutationNotAuthorizedError,
@@ -4823,7 +4837,9 @@ const getPreferenceMutations = (
 
   if (monitorFieldByAction[action.type]) {
     const key = monitorFieldByAction[action.type];
-    result.monitorSettings = { [key]: current.monitorSettings[key] } as Partial<MonitorSettingsType>;
+    if (!_.isEqual(previous.monitorSettings[key], current.monitorSettings[key])) {
+      result.monitorSettings = { [key]: current.monitorSettings[key] } as Partial<MonitorSettingsType>;
+    }
   }
 
   if (quickLinkActions.has(action.type) ||
@@ -4837,15 +4853,343 @@ const getPreferenceMutations = (
   return Object.keys(result).length ? result : undefined;
 };
 
+type PreferenceOwner = {
+  database: NonNullable<typeof db>;
+  sessionToken: symbol | null;
+  churchId: string | undefined;
+};
+
+type PreferencePublicationRun = {
+  running?: Promise<void>;
+  generation: number;
+  timer?: ReturnType<typeof setTimeout>;
+  retryCount: number;
+  rerunRequested: boolean;
+  pendingIndicator: boolean;
+  retired: boolean;
+};
+
+const preferencePublicationRuns = new WeakMap<
+  NonNullable<typeof db>,
+  Map<symbol | null, Map<string, PreferencePublicationRun>>
+>();
+const preferencePublicationRetryDelays = [1000, 3000, 10000] as const;
+let observedPreferenceOwner: PreferenceOwner | undefined;
+
+const preferenceChurchKey = (churchId: string | undefined) => churchId ?? "local";
+
+const samePreferenceOwner = (left: PreferenceOwner | undefined, right: PreferenceOwner | undefined) =>
+  left?.database === right?.database &&
+  left?.sessionToken === right?.sessionToken &&
+  left?.churchId === right?.churchId;
+
+const currentPreferenceOwner = (): PreferenceOwner | undefined => {
+  if (!db) return;
+  return {
+    database: db,
+    sessionToken: getContentDatabaseSessionToken(db.name),
+    churchId: globalFireDbInfo?.churchId,
+  };
+};
+
+const isCurrentPreferenceOwner = (owner: PreferenceOwner) =>
+  db === owner.database &&
+  getContentDatabaseSessionToken(owner.database.name) === owner.sessionToken &&
+  globalFireDbInfo?.churchId === owner.churchId;
+
+const getPreferencePublicationRun = (
+  owner: PreferenceOwner,
+  create: boolean,
+): PreferencePublicationRun | undefined => {
+  let sessions = preferencePublicationRuns.get(owner.database);
+  if (!sessions && create) {
+    sessions = new Map();
+    preferencePublicationRuns.set(owner.database, sessions);
+  }
+  let churches = sessions?.get(owner.sessionToken);
+  if (!churches && create) {
+    churches = new Map();
+    sessions?.set(owner.sessionToken, churches);
+  }
+  const key = preferenceChurchKey(owner.churchId);
+  let run = churches?.get(key);
+  if (!run && create) {
+    run = {
+      generation: 0,
+      retryCount: 0,
+      rerunRequested: false,
+      pendingIndicator: false,
+      retired: false,
+    };
+    churches?.set(key, run);
+  }
+  return run;
+};
+
+const removePreferencePublicationRun = (owner: PreferenceOwner, run: PreferencePublicationRun) => {
+  const sessions = preferencePublicationRuns.get(owner.database);
+  const churches = sessions?.get(owner.sessionToken);
+  const key = preferenceChurchKey(owner.churchId);
+  if (churches?.get(key) !== run) return;
+  churches.delete(key);
+  if (churches.size === 0) sessions?.delete(owner.sessionToken);
+  if (sessions?.size === 0) preferencePublicationRuns.delete(owner.database);
+};
+
+const setPreferencePublicationPending = (
+  owner: PreferenceOwner,
+  run: PreferencePublicationRun,
+  pending: boolean,
+) => {
+  if (run.retired || run.pendingIndicator === pending) return;
+  run.pendingIndicator = pending;
+  store.dispatch(pending
+    ? autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(AUTOSAVE_DEBOUNCE_KEYS.preferencePublication)
+    : autosaveIndicatorSlice.actions.endKeyedDebouncedSave(AUTOSAVE_DEBOUNCE_KEYS.preferencePublication));
+  if (!pending) removePreferencePublicationRun(owner, run);
+};
+
+const retirePreferencePublicationOwner = (owner: PreferenceOwner) => {
+  retirePreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+  const run = getPreferencePublicationRun(owner, false);
+  if (!run) return;
+  run.retired = true;
+  run.generation += 1;
+  run.running = undefined;
+  run.rerunRequested = false;
+  if (run.timer !== undefined) clearTimeout(run.timer);
+  if (run.pendingIndicator) {
+    run.pendingIndicator = false;
+    store.dispatch(autosaveIndicatorSlice.actions.endKeyedDebouncedSave(
+      AUTOSAVE_DEBOUNCE_KEYS.preferencePublication,
+    ));
+  }
+  removePreferencePublicationRun(owner, run);
+};
+
+const monitorFirebasePending = (owner: PreferenceOwner) =>
+  getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId)
+    .some((mutation) => mutation.values.monitorSettingsFirebase !== undefined);
+
+const requestMonitorSettingsPublication = (
+  owner: PreferenceOwner,
+  resetRetries = false,
+) => {
+  if (!isCurrentPreferenceOwner(owner)) return;
+  const pending = getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+  if (!pending.some((mutation) => mutation.values.monitorSettingsFirebase !== undefined)) {
+    const existing = getPreferencePublicationRun(owner, false);
+    if (existing) setPreferencePublicationPending(owner, existing, false);
+    return;
+  }
+
+  const run = getPreferencePublicationRun(owner, true)!;
+  setPreferencePublicationPending(owner, run, true);
+  if (resetRetries) run.retryCount = 0;
+  if (run.running) {
+    if (!resetRetries) {
+      run.rerunRequested = true;
+      return;
+    }
+    // A Firebase promise can remain unsettled through a disconnect. Fence that
+    // attempt immediately so reconnect or an explicit retry can make progress.
+    // Its transaction callback observes the generation change before commit.
+    run.generation += 1;
+    run.running = undefined;
+    run.rerunRequested = false;
+  }
+  if (run.timer !== undefined) {
+    if (!resetRetries) return;
+    clearTimeout(run.timer);
+    run.timer = undefined;
+  }
+
+  const firebase = globalFireDbInfo.db;
+  if (!firebase || !owner.churchId || !globalFireDbInfo.isConnected ||
+      globalFireDbInfo.writeCapabilities?.presentation !== true || !remoteContentDb) return;
+
+  const isAuthorizedConnection = () =>
+    isCurrentPreferenceOwner(owner) &&
+    globalFireDbInfo.db === firebase &&
+    globalFireDbInfo.isConnected === true &&
+    globalFireDbInfo.writeCapabilities?.presentation === true;
+
+  const runGeneration = ++run.generation;
+  run.running = (async () => {
+    await Promise.resolve();
+    let retryableFailure = false;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (run.retired || !isAuthorizedConnection()) return;
+        const pendingNow = getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+        const eligible = pendingNow.filter((mutation) =>
+          mutation.values.monitorSettingsFirebase !== undefined &&
+          !mutation.pendingSections.includes("monitorSettings"),
+        );
+        if (!eligible.length) return;
+
+        const replicationFence = getLiveContentReplicationFence(
+          owner.database.name,
+          owner.sessionToken,
+        );
+        if (!replicationFence || !isContentReplicationIdle(owner.database.name)) return;
+
+        const latest = eligible[eligible.length - 1];
+        const latestSequence = latest.sequence;
+        const authorityRevision = getWriteAuthorityRevision();
+        const firebaseSessionRevision = getFirebaseWriteSessionRevision();
+        const remoteDatabase = remoteContentDb;
+        const isCurrentAttempt = () =>
+          !run.retired &&
+          run.generation === runGeneration &&
+          isAuthorizedConnection() &&
+          globalFireDbInfo.db === firebase &&
+          remoteContentDb === remoteDatabase &&
+          getWriteAuthorityRevision() === authorityRevision &&
+          getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+          isContentReplicationIdle(owner.database.name) &&
+          isLiveContentReplicationFenceCurrent(owner.database.name, replicationFence) &&
+          !getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId)
+            .some((mutation) => mutation.sequence > latestSequence &&
+              mutation.values.monitorSettingsFirebase !== undefined);
+
+        let sequence = latest.firebasePublicationSequence;
+        if (sequence === undefined) {
+          sequence = await allocateMonitorSettingsPublicationSequence(
+            firebase,
+            owner.churchId!,
+            isCurrentAttempt,
+          );
+          if (!sequence) {
+            // A transaction can be declined without throwing when it cannot
+            // reserve against the current RTDB value. Keep eligible work on
+            // the bounded retry path while this owner remains authorized.
+            retryableFailure = isCurrentAttempt();
+            break;
+          }
+          if (!isCurrentAttempt()) return;
+          setPreferenceFirebasePublicationSequence(
+            owner.database,
+            owner.sessionToken,
+            owner.churchId,
+            latestSequence,
+            sequence,
+          );
+        }
+
+        const saved = await readFreshSavedMonitorSettings(
+          owner.database,
+          remoteDatabase,
+          isCurrentAttempt,
+        );
+        if (!saved) {
+          retryableFailure = isCurrentAttempt();
+          break;
+        }
+
+        const authoredFields = Object.assign(
+          {},
+          ...eligible.map((mutation) => mutation.values.monitorSettingsFirebase),
+        ) as Partial<MonitorSettingsType>;
+        const patch = Object.fromEntries(
+          Object.keys(authoredFields).map((field) => [
+            field,
+            saved.settings[field as keyof MonitorSettingsType],
+          ]),
+        ) as Partial<MonitorSettingsType>;
+        const result = await publishMonitorSettingsIfCurrent(
+          firebase,
+          owner.churchId!,
+          sequence,
+          saved,
+          patch,
+          isCurrentAttempt,
+        );
+        if (result === "published" || result === "already-synchronized") {
+          acknowledgePreferenceMutations(
+            owner.database,
+            owner.sessionToken,
+            owner.churchId,
+            eligible.map(({ sequence: mutationSequence }) => mutationSequence),
+            "monitorSettingsFirebase",
+          );
+          run.retryCount = 0;
+          continue;
+        }
+        if (result === "superseded") {
+          const nextSequence = await allocateMonitorSettingsPublicationSequence(
+            firebase,
+            owner.churchId!,
+            isCurrentAttempt,
+          );
+          if (nextSequence && isCurrentAttempt()) {
+            setPreferenceFirebasePublicationSequence(
+              owner.database,
+              owner.sessionToken,
+              owner.churchId,
+              latestSequence,
+              nextSequence,
+            );
+            if (attempt === 1) {
+              // Keep the latest ticket for the bounded retry timer. Without
+              // this transition, loop exhaustion strands pending work until
+              // an unrelated reconnect or operator edit arrives.
+              retryableFailure = true;
+              break;
+            }
+            continue;
+          }
+        }
+        retryableFailure = result === "not-committed" || result === "superseded";
+        break;
+      }
+    } catch (error) {
+      retryableFailure = isAuthorizedConnection();
+      console.error("Could not publish saved monitor settings", error);
+    } finally {
+      if (run.generation !== runGeneration) return;
+      run.running = undefined;
+      if (run.retired) return;
+      if (!monitorFirebasePending(owner)) {
+        setPreferencePublicationPending(owner, run, false);
+        return;
+      }
+      if (run.rerunRequested) {
+        run.rerunRequested = false;
+        requestMonitorSettingsPublication(owner);
+        return;
+      }
+      if (retryableFailure && isAuthorizedConnection() &&
+          run.retryCount < preferencePublicationRetryDelays.length) {
+        const delay = preferencePublicationRetryDelays[run.retryCount++];
+        run.timer = setTimeout(() => {
+          run.timer = undefined;
+          requestMonitorSettingsPublication(owner);
+        }, delay);
+      }
+    }
+  })();
+};
+
+const syncPreferencePublicationOwner = (retry = true) => {
+  const next = currentPreferenceOwner();
+  if (!samePreferenceOwner(observedPreferenceOwner, next)) {
+    if (observedPreferenceOwner) retirePreferencePublicationOwner(observedPreferenceOwner);
+    observedPreferenceOwner = next;
+  }
+  if (next) requestMonitorSettingsPublication(next, retry);
+};
+
 // Only authored setting actions enqueue document patches. Hydration, remote
 // projection, navigation, and render-only Redux changes have no write path.
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     const state = (currentState as RootState).undoable.present.preferences;
     if (!state.isInitialized) return false;
-    return !isStoreResetAction(action) && Boolean(
+    const isMonitorAction = monitorFieldByAction[action.type] !== undefined;
+    return !isStoreResetAction(action) && (isMonitorAction || Boolean(
       getPreferenceMutations(action, currentState as RootState, previousState as RootState),
-    );
+    ));
   },
 
   effect: async (action, listenerApi) => {
@@ -4859,8 +5203,45 @@ listenerMiddleware.startListening({
       listenerApi.getState() as RootState,
       listenerApi.getOriginalState() as RootState,
     );
-    if (!mutation) return;
-    enqueuePreferenceMutation(dbAtStart, sessionToken, fireChurchIdAtStart, mutation);
+    const owner = {
+      database: dbAtStart,
+      sessionToken,
+      churchId: fireChurchIdAtStart,
+    };
+    const hasPendingLocalPersistence = getPendingPreferenceMutations(
+      dbAtStart,
+      sessionToken,
+      fireChurchIdAtStart,
+    ).some(({ pendingSections }) =>
+      pendingSections.some((section) => section !== "monitorSettingsFirebase"),
+    );
+    if (!mutation && !hasPendingLocalPersistence) {
+      if (monitorFieldByAction[action.type] !== undefined) {
+        const publicationRun = getPreferencePublicationRun(owner, false);
+        // An explicit repeat should release a pending retry timer. If a
+        // publication is already running, let it finish and coalesce one
+        // follow-up instead of opening a duplicate transaction concurrently.
+        requestMonitorSettingsPublication(owner, !publicationRun?.running);
+      }
+      return;
+    }
+    if (!mutation && monitorFieldByAction[action.type] === undefined) return;
+
+    const queuedMutation = mutation && fireChurchIdAtStart && mutation.monitorSettings
+      ? { ...mutation, monitorSettingsFirebase: mutation.monitorSettings }
+      : mutation;
+    if (queuedMutation) {
+      enqueuePreferenceMutation(
+        dbAtStart,
+        sessionToken,
+        fireChurchIdAtStart,
+        queuedMutation,
+      );
+    }
+    if (queuedMutation?.monitorSettingsFirebase) {
+      const publicationRun = getPreferencePublicationRun(owner, true)!;
+      setPreferencePublicationPending(owner, publicationRun, true);
+    }
     const isCurrentScope = () => db === dbAtStart &&
       globalFireDbInfo.churchId === fireChurchIdAtStart &&
       getContentDatabaseSessionToken(dbAtStart.name) === sessionToken;
@@ -4874,16 +5255,79 @@ listenerMiddleware.startListening({
       await listenerApi.delay(1500);
       listenerApi.throwIfCancelled();
 
+      const pendingBeforeSave = getPendingPreferenceMutations(
+        dbAtStart,
+        sessionToken,
+        fireChurchIdAtStart,
+      );
+      const latestFirebaseMutation = pendingBeforeSave
+        .filter(({ values }) => values.monitorSettingsFirebase !== undefined)
+        .at(-1);
+      if (latestFirebaseMutation && fireDbAtStart && fireChurchIdAtStart &&
+          globalFireDbInfo.db === fireDbAtStart && globalFireDbInfo.isConnected &&
+          globalFireDbInfo.writeCapabilities?.presentation === true) {
+        const authorityRevision = getWriteAuthorityRevision();
+        const firebaseSessionRevision = getFirebaseWriteSessionRevision();
+        const isCurrentReservation = () =>
+          isCurrentScope() &&
+          globalFireDbInfo.db === fireDbAtStart &&
+          globalFireDbInfo.isConnected === true &&
+          globalFireDbInfo.writeCapabilities?.presentation === true &&
+          getWriteAuthorityRevision() === authorityRevision &&
+          getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+          getPendingPreferenceMutations(dbAtStart, sessionToken, fireChurchIdAtStart)
+            .filter(({ values }) => values.monitorSettingsFirebase !== undefined)
+            .at(-1)?.sequence === latestFirebaseMutation.sequence;
+        const reservation = allocateMonitorSettingsPublicationSequence(
+          fireDbAtStart,
+          fireChurchIdAtStart,
+          isCurrentReservation,
+        ).then((sequence) => {
+          if (sequence && isCurrentReservation()) {
+            setPreferenceFirebasePublicationSequence(
+              dbAtStart,
+              sessionToken,
+              fireChurchIdAtStart,
+              latestFirebaseMutation.sequence,
+              sequence,
+            );
+            requestMonitorSettingsPublication(owner);
+          }
+          return sequence;
+        }).catch((error) => {
+          if (isCurrentScope()) {
+            console.error("Could not reserve monitor settings publication", error);
+          }
+          return undefined;
+        });
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          reservation,
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 1000);
+          }),
+        ]);
+        if (timeout !== undefined) clearTimeout(timeout);
+        listenerApi.throwIfCancelled();
+      }
+
       try {
         await serializePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, async () => {
         if (!isCurrentScope()) return;
+        // Earlier serialized writes may have acknowledged some of the
+        // mutations observed before this callback was queued. Read the queue
+        // only once this callback owns the persistence boundary so an old
+        // snapshot cannot replay acknowledged values over a peer's edit.
         const pending = getPendingPreferenceMutations(
           dbAtStart,
           sessionToken,
           fireChurchIdAtStart,
         );
         if (!pending.length) return;
-        const sequences = pending.map(({ sequence }) => sequence);
+        const sequencesFor = (section: "preferences" | "quickLinks" | "monitorSettings") =>
+          pending
+            .filter(({ pendingSections }) => pendingSections.includes(section))
+            .map(({ sequence }) => sequence);
 
         const saved: Array<Record<string, unknown>> = [];
 
@@ -4903,7 +5347,7 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("preferences"),
             "preferences",
           );
           if (savedPreferences) saved.push(savedPreferences);
@@ -4922,7 +5366,7 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("quickLinks"),
             "quickLinks",
           );
           if (savedQuickLinks) saved.push(savedQuickLinks);
@@ -4945,25 +5389,16 @@ listenerMiddleware.startListening({
             dbAtStart,
             sessionToken,
             fireChurchIdAtStart,
-            sequences,
+            sequencesFor("monitorSettings"),
             "monitorSettings",
           );
           if (savedMonitorSettings) saved.push(savedMonitorSettings);
         }
 
-        if (savedMonitorSettings && monitorMutations.length && fireDbAtStart && fireChurchIdAtStart && isCurrentScope()) {
-          try {
-            await update(
-              ref(fireDbAtStart, getChurchDataPath(fireChurchIdAtStart, "monitorSettings")),
-              cleanObject(Object.assign({}, ...monitorMutations)),
-            );
-          } catch (error) {
-            console.error("Could not mirror monitor settings", error);
-          }
-        }
         if (saved.length && isCurrentScope()) {
           safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
         }
+        requestMonitorSettingsPublication(owner, Boolean(queuedMutation?.monitorSettingsFirebase));
         });
       } catch (error) {
         console.error(error);
@@ -7209,6 +7644,10 @@ listenerMiddleware.startListening({
     refreshServicePlanningPreviewSongMatches(listenerApi);
   },
 });
+
+subscribeToFirebaseWriteSession(() => syncPreferencePublicationOwner(true));
+subscribeToContentActivity(() => syncPreferencePublicationOwner(false));
+syncPreferencePublicationOwner(false);
 
 export default store;
 

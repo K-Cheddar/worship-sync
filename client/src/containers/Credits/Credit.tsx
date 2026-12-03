@@ -24,7 +24,7 @@ import store, { broadcastCreditsUpdate, type RootState } from "../../store/store
 import { ControllerInfoContext, globalDb } from "../../context/controllerInfo";
 import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
 import { CreditDraftConflict, persistStarterCreditRows, putCreditDoc } from "../../utils/dbUtils";
-import { flushCreditsHistoryFromLatestList } from "../../utils/creditsHistoryFlush";
+import { flushCreditsHistoryFromSavedRow } from "../../utils/creditsHistoryFlush";
 import Input from "../../components/Input/Input";
 import { saveCreditOrder } from "../../utils/saveCreditOrder";
 import CreditHistoryTextArea from "./CreditHistoryTextArea";
@@ -141,7 +141,16 @@ const Credit = ({
       const owner = (store.getState() as RootState).undoable?.present.credits.indexOwner;
       if (mounted.current && owner?.database === db.name && owner.outlineId === outlineId) {
         dispatch(updateCredit({ id, ...draft.fields }));
-        if (didWrite) void flushCreditsHistoryFromLatestList(dispatch, store.getState, db, id, canCommit);
+      }
+      if (didWrite) {
+        void flushCreditsHistoryFromSavedRow(
+          dispatch,
+          store.getState,
+          db,
+          outlineId,
+          result,
+          canCommit,
+        );
       }
       if (didWrite) broadcastCreditsUpdate([result]);
       if (pending.current === draft) {

@@ -111,7 +111,7 @@ export function startPreferencesProjection(
       ),
     };
 
-    if (!hasSamePersistedValue(state.preferences, merged.preferences)) {
+    if (!initialized || !hasSamePersistedValue(state.preferences, merged.preferences)) {
       store.dispatch(preferencesSlice.actions.initiatePreferences({
         preferences: merged.preferences,
         isMusic: options.isMusic,

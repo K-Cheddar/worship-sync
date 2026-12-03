@@ -6,6 +6,7 @@ import { CreditDraftConflict, putCreditDoc } from "../../../utils/dbUtils";
 import { ControllerInfoContext } from "../../../context/controllerInfo";
 import { broadcastCreditsUpdate } from "../../../store/store";
 import { getCreditsDocId } from "../../../types";
+import { flushCreditsHistoryFromSavedRow } from "../../../utils/creditsHistoryFlush";
 
 jest.mock("../../../store/store", () => ({
   __esModule: true,
@@ -20,10 +21,11 @@ jest.mock("../../../utils/dbUtils", () => ({
 
 jest.mock("../../../utils/creditsHistoryFlush", () => ({
   flushCreditsHistoryFromLatestList: jest.fn().mockResolvedValue(undefined),
+  flushCreditsHistoryFromSavedRow: jest.fn().mockResolvedValue(undefined),
 }));
 
 const mockDispatch = jest.fn();
-const mockDatabase = { name: "editing-church", get: jest.fn(), put: jest.fn() };
+let mockDatabase: { name: string; get: jest.Mock; put: jest.Mock };
 let mockGlobalDb: PouchDB.Database | undefined;
 jest.mock("../../../hooks", () => ({
   useDispatch: () => mockDispatch,
@@ -127,13 +129,22 @@ const renderCredit = (overrides: Partial<React.ComponentProps<typeof Credit>> = 
 describe("Credit row sync guards", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockDatabase = {
+      name: `editing-church-${Date.now()}-${Math.random()}`,
+      get: jest.fn(),
+      put: jest.fn(),
+    };
     mockGlobalDb = mockDatabase as unknown as PouchDB.Database;
-    (putCreditDoc as jest.Mock).mockResolvedValue({
-      _id: "credits-outline-1-credit-credit-1",
-      id: "credit-1",
-      heading: "Band",
-      text: "Typed by operator",
-      updatedAt: "2026-08-18T10:00:05.000Z",
+    jest.mocked(putCreditDoc).mockImplementation(async (_db, _outlineId, patch, options) => {
+      options?.onWritten?.();
+      return {
+        _id: "credits-outline-1-credit-credit-1",
+        outlineId: "outline-1",
+        heading: "Band",
+        text: "Typed by operator",
+        updatedAt: "2026-08-18T10:00:05.000Z",
+        ...patch,
+      };
     });
   });
 
@@ -212,6 +223,67 @@ describe("Credit row sync guards", () => {
     await waitFor(() => expect(putCreditDoc).toHaveBeenCalled());
     const [, , payload] = (putCreditDoc as jest.Mock).mock.calls.at(-1);
     expect(payload).toMatchObject({ id: "credit-1", text: "Typed by operator" });
+    await waitFor(() => expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ outlineId: "outline-1", text: "Typed by operator" }),
+      expect.any(Function),
+    ));
+  });
+
+  it("flushes a committed credit edit when navigation unmounts the row during save", async () => {
+    const user = userEvent.setup();
+    let releaseSave!: (row: ReturnType<typeof savedCredit>) => void;
+    let markWritten!: () => void;
+    const savedCredit = () => ({
+      _id: "credits-outline-1-credit-credit-1",
+      outlineId: "outline-1",
+      id: "credit-1",
+      heading: "Updated Band",
+      text: "Saved singers",
+      hidden: false,
+    });
+    jest.mocked(putCreditDoc).mockImplementation((_db, _outlineId, _patch, options) => new Promise((resolve) => {
+      markWritten = options?.onWritten ?? (() => undefined);
+      releaseSave = resolve;
+    }));
+    const view = renderCredit();
+    await user.clear(screen.getByLabelText("Heading"));
+    await user.type(screen.getByLabelText("Heading"), "Updated Band");
+    await user.clear(screen.getByLabelText("Text"));
+    await user.type(screen.getByLabelText("Text"), "Saved singers");
+    view.unmount();
+    await waitFor(() => expect(releaseSave).toBeDefined());
+
+    await act(async () => {
+      markWritten();
+      releaseSave(savedCredit());
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(flushCreditsHistoryFromSavedRow).toHaveBeenCalledWith(
+      mockDispatch,
+      expect.any(Function),
+      mockDatabase,
+      "outline-1",
+      expect.objectContaining({ heading: "Updated Band", text: "Saved singers" }),
+      expect.any(Function),
+    ));
+  });
+
+  it("does not add credit history when the row save fails", async () => {
+    const user = userEvent.setup();
+    jest.mocked(putCreditDoc).mockRejectedValueOnce(new Error("temporary Pouch failure"));
+    renderCredit();
+    await user.clear(screen.getByLabelText("Text"));
+    await user.type(screen.getByLabelText("Text"), "Unsaved singers");
+    await user.tab();
+
+    await screen.findByText("Could not save this credit. Your edit is still here.");
+    expect(putCreditDoc).toHaveBeenCalledTimes(1);
+    expect(flushCreditsHistoryFromSavedRow).not.toHaveBeenCalled();
   });
 
   it("saves a concurrent heading edit without writing its stale text draft", async () => {

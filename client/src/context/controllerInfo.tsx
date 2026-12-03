@@ -27,6 +27,10 @@ import {
   getWriteAuthorityRevision,
   globalFireDbInfo,
 } from "./globalInfo";
+import {
+  getFirebaseWriteSessionRevision,
+  subscribeToFirebaseWriteSession,
+} from "../utils/firebaseWriteSession";
 import { subscribeToActiveControllerPresence } from "../utils/activeControllerPresence";
 import { useLocation } from "react-router-dom";
 import { useStore } from "react-redux";
@@ -183,6 +187,7 @@ export const ControllerInfoContext =
   createContext<ControllerInfoContextType | null>(null);
 
 export let globalDb: PouchDB.Database | undefined = undefined;
+export let globalRemoteContentDb: PouchDB.Database | undefined = undefined;
 export let globalBibleDb: PouchDB.Database | undefined = undefined;
 export let globalBroadcastRef: BroadcastChannel | undefined = undefined;
 
@@ -196,6 +201,7 @@ export const setGlobalContentDatabase = (
       flushPendingItemMutationsForContentDatabase(previousOwner.scopeId);
     }
     globalDb = databaseInstance;
+    globalRemoteContentDb = undefined;
     setActiveContentDatabase(null);
     return;
   }
@@ -219,6 +225,7 @@ export const setGlobalContentDatabase = (
     flushPendingItemMutationsForContentDatabase(previousOwner.scopeId);
   }
   globalDb = databaseInstance;
+  globalRemoteContentDb = undefined;
   setActiveContentDatabase(owner, databaseInstance);
 };
 
@@ -796,6 +803,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         const contentSession = contentDatabaseSessionRef.current;
         const sessionToken = contentSession?.token ?? null;
         const authorityRevision = getWriteAuthorityRevision();
+        const firebaseSessionRevision = getFirebaseWriteSessionRevision();
         if (
           !outlineId ||
           !firebase ||
@@ -809,6 +817,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           active &&
           attemptVersion === publicationVersion &&
           getWriteAuthorityRevision() === authorityRevision &&
+          getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
           globalDb === db &&
           databaseSessionRef.current === databaseSessionKey &&
           dbSessionRef.current === databaseSessionKey &&
@@ -865,25 +874,32 @@ const ControllerInfoProvider = ({ children }: any) => {
     });
     republishCreditsRef.current = credits.republishActive;
     let previouslyConnected = globalFireDbInfo.isConnected;
-    const invalidateWhenFirebaseDisconnects = () => {
+    let observedFirebaseSessionRevision = getFirebaseWriteSessionRevision();
+    const republishCreditsOnFirebaseReconnect = () => {
       if (!active) return;
+      const sessionRevisionChanged =
+        observedFirebaseSessionRevision !== getFirebaseWriteSessionRevision();
+      observedFirebaseSessionRevision = getFirebaseWriteSessionRevision();
       if (!globalFireDbInfo.isConnected) {
         previouslyConnected = false;
-        contentDatabaseSessionRef.current?.invalidateLiveReplication();
-      } else if (!previouslyConnected) {
+      } else if (!previouslyConnected || sessionRevisionChanged) {
         previouslyConnected = true;
         republishCreditsRef.current?.();
       }
     };
-    invalidateWhenFirebaseDisconnects();
+    republishCreditsOnFirebaseReconnect();
     const unsubscribePresence = subscribeToActiveControllerPresence(
-      invalidateWhenFirebaseDisconnects,
+      republishCreditsOnFirebaseReconnect,
+    );
+    const unsubscribeFirebaseWriteSession = subscribeToFirebaseWriteSession(
+      republishCreditsOnFirebaseReconnect,
     );
     return () => {
       active = false;
       publicationVersion += 1;
       unsubscribeOutline();
       unsubscribePresence();
+      unsubscribeFirebaseWriteSession();
       republishCreditsRef.current = null;
       credits.stop();
       stopItemCache();
@@ -2009,6 +2025,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
           recordStartupDiagnostic("content", "remote-client.created");
           remoteDbRef.current = remoteDb;
+          globalRemoteContentDb = remoteDb;
         } catch (remoteError) {
           console.error("Error creating remote PouchDB:", remoteError);
           if (isActivePull()) {
@@ -2751,6 +2768,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     manualContentPullActivityRef.current?.release();
     manualContentPullActivityRef.current = null;
     manualContentPullRef.current = null;
+    if (globalRemoteContentDb === remoteDbRef.current) {
+      globalRemoteContentDb = undefined;
+    }
     remoteDbRef.current = null;
     if (contentOwnerAtTeardown && contentDatabaseAtTeardown) {
       await flushContentDatabaseBeforeTeardown(
@@ -2844,6 +2864,9 @@ const ControllerInfoProvider = ({ children }: any) => {
       void cancelInitialContentReplication();
       bibleReplicateRef.current?.cancel();
       manualContentPullRef.current?.cancel();
+      if (globalRemoteContentDb === remoteDbRef.current) {
+        globalRemoteContentDb = undefined;
+      }
       remoteDbRef.current = null;
       manualContentPullActivityRef.current?.release();
       manualContentPullActivityRef.current = null;

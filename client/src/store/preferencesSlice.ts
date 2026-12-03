@@ -700,7 +700,9 @@ export const preferencesSlice = createSlice({
         showNextSlide: action.payload.showNextSlide ?? state.monitorSettings.showNextSlide,
         clockFontSize: action.payload.clockFontSize ?? state.monitorSettings.clockFontSize,
         timerFontSize: action.payload.timerFontSize ?? state.monitorSettings.timerFontSize,
-        timerId: action.payload.timerId ?? state.monitorSettings.timerId,
+        timerId: action.payload.timerId !== undefined
+          ? action.payload.timerId
+          : state.monitorSettings.timerId,
       };
       if (!isEqual(state.monitorSettings, next)) state.monitorSettings = next;
     },
