@@ -49,6 +49,30 @@ test("primary assignment creation timestamps retain unchanged cells and timestam
   }), {}, "legacy assignments without metadata remain unknown instead of using a schedule edit time");
 });
 
+test("assignment delivery identities include purpose event and assignment generation", () => {
+  const db = { collection: () => ({ doc: (id) => ({ id }) }) };
+  const slot = { occurrenceId: "sunday", logicalOccurrenceId: "sunday", cellKey: "sound::0", positionId: "sound" };
+  const schedule = { primaryAssignmentCreatedAt: { sunday: { "sound::0": "2026-11-25T15:00:00.000Z" } } };
+  const email = scheduleAssignmentCoverageRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    recipientEmail: "member@example.test", slots: [slot], schedule, hashValue, collections: COLLECTIONS, db })[0];
+  const followUpSms = scheduleAssignmentCoverageRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    recipientEmail: "member", coverageRecipient: "member", slots: [slot], schedule, hashValue,
+    collections: COLLECTIONS, db, event: "schedule.assignment_confirmation_follow_up.sms" })[0];
+  const reminderSms = scheduleAssignmentCoverageRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    recipientEmail: "member", coverageRecipient: "member", slots: [slot], schedule, hashValue,
+    collections: COLLECTIONS, db, event: "schedule.upcoming_service_reminder.sms" })[0];
+  const recreatedSchedule = { primaryAssignmentCreatedAt: { sunday: { "sound::0": "2026-12-01T15:00:00.000Z" } } };
+  const recreated = scheduleAssignmentCoverageRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    recipientEmail: "member@example.test", slots: [slot], schedule: recreatedSchedule, hashValue,
+    collections: COLLECTIONS, db })[0];
+  assert.match(email.deliveryKey, /schedule\.assigned/);
+  assert.match(followUpSms.deliveryKey, /schedule\.assignment_confirmation_follow_up\.sms/);
+  assert.match(reminderSms.deliveryKey, /schedule\.upcoming_service_reminder\.sms/);
+  assert.notEqual(followUpSms.id, reminderSms.id);
+  assert.notEqual(email.id, recreated.id, "the same holder and cell gets a new identity after removal and recreation");
+  assert.equal(email.assignmentGeneration, hashValue(JSON.stringify(["member", schedule.primaryAssignmentCreatedAt.sunday["sound::0"]])));
+});
+
 const createFixture = async (suffix, { startsAt = "2026-12-12T14:00:00.000Z", assignments, responses, occurrence, occurrences } = {}) => {
   const app = initializeApp({ projectId: "demo-worshipsync" }, `upcoming-reminder-${suffix}`);
   const db = getFirestore(app);
@@ -154,19 +178,27 @@ const authorizeReminderSms = async (fixture, action, channel = "sms") => {
   return nextAction;
 };
 
-const seedRelatedSmsAcceptance = async (fixture, { purpose, acceptedAt }) => {
+const seedRelatedSmsAcceptance = async (fixture, { purpose, acceptedAt,
+  assignmentCreatedAtOverride, assignmentGenerationOverride } = {}) => {
   const initial = purpose === "initial";
   const intentType = initial ? "schedule_initial_notification" : "assignment_confirmation_follow_up";
   const event = initial ? "schedule.assigned" : "schedule.assignment_confirmation_follow_up.sms";
   const cellKey = "sound::saturday";
+  const schedule = (await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).get()).data();
+  const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[fixture.event.occurrenceId]?.[cellKey] || "");
+  const assignmentCreatedAt = assignmentCreatedAtOverride ?? currentCreatedAt;
+  const assignmentGeneration = assignmentGenerationOverride ?? (assignmentCreatedAt
+    ? hashValue(JSON.stringify([fixture.memberId, assignmentCreatedAt])) : "");
   const row = scheduleAssignmentCoverageRows({ churchId: fixture.churchId, scheduleId: fixture.scheduleId,
     recipientEmail: fixture.memberId, memberId: fixture.memberId,
-    slots: [{ occurrenceId: fixture.event.occurrenceId, cellKey }], hashValue, collections: COLLECTIONS,
-    db: fixture.db, event, coverageRecipient: fixture.memberId })[0];
+    slots: [{ occurrenceId: fixture.event.occurrenceId, cellKey,
+      ...(assignmentCreatedAt ? { assignmentCreatedAt, assignmentGeneration } : {}) }], hashValue, collections: COLLECTIONS,
+    db: fixture.db, event, coverageRecipient: fixture.memberId, schedule })[0];
   await row.ref.set({ churchId: fixture.churchId, teamId: fixture.teamId, deliveryKey: row.deliveryKey,
     recipientId: fixture.memberId, memberId: fixture.memberId, event, subject: fixture.scheduleId,
     occurrence: `${fixture.event.occurrenceId}#${cellKey}`, occurrenceId: fixture.event.occurrenceId,
-    cellKey, status: "sent", channel: "sms", acceptedMembers: [fixture.memberId], providerAcceptedAt: acceptedAt });
+    cellKey, ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}),
+    status: "sent", channel: "sms", acceptedMembers: [fixture.memberId], providerAcceptedAt: acceptedAt });
   const intentId = `${purpose}-sms-accepted-${randomUUID()}`;
   await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).set({
     intentId, churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
@@ -174,7 +206,8 @@ const seedRelatedSmsAcceptance = async (fixture, { purpose, acceptedAt }) => {
     memberId: fixture.memberId, intentType, channel: "sms", status: "sent",
     providerMessageId: `${purpose}-sms-provider`, providerAcceptedAt: acceptedAt,
     automaticAuthorization: { coverageEvent: event },
-    assignmentCoverage: [{ id: row.id, occurrenceId: fixture.event.occurrenceId, cellKey }],
+    assignmentCoverage: [{ id: row.id, occurrenceId: fixture.event.occurrenceId, cellKey,
+      ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}) }],
   });
 };
 
@@ -759,10 +792,14 @@ test("live reminder sends one grouped email for accepted and evidenced pending p
   });
   try {
     const evidenceId = `initial-evidence-${suffix}`;
+    const assignmentCreatedAt = fixture.publishedAt;
+    const assignmentGeneration = hashValue(JSON.stringify([memberId, assignmentCreatedAt]));
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({ churchId: fixture.churchId,
       status: "sent", event: "schedule.assigned", recipientId: memberId, acceptedMembers: [memberId],
       subject: fixture.scheduleId,
       occurrence: `${fixture.event.occurrenceId}#slides::saturday`,
+      occurrenceId: fixture.event.occurrenceId, cellKey: "slides::saturday",
+      assignmentCreatedAt, assignmentGeneration,
       providerAcceptedAt: "2026-11-30T15:00:00.000Z" });
     const action = await createReminderAction(fixture, {
       recipientId: memberId, cellKeys: ["sound::saturday", "slides::saturday", "sound::late"],
@@ -899,6 +936,35 @@ test("SMS reminders honor accepted initial and confirmation SMS spacing evidence
     } finally {
       await fixture.cleanup();
     }
+  }
+});
+
+test("an accepted initial SMS from a prior assignment generation cannot authorize or space a reminder", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const occurrenceId = `service-${suffix}`;
+  const memberId = `reminder-member-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+  });
+  try {
+    const action = await createReminderAction(fixture);
+    const authorizedAction = await authorizeReminderSms(fixture, action);
+    await seedRelatedSmsAcceptance(fixture, { purpose: "initial", acceptedAt: "2026-12-05T13:00:00.000Z",
+      assignmentCreatedAtOverride: "2026-11-24T15:00:00.000Z" });
+    let smsCalls = 0;
+    const operation = operationFor(fixture, { dispatchSchedulingSms: async () => {
+      smsCalls += 1;
+      return { completed: true, smsAcceptedCount: 1 };
+    } });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action: authorizedAction, claimToken: authorizedAction.claimToken, mode: "live",
+      runId: "stale-assignment-generation", now: dueNow });
+    assert.equal(smsCalls, 0, JSON.stringify(result));
+    assert.equal(result.retryAt, undefined,
+      "a stale acceptance cannot trigger 24-hour spacing for a removed and recreated assignment");
+  } finally {
+    await fixture.cleanup();
   }
 });
 
@@ -1206,10 +1272,14 @@ test("service reminders enforce spacing after related provider acceptance", { sk
   });
   try {
     const evidenceId = `initial-evidence-${suffix}`;
+    const assignmentCreatedAt = fixture.publishedAt;
+    const assignmentGeneration = hashValue(JSON.stringify([fixture.memberId, assignmentCreatedAt]));
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({ churchId: fixture.churchId,
       status: "sent", event: "schedule.assigned", recipientId: fixture.memberId, acceptedMembers: [fixture.memberId],
       subject: fixture.scheduleId,
       occurrence: `${fixture.event.occurrenceId}#sound::saturday`,
+      occurrenceId: fixture.event.occurrenceId, cellKey: "sound::saturday",
+      assignmentCreatedAt, assignmentGeneration,
       providerAcceptedAt: "2026-12-05T09:00:00.000Z" });
     const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] } });
     let calls = 0;
@@ -1242,21 +1312,28 @@ test("newly accepted initial and confirmation follow-up deliveries after prepara
         action, claimToken: action.claimToken, mode: "execute", runId: "prepare-before-related", now: dueNow });
       assert.equal(prepared.preparedOnly, true, JSON.stringify(prepared));
 
+      const scheduleSnapshot = await fixture.db.collection(COLLECTIONS.teamSchedules).doc(fixture.scheduleId).get();
+      const currentSchedule = scheduleSnapshot.data();
+      const assignmentCreatedAt = String(currentSchedule.primaryAssignmentCreatedAt?.[occurrenceId]?.["sound::saturday"] || "");
+      const assignmentGeneration = hashValue(JSON.stringify([fixture.memberId, assignmentCreatedAt]));
       const coverage = scheduleAssignmentCoverageRows({ churchId: fixture.churchId, scheduleId: fixture.scheduleId,
         recipientEmail: "alex@example.test", memberId: fixture.memberId,
-        slots: [{ occurrenceId, cellKey: "sound::saturday" }], hashValue, collections: COLLECTIONS, db: fixture.db,
+        slots: [{ occurrenceId, cellKey: "sound::saturday", assignmentCreatedAt, assignmentGeneration }],
+        schedule: currentSchedule, hashValue, collections: COLLECTIONS, db: fixture.db,
         event: relatedEvent, coverageRecipient: relatedEvent === "schedule.assigned" ? "alex@example.test" : fixture.memberId })[0];
       const acceptedAt = "2026-12-05T15:00:00.000Z";
       await coverage.ref.set({ churchId: fixture.churchId, status: "sent", event: relatedEvent,
         recipientId: fixture.memberId, acceptedMembers: [fixture.memberId], subject: fixture.scheduleId,
-        occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: acceptedAt });
+        occurrence: `${occurrenceId}#sound::saturday`, occurrenceId, cellKey: "sound::saturday",
+        assignmentCreatedAt, assignmentGeneration, providerAcceptedAt: acceptedAt });
       if (relatedEvent === "schedule.assigned") {
         await fixture.db.collection(COLLECTIONS.notificationIntents).doc(`late-initial-${suffix}`).set({
           churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
           sourceId: fixture.scheduleId, sourceType: "team_schedule", recipientId: fixture.memberId,
           intentType: "schedule_assignment_email_notification", channel: "email", status: "sent",
           providerAcceptedAt: acceptedAt,
-          assignmentCoverage: [{ id: coverage.id, occurrenceId, coverageOccurrenceId: occurrenceId, cellKey: "sound::saturday" }],
+          assignmentCoverage: [{ id: coverage.id, occurrenceId, coverageOccurrenceId: occurrenceId,
+            cellKey: "sound::saturday", assignmentCreatedAt, assignmentGeneration }],
         });
       }
       const delayed = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
@@ -1321,10 +1398,13 @@ test("spacing that would resume beyond the useful reminder window is suppressed"
       responses: { [occurrenceId]: { "sound::saturday": { memberId: fixture.memberId, response: "accepted" } } },
     }, { merge: true });
     const evidenceId = `spacing-cross-deadline-${randomUUID()}`;
+    const assignmentCreatedAt = fixture.publishedAt;
+    const assignmentGeneration = hashValue(JSON.stringify([fixture.memberId, assignmentCreatedAt]));
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({
       churchId: fixture.churchId, subject: fixture.scheduleId, event: "schedule.assigned", status: "sent",
       recipientId: fixture.memberId, acceptedMembers: [fixture.memberId],
       occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: "2026-12-07T20:00:00.000Z",
+      occurrenceId, cellKey: "sound::saturday", assignmentCreatedAt, assignmentGeneration,
     });
     const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] },
       claimAt: new Date("2026-12-08T12:00:00.000Z") });
@@ -1443,10 +1523,13 @@ test("immutable initial acceptance survives a later failed attempt and reassignm
   });
   try {
     const evidenceId = `immutable-acceptance-${suffix}`;
+    const assignmentCreatedAt = fixture.publishedAt;
+    const assignmentGeneration = hashValue(JSON.stringify([fixture.memberId, assignmentCreatedAt]));
     await fixture.db.collection(COLLECTIONS.notificationDeliveries).doc(evidenceId).set({
       churchId: fixture.churchId, subject: fixture.scheduleId, event: "schedule.assigned", status: "failed",
       recipientId: "previous-holder", acceptedMembers: [fixture.memberId],
       occurrence: `${occurrenceId}#sound::saturday`, providerAcceptedAt: "2026-11-30T15:00:00.000Z",
+      occurrenceId, cellKey: "sound::saturday", assignmentCreatedAt, assignmentGeneration,
       failureClassification: "later_attempt_failed",
     });
     const action = await createReminderAction(fixture, { initialCoverageByCell: { "sound::saturday": [evidenceId] } });

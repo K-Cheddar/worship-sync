@@ -2,70 +2,94 @@
 
 **Target branch:** `in-progress-3`
 
-## Implementation status: COMPLETE
+## Implementation status: INCOMPLETE
 
-Implementation and required focused verification are complete. Production activation readiness is not established.
+The Phase 7A.3B implementation and its focused retained regressions pass. The requested four-file aggregate had previously reported 103 passed, 39 failed, and 34 cancelled. Several failures are now confirmed against the pre-change baseline, but the full failure and cancellation set is not reconciled, so the regression exit gate remains open. Production activation readiness has not been established.
 
 ## Before behavior
 
-Before Phase 7A.3B, automatic assignment confirmation follow-ups and upcoming service reminders used email. Pending assignment coverage for these paths relied on initial email acceptance.
+Confirmation follow-ups and upcoming service reminders used email. SMS acceptance for these assignment automation paths did not consistently persist authoritative coverage, and the shared attempt-recovery path did not fully guard assignment SMS preparation against active, accepted, or uncertain attempts.
 
 ## After behavior
 
-After Phase 7A.3B, church defaults and team overrides independently select Off, Email, SMS, or Both for each purpose. Accepted initial schedule email or SMS can establish immutable, channel-specific assignment evidence. Confirmation follow-up work is merged into one deterministic action per schedule and volunteer. Upcoming reminders accept eligible initial email or SMS coverage for pending positions and retain the existing Phase 5C timing, occurrence grouping, and deadline rules. Selected Email and SMS channels keep independent delivery outcomes.
+SMS acceptance for initial assignment notifications, confirmation follow-ups, and upcoming service reminders is reconciled through durable notification intent, delivery-attempt, and assignment-coverage records. Each purpose has a distinct channel-specific event identity. Current assignment-generation evidence is checked before follow-up/reminder preparation and again before dispatch; ambiguous historical evidence fails closed. Email and SMS remain independent channels.
+
+## Confirmed findings and corrections
+
+- `smsDeliveryAttempts.js` now invokes acceptance reconciliation for the assignment SMS purposes in scope. The reconciliation accepts `.sms` event suffixes and verifies the expected intent, channel, purpose, member, church, schedule, event, attempt, provider SID, and accepted receipt before writing coverage.
+- Initial assignment, confirmation follow-up, and upcoming reminder SMS use separate event/coverage identities. Follow-up and reminder receipts do not overwrite initial coverage. Receipt records retain occurrence, position, assignment-generation metadata when available, channel, purpose, and accepted-at time. Repeated and late callbacks preserve existing evidence idempotently.
+- SMS preparation and dispatch preserve active sending claims, accepted attempts, and unknown/review-required outcomes. Recovery is permitted only when durable evidence shows the provider call did not start; retryable provider failures continue through the bounded retry policy. Callback-before-response and post-acceptance recovery paths are covered by deterministic emulator tests.
+- Assignment-generation identity is part of coverage and current-source checks. Follow-up/reminder eligibility rejects stale generation evidence and does not infer historical acceptance from the current schedule. Legacy evidence without generation metadata is accepted only through the documented exact-receipt compatibility path; ambiguity fails closed.
+- Legacy Phase 5B actions are found and reused by their prior email-intent identity. Accepted receipts merge into the existing logical action. Terminal actions are not reopened, already-attempted payloads are not replaced, and no historical work is backfilled.
+- The assignment email late-receipt path permits legacy ledger rows whose church, subject, or event fields are absent, while rejecting explicit identity conflicts. This preserves a previously accepted receipt without weakening checks where fields are present.
+- The mixed-purpose processor scenario runs published-schedule SMS, availability SMS, confirmation follow-up SMS, and upcoming reminder SMS in one processor invocation. It verifies one shared budget context, four recipient callbacks, and four estimated segments through controlled providers. This validates budget sharing and processor wiring; real provider delivery is not invoked.
 
 ## Behavior intentionally unchanged
 
-- SMS defaults Off. Selecting SMS does not authorize it; the church authorization and existing server gate remain required.
-- Missing legacy channel fields preserve the existing email behavior for enabled workflows. SMS-only does not require automatic email activation or an email provider.
-- Existing 3-day confirmation and 7-day reminder defaults remain configurable from 1–14 days, using church-local dates and execution time.
-- No historical work is backfilled. Follow-ups and reminders are one-time; no recurring sequence was added.
-- Assignment responses remain untouched. Uncertain provider outcomes are not automatically replayed. Late callbacks reconcile the original attempt.
-- No leader-summary, draft-ready, replacement outreach, or automatic publication SMS was added.
-- No production SMS configuration, provider call, deployment, index deployment, scheduler, worker, or paid infrastructure was added.
+- SMS defaults Off. Selecting SMS does not authorize it; church SMS authorization and server-side eligibility gates still apply.
+- Legacy missing-channel configuration preserves existing email behavior for enabled workflows. SMS-only operation does not turn on automatic email or require an email provider.
+- Existing confirmation and reminder timing defaults, church-local dates, reminder deadline, occurrence grouping, and response rules remain in force.
+- No historical work is backfilled, and no recurring reminders, replacement outreach, new notification purpose, production SMS activation, provider call, deployment, index deployment, scheduler, or worker was added.
+- The composite index declaration remains in `firestore.indexes.json`; deployment is separate.
 
-## Implemented
+## Verified: focused regression matrix
 
-- Added independent church and team notification channel settings with revision checks, activation boundaries, audit details, inheritance, and SMS authorization checks.
-- Captured bounded immutable assignment coverage when an initial schedule SMS provider call is claimed. Accepted email and SMS receipts remain distinct and are validated against the same church, schedule, member, purpose, and assignment evidence.
-- Created one deterministic follow-up action per schedule/member. Multiple accepted initial receipts merge into that action. Current unanswered assignments are deduplicated by occurrence and position before composing the single grouped follow-up.
-- Added follow-up SMS through the existing intent, attempt, consent, preference, phone eligibility, STOP-language, portal-link, shared budget, provider governor, and callback infrastructure. Email and SMS failures and acceptance remain independent.
-- Extended upcoming reminders to SMS with response-aware content, selected-channel handling, current authorization and assignment revalidation, related-purpose email/SMS spacing, and final delivery-deadline enforcement. A selected Both pair does not suppress itself.
-- Exposed channel settings and channel outcome counters in Scheduling Automation and the existing schedule messaging UI.
-- Updated the feature contract, feature registry, and release note. Added the required composite index declaration to `firestore.indexes.json`; it has not been deployed.
+Firestore tests used `scripts/run-firestore-emulator-tests.ps1` with the `demo-worshipsync` emulator and controlled providers. All listed focused runs completed without skips or cancellations.
 
-## Verified (required)
+| Area | Verification | Result |
+| --- | --- | ---: |
+| Phase 5A assignment email late receipt | `server/scheduleAssignmentEmailDelivery.test.js` | 10 passed |
+| Phase 5B confirmation follow-ups | `server/schedulingAssignmentConfirmationFollowUp.firestore.test.js` | 3 passed |
+| Phase 5C upcoming service reminders | `server/schedulingUpcomingServiceReminder.firestore.test.js` | 36 passed |
+| Scheduling automation processor | `server/schedulingAutomationProcessor.firestore.test.js` | 11 passed |
+| Replacement invitation and notification batches | `server/replacementInvitationEmail.test.js`; `server/notificationBatches.firestore.test.js` | 1 + 7 passed |
+| Phase 7A.1 SMS delivery reliability and consent | `server/smsDeliveryReliability.test.js`; `server/smsConsent.test.js` | 35 + 18 passed |
+| Phase 7A.2 published schedule SMS and status callback | `server/schedulingPublishedScheduleNotification.test.js`; targeted SMS-authorization case in `server/notificationIntents.test.js`; `server/smsStatusWebhook.test.js` | 4 + 1 + 3 passed |
+| Phase 7A.3A automatic availability SMS | targeted automatic-availability cases in `server/notificationIntents.test.js` | 6 passed |
+| Shared notification ledger | `server/notificationLedger.test.js` | 9 passed |
+| Scheduling SMS recipient preparation and settings scope | `server/teamsAuthHandlers.scheduleSmsRecipients.firestore.test.js`; targeted `server/teamsApi.test.js` | 1 + 1 passed |
 
-Firestore cases used `scripts/run-firestore-emulator-tests.ps1`, the `demo-worshipsync` emulator, and controlled test providers. The focused Phase 7A.3B and reused SMS-regression commands below passed **59 tests total: 59 passed, 0 failed, 0 skipped**.
+Additional focused emulator scenarios passed: SMS callback acceptance persisted after a lost provider response for follow-up and reminder (1 test); shared-budget behavior across published schedule and availability (2 tests); mixed-purpose shared budget (1 test); generation-specific reminder checks (2 tests); legacy action reuse (1 test); transactional dispatch recovery (1 test); and duplicate/delayed callback evidence preservation (1 test). The selected automatic-availability consent recheck reproduced a pre-change failure described below.
 
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 server/schedulingUpcomingServiceReminder.firestore.test.js'` — **34 passed, 0 failed, 0 skipped**. Covers SMS-only reminders, independent Both outcomes, spacing, no self-suppression, response state, grouping, timing refresh, 72-hour/service-start deadline, stale evidence, privacy, final transaction fence, and concurrent claims.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 server/schedulingAssignmentConfirmationFollowUp.firestore.test.js'` — **3 passed, 0 failed, 0 skipped**. Covers church-local timing across DST, merged accepted receipts and immutable coverage, one logical action, response revalidation, stale-intent suppression, and an initial email authorizing the selected SMS channel.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 server/schedulingAutomationProcessor.firestore.test.js'` — **11 passed, 0 failed, 0 skipped**. Covers read-only dry run, independent Both outcomes, claims/recovery, processor ordering and bounded discovery.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 --test-name-pattern=initial.*SMS.*follow-up server/notificationIntents.test.js'` — **2 passed, 0 failed, 0 skipped**. Covers accepted initial SMS creating one action, both initial channel acceptance receipts merging into one action, and selected SMS plus email follow-up delivery through controlled providers.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 --test-name-pattern=budget server/notificationIntents.test.js'` — **2 passed, 0 failed, 0 skipped**. Rechecks the Phase 7A.3A availability and Phase 7A.2 published-schedule shared 10-recipient/30-segment budget behavior.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 --test-name-pattern=schedule.SMS.authorization server/notificationIntents.test.js'` — **1 passed, 0 failed, 0 skipped**. Rechecks published-schedule SMS authorization, acceptance persistence, and no replay.
-- `powershell -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 -TestCommand 'node --import tsx --test --test-concurrency=1 --test-name-pattern=automatic.availability.SMS server/notificationIntents.test.js'` — **6 passed, 0 failed, 0 skipped**. Rechecks availability SMS acceptance, duplicate fencing, concurrent claims, uncertainty handling, and Firestore evidence reuse.
-- `node --import tsx --test server/schedulingCycles.test.js server/schedulingUpcomingServiceReminderPolicy.test.js` — **19 passed, 0 failed, 0 skipped**.
-- `node --import tsx --test --test-name-pattern="scheduling automation settings are scoped" server/teamsApi.test.js` — **1 passed, 0 failed, 0 skipped**.
-- `npm.cmd test --prefix client -- --runInBand --runTestsByPath src/pages/Teams/components/SchedulingAutomationPanel.test.tsx` — **17 passed, 0 failed**.
-- `npm.cmd run type-check --prefix client` — passed.
-- `npm.cmd run lint:check --prefix client` — passed.
-- `npm.cmd run build --prefix client` — passed. Vite reported existing large-chunk and mixed dynamic/static import warnings.
-- `node --check` on every changed JavaScript file, JSON parsing for `firestore.indexes.json` and the Phase 7A.3B release note, and `git diff --check` — passed.
+The reminder read-count case measured 24 direct document reads + 24 transaction document reads + 0 query-result document reads = 48 counted document reads for one live reminder recipient.
 
-One live reminder recipient measured **24 direct document reads + 24 transaction document reads + 0 query-result document reads = 48 counted document reads**. Reminder discovery remains bounded and paginated; SMS evidence uses targeted member/schedule/purpose queries rather than a historical church-wide intent scan.
+Static verification passed: `node --check` on all changed JavaScript files, JSON parsing for `firestore.indexes.json` and the Phase 7A.3B release note, and `git diff --check`. No client files changed; the full client suite was not run.
 
-The new composite index is `(churchId, sourceId, sourceType, memberId, intentType, channel)` on `notificationIntents`. The declaration is present in `firestore.indexes.json`; deployment remains a separate rollout step.
+## Earlier aggregate and failure classification
 
-## Not verified (optional)
+The earlier exploratory run reported **176 tests: 103 passed, 39 failed, 34 cancelled, 0 skipped** across:
 
-An earlier exploratory combined emulator run of four broad server test files completed with **176 tests: 103 passed, 39 failed, 34 cancelled, 0 skipped**. It ran before the final fixes to reminder timing refresh, accepted-coverage identity, one-action receipt merging, and pre-dispatch suppression. That aggregate was not rerun; the required changed-path emulator files were rerun individually and passed as listed above. The remaining broad-run failures and cancellations were not categorized here, so this focused report does not claim a broad regression-suite pass.
+- `server/schedulingAssignmentConfirmationFollowUp.firestore.test.js`
+- `server/schedulingUpcomingServiceReminder.firestore.test.js`
+- `server/schedulingAutomationProcessor.firestore.test.js`
+- `server/notificationIntents.test.js`
 
-Full server and client suites, production SMS activation, staging provider setup, Firestore index deployment, and production deployment were not part of this phase.
+The first three suites now pass individually (3/3, 36/36, and 11/11). The historical aggregate totals have not been replaced with a final aggregate result. A later attempt was launched sequentially through the emulator runner, but its detached output could not be recovered. After more than 13 minutes without an accessible final result, the test and emulator processes were stopped. A second launch during that run was correctly refused because the emulator owned port 8080. No conclusion is drawn from that incomplete attempt.
 
-## Known follow-ups
+The following notification-intent failures were reproduced on an untouched pre-change snapshot and are therefore **confirmed pre-existing**, not Phase 7A.3B regressions:
 
-- The tracked baseline of 10 server failures and 13 client failures remains separate; this phase did not weaken existing validation or broaden cleanup.
-- Before production activation, deploy the declared index through the normal release process and complete the separately authorized production configuration, staged provider verification, operational approval, and rollout.
-- Review the uncategorized failures/cancellations from the earlier exploratory aggregate during the planned pre-release regression pass.
+- `schedule confirmation commits promptly and concurrent browser approval dispatches one approved intent`
+- `approved schedule execution may outlive preview expiry while preserving the reviewed message`
+- `worker startup resumes a persisted approved schedule batch and ignores unapproved drafts`
+- `revocation during an in-flight schedule send preserves acceptance and requires a new review before resuming`
+- `Firestore emulator rechecks consent between schedule recipients after an in-flight acceptance` (also reproduced with the pre-change snapshot under the emulator)
+- `compact personal SMS binds the reviewed URL/body to provider and requires fresh review after replacement` (reproduced on the untouched snapshot in the prior baseline replay; its exact mapping to the aggregate's failure or cancellation count is uncertain)
 
+Classification of the remaining historical outcomes:
+
+- **Confirmed pre-existing:** the six failures listed above.
+- **Stale test expectation corrected:** a follow-up test expected a later accepted receipt to overwrite the first ledger provider ID. The assertion now checks immutable first-receipt identity and accumulation of later receipts. This is a fixture expectation correction; production evidence is not weakened.
+- **Test isolation/environment:** the attempted aggregate retry could not start a second emulator because port 8080 was occupied by the still-running prior emulator process. This attempt produced no test result.
+- **Unresolved:** the remaining aggregate failures and all 34 cancellations have not been individually tied to baseline behavior, stale expectations, or isolation effects. The exact aggregate membership of the compact personal SMS failure is also uncertain. The full `notificationIntents.test.js` run was interrupted after a prolonged stall and has no final aggregate summary.
+
+The previous handoff also cited a separate tracked baseline of 10 server and 13 client failures. Those counts were not rerun as part of this task and are not used to classify the 39/34 aggregate outcomes above.
+
+Because the remaining failures and cancellations are unexplained, this handoff does not claim the four-file aggregate or the regression exit gate passed.
+
+## Phase 7B readiness and production activation
+
+**Phase 7A.3B completion verdict:** INCOMPLETE pending classification of the unresolved aggregate failures and cancellations.
+
+**Phase 7B development readiness:** implementation work can be prepared, but Phase 7A.3B is not a verified regression baseline until the open aggregate cases are classified. Do not treat this status as release approval.
+
+**Production activation readiness:** not established. Index deployment, production configuration, staged provider verification, operational approval, and rollout remain separate work.

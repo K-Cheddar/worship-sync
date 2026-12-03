@@ -156,6 +156,22 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       { occurrenceId: "past", cellKey: keys.pastA },
     ];
     const memberBSlots = [{ occurrenceId: "upcoming-1", cellKey: keys.cameraB }];
+    const legacyInitialIntentId = `initial-email-${memberA}-initial-provider-a`;
+    const legacyFollowUpActionId = hashValue(`${churchId}|assignment_confirmation_follow_up|${legacyInitialIntentId}`);
+    const legacyCoverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId,
+      recipientEmail: "shared@example.com", memberId: memberA, slots: memberASlots,
+      hashValue, collections: COLLECTIONS, db });
+    const legacySeed = await db.runTransaction((transaction) => buildAcceptedAssignmentConfirmationFollowUpWork({
+      transaction, db, intent: { intentId: legacyInitialIntentId, churchId, teamId, scheduleId,
+        sourceId: scheduleId, sourceType: "team_schedule", intentType: "schedule_assignment_email_notification",
+        channel: "email", recipientType: "roster_member", recipientId: memberA, memberId: memberA,
+        recipientEmail: "shared@example.com" }, coverageRows: legacyCoverageRows, recipientId: memberA,
+      acceptedAt, providerMessageId: "initial-provider-a", collections: COLLECTIONS, hashValue,
+    }));
+    assert.ok(legacySeed?.data);
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(legacyFollowUpActionId).set({
+      ...legacySeed.data, actionId: legacyFollowUpActionId,
+    });
     const acceptedA = await makeInitialAcceptedEvidence(memberA, memberASlots, "initial-provider-a");
     const acceptedB = await makeInitialAcceptedEvidence(memberB, memberBSlots, "initial-provider-b");
     const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
@@ -182,8 +198,11 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       recipientEmail: "shared@example.com", memberId: memberA,
       slots: [{ occurrenceId: "upcoming-1", cellKey: keys.cameraA }], hashValue, collections: COLLECTIONS, db })[0];
     const historicalCameraEvidence = (await historicalCameraCoverage.ref.get()).data();
-    assert.equal(historicalCameraEvidence.providerMessageId, "initial-provider-b-overlap",
-      "a later holder notification may update the shared ledger receipt");
+    assert.equal(historicalCameraEvidence.providerMessageId, "initial-provider-a",
+      "the first accepted ledger receipt remains stable after overlapping holder notifications");
+    assert.deepEqual(new Set(historicalCameraEvidence.acceptedReceipts.map((receipt) => receipt.providerMessageId)),
+      new Set(["initial-provider-a", "initial-provider-b-overlap"]),
+      "the shared ledger preserves each later holder receipt without replacing the first receipt");
     assert.deepEqual([...historicalCameraEvidence.acceptedMembers].sort(), [memberA, memberB].sort(),
       "the shared ledger retains both accepted member identities");
     assert.equal((await db.collection(COLLECTIONS.notificationIntents).doc(acceptedA.intentId).get()).data().providerMessageId,
@@ -282,6 +301,8 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     const finalActionB = finalByMember.get(memberB);
     assert.equal((await intentBRef.get()).data().status, "suppressed");
     assert.equal(finalActionA.data().state, "completed");
+    assert.equal(finalActionA.id, legacyFollowUpActionId,
+      "the schedule/member canonical ID reuses Phase 5B initial-intent-keyed work");
     assert.equal(finalActionB.data().state, "skipped");
     const allCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
       .where("churchId", "==", churchId).get();
@@ -327,9 +348,15 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       coverageRows: acceptedA.coverageRows, recipientId: memberA, acceptedAt: acceptedEmailIntent.providerAcceptedAt,
       providerMessageId: acceptedEmailIntent.providerMessageId, collections: COLLECTIONS, hashValue,
     }));
+    assert.equal(smsEligibleWork.ref.id, legacyFollowUpActionId,
+      "a later channel receipt continues to resolve the completed legacy action");
     assert.deepEqual(smsEligibleWork.data.selectedChannels, { email: true, sms: true },
       "an accepted initial email can authorize a later SMS follow-up when both channels are selected");
     assert.equal(smsEligibleWork.data.initialReceipts[0].channel, "email");
+    const terminalLegacyAction = (await db.collection(COLLECTIONS.teamSchedulingActions)
+      .doc(legacyFollowUpActionId).get()).data();
+    assert.equal(terminalLegacyAction.state, "completed", "late initial evidence never reopens terminal follow-up work");
+    assert.ok(terminalLegacyAction.followUpIntentId, "completed follow-up payload identity remains attached");
   } finally {
     setSendEmailForServerTests(null);
     await Promise.all(collectionNames.map((collection) => db.collection(collection)
@@ -476,6 +503,7 @@ test("transactional dispatch blocks content, contact, and response changes after
         mode: "live", now });
       assert.equal(outcome.skipped, true, `${scenario} changes must invalidate the rendered payload before dispatch`);
       const actionAfter = (await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get()).data();
+      assert.ok(actionAfter.followUpIntentId, `${scenario} should retain the prepared intent after pre-dispatch suppression: ${JSON.stringify({ outcome, actionAfter })}`);
       const intentAfter = (await db.collection(COLLECTIONS.notificationIntents).doc(actionAfter.followUpIntentId).get()).data();
       assert.equal(intentAfter.status, "suppressed", `${scenario} leaves a durable pre-dispatch suppression`);
     }

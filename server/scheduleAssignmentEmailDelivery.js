@@ -4,7 +4,8 @@ import { replacementVacancyClaimId, replacementVacancyGeneration } from "./repla
 
 export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots,
   purpose = "schedule_assignment_email_notification", hashValue }) => {
-  const slotKeys = [...new Set((slots || []).map((slot) => `${slot.occurrenceId}#${slot.cellKey}`))].sort();
+  const slotKeys = [...new Set((slots || []).map((slot) => `${slot.occurrenceId}#${slot.cellKey}` +
+    (slot.assignmentGeneration ? `#${slot.assignmentGeneration}` : "")))].sort();
   const coverageHash = hashValue(JSON.stringify(slotKeys));
   const recipientHash = hashValue(String(email || "").trim().toLowerCase());
   const logical = [churchId, scheduleId, memberId, purpose, "email", recipientHash, coverageHash].join("|");
@@ -18,15 +19,23 @@ export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId
 };
 
 export const scheduleAssignmentCoverageRows = ({ churchId, scheduleId, recipientEmail, memberId, slots, hashValue,
-  collections, db, event = "schedule.assigned", coverageRecipient = recipientEmail }) => (slots || []).map((slot) => {
+  collections, db, event = "schedule.assigned", coverageRecipient = recipientEmail, schedule = null }) => (slots || []).map((slot) => {
   const coverageOccurrenceId = String(slot.coverageOccurrenceId || slot.occurrenceId || "");
+  const assignmentCreatedAt = String(slot.assignmentCreatedAt ||
+    schedule?.primaryAssignmentCreatedAt?.[slot.occurrenceId]?.[slot.cellKey] || "");
+  const assignmentGeneration = String(slot.assignmentGeneration || (assignmentCreatedAt && memberId
+    ? hashValue(JSON.stringify([memberId, assignmentCreatedAt])) : ""));
+  const occurrenceIdentity = `${coverageOccurrenceId}#${slot.cellKey}${assignmentGeneration ? `#${assignmentGeneration}` : ""}`;
   const key = deliveryKey({ recipient: coverageRecipient, event, subject: scheduleId,
-    occurrence: `${coverageOccurrenceId}#${slot.cellKey}` });
+    occurrence: occurrenceIdentity });
   const id = hashValue(`${churchId}|${key}`);
   return {
     ref: db.collection(collections.notificationDeliveries).doc(id), id, deliveryKey: key,
     recipientId: memberId, occurrenceId: slot.occurrenceId, cellKey: slot.cellKey,
     coverageOccurrenceId, event, deliveryRecipient: coverageRecipient,
+    ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}),
+    ...(slot.logicalOccurrenceId ? { logicalOccurrenceId: slot.logicalOccurrenceId } : {}),
+    ...(slot.positionId ? { positionId: slot.positionId } : {}),
   };
 });
 
@@ -45,6 +54,35 @@ export const isScheduleAssignmentCoverageAccepted = (row, recipientId) => {
   // Historical ledger rows predate holder identity. Preserve them as evidence.
   return row.status !== "sending" && row.status !== "unknown" && row.status !== "review_required" &&
     row.status !== "failed" && row.status !== "retryable_failure";
+};
+
+export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipientId, channel, purpose, event,
+  intentId, attemptId = "", providerMessageId, acceptedAt }) => {
+  const legacyReceipts = !Array.isArray(current.acceptedReceipts) && current.providerMessageId ? [{
+    channel: current.channel || "email", purpose: current.purpose || current.intentType || "schedule_assignment_email_notification",
+    event: current.event || event, intentId: current.intentId || "", attemptId: current.attemptId || "",
+    providerMessageId: current.providerMessageId, acceptedAt: current.providerAcceptedAt || current.sentAt || "",
+  }] : [];
+  const receipts = [...(current.acceptedReceipts?.length ? current.acceptedReceipts : legacyReceipts)];
+  const receiptKey = String(attemptId || `${intentId}|${providerMessageId}`);
+  if (!receipts.some((row) => String(row.attemptId || `${row.intentId}|${row.providerMessageId}`) === receiptKey)) {
+    receipts.push({ channel, purpose, event, intentId, attemptId, providerMessageId, acceptedAt });
+  }
+  return {
+    status: "sent",
+    acceptedMembers: [...new Set([...(current.acceptedMembers || []),
+      ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])],
+    acceptedChannels: [...new Set([...(current.acceptedChannels || []), channel])],
+    acceptedReceipts: receipts,
+    intentId: current.intentId || intentId,
+    ...(current.attemptId ? { attemptId: current.attemptId } : attemptId ? { attemptId } : {}),
+    providerMessageId: current.providerMessageId || providerMessageId,
+    providerAcceptedAt: current.providerAcceptedAt || acceptedAt,
+    sentAt: current.sentAt || acceptedAt,
+    channel: current.channel || channel,
+    purpose: current.purpose || purpose,
+    event: current.event || event,
+  };
 };
 
 /** A new, authorized manual Send may revive work automation suppressed before dispatch. */
@@ -172,7 +210,11 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
   transaction.set(ref, { status: "sending", claimToken, sendLeaseExpiresAt: leaseExpiresAt,
     attemptCount, firstAttemptAt: intent.firstAttemptAt || timestamp(),
     assignmentCoverage: sendRows.map(({ row }) => ({ id: row.id, occurrenceId: row.occurrenceId,
-      coverageOccurrenceId: row.coverageOccurrenceId || row.occurrenceId, cellKey: row.cellKey })),
+      coverageOccurrenceId: row.coverageOccurrenceId || row.occurrenceId, cellKey: row.cellKey,
+      ...(row.logicalOccurrenceId ? { logicalOccurrenceId: row.logicalOccurrenceId } : {}),
+      ...(row.positionId ? { positionId: row.positionId } : {}),
+      ...(row.assignmentGeneration ? { assignmentGeneration: row.assignmentGeneration,
+        assignmentCreatedAt: row.assignmentCreatedAt } : {}) })),
     updatedAt: timestamp() }, { merge: true });
   return { terminal: "claimed", leaseExpiresAt, toSendRows: sendRows.map(({ row }) => row) };
 });
@@ -202,12 +244,16 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
   { merge: true });
   for (let index = 0; index < coverageRows.length; index += 1) {
     const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : {};
-    const acceptedMembers = [...new Set([...(current.acceptedMembers || []),
-      ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])];
-    transaction.set(coverageRows[index].ref, { status: "sent", acceptedMembers, recipientId,
-      channel: intent.channel || "email", intentId: ref.id,
-      event: coverageRows[index].event || "schedule.assigned",
-      providerMessageId, providerAcceptedAt: acceptedAt, claimToken: null, sendLeaseExpiresAt: null,
+    const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current, recipientId,
+      channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
+      event: coverageRows[index].event || "schedule.assigned", intentId: ref.id,
+      attemptId: intent.attemptId || "", providerMessageId, acceptedAt });
+    transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
+      ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
+      ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),
+      ...(coverageRows[index].assignmentGeneration ? { assignmentGeneration: coverageRows[index].assignmentGeneration,
+        assignmentCreatedAt: coverageRows[index].assignmentCreatedAt } : {}),
+      claimToken: null, sendLeaseExpiresAt: null,
       updatedAt: acceptedAt }, { merge: true });
   }
   if (followUpWork?.ref && followUpWork.data) {
@@ -252,12 +298,21 @@ export const acceptLateScheduleAssignmentEmailReceipt = async ({ db, ref, covera
     updatedAt: acceptedAt, ...intentPatch }, { merge: true });
   for (let index = 0; index < coverageRows.length; index += 1) {
     const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
-    if (current?.intentId !== ref.id) continue;
-    const acceptedMembers = [...new Set([...(current.acceptedMembers || []),
-      ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])];
-    transaction.set(coverageRows[index].ref, { status: "sent", acceptedMembers, recipientId,
-      event: coverageRows[index].event || current.event || "schedule.assigned", providerMessageId,
-      providerAcceptedAt: acceptedAt, claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt }, { merge: true });
+    if (current && ((current.churchId && current.churchId !== intent.churchId) ||
+        (current.subject && current.subject !== (intent.scheduleId || intent.sourceId)) ||
+        (current.event && current.event !== (coverageRows[index].event || current.event)) ||
+        (current.recipientId || current.memberId) && (current.recipientId || current.memberId) !== recipientId ||
+        current.assignmentGeneration && current.assignmentGeneration !== coverageRows[index].assignmentGeneration)) continue;
+    const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current: current || {}, recipientId,
+      channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
+      event: coverageRows[index].event || current?.event || "schedule.assigned", intentId: ref.id,
+      attemptId: intent.attemptId || "", providerMessageId, acceptedAt });
+    transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
+      ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
+      ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),
+      ...(coverageRows[index].assignmentGeneration ? { assignmentGeneration: coverageRows[index].assignmentGeneration,
+        assignmentCreatedAt: coverageRows[index].assignmentCreatedAt } : {}),
+      claimToken: null, sendLeaseExpiresAt: null, updatedAt: acceptedAt }, { merge: true });
   }
   return true;
 });

@@ -32,6 +32,20 @@ const timestampValue = (value) => {
   return Number.isFinite(parsed) ? parsed : NaN;
 };
 
+const hasAcceptedInitialChannelEvidence = (evidence, acceptedSource) => {
+  const receipt = acceptedSource?.receipt;
+  if (!evidence || !receipt) return false;
+  if (evidence.acceptedReceipts?.some((row) => row.channel === receipt.channel &&
+      row.intentId === receipt.intentId && row.providerMessageId === receipt.providerMessageId)) return true;
+  const expectedPurpose = receipt.channel === "sms"
+    ? "schedule_initial_notification" : "schedule_assignment_email_notification";
+  return evidence.providerMessageId === receipt.providerMessageId &&
+    (!evidence.channel || evidence.channel === receipt.channel) &&
+    (!evidence.intentId || evidence.intentId === receipt.intentId) &&
+    (!evidence.purpose || evidence.purpose === expectedPurpose) &&
+    (!evidence.intentType || evidence.intentType === expectedPurpose);
+};
+
 const laterBoundary = (values) => {
   const parsed = values.map((value) => ({ value, time: timestampValue(value) }))
     .filter((entry) => Number.isFinite(entry.time));
@@ -151,8 +165,31 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
   if (!acceptedCoverage.length || acceptedCoverage.length > 400) return null;
   const firstDate = (schedule.occurrences || []).map((occurrence) => String(occurrence?.serviceDate || ""))
     .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort()[0] || "";
-  const actionId = hashValue(`${intent.churchId}|assignment_confirmation_follow_up|${scheduleId}|${memberId}`);
-  const receipt = { intentId: intent.intentId, channel: intent.channel, providerMessageId,
+  const canonicalActionId = hashValue(`${intent.churchId}|assignment_confirmation_follow_up|${scheduleId}|${memberId}`);
+  // Phase 5B keyed follow-up actions by the accepted initial intent. Reuse an
+  // existing action for this schedule/member so an upgraded receipt cannot
+  // create a second follow-up beside durable legacy work.
+  const priorActionQuery = db.collection(collections.teamSchedulingActions)
+    .where("scheduleId", "==", scheduleId).limit(501);
+  const priorActionSnapshot = await transaction.get(priorActionQuery);
+  if (priorActionSnapshot.size > 500) return null;
+  const legacyActions = priorActionSnapshot.docs.filter((snapshot) => {
+    const row = snapshot.data();
+    return row.churchId === intent.churchId && row.actionType === "assignment_confirmation_follow_up" &&
+      row.recipientId === memberId && row.scheduleId === scheduleId && row.initialIntentId &&
+      snapshot.id === hashValue(`${intent.churchId}|assignment_confirmation_follow_up|${row.initialIntentId}`);
+  });
+  const legacyAction = legacyActions.sort((left, right) => {
+    const leftData = left.data();
+    const rightData = right.data();
+    const priority = (row) => row.followUpIntentId || row.attemptCount > 0 ||
+      ["claimed", "completed", "skipped", "canceled", "review_required"].includes(row.state) ? 2 :
+      ["pending", "retryable_failure"].includes(row.state) ? 1 : 0;
+    return priority(rightData) - priority(leftData) ||
+      (Date.parse(rightData.initialAcceptedAt || "") || 0) - (Date.parse(leftData.initialAcceptedAt || "") || 0);
+  })[0] || null;
+  const actionId = legacyAction?.id || canonicalActionId;
+  const receipt = { intentId: intent.intentId, attemptId: intent.attemptId || "", channel: intent.channel, providerMessageId,
     acceptedAt, assignmentCoverage: acceptedCoverage };
   const ref = db.collection(collections.teamSchedulingActions).doc(actionId);
   return {
@@ -245,10 +282,10 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     purpose: PURPOSE,
     hashValue,
   });
-  const followUpCoverageRows = ({ db, action, recipient, slots, event = COVERAGE_EVENT }) =>
+  const followUpCoverageRows = ({ db, action, recipient, slots, event = COVERAGE_EVENT, schedule = null }) =>
     scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
       recipientEmail: recipient.email, memberId: action.recipientId, slots, hashValue,
-      collections: COLLECTIONS, db, event, coverageRecipient: action.recipientId });
+      collections: COLLECTIONS, db, event, coverageRecipient: action.recipientId, schedule });
 
   const messageSourceFingerprint = ({ church, team, member, email, slots }) => hashValue(JSON.stringify(stableValue({
     churchName: clean(church?.name) || "WorshipSync",
@@ -259,6 +296,8 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     assignments: slots.map((slot) => ({
       occurrenceId: slot.occurrenceId,
       cellKey: slot.cellKey,
+      assignmentGeneration: slot.assignmentGeneration || "",
+      assignmentCreatedAt: slot.assignmentCreatedAt || "",
       serviceName: clean(slot.occurrence?.name) || "Service",
       serviceDate: slot.occurrence?.serviceDate || "",
       startsAt: slot.occurrence?.startsAt || "",
@@ -381,12 +420,19 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       const acceptedSource = acceptedReceipts.find(({ intent }) => Array.isArray(intent.assignmentCoverage) &&
         intent.assignmentCoverage.some((row) => row?.id === source.id &&
           row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey));
+      const acceptedCoverage = acceptedSource?.intent.assignmentCoverage.find((row) => row?.id === source.id &&
+        row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey);
       const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[source.occurrenceId]?.[source.cellKey] || "");
-      const generationMatches = !source.assignmentGeneration || (currentCreatedAt &&
-        currentCreatedAt === source.assignmentCreatedAt &&
-        hashValue(JSON.stringify([memberId, currentCreatedAt])) === source.assignmentGeneration);
+      const sourceGeneration = source.assignmentGeneration || acceptedCoverage?.assignmentGeneration || evidence?.assignmentGeneration || "";
+      const sourceCreatedAt = source.assignmentCreatedAt || acceptedCoverage?.assignmentCreatedAt || evidence?.assignmentCreatedAt || "";
+      const channelAccepted = hasAcceptedInitialChannelEvidence(evidence, acceptedSource);
+      const generationMatches = sourceGeneration
+        ? Boolean(currentCreatedAt && currentCreatedAt === sourceCreatedAt &&
+          hashValue(JSON.stringify([memberId, currentCreatedAt])) === sourceGeneration &&
+          (!evidence?.assignmentGeneration || evidence.assignmentGeneration === sourceGeneration))
+        : !currentCreatedAt && !evidence?.assignmentGeneration;
       if (!acceptedSource || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
-          (evidence.channel && evidence.channel !== acceptedSource.receipt.channel) || !generationMatches ||
+          !channelAccepted || !generationMatches ||
           !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       if (readAssignmentCellHolderId(cell) !== memberId) continue;
@@ -413,7 +459,7 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     if (!eligibleSlots.length) return { eligible: false, obsolete: true,
       reason: "No current assignment positions remain eligible." };
     const priorFollowUpCoverage = followUpCoverageRows({ db, action, recipient: { email: email || "" }, slots: eligibleSlots,
-      event: deliveryChannel === "sms" ? `${COVERAGE_EVENT}.sms` : COVERAGE_EVENT });
+      event: deliveryChannel === "sms" ? `${COVERAGE_EVENT}.sms` : COVERAGE_EVENT, schedule });
     const priorFollowUpSnapshots = await Promise.all(priorFollowUpCoverage.map((row) => row.ref.get()));
     const slots = eligibleSlots.filter((_slot, index) => !isScheduleAssignmentCoverageAccepted(
       priorFollowUpSnapshots[index].exists ? priorFollowUpSnapshots[index].data() : null,
@@ -453,8 +499,11 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       ...receipts.filter((row) => row.intentId).map((row) => db.collection(COLLECTIONS.notificationIntents).doc(row.intentId)),
       ...sourceRows.map(({ id }) => db.collection(COLLECTIONS.notificationDeliveries).doc(id)),
     ];
+    const scheduleForCoverageSnapshot = await transaction.get(
+      db.collection(COLLECTIONS.teamSchedules).doc(action.scheduleId));
+    const scheduleForCoverage = scheduleForCoverageSnapshot.exists ? scheduleForCoverageSnapshot.data() : null;
     const followUpRows = followUpCoverageRows({ db, action, recipient: { email: recipientEmail },
-      slots: sourceRows.map(({ occurrenceId, cellKey }) => ({ occurrenceId, cellKey })) });
+      slots: sourceRows.map((row) => ({ ...row })), schedule: scheduleForCoverage });
     refs.push(...followUpRows.map((row) => row.ref));
     const sourcePositionIds = [...new Set(sourceRows.map(({ cellKey }) => String(cellKey || "").split("::")[0]).filter(Boolean))];
     refs.push(...sourcePositionIds.map((id) => db.collection(COLLECTIONS.teamPositions).doc(id)));
@@ -540,12 +589,19 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       const acceptedSource = acceptedReceipts.find(({ intent }) => Array.isArray(intent.assignmentCoverage) &&
         intent.assignmentCoverage.some((row) => row?.id === source.id &&
           row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey));
+      const acceptedCoverage = acceptedSource?.intent.assignmentCoverage.find((row) => row?.id === source.id &&
+        row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey);
       const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[source.occurrenceId]?.[source.cellKey] || "");
-      const generationMatches = !source.assignmentGeneration || (currentCreatedAt &&
-        currentCreatedAt === source.assignmentCreatedAt &&
-        hashValue(JSON.stringify([memberId, currentCreatedAt])) === source.assignmentGeneration);
+      const sourceGeneration = source.assignmentGeneration || acceptedCoverage?.assignmentGeneration || evidence?.assignmentGeneration || "";
+      const sourceCreatedAt = source.assignmentCreatedAt || acceptedCoverage?.assignmentCreatedAt || evidence?.assignmentCreatedAt || "";
+      const channelAccepted = hasAcceptedInitialChannelEvidence(evidence, acceptedSource);
+      const generationMatches = sourceGeneration
+        ? Boolean(currentCreatedAt && currentCreatedAt === sourceCreatedAt &&
+          hashValue(JSON.stringify([memberId, currentCreatedAt])) === sourceGeneration &&
+          (!evidence?.assignmentGeneration || evidence.assignmentGeneration === sourceGeneration))
+        : !currentCreatedAt && !evidence?.assignmentGeneration;
       if (!acceptedSource || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
-          (evidence.channel && evidence.channel !== acceptedSource.receipt.channel) || !generationMatches ||
+          !channelAccepted || !generationMatches ||
           !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       const occurrence = occurrenceById.get(source.occurrenceId);
@@ -622,9 +678,11 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const coverageRows = followUpCoverageRows({ db, action, recipient, slots });
     const assignmentSnapshotHash = hashValue(JSON.stringify(stableValue(slots.map((slot) => [
       slot.occurrenceId, slot.cellKey, slot.occurrence.name || "", slot.occurrence.startsAt || "",
-      slot.position.name || slot.position.label || "",
+      slot.position.name || slot.position.label || "", slot.assignmentGeneration || "",
     ]))));
-    const assignedSlotSnapshotHash = hashValue(JSON.stringify(stableValue(slotKeys)));
+    const assignedSlotSnapshotHash = hashValue(JSON.stringify(stableValue(slots.map((slot) => [
+      slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || "",
+    ]))));
     return db.runTransaction(async (transaction) => {
       const [actionSnapshot, intentSnapshot] = await Promise.all([transaction.get(actionRef), transaction.get(intentRef)]);
       if (!actionSnapshot.exists || actionSnapshot.data().state !== "claimed" || actionSnapshot.data().claimToken !== claimToken) return { stale: true };
@@ -666,7 +724,10 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
           deliveryAuthorization: { kind: "automatic", activationBoundaryAt: action.followUpActivationBoundaryAt },
           assignmentSnapshotHash,
           assignedSlotSnapshotHash,
-          assignmentCoverage: coverageRows.map(({ id, occurrenceId, cellKey }) => ({ id, occurrenceId, cellKey })),
+          assignmentCoverage: coverageRows.map(({ id, occurrenceId, cellKey, logicalOccurrenceId, positionId,
+            assignmentGeneration, assignmentCreatedAt }) => ({ id, occurrenceId, cellKey,
+            ...(logicalOccurrenceId ? { logicalOccurrenceId } : {}), ...(positionId ? { positionId } : {}),
+            ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}) })),
           coverageEvent: COVERAGE_EVENT,
           messageFingerprint: "",
           status: "ready",
@@ -791,10 +852,10 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
         messageFingerprint: fingerprint,
         assignmentSnapshotHash: hashValue(JSON.stringify(stableValue(slots.map((slot) => [
           slot.occurrenceId, slot.cellKey, slot.occurrence.name || "", slot.occurrence.startsAt || "",
-          slot.position.name || slot.position.label || "",
+          slot.position.name || slot.position.label || "", slot.assignmentGeneration || "",
         ])))),
         assignedSlotSnapshotHash: hashValue(JSON.stringify(stableValue(slots.map((slot) => [
-          slot.occurrenceId, slot.cellKey,
+          slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || "",
         ])))),
         updatedAt: stamp(now),
       }, { merge: true });

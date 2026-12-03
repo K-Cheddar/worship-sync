@@ -7577,17 +7577,6 @@ export const runSchedulingAutomationProcessor = (options = {}) => {
   }).run(options);
 };
 
-const smsStatusWebhookHandler = createSmsStatusWebhookHandler({
-  COLLECTIONS, getDoc, requireFirestore,
-  queryDocs,
-  setDoc,
-  nowIso,
-  validateSignature: validateTwilioWebhookSignature,
-  normalizeStatus: normalizeTwilioStatus,
-  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
-  getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(resolveTwilioStatusCallbackUrl(), req),
-});
-
 const smsInboundWebhookHandler = createSmsInboundWebhookHandler({
   COLLECTIONS,
   getDoc,
@@ -7648,6 +7637,18 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
   normalizeNotificationPreferences,
   validateReplacementCandidate: (...args) =>
     teamsAuthHandlers.validateReplacementCandidate(...args),
+});
+
+const smsStatusWebhookHandler = createSmsStatusWebhookHandler({
+  COLLECTIONS, getDoc, requireFirestore,
+  queryDocs,
+  setDoc,
+  nowIso,
+  validateSignature: validateTwilioWebhookSignature,
+  normalizeStatus: normalizeTwilioStatus,
+  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
+  getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(resolveTwilioStatusCallbackUrl(), req),
+  onAccepted: (...args) => notificationIntentHandlers.reconcileAcceptedSmsDelivery(...args),
 });
 
 export const startScheduleInitialSmsBatchDispatcher = () =>

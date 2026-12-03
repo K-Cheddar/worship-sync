@@ -11,8 +11,10 @@ export const createSmsStatusWebhookHandler = ({
   normalizeStatus,
   getCallbackUrl,
   getAuthToken,
+  onAccepted,
 }) => {
-  const reconcile = createSmsDeliveryReconciler({ COLLECTIONS, getDoc, setDoc, requireFirestore, nowIso });
+  const reconcile = createSmsDeliveryReconciler({ COLLECTIONS, getDoc, setDoc, requireFirestore, nowIso,
+    ...(typeof onAccepted === "function" ? { onAccepted } : {}) });
   return async (req, res) => {
     try {
       const signature = String(req.headers["x-twilio-signature"] || "").trim();

@@ -185,6 +185,8 @@ export const createSmsDeliveryReconciler = ({
           : effectiveUpdate.retryableFailure === true ? "retryable_failure"
             : neverStarted ? "preview" : "failed",
         outcome,
+        ...(neverStarted ? { providerDispatchClaimToken: null, providerDispatchClaimedAt: null,
+          claimToken: null, sendLeaseExpiresAt: null } : {}),
         ...(effectiveUpdate.retryableFailure === true ? { automaticRetryAt: effectiveUpdate.automaticRetryAt || null } : {}),
         ...(!neverStarted ? { approvalSnapshot: null } : {}),
       } : { status: "unknown", outcome: "unknown" };
@@ -225,12 +227,27 @@ export const createSmsDeliveryReconciler = ({
       nextIntent = { ...intent, providerAcceptedAttemptId: attemptId, updatedAt: now };
       await write(COLLECTIONS.notificationIntents, relatedId, { providerAcceptedAttemptId: attemptId, updatedAt: now });
     }
-    if (nextIntent?.intentType === "schedule_initial_notification" && nextIntent?.channel === "sms" &&
-        nextIntent?.churchId && nextAttempt?.assignmentCoverage?.length && hasConfirmedSmsEvidence(nextAttempt)) {
-      await onAccepted({ intent: { ...nextIntent, status: "sent",
+    const initialScheduleSms = nextIntent?.intentType === "schedule_initial_notification" && nextIntent?.channel === "sms";
+    const assignmentAutomationSms = nextIntent?.channel === "sms" &&
+      nextIntent?.automaticAuthorization?.kind === "automatic_scheduling" &&
+      ["assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(nextIntent.intentType);
+    if ((initialScheduleSms || assignmentAutomationSms) && nextIntent?.churchId &&
+        nextAttempt?.assignmentCoverage?.length && hasConfirmedSmsEvidence(nextAttempt) && nextAttempt.providerMessageId) {
+      const acceptanceIntent = { ...nextIntent, status: "sent",
+        intentType: nextAttempt.intentType || nextIntent.intentType,
+        sourceId: nextAttempt.sourceId || nextIntent.sourceId,
+        memberId: nextAttempt.memberId || nextIntent.memberId,
+        coverageEvent: nextAttempt.coverageEvent || nextIntent.coverageEvent,
         assignmentCoverage: nextAttempt.assignmentCoverage,
+        automaticAuthorization: nextIntent.automaticAuthorization ? {
+          ...nextIntent.automaticAuthorization,
+          purpose: nextAttempt.purpose || nextIntent.automaticAuthorization.purpose,
+          coverageEvent: nextAttempt.coverageEvent || nextIntent.automaticAuthorization.coverageEvent,
+          assignmentCoverage: nextAttempt.assignmentCoverage,
+        } : nextIntent.automaticAuthorization,
         providerAcceptedAt: nextIntent.providerAcceptedAt || nextAttempt.acceptedAt || now,
-        providerMessageId: nextAttempt.providerMessageId || nextIntent.providerMessageId || "" },
+        providerMessageId: nextAttempt.providerMessageId };
+      await onAccepted({ intent: acceptanceIntent,
       attempt: nextAttempt, acceptedAt: nextAttempt.acceptedAt || nextIntent.providerAcceptedAt || nextIntent.sentAt || now,
       read, write, transaction });
     }

@@ -74,11 +74,11 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
   const stamp = (now) => now().toISOString();
   const actionRefFor = (db, action) => db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
   const get = async (collection, id) => id ? getDoc(collection, id) : null;
-  const reminderRows = ({ db, action, email, slots, event = COVERAGE_EVENT }) => scheduleAssignmentCoverageRows({
+  const reminderRows = ({ db, action, email, slots, event = COVERAGE_EVENT, schedule = null }) => scheduleAssignmentCoverageRows({
     churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: email,
     memberId: action.recipientId, slots: slots.map((slot) => ({ ...slot,
       coverageOccurrenceId: action.logicalOccurrenceId })), hashValue, collections: COLLECTIONS,
-    db, event, coverageRecipient: action.recipientId,
+    db, event, coverageRecipient: action.recipientId, schedule,
   });
   const identityFor = ({ action, email, slots }) => scheduleAssignmentEmailIdentity({
     churchId: action.churchId, scheduleId: action.scheduleId, memberId: action.recipientId, email,
@@ -105,14 +105,17 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       }
     }
     const candidateById = new Map();
-    const addCandidate = (id, event, cellKey, occurrenceId = "", acceptedAt = "") => {
+    const addCandidate = (id, event, cellKey, occurrenceId = "", acceptedAt = "", assignmentGeneration = "",
+      assignmentCreatedAt = "") => {
       if (!id || !activeCellKeys.has(cellKey)) return;
       const allowed = allowedOccurrencesByCell.get(cellKey);
       if (occurrenceId && !allowed?.has(occurrenceId)) return;
       const current = candidateById.get(String(id)) || { id: String(id), event, cellKey, acceptedAt: "" };
       if (current.event !== event || current.cellKey !== cellKey) return;
+      if (current.assignmentGeneration && assignmentGeneration && current.assignmentGeneration !== assignmentGeneration) return;
       if (acceptedAt && (!current.acceptedAt || Date.parse(acceptedAt) > Date.parse(current.acceptedAt))) current.acceptedAt = acceptedAt;
-      candidateById.set(String(id), current);
+      candidateById.set(String(id), { ...current, ...(occurrenceId ? { occurrenceId } : {}),
+        ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}) });
     };
     for (const [cellKey] of Object.entries(action.initialCoverageByCell || {})) {
       if (!activeCellKeys.has(cellKey)) continue;
@@ -165,7 +168,8 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         const occurrenceId = String(coverage?.coverageOccurrenceId || coverage?.occurrenceId || "");
         if (intent.coverageEvent && intent.coverageEvent !== INITIAL_ASSIGNMENT_EVENT) continue;
         addCandidate(coverage?.id, INITIAL_ASSIGNMENT_EVENT, cellKey, occurrenceId,
-          intent.status === "sent" ? intent.providerAcceptedAt || intent.sentAt || "" : "");
+          intent.status === "sent" ? intent.providerAcceptedAt || intent.sentAt || "" : "",
+          coverage?.assignmentGeneration || "", coverage?.assignmentCreatedAt || "");
       }
     }
     for (const document of initialSmsIntentSnapshot.docs) {
@@ -178,7 +182,8 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         const occurrenceId = String(coverage?.occurrenceId || "");
         if (intent.status !== "sent" || !activeCellKeys.has(cellKey)) continue;
         addCandidate(coverage?.id, INITIAL_ASSIGNMENT_EVENT, cellKey, occurrenceId,
-          intent.providerAcceptedAt || intent.sentAt || "");
+          intent.providerAcceptedAt || intent.sentAt || "", coverage?.assignmentGeneration || "",
+          coverage?.assignmentCreatedAt || "");
       }
     }
     for (const document of confirmationSmsIntentSnapshot.docs) {
@@ -192,22 +197,29 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         const cellKey = String(coverage?.cellKey || "");
         const occurrenceId = String(coverage?.occurrenceId || "");
         addCandidate(coverage?.id, event, cellKey, occurrenceId,
-          intent.providerAcceptedAt || intent.sentAt || "");
+          intent.providerAcceptedAt || intent.sentAt || "", coverage?.assignmentGeneration || "",
+          coverage?.assignmentCreatedAt || "");
       }
     }
     const followUpRows = [];
     for (const [cellKey, occurrenceIds] of allowedOccurrencesByCell) {
-      for (const occurrenceId of occurrenceIds) followUpRows.push({ occurrenceId, cellKey, coverageOccurrenceId: occurrenceId });
+      for (const occurrenceId of occurrenceIds) {
+        const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
+        followUpRows.push({ occurrenceId, cellKey, coverageOccurrenceId: occurrenceId,
+          ...(assignmentCreatedAt ? { assignmentCreatedAt,
+            assignmentGeneration: hashValue(JSON.stringify([memberId, assignmentCreatedAt])) } : {}) });
+      }
     }
     const derivedFollowUpRows = scheduleAssignmentCoverageRows({ db, collections: COLLECTIONS,
       churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: email, memberId,
-      slots: followUpRows, hashValue, event: CONFIRMATION_FOLLOW_UP_EVENT, coverageRecipient: memberId });
-    for (const row of derivedFollowUpRows) addCandidate(row.id, CONFIRMATION_FOLLOW_UP_EVENT, row.cellKey, row.coverageOccurrenceId);
+      slots: followUpRows, hashValue, event: CONFIRMATION_FOLLOW_UP_EVENT, coverageRecipient: memberId, schedule });
+    for (const row of derivedFollowUpRows) addCandidate(row.id, CONFIRMATION_FOLLOW_UP_EVENT, row.cellKey,
+      row.occurrenceId, "", row.assignmentGeneration || "", row.assignmentCreatedAt || "");
     const derivedFollowUpSmsRows = scheduleAssignmentCoverageRows({ db, collections: COLLECTIONS,
       churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: memberId, memberId,
-      slots: followUpRows, hashValue, event: `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`, coverageRecipient: memberId });
+      slots: followUpRows, hashValue, event: `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`, coverageRecipient: memberId, schedule });
     for (const row of derivedFollowUpSmsRows) addCandidate(row.id, `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`,
-      row.cellKey, row.coverageOccurrenceId);
+      row.cellKey, row.occurrenceId, "", row.assignmentGeneration || "", row.assignmentCreatedAt || "");
     if (candidateById.size > MAX_RELATED_COVERAGE_READS) return {
       overflow: true,
       reason: "Related delivery history for this volunteer exceeds the 200-record safe reminder check; review the schedule email history.",
@@ -223,8 +235,16 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       if (!snapshot.exists) return;
       const row = snapshot.data();
       const expectedOccurrences = allowedOccurrencesByCell.get(candidate.cellKey);
-      const exactCoverage = [...(expectedOccurrences || [])].some((occurrenceId) =>
-        row.occurrence === `${occurrenceId}#${candidate.cellKey}`);
+      const exactCoverage = [...(expectedOccurrences || [])].some((occurrenceId) => {
+        if (row.occurrence !== `${occurrenceId}#${candidate.cellKey}`) return false;
+        const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[candidate.cellKey] || "");
+        const sourceGeneration = candidate.assignmentGeneration || row.assignmentGeneration || "";
+        const sourceCreatedAt = candidate.assignmentCreatedAt || row.assignmentCreatedAt || "";
+        if (!sourceGeneration) return !currentCreatedAt && !row.assignmentGeneration;
+        return Boolean(currentCreatedAt && sourceCreatedAt === currentCreatedAt &&
+          sourceGeneration === hashValue(JSON.stringify([memberId, currentCreatedAt])) &&
+          (!row.assignmentGeneration || row.assignmentGeneration === sourceGeneration));
+      });
       if (row.churchId !== action.churchId || row.subject !== action.scheduleId || row.event !== candidate.event || !exactCoverage ||
           !isScheduleAssignmentCoverageAccepted(row, memberId)) return;
       const timestamp = candidate.acceptedAt ||
@@ -338,8 +358,11 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         const positionId = String(cellKey).split("::")[0];
         const response = readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], memberId).response;
         if (response === "declined") continue;
+        const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
         candidates.push({ occurrenceId, cellKey, cell, occurrence, positionId, response,
-          responseRecord: schedule.responses?.[occurrenceId]?.[cellKey] || null });
+          responseRecord: schedule.responses?.[occurrenceId]?.[cellKey] || null,
+          ...(assignmentCreatedAt ? { assignmentCreatedAt,
+            assignmentGeneration: hashValue(JSON.stringify([memberId, assignmentCreatedAt])) } : {}) });
       }
     }
     const positionIds = [...new Set(candidates.map((slot) => slot.positionId))];
@@ -362,7 +385,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     if (uniqueSlots.length > MAX_SLOTS) return { eligible: false, reviewRequired: true,
       reason: "The service reminder contains too many assignment positions." };
 
-    const rows = reminderRows({ db, action, email, slots: uniqueSlots,
+    const rows = reminderRows({ db, action, email, slots: uniqueSlots, schedule,
       event: channel === "sms" ? SMS_COVERAGE_EVENT : COVERAGE_EVENT });
     const [reminderSnapshots, relatedCoverage] = await Promise.all([
       Promise.all(rows.map((row) => row.ref.get())),
@@ -410,7 +433,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       messageSourceFingerprint: hashValue(JSON.stringify(stableValue({
         churchName: church.name || "", teamName: team.name || "", firstName, email,
         slots: covered.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
-          slot.occurrence.name, slot.position.name || slot.position.label, slot.response]),
+          slot.occurrence.name, slot.position.name || slot.position.label, slot.response, slot.assignmentGeneration || ""]),
       }))), spacingRetryAt: retryAt, spacingSuppressedCount, serviceStartAt, deliveryDeadlineAt };
   };
 
@@ -455,8 +478,9 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
   const saveIntent = async ({ db, action, claimToken, identity, current, slots, runId, now }) => {
     const actionRef = actionRefFor(db, action);
     const ref = db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId);
-    const coverageRows = reminderRows({ db, action, email: current.email, slots });
-    const slotSnapshotHash = hashValue(JSON.stringify(stableValue(slots.map((slot) => [slot.occurrenceId, slot.cellKey]))));
+    const coverageRows = reminderRows({ db, action, email: current.email, slots, schedule: current.schedule });
+    const slotSnapshotHash = hashValue(JSON.stringify(stableValue(slots.map((slot) => [slot.occurrenceId, slot.cellKey,
+      slot.assignmentGeneration || ""]))));
     const contentSourceFingerprint = current.messageSourceFingerprint;
     return db.runTransaction(async (transaction) => {
       const [actionSnapshot, intentSnapshot] = await Promise.all([transaction.get(actionRef), transaction.get(ref)]);
@@ -491,7 +515,11 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
           memberId: action.recipientId, recipientEmail: current.email, idempotencyKey: identity.idempotencyKey,
           providerIdempotencyKey: identity.providerIdempotencyKey, coverageHash: identity.coverageHash,
           coverageEvent: COVERAGE_EVENT, assignmentCoverage: coverageRows.map((row) => ({ id: row.id,
-            occurrenceId: row.occurrenceId, coverageOccurrenceId: row.coverageOccurrenceId, cellKey: row.cellKey })),
+            occurrenceId: row.occurrenceId, coverageOccurrenceId: row.coverageOccurrenceId, cellKey: row.cellKey,
+            ...(row.logicalOccurrenceId ? { logicalOccurrenceId: row.logicalOccurrenceId } : {}),
+            ...(row.positionId ? { positionId: row.positionId } : {}),
+            ...(row.assignmentGeneration ? { assignmentGeneration: row.assignmentGeneration,
+              assignmentCreatedAt: row.assignmentCreatedAt } : {}) })),
           assignedSlotSnapshotHash: slotSnapshotHash, messageSourceFingerprint: contentSourceFingerprint,
           messageFingerprint: "", deliveryAuthorization: { kind: "automatic",
             activationBoundaryAt: action.activationBoundaryAt }, status: "ready", attemptCount: 0,
@@ -594,7 +622,10 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         if (!position || position.archivedAt || position.churchId !== action.churchId || position.teamId !== action.teamId) continue;
         const response = readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], action.recipientId).response;
         const previous = slotMap.get(cellKey);
-        const next = { occurrenceId, cellKey, occurrence, position, response };
+        const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
+        const next = { occurrenceId, cellKey, occurrence, position, response,
+          ...(assignmentCreatedAt ? { assignmentCreatedAt,
+            assignmentGeneration: hashValue(JSON.stringify([action.recipientId, assignmentCreatedAt])) } : {}) };
         if (!previous || (response === "pending" && previous.response !== "pending") ||
             Date.parse(occurrence.startsAt || "") < Date.parse(previous.occurrence.startsAt || "")) {
           slotMap.set(cellKey, { ...previous, ...next,
@@ -626,7 +657,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     const currentFingerprint = hashValue(JSON.stringify(stableValue({
       churchName: church.name || "", teamName: team.name || "", firstName: clean(member.firstName || "").split(/\s+/)[0], email,
       slots: currentSlots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
-        slot.occurrence.name, slot.position.name || slot.position.label, slot.response]),
+        slot.occurrence.name, slot.position.name || slot.position.label, slot.response, slot.assignmentGeneration || ""]),
     })));
     const sourceFingerprint = currentFingerprint;
     const rendered = await makeMessage({ current: { church, team, firstName: clean(member.firstName || "").split(/\s+/)[0] },
@@ -783,7 +814,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       messageSourceFingerprint: hashValue(JSON.stringify(stableValue({
         churchName: fresh.church.name || "", teamName: fresh.team.name || "", firstName: fresh.firstName, email: fresh.email,
         slots: dispatchSlots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
-          slot.occurrence.name, slot.position.name || slot.position.label, slot.response]),
+          slot.occurrence.name, slot.position.name || slot.position.label, slot.response, slot.assignmentGeneration || ""]),
       }))) };
     const refreshed = await fingerprint(dispatchCurrent, dispatchSlots, sendClaimToken);
     if (refreshed.unsafe || refreshed.changedAfterAttempt || refreshed.changed) {

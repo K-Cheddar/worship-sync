@@ -320,7 +320,11 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         continue;
       }
       const slots = slotsByMember.get(memberId) || [];
-      slots.push({ occurrenceId, cellKey, occurrence, position });
+      const assignmentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
+      const assignmentGeneration = assignmentCreatedAt
+        ? hashValue(JSON.stringify([memberId, assignmentCreatedAt])) : "";
+      slots.push({ occurrenceId, cellKey, occurrence, position,
+        ...(assignmentCreatedAt ? { assignmentCreatedAt, assignmentGeneration } : {}) });
       slotsByMember.set(memberId, slots);
     }
     const recipients = await mapWithConcurrency(memberIds, DISPATCH_CONCURRENCY, async (memberId) => {
@@ -379,7 +383,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     const delivered = new Set();
     await mapWithConcurrency(slots, DISPATCH_CONCURRENCY, async (slot) => {
       const key = deliveryKey({ recipient: email, event: "schedule.assigned", subject: scheduleId,
-        occurrence: `${slot.occurrenceId}#${slot.cellKey}` });
+        occurrence: `${slot.occurrenceId}#${slot.cellKey}${slot.assignmentGeneration ? `#${slot.assignmentGeneration}` : ""}` });
       const id = hashValue(`${churchId}|${key}`);
       const existing = await getDoc(COLLECTIONS.notificationDeliveries, id);
       if (isScheduleAssignmentCoverageAccepted(existing, memberId)) delivered.add(key);
@@ -455,8 +459,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       if (["sent", "unknown", "review_required", "failed", "suppressed"].includes(row.status)) return { existing: row, ref };
       return { existing: row, ref };
     }
-    const assignmentsHash = hashValue(JSON.stringify(stableValue(recipient.assignments)));
-    const slotsHash = hashValue(JSON.stringify(stableValue(recipient.slots.map((slot) => [slot.occurrenceId, slot.cellKey]))));
+    const assignmentsHash = hashValue(JSON.stringify(stableValue({ assignments: recipient.assignments,
+      generations: recipient.slots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]) })));
+    const slotsHash = hashValue(JSON.stringify(stableValue(recipient.slots.map((slot) =>
+      [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]))));
     const priorForRecipient = priorOperationIntents.find((doc) => {
       const row = doc.data();
       return row.churchId === action.churchId && row.scheduleId === action.scheduleId &&
@@ -467,8 +473,11 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     if (priorForRecipient) return { existing: priorForRecipient.data(), ref: priorForRecipient.ref };
     const assignmentCoverage = scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
       recipientEmail: recipient.email, memberId: recipient.memberId, slots: recipient.slots,
-      hashValue, collections: COLLECTIONS, db })
-      .map(({ id, occurrenceId, cellKey }) => ({ id, occurrenceId, cellKey }));
+      hashValue, collections: COLLECTIONS, db, schedule: context.schedule })
+      .map(({ id, occurrenceId, cellKey, assignmentGeneration, assignmentCreatedAt, logicalOccurrenceId, positionId }) => ({
+        id, occurrenceId, cellKey, ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}),
+        ...(logicalOccurrenceId ? { logicalOccurrenceId } : {}), ...(positionId ? { positionId } : {}),
+      }));
     const createdAt = stamp(now);
     await db.runTransaction(async (transaction) => {
       const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
@@ -507,10 +516,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     return { existing: saved.exists ? saved.data() : null, ref, identity };
   };
 
-  const coverageRowsForRecipient = ({ db, action, recipient, slots }) =>
+  const coverageRowsForRecipient = ({ db, action, recipient, slots, schedule }) =>
     scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
       recipientEmail: recipient.email, memberId: recipient.memberId, slots,
-      hashValue, collections: COLLECTIONS, db });
+      hashValue, collections: COLLECTIONS, db, schedule });
 
   const finalizeAcceptedWithLedger = ({ db, ref, claimToken, recipient, coverageRows, now, providerMessageId }) =>
     acceptScheduleAssignmentEmail({ db, ref, claimToken, recipientId: recipient.memberId, coverageRows,
@@ -539,8 +548,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         reviewReason: "The recipient address changed before delivery. Review the current contact before sending." });
       return { review: true };
     }
-    const assignmentsHash = hashValue(JSON.stringify(stableValue(freshRecipient.assignments)));
-    const slotsHash = hashValue(JSON.stringify(stableValue(freshRecipient.slots.map((slot) => [slot.occurrenceId, slot.cellKey]))));
+    const assignmentsHash = hashValue(JSON.stringify(stableValue({ assignments: freshRecipient.assignments,
+      generations: freshRecipient.slots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]) })));
+    const slotsHash = hashValue(JSON.stringify(stableValue(freshRecipient.slots.map((slot) =>
+      [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]))));
     if (assignmentsHash !== intentRow.assignmentSnapshotHash || slotsHash !== intentRow.assignedSlotSnapshotHash) {
       await suppressUnclaimedSchedulingEmail({ db, ref, reason: "assignment_changed_before_delivery", timestamp: () => stamp(now),
         actionRef: db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId),
@@ -550,7 +561,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     const manualSent = await manualDeliverySlots({ churchId: action.churchId, scheduleId: action.scheduleId,
       email: freshRecipient.email, memberId: freshRecipient.memberId, slots: freshRecipient.slots });
     const toSendSlots = freshRecipient.slots.filter((slot) => !manualSent.has(deliveryKey({ recipient: freshRecipient.email,
-      event: "schedule.assigned", subject: action.scheduleId, occurrence: `${slot.occurrenceId}#${slot.cellKey}` })));
+      event: "schedule.assigned", subject: action.scheduleId,
+      occurrence: `${slot.occurrenceId}#${slot.cellKey}${slot.assignmentGeneration ? `#${slot.assignmentGeneration}` : ""}` })));
     if (!toSendSlots.length) {
       await suppressUnclaimedSchedulingEmail({ db, ref, reason: "already_sent_manually", timestamp: () => stamp(now),
         actionRef: db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId),
@@ -558,7 +570,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       return { suppressed: true, manualSuppressed: freshRecipient.slots.length };
     }
     const claimToken = crypto.randomUUID();
-    const coverageRows = coverageRowsForRecipient({ db, action, recipient: freshRecipient, slots: toSendSlots });
+    const coverageRows = coverageRowsForRecipient({ db, action, recipient: freshRecipient, slots: toSendSlots,
+      schedule: current.schedule });
     const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
     const claimed = await claimScheduleAssignmentEmail({ db, ref, actionRef, actionClaimToken: action.claimToken,
       coverageRows, recipientId: freshRecipient.memberId, claimToken, timestamp: () => stamp(now), now,

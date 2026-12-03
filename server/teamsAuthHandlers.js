@@ -627,7 +627,7 @@ export const createTeamsAuthHandlers = ({
     const coverageByCandidate = await mapWithConcurrency(candidates, SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (candidate) => {
       const rows = scheduleAssignmentCoverageRows({ churchId, scheduleId: schedule.scheduleId,
         recipientEmail: candidate.email, memberId: candidate.member.memberId, slots: [candidate],
-        hashValue, collections: COLLECTIONS, db });
+        hashValue, collections: COLLECTIONS, db, schedule });
       return { candidate, row: rows[0], existing: await getDoc(COLLECTIONS.notificationDeliveries, rows[0].id) };
     });
     const toSend = coverageByCandidate.filter(({ row, existing }) =>
@@ -655,7 +655,7 @@ export const createTeamsAuthHandlers = ({
         memberId, email, slots: intentSlots, hashValue });
       const ref = db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId);
       const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId: schedule.scheduleId,
-        recipientEmail: email, memberId, slots: intentSlots, hashValue, collections: COLLECTIONS, db });
+        recipientEmail: email, memberId, slots: intentSlots, hashValue, collections: COLLECTIONS, db, schedule });
       const deliveryAuthorization = { kind: "manual", actorUid: actorUid || null, authorizedAt: nowIso(), action: "send" };
       let intentSnapshot = await ref.get();
       if (!intentSnapshot.exists) {
@@ -672,7 +672,10 @@ export const createTeamsAuthHandlers = ({
             recipientId: memberId, memberId, recipientType: entries[0].member.isGuest ? "guest" : "roster_member",
             recipientEmail: email, operationId: actionId, deliveryAuthorization, assignmentSnapshotHash,
             assignedSlotSnapshotHash: hashValue(JSON.stringify(intentSlots.map((slot) => [slot.occurrenceId, slot.cellKey]))),
-            assignmentCoverage: coverageRows.map(({ id, occurrenceId, cellKey }) => ({ id, occurrenceId, cellKey })),
+            assignmentCoverage: coverageRows.map(({ id, occurrenceId, cellKey, logicalOccurrenceId, positionId,
+              assignmentGeneration, assignmentCreatedAt }) => ({ id, occurrenceId, cellKey,
+              ...(logicalOccurrenceId ? { logicalOccurrenceId } : {}), ...(positionId ? { positionId } : {}),
+              ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}) })),
             messageFingerprint: "", status: "ready", attemptCount: 0, createdByAutomation: false,
             createdAt, updatedAt: createdAt,
           });
