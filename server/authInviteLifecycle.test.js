@@ -374,7 +374,7 @@ test("initial invite delivery failure removes the provisional invite and roster 
           authorization: `Bearer ${humanApiToken}`,
           "x-csrf-token": req.session.csrfToken,
         },
-        body: { email: "initial-failure@example.com", memberId },
+        body: { email: "initial-failure@example.com", memberId, role: "member" },
       }),
       res,
     );
@@ -421,7 +421,7 @@ test("successful initial invite persists sent state and roster metadata", { skip
           authorization: `Bearer ${humanApiToken}`,
           "x-csrf-token": req.session.csrfToken,
         },
-        body: { email: "initial-success@example.com", memberId },
+        body: { email: "initial-success@example.com", memberId, role: "member" },
       }),
       res,
     );
@@ -523,7 +523,7 @@ test("concurrent invite creation returns one conflict for the same email", { ski
         authorization: `Bearer ${humanApiToken}`,
         "x-csrf-token": req.session.csrfToken,
       },
-      body: { email: "duplicate-invite@example.com" },
+      body: { email: "duplicate-invite@example.com", role: "member" },
     });
   const responses = [createRes(), createRes()];
   setSendEmailForServerTests(async () => {});
@@ -565,7 +565,7 @@ test("expired invite recovery returns the existing invite without burning create
         authorization: `Bearer ${humanApiToken}`,
         "x-csrf-token": req.session.csrfToken,
       },
-      body: { email: "expired-recovery@example.com" },
+      body: { email: "expired-recovery@example.com", role: "member" },
     });
   for (let attempt = 0; attempt < 51; attempt += 1) {
     const res = createRes();

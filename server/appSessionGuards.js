@@ -58,7 +58,10 @@ export const createAppSessionGuards = ({
   };
 
   const requireChurchAdmin = (req, res, next) => {
-    if (req.appSession?.role !== "admin") {
+    if (
+      req.appSession?.sessionKind !== "human" ||
+      req.appSession?.role !== "admin"
+    ) {
       return res.status(403).json({
         error: "A church admin must manage this connection.",
       });

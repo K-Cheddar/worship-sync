@@ -279,6 +279,92 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   assert.deepEqual((await getDoc(C.memberships, `${churchId}_${lead.userId}`)).permissions, beforePreferences);
 });
 
+test("invites require an explicit role and default omitted member access to none", async () => {
+  const { churchId } = await teams();
+  const admin = await account(churchId, "inviteadmin", "admin");
+  auth.setSendEmailForServerTests(async () => {});
+
+  const missingRole = await call(authHandlers.createInvite, admin, {
+    body: { email: "missing-role@example.test" },
+  });
+  assert.equal(missingRole.statusCode, 400);
+
+  const invalidRole = await call(authHandlers.createInvite, admin, {
+    body: { email: "invalid-role@example.test", role: "owner" },
+  });
+  assert.equal(invalidRole.statusCode, 400);
+
+  const memberInvite = await call(authHandlers.createInvite, admin, {
+    body: { email: "least-privilege@example.test", role: "member" },
+  });
+  assert.equal(memberInvite.statusCode, 200);
+  assert.equal(memberInvite.payload.invite.role, "member");
+  assert.equal(memberInvite.payload.invite.controllerAccess, "none");
+  assert.deepEqual(memberInvite.payload.invite.permissions, {
+    teams: "none",
+    services: "none",
+    teamScopes: {},
+  });
+
+  const adminInvite = await call(authHandlers.createInvite, admin, {
+    body: { email: "explicit-admin@example.test", role: "admin" },
+  });
+  assert.equal(adminInvite.statusCode, 200);
+  assert.equal(adminInvite.payload.invite.role, "admin");
+  assert.equal(adminInvite.payload.invite.controllerAccess, "full");
+});
+
+test("only an administrator can issue an explicit administrator invite", async () => {
+  const { churchId } = await teams();
+  const member = await account(churchId, "inviteonlymember", "member");
+  let emailSent = false;
+  auth.setSendEmailForServerTests(async () => {
+    emailSent = true;
+  });
+  const response = await call(authHandlers.createInvite, member, {
+    body: { email: "unauthorized-admin-invite@example.test", role: "admin" },
+  });
+  assert.equal(response.statusCode, 403);
+  assert.equal(emailSent, false);
+});
+
+test("concurrent admin demotion and membership removal leave one admin with one audit event", async () => {
+  const { churchId } = await teams();
+  const adminA = await account(churchId, "raceadminA", "admin");
+  const adminB = await account(churchId, "raceadminB", "admin");
+
+  const results = await Promise.all([
+    call(authHandlers.removeAdmin, adminA, {
+      params: { userId: adminB.userId },
+    }),
+    call(authHandlers.removeMember, adminB, {
+      params: { userId: adminA.userId },
+    }),
+  ]);
+  assert.deepEqual(
+    results.map((result) => result.statusCode).sort((a, b) => a - b),
+    [200, 400],
+  );
+
+  const memberships = await queryDocs(C.memberships, [
+    { field: "churchId", value: churchId },
+  ]);
+  assert.equal(
+    memberships.filter(
+      (membership) =>
+        membership.role === "admin" && membership.status === "active",
+    ).length,
+    1,
+  );
+  const auditEvents = await queryDocs(C.securityEvents, [
+    { field: "churchId", value: churchId },
+  ]);
+  assert.equal(
+    auditEvents.filter((event) => event.type === "admin_removed").length,
+    1,
+  );
+});
+
 test("pending admin/global-editor invitations preserve leads through edits and unlinked acceptance", async () => {
   for (const role of ["admin", "member"]) {
     const { churchId, media, praise, archived, foreign } = await teams();

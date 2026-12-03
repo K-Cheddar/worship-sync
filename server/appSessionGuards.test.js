@@ -160,22 +160,28 @@ test("requireFullAppAccess allows full and blocks view", async () => {
   assert.match(String(blocked.res.payload?.error || ""), /full access/i);
 });
 
-test("requireChurchAdmin allows admins and blocks other church members", async () => {
+test("requireChurchAdmin allows human admins and blocks members or device sessions", async () => {
   const { requireChurchAdmin } = createAppSessionGuards({
     resolveRequestBootstrap: async () => ({}),
   });
 
   const allowed = await runMiddleware(requireChurchAdmin, {
-    appSession: { role: "admin" },
+    appSession: { sessionKind: "human", role: "admin" },
   });
   assert.equal(allowed.nextCalled, true);
 
   const blocked = await runMiddleware(requireChurchAdmin, {
-    appSession: { role: "member" },
+    appSession: { sessionKind: "human", role: "member" },
   });
   assert.equal(blocked.nextCalled, false);
   assert.equal(blocked.res.statusCode, 403);
   assert.match(String(blocked.res.payload?.error || ""), /church admin/i);
+
+  const deviceBlocked = await runMiddleware(requireChurchAdmin, {
+    appSession: { sessionKind: "workstation", role: "admin" },
+  });
+  assert.equal(deviceBlocked.nextCalled, false);
+  assert.equal(deviceBlocked.res.statusCode, 403);
 });
 
 test("requireSongAudioEditAccess allows full and music, blocks view", async () => {

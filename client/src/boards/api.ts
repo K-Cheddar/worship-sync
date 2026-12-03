@@ -177,7 +177,11 @@ export const createBoardPost = (
   aliasId: string,
   payload: { author: string; authorId: string; text: string; expectedBoardId?: string },
 ) =>
-  fetchJson<{ post: DBBoardPost }>(
+  fetchJson<{
+    post: DBBoardPost;
+    ownerCredential: string;
+    ownerCredentialExpiresAt: number;
+  }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts`,
     {
       method: "POST",
@@ -188,7 +192,7 @@ export const createBoardPost = (
 export const updateOwnBoardPost = (
   aliasId: string,
   postDocId: string,
-  payload: { authorId: string; text: string },
+  payload: { ownerCredential: string; text: string },
 ) =>
   fetchJson<{ post: DBBoardPost }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts/${encodeURIComponent(postDocId)}`,
@@ -201,7 +205,7 @@ export const updateOwnBoardPost = (
 export const deleteOwnBoardPost = (
   aliasId: string,
   postDocId: string,
-  payload: { authorId: string },
+  payload: { ownerCredential: string },
 ) =>
   fetchJson<{ ok: boolean; post?: DBBoardPost }>(
     `api/boards/${encodeURIComponent(aliasId)}/posts/${encodeURIComponent(postDocId)}`,

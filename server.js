@@ -28,6 +28,10 @@ import {
   resolveRequestBootstrap,
   requireBroadTeamsViewSession,
   assertServerCsrf,
+  deleteBoardPostOwnerCredential,
+  enforcePublicBoardRateLimit,
+  storeBoardPostOwnerCredential,
+  verifyBoardPostOwnerCredential,
   startIntakeSubmissionDigestRecovery,
   startScheduleResponseDigestRecovery,
   startTeamSchedulePublicationEventRecovery,
@@ -56,6 +60,8 @@ import {
   validateBoardPostInput,
   validateBoardPostTextUpdate,
 } from "./server/boardService.js";
+import { createBoardPostRouter } from "./server/boardPostRoutes.js";
+import { registerLegacyCouchRoutes } from "./server/legacyCouchRoutes.js";
 import { getChurchIntegrationsPath } from "./server/churchIntegrations.js";
 import { ensureWorshipSyncContentDatabase } from "./server/couchContentDatabase.js";
 import {
@@ -2906,6 +2912,38 @@ app.get(
 
 app.use("/api/boards/admin", requireAppSession, requireFullAppAccess);
 
+app.use("/api/boards", createBoardPostRouter(express, {
+  getBoardDoc,
+  getBoardDocsByRange,
+  getAliasDocId,
+  getBoardPostRange,
+  normalizeAliasId,
+  normalizeBoardParticipantId,
+  validateBoardPostInput,
+  validateBoardPostTextUpdate,
+  createBoardPostDoc,
+  createBoardPostOwnerCredential,
+  isBoardAuthorInUse,
+  assertAttendeeCanMutateBoardPost,
+  serializeBoardPost,
+  serializeBoardPostForViewer,
+  serializeBoardDisplayItem,
+  normalizeRestreamPostedAtMs,
+  listHighlightedMessagesForDatabase: (database) =>
+    restreamService.listHighlightedMessagesForDatabase(database),
+  putBoardDoc,
+  runExclusiveBoardPostCreate,
+  emitBoardEvent,
+  storeBoardPostOwnerCredential,
+  verifyBoardPostOwnerCredential,
+  deleteBoardPostOwnerCredential,
+  enforcePublicBoardRateLimit,
+  requireAppSession,
+  requireFullAppAccess,
+  requireChurchAdmin,
+  requireBoardDatabaseAccess,
+}));
+
 app.get("/api/boards/stream/:aliasId", (req, res) => {
   const aliasId = normalizeAliasId(req.params.aliasId || "");
 
@@ -3058,6 +3096,18 @@ app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
     const docs = rows.flatMap((row) => (row.doc ? [row.doc] : []));
 
     await bulkDeleteBoardDocs(docs);
+    const credentialCleanup = await Promise.allSettled(
+      docs
+        .filter((doc) => doc.docType === "board-post")
+        .map((doc) => deleteBoardPostOwnerCredential({
+          aliasId: aliasDoc.aliasId,
+          boardId: doc.boardId,
+          postDocId: doc._id,
+        })),
+    );
+    if (credentialCleanup.some((result) => result.status === "rejected")) {
+      console.warn("Some board post ownership records could not be cleared after reset.");
+    }
     emitBoardEvent(aliasId, "board-soft-reset");
 
     res.json({ deletedCount: docs.length });
@@ -3177,6 +3227,16 @@ app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
     );
 
     await bulkDeleteBoardDocs([...postDocs, ...boardDocs, aliasDoc]);
+    const credentialCleanup = await Promise.allSettled(
+      postDocs.map((doc) => deleteBoardPostOwnerCredential({
+        aliasId: doc.aliasId,
+        boardId: doc.boardId,
+        postDocId: doc._id,
+      })),
+    );
+    if (credentialCleanup.some((result) => result.status === "rejected")) {
+      console.warn("Some board post ownership records could not be cleared after alias deletion.");
+    }
     emitBoardEvent(aliasId, "alias-deleted");
     invalidateBoardAliasIdsByDatabaseCache();
     closeBoardSseClients(aliasId);
@@ -3220,368 +3280,6 @@ app.post(
     }
   },
 );
-
-app.post("/api/boards/admin/posts/:postId/hidden", async (req, res) => {
-  try {
-    const postId = req.params.postId;
-    const postDoc = await getBoardDoc(postId);
-    if (!postDoc) {
-      return res.status(404).json({ error: "Post not found." });
-    }
-    if (!requireBoardDatabaseAccess(req, res, postDoc.database)) return;
-
-    const nextHidden =
-      typeof req.body?.value === "boolean" ? req.body.value : !postDoc.hidden;
-    const nextPost = {
-      ...postDoc,
-      hidden: nextHidden,
-      highlighted: nextHidden ? false : Boolean(postDoc.highlighted),
-    };
-
-    const response = await putBoardDoc(nextPost);
-    nextPost._rev = response.rev;
-
-    emitBoardEvent(postDoc.aliasId, "post-updated");
-
-    res.json({ post: serializeBoardPost(nextPost) });
-  } catch (error) {
-    console.error("Error updating board post hidden state:", error);
-    res.status(500).json({ error: "Could not update post." });
-  }
-});
-
-app.post("/api/boards/admin/posts/:postId/highlighted", async (req, res) => {
-  try {
-    const postId = req.params.postId;
-    const postDoc = await getBoardDoc(postId);
-    if (!postDoc) {
-      return res.status(404).json({ error: "Post not found." });
-    }
-    if (!requireBoardDatabaseAccess(req, res, postDoc.database)) return;
-
-    const nextHighlighted =
-      typeof req.body?.value === "boolean"
-        ? req.body.value
-        : !postDoc.highlighted;
-    const nextPost = {
-      ...postDoc,
-      highlighted: postDoc.hidden ? false : nextHighlighted,
-    };
-
-    const response = await putBoardDoc(nextPost);
-    nextPost._rev = response.rev;
-
-    emitBoardEvent(postDoc.aliasId, "post-updated");
-
-    res.json({ post: serializeBoardPost(nextPost) });
-  } catch (error) {
-    console.error("Error updating board post highlight state:", error);
-    res.status(500).json({ error: "Could not update post." });
-  }
-});
-
-app.get("/api/boards/:aliasId/posts", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const requestedBoardId = String(
-      req.query.boardId || aliasDoc.currentBoardId,
-    );
-    const boardIds = new Set([
-      aliasDoc.currentBoardId,
-      ...(aliasDoc.history || []),
-    ]);
-    if (!boardIds.has(requestedBoardId)) {
-      return res
-        .status(404)
-        .json({ error: "That session was not found for this board." });
-    }
-
-    const range = getBoardPostRange(requestedBoardId);
-    const rows = await getBoardDocsByRange(range);
-    const includeHidden = String(req.query.includeHidden || "") === "true";
-    const viewerAuthorId = normalizeBoardParticipantId(
-      req.query.viewerAuthorId,
-    );
-    const posts = rows
-      .flatMap((row) => (row.doc ? [row.doc] : []))
-      .filter((post) => {
-        if (post.deleted) {
-          return false;
-        }
-        if (includeHidden) return true;
-        if (!post.hidden) return true;
-
-        const postAuthorId = normalizeBoardParticipantId(post.authorId);
-        return Boolean(
-          viewerAuthorId && postAuthorId && postAuthorId === viewerAuthorId,
-        );
-      })
-      .map((post) =>
-        includeHidden
-          ? serializeBoardPost(post)
-          : serializeBoardPostForViewer(post, viewerAuthorId),
-      )
-      .sort((a, b) => {
-        if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
-        return a._id.localeCompare(b._id);
-      });
-
-    res.json({
-      aliasId: aliasDoc.aliasId,
-      boardId: requestedBoardId,
-      posts,
-    });
-  } catch (error) {
-    console.error("Error loading board posts:", error);
-    res.status(500).json({ error: "Could not load posts." });
-  }
-});
-
-app.get("/api/boards/:aliasId/display-items", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const boardRows = await getBoardDocsByRange(
-      getBoardPostRange(aliasDoc.currentBoardId),
-    );
-    const boardPosts = boardRows
-      .flatMap((row) => (row.doc ? [row.doc] : []))
-      .filter(
-        (postDoc) =>
-          !postDoc.hidden && !postDoc.deleted && Boolean(postDoc.highlighted),
-      )
-      .map((postDoc) =>
-        serializeBoardDisplayItem({
-          id: postDoc._id,
-          source: "board",
-          sourceLabel: "Board",
-          author: postDoc.author,
-          text: postDoc.text,
-          timestamp: postDoc.timestamp,
-        }),
-      );
-
-    const restreamMessages = (
-      await restreamService.listHighlightedMessagesForDatabase(
-        aliasDoc.database,
-      )
-    ).map((messageDoc) =>
-      serializeBoardDisplayItem({
-        id: messageDoc.id,
-        source: "restream",
-        sourceLabel: messageDoc.platform || "Restream",
-        author: messageDoc.author,
-        text: messageDoc.text,
-        timestamp:
-          normalizeRestreamPostedAtMs(messageDoc.postedAt) ??
-          messageDoc.postedAt,
-      }),
-    );
-
-    const items = [...boardPosts, ...restreamMessages].sort((a, b) => {
-      if (a.timestamp !== b.timestamp) {
-        return a.timestamp - b.timestamp;
-      }
-      return a.id.localeCompare(b.id);
-    });
-
-    res.json({ aliasId, items });
-  } catch (error) {
-    console.error("Error loading board display items:", error);
-    res.status(500).json({ error: "Could not load presentation." });
-  }
-});
-
-app.post("/api/boards/:aliasId/posts", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const expectedBoardId = String(req.body?.expectedBoardId || "").trim();
-    if (expectedBoardId && aliasDoc.currentBoardId !== expectedBoardId) {
-      return res.status(409).json({
-        error: "The discussion board session changed. Refresh the board and try again.",
-      });
-    }
-
-    const validation = validateBoardPostInput(req.body || {});
-    if (!validation.ok) {
-      return res.status(400).json({ error: validation.error });
-    }
-
-    const boardId = aliasDoc.currentBoardId;
-
-    const outcome = await runExclusiveBoardPostCreate(boardId, async () => {
-      const existingRows = await getBoardDocsByRange(
-        getBoardPostRange(boardId),
-      );
-      const existingPosts = existingRows.flatMap((row) =>
-        row.doc ? [row.doc] : [],
-      );
-
-      if (isBoardAuthorInUse(existingPosts, validation.value)) {
-        return { kind: "conflict" };
-      }
-
-      const postDoc = createBoardPostDoc({
-        aliasId: aliasDoc.aliasId,
-        boardId,
-        database: aliasDoc.database,
-        author: validation.value.author,
-        authorId: validation.value.authorId,
-        text: validation.value.text,
-      });
-
-      const response = await putBoardDoc(postDoc);
-      postDoc._rev = response.rev;
-
-      emitBoardEvent(aliasId, "post-created");
-
-      return { kind: "created", post: serializeBoardPost(postDoc) };
-    });
-
-    if (outcome.kind === "conflict") {
-      return res.status(409).json({
-        error: "That display name is already in use for this discussion board.",
-      });
-    }
-
-    return res.status(201).json({ post: outcome.post });
-  } catch (error) {
-    console.error("Error creating board post:", error);
-    if (!res.headersSent) {
-      res.status(500).json({ error: "Could not send post." });
-    }
-  }
-});
-
-app.put("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const postDocId = decodeURIComponent(req.params.postDocId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const postDoc = await getBoardDoc(postDocId);
-    const authz = assertAttendeeCanMutateBoardPost({
-      aliasDoc,
-      postDoc,
-      requestAuthorId: req.body?.authorId,
-    });
-    if (!authz.ok) {
-      return res.status(authz.status).json({ error: authz.error });
-    }
-
-    const validation = validateBoardPostTextUpdate(req.body || {});
-    if (!validation.ok) {
-      return res.status(400).json({ error: validation.error });
-    }
-
-    const nextPost = {
-      ...postDoc,
-      text: validation.value.text,
-      editedAt: Date.now(),
-    };
-
-    try {
-      const response = await putBoardDoc(nextPost);
-      nextPost._rev = response.rev;
-    } catch (error) {
-      if (error?.response?.status === 409) {
-        return res.status(409).json({
-          error: "This post was updated elsewhere. Refresh and try again.",
-        });
-      }
-      throw error;
-    }
-
-    emitBoardEvent(aliasId, "post-updated");
-
-    res.json({ post: serializeBoardPost(nextPost) });
-  } catch (error) {
-    console.error("Error updating board post:", error);
-    res.status(500).json({ error: "Could not update post." });
-  }
-});
-
-app.delete("/api/boards/:aliasId/posts/:postDocId", async (req, res) => {
-  try {
-    const aliasId = normalizeAliasId(req.params.aliasId || "");
-    const postDocId = decodeURIComponent(req.params.postDocId || "");
-    const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
-    if (!aliasDoc) {
-      return res.status(404).json({ error: "Discussion board not found." });
-    }
-
-    const postDoc = await getBoardDoc(postDocId);
-    if (!postDoc || postDoc.docType !== "board-post") {
-      return res.status(404).json({ error: "Post not found." });
-    }
-
-    if (postDoc.deleted) {
-      const postAuthorId = normalizeBoardParticipantId(postDoc.authorId);
-      const normalizedRequest = normalizeBoardParticipantId(req.body?.authorId);
-      const sameOwner =
-        Boolean(postAuthorId && normalizedRequest) &&
-        postAuthorId === normalizedRequest;
-      const sameAlias = postDoc.aliasId === aliasDoc.aliasId;
-      const sameSession = postDoc.boardId === aliasDoc.currentBoardId;
-      if (sameOwner && sameAlias && sameSession) {
-        return res.json({ ok: true, post: serializeBoardPost(postDoc) });
-      }
-      return res.status(404).json({ error: "Post not found." });
-    }
-
-    const authz = assertAttendeeCanMutateBoardPost({
-      aliasDoc,
-      postDoc,
-      requestAuthorId: req.body?.authorId,
-    });
-    if (!authz.ok) {
-      return res.status(authz.status).json({ error: authz.error });
-    }
-
-    const nextPost = {
-      ...postDoc,
-      deleted: true,
-      deletedAt: Date.now(),
-      highlighted: false,
-    };
-
-    try {
-      const response = await putBoardDoc(nextPost);
-      nextPost._rev = response.rev;
-    } catch (error) {
-      if (error?.response?.status === 409) {
-        return res.status(409).json({
-          error: "This post was updated elsewhere. Refresh and try again.",
-        });
-      }
-      throw error;
-    }
-
-    emitBoardEvent(aliasId, "post-updated");
-
-    res.json({ ok: true, post: serializeBoardPost(nextPost) });
-  } catch (error) {
-    console.error("Error deleting board post:", error);
-    res.status(500).json({ error: "Could not delete post." });
-  }
-});
 
 app.get("/api/boards/:aliasId", async (req, res) => {
   try {
@@ -3789,31 +3487,6 @@ app.get("/bible", async (req, res) => {
   );
 
   res.send(bible);
-});
-
-app.use("/db", async (req, res) => {
-  const path = req.originalUrl.replace(/^\/db/, ""); // strips `/db` prefix
-  const couchURL = `https://${process.env.COUCHDB_HOST}${path}`;
-
-  try {
-    const response = await axios({
-      method: req.method,
-      url: couchURL,
-      headers: {
-        Authorization:
-          "Basic " +
-          Buffer.from(
-            `${process.env.COUCHDB_USER}:${process.env.COUCHDB_PASSWORD}`,
-          ).toString("base64"),
-        "Content-Type": "application/json",
-      },
-      data: req.body,
-    });
-    res.status(response.status).send(response.data);
-  } catch (err) {
-    console.log(err?.response?.data);
-    res.status(err?.response?.status || 500).send(err);
-  }
 });
 
 app.get("/api/changelog", async (req, res) => {
@@ -4046,8 +3719,9 @@ app.all("/api/mux/*path", (_req, res) =>
   res.status(410).json({ error: "Sign in to upload and manage church videos." }),
 );
 
-app.get("/api/getDbSession", async (req, res) => {
+const establishSharedCouchSession = async (req, res) => {
   try {
+    res.setHeader("Cache-Control", "no-store");
     // New churches need an empty CouchDB content DB before the client can
     // finish initial replication. Ensure it here so already-created churches
     // without a remote DB recover on the next controller open.
@@ -4136,6 +3810,11 @@ app.get("/api/getDbSession", async (req, res) => {
       failureKind: isAuthenticationFailure ? "authentication" : "server-connection",
     });
   }
+};
+
+registerLegacyCouchRoutes(app, {
+  requireAppSession,
+  establishSharedCouchSession,
 });
 
 setupExpressErrorHandler(app);

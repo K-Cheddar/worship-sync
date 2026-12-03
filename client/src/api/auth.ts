@@ -3067,10 +3067,11 @@ export const createAdminInvite = async (churchId: string, body: JsonBody) =>
  * Invites a roster member to create an account, binding the invite to their
  * member record so accepting it establishes the link.
  *
- * Access is deliberately minimal and set here rather than by the caller: the
- * generic invite endpoint defaults to `admin` / `full`, which would hand a band
- * member the whole console. A volunteer needs an identity, not permissions —
- * their own schedule becomes visible with the member self-service scope.
+ * Access is deliberately minimal and set here rather than by the caller. The
+ * generic invite endpoint requires an explicit role; this helper chooses the
+ * member role with no Controller or global Teams/Services access. A volunteer
+ * needs an identity, not permissions — their own schedule comes from the
+ * member self-service scope.
  *
  * Requires an admin session server-side, so a teams-editor who is not an admin
  * will be refused.
