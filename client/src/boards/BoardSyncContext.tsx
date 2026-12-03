@@ -8,7 +8,12 @@ import {
   useState,
 } from "react";
 import PouchDB from "pouchdb-browser";
-import { createLocalPouchDatabase, releaseLocalPouchDatabase } from "../utils/localPouchDatabase";
+import { isCapacitorNative } from "../utils/environment";
+import {
+  createLocalPouchDatabase,
+  isClosedNativeSqliteDatabaseError,
+  releaseLocalPouchDatabase,
+} from "../utils/localPouchDatabase";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { BOARD_REMOTE_DB_NAME, getTenantBoardRemoteDbName } from "./boardUtils";
 import { GlobalInfoContext } from "../context/globalInfo";
@@ -433,6 +438,44 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       })();
     };
 
+    const recoverClosedNativeDatabase = (
+      error: unknown,
+      localDb: PouchDB.Database,
+      remoteDb: PouchDB.Database,
+      failedSync: PouchDB.Replication.Sync<{}>,
+    ): boolean => {
+      if (!isCapacitorNative() || !isClosedNativeSqliteDatabaseError(error)) {
+        return false;
+      }
+      if (
+        cancelled ||
+        localDbRef.current !== localDb ||
+        remoteDbRef.current !== remoteDb ||
+        syncRef.current !== failedSync
+      ) {
+        return true;
+      }
+
+      failedSync.cancel();
+      syncRef.current = null;
+      setDb(undefined);
+      const nextRetryCount = retryCountRef.current + 1;
+      setConnectionStatus({ status: "retrying", retryCount: nextRetryCount });
+      void closeConnections()
+        .then(() => {
+          if (!cancelled) scheduleRetry(nextRetryCount);
+        })
+        .catch((recoveryError) => {
+          if (cancelled) return;
+          console.error(
+            "Could not release the closed local board database:",
+            describeBoardSyncError(recoveryError),
+          );
+          scheduleRetry(nextRetryCount);
+        });
+      return true;
+    };
+
     function startLiveSync(
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
@@ -470,6 +513,9 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         })
         .on("error", (error: unknown) => {
           if (syncRef.current !== liveSync) return;
+          if (recoverClosedNativeDatabase(error, localDb, remoteDb, liveSync)) {
+            return;
+          }
           if (isBoardAuthError(error)) {
             recoverLiveSyncAuth(error, localDb, remoteDb, liveSync);
             return;

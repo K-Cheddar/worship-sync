@@ -5,12 +5,11 @@ export const NATIVE_POUCH_ADAPTER = "cordova-sqlite";
 const NATIVE_DB_OPTIONS = { adapter: NATIVE_POUCH_ADAPTER, iosDatabaseLocation: "Library" };
 const NATIVE_PLUGIN_TIMEOUT_MS = 20_000;
 
-type NativeSqlRow = Record<string, unknown>;
 type NativeSqlTransaction = {
   executeSql: (
     sql: string,
     values: unknown[],
-    success: (_tx: unknown, result: { rows: { length: number; item: (i: number) => NativeSqlRow } }) => void,
+    success: (_tx: unknown, result: unknown) => void,
     error: (_tx: unknown, error: Error) => boolean | void,
   ) => void;
 };
@@ -28,12 +27,12 @@ type NativeDatabaseEntry = {
   promise: Promise<LocalPouchDatabase>;
   references: number;
   database?: LocalPouchDatabase;
+  sqliteHandle?: NativeSqlHandle;
   closing: boolean;
   closePromise?: Promise<void>;
 };
 
 const nativeDatabasePromises = new Map<string, NativeDatabaseEntry>();
-const nativeSqlInspectionChains = new Map<string, Promise<unknown>>();
 let nativeAdapterRegistration: Promise<void> | null = null;
 let nativePluginReady: Promise<void> | null = null;
 
@@ -99,34 +98,6 @@ const registerNativeSqliteAdapter = async (): Promise<void> => {
   await nativeAdapterRegistration;
 };
 
-const queryNativeSql = (
-  database: NativeSqlHandle,
-  statement: string,
-): Promise<NativeSqlRow[]> =>
-  new Promise((resolve, reject) => {
-    let rows: NativeSqlRow[] = [];
-    database.transaction(
-      (transaction) => {
-        transaction.executeSql(
-          statement,
-          [],
-          (_tx, result) => {
-            rows = [];
-            for (let index = 0; index < result.rows.length; index += 1) {
-              rows.push(result.rows.item(index));
-            }
-          },
-          (_tx, error) => {
-            reject(error);
-            return true;
-          },
-        );
-      },
-      reject,
-      () => resolve(rows),
-    );
-  });
-
 const openNativeSqlHandle = (name: string): NativeSqlHandle =>
   window.sqlitePlugin!.openDatabase({
     name,
@@ -142,40 +113,46 @@ const closeNativeSqlHandle = (database: NativeSqlHandle): Promise<void> =>
     database.close(resolve, () => resolve());
   });
 
-export const inspectNativeSqliteFile = async (name: string) => {
-  if (!hasNativeSqlitePlugin()) {
-    throw new Error("Native SQLite is not available for database verification.");
-  }
-  const previous = nativeSqlInspectionChains.get(name) || Promise.resolve();
-  const inspection = previous.catch(() => undefined).then(async () => {
-    await waitForNativeSqlitePlugin();
-    const database = openNativeSqlHandle(name);
-    try {
-      const tableRows = await queryNativeSql(
-        database,
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-      );
-      const tables = tableRows.map((row) => String(row.name));
-      const requiredTables = ["document-store", "by-sequence", "metadata-store"];
-      if (!requiredTables.every((table) => tables.includes(table))) {
-        throw new Error(`The native SQLite file ${name} does not contain the expected PouchDB tables.`);
-      }
-      const [pageCountRow] = await queryNativeSql(database, "PRAGMA page_count");
-      const [pageSizeRow] = await queryNativeSql(database, "PRAGMA page_size");
-      const pageCount = Number(pageCountRow?.page_count ?? 0);
-      const pageSize = Number(pageSizeRow?.page_size ?? 0);
-      if (!pageCount || !pageSize) throw new Error("Native SQLite did not report a measurable database size.");
-      return { sqliteTables: tables, storageBytes: pageCount * pageSize };
-    } finally {
-      await closeNativeSqlHandle(database);
-    }
+export const isClosedNativeSqliteDatabaseError = (error: unknown): boolean => {
+  if (!error || typeof error !== "object") return false;
+  const details = error as { name?: unknown; message?: unknown; reason?: unknown };
+  return [details.name, details.message, details.reason].some(
+    (value) =>
+      typeof value === "string" &&
+      value.toLowerCase().includes("database not open"),
+  );
+};
+
+const verifyNativeSqlHandleIsOpen = (database: NativeSqlHandle): Promise<void> =>
+  new Promise((resolve, reject) => {
+    database.transaction(
+      (transaction) => {
+        transaction.executeSql("SELECT 1", [], () => undefined, (_tx, error) => {
+          reject(error);
+          return true;
+        });
+      },
+      reject,
+      resolve,
+    );
   });
-  nativeSqlInspectionChains.set(name, inspection);
+
+const openOwnedNativeSqlHandle = async (name: string): Promise<NativeSqlHandle> => {
+  await waitForNativeSqlitePlugin();
+  const database = openNativeSqlHandle(name);
   try {
-    return await inspection;
-  } finally {
-    if (nativeSqlInspectionChains.get(name) === inspection) nativeSqlInspectionChains.delete(name);
+    await verifyNativeSqlHandleIsOpen(database);
+    return database;
+  } catch (error) {
+    await closeNativeSqlHandle(database);
+    throw error;
   }
+};
+
+const closeOwnedNativeSqlHandle = async (entry: NativeDatabaseEntry): Promise<void> => {
+  const database = entry.sqliteHandle;
+  entry.sqliteHandle = undefined;
+  if (database) await closeNativeSqlHandle(database);
 };
 
 /**
@@ -199,31 +176,33 @@ export const createLocalPouchDatabase = async (
     return waitForNativeDatabase(name, existing, signal);
   }
 
-  const entry = {
+  const entry: NativeDatabaseEntry = {
     promise: Promise.resolve(undefined as unknown as LocalPouchDatabase),
     references: 1,
     database: undefined as LocalPouchDatabase | undefined,
     closing: false,
-  } satisfies NativeDatabaseEntry;
+  };
   const promise = (async () => {
     await registerNativeSqliteAdapter();
-    const database = new PouchDB(name, getLocalPouchOptions(true)) as LocalPouchDatabase;
-    entry.database = database;
+    entry.sqliteHandle = await openOwnedNativeSqlHandle(name);
+    let database: LocalPouchDatabase | undefined;
     try {
+      database = new PouchDB(name, getLocalPouchOptions(true)) as LocalPouchDatabase;
+      entry.database = database;
       await database.info();
       if (database.adapter !== NATIVE_POUCH_ADAPTER) {
         throw new Error(
           `PouchDB selected ${database.adapter || "an unknown adapter"}; native SQLite is required.`,
         );
       }
-      await inspectNativeSqliteFile(name);
       if (entry.closing || nativeDatabasePromises.get(name) !== entry) {
         throw new Error("The local database session ended while SQLite was opening.");
       }
       return database;
     } catch (error) {
-      await Promise.resolve(database.close()).catch(() => undefined);
+      if (database) await Promise.resolve(database.close()).catch(() => undefined);
       entry.database = undefined;
+      await closeOwnedNativeSqlHandle(entry);
       throw error;
     }
   })();
@@ -319,9 +298,9 @@ export const releaseLocalPouchDatabase = async (
 
   entry.closing = true;
   entry.closePromise = (async () => {
-    await nativeSqlInspectionChains.get(name)?.catch(() => undefined);
     const opened = await entry.promise.catch(() => undefined);
     if (opened && opened === database) await Promise.resolve(opened.close()).catch(() => undefined);
+    await closeOwnedNativeSqlHandle(entry);
     if (nativeDatabasePromises.get(name) === entry) nativeDatabasePromises.delete(name);
   })();
   await entry.closePromise;
@@ -343,16 +322,19 @@ export const destroyLocalPouchDatabase = async (name: string): Promise<void> => 
     throw new Error(`Cannot destroy ${name} while it is still owned by an active consumer.`);
   }
   if (active) nativeDatabasePromises.delete(name);
-  await nativeSqlInspectionChains.get(name)?.catch(() => undefined);
   await registerNativeSqliteAdapter();
-  const database = new PouchDB(name, getLocalPouchOptions(true)) as LocalPouchDatabase;
-  if (database.adapter !== NATIVE_POUCH_ADAPTER) {
-    await database.close().catch(() => undefined);
-    throw new Error("Native SQLite is required to destroy this local database.");
+  const sqliteHandle = await openOwnedNativeSqlHandle(name);
+  try {
+    const database = new PouchDB(name, getLocalPouchOptions(true)) as LocalPouchDatabase;
+    if (database.adapter !== NATIVE_POUCH_ADAPTER) {
+      await database.close().catch(() => undefined);
+      throw new Error("Native SQLite is required to destroy this local database.");
+    }
+    await database.destroy();
+  } finally {
+    await closeNativeSqlHandle(sqliteHandle);
   }
-  await database.destroy();
   nativeDatabasePromises.delete(name);
-  await nativeSqlInspectionChains.get(name)?.catch(() => undefined);
 };
 
 export type LocalPouchDiagnostic = {
@@ -361,8 +343,6 @@ export type LocalPouchDiagnostic = {
   verifiedBackend: "SQLite";
   docCount: number;
   updateSeq: unknown;
-  storageBytes: number;
-  sqliteTables: string[];
 };
 
 /** Optional developer diagnostics; never includes credentials or document bodies. */
@@ -378,14 +358,13 @@ export const getNativePouchDiagnostics = async (): Promise<LocalPouchDiagnostic[
         try {
           database = await entry.promise;
           if (database.adapter !== NATIVE_POUCH_ADAPTER) throw new Error(`Native SQLite verification failed for ${name}.`);
-          const [info, sqlite] = await Promise.all([database.info(), inspectNativeSqliteFile(name)]);
+          const info = await database.info();
           return {
             name,
             adapter: database.adapter,
             verifiedBackend: "SQLite" as const,
             docCount: info.doc_count,
             updateSeq: info.update_seq,
-            ...sqlite,
           };
         } finally {
           if (database) await releaseLocalPouchDatabase(name, database);

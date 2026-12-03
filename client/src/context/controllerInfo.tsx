@@ -273,6 +273,12 @@ let pendingMax = 0;
 
 const ControllerInfoProvider = ({ children }: any) => {
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
+  const [closedContentDatabaseRequest, setClosedContentDatabaseRequest] = useState<{
+    database: PouchDB.Database;
+    sessionKey: string;
+  } | undefined>(undefined);
+  const closedContentDatabaseRequestRef = useRef<typeof closedContentDatabaseRequest>(undefined);
+  const guestDatabaseRecoverySessionRef = useRef<string | null>(null);
   const contentDbRef = useRef<PouchDB.Database | undefined>(db);
   contentDbRef.current = db;
   const [bibleDb, setBibleDb] = useState<PouchDB.Database | undefined>(
@@ -371,7 +377,22 @@ const ControllerInfoProvider = ({ children }: any) => {
       dispatch(resetItemCache());
       return;
     }
-    return startItemCacheSync(db, dispatch);
+    const onClosedDatabase = isCapacitorNative()
+      ? () => {
+        if (
+          databaseSessionRef.current !== databaseSessionKey ||
+          dbSessionRef.current !== databaseSessionKey ||
+          contentDbRef.current !== db
+        ) {
+          return;
+        }
+        if (closedContentDatabaseRequestRef.current?.database === db) return;
+        const request = { database: db, sessionKey: databaseSessionKey };
+        closedContentDatabaseRequestRef.current = request;
+        setClosedContentDatabaseRequest(request);
+      }
+      : undefined;
+    return startItemCacheSync(db, dispatch, { onClosedDatabase });
   }, [db, activeDatabaseKey, databaseSessionKey, cacheSession, isGuestSession, isAuthenticatedSession, dispatch]);
 
   const updater = useRef(new EventTarget());
@@ -400,6 +421,59 @@ const ControllerInfoProvider = ({ children }: any) => {
   const bibleLocalInitRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialSessionRetryRef = useRef(0);
   const prevLocalDbIdentityRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const request = closedContentDatabaseRequest;
+    if (!request) return;
+
+    const clearRequest = () => {
+      if (closedContentDatabaseRequestRef.current !== request) return;
+      closedContentDatabaseRequestRef.current = undefined;
+      setClosedContentDatabaseRequest((current) => current === request ? undefined : current);
+    };
+
+    if (db === request.database) {
+      cancelSongV2CleanupMaintenance(request.database);
+      syncGenerationRef.current += 1;
+      syncRef.current?.cancel();
+      syncRef.current = null;
+      replicateRef.current?.cancel();
+      replicateRef.current = null;
+      manualContentPullRef.current?.cancel();
+      manualContentPullRef.current = null;
+      contentSyncActivityRef.current?.release();
+      contentSyncActivityRef.current = null;
+      initialContentReplicationActivityRef.current?.release();
+      initialContentReplicationActivityRef.current = null;
+      manualContentPullActivityRef.current?.release();
+      manualContentPullActivityRef.current = null;
+      setGlobalContentDatabase(undefined);
+      contentDbRef.current = undefined;
+      setDb(undefined);
+      setDbProgress(0);
+      return;
+    }
+
+    let active = true;
+    void releaseLocalPouchDatabase(request.database.name, request.database)
+      .catch((error) => console.error("Could not release the closed local database:", error))
+      .then(() => {
+        if (!active) return;
+        const requestSessionIsCurrent =
+          databaseSessionRef.current === request.sessionKey &&
+          dbSessionRef.current === request.sessionKey &&
+          (isGuestSession || isAuthenticatedSession);
+        if (requestSessionIsCurrent) {
+          if (isGuestSession) guestDatabaseRecoverySessionRef.current = request.sessionKey;
+          setIsDbSetup(false);
+        }
+        clearRequest();
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [closedContentDatabaseRequest, db, databaseSessionKey, isAuthenticatedSession, isGuestSession]);
 
   const getCouchSession = useCallback(async (canCommit: () => boolean = () => true) => {
     const sessionAtRequest = databaseSessionKey;
@@ -883,23 +957,29 @@ const ControllerInfoProvider = ({ children }: any) => {
 
         if (isGuestSession) {
           setDbProgress(0);
-          try {
-            await destroyLocalPouchDatabase(GUEST_DATABASE_NAME);
-          } catch (error) {
-            // Ignore "missing database" and continue with a fresh setup.
+          const preserveGuestDatabase = guestDatabaseRecoverySessionRef.current === sessionAtStart;
+          if (!preserveGuestDatabase) {
+            try {
+              await destroyLocalPouchDatabase(GUEST_DATABASE_NAME);
+            } catch (error) {
+              // Ignore "missing database" and continue with a fresh setup.
+            }
           }
 
           const localDb = await createLocalPouchDatabase(dbName, { signal: databaseOpenController.signal });
-          try {
-            await seedOfflineGuestDatabase(localDb);
-          } catch (error) {
-            await releaseLocalPouchDatabase(dbName, localDb);
-            throw error;
+          if (!preserveGuestDatabase) {
+            try {
+              await seedOfflineGuestDatabase(localDb);
+            } catch (error) {
+              await releaseLocalPouchDatabase(dbName, localDb);
+              throw error;
+            }
           }
           if (!isCurrentSession()) {
             await releaseLocalPouchDatabase(dbName, localDb);
             return;
           }
+          if (preserveGuestDatabase) guestDatabaseRecoverySessionRef.current = null;
           dbSessionRef.current = sessionAtStart;
           setDbProgress(100);
           contentDbRef.current = localDb;
@@ -1416,6 +1496,10 @@ const ControllerInfoProvider = ({ children }: any) => {
   const tearDownLocalDatabases = useCallback(async () => {
     const mainDb = db;
     const bibleDbInstance = bibleDb;
+    const pendingRecoveryDb = closedContentDatabaseRequestRef.current?.database;
+    closedContentDatabaseRequestRef.current = undefined;
+    setClosedContentDatabaseRequest(undefined);
+    guestDatabaseRecoverySessionRef.current = null;
     const contentOwnerAtTeardown = getActiveContentDatabaseOwner();
     const contentDatabaseAtTeardown = contentOwnerAtTeardown
       ? getContentDatabaseForOwner(contentOwnerAtTeardown)
@@ -1466,7 +1550,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     pendingMax = 0;
     dispatch({ type: "RESET_INITIALIZATION" });
 
-    const localDatabases = [mainDb, bibleDbInstance].filter(
+    const localDatabases = [mainDb, bibleDbInstance, pendingRecoveryDb].filter(
       (database): database is PouchDB.Database => Boolean(database),
     );
     await Promise.all(
@@ -1569,10 +1653,12 @@ const ControllerInfoProvider = ({ children }: any) => {
       const localDatabases = [contentDbRef.current, globalBibleDb].filter(
         (database): database is PouchDB.Database => Boolean(database),
       );
+      const pendingRecoveryDb = closedContentDatabaseRequestRef.current?.database;
+      closedContentDatabaseRequestRef.current = undefined;
       contentDbRef.current = undefined;
       globalBibleDb = undefined;
       void Promise.all(
-        [...new Set(localDatabases)].map((database) =>
+        [...new Set([...localDatabases, ...(pendingRecoveryDb ? [pendingRecoveryDb] : [])])].map((database) =>
           releaseLocalPouchDatabase(database.name, database).catch((error) =>
             console.error(error),
           ),

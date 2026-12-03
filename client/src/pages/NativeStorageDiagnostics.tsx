@@ -6,16 +6,6 @@ import {
   type LocalPouchDiagnostic,
 } from "../utils/localPouchDatabase";
 
-const formatBytes = (bytes: number) => {
-  if (!bytes) return "0 bytes";
-  const units = ["bytes", "KB", "MB", "GB"];
-  const unit = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(1024)),
-    units.length - 1,
-  );
-  return `${(bytes / 1024 ** unit).toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-};
-
 /** Developer-only view; it reports metadata only and never reads document bodies. */
 const NativeStorageDiagnostics = () => {
   const controller = useContext(ControllerInfoContext);
@@ -73,10 +63,6 @@ const NativeStorageDiagnostics = () => {
             <dd>{database.verifiedBackend}</dd>
             <dt>Documents</dt>
             <dd>{database.docCount}</dd>
-            <dt>SQLite size</dt>
-            <dd>{formatBytes(database.storageBytes)}</dd>
-            <dt>SQLite tables</dt>
-            <dd>{database.sqliteTables.join(", ")}</dd>
           </dl>
         </section>
       ))}

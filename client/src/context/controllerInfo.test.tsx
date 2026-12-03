@@ -14,9 +14,13 @@ import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
 import { hasSuccessfulInitialContentReplication } from "../utils/contentReplicationActivity";
 import * as couchDbCredentials from "../utils/couchDbCredentials";
+import * as runtimeEnvironment from "../utils/environment";
 
 const mockPouchInstances: Array<{
   name: string;
+  adapter: string;
+  info: jest.Mock;
+  close: jest.Mock;
   get: jest.Mock;
   put: jest.Mock;
   destroy: jest.Mock;
@@ -42,6 +46,7 @@ const replicationCalls: Array<{
 }> = [];
 const initialPullHandles: Array<{ emit: (event: string, value?: any) => void }> = [];
 const bibleInitialPullHandles: Array<ReturnType<typeof createSyncHandle>> = [];
+const itemCacheHandles: Array<ReturnType<typeof createSyncHandle>> = [];
 let completeInitialPullAutomatically = true;
 
 const createSyncHandle = (completeAfterSetup = false) => {
@@ -64,6 +69,8 @@ jest.mock("pouchdb-browser", () => {
     const localDocs = new Map<string, Record<string, unknown>>();
     const instance = {
       name,
+      adapter: "cordova-sqlite",
+      info: jest.fn(async () => ({ db_name: name, doc_count: mockLocalItemDocs.length, update_seq: 0 })),
       get: jest.fn(async (id: string) => {
         const doc = localDocs.get(id);
         if (!doc) throw Object.assign(new Error("missing"), { status: 404, name: "not_found" });
@@ -95,17 +102,24 @@ jest.mock("pouchdb-browser", () => {
           return handle;
         }),
       },
-      changes: jest.fn(() => createSyncHandle()),
+      changes: jest.fn(() => {
+        const handle = createSyncHandle();
+        itemCacheHandles.push(handle);
+        return handle;
+      }),
     };
     mockPouchInstances.push(instance);
     return instance;
   });
+  (PouchDBMock as any).plugin = jest.fn();
 
   return {
     __esModule: true,
     default: PouchDBMock,
   };
 });
+
+jest.mock("pouchdb-adapter-cordova-sqlite", () => ({ __esModule: true, default: jest.fn() }));
 
 const Probe = () => {
   const context = React.useContext(ControllerInfoContext);
@@ -136,6 +150,7 @@ describe("ControllerInfoProvider", () => {
     replicationCalls.length = 0;
     initialPullHandles.length = 0;
     bibleInitialPullHandles.length = 0;
+    itemCacheHandles.length = 0;
     completeInitialPullAutomatically = true;
     global.fetch = jest.fn() as jest.Mock;
     (global as unknown as { BroadcastChannel: typeof BroadcastChannel }).BroadcastChannel =
@@ -150,7 +165,42 @@ describe("ControllerInfoProvider", () => {
   afterEach(() => {
     jest.restoreAllMocks();
     jest.useRealTimers();
+    delete (window as any).Capacitor;
+    delete (window as any).sqlitePlugin;
   });
+
+  const enableNativeSqlite = () => {
+    jest.spyOn(runtimeEnvironment, "isCapacitorNative").mockReturnValue(true);
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    const connections = new Map<string, { open: boolean }>();
+    Object.defineProperty(window, "sqlitePlugin", {
+      configurable: true,
+      value: {
+        openDatabase: jest.fn(({ name }: { name: string }) => {
+          const connection = connections.get(name) ?? { open: true };
+          connection.open = true;
+          connections.set(name, connection);
+          return {
+            transaction: (run: (transaction: any) => void, error?: (error: Error) => void, success?: () => void) => {
+              if (!connection.open) {
+                error?.(new Error("database not open"));
+                return;
+              }
+              run({ executeSql: (_sql: string, _values: unknown[], onSuccess: (tx: unknown, result: unknown) => void) => onSuccess(null, {}) });
+              success?.();
+            },
+            close: (onSuccess?: () => void) => {
+              connection.open = false;
+              onSuccess?.();
+            },
+          };
+        }),
+      },
+    });
+  };
 
   it("hydrates and listens on the Services route before the remote session resolves", async () => {
     let resolveSession!: (value: unknown) => void;
@@ -182,6 +232,142 @@ describe("ControllerInfoProvider", () => {
     expect(feed.cancel).toHaveBeenCalled();
     expect(store.getState().allDocs.allSongDocs).toEqual([]);
     await act(async () => { resolveSession({ headers: { get: () => "application/json" }, json: async () => ({ success: true }) }); });
+  });
+
+  it("reopens the same native content database after a permanent closed-handle error", async () => {
+    enableNativeSqlite();
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "recovery-church" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song"));
+    const databaseName = "worship-sync-recovery-church";
+    const originalDatabase = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const originalFeed = itemCacheHandles[0];
+
+    act(() => originalFeed.emit("error", {
+      status: 500,
+      name: "web_sql_went_bad",
+      message: "unknown",
+      error: true,
+      reason: "database not open",
+    }));
+
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles).toHaveLength(2));
+    expect(originalDatabase.close).toHaveBeenCalled();
+    expect(originalDatabase.destroy).not.toHaveBeenCalled();
+    expect(mockPouchInstances.filter((instance) => instance.name === databaseName)[1].allDocs).toHaveBeenCalled();
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+  });
+
+  it("does not reopen a native database after its church session is superseded", async () => {
+    enableNativeSqlite();
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true, version: "test", couchDbAuthMode: "scoped" }),
+    });
+    const tree = (church: string, loginState = "success") => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId: church, database: church, loginState }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree("church-a"));
+    await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("yes"));
+    const oldFeed = itemCacheHandles[0];
+    // eslint-disable-next-line testing-library/no-unnecessary-act -- reproduce an error and church switch before passive recovery runs.
+    act(() => {
+      oldFeed.emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      view.rerender(tree("church-b"));
+    });
+
+    await waitFor(() => expect(mockPouchInstances.some((instance) => instance.name === "worship-sync-church-b")).toBe(true));
+    expect(mockPouchInstances.filter((instance) => instance.name === "worship-sync-church-a")).toHaveLength(1);
+    view.rerender(tree("church-a"));
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === "worship-sync-church-a")).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles.length).toBeGreaterThanOrEqual(3));
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+    view.unmount();
+  });
+
+  it("reopens the same native content database after sign-out and sign-in", async () => {
+    enableNativeSqlite();
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true, version: "test", couchDbAuthMode: "scoped" }),
+    });
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    const tree = (loginState: string) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          churchId: "relogin-church",
+          database: "relogin-church",
+          loginState,
+        }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree("success"));
+    await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song"));
+    const databaseName = "worship-sync-relogin-church";
+    const originalDatabase = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const originalFeed = itemCacheHandles[0];
+
+    // eslint-disable-next-line testing-library/no-unnecessary-act -- keep the closed-feed error and sign-out in one commit to exercise the stale-session race.
+    act(() => {
+      originalFeed.emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      view.rerender(tree("idle"));
+    });
+
+    await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("no"));
+    expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(1);
+    view.rerender(tree("success"));
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles).toHaveLength(2));
+    const reopenedDatabase = mockPouchInstances.filter((instance) => instance.name === databaseName)[1];
+    expect(originalDatabase.close).toHaveBeenCalled();
+    expect(originalDatabase.destroy).not.toHaveBeenCalled();
+    expect(reopenedDatabase.allDocs).toHaveBeenCalled();
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+    view.unmount();
   });
 
   it("sets up guest mode from the bundled seed without a server session", async () => {

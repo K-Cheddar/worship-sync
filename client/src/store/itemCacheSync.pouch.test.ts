@@ -9,6 +9,7 @@ import { applySongLibraryRefresh } from "./allDocsSlice";
 import type { DBItem } from "../types";
 import { serializeSongToV2Documents } from "../utils/songPersistence";
 import { updateAllDocs } from "../utils/dbUtils";
+import * as runtimeEnvironment from "../utils/environment";
 
 describe("item cache with real local PouchDB and replication", () => {
   it("clears stale V2 activation on a complete full-library refresh after rollback", async () => {
@@ -68,6 +69,46 @@ describe("item cache with real local PouchDB and replication", () => {
     } finally {
       stop();
       await local.destroy();
+    }
+  });
+
+  it("loads a large local library in bounded SQLite-sized pages and keeps the feed live", async () => {
+    const nativeRuntime = jest.spyOn(runtimeEnvironment, "isCapacitorNative").mockReturnValue(true);
+    const local = new PouchDB(`cache-paged-snapshot-${Date.now()}`);
+    const freeDocuments = Array.from({ length: 69 }, (_, index) => ({
+      _id: `item-${String(index).padStart(3, "0")}`,
+      type: "free",
+      name: `Item ${index}`,
+      slides: [],
+    }));
+    await local.bulkDocs([
+      ...freeDocuments,
+      { _id: "z-song", type: "song", name: "Padded snapshot song", slides: [] },
+    ]);
+    const scan = jest.spyOn(local, "allDocs");
+    const changes = jest.spyOn(local, "changes");
+    const store = configureStore({ reducer: { allDocs } });
+    const stop = startItemCacheSync(local, store.dispatch);
+    try {
+      await waitFor(() => expect(store.getState().allDocs.allFreeFormDocs).toHaveLength(69));
+      expect(store.getState().allDocs.allSongDocs).toMatchObject([
+        { _id: "z-song", name: "Padded snapshot song" },
+      ]);
+      expect(scan).toHaveBeenCalledTimes(5);
+      expect(scan.mock.calls[0][0]).toMatchObject({ limit: 16, include_docs: true, update_seq: true });
+      expect(scan.mock.calls[1][0]).toMatchObject({ startkey: "item-015", limit: 17 });
+      const initialSnapshot = await scan.mock.results[0].value;
+      expect(changes.mock.calls[0][0]).toMatchObject({ since: initialSnapshot.update_seq, live: true });
+
+      await local.put({ _id: "after-snapshot", type: "free", name: "Live item", slides: [] });
+      await waitFor(() => expect(store.getState().allDocs.allFreeFormDocs).toHaveLength(70));
+      expect(store.getState().allDocs.allFreeFormDocs).toEqual(
+        expect.arrayContaining([expect.objectContaining({ _id: "after-snapshot", name: "Live item" })]),
+      );
+    } finally {
+      stop();
+      await local.destroy();
+      nativeRuntime.mockRestore();
     }
   });
 

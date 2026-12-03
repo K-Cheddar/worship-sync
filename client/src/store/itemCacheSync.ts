@@ -1,4 +1,6 @@
 import type { Dispatch } from "@reduxjs/toolkit";
+import { isClosedNativeSqliteDatabaseError } from "../utils/localPouchDatabase";
+import { isCapacitorNative } from "../utils/environment";
 import type { DBItem, DBHeading, SongV2RootDocument } from "../types";
 import {
   activateSongV2Root,
@@ -23,9 +25,55 @@ import {
 export { isItemDocument } from "./allDocsSlice";
 
 const PROJECTION_RETRY_DELAYS_MS = [250, 1000, 3000];
+const ITEM_CACHE_SNAPSHOT_PAGE_SIZE = 16;
+
+const readItemCacheSnapshot = async (db: PouchDB.Database, isActive: () => boolean) => {
+  if (!isCapacitorNative()) {
+    const snapshot = await db.allDocs<DBItem | DBHeading>({ include_docs: true, update_seq: true });
+    return {
+      documents: snapshot.rows.map((row) => row.doc),
+      updateSequence: snapshot.update_seq ?? 0,
+    };
+  }
+
+  const documents: unknown[] = [];
+  let updateSequence: string | number = 0;
+  let startkey: string | undefined;
+
+  while (isActive()) {
+    const pageStartkey = startkey;
+    const limit = pageStartkey === undefined
+      ? ITEM_CACHE_SNAPSHOT_PAGE_SIZE
+      : ITEM_CACHE_SNAPSHOT_PAGE_SIZE + 1;
+    const page = await db.allDocs<DBItem | DBHeading>({
+      include_docs: true,
+      update_seq: true,
+      limit,
+      ...(pageStartkey === undefined ? {} : { startkey: pageStartkey }),
+    });
+    if (pageStartkey === undefined) updateSequence = page.update_seq ?? 0;
+
+    // Keep the continuation inclusive. If its last row is deleted between
+    // pages, filtering only that ID avoids skipping the first remaining row.
+    const rows = pageStartkey === undefined
+      ? page.rows
+      : page.rows.filter((row) => row.id !== pageStartkey);
+    documents.push(...rows.map((row) => row.doc));
+
+    if (page.rows.length < limit || rows.length === 0) break;
+    startkey = page.rows[page.rows.length - 1]?.id;
+    if (startkey === undefined) break;
+  }
+
+  return { documents, updateSequence };
+};
 
 /** One owner per database session. Cleanup invalidates every pending continuation. */
-export const startItemCacheSync = (db: PouchDB.Database, dispatch: Dispatch) => {
+export const startItemCacheSync = (
+  db: PouchDB.Database,
+  dispatch: Dispatch,
+  { onClosedDatabase }: { onClosedDatabase?: (error: unknown) => void } = {},
+) => {
   let active = true;
   let feed: PouchDB.Core.Changes<{}> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -195,17 +243,21 @@ export const startItemCacheSync = (db: PouchDB.Database, dispatch: Dispatch) => 
     feed = undefined;
     failedFeed?.cancel();
     clearTimeout(retry);
+    if (isClosedNativeSqliteDatabaseError(error) && onClosedDatabase) {
+      onClosedDatabase(error);
+      return;
+    }
     retry = setTimeout(() => { void connect(); }, 1000);
   };
 
   const connect = async () => {
     try {
       if (sequence === undefined) {
-        const snapshot = await db.allDocs<DBItem | DBHeading>({ include_docs: true, update_seq: true });
+        const snapshot = await readItemCacheSnapshot(db, () => active);
         if (!active) return;
         // An empty IndexedDB database can omit the sequence; replay from zero.
-        sequence = snapshot.update_seq ?? 0;
-        const snapshotDocs: unknown[] = snapshot.rows.map((row) => row.doc);
+        sequence = snapshot.updateSequence;
+        const snapshotDocs = snapshot.documents;
         const songLibrary = discoverSongLibrary(snapshotDocs);
         songLibrary.activatedSongIds.forEach(songId => activatedSongIds.add(songId));
         const otherItems = snapshotDocs.filter((doc): doc is DBItem | DBHeading =>

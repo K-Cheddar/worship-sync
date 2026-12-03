@@ -68,3 +68,5 @@ Both destination composers remain mounted inside animated zero-height grid rows 
 ## Tenant replication notes
 
 The Phase 4 board isolation work changes remote storage routing and authorization only; it does not change the board experience, document IDs/schemas, permissions, public URLs, or moderation APIs. Scoped clients pull from `worship-sync-$boards-<canonical-church-key>` with a tenant reader role. Server board mutations continue through the existing permission-checked APIs. A server-only Firestore alias registry preserves global alias uniqueness and routes public links to the owning church without exposing a cross-tenant CouchDB database. The migration and production cutover procedure is documented in [Discussion-board migration and cutover](../security/couchdb-board-migration.md).
+
+On Capacitor, a native SQLite `database not open` failure in the live board feed cancels the failed sync, releases the board's local PouchDB and SQLite handles, and retries with the same database name while that board session remains current. It does not remove board documents. Web and Electron retry behavior is unchanged. Authorization: current request, December 2, 2026.

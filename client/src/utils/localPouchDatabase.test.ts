@@ -10,15 +10,50 @@ import {
 let mockIsNative = false;
 let mockInfoBehavior: (name: string) => Promise<unknown> = async () => ({ db_name: "test", doc_count: 0 });
 const mockNativeInstances: Array<any> = [];
+const mockSqlConnections = new Map<string, { open: boolean; openCount: number; closeCount: number }>();
+const mockSqlHandles: Array<any> = [];
+const mockPouchHandles = new Map<string, any>();
+const mockReplications: Array<{ cancel: jest.Mock }> = [];
 
 jest.mock("pouchdb-browser", () => {
   const PouchDBMock: any = jest.fn().mockImplementation((name: string) => {
-    const instance = {
+    const sqlitePlugin = (window as any).sqlitePlugin;
+    let sqliteHandle = mockPouchHandles.get(name);
+    if (!sqliteHandle && sqlitePlugin) {
+      sqliteHandle = sqlitePlugin.openDatabase({ name });
+      mockPouchHandles.set(name, sqliteHandle);
+    }
+    const readNativeConnection = async () => {
+      if (!sqliteHandle) return;
+      await new Promise<void>((resolve, reject) => {
+        sqliteHandle.readTransaction(
+          (transaction: any) => transaction.executeSql("SELECT 1", [], () => resolve(), (_tx: unknown, error: Error) => reject(error)),
+          reject,
+          resolve,
+        );
+      });
+    };
+    const instance: any = {
       name,
       adapter: "cordova-sqlite",
-      info: jest.fn(() => mockInfoBehavior(name)),
+      info: jest.fn(async () => {
+        await readNativeConnection();
+        return mockInfoBehavior(name);
+      }),
+      allDocs: jest.fn(async () => {
+        await readNativeConnection();
+        return { rows: [] };
+      }),
       close: jest.fn().mockResolvedValue(undefined),
       destroy: jest.fn().mockResolvedValue(undefined),
+    };
+    instance.replicate = {
+      to: jest.fn(() => {
+        const replication = { cancel: jest.fn() };
+        mockReplications.push(replication);
+        void instance.allDocs();
+        return replication;
+      }),
     };
     mockNativeInstances.push(instance);
     return instance;
@@ -30,42 +65,59 @@ jest.mock("pouchdb-browser", () => {
 jest.mock("./environment", () => ({ isCapacitorNative: () => mockIsNative }));
 jest.mock("pouchdb-adapter-cordova-sqlite", () => ({ __esModule: true, default: {} }));
 
-const makeSqlHandle = () => {
-  let closeCount = 0;
+const makeSqlHandle = (name: string) => {
+  const connection = mockSqlConnections.get(name)!;
   const handle = {
-    transaction: (run: (transaction: any) => void, _error?: (error: Error) => void, success?: () => void) => {
-      run({
-        executeSql: (statement: string, _values: unknown[], onSuccess: (_tx: unknown, result: any) => void) => {
-          const rows = statement.includes("sqlite_master")
-            ? ["document-store", "by-sequence", "metadata-store"].map((name) => ({ name }))
-            : statement.includes("page_count") ? [{ page_count: 8 }] : [{ page_size: 4096 }];
-          onSuccess(null, { rows: { length: rows.length, item: (index: number) => rows[index] } });
-        },
-      });
+    transaction: (run: (transaction: any) => void, error?: (error: Error) => void, success?: () => void) => {
+      if (!connection.open) {
+        error?.(new Error("database not open"));
+        return;
+      }
+      run({ executeSql: (_statement: string, _values: unknown[], onSuccess: () => void) => onSuccess() });
       success?.();
     },
+    readTransaction: (run: (transaction: any) => void, error?: (error: Error) => void, success?: () => void) =>
+      handle.transaction(run, error, success),
     close: (onSuccess?: () => void) => {
-      closeCount += 1;
+      connection.closeCount += 1;
+      connection.open = false;
       onSuccess?.();
     },
-    get closeCount() { return closeCount; },
+    get closeCount() { return connection.closeCount; },
   };
+  mockSqlHandles.push(handle);
   return handle;
 };
 
 const setupSqlitePlugin = () => {
-  const handles: ReturnType<typeof makeSqlHandle>[] = [];
   Object.defineProperty(window, "sqlitePlugin", {
     configurable: true,
-    value: { openDatabase: jest.fn(() => { const handle = makeSqlHandle(); handles.push(handle); return handle; }) },
+    value: {
+      openDatabase: jest.fn(({ name }: { name: string }) => {
+        let connection = mockSqlConnections.get(name);
+        if (!connection) {
+          connection = { open: false, openCount: 0, closeCount: 0 };
+          mockSqlConnections.set(name, connection);
+        }
+        if (!connection.open) {
+          connection.open = true;
+          connection.openCount += 1;
+        }
+        return makeSqlHandle(name);
+      }),
+    },
   });
-  return handles;
+  return (window as any).sqlitePlugin;
 };
 
 describe("local PouchDB lifecycle", () => {
   beforeEach(() => {
     mockIsNative = false;
     mockNativeInstances.length = 0;
+    mockSqlConnections.clear();
+    mockSqlHandles.length = 0;
+    mockPouchHandles.clear();
+    mockReplications.length = 0;
     mockInfoBehavior = async () => ({ db_name: "test", doc_count: 0 });
     setupSqlitePlugin();
   });
@@ -105,6 +157,7 @@ describe("local PouchDB lifecycle", () => {
     const reopened = await createLocalPouchDatabase("board-a");
     expect(mockNativeInstances).toHaveLength(2);
     expect(reopened).not.toBe(first);
+    await expect(reopened.info()).resolves.toMatchObject({ db_name: "test" });
     await releaseLocalPouchDatabase("board-a", reopened);
   });
 
@@ -150,23 +203,48 @@ describe("local PouchDB lifecycle", () => {
     await releaseLocalPouchDatabase("retry-board", recreated);
   });
 
-  it("keeps diagnostics on temporary SQLite handles and preserves the active PouchDB reference", async () => {
+  it("keeps PouchDB operations alive after initialization and during repeated diagnostics", async () => {
     mockIsNative = true;
-    const sqlHandles = setupSqlitePlugin();
+    const sqlitePlugin = setupSqlitePlugin();
     const database = await createLocalPouchDatabase("diagnostic-board");
-    expect(sqlHandles[0].closeCount).toBe(1);
-    const diagnostics = await getNativePouchDiagnostics();
-    expect(diagnostics).toEqual([expect.objectContaining({
+    await expect(database.info()).resolves.toMatchObject({ db_name: "test" });
+    expect(sqlitePlugin.openDatabase).toHaveBeenCalledTimes(2);
+    expect(mockSqlConnections.get("diagnostic-board")?.open).toBe(true);
+    const replication = database.replicate.to("remote", { live: true });
+    const [, firstDiagnostics, secondDiagnostics] = await Promise.all([
+      database.allDocs(),
+      getNativePouchDiagnostics(),
+      getNativePouchDiagnostics(),
+    ]);
+    expect(firstDiagnostics).toEqual([expect.objectContaining({
       name: "diagnostic-board",
+      adapter: "cordova-sqlite",
       verifiedBackend: "SQLite",
-      storageBytes: 32768,
     })]);
-    expect(sqlHandles.every((handle) => handle.closeCount === 1)).toBe(true);
+    expect(secondDiagnostics).toEqual(firstDiagnostics);
+    await expect(database.info()).resolves.toMatchObject({ db_name: "test" });
+    expect(sqlitePlugin.openDatabase).toHaveBeenCalledTimes(2);
+    expect(mockSqlConnections.get("diagnostic-board")?.open).toBe(true);
+    expect(mockSqlHandles.every((handle) => handle.closeCount === 0)).toBe(true);
+    expect(replication.cancel).not.toHaveBeenCalled();
     expect(mockNativeInstances[0].close).not.toHaveBeenCalled();
     await releaseLocalPouchDatabase("diagnostic-board", database);
     expect(mockNativeInstances[0].close).toHaveBeenCalledTimes(1);
+    expect(mockSqlConnections.get("diagnostic-board")?.open).toBe(false);
     const reopened = await createLocalPouchDatabase("diagnostic-board");
     expect(reopened).not.toBe(database);
+    expect(mockSqlConnections.get("diagnostic-board")?.open).toBe(true);
     await releaseLocalPouchDatabase("diagnostic-board", reopened);
+  });
+
+  it("models the Cordova plugin closing every handle for a database name", async () => {
+    mockIsNative = true;
+    const sqlitePlugin = setupSqlitePlugin();
+    const database = await createLocalPouchDatabase("shared-handle-board");
+    const secondHandle = sqlitePlugin.openDatabase({ name: "shared-handle-board" });
+    expect(mockSqlConnections.get("shared-handle-board")?.open).toBe(true);
+    await new Promise<void>((resolve) => secondHandle.close(resolve));
+    await expect(database.info()).rejects.toThrow("database not open");
+    await releaseLocalPouchDatabase("shared-handle-board", database);
   });
 });

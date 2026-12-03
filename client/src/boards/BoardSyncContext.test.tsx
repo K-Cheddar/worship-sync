@@ -17,7 +17,7 @@ jest.mock("../context/globalInfo", () => {
 jest.mock("../utils/environment", () => ({
   getApiBasePath: () => "",
   getApiUrl: (path: string) => `/${path.replace(/^\/+/, "")}`,
-  isCapacitorNative: () => false,
+  isCapacitorNative: () => (globalThis as any).__worshipSyncNative === true,
   usesHumanBearerAuthentication: () => false,
   isPackagedElectronRenderer: () => false,
 }));
@@ -41,11 +41,37 @@ jest.mock("./api", () => ({
 
 jest.mock("pouchdb-browser", () => ({
   __esModule: true,
-  default: jest.fn(() => ({
-    close: jest.fn(),
-    sync: jest.fn(),
-    replicate: { to: jest.fn() },
-  })),
+  default: Object.assign(
+    jest.fn((name: string, options?: { adapter?: string }) => ({
+      name,
+      adapter: options?.adapter || "idb",
+      info: jest.fn(async () => ({ db_name: name, doc_count: 0, update_seq: 0 })),
+      close: jest.fn().mockResolvedValue(undefined),
+      sync: jest.fn(),
+      replicate: { to: jest.fn() },
+    })),
+    { plugin: jest.fn() },
+  ),
+}));
+
+jest.mock("pouchdb-adapter-cordova-sqlite", () => ({ __esModule: true, default: {} }));
+
+jest.mock("../utils/localPouchDatabase", () => ({
+  createLocalPouchDatabase: jest.fn(async (name: string) => {
+    const PouchDBMock = jest.requireMock("pouchdb-browser").default;
+    const native = (globalThis as any).__worshipSyncNative === true;
+    return PouchDBMock(name, { adapter: native ? "cordova-sqlite" : "idb" });
+  }),
+  isClosedNativeSqliteDatabaseError: (error: unknown) => {
+    if (!error || typeof error !== "object") return false;
+    const details = error as { name?: unknown; message?: unknown; reason?: unknown };
+    return [details.name, details.message, details.reason].some(
+      (value) => typeof value === "string" && value.toLowerCase().includes("database not open"),
+    );
+  },
+  releaseLocalPouchDatabase: jest.fn(async (_name: string, database: { close?: () => Promise<void> }) => {
+    await database.close?.();
+  }),
 }));
 
 type MockPouchEvent = {
@@ -124,6 +150,7 @@ describe("BoardSyncProvider auth gating", () => {
   let warnSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    (globalThis as any).__worshipSyncNative = false;
     (globalThis as any).__worshipSyncScopedCouchDbAuth = false;
     mockCredentialListeners.length = 0;
     mockPouchDB.mockReset();
@@ -139,9 +166,12 @@ describe("BoardSyncProvider auth gating", () => {
   });
 
   afterEach(() => {
+    delete (globalThis as any).__worshipSyncNative;
     delete (globalThis as any).__worshipSyncScopedCouchDbAuth;
+    delete (window as any).sqlitePlugin;
     global.fetch = originalFetch;
     warnSpy.mockRestore();
+    jest.useRealTimers();
   });
 
   it("pauses (does not attempt replication) until the operator is signed in", async () => {
@@ -306,5 +336,85 @@ describe("BoardSyncProvider auth gating", () => {
     await waitFor(() => expect(localDb.sync).toHaveBeenCalledTimes(2));
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("reopens the same native board database after a closed-handle live-sync error", async () => {
+    (globalThis as any).__worshipSyncNative = true;
+    const initialPulls: MockPouchEvent[] = [];
+    const liveSyncs: MockPouchEvent[] = [];
+    const localDbs: Array<{
+      name: string;
+      adapter: string;
+      info: jest.Mock;
+      close: jest.Mock;
+      sync: jest.Mock;
+    }> = [];
+    const remoteDbs: Array<{ close: jest.Mock; replicate: { to: jest.Mock } }> = [];
+    mockPouchDB.mockImplementation((name: string, options?: Record<string, unknown>) => {
+      if (options?.fetch) {
+        const initialPull = createMockPouchEvent();
+        initialPulls.push(initialPull);
+        const remote = {
+          close: jest.fn().mockResolvedValue(undefined),
+          replicate: { to: jest.fn(() => initialPull) },
+        };
+        remoteDbs.push(remote);
+        return remote;
+      }
+      const local = {
+        name,
+        adapter: "cordova-sqlite",
+        info: jest.fn(async () => ({ db_name: name, doc_count: 0, update_seq: 0 })),
+        close: jest.fn().mockResolvedValue(undefined),
+        changes: jest.fn(() => createMockPouchEvent()),
+        sync: jest.fn(() => {
+          const liveSync = createMockPouchEvent();
+          liveSyncs.push(liveSync);
+          return liveSync;
+        }),
+      };
+      localDbs.push(local);
+      return local;
+    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ success: true }) });
+
+    renderProvider({ database: "church-db", loginState: "success" });
+    await waitFor(() => expect(remoteDbs).toHaveLength(1));
+    await act(async () => initialPulls[0].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(1));
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    jest.useFakeTimers();
+    await act(async () => {
+      liveSyncs[0].emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(liveSyncs[0].cancel).toHaveBeenCalledTimes(1);
+    expect(localDbs[0].close).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(10_000);
+    });
+    await waitFor(() => expect(remoteDbs).toHaveLength(2));
+    await act(async () => initialPulls[1].emit("complete"));
+    await waitFor(() => expect(liveSyncs).toHaveLength(2));
+    expect(localDbs.map((database) => database.name)).toEqual([
+      "worship-sync-boards-church-db",
+      "worship-sync-boards-church-db",
+    ]);
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(mockPouchDB).toHaveBeenCalledWith(
+      "worship-sync-boards-church-db",
+      expect.objectContaining({ adapter: "cordova-sqlite" }),
+    );
+    expect(mockPouchDB).toHaveBeenCalledTimes(4);
   });
 });
