@@ -1,5 +1,13 @@
 # Immediate security finding: CouchDB credential proxy
 
+## Current Phase 0 status (2026-12-03)
+
+This finding was first recorded against the baseline revision cited below. In the current checkout, `server/legacyCouchRoutes.js` retires arbitrary `/db` requests with HTTP 410 and gates `/api/getDbSession` behind an application session. This is partial containment only: the gated route still issues a shared CouchDB session, and current clients continue direct PouchDB replication. A signed-in user can still receive the shared identity, and the independent CouchDB ACL/validator boundary is not verified. F-01 therefore remains **partially remediated, Critical/High as conditioned on the deployed credential grants, and not production verified**.
+
+The current regression tests verify route registration, `/db` denial, and anonymous session denial; they do not exercise a live CouchDB tenant ACL or prove cross-tenant isolation. See [Phase 0 status](phase-0-status.md), [branch compatibility](couchdb-branch-compatibility.md), and the [deployment evidence checklist](deployment-evidence-checklist.md).
+
+The detailed behavior below is the historical baseline description. Do not read its pre-remediation route line references as current route behavior.
+
 **Severity:** Critical if the configured CouchDB account can access multiple church databases; otherwise High for the databases it can access.  
 **Verification:** Confirmed unsafe production code path; production reachability and the deployed CouchDB account's exact database grants were not tested.  
 **Audited revision:** `in-progress-4` at `95455795c33008b940f21a064c1dbda8366815e2` (2026-12-02).
@@ -28,7 +36,7 @@ Treat this as a Phase 0 security hotfix, separate from the permissions initiativ
 4. Review CouchDB audit/access logs for unauthenticated proxy use and inspect actual database grants. Rotate/revoke shared credentials and cookies if logs or deployed grants show exposure; preserve the investigation evidence.
 5. Add adversarial tests proving anonymous requests, wrong-church sessions, display-only sessions, and valid members of another church cannot read or write a target tenant database, while supported same-tenant content replication continues to work.
 
-Do not use this recommendation as authorization to change or deploy the hotfix. The user requested a read-only permissions audit and explicitly reserved implementation/deployment for separate authorization.
+The route-level containment described above is implemented locally under the Phase 0 request. The original production operations (credential rotation, CouchDB grant inspection, cookie invalidation, incident-log review, and deployment) remain unperformed and require the authorized operations process. Do not mark this finding resolved until the tenant-scoped credential/ACL chain is deployed and verified.
 
 ## Branch comparison
 

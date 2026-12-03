@@ -5,7 +5,11 @@
 **Branch:** `in-progress-4`  
 **Audited commit:** `95455795c33008b940f21a064c1dbda8366815e2` (`fix: fence monitor publication across replication`)
 
-## Executive summary
+## Current Phase 0 follow-up (2026-12-03)
+
+The historical Phase 1 audit below describes the baseline commit above. A separate Phase 0 implementation has since been made in this checkout. The `/db` proxy is retired, shared Couch session issuance requires an app session, board attendee ownership now uses a private expiring capability, invitation roles are explicit, and Firestore last-admin demotion/audit checks are transactional. These changes are source-level and are not production verified. F-01 and F-11 remain partial because direct CouchDB replication is not yet tenant-scoped; F-10 remains open; deployed RTDB/storage policies are unknown; Node 24 verification is pending. See [Phase 0 status](phase-0-status.md).
+
+## Executive summary (historical baseline)
 
 Phase 1 is a source-level, read-only audit of the current authorization system and a proposed contract for future permission work. No application behavior, schema, production configuration, deployment setting, or other branch was changed. The only repository changes are these audit documents. The production system was not contacted. Secrets, local environment files, private keys, and volunteer records were not opened or reproduced.
 
@@ -21,7 +25,7 @@ Position `groupId` is presently an arbitrary string on a position, not an owned 
 
 The single Firestore schedule document can support near-term server-mediated scoped patches, provided each cell is authorized independently in the transaction and the mutation checks current grants and resource ownership at commit time. Existing batch edits already have per-cell expected-value checks and idempotency receipts. The single-cell endpoint lacks the same stale-cell compare. Both still transact on the whole schedule document, so unrelated edits contend, and current route authorization is team-wide before the transaction. This is a viable first design with measurable contention and document-size limits, not a validated high-scale guarantee.
 
-## Audit status and limits
+## Phase 1 baseline status and limits
 
 | Area | Result |
 |---|---|
@@ -38,9 +42,21 @@ The single Firestore schedule document can support near-term server-mediated sco
 
 The audit cannot attest to production deployment state, secret grants, RTDB rules in Firebase Console, CouchDB security objects, currently deployed code, browser/Electron local data on user devices, or actual production request behavior. The code-level conclusions should be checked against the deployment manifest and live configuration by the authorized operations owner before those questions are closed.
 
-## Recommended next decision
+## Current next step
 
-Authorize and implement separately reviewed Phase 0 fixes for the CouchDB proxy/session exposure and the public board hidden-post/author-ID bypass. Close the production RTDB-rule evidence gap and secure active-stream revocation. After those security foundations are ready, Phase 2 can introduce a centralized server evaluator, transaction-time revalidation, safe invitation defaults, administrator invariants, audit guarantees, and migration instrumentation. Phase 2 implementation has not begun.
+Complete supported Node 24 and isolated integration verification, obtain the authorized deployment evidence, and close the remaining CouchDB, RTDB, and active-stream gaps before starting Phase 2. The invitation/admin and board HTTP API source changes are present locally, but F-01 and F-11 remain partial and production verification has not been performed. See [Phase 0 status](phase-0-status.md).
+
+## Additional Phase 0 documents
+
+1. [Phase 0 status](phase-0-status.md) — implementation status, local verification, and blockers.
+2. [CouchDB branch compatibility](couchdb-branch-compatibility.md) — candidate `in-progress-2` work and cutover dependencies.
+3. [Deployment evidence checklist](deployment-evidence-checklist.md) — authorized verification evidence still required.
+4. [Board security design](board-security-design.md) — owner credential, projections, compatibility, and remaining direct-sync gap.
+5. [Invitation/admin protection](invitation-and-administrator-protection.md) — explicit role defaults, transaction invariant, and audit boundary.
+6. [Database authorization evidence](database-authorization-evidence.md) — source inventory for Firestore, RTDB, CouchDB, and media providers.
+7. [Active-stream assessment](active-stream-containment.md) — current SSE behavior and containment plan.
+8. [Session architecture recommendation](session-architecture-recommendation.md) — MemoryStore impact and Phase 2 options.
+9. [Schedule mutation prototype](schedule-mutation-prototype.md) — Phase 2C scenarios, transaction contract, and measurements.
 
 ## Documents
 

@@ -31,15 +31,19 @@ Preserve existing member/admin and device behavior unless an intentional access 
 
 ### Phase 0 — Independent critical security hotfixes
 
-**0A. Couch containment.** Remove/deny the unrestricted proxy and shared Couch session mint, or replace them with a reviewed tenant-scoped content path. Review Couch grants, invalidate broad cookies and rotate the credential if exposure is confirmed. Test on disposable infrastructure.
+**0A. CouchDB evidence and containment.** Retire unrestricted `/db`, gate or replace shared Couch session issuance, inspect candidate tenant-scoped work as a complete chain, and validate deployed grants/configuration in authorized environments. The current checkout returns 410 from `/db` and requires an app session for `/api/getDbSession`, but it still returns shared Couch identity and direct PouchDB replication remains. F-01 is partial.
 
-**0B. Live RTDB evidence and controls.** Obtain deployed rules; add rules to deployment source; test exact client paths in Firebase Rules emulator. Fix any broad access and define stale-token version checks.
+**0B. Public board security.** Always filter hidden content from public views, separate display identity from owner authorization, protect moderator access, deny legacy participant-ID edits, and apply abuse controls. Current route-level implementation and tests are in place; direct board PouchDB sync remains an F-01 dependency, so F-11 is partial.
 
-**0C. Active-stream revocation.** Close or downgrade SSE that emits sensitive payloads after permission/device revocation. Prefer event IDs/revisions and fresh REST reads over full schedule payloads.
+**0C. Invitations and administrator invariants.** Require explicit invite role, use safe role-specific defaults, enforce last-admin checks and audit integrity inside Firestore transactions. Current source implements these checks; Node 24 and Firestore emulator/concurrent production-path evidence remain pending.
 
-**0D. Public board moderation boundary.** Ignore `includeHidden` on the public posts route; remove author IDs/mutation proofs from public projections; require a protected moderator capability for hidden-post access and a non-disclosing owner capability for attendee mutations. Verify on disposable board fixtures.
+**0D. Database security evidence.** Inventory Firestore, RTDB, CouchDB and media provider enforcement. Obtain authorized deployed-policy evidence and emulator/container negative tests. Do not infer deployed RTDB rules from missing source configuration.
 
-Acceptance: independent reviewer confirms unauthenticated and cross-tenant requests deny; live config evidence closes production unknowns; replication, board and presentation flows pass non-production checks. This audit did not implement, deploy or production-test Phase 0.
+**0E. Active-stream containment.** Assess and implement revocation-safe SSE. Current Teams stream still authenticates only at connect and broadcasts full schedules; F-10 remains open. Prefer invalidation-only events, fresh REST projection, bounded server revalidation and cross-instance revocation fanout.
+
+Readiness artifacts alongside 0A–0E include the session architecture recommendation, accepted authorization contract, Phase 2C schedule mutation prototype, compatibility/cutover checklist, and explicit test/runtime blockers. These are planning artifacts, not Phase 2 implementation.
+
+Acceptance: independent reviewer confirms unauthenticated and cross-tenant requests deny; approved live config evidence closes deployment unknowns; Couch replication, board, and presentation flows pass isolated non-production checks; stream revocation, invitation/admin race, supported-runtime and rollback evidence pass. Current work is not production verified and Phase 0 is not complete.
 
 ### Phase 1 — Audit and architectural contract (this phase)
 
@@ -59,13 +63,13 @@ The local runtime was Node.js `v22.23.1`, while this repository declares Node.js
 
 ### Phase 2 — Security and authorization foundation
 
-**2A. Core evaluator and route inventory.** Add pure evaluator, grant schema validation, tenant ownership helpers and route manifest. Add independently authored adversarial tests. Client checks remain non-authoritative.
+**2A. Core evaluator and route inventory.** Add pure evaluator, grant schema validation, tenant ownership helpers, route manifest, and the complete scope model including service-type scopes. Add independently authored adversarial tests. Client checks remain non-authoritative.
 
-**2B. Session/revocation and storage parity.** Add permission versions to server and RTDB credential lifecycle; terminate streams on revoke; propagate device revocation and clear caches.
+**2B. Sessions, revocation, audit, and admin protections.** Define durable session/revocation lifecycle, permission revisions, device handling and stream termination; complete durable audit/outbox and transaction-time admin invariants; validate storage-rule parity.
 
-**2C. Defaults, administrator and audit invariants.** Require explicit invite role, enforce last-admin invariants in transaction, define recovery/transfer policy, atomic audit/outbox and step-up controls.
+**2C. Schedule mutation and safe partial-write prototype.** Verify the transaction contract in [schedule mutation prototype](schedule-mutation-prototype.md), including per-cell compare-and-set, transaction-time auth, atomic mixed-batch denial, conflict checks, idempotency, undo/redo, service-plan saves, and performance measurements.
 
-**2D. Shadow migration.** Add mapper, sampled mismatch logging, feature gate and rollback procedure.
+**2D. Shadow migration.** Add mapping report, sampled mismatch logging, feature gate, bounded legacy compatibility, rollback, and explicit category migration decisions.
 
 Acceptance: deny by default; route × principal × tenant matrix passes; permission change takes effect on every live path within target; mutation and permission change serialize; audit failure cannot leave unaudited privilege change; field projections pass; rollback drill succeeds.
 

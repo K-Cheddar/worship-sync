@@ -2,6 +2,22 @@
 
 This is the Phase 1 design contract for review before implementation. It does not change current access. The current system is described in [architecture-and-endpoints.md](architecture-and-endpoints.md).
 
+## Phase 0 approved architecture decisions
+
+The following decisions are approved for the future authorization design. They are contract constraints, not an implementation claim:
+
+- Keep scope and capability associated within each additive grant. Authorization denies by default; never union a capability from one grant with a scope from another.
+- Include service-type scope in the evaluator model from Phase 2A. Teams authority and service authority stay independent.
+- Keep leadership authority independent of scheduling eligibility. A leader need not be a volunteer in the same scope, and volunteer eligibility does not grant leadership.
+- Evaluate expiry at decision and transaction time. Deleted/archived scopes become inactive and never silently widen to a parent scope.
+- Delegation cannot exceed the delegator's effective capability, scope, or expiry. No self-promotion or admin delegation.
+- A preset assignment snapshots grants. Editing a preset later does not silently mutate existing grants; any bulk review/apply must be explicit, authorized, previewed, and audited.
+- Before migrating free-text position groups, produce a dry-run report for case/whitespace variants, duplicates, ambiguous/empty/orphaned values, ordering, and layout. Same-named categories in different teams remain distinct. Do not infer leadership from labels or qualifications; use stable server-validated IDs and a bounded legacy-client window.
+- Proposed visibility: category leads may see the overall published team schedule through a privacy-safe projection and their authorized draft assignment details; other categories' draft data is limited to necessary context; private availability reasons and unrelated volunteer data stay restricted. Whole-team publication remains a separate team-level capability.
+- Do not add a blanket service-day revocation exemption. Evaluate a bounded offline presentation lease with eight hours as a proposed maximum requiring validation. Minimize volunteer PII on presentation devices and document that disconnected devices cannot be remotely wiped or immediately revoked.
+
+See [schedule mutation prototype](schedule-mutation-prototype.md) for the transaction-level verification plan and [migration roadmap](migration-roadmap-and-acceptance.md) for sequencing.
+
 ## 1. Decision inputs and default
 
 Every protected decision evaluates a tuple:
