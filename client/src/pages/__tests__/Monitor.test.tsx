@@ -2,14 +2,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import Monitor from "../Monitor";
 import { GlobalInfoContext } from "../../context/globalInfo";
-import {
-  setMonitorClockFontSize,
-  setMonitorShowClock,
-  setMonitorShowNextSlide,
-  setMonitorShowTimer,
-  setMonitorTimerFontSize,
-  setMonitorTimerId,
-} from "../../store/preferencesSlice";
+import { updateMonitorSettingsFromRemote } from "../../store/preferencesSlice";
 import { fromLegacyPresentationShape } from "../../store/presentationSlice";
 
 const mockDispatch = jest.fn();
@@ -174,18 +167,16 @@ describe("Monitor page", () => {
         }),
       });
 
-    await waitFor(() =>
-      expect(mockDispatch.mock.calls).toEqual(
-        expect.arrayContaining([
-          [setMonitorShowClock(false)],
-          [setMonitorShowTimer(true)],
-          [setMonitorShowNextSlide(true)],
-          [setMonitorClockFontSize(90)],
-          [setMonitorTimerFontSize(110)],
-          [setMonitorTimerId("timer-1")],
-        ])
-      )
-    );
+    await waitFor(() => expect(mockDispatch).toHaveBeenCalledWith(
+      updateMonitorSettingsFromRemote({
+        showClock: false,
+        showTimer: true,
+        showNextSlide: true,
+        clockFontSize: 90,
+        timerFontSize: 110,
+        timerId: "timer-1",
+      }),
+    ));
   });
 
   it("keeps support for legacy monitor settings payloads without showNextSlide", async () => {
@@ -220,23 +211,16 @@ describe("Monitor page", () => {
         }),
       });
 
-    await waitFor(() =>
-      expect(mockDispatch.mock.calls).toEqual(
-        expect.arrayContaining([
-          [setMonitorShowClock(true)],
-          [setMonitorShowTimer(false)],
-          [setMonitorClockFontSize(80)],
-          [setMonitorTimerFontSize(95)],
-          [setMonitorTimerId(null)],
-        ])
-      )
-    );
-    expect(mockDispatch.mock.calls).not.toEqual(
-      expect.arrayContaining([[setMonitorShowNextSlide(true)]])
-    );
-    expect(mockDispatch.mock.calls).not.toEqual(
-      expect.arrayContaining([[setMonitorShowNextSlide(false)]])
-    );
+    await waitFor(() => expect(mockDispatch).toHaveBeenCalledWith(
+      updateMonitorSettingsFromRemote({
+        showClock: true,
+        showTimer: false,
+        showNextSlide: undefined,
+        clockFontSize: 80,
+        timerFontSize: 95,
+        timerId: null,
+      }),
+    ));
   });
 
   it("does not subscribe to monitor settings until shared data is ready", () => {

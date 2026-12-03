@@ -65,7 +65,45 @@ jobs:
           npm test --prefix client --
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
+          --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
+
+  monitor_settings_emulator:
+    name: Monitor settings RTDB emulator
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java for Firebase emulators
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Run monitor settings tests with the isolated RTDB emulator
+        env:
+          FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
+        working-directory: client
+        run: |
+          npx --yes firebase-tools@14.4.0 emulators:exec \
+            --only database \
+            --project demo-worshipsync \
+            --config firebase.database.emulator.json \
+            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts --json --outputFile=$RUNNER_TEMP/monitor-settings-jest.json"
+          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/monitor-settings-jest.json" 3
 
   server_tests:
     name: Server tests
@@ -101,6 +139,11 @@ jobs:
         run: npm run test:e2e:schedule-quick-member --prefix client
 
       - name: Build client for server browser integration
+        env:
+          # The fixture serves the API and built client from one HTTPS origin.
+          # Pin the API base so developer-specific .env.local files cannot
+          # redirect the browser bootstrap outside the fixture.
+          VITE_API_BASE_PATH: /
         run: npm run build:heroku --prefix client
 
       - name: Generate temporary TLS certificate for browser integration
@@ -159,8 +202,14 @@ jobs:
       - name: Install client dependencies
         run: npm ci --prefix client
 
+      - name: Test build artifact credential scanner
+        run: node --test client/scripts/security/scan-build-artifacts.test.mjs
+
       - name: Build Heroku production bundle
         run: npm run build:heroku --prefix client
+
+      - name: Scan Heroku build artifacts for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist
 
   electron_build:
     name: Electron production build
@@ -198,6 +247,9 @@ jobs:
       - name: Build Electron bundles
         run: npm run build:electron --prefix client
 
+      - name: Scan Electron bundles for embedded credentials
+        run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist-electron
+
   # Keep this status name stable for branch protection; it only aggregates CI.
   checks:
     name: npm run checks
@@ -205,6 +257,7 @@ jobs:
     needs:
       [
         client_tests,
+        monitor_settings_emulator,
         server_tests,
         lint_typecheck,
         heroku_build,
@@ -221,7 +274,7 @@ jobs:
           node-version: "24"
 
       - name: Verify CI workflow contract
-        run: node --test .github/scripts/verify-checks-status.test.cjs
+        run: node --test .github/scripts/verify-checks-status.test.cjs .github/scripts/verify-required-jest-results.test.cjs
 
       - name: Verify every required check succeeded
         env:

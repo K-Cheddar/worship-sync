@@ -40,6 +40,7 @@ export const createChangeFeedState = (tailLimit = DEFAULT_TAIL_REVISION_COUNT) =
   uniqueRevisionCount: 0,
   uniqueRevisionKeys: new Set(),
   latestLeafRevisionsById: new Map(),
+  latestDeletedById: new Map(),
   firstFeedRowById: new Map(),
   lastFeedRowById: new Map(),
   lastRevisionWindow: [],
@@ -74,6 +75,7 @@ export const acceptChangeFeedPage = (state, rows) => {
     if (!state.firstFeedRowById.has(id)) state.firstFeedRowById.set(id, rowIndex);
     state.lastFeedRowById.set(id, rowIndex);
     state.latestLeafRevisionsById.set(id, revisions);
+    state.latestDeletedById.set(id, row.deleted === true);
     for (const rev of revisions) {
       const key = `${id}\u0000${rev}`;
       if (state.uniqueRevisionKeys.has(key)) continue;
@@ -93,7 +95,7 @@ const getUsage = () => [
   "",
   "Options:",
   "  --database <key-or-name>       Required; worship-sync- prefix is added to keys",
-  "  --page-size <1-500>            Changes and all-docs page size (default 100)",
+  "  --page-size <1-500>            Changes feed page size (default 100)",
   "  --bulk-get-size <1-200>        Revisions per read-only _bulk_get request (default 100)",
   "  --concurrency <1-4>            Concurrent _bulk_get requests (default 2)",
   "  --tail-revisions <1-1000>      Unique feed-derived revision tail (default 350)",
@@ -170,7 +172,7 @@ const createReadOnlyClient = ({ host, user, password, database, fetchImpl = fetc
   const base = new URL(`${encodeURIComponent(database)}/`, host);
   const authorization = `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`;
 
-  return async (endpoint, { method = "GET", query, body } = {}) => {
+  return async (endpoint, { method = "GET", query, body, signal } = {}) => {
     if (!isReadOnlyRequestAllowed(method, endpoint)) {
       throw new Error("Refusing a request outside the read-only CouchDB endpoint allowlist.");
     }
@@ -183,6 +185,9 @@ const createReadOnlyClient = ({ host, user, password, database, fetchImpl = fetc
       }
     }
     const controller = new AbortController();
+    const abortRequest = () => controller.abort(signal?.reason);
+    if (signal?.aborted) controller.abort(signal.reason);
+    else signal?.addEventListener("abort", abortRequest, { once: true });
     const timeout = setTimeout(() => controller.abort(), MAX_REQUEST_TIMEOUT_MS);
     try {
       const response = await fetchImpl(url, {
@@ -209,20 +214,34 @@ const createReadOnlyClient = ({ host, user, password, database, fetchImpl = fetc
       throw new Error(`CouchDB request failed at ${endpoint}; check network access and local credentials.`);
     } finally {
       clearTimeout(timeout);
+      signal?.removeEventListener("abort", abortRequest);
     }
   };
 };
 
-const mapLimit = async (items, concurrency, worker) => {
+export const mapLimit = async (items, concurrency, worker) => {
   let next = 0;
+  let failed = false;
+  let firstFailure;
+  const controller = new AbortController();
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (true) {
+    while (!failed) {
       const index = next++;
       if (index >= items.length) return;
-      await worker(items[index], index);
+      try {
+        await worker(items[index], index, controller.signal);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstFailure = error;
+          controller.abort(error);
+        }
+        return;
+      }
     }
   });
-  await Promise.all(workers);
+  await Promise.allSettled(workers);
+  if (failed) throw firstFailure;
 };
 
 const chunksOf = (items, chunkSize) => {
@@ -385,7 +404,6 @@ export const createInspectorReport = ({
   database,
   databaseInfo,
   changes,
-  activeRevisionsById,
   summaries,
   requestedTailCount,
   topCount,
@@ -440,8 +458,8 @@ export const createInspectorReport = ({
       lastSequence: changes.lastSequence,
       feedRows: changes.feedRowCount,
       uniqueDocumentIds: changes.latestLeafRevisionsById.size,
-      activeDocumentIds: activeRevisionsById.size,
-      deletedDocumentIds: Math.max(0, changes.latestLeafRevisionsById.size - activeRevisionsById.size),
+      activeDocumentIds: [...changes.latestDeletedById.values()].filter((deleted) => !deleted).length,
+      deletedDocumentIds: [...changes.latestDeletedById.values()].filter(Boolean).length,
       currentLeafRevisions: leafRevisions,
       uniqueRevisionIdentitiesSeenInSequenceOrder: changes.uniqueRevisionCount,
       revisionsMissingFromBulkGet: missingBodies,
@@ -488,26 +506,6 @@ const inspectDatabase = async (args, environment) => {
   const startedAt = Date.now();
   const databaseInfo = await request("");
 
-  const activeRevisionsById = new Map();
-  let lastActiveId = null;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
-    const query = { include_docs: false, limit: args.pageSize };
-    if (lastActiveId !== null) {
-      query.startkey = JSON.stringify(lastActiveId);
-      query.skip = 1;
-    }
-    const response = await request("_all_docs", { query });
-    const rows = response.rows ?? [];
-    for (const row of rows) {
-      if (row.id && !EXCLUDED_DOCUMENT_IDS.has(row.id)) activeRevisionsById.set(row.id, row.value?.rev ?? null);
-    }
-    if (rows.length < args.pageSize) break;
-    const nextId = rows.at(-1)?.id;
-    if (!nextId || nextId === lastActiveId) throw new Error("The `_all_docs` paging cursor did not advance.");
-    lastActiveId = nextId;
-    if (page === MAX_PAGES - 1) throw new Error("The `_all_docs` page safety limit was reached.");
-  }
-
   const changes = createChangeFeedState(args.tailRevisions);
   let since = 0;
   for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -531,7 +529,7 @@ const inspectDatabase = async (args, environment) => {
   const revisionRequests = buildRequestChunks(changes.latestLeafRevisionsById, args.bulkGetSize);
   const summaries = new Map();
   for (const [id, leaves] of changes.latestLeafRevisionsById) {
-    const accumulator = createDocumentAccumulator(id, leaves, activeRevisionsById.has(id));
+    const accumulator = createDocumentAccumulator(id, leaves, changes.latestDeletedById.get(id) !== true);
     accumulator.firstSeenFeedRow = changes.firstFeedRowById.get(id) ?? null;
     accumulator.lastSeenFeedRow = changes.lastFeedRowById.get(id) ?? null;
     summaries.set(id, accumulator);
@@ -539,11 +537,12 @@ const inspectDatabase = async (args, environment) => {
 
   let missingBodies = 0;
   let completedBulkGetRequests = 0;
-  await mapLimit(revisionRequests, args.concurrency, async (docs) => {
+  await mapLimit(revisionRequests, args.concurrency, async (docs, _index, signal) => {
     const response = await request("_bulk_get", {
       method: "POST",
       query: { revs: true },
       body: { docs },
+      signal,
     });
     completedBulkGetRequests += 1;
     for (const group of response.results ?? []) {
@@ -566,7 +565,6 @@ const inspectDatabase = async (args, environment) => {
     database: args.database,
     databaseInfo,
     changes,
-    activeRevisionsById,
     summaries,
     requestedTailCount: args.tailRevisions,
     topCount: args.top,

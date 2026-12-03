@@ -1,8 +1,8 @@
 import type PouchDB from "pouchdb-browser";
 import type { AppDispatch, RootState } from "./store";
-import type { DBItem, ItemState, ServiceItem } from "../types";
+import type { DBItem, ServiceItem } from "../types";
 import { selectItemDocuments } from "./itemLibrarySelectors";
-import { bufferSongV2RevisionConflict, setActiveItem, setActiveItemOccurrence, setItemIsLoading, setSelectedSlide } from "./itemSlice";
+import { setActiveItem, setActiveItemOccurrence, setItemIsLoading, setSelectedSlide } from "./itemSlice";
 import { requestSelectedSlideNavigation } from "./slideNavigationSlice";
 import { setActiveItemInList } from "./itemListSlice";
 import { prepareItemForEditor } from "../utils/outlineSlideSections";
@@ -17,11 +17,6 @@ import {
   loadItemWithSongHydration,
   loadSongV2Snapshot,
 } from "../utils/songPersistence";
-import {
-  loadReconciledSongV2Snapshot,
-  SongV2ReplicationConflictError,
-} from "../utils/songV2ReplicationConflicts";
-import { SongV2MutationNotAuthorizedError } from "../utils/songV2Writer";
 import { globalFireDbInfo } from "../context/globalInfo";
 import { getContentDatabaseSessionToken } from "../utils/contentReplicationActivity";
 
@@ -58,64 +53,25 @@ export const selectControllerItem = (
       ...(selectedSlide == null ? {} : { selectedSlide }),
     }));
   };
-  const activateLoadedSong = (doc: DBItem, conflicts: NonNullable<ItemState["pendingSongV2Conflicts"]> = []) => {
-    // V2 snapshots are structurally hydrated for conflict inspection. Restore
-    // client-derived monitor sizing before the editor/display model is cached.
+  const activateLoadedSong = (doc: DBItem) => {
     const normalizedDoc = normalizeItemSlides(doc);
     const occurrence = { ...normalizedDoc, listId: target.listId };
     dispatch(applyItemDocumentChange({ id: normalizedDoc._id, doc: normalizedDoc }));
     activate(occurrence);
-    if (conflicts.length) {
-      dispatch(bufferSongV2RevisionConflict({ item: occurrence, conflicts }));
-    }
   };
   const loadAndActivateSong = async () => {
     if (!db) return false;
     let loaded: DBItem | undefined;
-    let conflicts: NonNullable<ItemState["pendingSongV2Conflicts"]> = [];
     try {
-      const snapshot = await loadSongV2Snapshot(db, target._id, true);
+      const snapshot = await loadSongV2Snapshot(db, target._id);
       loaded = snapshot.hydrated;
-      conflicts = snapshot.conflicts ?? [];
-      if (conflicts.length && globalFireDbInfo.canWriteSongContent) {
-        // A later selection suppresses activation, not an already durable merge.
-        let hasCommittedWrite = false;
-        const mutationGuard = Object.assign(
-          () => globalFireDbInfo.canWriteSongContent === true &&
-            isOriginalOwnerCurrent() &&
-            (hasCommittedWrite || isCurrent()),
-          { onWriteCommitted: () => { hasCommittedWrite = true; } },
-        );
-        try {
-          const reconciled = await loadReconciledSongV2Snapshot(
-            db,
-            target._id,
-            snapshot,
-            mutationGuard,
-          );
-          loaded = reconciled.hydrated;
-          conflicts = reconciled.conflicts ?? [];
-        } catch (error) {
-          if (error instanceof SongV2ReplicationConflictError) {
-            loaded = error.snapshot.hydrated;
-            conflicts = error.snapshot.conflicts ?? [];
-          } else if (error instanceof SongV2MutationNotAuthorizedError) {
-            const latest = await loadSongV2Snapshot(db, target._id, true);
-            loaded = latest.hydrated;
-            conflicts = latest.conflicts ?? [];
-          } else throw error;
-        }
-      }
     } catch (error) {
-      if (error instanceof SongV2ReplicationConflictError) {
-        loaded = error.snapshot.hydrated;
-        conflicts = error.snapshot.conflicts ?? [];
-      } else if ((error as { status?: number })?.status === 404) {
+      if ((error as { status?: number })?.status === 404) {
         loaded = await loadItemWithSongHydration(db, target._id);
       } else throw error;
     }
     if (!isCurrent() || !loaded) return false;
-    activateLoadedSong(loaded, conflicts);
+    activateLoadedSong(loaded);
     return true;
   };
   dispatch(setActiveItemInList(target.listId));

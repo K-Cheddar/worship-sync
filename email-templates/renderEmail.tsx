@@ -22,10 +22,14 @@ async function renderEmailHtmlAndText(element: ReactElement) {
 
 export async function renderSignInCodeEmail(
   code: string,
-  options?: { loginWithCodeUrl?: string }
+  options?: { loginWithCodeUrl?: string; expiresIn?: string }
 ) {
   return renderEmailHtmlAndText(
-    <SignInCodeEmail code={code} loginWithCodeUrl={options?.loginWithCodeUrl} />
+    <SignInCodeEmail
+      code={code}
+      loginWithCodeUrl={options?.loginWithCodeUrl}
+      expiresIn={options?.expiresIn}
+    />
   );
 }
 

@@ -13,7 +13,10 @@ import ControllerInfoProvider, {
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
-import { hasSuccessfulInitialContentReplication } from "../utils/contentReplicationActivity";
+import {
+  hasSuccessfulInitialContentReplication,
+  hasSuccessfulLiveContentReplication,
+} from "../utils/contentReplicationActivity";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
 
@@ -563,6 +566,9 @@ describe("controller replication 413 batch policy", () => {
     expect(liveSyncHandles[1].cancel).not.toHaveBeenCalled();
     act(() => liveSyncHandles[1].emit("active"));
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
+    act(() => liveSyncHandles[1].emit("paused"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(true));
   });
 
   it("excludes the legacy media aggregate from startup and reconnect pulls", async () => {
@@ -612,6 +618,7 @@ describe("controller replication 413 batch policy", () => {
 
     await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
     expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(false);
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
     expect(screen.getByTestId("has-db")).toHaveTextContent("yes");
     act(() => initialPullHandles.at(-1)!.emit("change", { pending: 12, docs: [{ _id: "song" }] }));
     expect(screen.getByTestId("progress")).toHaveTextContent("0");
@@ -624,7 +631,11 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => {
       expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
     });
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
     expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes");
+    await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
+    act(() => liveSyncHandles.at(-1)!.emit("paused"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true));
     const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
     await expect(localDb.get("_local/worship-sync-initial-content-replication-v1")).resolves.toEqual(
       expect.objectContaining({
@@ -633,6 +644,41 @@ describe("controller replication 413 batch policy", () => {
         complete: true,
       }),
     );
+  });
+
+  it("does not treat a saved offline checkpoint as a successful live pull", async () => {
+    completeInitialPullAutomatically = false;
+    verifiedCheckpointDatabaseNames.add("worship-sync-startup-test-church");
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          database: "startup-test-church",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
+    const databaseName = "worship-sync-startup-test-church";
+    expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
+
+    act(() => initialPullHandles.at(-1)!.emit("complete"));
+    await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
+    expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
+    act(() => liveSyncHandles.at(-1)!.emit("paused"));
+    await waitFor(() => expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(true));
   });
 
   it("bounds expensive content initial-pull writes and marks diagnostics complete only after a checkpoint", async () => {
@@ -691,6 +737,82 @@ describe("controller replication 413 batch policy", () => {
       .toBe("complete");
     expect(getReplicationDiagnosticsSnapshot(true).boundedWriteStatistics.transactions)
       .toBeGreaterThanOrEqual(2);
+    view.unmount();
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
+  });
+
+  it("keeps a replacement pull's checkpoint token isolated from a retired pull", async () => {
+    completeInitialPullAutomatically = false;
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(true);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    const renderForChurch = (church: string) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId: church,
+          database: church,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(renderForChurch("checkpoint-a"));
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    const pullA = initialPullHandles[0];
+    const dbA = mockPouchInstances.find((instance) => instance.name === "worship-sync-checkpoint-a")!;
+    let resumeFirstWrite!: (rows: unknown[]) => void;
+    dbA.originalBulkDocs.mockImplementationOnce(() => new Promise((resolve) => {
+      resumeFirstWrite = resolve;
+    }));
+    const docs = Array.from({ length: 8 }, (_, index) => ({
+      _id: "shared-document-id",
+      _rev: `1000-a-${index}`,
+      _revisions: { start: 1000, ids: Array.from({ length: 1000 }, (_, depth) => `a-${depth}-${index}`) },
+    }));
+    act(() => pullA.emit("checkpoint", { start_next_batch: "sequence-a" }));
+    let pendingWriteA!: Promise<unknown[]>;
+    act(() => { pendingWriteA = dbA.bulkDocs({ docs, new_edits: false }); });
+    await waitFor(() => expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(1));
+
+    view.rerender(renderForChurch("checkpoint-b"));
+    await waitFor(() => expect(initialPullHandles).toHaveLength(2));
+    const pullB = initialPullHandles[1];
+    const dbB = mockPouchInstances.find((instance) => instance.name === "worship-sync-checkpoint-b")!;
+    act(() => pullB.emit("checkpoint", { start_next_batch: "sequence-b" }));
+    await act(async () => {
+      await dbB.bulkDocs({
+        docs: docs.map((doc) => ({ ...doc, _rev: doc._rev.replace("a-", "b-") })),
+        new_edits: false,
+      });
+    });
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("writes-complete");
+
+    await act(async () => {
+      resumeFirstWrite([]);
+      await pendingWriteA;
+    });
+    expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(2);
+    act(() => {
+      pullA.emit("checkpoint", { checkpoint: "sequence-a" });
+      pullA.emit("complete", { ok: true });
+    });
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("writes-complete");
+
+    act(() => pullB.emit("checkpoint", { checkpoint: "sequence-b" }));
+    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
+      .toBe("complete");
     view.unmount();
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
     jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);

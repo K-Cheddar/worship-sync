@@ -183,11 +183,16 @@ export type RevisionWriteTransaction = {
   documentCount: number;
   durationMs: number;
   bounded: boolean;
+  outcome: "committed" | "failed";
 };
 
 export type RevisionWriteMetrics = {
   processingDurationMs: number;
   writeTransactionCount: number;
+  committedWriteTransactionCount: number;
+  failedWriteTransactionCount: number;
+  unattemptedWriteTransactionCount: number;
+  failedDocumentCount: number;
   boundedWriteTransactionCount: number;
   boundedRevisionWriteCount: number;
   maxWriteTransactionSize: number;
@@ -240,7 +245,9 @@ export const installBoundedRevisionWrites = (
     const incomingDocuments = Array.isArray(payload)
       ? payload
       : Array.isArray(bulkRequest?.docs) ? bulkRequest.docs : null;
-    const newEditsFalse = bulkRequest?.new_edits === false || bulkOptions?.new_edits === false;
+    const newEditsFalse = bulkOptions?.new_edits === undefined
+      ? bulkRequest?.new_edits === false
+      : bulkOptions.new_edits === false;
     if (!newEditsFalse || !incomingDocuments) {
       return originalBulkDocs.apply(database, args);
     }
@@ -249,9 +256,20 @@ export const installBoundedRevisionWrites = (
     const startedAt = performance.now();
     const plan = planRevisionWrites(documents);
     const deniedRows: unknown[] = [];
+    const failedDocumentIds = new Set<string>();
+    const plannedWriteTransactionCount = plan.boundedDocuments.length === 0
+      ? documents.length > 0 ? 1 : 0
+      : (plan.ordinaryDocuments.length > 0 ? 1 : 0) + plan.boundedDocuments.reduce(
+        (total, group) => total + Math.ceil(group.documents.length / writeLimit),
+        0,
+      );
     const metrics: RevisionWriteMetrics = {
       processingDurationMs: 0,
       writeTransactionCount: 0,
+      committedWriteTransactionCount: 0,
+      failedWriteTransactionCount: 0,
+      unattemptedWriteTransactionCount: plannedWriteTransactionCount,
+      failedDocumentCount: 0,
       boundedWriteTransactionCount: 0,
       boundedRevisionWriteCount: 0,
       maxWriteTransactionSize: 0,
@@ -262,18 +280,40 @@ export const installBoundedRevisionWrites = (
       transactionStartedAt: number,
       writeDocuments: IncomingRevisionDocument[],
       bounded: boolean,
+      outcome: "committed" | "failed",
+      errorRows: unknown[] = [],
     ) => {
       const durationMs = Math.max(0, performance.now() - transactionStartedAt);
       metrics.writeTransactionCount += 1;
+      metrics.committedWriteTransactionCount += outcome === "committed" ? 1 : 0;
+      metrics.failedWriteTransactionCount += outcome === "failed" ? 1 : 0;
       metrics.boundedWriteTransactionCount += bounded ? 1 : 0;
       metrics.boundedRevisionWriteCount += bounded ? writeDocuments.length : 0;
       metrics.maxWriteTransactionSize = Math.max(metrics.maxWriteTransactionSize, writeDocuments.length);
       metrics.totalWriteDurationMs += durationMs;
       metrics.maxWriteDurationMs = Math.max(metrics.maxWriteDurationMs, durationMs);
+      if (outcome === "failed") {
+        const failedIds = errorRows.flatMap((row) => {
+          if (!row || typeof row !== "object") return [];
+          const id = (row as { id?: unknown }).id;
+          return typeof id === "string" ? [id] : [];
+        });
+        for (const id of failedIds.length > 0
+          ? failedIds
+          : writeDocuments.flatMap((document) => typeof document._id === "string" ? [document._id] : [])) {
+          failedDocumentIds.add(id);
+        }
+      }
+      metrics.failedDocumentCount = failedDocumentIds.size;
+      metrics.unattemptedWriteTransactionCount = Math.max(
+        0,
+        plannedWriteTransactionCount - metrics.committedWriteTransactionCount - metrics.failedWriteTransactionCount,
+      );
       notify(() => options.onTransaction?.(token, {
         documentCount: writeDocuments.length,
         durationMs,
         bounded,
+        outcome,
       }));
     };
     let token: unknown;
@@ -295,16 +335,22 @@ export const installBoundedRevisionWrites = (
       try {
         rows = await originalBulkDocs.apply(database, [request, ...args.slice(1)]);
       } catch (error) {
-        recordTransaction(transactionStartedAt, writeDocuments, bounded);
+        recordTransaction(transactionStartedAt, writeDocuments, bounded, "failed");
         throw error;
       }
-      recordTransaction(transactionStartedAt, writeDocuments, bounded);
 
-      const errors = rows.filter((row) => Boolean(
+      const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
         row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
       ));
+      recordTransaction(
+        transactionStartedAt,
+        writeDocuments,
+        bounded,
+        errors.length > 0 ? "failed" : "committed",
+        errors,
+      );
       const retryableFailure = errors.find((row) => !isPermissionDeniedRow(row));
-      if (retryableFailure) throw new Error("A revision write transaction was rejected.");
+      if (retryableFailure) throw retryableFailure;
       deniedRows.push(...errors);
       if (isCancelled()) throw cancelledError();
     };
@@ -317,10 +363,19 @@ export const installBoundedRevisionWrites = (
         try {
           rows = await originalBulkDocs.apply(database, args);
         } catch (error) {
-          recordTransaction(transactionStartedAt, documents, false);
+          recordTransaction(transactionStartedAt, documents, false, "failed");
           throw error;
         }
-        recordTransaction(transactionStartedAt, documents, false);
+        const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
+          row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
+        ));
+        recordTransaction(
+          transactionStartedAt,
+          documents,
+          false,
+          errors.length > 0 ? "failed" : "committed",
+          errors,
+        );
         metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
         if (isCancelled()) throw cancelledError();
         notify(() => options.onBatchFinish?.(token, plan.summary, metrics, "complete"));

@@ -18,6 +18,7 @@ type CreditsState = {
   scheduleName: string;
   selectedCreditId: string;
   isInitialized: boolean;
+  isStarterList: boolean;
 };
 
 type CreditsSliceState = { credits: CreditsState };
@@ -95,6 +96,22 @@ describe("creditsSlice", () => {
       expect(store.getState().credits.list[0].heading).toBe("H1");
     });
 
+    it("inserts a saved credit at its committed position without stealing a newer selection", () => {
+      const store = createStore();
+      store.dispatch(creditsSlice.actions.updateCreditsList([
+        createCreditsInfo({ id: "one", heading: "One" }),
+        createCreditsInfo({ id: "two", heading: "Two" }),
+      ]));
+      store.dispatch(creditsSlice.actions.selectCredit("two"));
+      store.dispatch(creditsSlice.actions.addSavedCreditAtOrder({
+        credit: createCreditsInfo({ id: "new", heading: "New" }),
+        creditIds: ["new", "one", "two"],
+        select: false,
+      }));
+      expect(store.getState().credits.list.map(item => item.id)).toEqual(["new", "one", "two"]);
+      expect(store.getState().credits.selectedCreditId).toBe("two");
+    });
+
     it("syncVisibleCreditsMirrorAndHistory copies non-hidden from list", () => {
       const store = createStore({
         credits: {
@@ -121,6 +138,7 @@ describe("creditsSlice", () => {
           scheduleName: "",
           selectedCreditId: "",
           isInitialized: true,
+          isStarterList: false,
         },
       });
       store.dispatch(creditsSlice.actions.syncVisibleCreditsMirrorAndHistory());
@@ -155,6 +173,7 @@ describe("creditsSlice", () => {
           scheduleName: "",
           selectedCreditId: "",
           isInitialized: true,
+          isStarterList: false,
         },
       });
       store.dispatch(creditsSlice.actions.syncVisibleCreditsMirrorAndHistory());

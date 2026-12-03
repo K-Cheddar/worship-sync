@@ -51,7 +51,7 @@ type OverlayEditorProps = {
   setIsStyleDrawerOpen: (val: boolean) => void;
   setIsTemplateDrawerOpen: (val: boolean) => void;
   isMobile: boolean;
-  handleOverlayUpdate: (overlay: OverlayInfo) => void;
+  handleOverlayUpdate: (overlay: OverlayInfo, changedFields?: Partial<OverlayInfo>) => void;
   handleFormattingChange: (formatting: any) => void;
   readOnly?: boolean;
   draftOwner?: { isCurrent: () => boolean };
@@ -86,11 +86,11 @@ const OverlayEditor = ({
   const remoteUpdateToastIdRef = useRef<string | null>(null);
 
   const handleDraftPendingChange = useCallback(
-    (overlayId: string, isPending: boolean, draftId: string) => {
+    (overlayId: string, isPending: boolean, draftId: string, fields?: string[]) => {
       if (isPending && draftOwner && !draftOwner.isCurrent()) return;
       dispatch(
         isPending
-          ? markOverlayDraftPending({ overlayId, draftId })
+          ? markOverlayDraftPending({ overlayId, draftId, fields })
           : clearOverlayDraftPending({ overlayId, draftId }),
       );
     },

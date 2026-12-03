@@ -56,6 +56,7 @@ const {
   setBibleFontMode,
   setScrollbarWidth,
   initiateMonitorSettings,
+  updateMonitorSettingsFromRemote,
   setMonitorShowClock,
   setMonitorShowTimer,
   setMonitorClockFontSize,
@@ -699,6 +700,25 @@ describe("preferencesSlice", () => {
         false,
       );
       expect(store.getState().preferences.monitorSettings.timerId).toBe("t2");
+    });
+
+    it("preserves timer selection when a remote update omits timerId", () => {
+      const store = createStore();
+      store.dispatch(setMonitorTimerId("timer-kept"));
+
+      store.dispatch(updateMonitorSettingsFromRemote({ timerFontSize: 90 }));
+      store.dispatch(updateMonitorSettingsFromRemote({ timerId: undefined }));
+
+      expect(store.getState().preferences.monitorSettings.timerId).toBe("timer-kept");
+    });
+
+    it("clears timer selection when a remote update explicitly sends null", () => {
+      const store = createStore();
+      store.dispatch(setMonitorTimerId("timer-to-clear"));
+
+      store.dispatch(updateMonitorSettingsFromRemote({ timerId: null }));
+
+      expect(store.getState().preferences.monitorSettings.timerId).toBeNull();
     });
 
     it("applies a scoped remote map only to its active controller", () => {

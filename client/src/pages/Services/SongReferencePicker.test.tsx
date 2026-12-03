@@ -102,7 +102,7 @@ describe("SongReferencePicker", () => {
     fireEvent.change(input, { target: { value: "how sweet the sound" } });
     expect(screen.getByRole("status")).toBeInTheDocument();
     await screen.findByRole("button", { name: "Amazing Grace" });
-    expect(screen.getAllByRole("button").slice(0, 2).map((button) => button.textContent)).toEqual(["Amazing Grace", "Sound of Praise"]);
+    expect(screen.getAllByRole("button", { name: /^(Amazing Grace|Sound of Praise)$/ }).map((button) => button.textContent)).toEqual(["Amazing Grace", "Sound of Praise"]);
     fireEvent.change(input, { target: { value: "holy spirt" } });
     await screen.findByRole("button", { name: "Holy Spirit" });
     expect(screen.queryByRole("button", { name: "Amazing Grace" })).not.toBeInTheDocument();
@@ -127,6 +127,11 @@ describe("SongReferencePicker", () => {
     fireEvent.change(input, { target: { value: "" } });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Quiet Hymn" })).not.toBeInTheDocument());
     fireEvent.change(input, { target: { value: "grace" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(input).toHaveValue("");
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    expect(screen.queryByRole("button", { name: "Quiet Hymn" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Amazing Grace" })).not.toBeInTheDocument();
     unmount();
   });
 

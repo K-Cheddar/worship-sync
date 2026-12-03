@@ -396,9 +396,15 @@ describe("ViewSongSectionsDrawer", () => {
 
   it.each(["attach", "remove"])("preserves a concurrent rename and lyrics during an audio-only %s", async (operation) => {
     const remote = { ...song, _rev: "2-remote", name: "Remote renamed song", arrangements: [] };
+    const replacementAudio = {
+      ...song.songAudio!,
+      id: "reference-replacement",
+      key: "churches/church-1/songs/song-1/reference-replacement.mp3",
+      fileName: "replacement-reference.mp3",
+    };
     const put = jest.fn().mockResolvedValue({ rev: "3-audio" });
     const db = createMockPouchDB({ get: getLegacySong(remote), put });
-    mockUploadSongAudio.mockResolvedValue(song.songAudio!);
+    mockUploadSongAudio.mockResolvedValue(replacementAudio);
     renderDrawer({ db });
     fireEvent.click(screen.getByRole("button", { name: "Edit details" }));
     if (operation === "remove") {
@@ -408,20 +414,34 @@ describe("ViewSongSectionsDrawer", () => {
       fireEvent.change(screen.getByLabelText("Choose MP3"), { target: { files: [new File(["mp3"], "reference.mp3", { type: "audio/mpeg" })] } });
     }
     await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
-    expect(put).toHaveBeenCalledWith(expect.objectContaining({ name: "Remote renamed song", arrangements: [], _rev: "2-remote" }));
+    expect(put).toHaveBeenCalledWith(expect.objectContaining({
+      name: "Remote renamed song",
+      arrangements: [],
+      _rev: "2-remote",
+      ...(operation === "attach" ? { songAudio: replacementAudio } : {}),
+    }));
+    expect(put.mock.calls[0][0].songAudio).toBe(
+      operation === "attach" ? replacementAudio : undefined,
+    );
   });
 
   it("finishes an audio write on the original database while the shared cache stays current after the drawer unmounts", async () => {
     let resolveUpload!: (value: NonNullable<DBItem["songAudio"]>) => void;
+    const replacementAudio = {
+      ...song.songAudio!,
+      id: "reference-replacement",
+      key: "churches/church-1/songs/song-1/reference-replacement.mp3",
+      fileName: "replacement-reference.mp3",
+    };
     mockUploadSongAudio.mockReturnValue(new Promise((resolve) => { resolveUpload = resolve; }));
     const db = createMockPouchDB({ get: getLegacySong({ ...song, _rev: "1-old" }), put: jest.fn().mockResolvedValue({ rev: "2-audio" }) });
     const { unmount, store } = renderDrawer({ db });
     fireEvent.click(screen.getByRole("button", { name: "Edit details" }));
     fireEvent.change(screen.getByLabelText("Choose MP3"), { target: { files: [new File(["mp3"], "reference.mp3", { type: "audio/mpeg" })] } });
     unmount();
-    await act(async () => { resolveUpload(song.songAudio!); });
+    await act(async () => { resolveUpload(replacementAudio); });
     expect(db.put).toHaveBeenCalledWith(expect.objectContaining({ _id: "song-1" }));
-    expect(store.getState().allDocs.allSongDocs[0]).toMatchObject({ _id: "song-1", _rev: "2-audio", songAudio: song.songAudio });
+    expect(store.getState().allDocs.allSongDocs[0]).toMatchObject({ _id: "song-1", _rev: "2-audio", songAudio: replacementAudio });
   });
 
   it("clears MP3 metadata only after storage deletion succeeds", async () => {

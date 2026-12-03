@@ -1,10 +1,11 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { Provider } from "react-redux";
-import { configureStore } from "@reduxjs/toolkit";
+import { configureStore, type UnknownAction } from "@reduxjs/toolkit";
 import Credits from "../Credits";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { onValue, ref } from "firebase/database";
 import { createMockGlobalInfo, mockFirebaseDb } from "../../test/mocks";
+import creditsReducer, { initiateLiveCredits } from "../../store/creditsSlice";
 
 // controllerInfo/env use import.meta – replaced by jest.config.cjs moduleNameMapper (__mocks__)
 // IntersectionObserver – setupTests.ts
@@ -159,5 +160,30 @@ describe("Credits Component", () => {
     // Verify the credits content
     expect(screen.getByText("Test Heading")).toBeInTheDocument();
     expect(screen.getByText("Test Text")).toBeInTheDocument();
+  });
+
+  it("clears the visible live roll when Firebase publishes null", () => {
+    const reducer = (
+      state: { present: { credits: ReturnType<typeof creditsReducer> } } | undefined,
+      action: UnknownAction,
+    ) => ({
+      present: {
+        credits: creditsReducer(state?.present.credits, action),
+      },
+    });
+    const store = configureStore({ reducer: { undoable: reducer } });
+    store.dispatch(initiateLiveCredits(mockLiveCredits));
+    let publishedListListener: ((snapshot: { val: () => unknown }) => void) | undefined;
+    (onValue as jest.Mock).mockImplementationOnce((_ref, callback) => {
+      publishedListListener = callback;
+    });
+
+    renderComponent(store);
+    expect(screen.getByText("Test Text")).toBeInTheDocument();
+
+    act(() => publishedListListener?.({ val: () => null }));
+
+    expect(store.getState().undoable.present.credits.liveCredits).toEqual([]);
+    expect(screen.queryByText("Test Text")).not.toBeInTheDocument();
   });
 });

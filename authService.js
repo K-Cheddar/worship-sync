@@ -46,7 +46,10 @@ import {
   withSmsConsentMutationLock,
   verifySmsConsentCode,
 } from "./server/smsConsent.js";
-import { ensureWorshipSyncContentDatabase } from "./server/couchContentDatabase.js";
+import {
+  ensureWorshipSyncContentDatabase,
+  provisionInitialOutlineDocuments,
+} from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
 import { isRecoverableInvalidHumanSessionError } from "./server/authSessionRecovery.js";
 import { getInviteMembershipConflict } from "./server/inviteMembershipGuards.js";
@@ -114,6 +117,14 @@ import {
   validateTwilioWebhookSignature,
 } from "./server/smsProvider.js";
 
+let churchContentDatabaseProvisionersForServerTests = null;
+const ensureChurchContentDatabase = (...args) =>
+  (churchContentDatabaseProvisionersForServerTests?.ensureDatabase ||
+    ensureWorshipSyncContentDatabase)(...args);
+const provisionChurchInitialOutline = (...args) =>
+  (churchContentDatabaseProvisionersForServerTests?.provisionInitialOutline ||
+    provisionInitialOutlineDocuments)(...args);
+
 const SESSION_KIND_HUMAN = "human";
 const SESSION_KIND_WORKSTATION = "workstation";
 const SESSION_KIND_DISPLAY = "display";
@@ -126,6 +137,16 @@ const APP_BASE_URL =
 const EMAIL_CODE_TTL_MS = Number(
   process.env.AUTH_EMAIL_CODE_TTL_MS || 10 * 60 * 1000,
 );
+const formatEmailCodeExpiry = (ttlMs) => {
+  const totalSeconds = Math.max(0, Math.ceil(ttlMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const minuteText = `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  const secondText = `${seconds} second${seconds === 1 ? "" : "s"}`;
+  if (minutes && seconds) return `${minuteText} and ${secondText}`;
+  if (minutes) return minuteText;
+  return secondText;
+};
 const EMAIL_CODE_MAX_ATTEMPTS = Number(
   process.env.AUTH_EMAIL_CODE_MAX_ATTEMPTS || 5,
 );
@@ -210,6 +231,7 @@ export const COLLECTIONS = {
   smsConsents: "smsConsents",
   churchMessagingConfigs: "churchMessagingConfigs",
   smsDeliveryAttempts: "smsDeliveryAttempts",
+  churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
 };
@@ -217,6 +239,19 @@ export const COLLECTIONS = {
 const normalizeEmail = (email = "") => email.trim().toLowerCase();
 export const nowIso = () => new Date().toISOString();
 const createId = (prefix) => `${prefix}_${crypto.randomUUID()}`;
+const CHURCH_PROVISIONING_ATTEMPT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const churchIdForProvisioningAttempt = (uid, email, attemptId) => {
+  const hasAttemptId = attemptId !== undefined && attemptId !== null && attemptId !== "";
+  if (hasAttemptId &&
+      (typeof attemptId !== "string" || !CHURCH_PROVISIONING_ATTEMPT_ID_PATTERN.test(attemptId))) {
+    throw httpError(400, "Church provisioning attempt id is invalid.");
+  }
+  // Older clients omit an attempt ID. A verified UID plus email keeps their
+  // retry identity stable without allowing a recreated account to adopt it.
+  const attemptKey = hasAttemptId ? attemptId.toLowerCase() : `legacy:${uid}`;
+  return `church_${hashValue(`${uid}\u0000${normalizeEmail(email)}\u0000${attemptKey}`).slice(0, 36)}`;
+};
 const createNumericCode = () => crypto.randomInt(100000, 1000000).toString();
 const hashValue = (value) =>
   crypto.createHash("sha256").update(String(value)).digest("hex");
@@ -628,6 +663,7 @@ const memoryState = {
   smsConsents: new Map(),
   churchMessagingConfigs: new Map(),
   smsDeliveryAttempts: new Map(),
+  churchCreationAttempts: new Map(),
   emailCodeChallenges: new Map(),
   humanApiCredentials: new Map(),
 };
@@ -734,12 +770,27 @@ const collectionMap = {
   [COLLECTIONS.smsConsents]: memoryState.smsConsents,
   [COLLECTIONS.churchMessagingConfigs]: memoryState.churchMessagingConfigs,
   [COLLECTIONS.smsDeliveryAttempts]: memoryState.smsDeliveryAttempts,
+  [COLLECTIONS.churchCreationAttempts]: memoryState.churchCreationAttempts,
   [COLLECTIONS.emailCodeChallenges]: memoryState.emailCodeChallenges,
   [COLLECTIONS.humanApiCredentials]: memoryState.humanApiCredentials,
 };
 
 const rateLimits = new Map();
 const inviteMutationQueues = new Map();
+const churchCreationQueues = new Map();
+const withChurchCreationQueue = async (key, work) => {
+  const previous = churchCreationQueues.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  churchCreationQueues.set(key, current);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (churchCreationQueues.get(key) === current) churchCreationQueues.delete(key);
+  }
+};
 const RATE_LIMIT_SWEEP_INTERVAL = 200;
 let rateLimitEnforcementCount = 0;
 
@@ -1183,7 +1234,12 @@ const getBearerToken = (req) => {
   return header.slice(7).trim();
 };
 
+let firebaseAuthForServerTests = null;
+
 const requireFirebaseAdmin = () => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && firebaseAuthForServerTests) {
+    return firebaseAuthForServerTests;
+  }
   if (!firebaseRuntime?.auth) {
     throw httpError(503, "Firebase Auth is not configured on this server.");
   }
@@ -3653,6 +3709,34 @@ export const setVerifyIdTokenForServerTests = (fn) => {
   verifyIdTokenForServerTests = typeof fn === "function" ? fn : null;
 };
 
+export const setFirebaseAuthForServerTests = (auth) => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
+    throw new Error("setFirebaseAuthForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
+  }
+  if (authRuntimeInfo.hasFirebaseAdmin) {
+    throw new Error("setFirebaseAuthForServerTests refuses to run with Firebase Admin configured");
+  }
+  if (auth !== null && auth !== undefined && typeof auth !== "object") {
+    throw new TypeError("The Firebase Auth test override must be an object or null.");
+  }
+  firebaseAuthForServerTests = auth || null;
+};
+
+export const setChurchContentDatabaseProvisionersForServerTests = (provisioners) => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
+    throw new Error("setChurchContentDatabaseProvisionersForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
+  }
+  if (authRuntimeInfo.hasFirestore) {
+    throw new Error("setChurchContentDatabaseProvisionersForServerTests refuses to run with Firebase configured");
+  }
+  if (provisioners !== null && provisioners !== undefined &&
+      (typeof provisioners.ensureDatabase !== "function" ||
+       typeof provisioners.provisionInitialOutline !== "function")) {
+    throw new TypeError("Both church content database provisioning test functions are required.");
+  }
+  churchContentDatabaseProvisionersForServerTests = provisioners || null;
+};
+
 /**
  * Injects a sendEmail stand-in for in-memory server tests.
  * Pass null to clear. Refuses when Firestore is configured.
@@ -4098,10 +4182,13 @@ const createEmailChallenge = async ({
   const loginWithCodeUrl = `${APP_BASE_URL}/#/login?code=${encodeURIComponent(
     code,
   )}&pendingAuthId=${encodeURIComponent(pendingAuthId)}`;
-  const signInEmail = await renderSignInCodeEmail(code, { loginWithCodeUrl });
+  const signInEmail = await renderSignInCodeEmail(code, {
+    loginWithCodeUrl,
+    expiresIn: formatEmailCodeExpiry(EMAIL_CODE_TTL_MS),
+  });
   await sendEmail({
     to: user.email,
-    subject: "Your WorshipSync sign-in code",
+    subject: "Your WorshipSync verification code",
     textBody: signInEmail.text,
     htmlBody: signInEmail.html,
     fromEmail: resendFromEmail,
@@ -4267,12 +4354,35 @@ const createChurchWithRootAdmin = async ({
   email,
   displayName,
   churchName,
+  churchId,
+  provisioningAttempt,
 }) => {
-  const churchId = createId("church");
+  const db = requireFirestore();
+  const existingChurch = await getChurchById(churchId);
+  if (existingChurch) {
+    throw httpError(409, "A church already exists for this registration attempt.");
+  }
+  const existingMembership = await getMembershipForUser(uid);
+  if (existingMembership) {
+    throw httpError(409, "This account already belongs to a church.");
+  }
+
   // Content libraries replicate from CouchDB `worship-sync-<key>`. Create that
   // DB before the church membership so a new church is never left pointing at
   // a missing remote (controller hangs on "Songs are loading...").
-  await ensureWorshipSyncContentDatabase(churchId);
+  await ensureChurchContentDatabase(churchId);
+  await setDoc(COLLECTIONS.churchCreationAttempts, churchId, {
+    contentDatabaseReady: true,
+    updatedAt: nowIso(),
+  }, { merge: true });
+  const createdAt = nowIso();
+  // Initial outlines are provisioned before the church becomes visible, so
+  // independent idle controllers never race to create registry revisions.
+  await provisionChurchInitialOutline(churchId, { createdAt });
+  await setDoc(COLLECTIONS.churchCreationAttempts, churchId, {
+    initialOutlineReady: true,
+    updatedAt: nowIso(),
+  }, { merge: true });
 
   const church = {
     churchId,
@@ -4283,7 +4393,7 @@ const createChurchWithRootAdmin = async ({
     contentDatabaseKey: churchId,
     firebaseNamespace: churchId,
     cloudinaryUploadPreset: "bpqu4ma5",
-    createdAt: nowIso(),
+    createdAt,
     createdByUid: uid,
   };
   const membershipId = membershipIdFor({ churchId, userId: uid });
@@ -4300,21 +4410,36 @@ const createChurchWithRootAdmin = async ({
     createdByUid: uid,
   };
 
-  const db = requireFirestore();
   if (db) {
     await db.runTransaction(async (transaction) => {
-      const existingMemberships = await transaction.get(
-        db
-          .collection(COLLECTIONS.memberships)
-          .where("userId", "==", uid)
-          .where("status", "==", "active")
-          .limit(1),
-      );
+      const churchRef = db.collection(COLLECTIONS.churches).doc(churchId);
+      const attemptRef = db.collection(COLLECTIONS.churchCreationAttempts).doc(churchId);
+      const [churchSnapshot, attemptSnapshot, existingMemberships] = await Promise.all([
+        transaction.get(churchRef),
+        transaction.get(attemptRef),
+        transaction.get(
+          db
+            .collection(COLLECTIONS.memberships)
+            .where("userId", "==", uid)
+            .where("status", "==", "active")
+            .limit(1),
+        ),
+      ]);
+      if (churchSnapshot.exists) {
+        throw httpError(409, "A church already exists for this registration attempt.");
+      }
+      if (attemptSnapshot.exists) {
+        const existingAttempt = attemptSnapshot.data();
+        if (existingAttempt.uid !== uid || existingAttempt.normalizedEmail !== normalizeEmail(email) ||
+            existingAttempt.attemptIdHash !== provisioningAttempt.attemptIdHash) {
+          throw httpError(409, "This registration attempt belongs to another account.");
+        }
+      }
       if (!existingMemberships.empty) {
         throw httpError(409, "This account already belongs to a church.");
       }
       transaction.set(
-        db.collection(COLLECTIONS.churches).doc(churchId),
+        churchRef,
         church,
       );
       transaction.set(
@@ -4334,11 +4459,21 @@ const createChurchWithRootAdmin = async ({
         },
         { merge: true },
       );
+      transaction.set(attemptRef, {
+        ...(attemptSnapshot.exists ? attemptSnapshot.data() : {}),
+        ...provisioningAttempt,
+        contentDatabaseReady: true,
+        initialOutlineReady: true,
+        status: "committed",
+        updatedAt: nowIso(),
+        committedAt: nowIso(),
+      });
     });
   } else {
-    const existingMembership = await getMembershipForUser(uid);
-    if (existingMembership) {
-      throw httpError(409, "This account already belongs to a church.");
+    const attempt = await getDoc(COLLECTIONS.churchCreationAttempts, churchId);
+    if (attempt && (attempt.uid !== uid || attempt.normalizedEmail !== normalizeEmail(email) ||
+        attempt.attemptIdHash !== provisioningAttempt.attemptIdHash)) {
+      throw httpError(409, "This registration attempt belongs to another account.");
     }
     await setDoc(COLLECTIONS.churches, churchId, church);
     await setDoc(COLLECTIONS.memberships, membershipId, membership);
@@ -4356,6 +4491,15 @@ const createChurchWithRootAdmin = async ({
       },
       { merge: true },
     );
+    await setDoc(COLLECTIONS.churchCreationAttempts, churchId, {
+      ...(attempt || {}),
+      ...provisioningAttempt,
+      contentDatabaseReady: true,
+      initialOutlineReady: true,
+      status: "committed",
+      updatedAt: nowIso(),
+      committedAt: nowIso(),
+    });
   }
 
   return { church, membership };
@@ -7597,8 +7741,14 @@ export const authHandlers = {
         blockMs: 15 * 60 * 1000,
       });
 
-      const { churchName, adminName, idToken, deviceLabel, platform } =
-        req.body || {};
+      const {
+        churchName,
+        adminName,
+        idToken,
+        deviceLabel,
+        platform,
+        provisioningAttemptId,
+      } = req.body || {};
       if (!churchName || !adminName || !idToken) {
         throw httpError(
           400,
@@ -7607,6 +7757,123 @@ export const authHandlers = {
       }
 
       const verified = await verifyIdToken(idToken);
+      const email = normalizeEmail(verified.email);
+      if (!verified.uid || !email) {
+        throw httpError(400, "A verified account email is required to create a church.");
+      }
+      const churchId = churchIdForProvisioningAttempt(
+        verified.uid,
+        email,
+        provisioningAttemptId,
+      );
+      return await withChurchCreationQueue(email, async () => {
+      const attemptIdHash = hashValue(String(provisioningAttemptId || `legacy:${verified.uid}`).toLowerCase());
+      const provisioningAttempt = {
+        churchId,
+        uid: verified.uid,
+        normalizedEmail: email,
+        attemptIdHash,
+        churchName: churchName.trim(),
+        status: "provisioning",
+        contentDatabaseReady: false,
+        initialOutlineReady: false,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+
+      // Reject any existing church/membership before profile, Auth, CouchDB,
+      // or Firestore creation writes can run. Only a committed, owner-bound
+      // attempt is eligible for the email-verification retry path.
+      const db = requireFirestore();
+      const existingChurch = await getChurchById(churchId);
+      const existingAttempt = await getDoc(COLLECTIONS.churchCreationAttempts, churchId);
+      if (existingAttempt && (existingAttempt.uid !== verified.uid ||
+          existingAttempt.normalizedEmail !== email || existingAttempt.attemptIdHash !== attemptIdHash)) {
+        throw httpError(409, "This registration attempt belongs to another account.");
+      }
+      if (existingChurch) {
+        const existingMembership = await getMembershipForUser(verified.uid, churchId);
+        if (existingAttempt?.status !== "committed" || !existingMembership ||
+            existingMembership.status !== "active" || existingChurch.createdByUid !== verified.uid ||
+            normalizeEmail(existingChurch.recoveryEmail) !== email) {
+          throw httpError(409, "A church already exists for this registration attempt.");
+        }
+        const user = await getUserByUid(verified.uid);
+        if (!user) throw httpError(409, "The completed registration is missing its user profile.");
+        const pending = await createEmailChallenge({
+          user,
+          church: existingChurch,
+          membership: existingMembership,
+          fingerprintHash: readDeviceFingerprint(req.body),
+          deviceLabel,
+          platformType: platform,
+        });
+        return res.json({ success: true, churchId, ...pending });
+      }
+
+      const sameEmailUsers = [
+        ...await queryDocs(COLLECTIONS.users, [{ field: "normalizedEmail", value: email }], { limit: 50 }),
+        ...await queryDocs(COLLECTIONS.users, [{ field: "email", value: email }], { limit: 50 }),
+      ];
+      for (const priorUser of new Map(sameEmailUsers.map(item => [item.uid || item.id, item])).values()) {
+        const priorUid = priorUser.uid || priorUser.id;
+        if (priorUid !== verified.uid && await getMembershipForUser(priorUid)) {
+          throw httpError(409, "This email address already belongs to a church.");
+        }
+      }
+      const emailAttempts = await queryDocs(COLLECTIONS.churchCreationAttempts,
+        [{ field: "normalizedEmail", value: email }], { limit: 50 });
+      if (emailAttempts.some(attempt => attempt.uid !== verified.uid && attempt.status !== "abandoned")) {
+        throw httpError(409, "This email address already has a church registration in progress.");
+      }
+
+      const existingMembership = await getMembershipForUser(verified.uid);
+      if (existingMembership) {
+        throw httpError(409, "This account already belongs to a church.");
+      }
+      if (db) {
+        await db.runTransaction(async (transaction) => {
+          const churchRef = db.collection(COLLECTIONS.churches).doc(churchId);
+          const attemptRef = db.collection(COLLECTIONS.churchCreationAttempts).doc(churchId);
+          const membershipQuery = db.collection(COLLECTIONS.memberships)
+            .where("userId", "==", verified.uid).where("status", "==", "active").limit(1);
+          const [churchSnapshot, attemptSnapshot, memberships, usersByEmail, attemptsByEmail] = await Promise.all([
+            transaction.get(churchRef), transaction.get(attemptRef), transaction.get(membershipQuery),
+            transaction.get(db.collection(COLLECTIONS.users).where("normalizedEmail", "==", email).limit(50)),
+            transaction.get(db.collection(COLLECTIONS.churchCreationAttempts)
+              .where("normalizedEmail", "==", email).limit(50)),
+          ]);
+          if (churchSnapshot.exists) throw httpError(409, "A church already exists for this registration attempt.");
+          if (!memberships.empty) throw httpError(409, "This account already belongs to a church.");
+          if (attemptsByEmail.docs.some(doc => doc.id !== churchId && doc.get("uid") !== verified.uid && doc.get("status") !== "abandoned")) {
+            throw httpError(409, "This email address already has a church registration in progress.");
+          }
+          const priorUsers = usersByEmail.docs.filter(doc => doc.id !== verified.uid);
+          const priorMemberships = await Promise.all(priorUsers.map(doc => transaction.get(
+            db.collection(COLLECTIONS.memberships).where("userId", "==", doc.id)
+              .where("status", "==", "active").limit(1),
+          )));
+          if (priorMemberships.some(result => !result.empty)) {
+            throw httpError(409, "This email address already belongs to a church.");
+          }
+          if (attemptSnapshot.exists) {
+            const stored = attemptSnapshot.data();
+            if (stored.uid !== verified.uid || stored.normalizedEmail !== email || stored.attemptIdHash !== attemptIdHash) {
+              throw httpError(409, "This registration attempt belongs to another account.");
+            }
+            transaction.set(attemptRef, { ...stored, churchName: churchName.trim(), updatedAt: nowIso() });
+          } else {
+            transaction.create(attemptRef, provisioningAttempt);
+          }
+        });
+      } else {
+        const stored = await getDoc(COLLECTIONS.churchCreationAttempts, churchId);
+        if (stored && (stored.uid !== verified.uid || stored.normalizedEmail !== email || stored.attemptIdHash !== attemptIdHash)) {
+          throw httpError(409, "This registration attempt belongs to another account.");
+        }
+        if (!stored) await setDoc(COLLECTIONS.churchCreationAttempts, churchId, provisioningAttempt);
+      }
+
       const user = await upsertProfileFromVerifiedToken(verified, adminName);
       const auth = requireFirebaseAdmin();
       if ((verified.name || "") !== adminName.trim()) {
@@ -7615,9 +7882,11 @@ export const authHandlers = {
 
       const { church, membership } = await createChurchWithRootAdmin({
         uid: verified.uid,
-        email: verified.email,
+        email,
         displayName: adminName.trim(),
         churchName: churchName.trim(),
+        churchId,
+        provisioningAttempt,
       });
 
       const pending = await createEmailChallenge({
@@ -7639,6 +7908,7 @@ export const authHandlers = {
         success: true,
         churchId: church.churchId,
         ...pending,
+      });
       });
     } catch (error) {
       logAuthEvent("error", "church.create.error", { message: error.message });

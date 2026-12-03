@@ -42,6 +42,7 @@ import ServicePlanAssigneeList, {
 import { claimServicePlanAssigneeSlot, hasServicePlanAssigneeEquipment } from "./servicePlanAssigneeUtils";
 import DebouncedInput from "../../components/DebouncedInput/DebouncedInput";
 import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import Select from "../../components/Select/Select";
 import Checkbox from "../../components/Checkbox/Checkbox";
 import TimePicker from "../../components/TimePicker/TimePicker";
@@ -515,7 +516,7 @@ const RoleNoteAudienceSubmenu = ({
 
   return (
     <div className="w-72 space-y-2 p-1">
-      <Input
+      <SearchInput
         value={query}
         onChange={(value) => setQuery(String(value))}
         placeholder="Search roles"
@@ -776,7 +777,7 @@ const RoleNoteAudiencePicker = ({
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="w-[min(24rem,calc(100vw-1rem))] border-gray-700 bg-gray-900 p-2 text-gray-100">
-        <Input
+        <SearchInput
           value={query}
           onChange={(next) => setQuery(String(next))}
           placeholder="Search roles"

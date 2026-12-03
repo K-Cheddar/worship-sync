@@ -1,7 +1,7 @@
 import type { DBItem, SongV2ArrangementDocument, SongV2Documents, SongV2RootDocument, SongV2SlideDocument } from "../types";
+import isEqual from "lodash/isEqual";
 import { applyPouchAudit } from "./pouchAudit";
 import { normalizeItemSlides, normalizeSongForPersistence } from "./activeItemSlides";
-import { sameSongV2DocumentAuthoredContent } from "./songV2AuthoredContent";
 import {
   SongV2DocumentError,
   SongV2BaselineRequiredError,
@@ -48,6 +48,27 @@ export class SongV2DeletionIncompleteError extends Error {
     this.name = "SongV2DeletionIncompleteError";
   }
 }
+
+export class LegacySongConcurrentEditError extends Error {
+  readonly status = 409;
+  readonly code = "LEGACY_SONG_CONCURRENT_EDIT";
+  constructor(readonly songId: string, readonly fields: string[]) {
+    super(`Song ${songId} changed in ${fields.join(", ")} while it was being edited.`);
+    this.name = "LegacySongConcurrentEditError";
+  }
+}
+
+const LEGACY_SONG_PERSISTED_FIELDS = [
+  "name",
+  "shouldSkipTitle",
+  "background",
+  "arrangements",
+  "selectedArrangement",
+  "shouldSendTo",
+  "songMetadata",
+  "songLinks",
+  "songAudio",
+] as const satisfies readonly (keyof DBItem)[];
 
 export type SongSaveDiagnostics = {
   onCleanupErrors?: (errors: { documentId: string; revision?: string; cause: unknown }[]) => void;
@@ -112,10 +133,9 @@ export const isPouchNotFoundError = (error: unknown) =>
 const getOptionalDocument = async <T,>(
   db: PouchDB.Database,
   id: string,
-  conflicts = false,
 ): Promise<T | null> => {
   try {
-    return (conflicts ? await db.get(id, { conflicts: true }) : await db.get(id)) as T;
+    return await db.get(id) as T;
   } catch (error) {
     if (isPouchNotFoundError(error)) return null;
     throw error;
@@ -128,127 +148,24 @@ const isSongV2Root = (song: DBItem | undefined): boolean =>
 const getReferencedDocuments = async <T,>(
   db: PouchDB.Database,
   ids: string[],
-  conflicts = false,
 ): Promise<T[]> => {
   if (!ids.length) return [];
-  const result = await db.allDocs({ keys: ids, include_docs: true, ...(conflicts ? { conflicts: true } : {}) });
+  const result = await db.allDocs({ keys: ids, include_docs: true });
   return result.rows.flatMap((row) =>
     "doc" in row && row.doc ? [row.doc as unknown as T] : [],
   );
 };
 
-export type SongV2RevisionConflict = { documentId: string; winningRevision: string; revisions: string[] };
-export type SongV2Snapshot = SongV2Documents & {
-  hydrated: DBItem;
-  conflicts?: SongV2RevisionConflict[];
-  /** Physical revision leaves, including bodies equivalent to the winner. */
-  physicalConflicts?: SongV2RevisionConflict[];
-  /** True when the physical conflict leaves were inspected for this snapshot. */
-  conflictsVerified?: true;
-};
+export type SongV2Snapshot = SongV2Documents & { hydrated: DBItem };
 
-const committedMergedLeaves = new WeakMap<PouchDB.Database, Map<string, {
-  winners: Record<string, string>;
-  leaves: Record<string, string[]>;
-}>>();
-
-const snapshotFromDocuments = (documents: SongV2Documents, meaningfulConflicts?: SongV2RevisionConflict[]): SongV2Snapshot => {
-  const conflicts: SongV2RevisionConflict[] = [];
-  const physicalConflicts: SongV2RevisionConflict[] = [];
-  for (const doc of [documents.root, ...documents.arrangements, ...documents.slides]) {
-    const physical = doc as typeof doc & { _conflicts?: string[] };
-    if (physical._conflicts?.length) {
-      const record = { documentId: doc._id, winningRevision: doc._rev ?? "", revisions: [...physical._conflicts] };
-      physicalConflicts.push(record);
-      if (meaningfulConflicts === undefined) conflicts.push(record);
-    }
-    delete physical._conflicts;
-  }
-  const activeConflicts = meaningfulConflicts ?? conflicts;
-  return { ...documents, ...(activeConflicts.length ? { conflicts: activeConflicts } : {}),
-    ...(physicalConflicts.length ? { physicalConflicts } : {}),
-    ...(meaningfulConflicts !== undefined ? { conflictsVerified: true as const } : {}),
-    hydrated: hydrateSongFromV2Documents(documents.root, documents.arrangements, documents.slides, true) };
-};
-
-const meaningfulRevisionConflicts = async (
-  db: PouchDB.Database,
-  documents: SongV2Documents,
-): Promise<SongV2RevisionConflict[]> => {
-  const conflicts: SongV2RevisionConflict[] = [];
-  for (const document of [documents.root, ...documents.arrangements, ...documents.slides]) {
-    const physical = document as typeof document & { _conflicts?: string[] };
-    if (!physical._conflicts?.length) continue;
-    const committed = committedMergedLeaves.get(db)?.get(documents.root.songId);
-    const isSameCommittedWinner = committed?.winners[document._id] === document._rev;
-    const meaningfulRevisions: string[] = [];
-    for (const revision of physical._conflicts) {
-      if (isSameCommittedWinner && committed?.leaves[document._id]?.includes(revision)) continue;
-      try {
-        const branch = await db.get<typeof document>(document._id, { rev: revision });
-        if (!sameSongV2DocumentAuthoredContent(document, branch)) meaningfulRevisions.push(revision);
-      } catch {
-        // If a leaf cannot be inspected, retain it for explicit review instead
-        // of assuming that its authored content is redundant.
-        meaningfulRevisions.push(revision);
-      }
-    }
-    if (meaningfulRevisions.length) conflicts.push({
-      documentId: document._id,
-      winningRevision: document._rev ?? "",
-      revisions: meaningfulRevisions,
-    });
-  }
-  return conflicts;
-};
-
-/** Records a verified durable merge when retiring its already-incorporated
- * revision leaves fails. A changed winner or any new leaf is still reviewed. */
-export const rememberCommittedSongV2Merge = (
-  db: PouchDB.Database,
-  committed: SongV2Snapshot,
-  current: SongV2Snapshot,
-  approvedConflicts: SongV2RevisionConflict[] = committed.conflicts ?? [],
-  preservedConflicts: SongV2RevisionConflict[] = [],
-): boolean => {
-  const committedDocs = new Map([committed.root, ...committed.arrangements, ...committed.slides]
-    .map(document => [document._id, document._rev ?? ""]));
-  const currentDocs = [current.root, ...current.arrangements, ...current.slides];
-  if (currentDocs.length !== committedDocs.size || currentDocs.some(document =>
-    committedDocs.get(document._id) !== (document._rev ?? ""))) return false;
-
-  const allowedLeaves = new Map(approvedConflicts.map(conflict =>
-    [conflict.documentId, new Set(conflict.revisions)]));
-  const preservedLeaves = new Map(preservedConflicts.map(conflict =>
-    [conflict.documentId, new Set(conflict.revisions)]));
-  if ((current.conflicts ?? []).some(conflict =>
-    conflict.revisions.some(revision =>
-      !allowedLeaves.get(conflict.documentId)?.has(revision) &&
-      !preservedLeaves.get(conflict.documentId)?.has(revision)))) return false;
-  if ((current.physicalConflicts ?? []).some(conflict => {
-    const approved = allowedLeaves.get(conflict.documentId);
-    const preserved = preservedLeaves.get(conflict.documentId);
-    return (!approved && !preserved) ||
-      conflict.revisions.some(revision => !approved?.has(revision) && !preserved?.has(revision)) ||
-      (preserved && JSON.stringify([...conflict.revisions].sort()) !== JSON.stringify([...preserved].sort()));
-  })) return false;
-
-  let bySong = committedMergedLeaves.get(db);
-  if (!bySong) {
-    bySong = new Map();
-    committedMergedLeaves.set(db, bySong);
-  }
-  bySong.set(current.root.songId, {
-    winners: Object.fromEntries(currentDocs.map(document => [document._id, document._rev ?? ""])),
-    leaves: Object.fromEntries(approvedConflicts.map(conflict => [conflict.documentId, [...conflict.revisions]])),
-  });
-  return true;
-};
+const snapshotFromDocuments = (documents: SongV2Documents): SongV2Snapshot => ({
+  ...documents,
+  hydrated: hydrateSongFromV2Documents(documents.root, documents.arrangements, documents.slides, true),
+});
 
 const loadV2Documents = async (
   db: PouchDB.Database,
   root: SongV2RootDocument,
-  conflicts = false,
 ): Promise<SongV2Documents> => {
   const arrangementIds = root.arrangementIds.map((arrangementId) =>
     getSongV2ArrangementDocId(root.songId, arrangementId),
@@ -256,7 +173,6 @@ const loadV2Documents = async (
   const arrangements = await getReferencedDocuments<SongV2ArrangementDocument>(
     db,
     arrangementIds,
-    conflicts,
   );
   for (const arrangement of arrangements) {
     if (!Array.isArray(arrangement.slideIds)) {
@@ -270,7 +186,7 @@ const loadV2Documents = async (
       getSongV2SlideDocId(root.songId, arrangement.arrangementId, slideId),
     ),
   );
-  const slides = await getReferencedDocuments<SongV2SlideDocument>(db, slideIds, conflicts);
+  const slides = await getReferencedDocuments<SongV2SlideDocument>(db, slideIds);
   return { root, arrangements, slides };
 };
 
@@ -278,17 +194,13 @@ const loadV2Documents = async (
 export async function loadSongV2Snapshot(
   db: PouchDB.Database,
   songId: string,
-  includeConflicts = false,
 ): Promise<SongV2Snapshot> {
-  const root = includeConflicts
-    ? await db.get<SongV2RootDocument>(getSongV2RootDocId(songId), { conflicts: true })
-    : await db.get<SongV2RootDocument>(getSongV2RootDocId(songId));
+  const root = await db.get<SongV2RootDocument>(getSongV2RootDocId(songId));
   if (root.songId !== songId) throw new SongV2DocumentError("V2 snapshot song identity mismatch");
   if (root.deletedAt) throw new SongV2DeletedError(songId);
   assertValidV2Root(root);
-  const documents = await loadV2Documents(db, root, includeConflicts);
-  const conflicts = includeConflicts ? await meaningfulRevisionConflicts(db, documents) : undefined;
-  return snapshotFromDocuments(documents, conflicts);
+  const documents = await loadV2Documents(db, root);
+  return snapshotFromDocuments(documents);
 }
 
 /** Loads a document and hydrates songs into the editor's canonical shape. */
@@ -309,7 +221,6 @@ export async function loadSong(
   const v2Root = await getOptionalDocument<SongV2RootDocument>(
     db,
     getSongV2RootDocId(songId),
-    true,
   );
   if (v2Root) {
     if (v2Root.deletedAt) throw new SongV2DeletedError(songId);
@@ -319,7 +230,7 @@ export async function loadSong(
       );
     }
     assertValidV2Root(v2Root);
-    const documents = await loadV2Documents(db, v2Root, true);
+    const documents = await loadV2Documents(db, v2Root);
     const snapshot = snapshotFromDocuments({
       root: { ...documents.root },
       arrangements: documents.arrangements.map(document => ({ ...document })),
@@ -387,46 +298,83 @@ export async function saveSong(
     if (result.cleanupErrors.length) await reportV2CleanupErrors(db, song._id, result.cleanupErrors, diagnostics);
     return result.song;
   }
-  const existing = currentSong ?? await loadSong(db, song._id);
-  if (isSongV2Root(existing)) {
-    if (!currentSong || !isSongV2Root(currentSong)) {
-      throw new SongV2BaselineRequiredError(song._id);
+  const authoredBaseline = currentSong ?? await loadSong(db, song._id);
+  if (isSongV2Root(authoredBaseline)) {
+    throw new SongV2BaselineRequiredError(song._id);
+  }
+  if (authoredBaseline.type !== "song" || authoredBaseline._id !== song._id) {
+    throw new Error(`Document ${song._id} is not the legacy song being edited`);
+  }
+
+  const baseline = normalizeSongForPersistence(authoredBaseline);
+  const desired = normalizeSongForPersistence({ ...authoredBaseline, ...song });
+  const changedFields = LEGACY_SONG_PERSISTED_FIELDS.filter((field) =>
+    !isEqual(baseline[field], desired[field]),
+  );
+  const maxRevisionRaceRetries = 3;
+
+  for (let attempt = 0; attempt <= maxRevisionRaceRetries; attempt += 1) {
+    // Legacy songs are single documents. Rebase explicit baseline-to-draft
+    // fields on the current PouchDB winner, leaving peer changes to other
+    // fields intact and rejecting incompatible changes to the same field.
+    if (await getOptionalDocument<SongV2RootDocument>(db, getSongV2RootDocId(song._id))) {
+      throw new SongV2VersionTransitionError(song._id);
     }
-    const { saveSongV2FromBaseline } = await import("./songV2Writer");
-    const result = await saveSongV2FromBaseline(db, currentSong, song, snapshot, mutationGuard);
-    if (result.cleanupErrors.length) await reportV2CleanupErrors(db, song._id, result.cleanupErrors, diagnostics);
-    return result.song;
+    const stored = await db.get<DBItem>(song._id);
+    const existing = normalizeItemSlides(stored);
+    if (existing.type !== "song" || existing._id !== song._id) {
+      throw new Error(`Document ${song._id} is not the legacy song being edited`);
+    }
+
+    const conflicts = changedFields.filter((field) =>
+      !isEqual(existing[field], baseline[field]) &&
+      !isEqual(existing[field], desired[field]),
+    );
+    if (conflicts.length) throw new LegacySongConcurrentEditError(song._id, [...conflicts]);
+
+    const unappliedFields = changedFields.filter((field) =>
+      !isEqual(existing[field], desired[field]),
+    );
+    if (!unappliedFields.length) return existing;
+
+    const authoredPatch = Object.fromEntries(
+      unappliedFields.map((field) => [field, desired[field]]),
+    ) as Partial<DBItem>;
+    const normalized = normalizeSongForPersistence({
+      ...existing,
+      ...authoredPatch,
+      _rev: existing._rev,
+      // Missing legacy creation metadata stays unknown.
+      createdAt: existing.createdAt,
+      updatedAt: new Date().toISOString(),
+    });
+    const persistedFields = normalized as Record<string, unknown>;
+    for (const [key, value] of Object.entries(persistedFields)) {
+      if (value === undefined) delete persistedFields[key];
+    }
+    const persisted = applyPouchAudit(existing, normalized, { isNew: false });
+
+    // Recheck at the commit boundary in case migration published a root after
+    // the winner read. A stale legacy save must never recreate or compete with
+    // the migrated representation.
+    if (await getOptionalDocument<SongV2RootDocument>(db, getSongV2RootDocId(song._id))) {
+      throw new SongV2VersionTransitionError(song._id);
+    }
+    if (mutationGuard) {
+      const { assertSongV2MutationAllowed } = await import("./songV2Writer");
+      assertSongV2MutationAllowed(mutationGuard);
+    }
+
+    try {
+      const result = await db.put(persisted);
+      mutationGuard?.onWriteCommitted?.();
+      return normalizeItemSlides({ ...persisted, _rev: result.rev });
+    } catch (error) {
+      if ((error as { status?: number })?.status !== 409 || attempt === maxRevisionRaceRetries) throw error;
+    }
   }
-  if (existing.type !== "song") {
-    throw new Error(`Document ${song._id} is not a song`);
-  }
-  if (existing._id !== song._id) {
-    throw new Error("Cannot save a song using another song's revision");
-  }
-  const normalized = normalizeSongForPersistence({
-    ...existing,
-    ...song,
-    _rev: existing._rev,
-    createdAt: existing.createdAt ?? song.createdAt,
-    updatedAt: new Date().toISOString(),
-  });
-  const persistedFields = normalized as Record<string, unknown>;
-  for (const [key, value] of Object.entries(persistedFields)) {
-    if (value === undefined) delete persistedFields[key];
-  }
-  const persisted = applyPouchAudit(existing, normalized, { isNew: false });
-  // Recheck at the commit boundary: this editor may have stayed open while a
-  // migration published the authoritative root after the baseline was read.
-  if (await getOptionalDocument<SongV2RootDocument>(db, getSongV2RootDocId(song._id))) {
-    throw new SongV2VersionTransitionError(song._id);
-  }
-  if (mutationGuard) {
-    const { assertSongV2MutationAllowed } = await import("./songV2Writer");
-    assertSongV2MutationAllowed(mutationGuard);
-  }
-  const result = await db.put(persisted);
-  mutationGuard?.onWriteCommitted?.();
-  return normalizeItemSlides({ ...persisted, _rev: result.rev });
+
+  throw new Error(`Could not save song ${song._id} after revision conflicts`);
 }
 
 /**

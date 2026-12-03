@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
 import Checkbox from "../../../components/Checkbox/Checkbox";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import type { NotificationBatch, ScheduleInitialSmsBatchHistoryEntry, ScheduleInitialSmsRecipient, TeamSchedule } from "../../../api/authTypes";
 import {
   dispatchAvailabilityNotificationBatch,
@@ -332,7 +332,7 @@ const ScheduleInitialSmsSendFlow = ({
       {!loading && !loadError && schedule.published !== false ? (
         <>
           <div className="flex flex-col gap-3 sm:flex-row">
-            <Input label="Search volunteers" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search by name" disabled={busy} />
+            <SearchInput label="Search volunteers" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search by name" disabled={busy} />
             <p className="self-end pb-2 text-sm text-gray-400">Team scope: {teamName}</p>
           </div>
           <div className="max-h-80 overflow-y-auto rounded border border-gray-700 bg-gray-950/50">

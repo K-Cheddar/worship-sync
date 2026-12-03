@@ -37,6 +37,10 @@ import { Instance, ServiceTime, TimerInfo } from "../types";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useDispatch } from "../hooks";
 import generateRandomId from "../utils/generateRandomId";
+import {
+  clearChurchCreationAttemptId,
+  getOrCreateChurchCreationAttemptId,
+} from "../utils/churchCreationAttempt";
 import { syncTimers } from "../store/timersSlice";
 import { syncServicesFromRemote } from "../store/serviceTimesSlice";
 import {
@@ -168,6 +172,7 @@ import {
   setFirebaseDiagnosticContext,
   subscribeWithPermissionRetry,
 } from "../utils/firebaseListeners";
+import { notifyFirebaseWriteSessionChanged } from "../utils/firebaseWriteSession";
 import { getAuthErrorDetails, logAuthDiagnostic } from "../utils/authDiagnostics";
 // import { useRealtimeDatabaseHealthCheck } from "@/hooks/useRealtimeDatabaseHealthCheck";
 
@@ -539,6 +544,44 @@ export const globalFireDbInfo: globalFireBaseInfoType = {
   user: "Demo",
   database: "demo",
   churchId: "",
+};
+
+let writeAuthorityRevision = 0;
+let observedWriteAuthority = JSON.stringify([
+  globalFireDbInfo.user,
+  globalFireDbInfo.database,
+  globalFireDbInfo.churchId,
+  globalFireDbInfo.writeCapabilities,
+]);
+
+export const getWriteAuthorityRevision = () => writeAuthorityRevision;
+
+const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeCapabilities"]) => {
+  const nextAuthority = JSON.stringify([
+    globalFireDbInfo.user,
+    globalFireDbInfo.database,
+    globalFireDbInfo.churchId,
+    capabilities,
+  ]);
+  const authorityChanged = nextAuthority !== observedWriteAuthority;
+  observedWriteAuthority = nextAuthority;
+  globalFireDbInfo.writeCapabilities = capabilities;
+  if (authorityChanged) {
+    writeAuthorityRevision += 1;
+    notifyFirebaseWriteSessionChanged();
+  }
+};
+
+const setGlobalFirebaseDatabase = (database: Database | undefined) => {
+  if (globalFireDbInfo.db === database) return;
+  globalFireDbInfo.db = database;
+  notifyFirebaseWriteSessionChanged();
+};
+
+const setGlobalFirebaseConnection = (connected: boolean) => {
+  if (globalFireDbInfo.isConnected === connected) return;
+  globalFireDbInfo.isConnected = connected;
+  notifyFirebaseWriteSessionChanged();
 };
 
 const HOST_ID_STORAGE_KEY = "worshipsync_host_id";
@@ -962,12 +1005,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.database = "";
       globalFireDbInfo.churchId = "";
       globalFireDbInfo.canWriteSongContent = false;
-      globalFireDbInfo.writeCapabilities = {
+      setGlobalWriteCapabilities({
         presentation: false,
         timers: false,
         serviceRuntime: false,
         serviceManagement: false,
-      };
+      });
       return;
     }
 
@@ -1040,7 +1083,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       hasSharedWriteSession &&
       (normalizedControllerAccess === "music" ||
         normalizedControllerAccess === "full");
-    globalFireDbInfo.writeCapabilities = {
+    setGlobalWriteCapabilities({
       presentation: canWriteControllerData,
       timers: canWriteControllerData,
       serviceRuntime: canWriteControllerData,
@@ -1049,7 +1092,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         (bootstrap.role === "admin" ||
           bootstrap.permissions?.teams === "edit" ||
           bootstrap.permissions?.services === "edit"),
-    };
+    });
     if (bootstrap.sessionKind === "human") {
       const humanUser = getHumanAuth().currentUser;
       if (humanUser) {
@@ -1617,12 +1660,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.database = "demo";
       globalFireDbInfo.churchId = "";
       globalFireDbInfo.canWriteSongContent = true;
-      globalFireDbInfo.writeCapabilities = {
+      setGlobalWriteCapabilities({
         presentation: false,
         timers: false,
         serviceRuntime: false,
         serviceManagement: false,
-      };
+      });
       dispatch({ type: "RESET" });
       navigate(nextPath, { replace: true });
     },
@@ -1640,8 +1683,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setAuthError("");
       applyBootstrap(null);
       setFirebaseDb(undefined);
-      globalFireDbInfo.db = undefined;
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseDatabase(undefined);
+      setGlobalFirebaseConnection(false);
       navigate(nextPath, { replace: true });
     },
     [applyBootstrap, dispatch, navigate]
@@ -1896,8 +1939,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setIsSharedDataReady(false);
       setAuthenticatedSharedDataScope(null);
       setSharedDataTokenRemintNonce(0);
-      globalFireDbInfo.db = undefined;
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseDatabase(undefined);
+      setGlobalFirebaseConnection(false);
       // "loading" is not an authenticated-state decision. Signing out here
       // can interrupt this renderer while its server bootstrap is still in
       // flight. Definitive unauthenticated states still clear the local Auth.
@@ -1929,8 +1972,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     setFirebaseDb(undefined);
     setIsSharedDataReady(false);
     setAuthenticatedSharedDataScope(null);
-    globalFireDbInfo.db = undefined;
-    globalFireDbInfo.isConnected = false;
+    setGlobalFirebaseDatabase(undefined);
+    setGlobalFirebaseConnection(false);
 
     void getSharedDataToken({
       workstationToken: getWorkstationToken(),
@@ -1961,7 +2004,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             setFirebaseDb(_db);
             setIsSharedDataReady(true);
             setAuthenticatedSharedDataScope(targetSharedDataScope);
-            globalFireDbInfo.db = _db;
+            setGlobalFirebaseDatabase(_db);
             recordStartupDiagnostic("firebase", "shared-auth.ready", {
               durationMs: Math.round(performance.now() - sharedAuthStartedAt),
             });
@@ -1980,8 +2023,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             setFirebaseDb(undefined);
             setIsSharedDataReady(false);
             setAuthenticatedSharedDataScope(null);
-            globalFireDbInfo.db = undefined;
-            globalFireDbInfo.isConnected = false;
+            setGlobalFirebaseDatabase(undefined);
+            setGlobalFirebaseConnection(false);
             setAuthError("Could not connect live data.");
             recordStartupDiagnostic("firebase", "shared-auth.failed", {
               durationMs: Math.round(performance.now() - sharedAuthStartedAt),
@@ -2002,8 +2045,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         setFirebaseDb(undefined);
         setIsSharedDataReady(false);
         setAuthenticatedSharedDataScope(null);
-        globalFireDbInfo.db = undefined;
-        globalFireDbInfo.isConnected = false;
+        setGlobalFirebaseDatabase(undefined);
+        setGlobalFirebaseConnection(false);
         setAuthError("Could not connect live data.");
         recordStartupDiagnostic("firebase", "shared-token.failed", {
           durationMs: Math.round(performance.now() - sharedAuthStartedAt),
@@ -2539,7 +2582,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     const unsubscribe = onValue(connectedRef, (snap) => {
       const isConnected = snap.val() === true;
       const connectionChanged = globalFireDbInfo.isConnected !== isConnected;
-      globalFireDbInfo.isConnected = isConnected;
+      setGlobalFirebaseConnection(isConnected);
       if (connectionChanged) notifyActiveControllerPresenceChanged();
       setRealtimeConnected(isConnected);
       if (!isConnected) {
@@ -2596,7 +2639,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     });
 
     return () => {
-      globalFireDbInfo.isConnected = false;
+      setGlobalFirebaseConnection(false);
       setRealtimeConnected(false);
       unsubscribe();
       unsubscribeOffset();
@@ -3340,21 +3383,33 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }) => {
     setLoginState("loading");
     setAuthError("");
-    let createdPasswordUser = false;
     const auth = getHumanAuth();
     try {
       const authResult =
         method === "password"
-          ? {
-            status: "success" as const,
-            user: (
-              await createUserWithEmailAndPassword(
+          ? await (async () => {
+            const email = String(adminEmail || "").trim();
+            const signedInUser = auth.currentUser;
+            if (signedInUser?.email?.trim().toLowerCase() === email.toLowerCase()) {
+              return { status: "success" as const, user: signedInUser };
+            }
+            try {
+              const credential = await createUserWithEmailAndPassword(
                 auth,
-                String(adminEmail || "").trim(),
+                email,
                 String(password || ""),
-              )
-            ).user,
-          }
+              );
+              return { status: "success" as const, user: credential.user };
+            } catch (error) {
+              if ((error as { code?: string })?.code !== "auth/email-already-in-use") throw error;
+              const credential = await signInWithEmailAndPassword(
+                auth,
+                email,
+                String(password || ""),
+              );
+              return { status: "success" as const, user: credential.user };
+            }
+          })()
           : await authenticateHumanWithFirebase({
             method,
             email: adminEmail,
@@ -3364,19 +3419,23 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         setLoginState("error");
         return {};
       }
-      if (method === "password") {
-        createdPasswordUser = true;
-      }
       const idToken = await authResult.user.getIdToken(true);
+      const attemptEmail = authResult.user.email || adminEmail || "";
+      const provisioningAttemptId = getOrCreateChurchCreationAttemptId(
+        authResult.user.uid,
+        attemptEmail,
+      );
       const response = await createChurchAccount({
         idToken,
         churchName,
         adminName,
+        provisioningAttemptId,
         deviceId: getOrCreateDeviceId(),
         userAgent: navigator.userAgent,
         platform: navigator.platform,
         deviceLabel: getTrustedDeviceLabel(),
       });
+      clearChurchCreationAttemptId(authResult.user.uid, attemptEmail);
       if (response.requiresEmailCode && response.pendingAuthId) {
         setPendingEmailCodeSignInMethod(method);
       }
@@ -3387,12 +3446,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         verificationEmail: response.verificationEmail,
       };
     } catch (error) {
-      if (createdPasswordUser && auth.currentUser) {
-        await settleFirebaseWrite(auth.currentUser.delete());
-        await signOutFirebaseAuth(auth);
-      } else if (method !== "password") {
-        await signOutFirebaseAuth(auth);
-      }
+      // The server may already have committed the church and membership even
+      // when this request failed or its response was lost. Keep the Firebase
+      // identity so a retry can resume as the same authorized owner.
+      await signOutFirebaseAuth(auth);
       console.error("Create church error:", error);
       setAuthError(error instanceof Error ? error.message : "Could not create church");
       setLoginState("error");
@@ -3525,8 +3582,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     reloadElectronDisplayWindows();
     navigate(nextPath, { replace: true });
     setFirebaseDb(undefined);
-    globalFireDbInfo.db = undefined;
-    globalFireDbInfo.isConnected = false;
+    setGlobalFirebaseDatabase(undefined);
+    setGlobalFirebaseConnection(false);
   }, [applyBootstrap, clearPendingLinkState, dispatch, navigate, sessionKind]);
 
   const unlinkCurrentWorkstation = useCallback(async () => {

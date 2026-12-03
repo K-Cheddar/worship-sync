@@ -3,7 +3,7 @@ import { ChevronDown, MessageSquare } from "lucide-react";
 import Modal from "../../../components/Modal/Modal";
 import Button from "../../../components/Button/Button";
 import Checkbox from "../../../components/Checkbox/Checkbox";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import Select from "../../../components/Select/Select";
 import TextArea from "../../../components/TextArea/TextArea";
 import ResponsiveDataTable, { ResponsiveDataTableSkeleton } from "../../../components/ResponsiveDataTable";
@@ -454,7 +454,7 @@ const TeamsMessagesPageView = ({ draftStorageKey }: { draftStorageKey: string })
     <section className="space-y-3" aria-labelledby="history-heading"><div className="flex justify-between"><h2 id="history-heading" className="font-semibold text-white">Message history</h2>
       <Button variant="textLink" disabled={loading} onClick={() => void refresh()}>Refresh</Button></div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)]" aria-label="Message filters">
-        <Input className="col-span-2 sm:col-span-1" label="Search messages" labelStyle="compactLight" labelFontSize="text-xs" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search messages or volunteers" />
+        <SearchInput className="col-span-2 sm:col-span-1" label="Search messages" labelStyle="compactLight" labelFontSize="text-xs" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search messages or volunteers" />
         <Select label="Type" size="sm" labelFontSize="text-xs" labelClassName="font-medium text-gray-400" value={typeFilter} onChange={setTypeFilter} options={[{ value: "", label: "All types" }, ...Object.entries(typeLabel).map(([value, label]) => ({ value, label }))]} />
         <Select label="Status" size="sm" labelFontSize="text-xs" labelClassName="font-medium text-gray-400" value={statusFilter} onChange={setStatusFilter} options={[{ value: "", label: "All statuses" }, ...(["accepted", "delivered", "failed", "unconfirmed", "sending", "not_sent"] as MessageHistoryEntry["status"][]).map((value) => ({ value, label: statusLabel(value) }))]} />
       </div>
@@ -518,7 +518,7 @@ const TeamsMessagesPageView = ({ draftStorageKey }: { draftStorageKey: string })
         <div className="space-y-1"><h3 className="font-medium text-white">Recipients</h3><p className="text-xs text-gray-400">Choose teams, then adjust the volunteer list as needed.</p></div>
         {teams.length ? <div className="space-y-1"><span className="block text-sm font-medium text-gray-200">Teams</span><DropdownMenu><DropdownMenuTrigger asChild><button type="button" aria-label="Teams" disabled={busy} className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md border border-gray-600 bg-neutral-900 px-3 text-left text-sm text-white outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"><span className="truncate">{activeTeamIds.length ? `${activeTeamIds.length} team${activeTeamIds.length === 1 ? "" : "s"} selected` : "Choose teams"}</span><ChevronDown className="size-4 shrink-0 text-gray-400" aria-hidden="true" /></button></DropdownMenuTrigger><DropdownMenuContent align="start" className="max-h-64 min-w-[var(--radix-dropdown-menu-trigger-width)]">{teams.map((team) => <DropdownMenuCheckboxItem key={team.teamId} checked={activeTeamIds.includes(team.teamId)} onCheckedChange={(checked) => { setSelectedTeamIds((current) => checked ? [...new Set([...current, team.teamId])] : current.filter((id) => id !== team.teamId)); setReview(null); setReviewMode(null); }} onSelect={(event) => event.preventDefault()}>{team.name}</DropdownMenuCheckboxItem>)}</DropdownMenuContent></DropdownMenu></div> : null}
         <div className="flex flex-wrap items-center justify-between gap-2"><Button variant="textLink" disabled={busy} onClick={() => changeSelection(eligibleMembers.map((member) => member.memberId), true)}>Select all eligible volunteers</Button><Button variant="textLink" disabled={busy || (!selected.length && !activeTeamIds.length)} onClick={clearSelection}>Clear selection</Button></div>
-        <Input label="Search volunteers" value={memberSearch} onChange={(value) => setMemberSearch(String(value))} placeholder="Search by name" />
+        <SearchInput label="Search volunteers" value={memberSearch} onChange={(value) => setMemberSearch(String(value))} placeholder="Search by name" />
         <div role="list" aria-label="Volunteers" className="max-h-40 overflow-y-auto rounded border border-gray-700 divide-y divide-gray-700">{shownMembers.map((member) => {
           const eligible = Boolean(pageData.smsEligibilityByMemberId?.[member.memberId]?.eligible);
           const eligibilityStatus = pageData.smsEligibilityByMemberId?.[member.memberId]?.status;

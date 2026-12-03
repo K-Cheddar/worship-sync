@@ -42,6 +42,8 @@ export type InputProps = Omit<HTMLProps<HTMLInputElement>, "onChange" | "value">
   inputWidth?: string;
   inputClassName?: string;
   endAdornment?: React.ReactNode;
+  /** Override the reserved right padding when an endAdornment contains multiple controls. */
+  trailingAdornmentPaddingClassName?: string;
   /** Shown below the input field, above error text */
   helperText?: string;
   /** Classes for the helper line (default suits dark toolbars / gray cards) */
@@ -123,6 +125,7 @@ const Input = ({
   inputWidth = "w-full",
   inputClassName,
   endAdornment: _endAdornment,
+  trailingAdornmentPaddingClassName,
   helperText,
   helperTextClassName,
   errorText,
@@ -294,7 +297,9 @@ const Input = ({
           // After inputClassName so px-* from callers cannot collapse clear-button room.
           // Important: callers may include px-* utilities whose generated
           // CSS order can otherwise override the clear-button padding.
-          hasTrailingAction ? "pr-10 !pr-10" : "pr-2",
+          hasTrailingAction
+            ? trailingAdornmentPaddingClassName ?? "pr-10 !pr-10"
+            : "pr-2",
         )}
         {...restForInput}
         type={type}

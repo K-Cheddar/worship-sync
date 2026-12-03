@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Check, ChevronDown, Search } from "lucide-react";
+import SearchInput from "./Input/SearchInput";
 import {
   Popover,
   PopoverContent,
@@ -127,13 +128,16 @@ const SearchableSelect = ({
               )}
               aria-hidden
             />
-            <input
+            <SearchInput
               autoFocus
+              label="Search options"
+              hideLabel
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={setQuery}
               placeholder="Search…"
-              className={cn(
-                "w-full bg-transparent text-sm focus:outline-none",
+              className="min-w-0 flex-1"
+              inputClassName={cn(
+                "h-8 min-h-0 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0",
                 isDark
                   ? "text-neutral-100 placeholder:text-neutral-400"
                   : isBoardAttendee

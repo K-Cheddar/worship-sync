@@ -409,10 +409,6 @@ export type ItemState = ItemProperties & {
   remoteUpdateReason?: "song-version-transition" | "song-content-conflict" | "song-recovery-discard-failed" | null;
   baseItem?: DBItem | null;
   pendingRemoteItem?: DBItem | null;
-  /** PouchDB leaf revisions shown by the generic item conflict prompt. */
-  pendingItemRevisionConflict?: { revisions: string[] };
-  /** Runtime-only revision leaves shown with the current conflict decision. */
-  pendingSongV2Conflicts?: { documentId: string; winningRevision: string; revisions: string[] }[];
   /** When set, SlideEditor should focus this box index then clear. Used after format when slide count changes. */
   restoreFocusToBox?: number | null;
   /** Editor-only: slide ids selected for subset background apply/clear (media actions). */

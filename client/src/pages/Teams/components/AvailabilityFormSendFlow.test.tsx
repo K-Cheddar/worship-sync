@@ -166,6 +166,28 @@ it("keeps selection through dialog filters and Back, and sends only from the rev
   await waitFor(() => expect(dispatchAvailabilityNotificationBatch).toHaveBeenCalledWith("church-1", batch.batchId, batch.approvalVersion));
 });
 
+it("leaves selected-only mode when the volunteer search changes", async () => {
+  const user = userEvent.setup();
+  render(<AvailabilityFormSendFlow
+    {...emptyHistoryProps} dialog churchId="church-1" form={form} members={[member, secondMember]}
+    positions={[]} teams={[]} recipients={[]}
+    eligibilityByMemberId={{ [member.memberId]: { eligible: true }, [secondMember.memberId]: { eligible: true } }}
+    onClose={jest.fn()}
+  />);
+  await user.click(screen.getByRole("button", { name: "Change recipients" }));
+  await user.click(screen.getByRole("checkbox", { name: "Sam Lee" }));
+  const search = screen.getByRole("textbox", { name: /Search volunteers/ });
+  await user.type(search, "Sam");
+  await user.click(screen.getByRole("button", { name: "Show selected" }));
+  expect(screen.getByRole("checkbox", { name: "Rae Kim" })).toBeChecked();
+  expect(screen.queryByRole("checkbox", { name: "Sam Lee" })).not.toBeInTheDocument();
+
+  await user.clear(search);
+  expect(screen.getByRole("checkbox", { name: "Sam Lee" })).toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: "Sam Lee" })).not.toBeChecked();
+  expect(screen.getByRole("checkbox", { name: "Rae Kim" })).toBeChecked();
+});
+
 it("cancels a prepared dialog without dispatching", async () => {
   const user = userEvent.setup();
   const onClose = jest.fn();

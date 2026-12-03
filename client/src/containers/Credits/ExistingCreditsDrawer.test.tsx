@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import ExistingCreditsDrawer from "./ExistingCreditsDrawer";
 import {
@@ -52,38 +52,30 @@ jest.mock("../../components/Button/Button", () => ({
     onClick,
     disabled,
     color,
+    type,
+    tabIndex,
+    onMouseDown,
+    "aria-label": ariaLabel,
   }: {
     children?: React.ReactNode;
     onClick?: () => void;
     disabled?: boolean;
     color?: string;
+    type?: "button" | "submit" | "reset";
+    tabIndex?: number;
+    onMouseDown?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+    "aria-label"?: string;
   }) => (
     <button
-      type="button"
+      type={type || "button"}
       onClick={onClick}
+      onMouseDown={onMouseDown}
       disabled={disabled}
-      aria-label={!children && color === "red" ? "Delete credit" : undefined}
+      tabIndex={tabIndex}
+      aria-label={ariaLabel || (!children && color === "red" ? "Delete credit" : undefined)}
     >
       {children}
     </button>
-  ),
-}));
-
-jest.mock("../../components/Input/Input", () => ({
-  __esModule: true,
-  default: ({
-    value,
-    onChange,
-  }: {
-    value: string;
-    onChange: (v: string | unknown) => void;
-  }) => (
-    <input
-      data-testid="search-input"
-      aria-label="Search"
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-    />
   ),
 }));
 
@@ -137,11 +129,11 @@ const mockState = {
   },
 };
 
-const makeMockDb = (name: string) => ({
+const makeMockDb = (name: string, indexCreditIds: string[] = ["c1"]) => ({
   name,
   get: jest.fn(async (id: string) => id === getCreditDocId("ol1", "c1")
     ? { _id: id, _rev: "1-credit", id: "c1", heading: "Speaker", text: "Jane Doe" }
-    : { _id: id, _rev: "1-index", creditIds: ["c1"] }),
+    : { _id: id, _rev: "1-index", creditIds: [...indexCreditIds] }),
   put: jest.fn(async () => ({ rev: "2-saved" })),
   remove: jest.fn(async () => ({ ok: true })),
 });
@@ -230,6 +222,84 @@ describe("ExistingCreditsDrawer", () => {
 
     expect(getAllCreditDocsForOutline).not.toHaveBeenCalled();
   });
+
+  it("clears a pending credits search immediately without restoring the old query", async () => {
+    (getAllCreditDocsForOutline as jest.Mock).mockResolvedValueOnce([
+      {
+        _id: getCreditDocId("ol1", "c1"),
+        id: "c1",
+        heading: "Speaker",
+        text: "Jane Doe",
+        docType: "credit",
+      },
+      {
+        _id: getCreditDocId("ol1", "c2"),
+        id: "c2",
+        heading: "Musician",
+        text: "David Ray",
+        docType: "credit",
+      },
+    ]);
+    render(
+      <ExistingCreditsDrawer
+        isOpen
+        onClose={jest.fn()}
+        db={mockDb as unknown as PouchDB.Database}
+        outlineId="ol1"
+        currentListIds={[]}
+        isMobile={false}
+      />,
+    );
+
+    await screen.findByText("Musician");
+    const search = screen.getByRole("textbox", { name: "Search:" });
+    fireEvent.change(search, { target: { value: "Jane" } });
+    await waitFor(() => expect(screen.queryByText("Musician")).not.toBeInTheDocument());
+    fireEvent.change(search, { target: { value: "no matching credit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+
+    expect(search).toHaveValue("");
+    expect(screen.getByText("Speaker")).toBeInTheDocument();
+    expect(screen.getByText("Musician")).toBeInTheDocument();
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+    expect(search).toHaveValue("");
+    expect(screen.getByText("Speaker")).toBeInTheDocument();
+    expect(screen.getByText("Musician")).toBeInTheDocument();
+  });
+
+  it.each(["single", "bulk"] as const)(
+    "removes a concurrently added target from the stored index through the %s delete path",
+    async (path) => {
+      const user = userEvent.setup();
+      mockDb = makeMockDb("church-A", ["remote", "c1", "other"]);
+      mockGlobalDb = mockDb as unknown as PouchDB.Database;
+      render(
+        <ExistingCreditsDrawer
+          isOpen
+          onClose={jest.fn()}
+          db={mockDb as unknown as PouchDB.Database}
+          outlineId="ol1"
+          currentListIds={[]}
+          isMobile={false}
+        />,
+      );
+
+      if (path === "single") {
+        await screen.findByRole("button", { name: "Add to list" });
+        await user.click(screen.getByRole("button", { name: "Delete credit" }));
+        await user.click(screen.getAllByRole("button", { name: "Delete credit" })[1]);
+      } else {
+        await screen.findByRole("button", { name: "Add to list" });
+        await user.click(screen.getByRole("button", { name: "Delete all unused (1)" }));
+        await user.click(screen.getByRole("button", { name: "Delete all unused" }));
+      }
+
+      await waitFor(() => expect(mockDb.remove).toHaveBeenCalledTimes(1));
+      expect(mockDb.put).toHaveBeenCalledWith(expect.objectContaining({
+        creditIds: ["remote", "other"],
+      }));
+    },
+  );
 
   it("keeps a pending delete on its original church and suppresses its stale broadcast", async () => {
     const user = userEvent.setup();

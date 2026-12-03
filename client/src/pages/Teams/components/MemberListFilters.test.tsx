@@ -117,6 +117,37 @@ describe("MemberListFilterToolbar", () => {
       positionIds: [],
     });
   });
+
+  it("clears the search while preserving separately applied filters", async () => {
+    const user = userEvent.setup();
+    const onListQueryChange = jest.fn();
+    const filters = {
+      ...emptyMemberListFilters(),
+      teamIds: ["team-1"],
+      includeArchived: true,
+    };
+
+    render(
+      <MemberListFilterToolbar
+        data={filterData}
+        listQuery="Jordan"
+        onListQueryChange={onListQueryChange}
+        filters={filters}
+        onFiltersChange={() => undefined}
+        filtersOpen={false}
+        onFiltersOpenChange={() => undefined}
+        onClearFilters={() => undefined}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+
+    expect(onListQueryChange).toHaveBeenCalledWith("");
+    expect(screen.getByRole("button", { name: "Filter members, 2 selected" })).toBeInTheDocument();
+    const activeFilters = screen.getByRole("group", { name: "Active member filters" });
+    expect(within(activeFilters).getByText("Team: Production")).toBeInTheDocument();
+    expect(within(activeFilters).getByText("Show archived")).toBeInTheDocument();
+  });
 });
 
 describe("MemberFilterPanel", () => {

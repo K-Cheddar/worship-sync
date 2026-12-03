@@ -50,7 +50,7 @@ type LocalReplicationBatchEntry = {
   databaseCategory: string;
   replicationKind: string;
   batchNumber: number;
-  pendingChangeRows: number | null;
+  lastObservedPendingChangeRows: number | null;
   uniqueDocumentCount: number;
   totalIncomingLeafRevisions: number;
   maxLeafCountPerDocument: number;
@@ -61,6 +61,10 @@ type LocalReplicationBatchEntry = {
   remoteFetchHeadersDurationMs: number | null;
   indexedDbWriteDurationMs: number | null;
   writeTransactionCount: number | null;
+  committedWriteTransactionCount: number | null;
+  failedWriteTransactionCount: number | null;
+  unattemptedWriteTransactionCount: number | null;
+  failedDocumentCount: number | null;
   boundedWriteTransactionCount: number | null;
   maxWriteTransactionSize: number | null;
   heapBeforeMb: number | null;
@@ -74,7 +78,7 @@ export type ReplicationBatchDiagnosticSnapshot = {
   batchNumber: number;
   databaseCategory: string;
   replicationKind: string;
-  pendingChangeRows: number | null;
+  lastObservedPendingChangeRows: number | null;
   uniqueDocumentCount: number;
   totalIncomingLeafRevisions: number;
   maxLeafCountPerDocument: number;
@@ -85,6 +89,10 @@ export type ReplicationBatchDiagnosticSnapshot = {
   processingDurationMs: number | null;
   remoteFetchHeadersDurationMs: number | null;
   writeTransactionCount: number;
+  committedWriteTransactionCount: number;
+  failedWriteTransactionCount: number;
+  unattemptedWriteTransactionCount: number;
+  failedDocumentCount: number;
   boundedWriteTransactionCount: number;
   boundedRevisionWriteCount: number;
   maxWriteTransactionSize: number;
@@ -102,7 +110,7 @@ export type ReplicationBatchDiagnosticToken = {
   batchNumber: number;
   databaseCategory: string;
   replicationKind: string;
-  pendingChangeRows: number | null;
+  lastObservedPendingChangeRows: number | null;
   summary: RevisionBatchComplexity;
   diagnosticScope: DiagnosticScope | null;
   scopeGeneration: number;
@@ -159,6 +167,7 @@ let scopeRequestGeneration = 0;
 let scopeConfigurationRequest = 0;
 let requestedScopeIdentity = "";
 const activeDiagnosticTokens = new Set<ReplicationBatchDiagnosticToken>();
+const scopeMutationQueues = new Map<string, Promise<unknown>>();
 const sessionId = createOpaqueSessionId();
 
 function createOpaqueSessionId() {
@@ -178,6 +187,42 @@ const activeSessionsStorageKey = (scopeHash: string) =>
   `${REPLICATION_DIAGNOSTIC_STORAGE_PREFIX}.sessions:${scopeHash}`;
 const currentTime = () => Date.now();
 const rounded = (value: number) => Math.round(value * 10) / 10;
+
+const withScopeLock = <T,>(scopeHash: string, mutation: () => T | Promise<T>): Promise<T> => {
+  const locks = typeof navigator === "undefined"
+    ? undefined
+    : (navigator as Navigator & { locks?: { request: <R>(name: string, callback: () => R | Promise<R>) => Promise<R> } }).locks;
+  if (locks?.request) {
+    return locks.request(`${REPLICATION_DIAGNOSTIC_STORAGE_PREFIX}:${scopeHash}`, mutation);
+  }
+
+  const previous = scopeMutationQueues.get(scopeHash);
+  if (!previous) {
+    try {
+      const result = mutation();
+      if (result && typeof (result as Promise<T>).then === "function") {
+        const queued = Promise.resolve(result);
+        scopeMutationQueues.set(scopeHash, queued);
+        const release = () => {
+          if (scopeMutationQueues.get(scopeHash) === queued) scopeMutationQueues.delete(scopeHash);
+        };
+        void queued.then(release, release);
+        return queued;
+      }
+      return Promise.resolve(result as T);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  const queued = previous.then(mutation);
+  scopeMutationQueues.set(scopeHash, queued);
+  const release = () => {
+    if (scopeMutationQueues.get(scopeHash) === queued) scopeMutationQueues.delete(scopeHash);
+  };
+  void queued.then(release, release);
+  return queued as Promise<T>;
+};
 
 const toMegabytes = (bytes: number) => rounded(bytes / (1024 * 1024));
 
@@ -261,6 +306,27 @@ const saveLocalHistory = (scopeHash: string, entries: LocalReplicationBatchEntry
   }
 };
 
+const updateLocalHistory = (
+  scopeHash: string,
+  update: (entries: LocalReplicationBatchEntry[]) => LocalReplicationBatchEntry[],
+) => withScopeLock(scopeHash, () => {
+  const entries = loadLocalHistory(scopeHash);
+  const updated = update(entries);
+  saveLocalHistory(scopeHash, updated);
+  return updated;
+});
+
+const addLocalHistoryEntryWithLease = (
+  scopeHash: string,
+  entry: LocalReplicationBatchEntry,
+) => withScopeLock(scopeHash, () => {
+  const entries = loadLocalHistory(scopeHash);
+  saveLocalHistory(scopeHash, [...entries, entry]);
+  const sessions = readActiveSessions(scopeHash);
+  sessions[sessionId] = currentTime();
+  writeLocalJson(activeSessionsStorageKey(scopeHash), sessions);
+});
+
 const readActiveSessions = (scopeHash: string) => {
   const sessions = readLocalJson<Record<string, number>>(activeSessionsStorageKey(scopeHash), {});
   if (!sessions || typeof sessions !== "object" || Array.isArray(sessions)) return {};
@@ -272,12 +338,14 @@ const readActiveSessions = (scopeHash: string) => {
 
 const touchActiveSession = (scopeHash: string) => {
   if (typeof window === "undefined") return;
-  const sessions = readActiveSessions(scopeHash);
-  sessions[sessionId] = currentTime();
-  writeLocalJson(activeSessionsStorageKey(scopeHash), sessions);
+  return withScopeLock(scopeHash, () => {
+    const sessions = readActiveSessions(scopeHash);
+    sessions[sessionId] = currentTime();
+    writeLocalJson(activeSessionsStorageKey(scopeHash), sessions);
+  }).catch(() => {});
 };
 
-const releaseActiveSession = (scopeHash: string) => {
+const releaseActiveSessionWithinLock = (scopeHash: string) => {
   if (typeof window === "undefined") return;
   const sessions = readActiveSessions(scopeHash);
   delete sessions[sessionId];
@@ -292,27 +360,32 @@ const releaseActiveSession = (scopeHash: string) => {
   }
 };
 
+const releaseActiveSession = (scopeHash: string) =>
+  withScopeLock(scopeHash, () => releaseActiveSessionWithinLock(scopeHash)).catch(() => {});
+
 const retireDiagnosticScope = (scopeHash: string) => {
   if (typeof window === "undefined") return;
-  const entries = loadLocalHistory(scopeHash).map((entry) =>
-    entry.ownerSessionId === sessionId &&
-    (entry.status === "pending" || entry.status === "writes-complete")
-      ? { ...entry, status: "cancelled" as const, updatedAt: currentTime() }
-      : entry,
-  );
-  saveLocalHistory(scopeHash, entries);
-  releaseActiveSession(scopeHash);
-  if (Object.keys(readActiveSessions(scopeHash)).length > 0) return;
-  try {
-    window.localStorage.removeItem(historyStorageKey(scopeHash));
-  } catch {
-    // Diagnostic cleanup must not affect synchronization.
-  }
+  return withScopeLock(scopeHash, () => {
+    const entries = loadLocalHistory(scopeHash).map((entry) =>
+      entry.ownerSessionId === sessionId &&
+      (entry.status === "pending" || entry.status === "writes-complete")
+        ? { ...entry, status: "cancelled" as const, updatedAt: currentTime() }
+        : entry,
+    );
+    saveLocalHistory(scopeHash, entries);
+    releaseActiveSessionWithinLock(scopeHash);
+    if (Object.keys(readActiveSessions(scopeHash)).length > 0) return;
+    try {
+      window.localStorage.removeItem(historyStorageKey(scopeHash));
+    } catch {
+      // Diagnostic cleanup must not affect synchronization.
+    }
+  });
 };
 
-const keepSessionLease = (scopeHash: string) => {
+const keepSessionLease = (scopeHash: string, touchImmediately = true) => {
   leaseScopeHash = scopeHash;
-  touchActiveSession(scopeHash);
+  if (touchImmediately) void touchActiveSession(scopeHash);
   if (leaseTimer === null && typeof window !== "undefined") {
     leaseTimer = window.setInterval(() => {
       if (leaseScopeHash) touchActiveSession(leaseScopeHash);
@@ -356,7 +429,7 @@ const scheduleInterruptedBatchRecoveryCheck = (
   if (!Number.isFinite(nextCheckAt)) return;
   recoveryTimer = window.setTimeout(() => {
     if (generation !== scopeRequestGeneration) return;
-    void configureReplicationDiagnosticScope(identity);
+    void configureReplicationDiagnosticScope(identity).catch(() => {});
   }, Math.max(1_000, nextCheckAt - now));
 };
 
@@ -406,7 +479,7 @@ export const configureReplicationDiagnosticScope = async (
       recoveryTimer = null;
     }
     const retiringScopeHash = leaseScopeHash ?? oldScopeHash;
-    if (retiringScopeHash) retireDiagnosticScope(retiringScopeHash);
+    if (retiringScopeHash) void Promise.resolve(retireDiagnosticScope(retiringScopeHash)).catch(() => {});
     leaseScopeHash = null;
     diagnosticScope = null;
   }
@@ -421,13 +494,12 @@ export const configureReplicationDiagnosticScope = async (
     hashIdentifier(identity.deviceId || ""),
   ]);
   if (generation !== scopeRequestGeneration) {
-    if (scopeHash) retireDiagnosticScope(scopeHash);
     return { recoveredInterruptedBatches: 0 };
   }
   if (configurationRequest !== scopeConfigurationRequest) return { recoveredInterruptedBatches: 0 };
   if (!scopeHash) return { recoveredInterruptedBatches: 0 };
 
-  if (diagnosticScope?.scopeHash !== scopeHash) {
+  if (diagnosticScope && diagnosticScope.scopeHash !== scopeHash) {
     details = [];
     recoveredBatches = [];
     boundedBatches = 0;
@@ -438,51 +510,58 @@ export const configureReplicationDiagnosticScope = async (
   diagnosticScope = { scopeHash, churchHash, deviceHash };
 
   if (typeof window === "undefined") return { recoveredInterruptedBatches: 0 };
-  const now = currentTime();
-  const activeSessions = readActiveSessions(scopeHash);
-  const entries = loadLocalHistory(scopeHash);
-  let recovered = 0;
-  const updated = entries.map((entry) => {
-    const pending = entry.status === "pending" || entry.status === "writes-complete";
-    const stale = now - entry.updatedAt >= REPLICATION_DIAGNOSTIC_STALE_AFTER_MS;
-    const activeOwner = now - (activeSessions[entry.ownerSessionId] ?? 0) < REPLICATION_DIAGNOSTIC_ACTIVE_SESSION_MS;
-    if (!pending || !stale || activeOwner || entry.interruptionReportedAt) return entry;
+  return await withScopeLock(scopeHash, () => {
+    if (generation !== scopeRequestGeneration) return { recoveredInterruptedBatches: 0 };
+    const now = currentTime();
+    const activeSessions = readActiveSessions(scopeHash);
+    const entries = loadLocalHistory(scopeHash);
+    let recovered = 0;
+    const updated = entries.map((entry) => {
+      const pending = entry.status === "pending" || entry.status === "writes-complete";
+      const stale = now - entry.updatedAt >= REPLICATION_DIAGNOSTIC_STALE_AFTER_MS;
+      const activeOwner = now - (activeSessions[entry.ownerSessionId] ?? 0) < REPLICATION_DIAGNOSTIC_ACTIVE_SESSION_MS;
+      if (!pending || !stale || activeOwner || entry.interruptionReportedAt) return entry;
 
-    recovered += 1;
-    const suspected: LocalReplicationBatchEntry = {
-      ...entry,
-      status: "suspected-interruption",
-      updatedAt: now,
-      interruptionReportedAt: now,
-    };
-    recoveredBatches.push(toRecoveredSnapshot(suspected));
-    reportReplicationSentryEvent("interrupted", {
-      databaseCategory: entry.databaseCategory,
-      replicationKind: entry.replicationKind,
-      batchNumber: entry.batchNumber,
-      pendingChangeRows: entry.pendingChangeRows,
-      uniqueDocumentCount: entry.uniqueDocumentCount,
-      totalIncomingLeafRevisions: entry.totalIncomingLeafRevisions,
-      maxLeafCountPerDocument: entry.maxLeafCountPerDocument,
-      maxRevisionHistoryDepth: entry.maxRevisionHistoryDepth,
-      estimatedMetadataComplexity: entry.estimatedMetadataComplexity,
-      boundedWriteProcessingActivated: entry.boundedWriteProcessingActivated,
-      processingDurationMs: entry.processingDurationMs,
-      remoteFetchHeadersDurationMs: entry.remoteFetchHeadersDurationMs,
-      indexedDbWriteDurationMs: entry.indexedDbWriteDurationMs,
-      writeTransactionCount: entry.writeTransactionCount,
-      boundedWriteTransactionCount: entry.boundedWriteTransactionCount,
-      maxWriteTransactionSize: entry.maxWriteTransactionSize,
-      heapBeforeMb: entry.heapBeforeMb,
-      heapAfterMb: entry.heapAfterMb,
-      highestSampledHeapMb: entry.highestSampledHeapMb,
-      outcome: "suspected-interruption",
-    }, "warning");
-    return suspected;
-  });
-  saveLocalHistory(scopeHash, updated);
-  scheduleInterruptedBatchRecoveryCheck(identity, generation, updated, activeSessions);
-  return { recoveredInterruptedBatches: recovered };
+      recovered += 1;
+      const suspected: LocalReplicationBatchEntry = {
+        ...entry,
+        status: "suspected-interruption",
+        updatedAt: now,
+        interruptionReportedAt: now,
+      };
+      recoveredBatches.push(toRecoveredSnapshot(suspected));
+      reportReplicationSentryEvent("interrupted", {
+        databaseCategory: entry.databaseCategory,
+        replicationKind: entry.replicationKind,
+        batchNumber: entry.batchNumber,
+        lastObservedPendingChangeRows: entry.lastObservedPendingChangeRows,
+        uniqueDocumentCount: entry.uniqueDocumentCount,
+        totalIncomingLeafRevisions: entry.totalIncomingLeafRevisions,
+        maxLeafCountPerDocument: entry.maxLeafCountPerDocument,
+        maxRevisionHistoryDepth: entry.maxRevisionHistoryDepth,
+        estimatedMetadataComplexity: entry.estimatedMetadataComplexity,
+        boundedWriteProcessingActivated: entry.boundedWriteProcessingActivated,
+        processingDurationMs: entry.processingDurationMs,
+        remoteFetchHeadersDurationMs: entry.remoteFetchHeadersDurationMs,
+        indexedDbWriteDurationMs: entry.indexedDbWriteDurationMs,
+        writeTransactionCount: entry.writeTransactionCount,
+        committedWriteTransactionCount: entry.committedWriteTransactionCount,
+        failedWriteTransactionCount: entry.failedWriteTransactionCount,
+        unattemptedWriteTransactionCount: entry.unattemptedWriteTransactionCount,
+        failedDocumentCount: entry.failedDocumentCount,
+        boundedWriteTransactionCount: entry.boundedWriteTransactionCount,
+        maxWriteTransactionSize: entry.maxWriteTransactionSize,
+        heapBeforeMb: entry.heapBeforeMb,
+        heapAfterMb: entry.heapAfterMb,
+        highestSampledHeapMb: entry.highestSampledHeapMb,
+        outcome: "suspected-interruption",
+      }, "warning");
+      return suspected;
+    });
+    saveLocalHistory(scopeHash, updated);
+    scheduleInterruptedBatchRecoveryCheck(identity, generation, updated, activeSessions);
+    return { recoveredInterruptedBatches: recovered };
+  }).catch(() => ({ recoveredInterruptedBatches: 0 }));
 };
 
 function createLocalEntry(
@@ -502,7 +581,7 @@ function createLocalEntry(
     databaseCategory: token.databaseCategory,
     replicationKind: token.replicationKind,
     batchNumber: token.batchNumber,
-    pendingChangeRows: token.pendingChangeRows,
+    lastObservedPendingChangeRows: token.lastObservedPendingChangeRows,
     uniqueDocumentCount: summary.uniqueDocumentCount,
     totalIncomingLeafRevisions: summary.incomingLeafRevisionCount,
     maxLeafCountPerDocument: summary.maxLeafCountPerDocument,
@@ -513,6 +592,10 @@ function createLocalEntry(
     remoteFetchHeadersDurationMs: token.fetchHeadersDurationMs,
     indexedDbWriteDurationMs: null,
     writeTransactionCount: null,
+    committedWriteTransactionCount: null,
+    failedWriteTransactionCount: null,
+    unattemptedWriteTransactionCount: null,
+    failedDocumentCount: null,
     boundedWriteTransactionCount: null,
     maxWriteTransactionSize: null,
     heapBeforeMb: token.heapBeforeMb,
@@ -525,12 +608,14 @@ const upsertLocalEntry = (
   token: ReplicationBatchDiagnosticToken,
   update: Partial<LocalReplicationBatchEntry>,
 ) => {
-  if (!diagnosticScope || !token.localEntryId || typeof window === "undefined") return;
-  const entries = loadLocalHistory(diagnosticScope.scopeHash);
-  const index = entries.findIndex((entry) => entry.id === token.localEntryId);
-  if (index < 0) return;
-  entries[index] = { ...entries[index], ...update, updatedAt: currentTime() };
-  saveLocalHistory(diagnosticScope.scopeHash, entries);
+  const scopeHash = token.diagnosticScope?.scopeHash;
+  if (!scopeHash || !token.localEntryId || typeof window === "undefined") return;
+  void updateLocalHistory(scopeHash, (entries) => {
+    const index = entries.findIndex((entry) => entry.id === token.localEntryId);
+    if (index < 0) return entries;
+    entries[index] = { ...entries[index], ...update, updatedAt: currentTime() };
+    return entries;
+  }).catch(() => {});
 };
 
 function getRuntimeContext(scope: DiagnosticScope | null = diagnosticScope) {
@@ -588,7 +673,7 @@ export const beginReplicationBatchDiagnostics = (
   options: {
     databaseCategory: string;
     replicationKind: string;
-    pendingChangeRows?: number | null;
+    lastObservedPendingChangeRows?: number | null;
     fetchHeadersDurationMs?: number | null;
     detailed: boolean;
   },
@@ -604,6 +689,10 @@ export const beginReplicationBatchDiagnostics = (
   const metrics: RevisionWriteMetrics = {
     processingDurationMs: 0,
     writeTransactionCount: 0,
+    committedWriteTransactionCount: 0,
+    failedWriteTransactionCount: 0,
+    unattemptedWriteTransactionCount: 0,
+    failedDocumentCount: 0,
     boundedWriteTransactionCount: 0,
     boundedRevisionWriteCount: 0,
     maxWriteTransactionSize: 0,
@@ -615,7 +704,9 @@ export const beginReplicationBatchDiagnostics = (
     batchNumber,
     databaseCategory: options.databaseCategory,
     replicationKind: options.replicationKind,
-    pendingChangeRows: Number.isFinite(options.pendingChangeRows) ? Number(options.pendingChangeRows) : null,
+    lastObservedPendingChangeRows: Number.isFinite(options.lastObservedPendingChangeRows)
+      ? Number(options.lastObservedPendingChangeRows)
+      : null,
     summary,
     diagnosticScope,
     scopeGeneration: scopeRequestGeneration,
@@ -636,11 +727,9 @@ export const beginReplicationBatchDiagnostics = (
   if (candidate && diagnosticScope) {
     const localEntry = createLocalEntry(token);
     if (localEntry) {
-      const entries = loadLocalHistory(diagnosticScope.scopeHash);
-      entries.push(localEntry);
-      saveLocalHistory(diagnosticScope.scopeHash, entries);
+      void addLocalHistoryEntryWithLease(diagnosticScope.scopeHash, localEntry).catch(() => {});
       activeLocalEntryIds.add(id);
-      keepSessionLease(diagnosticScope.scopeHash);
+      keepSessionLease(diagnosticScope.scopeHash, false);
     }
   }
 
@@ -650,7 +739,7 @@ export const beginReplicationBatchDiagnostics = (
       batchNumber,
       databaseCategory: options.databaseCategory,
       replicationKind: options.replicationKind,
-      pendingChangeRows: token.pendingChangeRows,
+      lastObservedPendingChangeRows: token.lastObservedPendingChangeRows,
       uniqueDocumentCount: summary.uniqueDocumentCount,
       totalIncomingLeafRevisions: summary.incomingLeafRevisionCount,
       maxLeafCountPerDocument: summary.maxLeafCountPerDocument,
@@ -661,6 +750,10 @@ export const beginReplicationBatchDiagnostics = (
       processingDurationMs: null,
       remoteFetchHeadersDurationMs: token.fetchHeadersDurationMs,
       writeTransactionCount: 0,
+      committedWriteTransactionCount: 0,
+      failedWriteTransactionCount: 0,
+      unattemptedWriteTransactionCount: 0,
+      failedDocumentCount: 0,
       boundedWriteTransactionCount: 0,
       boundedRevisionWriteCount: 0,
       maxWriteTransactionSize: 0,
@@ -695,6 +788,8 @@ export const recordReplicationWriteTransaction = (
   transaction: RevisionWriteTransaction,
 ) => {
   token.metrics.writeTransactionCount += 1;
+  token.metrics.committedWriteTransactionCount += transaction.outcome === "committed" ? 1 : 0;
+  token.metrics.failedWriteTransactionCount += transaction.outcome === "failed" ? 1 : 0;
   token.metrics.boundedWriteTransactionCount += transaction.bounded ? 1 : 0;
   token.metrics.boundedRevisionWriteCount += transaction.bounded ? transaction.documentCount : 0;
   token.metrics.maxWriteTransactionSize = Math.max(token.metrics.maxWriteTransactionSize, transaction.documentCount);
@@ -712,6 +807,10 @@ const updateDetailedSnapshot = (
   if (!entry) return;
   entry.processingDurationMs = rounded(metrics.processingDurationMs);
   entry.writeTransactionCount = metrics.writeTransactionCount;
+  entry.committedWriteTransactionCount = metrics.committedWriteTransactionCount;
+  entry.failedWriteTransactionCount = metrics.failedWriteTransactionCount;
+  entry.unattemptedWriteTransactionCount = metrics.unattemptedWriteTransactionCount;
+  entry.failedDocumentCount = metrics.failedDocumentCount;
   entry.boundedWriteTransactionCount = metrics.boundedWriteTransactionCount;
   entry.boundedRevisionWriteCount = metrics.boundedRevisionWriteCount;
   entry.maxWriteTransactionSize = metrics.maxWriteTransactionSize;
@@ -762,6 +861,10 @@ export const finishReplicationBatchDiagnostics = (
     processingDurationMs: rounded(metrics.processingDurationMs),
     indexedDbWriteDurationMs: rounded(metrics.totalWriteDurationMs),
     writeTransactionCount: metrics.writeTransactionCount,
+    committedWriteTransactionCount: metrics.committedWriteTransactionCount,
+    failedWriteTransactionCount: metrics.failedWriteTransactionCount,
+    unattemptedWriteTransactionCount: metrics.unattemptedWriteTransactionCount,
+    failedDocumentCount: metrics.failedDocumentCount,
     boundedWriteTransactionCount: metrics.boundedWriteTransactionCount,
     maxWriteTransactionSize: metrics.maxWriteTransactionSize,
     heapAfterMb,
@@ -778,7 +881,7 @@ export const finishReplicationBatchDiagnostics = (
       databaseCategory: token.databaseCategory,
       replicationKind: token.replicationKind,
       batchNumber: token.batchNumber,
-      pendingChangeRows: token.pendingChangeRows,
+      lastObservedPendingChangeRows: token.lastObservedPendingChangeRows,
       uniqueDocumentCount: token.summary.uniqueDocumentCount,
       totalIncomingLeafRevisions: token.summary.incomingLeafRevisionCount,
       maxLeafCountPerDocument: token.summary.maxLeafCountPerDocument,
@@ -795,6 +898,10 @@ export const finishReplicationBatchDiagnostics = (
       heapSamples: token.heapSamples,
       boundedWriteProcessingActivated: token.boundedWriteProcessingActivated,
       writeTransactionCount: metrics.writeTransactionCount,
+      committedWriteTransactionCount: metrics.committedWriteTransactionCount,
+      failedWriteTransactionCount: metrics.failedWriteTransactionCount,
+      unattemptedWriteTransactionCount: metrics.unattemptedWriteTransactionCount,
+      failedDocumentCount: metrics.failedDocumentCount,
       boundedWriteTransactionCount: metrics.boundedWriteTransactionCount,
       boundedRevisionWriteCount: metrics.boundedRevisionWriteCount,
       maxWriteTransactionSize: metrics.maxWriteTransactionSize,

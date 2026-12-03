@@ -94,18 +94,22 @@ jest.mock("./ToolbarElements/ToolbarButton", () => ({
   default: ({
     children,
     hidden,
+    isActive,
     onClick,
     to,
   }: {
     children?: ReactNode;
     hidden?: boolean;
+    isActive?: boolean;
     onClick?: () => void;
     to?: string;
   }) =>
     hidden ? null : to ? (
-      <a href={to}>{children}</a>
+      <a href={to} data-active={isActive}>
+        {children}
+      </a>
     ) : (
-      <button type="button" onClick={onClick}>
+      <button type="button" onClick={onClick} data-active={isActive}>
         {children}
       </button>
     ),
@@ -249,6 +253,9 @@ const renderToolbar = ({
   isMobile?: boolean;
   shouldSendTo?: ShouldSendTo;
 }) => {
+  if (workspaceMode) {
+    localStorage.setItem("worshipsync_presentation_controller_mode", workspaceMode);
+  }
   mockState = {
     undoable: {
       present: {
@@ -561,6 +568,53 @@ describe("Toolbar", () => {
     expect(screen.getByTestId("full-user")).toBeInTheDocument();
   });
 
+  it("shows Configurations by default in Edit mode when there is no active item", () => {
+    renderToolbar({
+      access: "full",
+      itemType: "",
+      lastControllerConfigurationRoute: "/controller/displays",
+      workspaceMode: "edit",
+    });
+
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "href",
+      "/controller/displays",
+    );
+    expect(screen.getByRole("link", { name: "Preferences" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Quick Links" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Displays" })).toBeInTheDocument();
+    expect(screen.getByTestId("videos-button")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "All Tools" })).not.toBeInTheDocument();
+    expect(mockPathname).toBe("/controller");
+  });
+
+  it("shows Configurations after switching from Present to Edit with no item selected", () => {
+    renderToolbar({ access: "full", itemType: "", workspaceMode: "present" });
+
+    expect(screen.queryByRole("link", { name: "Preferences" })).not.toBeInTheDocument();
+    expect(mockDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "preferences/setToolbarSection",
+        payload: "slide-tools",
+      }),
+    );
+    act(() => screen.getByRole("button", { name: "Edit" }).click());
+
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(screen.getByRole("link", { name: "Preferences" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Quick Links" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Displays" })).toBeInTheDocument();
+    expect(screen.getByTestId("videos-button")).toBeInTheDocument();
+    expect(mockPathname).toBe("/controller");
+  });
+
   it("does not change presentation state when switching workspace modes", () => {
     renderToolbar({ access: "full", itemType: "song", workspaceMode: "present" });
     const presentationItem = { ...mockState.undoable.present.item };
@@ -578,7 +632,7 @@ describe("Toolbar", () => {
     expect(screen.queryByRole("button", { name: "All Tools" })).not.toBeInTheDocument();
   });
 
-  it("hides item tools and closes the drawer when the active item is cleared", () => {
+  it("returns to Configurations and keeps All Tools closed when the active item is cleared", () => {
     const { rerender } = renderToolbar({ access: "full", itemType: "song", workspaceMode: "edit" });
     act(() => screen.getByRole("button", { name: "Edit" }).click());
     act(() => screen.getByRole("button", { name: "All Tools" }).click());
@@ -596,14 +650,27 @@ describe("Toolbar", () => {
     );
     mockState.undoable.present.item.type = "";
     refresh();
-    expect(screen.getByTestId("toolbar-contextual-row")).toHaveClass("hidden");
-    expect(screen.getByTestId("all-tools-drawer")).toHaveAttribute("data-open", "false");
+    expect(screen.getByTestId("toolbar-contextual-row")).not.toHaveClass("hidden");
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(screen.getByRole("link", { name: "Preferences" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Quick Links" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Displays" })).toBeInTheDocument();
+    expect(screen.queryByTestId("all-tools-drawer")).not.toBeInTheDocument();
 
+    mockState.undoable.present.item._id = "item-b";
     mockState.undoable.present.item.type = "song";
     refresh();
     expect(screen.getByTestId("toolbar-contextual-row")).not.toHaveClass("hidden");
     expect(screen.getByTestId("all-tools-drawer")).toHaveAttribute("data-open", "false");
     expect(screen.getByRole("button", { name: "All Tools" })).toBeInTheDocument();
+    expect(screen.getByText("Slide Tools Panel")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "false",
+    );
   });
 
   it("shows slide and box tools for music access on song items", () => {
@@ -631,6 +698,27 @@ describe("Toolbar", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each([
+    { access: "music" as const, preferences: true, quickLinks: false, displays: false },
+    { access: "view" as const, preferences: false, quickLinks: false, displays: false },
+  ])("keeps empty-workspace configuration controls permission-aware for $access access", ({
+    access,
+    preferences,
+    quickLinks,
+    displays,
+  }) => {
+    renderToolbar({ access, itemType: "", workspaceMode: "edit" });
+
+    const configurations =
+      screen.queryByRole("link", { name: "Configurations" }) ??
+      screen.getByRole("button", { name: "Configurations" });
+    expect(configurations).toHaveAttribute("data-active", "true");
+    expect(Boolean(screen.queryByRole("link", { name: "Preferences" }))).toBe(preferences);
+    expect(Boolean(screen.queryByRole("link", { name: "Quick Links" }))).toBe(quickLinks);
+    expect(Boolean(screen.queryByRole("link", { name: "Displays" }))).toBe(displays);
+    expect(screen.getByTestId("videos-button")).toBeInTheDocument();
+  });
+
   it("renders Configurations as a link to the last saved configuration route", () => {
     renderToolbar({
       access: "full",
@@ -641,6 +729,27 @@ describe("Toolbar", () => {
     const settings = screen.getByRole("link", { name: "Configurations" });
     expect(settings).toHaveAttribute("href", "/controller/preferences");
     expect(screen.queryByRole("link", { name: "Service Planning" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the current configuration route selected and remembered", () => {
+    mockPathname = "/controller/displays";
+    renderToolbar({ access: "full", itemType: "", workspaceMode: "edit" });
+
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(screen.getByRole("link", { name: "Displays" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(mockDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "preferences/setLastControllerConfigurationRoute",
+        payload: "/controller/displays",
+      }),
+    );
+    expect(mockPathname).toBe("/controller/displays");
   });
 
   it("falls back to preferences for Configurations when no other tab was saved", () => {
@@ -715,6 +824,36 @@ describe("Toolbar", () => {
     expect(screen.getByText("Undo")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "All Tools" })).toBeInTheDocument();
     expect(screen.getByTestId("full-user")).toBeInTheDocument();
+  });
+
+  it("shows the permission-aware Configurations section on an empty auxiliary workspace", () => {
+    mockControllerBasePath = "/aux-controller/ctrl_lobby";
+    mockPathname = "/aux-controller/ctrl_lobby";
+    renderToolbar({
+      access: "full",
+      itemType: "",
+      variant: "aux",
+      workspaceMode: "edit",
+    });
+
+    expect(screen.getByRole("link", { name: "Configurations" })).toHaveAttribute(
+      "data-active",
+      "true",
+    );
+    expect(screen.getByRole("link", { name: "Preferences" })).toHaveAttribute(
+      "href",
+      "/aux-controller/ctrl_lobby/preferences",
+    );
+    expect(screen.getByRole("link", { name: "Quick Links" })).toHaveAttribute(
+      "href",
+      "/aux-controller/ctrl_lobby/quick-links",
+    );
+    expect(screen.getByRole("link", { name: "Displays" })).toHaveAttribute(
+      "href",
+      "/aux-controller/ctrl_lobby/displays",
+    );
+    expect(screen.getByTestId("videos-button")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "All Tools" })).not.toBeInTheDocument();
   });
 
   it("renders Configurations as a button for view access", () => {

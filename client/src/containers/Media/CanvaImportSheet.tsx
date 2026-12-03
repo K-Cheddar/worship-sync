@@ -1,10 +1,11 @@
 import type { PresentationViewAction } from "../../context/transferModel";
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Image as ImageIcon, Link2, PanelsTopLeft, Search, Video } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import Button from "../../components/Button/Button";
 import Checkbox from "../../components/Checkbox/Checkbox";
 import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import MultiSelectSubsetTick from "../../components/MultiSelectSubsetTick/MultiSelectSubsetTick";
 import SelectAllButton from "../../components/SelectAllButton";
 import Spinner from "../../components/Spinner/Spinner";
@@ -115,6 +116,7 @@ const CanvaImportSheet = ({
     useState<CanvaMp4ImportMode>("separate");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
+  const designRequestGenerationRef = useRef(0);
   const isImportPending = false;
   const requestedSource = useMemo(
     () => (sourceMedia ? getCanvaMediaSource(sourceMedia) : null),
@@ -131,19 +133,24 @@ const CanvaImportSheet = ({
 
   const loadDesigns = async (search = "") => {
     if (!churchId) return;
+    const requestGeneration = ++designRequestGenerationRef.current;
     setIsLoading(true);
     setError("");
     try {
       const result = await listCanvaDesigns(churchId, search);
-      setDesigns(result.items);
+      if (requestGeneration === designRequestGenerationRef.current) {
+        setDesigns(result.items);
+      }
     } catch (loadError) {
-      setError(
-        loadError instanceof Error
-          ? loadError.message
-          : "Could not load Canva designs. Try again.",
-      );
+      if (requestGeneration === designRequestGenerationRef.current) {
+        setError(
+          loadError instanceof Error
+            ? loadError.message
+            : "Could not load Canva designs. Try again.",
+        );
+      }
     } finally {
-      setIsLoading(false);
+      if (requestGeneration === designRequestGenerationRef.current) setIsLoading(false);
     }
   };
 
@@ -166,9 +173,12 @@ const CanvaImportSheet = ({
         setConnected(status.connected);
         if (!status.connected) return;
         if (requestedSource) {
+          const requestGeneration = ++designRequestGenerationRef.current;
           void listCanvaDesigns(churchId)
             .then((result) => {
-              if (active) setDesigns(result.items);
+              if (active && requestGeneration === designRequestGenerationRef.current) {
+                setDesigns(result.items);
+              }
             })
             .catch(() => {
               // Keep the source workflow available. Change design retries visibly.
@@ -205,6 +215,7 @@ const CanvaImportSheet = ({
       });
     return () => {
       active = false;
+      designRequestGenerationRef.current += 1;
     };
     // loadDesigns intentionally starts only after the status request resolves.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -683,11 +694,15 @@ const CanvaImportSheet = ({
                       void loadDesigns(query);
                     }}
                   >
-                    <Input
+                    <SearchInput
                       type="text"
                       label="Search Canva"
                       value={query}
-                      onChange={(value) => setQuery(String(value))}
+                      onChange={(value) => {
+                        const nextQuery = String(value);
+                        setQuery(nextQuery);
+                        if (!nextQuery) void loadDesigns("");
+                      }}
                       placeholder="Design name"
                       inputWidth="w-full"
                       className="min-w-0 flex-1"

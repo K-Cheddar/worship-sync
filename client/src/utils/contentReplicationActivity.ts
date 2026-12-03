@@ -2,7 +2,12 @@ const activeByDatabase = new Map<string, Set<symbol>>();
 const bibleDocumentActivityByDatabase = new Map<string, Set<symbol>>();
 const contentDatabaseSessions = new Map<
   string,
-  { token: symbol; initialReplicationComplete: boolean }
+  {
+    token: symbol;
+    initialReplicationComplete: boolean;
+    liveReplicationComplete: boolean;
+    liveReplicationGeneration: number;
+  }
 >();
 const activityListeners = new Set<() => void>();
 const VERIFIED_CONTENT_REPLICATION_DOC_ID =
@@ -78,6 +83,8 @@ export const beginContentDatabaseSession = (databaseName: string) => {
   contentDatabaseSessions.set(databaseName, {
     token,
     initialReplicationComplete: false,
+    liveReplicationComplete: false,
+    liveReplicationGeneration: 0,
   });
   notifyActivityChanged();
 
@@ -89,6 +96,28 @@ export const beginContentDatabaseSession = (databaseName: string) => {
       contentDatabaseSessions.set(databaseName, {
         token,
         initialReplicationComplete: true,
+        liveReplicationComplete: current.liveReplicationComplete,
+        liveReplicationGeneration: current.liveReplicationGeneration,
+      });
+      notifyActivityChanged();
+    },
+    markLiveReplicationComplete: () => {
+      const current = contentDatabaseSessions.get(databaseName);
+      if (current?.token !== token || current.liveReplicationComplete) return;
+      contentDatabaseSessions.set(databaseName, {
+        ...current,
+        liveReplicationComplete: true,
+        liveReplicationGeneration: current.liveReplicationGeneration + 1,
+      });
+      notifyActivityChanged();
+    },
+    invalidateLiveReplication: () => {
+      const current = contentDatabaseSessions.get(databaseName);
+      if (current?.token !== token) return;
+      contentDatabaseSessions.set(databaseName, {
+        ...current,
+        liveReplicationComplete: false,
+        liveReplicationGeneration: current.liveReplicationGeneration + 1,
       });
       notifyActivityChanged();
     },
@@ -98,6 +127,30 @@ export const beginContentDatabaseSession = (databaseName: string) => {
       notifyActivityChanged();
     },
   };
+};
+
+export type LiveContentReplicationFence = {
+  token: symbol;
+  generation: number;
+};
+
+/** A fence is valid only for the exact successfully synchronized session. */
+export const getLiveContentReplicationFence = (
+  databaseName: string,
+  token: symbol | null = getContentDatabaseSessionToken(databaseName),
+): LiveContentReplicationFence | null => {
+  const current = contentDatabaseSessions.get(databaseName);
+  if (!token || current?.token !== token || !current.liveReplicationComplete) return null;
+  return { token, generation: current.liveReplicationGeneration };
+};
+
+export const isLiveContentReplicationFenceCurrent = (
+  databaseName: string,
+  fence: LiveContentReplicationFence,
+): boolean => {
+  const current = contentDatabaseSessions.get(databaseName);
+  return current?.token === fence.token && current.liveReplicationComplete &&
+    current.liveReplicationGeneration === fence.generation;
 };
 
 export const getContentDatabaseSessionToken = (databaseName: string) =>
@@ -110,6 +163,17 @@ export const hasSuccessfulInitialContentReplication = (
   const current = contentDatabaseSessions.get(databaseName);
   return Boolean(
     token && current?.token === token && current.initialReplicationComplete,
+  );
+};
+
+/** A local checkpoint can unlock offline editing, but not shared publication. */
+export const hasSuccessfulLiveContentReplication = (
+  databaseName: string,
+  token: symbol | null = getContentDatabaseSessionToken(databaseName),
+) => {
+  const current = contentDatabaseSessions.get(databaseName);
+  return Boolean(
+    token && current?.token === token && current.liveReplicationComplete,
   );
 };
 

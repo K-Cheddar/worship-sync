@@ -1,23 +1,18 @@
 import { renderHook } from "@testing-library/react";
 import { type Database } from "firebase/database";
 import { useSyncMonitorSettings } from "./useSyncMonitorSettings";
-import {
-  setMonitorClockFontSize,
-  setMonitorShowClock,
-  setMonitorShowNextSlide,
-  setMonitorShowTimer,
-  setMonitorTimerFontSize,
-  setMonitorTimerId,
-} from "../store/preferencesSlice";
+import { updateMonitorSettingsFromRemote } from "../store/preferencesSlice";
 
 const db = {} as Database;
 const mockDispatch = jest.fn();
+let mockPouchSettingsInitialized = false;
 jest.mock("./reduxHooks", () => ({
   useDispatch: () => mockDispatch,
-  // The hook reads the display registry to decide whether to seed settings onto
-  // the monitor display.
   useSelector: (selector: (state: unknown) => unknown) =>
-    selector({ displayOutputs: { list: [] } }),
+    selector({
+      displayOutputs: { list: [], isLoaded: false },
+      undoable: { present: { preferences: { isInitialized: mockPouchSettingsInitialized } } },
+    }),
 }));
 
 jest.mock("../utils/displayOutputsWriter", () => ({
@@ -53,6 +48,7 @@ const SETTINGS_PATH = "churches/church-1/data/monitorSettings";
 
 describe("useSyncMonitorSettings", () => {
   beforeEach(() => {
+    mockPouchSettingsInitialized = false;
     mockDispatch.mockClear();
     onValueCallbacks.clear();
     refMock.mockClear();
@@ -91,12 +87,14 @@ describe("useSyncMonitorSettings", () => {
       }),
     });
 
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorShowClock(true));
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorShowTimer(true));
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorShowNextSlide(false));
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorClockFontSize(60));
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorTimerFontSize(70));
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorTimerId("timer-1"));
+    expect(mockDispatch).toHaveBeenCalledWith(updateMonitorSettingsFromRemote({
+      showClock: true,
+      showTimer: true,
+      showNextSlide: false,
+      clockFontSize: 60,
+      timerFontSize: 70,
+      timerId: "timer-1",
+    }));
   });
 
   it("clears timerId when Firebase omits it", () => {
@@ -110,12 +108,28 @@ describe("useSyncMonitorSettings", () => {
       }),
     });
 
-    expect(mockDispatch).toHaveBeenCalledWith(setMonitorTimerId(null));
+    expect(mockDispatch).toHaveBeenCalledWith(updateMonitorSettingsFromRemote({
+      showClock: true,
+      showTimer: true,
+      showNextSlide: undefined,
+      clockFontSize: 75,
+      timerFontSize: 75,
+      timerId: null,
+    }));
   });
 
   it("ignores null snapshots", () => {
     renderHook(() => useSyncMonitorSettings(db, "church-1", true));
     onValueCallbacks.get(SETTINGS_PATH)?.({ val: () => null });
+    expect(mockDispatch).not.toHaveBeenCalled();
+  });
+
+  it("does not dispatch Firebase values into the persisted settings path after PouchDB hydration", () => {
+    mockPouchSettingsInitialized = true;
+    renderHook(() => useSyncMonitorSettings(db, "church-1", true));
+    onValueCallbacks.get(SETTINGS_PATH)?.({
+      val: () => ({ showClock: false, showTimer: true, clockFontSize: 60, timerFontSize: 75 }),
+    });
     expect(mockDispatch).not.toHaveBeenCalled();
   });
 });

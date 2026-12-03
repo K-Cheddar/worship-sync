@@ -2,6 +2,7 @@ import {
   beginContentDatabaseSession,
   getContentDatabaseSessionToken,
   hasSuccessfulInitialContentReplication,
+  hasSuccessfulLiveContentReplication,
   isBibleDocumentActivityIdle,
   isContentReplicationIdle,
   subscribeToContentActivity,
@@ -37,14 +38,19 @@ describe("content replication activity", () => {
   it("requires successful initial replication for the current content session", () => {
     const first = beginContentDatabaseSession("initial-content-db-test");
     expect(hasSuccessfulInitialContentReplication("initial-content-db-test")).toBe(false);
+    expect(hasSuccessfulLiveContentReplication("initial-content-db-test")).toBe(false);
     first.markInitialReplicationComplete();
     expect(
       hasSuccessfulInitialContentReplication("initial-content-db-test", first.token),
     ).toBe(true);
+    expect(hasSuccessfulLiveContentReplication("initial-content-db-test", first.token)).toBe(false);
+    first.markLiveReplicationComplete();
+    expect(hasSuccessfulLiveContentReplication("initial-content-db-test", first.token)).toBe(true);
 
     const next = beginContentDatabaseSession("initial-content-db-test");
     expect(getContentDatabaseSessionToken("initial-content-db-test")).toBe(next.token);
     expect(hasSuccessfulInitialContentReplication("initial-content-db-test")).toBe(false);
+    expect(hasSuccessfulLiveContentReplication("initial-content-db-test")).toBe(false);
     first.release();
     expect(getContentDatabaseSessionToken("initial-content-db-test")).toBe(next.token);
     next.release();

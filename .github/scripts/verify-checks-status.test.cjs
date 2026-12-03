@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const root = path.resolve(__dirname, "../..");
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/checks.yml"), "utf8").replace(/\r\n/g, "\n");
 const checker = path.join(__dirname, "verify-checks-status.cjs");
-const jobs = ["client_tests", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
+const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
 const concurrencyBlock = workflow.match(/^concurrency:\n((?:[ \t].+\n)+)/m)?.[1] || "";
 const concurrencyGroup = concurrencyBlock.match(/^  group: (.+)$/m)?.[1];
 const cancelInProgress = concurrencyBlock.match(/^  cancel-in-progress: (.+)$/m)?.[1];
@@ -59,6 +59,7 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   assert.doesNotMatch(workflow, /inputs:\s*\n\s+coverage:|coverage:\s*\n|test:coverage|coverage-artifact|coverageDirectory|COVERAGE_REQUIRED/);
   assert.match(workflow, /shard:\s*\[1, 2, 3, 4\]/);
   assert.match(workflow, /npm test --prefix client/);
+  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts"/);
   assert.match(workflow, /name: npm run checks/);
   assert.doesNotMatch(workflow, /github\.base_ref\s*==\s*'master'/);
   const aggregate = workflow.split("  checks:\n")[1];
@@ -66,6 +67,35 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   assert.match(aggregate, /CHECK_RESULTS:\s*\$\{\{\s*toJSON\(needs\)\s*\}\}/);
   const required = aggregate?.match(/needs:\s*\[([\s\S]*?)\]/)?.[1] || "";
   for (const job of jobs) assert.match(required, new RegExp(`^\\s*${job},?$`, "m"));
+});
+
+test("Realtime Database emulator coverage runs once as a required isolated demo-project job", () => {
+  const jobStart = workflow.indexOf("  monitor_settings_emulator:\n");
+  const jobEnd = workflow.indexOf("\n  server_tests:", jobStart);
+  assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
+  const job = workflow.slice(jobStart, jobEnd);
+  assert.match(job, /name: Setup Java for Firebase emulators/);
+  assert.match(job, /java-version: "17"/);
+  assert.match(job, /working-directory: client/);
+  assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
+  assert.match(job, /emulators:exec/);
+  assert.match(job, /--only database/);
+  assert.match(job, /--project demo-worshipsync/);
+  assert.match(job, /--config firebase\.database\.emulator\.json/);
+  assert.match(job, /--runInBand --runTestsByPath src\/utils\/monitorSettingsPublication\.emulator\.test\.ts/);
+  assert.match(job, /--json --outputFile=\$RUNNER_TEMP\/monitor-settings-jest\.json/);
+  assert.match(job, /verify-required-jest-results\.cjs/);
+  assert.match(job, /monitor-settings-jest\.json" 3/);
+
+  const aggregate = workflow.split("  checks:\n")[1];
+  const required = aggregate?.split("needs:")[1]?.split("runs-on:")[0] || "";
+  assert.ok(required.includes("monitor_settings_emulator,"), "RTDB emulator coverage must feed the stable required aggregate");
+
+  const results = Object.fromEntries(jobs.map((entry) => [entry, { result: "success" }]));
+  results.monitor_settings_emulator.result = "failure";
+  const failure = runChecker(results);
+  assert.equal(failure.status, 1, failure.stdout);
+  assert.match(failure.stderr, /monitor_settings_emulator: failure/);
 });
 
 test("concurrency groups isolate PRs, manual runs, workflows, and repositories", () => {

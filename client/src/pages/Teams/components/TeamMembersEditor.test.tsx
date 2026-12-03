@@ -260,6 +260,9 @@ it("provides labeled keyboard-operable controls with mobile touch targets", asyn
 
   await user.click(search);
   await user.keyboard("{Tab}");
+  const clearSearch = screen.getByRole("button", { name: "Clear search" });
+  expect(clearSearch).toHaveFocus();
+  await user.keyboard("{Tab}");
   const addButton = screen.getByRole("button", { name: "Add Amy Jones to team" });
   expect(addButton).toHaveFocus();
   expect(addButton).toHaveClass("max-md:min-h-11");
