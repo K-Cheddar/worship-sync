@@ -1,0 +1,185 @@
+# Proposed Authorization Contract
+
+This is the Phase 1 design contract for review before implementation. It does not change current access. The current system is described in [architecture-and-endpoints.md](architecture-and-endpoints.md).
+
+## 1. Decision inputs and default
+
+Every protected decision evaluates a tuple:
+
+```text
+subject + action/capability + resource + resource state + request context
+```
+
+The server is authoritative. Missing, malformed, stale, unknown, archived, or cross-church ownership data denies access. UI gating is a usability hint only. A route must authorize the requested function and the specific data item, and restrict sensitive fields in both reads and writes. Tenant ownership comes from the authoritative record, not the path or caller's claims alone.
+
+The decision pipeline is:
+
+1. Resolve the principal and session kind; verify credential is active and not revoked.
+2. Resolve active membership in the resource's church, except for explicitly supported self-service/public capabilities.
+3. Load authoritative resource ownership and state; require `resource.churchId === requestedChurchId`.
+4. Resolve current grants, including active team/category/position/service-type ancestors and expiry.
+5. Match a single grant's capability and scope together. Do not independently union capability names and scope names.
+6. Enforce per-field projection/write policy, workflow state, CSRF, consent, and rate limits as separate required controls.
+7. For mutations, repeat or bind the authorization facts inside the transaction so a revocation or resource move ordered before commit prevents the write.
+8. Record required security events without storing secrets or unnecessary private values.
+
+Conceptual result:
+
+```ts
+authorize({ subject, capability, resource, context }) ->
+  { allowed: true, matchedGrantIds: string[] }
+  | { allowed: false, reasonCode: string }
+```
+
+`reasonCode` is for safe diagnostics, not user-visible disclosure of protected resource existence. Public responses should avoid confirming cross-tenant identifiers.
+
+## 2. Grant representation
+
+Store each grant as a complete permission edge, not separate capability and scope arrays that are merged independently:
+
+```ts
+type Grant = {
+  grantId: string;
+  churchId: string;
+  scope: { type: "church" | "team" | "category" | "position" | "serviceType" | "self"; id: string };
+  capabilities: string[];
+  restrictions?: {
+    serviceTypeIds?: string[];
+    fieldSets?: string[];
+  };
+  source: { kind: "direct" | "preset" | "legacy" | "delegated"; id?: string };
+  grantedBy: string;
+  createdAt: string;
+  expiresAt?: string;
+  delegatedFromGrantId?: string;
+  revision: number;
+};
+```
+
+The server validates every enum, ID, resource owner, capability/scope combination, restriction and expiry. A client cannot submit `churchId` independently of the authoritative target. Unknown fields are rejected or ignored only after a strict schema decision; dangerous fields must never be mass-assigned.
+
+For small churches, multi-team responsibility is a collection of team grants. Do not create a separate ministry hierarchy unless later product evidence requires it. Organization campus/location scopes remain reserved future dimensions; they are not implicit aliases for church/team scope.
+
+## 3. Scope hierarchy and inheritance
+
+Supported initial hierarchy:
+
+```text
+church
+  └─ team
+      └─ category (position group)
+          └─ position
+```
+
+Services use a separate resource branch:
+
+```text
+church
+  └─ service type
+      └─ service plan / occurrence
+```
+
+`self` names only the authenticated human's linked volunteer/person record. It does not authorize other members of a household, team, or church.
+
+An ancestor grant can apply downward only where the capability says it is inheritable. Example: a Team schedule-edit grant covers that team's categories and positions. A Category schedule-edit grant covers positions whose current category reference resolves to that category. A Position grant covers that position only. A `serviceType` grant cannot satisfy a Team operation, and a Team grant cannot silently become a Service Plan edit grant.
+
+For the representative Camera Lead case, a separate `schedule.viewPublishedTeamOverview` capability at category scope may provide a published, read-only team overview. It does not grant other-category draft detail, contact data, or write authority. Category/position-scoped draft reads return only authorized assignment cells plus explicitly approved non-sensitive context needed for conflicts and coverage.
+
+## 4. Grant composition and role semantics
+
+- Valid grants combine additively: access is granted if at least one valid grant matches the complete capability/scope/resource tuple.
+- No explicit deny grants in the initial design. Avoid precedence algorithms until a verified use case needs deny semantics.
+- Capability and scope remain associated in every grant. **Camera Edit + Audio View means Camera Edit and Audio View; it never means Audio Edit.**
+- Restrictions intersect the grant. A service-type list narrows a capability; it is not unioned with an unrelated grant's service types.
+- `admin` remains a protected membership/authority role, not a preset. An active church admin receives reserved church-wide authority by policy. Admin grant changes require the existing admin path until step-up rules are designed.
+- Volunteer roster membership, position qualification and `isTeamLead` are not authority grants. A team lead label may be a migration hint, never an authorization source once the grant model is active.
+- A human can hold Camera Lead, Service Planner and Presentation Operator simultaneously through independent grants; each consumer evaluates only the requested capability.
+
+## 5. Presets
+
+Presets are templates that create a snapshot of grant records when assigned. Editing a preset later affects future assignments only. It does not silently expand or shrink current users' access. Existing grants retain provenance (`source.kind = preset`, preset version/id) for review, but remain individually auditable and revocable.
+
+Recommended starter presets are small and capability-oriented: Church Admin (reserved), Team Coordinator, Category Lead, Scheduler, Service Planner, Presentation Editor, Presentation Operator, Volunteer, and Read-only. Presets may create multiple scoped grants; they do not become hidden authorization roles. Custom presets can wait until the core grants and effective-access summary are stable.
+
+## 6. Capability-to-scope matrix
+
+Legend: **✓** suitable at that scope; **△** only as a deliberately limited projection/operation with additional restrictions; **—** invalid or not planned. A parent grant may inherit downward where stated above. This is the target matrix, not current behavior.
+
+| Capability | Church | Selected teams | Team | Category | Position | Service type | Self |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| View team list/summary | ✓ | ✓ | ✓ | △ | △ | — | — |
+| View operational team details | ✓ | ✓ | ✓ | △ | △ | — | — |
+| Manage team-wide membership / remove from whole team | ✓ | ✓ | ✓ | — | — | — | — |
+| Manage category participation / category roster slice | ✓ | ✓ | ✓ | ✓ | △ | — | — |
+| Manage positions and category assignment | ✓ | ✓ | ✓ | △ | — | — | — |
+| Manage qualifications and training records | ✓ | ✓ | ✓ | ✓ | △ | — | — |
+| Manage shared volunteer identity/contact fields | ✓ | △ | △ | — | — | — | — |
+| View volunteer contact information | ✓ | △ | △ | △ | △ | △ | — |
+| View availability (without private reasons) | ✓ | ✓ | ✓ | ✓ | ✓ | △ | — |
+| View draft schedule | ✓ | ✓ | ✓ | ✓ | ✓ | △ | — |
+| View published schedule overview | ✓ | ✓ | ✓ | △ | △ | △ | △ |
+| View own published assignment | — | — | — | — | — | — | ✓ |
+| Edit schedule assignments | ✓ | ✓ | ✓ | ✓ | ✓ | — | — |
+| Manage shadows/reverse shadows | ✓ | ✓ | ✓ | ✓ | ✓ | — | — |
+| Run automatic scheduling | ✓ | ✓ | ✓ | △ | △ | — | — |
+| Manage replacements | ✓ | ✓ | ✓ | ✓ | ✓ | — | — |
+| Mark category/team scheduling complete | ✓ | ✓ | ✓ | ✓ | — | — | — |
+| Publish/unpublish whole team schedule | ✓ | ✓ | ✓ | — | — | — | — |
+| Manage team-wide settings | ✓ | ✓ | ✓ | — | — | — | — |
+| Message volunteers | ✓ | ✓ | ✓ | ✓ | ✓ | △ | — |
+| Request availability | ✓ | ✓ | ✓ | ✓ | △ | — | — |
+| View delivery history | ✓ | ✓ | ✓ | △ | △ | △ | — |
+| Configure church/team automation | ✓ | △ | ✓ | — | — | ✓ | — |
+| View service plans | ✓ | △ | △ | — | — | ✓ | △ |
+| Edit service plans | ✓ | — | — | — | — | ✓ | — |
+| Publish service plans/share links | ✓ | — | — | — | — | ✓ | — |
+| View service participants | ✓ | △ | △ | △ | △ | ✓ | △ |
+| Manage service-plan participant assignments | ✓ | — | — | — | — | ✓ | — |
+| Manage service equipment | ✓ | — | — | — | — | ✓ | — |
+| Control live service | ✓ | — | — | — | — | ✓ | — |
+| Edit presentation content | ✓ | — | — | — | — | △ | — |
+| Operate presentation | ✓ | — | — | — | — | △ | — |
+| Manage account permissions | ✓ (admin only) | — | — | — | — | — | — |
+
+`△` is not “grant all.” It requires a named projection/action, a sensitive-field policy and adversarial tests. For example, a Service Planner can see service coverage and vacancy counts without inheriting private volunteer notes or team schedule editing. A team lead can message only eligible recipients in scope, with consent and channel restrictions applied independently.
+
+Invalid combinations include: whole-team publication at category/position scope; church account administration below church scope; deleting a team through a category grant; editing unrelated categories through a position assignment; using training qualification authority to grant roster management; using service-type scope to edit team positions; and granting external/other-church resource IDs even if their display labels match.
+
+## 7. Sensitive fields and scoped operations
+
+Data read permission and mutation permission are not the same capability. The evaluator should authorize both resource and field set. Proposed field classes:
+
+| Field class | Example | Default exposure |
+|---|---|---|
+| Operational schedule | position, date/time, assignment state, coverage vacancy | Team/cell scope; published projection may be broader. |
+| Contact | email, phone | Explicit contact capability over in-scope volunteer; only where workflow needs it. |
+| Availability | recurring availability, blockout dates | Availability capability; omit private reason unless a separate reason capability is justified. |
+| Qualification/training | area, level, status, completion/expiry | Training capability at matching area/category/team; no implied leadership. |
+| Private/admin notes | volunteer notes, safeguarding/admin data if any | Church admin or separately justified specialist scope; not ordinary Category Lead. |
+| Credential/capability | session hashes, invite/reset/response/public tokens | Never return raw credential material except at one-time creation/explicit link presentation. |
+
+Every projected read must be safe if client UI is bypassed. Every write must patch only authorized fields and preserve unrelated categories, teams and fields based on fresh authoritative state.
+
+## 8. Resource ownership and lifecycle behavior
+
+- **Move position between categories:** Validate current and destination category in the same church/team. Require edit authority over both source and destination. Recheck both in the transaction. Old grants stay attached to the old category and therefore cease to apply to the moved position; no automatic promotion to team scope.
+- **Move position between teams:** Require source and destination team authority plus same-church ownership. Validate all schedule and eligibility references. Preserve schedule history; any copied/migrated cells need an explicit audited operation.
+- **Delete category:** Soft-archive first. Grants to that category become inactive immediately; positions cannot inherit to the parent Team automatically. Reassign positions explicitly or leave them unscoped and deny category operations. Hard-delete only after reference audit/migration.
+- **Archive team:** All descendant grants become inactive for operational access. Restoration reactivates only grants still valid and not expired/revoked; show an admin review summary.
+- **Volunteer leaves team:** Remove team eligibility and self/team projections; preserve historical assignments as immutable history. A manager cannot remove the person from the church roster unless they have separate church-wide roster authority.
+- **Leader loses eligibility:** Leadership grants are separate from volunteer eligibility and should remain until explicitly revoked/expired by admin; do not infer leadership from roster member status.
+- **Grant expiry:** Check `expiresAt` at authorization time and transaction commit. Expired grants cannot authorize queued sends, delayed jobs, undo, or redo.
+- **Restore/undo:** Re-evaluate current authority on the exact mutation. A historical operation is not a capability and cannot restore cells outside current scope.
+
+## 9. Delegation and administrator safeguards
+
+Advanced delegation is deferred but the data model reserves a parent grant and source provenance. A delegator may issue only a subset of their own capabilities and descendant scope, with an expiry no later than the delegator's grant. Delegation cannot grant admin, create/expand the delegator's own grant, or rewrite tenant/resource ownership. The receiver's grant is revoked if its parent is revoked, or is revalidated against the parent at each decision. Future UI must preview the resulting effective-access delta before save.
+
+Until delegation is shipped, only an active church admin may assign operational grants. Sensitive grant changes should require recent reauthentication/step-up, explicit target and scope confirmation, a reason field where appropriate, transactionally protected last-admin checks, and an immutable audit record. Recovery remains a separate trusted support workflow, not a hidden escalation in ordinary admin APIs.
+
+## 10. Single authorization source of truth
+
+Implement one small pure Node evaluator for grants, resource graph and capability definitions. Server guards, policy-matrix test fixtures, client access summaries, notification targeting and automation should consume the same policy definitions where they run in JavaScript. Client results remain non-authoritative. Firebase RTDB security rules and CouchDB enforcement need equivalent claims/ownership checks and conformance tests; do not copy the evaluator and then assume parity.
+
+Do not create a universal generic patch/merge engine. Domain mutation handlers should call the evaluator with an explicit operation and field set, then implement that domain's transaction, revision and audit rules.
+
