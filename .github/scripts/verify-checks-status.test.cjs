@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const root = path.resolve(__dirname, "../..");
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/checks.yml"), "utf8").replace(/\r\n/g, "\n");
 const checker = path.join(__dirname, "verify-checks-status.cjs");
-const jobs = ["client_tests", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
+const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
 const concurrencyBlock = workflow.match(/^concurrency:\n((?:[ \t].+\n)+)/m)?.[1] || "";
 const concurrencyGroup = concurrencyBlock.match(/^  group: (.+)$/m)?.[1];
 const cancelInProgress = concurrencyBlock.match(/^  cancel-in-progress: (.+)$/m)?.[1];
@@ -42,15 +42,24 @@ const runChecker = (results, extraEnv = {}) => spawnSync(process.execPath, [chec
   env: { ...process.env, CHECK_RESULTS: JSON.stringify(results), ...extraEnv },
 });
 
-test("PRs, in-progress pushes, and manual runs use four ordinary Jest shards and the stable aggregate job", () => {
-  assert.match(workflow, /^on:\n  push:\n    branches:\n      - in-progress$/m);
-  assert.match(workflow, /pull_request:/);
-  assert.match(workflow, /workflow_dispatch:/);
+test("Checks runs on PR updates and manual dispatch with four Jest shards and the stable aggregate job", () => {
+  const triggerBlock = workflow.match(/^on:\n([\s\S]*?)^permissions:/m)?.[1] || "";
+  const triggers = [...triggerBlock.matchAll(/^  ([\w-]+):/gm)].map((match) => match[1]);
+  assert.deepEqual(triggers, ["pull_request", "workflow_dispatch"], "PRs and manual runs are the only workflow triggers");
+  assert.doesNotMatch(triggerBlock, /^  push:/m, "push events must not launch a duplicate full Checks run");
+  const pullRequestTrigger = triggerBlock.match(/^  pull_request:\n((?: {4}.+\n)*)/m)?.[1] || "";
+  assert.match(pullRequestTrigger, /^    types:\n/m);
+  for (const eventType of ["opened", "synchronize", "reopened"]) {
+    assert.match(pullRequestTrigger, new RegExp(`^      - ${eventType}$`, "m"));
+  }
+  assert.doesNotMatch(pullRequestTrigger, /branches(?:-ignore)?:/, "all PR target branches remain eligible");
+  assert.doesNotMatch(workflow, /^\s+ref:/m, "default PR checkout must validate GitHub's prospective merge result");
   assert.ok(concurrency, "the Checks workflow must define concurrency");
-  assert.equal(concurrency[2], "true", "a newer run supersedes an older run in the same group, including manual reruns");
+  assert.equal(concurrency[2], "true", "a newer run supersedes an older run in the same group");
   assert.doesNotMatch(workflow, /inputs:\s*\n\s+coverage:|coverage:\s*\n|test:coverage|coverage-artifact|coverageDirectory|COVERAGE_REQUIRED/);
   assert.match(workflow, /shard:\s*\[1, 2, 3, 4\]/);
   assert.match(workflow, /npm test --prefix client/);
+  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts"/);
   assert.match(workflow, /name: npm run checks/);
   assert.doesNotMatch(workflow, /github\.base_ref\s*==\s*'master'/);
   const aggregate = workflow.split("  checks:\n")[1];
@@ -60,22 +69,41 @@ test("PRs, in-progress pushes, and manual runs use four ordinary Jest shards and
   for (const job of jobs) assert.match(required, new RegExp(`^\\s*${job},?$`, "m"));
 });
 
-test("concurrency groups isolate pushes, PRs, manual runs, branches, and repositories", () => {
-  const push = (sha, ref = "refs/heads/in-progress", repository = "K-Cheddar/worship-sync") => evaluateConcurrencyGroup(
-    githubRun({ eventName: "push", repository, ref, sha }),
-  );
+test("Realtime Database emulator coverage runs once as a required isolated demo-project job", () => {
+  const jobStart = workflow.indexOf("  monitor_settings_emulator:\n");
+  const jobEnd = workflow.indexOf("\n  server_tests:", jobStart);
+  assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
+  const job = workflow.slice(jobStart, jobEnd);
+  assert.match(job, /name: Setup Java for Firebase emulators/);
+  assert.match(job, /java-version: "17"/);
+  assert.match(job, /working-directory: client/);
+  assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
+  assert.match(job, /emulators:exec/);
+  assert.match(job, /--only database/);
+  assert.match(job, /--project demo-worshipsync/);
+  assert.match(job, /--config firebase\.database\.emulator\.json/);
+  assert.match(job, /--runInBand --runTestsByPath src\/utils\/monitorSettingsPublication\.emulator\.test\.ts/);
+  assert.match(job, /--json --outputFile=\$RUNNER_TEMP\/monitor-settings-jest\.json/);
+  assert.match(job, /verify-required-jest-results\.cjs/);
+  assert.match(job, /monitor-settings-jest\.json" 3/);
+
+  const aggregate = workflow.split("  checks:\n")[1];
+  const required = aggregate?.split("needs:")[1]?.split("runs-on:")[0] || "";
+  assert.ok(required.includes("monitor_settings_emulator,"), "RTDB emulator coverage must feed the stable required aggregate");
+
+  const results = Object.fromEntries(jobs.map((entry) => [entry, { result: "success" }]));
+  results.monitor_settings_emulator.result = "failure";
+  const failure = runChecker(results);
+  assert.equal(failure.status, 1, failure.stdout);
+  assert.match(failure.stderr, /monitor_settings_emulator: failure/);
+});
+
+test("concurrency groups isolate PRs, manual runs, workflows, and repositories", () => {
   const pullRequest = (number, sha, headRef) => evaluateConcurrencyGroup({
     ...githubRun({ eventName: "pull_request", ref: `refs/pull/${number}/merge`, sha, pullRequestNumber: number }),
     event: { pull_request: { number, head: { ref: headRef } } },
   });
 
-  assert.equal(push("older-commit"), push("newer-commit"), "push commits to one branch supersede one another");
-  assert.notEqual(push("commit"), push("commit", "refs/heads/staging"), "different branches remain independent");
-  assert.notEqual(
-    push("commit"),
-    pullRequest(42, "commit", "in-progress"),
-    "a push and PR from the same branch remain independent",
-  );
   assert.equal(
     pullRequest(42, "older-commit", "in-progress"),
     pullRequest(42, "newer-commit", "in-progress"),
@@ -111,13 +139,22 @@ test("concurrency groups isolate pushes, PRs, manual runs, branches, and reposit
     evaluateConcurrencyGroup(githubRun({ eventName: "workflow_dispatch", ref: "refs/heads/staging", sha: "manual-commit" })),
     "manual runs on different refs remain independent",
   );
-  assert.notEqual(manual, push("manual-commit"), "manual runs do not cancel automated push validation");
+  assert.notEqual(
+    manual,
+    pullRequest(42, "manual-commit", "in-progress"),
+    "manual validation does not cancel automated PR validation",
+  );
   const otherWorkflowRun = githubRun({ eventName: "workflow_dispatch", ref: "refs/heads/in-progress", sha: "manual-commit" });
   otherWorkflowRun.workflow = "Focused Client Browser Checks";
   assert.notEqual(manual, evaluateConcurrencyGroup(otherWorkflowRun), "other workflows remain independent");
   assert.notEqual(
-    push("commit", "refs/heads/in-progress", "contributor/worship-sync"),
-    push("commit"),
+    evaluateConcurrencyGroup(githubRun({
+      eventName: "workflow_dispatch",
+      repository: "contributor/worship-sync",
+      ref: "refs/heads/in-progress",
+      sha: "manual-commit",
+    })),
+    manual,
     "similarly named branches in separate repositories remain independent",
   );
 });

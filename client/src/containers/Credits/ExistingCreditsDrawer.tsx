@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Drawer from "../../components/Drawer";
-import { Plus, Trash2, Search, MoreVertical, X } from "lucide-react";
+import { Plus, Trash2, MoreVertical } from "lucide-react";
 import Menu from "../../components/Menu/Menu";
 import {
   getAllCreditDocsForOutline,
@@ -8,17 +8,18 @@ import {
 } from "../../utils/dbUtils";
 import {
   DBCredit,
-  DBCredits,
   CreditsInfo,
-  getCreditsDocId,
 } from "../../types";
 import { cn } from "../../utils/cnHelper";
 import Button from "../../components/Button/Button";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import DeleteModal from "../../components/Modal/DeleteModal";
 import { useDispatch, useSelector } from "../../hooks";
-import { addCredit, deleteCredit } from "../../store/creditsSlice";
-import { broadcastCreditsUpdate, RootState } from "../../store/store";
+import { addCredit } from "../../store/creditsSlice";
+import store, { broadcastCreditsUpdate, RootState } from "../../store/store";
+import { saveCreditOrder } from "../../utils/saveCreditOrder";
+import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
+import { globalDb } from "../../context/controllerInfo";
 
 type ExistingCreditsDrawerProps = {
   isOpen: boolean;
@@ -75,6 +76,7 @@ const ExistingCreditsDrawer = ({
   >(() => new Map());
   const [searchValue, setSearchValue] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
+  const searchDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [creditToDelete, setCreditToDelete] = useState<DBCredit | null>(null);
   const [showDeleteAllUnusedModal, setShowDeleteAllUnusedModal] =
@@ -106,10 +108,28 @@ const ExistingCreditsDrawer = ({
     }
   }, [isOpen, db, outlineId, loadCredits]);
 
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedSearch(searchValue), 250);
-    return () => clearTimeout(t);
-  }, [searchValue]);
+  useEffect(
+    () => () => {
+      if (searchDebounceTimerRef.current) clearTimeout(searchDebounceTimerRef.current);
+    },
+    [],
+  );
+
+  const changeSearchValue = (value: string) => {
+    setSearchValue(value);
+    if (searchDebounceTimerRef.current) {
+      clearTimeout(searchDebounceTimerRef.current);
+      searchDebounceTimerRef.current = null;
+    }
+    if (!value.trim()) {
+      setDebouncedSearch("");
+      return;
+    }
+    searchDebounceTimerRef.current = setTimeout(() => {
+      searchDebounceTimerRef.current = null;
+      setDebouncedSearch(value);
+    }, 250);
+  };
 
   const filteredAndSortedCredits = useMemo(() => {
     let list = credits;
@@ -135,32 +155,40 @@ const ExistingCreditsDrawer = ({
   );
   const unusedCount = unusedCredits.length;
 
+  const isCurrentDatabase = (database: PouchDB.Database, sessionToken: symbol | null) =>
+    globalDb === database &&
+    getContentDatabaseSessionToken(database.name) === sessionToken;
+
+  const isCurrentOwner = (database: PouchDB.Database, ownerOutlineId: string, sessionToken: symbol | null) => {
+    const state = store.getState() as RootState;
+    const currentOutlineId = state.undoable.present.itemLists.selectedList?._id ??
+      state.undoable.present.itemLists.activeList?._id;
+    const creditsOwner = state.undoable.present.credits.indexOwner;
+    return isCurrentDatabase(database, sessionToken) &&
+      currentOutlineId === ownerOutlineId &&
+      creditsOwner?.database === database.name &&
+      creditsOwner.outlineId === ownerOutlineId;
+  };
+
   const confirmDelete = async () => {
     if (!db || !creditToDelete || !outlineId) return;
     const toDelete = creditToDelete;
+    const sessionToken = getContentDatabaseSessionToken(db.name);
     setCreditToDelete(null);
     try {
-      const existingCredits: DBCredits = await db.get(
-        getCreditsDocId(outlineId),
+      const savedIndex = await saveCreditOrder(
+        db,
+        outlineId,
+        [toDelete.id],
+        [],
       );
-      const hadInIndex = existingCredits.creditIds.includes(toDelete.id);
-      if (hadInIndex) {
-        existingCredits.creditIds = existingCredits.creditIds.filter(
-          (x) => x !== toDelete.id,
-        );
-        existingCredits.updatedAt = new Date().toISOString();
-        await db.put(existingCredits);
-        broadcastCreditsUpdate([existingCredits]);
-      }
+      if (savedIndex && isCurrentDatabase(db, sessionToken)) broadcastCreditsUpdate([savedIndex]);
 
       const creditDoc = await db.get(toDelete._id);
       await db.remove(creditDoc);
 
+      if (!isCurrentOwner(db, outlineId, sessionToken)) return;
       setCredits((prev) => prev.filter((c) => c._id !== toDelete._id));
-
-      if (currentListIds.includes(toDelete.id)) {
-        dispatch(deleteCredit(toDelete.id));
-      }
 
       setCreditListNames((prev) => {
         const next = new Map(prev);
@@ -174,31 +202,26 @@ const ExistingCreditsDrawer = ({
 
   const confirmDeleteAllUnused = async () => {
     if (!db || !outlineId || unusedCount === 0) return;
+    const sessionToken = getContentDatabaseSessionToken(db.name);
     setShowDeleteAllUnusedModal(false);
     const toRemove = [...unusedCredits];
     const removeLogicalIds = new Set(toRemove.map((c) => c.id));
 
     try {
-      const existingCredits: DBCredits = await db.get(
-        getCreditsDocId(outlineId),
+      const savedIndex = await saveCreditOrder(
+        db,
+        outlineId,
+        [...removeLogicalIds],
+        [],
       );
-      const hadAnyInIndex = existingCredits.creditIds.some((id) =>
-        removeLogicalIds.has(id),
-      );
-      if (hadAnyInIndex) {
-        existingCredits.creditIds = existingCredits.creditIds.filter(
-          (x) => !removeLogicalIds.has(x),
-        );
-        existingCredits.updatedAt = new Date().toISOString();
-        await db.put(existingCredits);
-        broadcastCreditsUpdate([existingCredits]);
-      }
+      if (savedIndex && isCurrentDatabase(db, sessionToken)) broadcastCreditsUpdate([savedIndex]);
 
       for (const c of toRemove) {
         const doc = await db.get(c._id);
         await db.remove(doc);
       }
 
+      if (!isCurrentOwner(db, outlineId, sessionToken)) return;
       const removedDocIds = new Set(toRemove.map((c) => c._id));
       setCredits((prev) => prev.filter((c) => !removedDocIds.has(c._id)));
 
@@ -379,16 +402,14 @@ const ExistingCreditsDrawer = ({
       <div className="flex flex-col flex-1 min-h-0 p-4 gap-4">
         <div className="flex flex-col gap-2 shrink-0">
           <div className="flex flex-wrap items-end gap-2">
-            <Input
+            <SearchInput
               label="Search"
               className="flex-1 min-w-[120px]"
               value={searchValue}
-              onChange={(val) => setSearchValue((val as string) ?? "")}
+              onChange={changeSearchValue}
               placeholder="Search credits..."
               hideLabel
-              svgAction={searchValue ? () => setSearchValue("") : undefined}
-              svg={searchValue ? X : Search}
-              svgActionAriaLabel={searchValue ? "Clear search" : undefined}
+              showSearchIconWhenEmpty
             />
             <Menu
               menuItems={[

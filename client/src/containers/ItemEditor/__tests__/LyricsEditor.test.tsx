@@ -279,7 +279,7 @@ describe("LyricsEditor", () => {
     }],
   });
 
-  it("resets an unsaved library draft on song prop change before the real writer saves B", async () => {
+  it("resets an unsaved library draft on song prop change and skips an unchanged save", async () => {
     const a = integritySong("library-A"), b = integritySong("library-B");
     const docs = new Map([[a._id, a], [b._id, b]]);
     const db = {
@@ -305,13 +305,13 @@ describe("LyricsEditor", () => {
     rerender(panel(b));
     await waitFor(() => expect(lastLyricBoxesProps.formattedLyrics[0].id).toBe("library-B-section"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(db.put).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(db.get).toHaveBeenCalledWith(b._id));
+    expect(db.put).not.toHaveBeenCalled();
     expect(docs.get(a._id)).toEqual(a);
     expect(docs.get(b._id)?.arrangements).toEqual(b.arrangements);
-    expect(docs.get(b._id)?.arrangements).toHaveLength(1);
   });
 
-  it("a stale library lyrics draft overwrites a newer arrangement using its newest revision", async () => {
+  it("preserves a newer legacy arrangement when a stale library lyrics draft saves", async () => {
     const a = integritySong("library-A");
     const docs = new Map([[a._id, a]]);
     const db = {
@@ -335,11 +335,14 @@ describe("LyricsEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy Master" }));
     const remote = { ...a, _rev: "2-remote", arrangements: integritySong("remote").arrangements };
     docs.set(a._id, remote);
+    const logError = jest.spyOn(console, "error").mockImplementation(() => undefined);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(db.put).toHaveBeenCalledTimes(1));
-    expect(docs.get(a._id)?.arrangements[0].id).toBe("library-A-arr");
-    expect(docs.get(a._id)?._rev).toBe("3-written");
-    expect(db.put).toHaveBeenCalledWith(expect.objectContaining({ _rev: "2-remote" }));
+    await waitFor(() => expect(logError).toHaveBeenCalledWith(
+      "Error saving song lyrics:", expect.objectContaining({ code: "LEGACY_SONG_CONCURRENT_EDIT" }),
+    ));
+    expect(db.put).not.toHaveBeenCalled();
+    expect(docs.get(a._id)).toEqual(remote);
+    logError.mockRestore();
   });
 
   it("keeps the controller editor open across song selection and saves only the new draft", async () => {

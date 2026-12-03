@@ -46,8 +46,6 @@ import {
 import {
   loadItemWithSongHydration,
   loadSongV2Snapshot,
-  loadSongV2LibraryProjection,
-  getSongV2RootDocId,
   saveSong,
   serializeSongToV2Documents,
   songToLibraryProjection,
@@ -67,39 +65,43 @@ import mediaCacheMapReducer, { setMediaCacheMap } from "./mediaCacheMapSlice";
 import { overlaySlice } from "./overlaySlice";
 import {
   globalDb as db,
+  globalRemoteContentDb as remoteContentDb,
   globalBroadcastRef,
 } from "../context/controllerInfo";
-import { globalFireDbInfo, globalHostId } from "../context/globalInfo";
+import { getWriteAuthorityRevision, globalFireDbInfo, globalHostId } from "../context/globalInfo";
 import { ref, set, runTransaction, update } from "firebase/database";
 import {
   BibleDisplayInfo,
   BoardPostStreamInfo,
   DBCredit,
   DBCredits,
+  CreditsInfo,
   DBItem,
   DBItemLists,
   DBOverlay,
-  DBOverlayTemplates,
-  DBPreferences,
-  DBQuickLinksDoc,
-  DBMonitorSettingsDoc,
   MONITOR_SETTINGS_POUCH_ID,
   PREFERENCES_POUCH_ID,
   QUICK_LINKS_POUCH_ID,
   DBServices,
   FormattedTextDisplayInfo,
   ItemState,
-  getCreditsDocId,
   getControllerMediaRouteFoldersDocId,
   OverlayInfo,
   Presentation,
+  PreferencesType,
+  MonitorSettingsType,
+  QuickLinkType,
   ServiceItem,
   ServiceTime,
   TimerInfo,
 } from "../types";
 import { allDocsSlice } from "./allDocsSlice";
 import { selectSongLibrary } from "./songLibrarySelectors";
-import { creditsSlice } from "./creditsSlice";
+import {
+  saveCreditOrderMutations,
+  type CreditOrderMutation,
+} from "../utils/saveCreditOrder";
+import { creditsSlice, type CreditSetting } from "./creditsSlice";
 import {
   timersSlice,
   reconcileTimersFromDocs,
@@ -128,13 +130,19 @@ import { persistMediaStateChanges } from "../utils/mediaDocUtils";
 import { normalizeOverlayForSync } from "../utils/overlayUtils";
 import { persistExistingOverlayDoc } from "../utils/persistOverlayDoc";
 import {
+  persistOverlayTemplatesMutation,
+  type OverlayTemplatesMutation,
+} from "../utils/persistOverlayTemplatesMutation";
+import {
   cancelBibleItemCleanupRetry,
   deleteUnusedBibleItems,
   scheduleBibleItemCleanupRetry,
 } from "../utils/bibleItemCleanup";
 import {
   getContentDatabaseSessionToken,
+  getLiveContentReplicationFence,
   hasSuccessfulInitialContentReplication,
+  isLiveContentReplicationFenceCurrent,
   isBibleDocumentActivityIdle,
   isContentReplicationIdle,
   subscribeToContentActivity,
@@ -154,11 +162,11 @@ import {
   subscribeToActiveControllerPresence,
 } from "../utils/activeControllerPresence";
 import {
-  persistServiceListItems,
-  persistServiceListOverlays,
-  resolveServiceListRevisionConflict,
+  persistServiceListItemsWithResult,
+  persistServiceListOverlaysWithResult,
   ServiceListConflictError,
 } from "../utils/persistServiceListField";
+import { publishOrderedCreditsList } from "../utils/creditsPublication";
 import { ItemListsRegistryQueue } from "../utils/itemListsRegistryQueue";
 import _ from "lodash";
 import { getChurchDataPath } from "../utils/firebasePaths";
@@ -167,15 +175,41 @@ import {
   supportsBoardTakeover,
 } from "../utils/displayOutputs";
 import { nestSlashPathOutputs } from "../utils/nestSlashPathOutputs";
+import { recordPresentationDiagnostic } from "../utils/presentationDiagnostics";
+import { recordStartupAggregate } from "../utils/startupDiagnostics";
 import {
-  ensureCreditsIndexDoc,
-  getCreditsByIds,
+  putCreditDoc,
+  persistStarterCreditRows,
+  CreditDraftConflict,
   migrateLegacyCreditsToActiveOutlineIfNeeded,
 } from "../utils/dbUtils";
 import { applyPouchAudit } from "@/utils/pouchAudit";
 import {
-  loadReconciledSongV2Snapshot, pruneResolvedSongV2Conflicts, SongV2ReplicationConflictError,
-} from "../utils/songV2ReplicationConflicts";
+  applyQuickLinkMutation,
+  defaultMonitorSettingsValue,
+  defaultPreferencesValue,
+  defaultQuickLinksValue,
+  diffQuickLinks,
+  mergeSettingsFields,
+  persistPreferenceDocMutation,
+  type PreferenceMutationValues,
+} from "../utils/persistPreferenceMutation";
+import {
+  acknowledgePreferenceMutations,
+  enqueuePreferenceMutation,
+  getPendingPreferenceMutations,
+  retirePreferenceMutations,
+  setPreferenceFirebasePublicationSequence,
+} from "../utils/preferenceMutationQueue";
+import {
+  allocateMonitorSettingsPublicationSequence,
+  publishMonitorSettingsIfCurrent,
+  readFreshSavedMonitorSettings,
+} from "../utils/monitorSettingsPublication";
+import {
+  getFirebaseWriteSessionRevision,
+  subscribeToFirebaseWriteSession,
+} from "../utils/firebaseWriteSession";
 import {
   sameSongV2AuthoredContent,
   SongV2MutationNotAuthorizedError,
@@ -390,8 +424,6 @@ const itemActionsThatRefreshHistoryMetadata = isAnyOf(
   itemSlice.actions.rebaseItemPersistence,
   itemSlice.actions.mergeRemoteItemUpdate,
   itemSlice.actions.bufferRemoteItemUpdate,
-  itemSlice.actions.bufferItemRevisionConflict,
-  itemSlice.actions.bufferSongV2RevisionConflict,
   itemSlice.actions.applyPendingRemoteItem,
   itemSlice.actions.discardPendingRemoteItem,
   itemSlice.actions.keepLocalItemChanges,
@@ -412,29 +444,42 @@ const normalizeOverlayForPersistenceCompare = (overlay: OverlayInfo) => {
   return persistableFields;
 };
 
+const getOverlayAuthoredPatch = (
+  overlay: OverlayInfo,
+  baseline?: OverlayInfo | null,
+): Partial<OverlayInfo> => {
+  if (!baseline) return { ...overlay };
+  const currentFields = normalizeOverlayForPersistenceCompare(overlay) as Record<string, unknown>;
+  const baselineFields = normalizeOverlayForPersistenceCompare(baseline) as Record<string, unknown>;
+  const changed = Object.fromEntries(
+    Object.entries(currentFields).filter(([key, value]) =>
+      key !== "id" && !_.isEqual(baselineFields[key], value),
+    ),
+  );
+  return { id: overlay.id, ...changed } as Partial<OverlayInfo>;
+};
+
 const getChangedOverlayDocsForUndoRedo = (
   currentList: OverlayInfo[],
   previousList: OverlayInfo[],
   selectedOverlayId?: string,
-): OverlayInfo[] => {
+): Partial<OverlayInfo>[] => {
   const previousById = new Map(
     previousList.map((overlay) => [overlay.id, overlay]),
   );
 
-  return currentList.filter((overlay) => {
+  return currentList.flatMap((overlay) => {
     if (!overlay.id || overlay.id === selectedOverlayId) {
-      return false;
+      return [];
     }
 
     const previousOverlay = previousById.get(overlay.id);
     if (!previousOverlay) {
-      return false;
+      return [];
     }
 
-    return !_.isEqual(
-      normalizeOverlayForPersistenceCompare(overlay),
-      normalizeOverlayForPersistenceCompare(previousOverlay),
-    );
+    const patch = getOverlayAuthoredPatch(overlay, previousOverlay);
+    return Object.keys(patch).length > 1 ? [patch] : [];
   });
 };
 
@@ -641,10 +686,26 @@ const onlyChangedSincePublish = (
   for (const [key, value] of Object.entries(payload)) {
     const serialized = JSON.stringify(value ?? null);
     if (seen.get(key) === serialized) continue;
-    seen.set(key, serialized);
     changed[key] = value;
   }
   return changed;
+};
+
+const markPresentationPublished = (
+  scope: string,
+  payload: Record<string, unknown>,
+  churchId: string,
+) => {
+  if (globalFireDbInfo.churchId !== churchId) return;
+  if (lastPublishedChurchId !== churchId) {
+    lastPublished.clear();
+    lastPublishedChurchId = churchId;
+  }
+  const seen = lastPublished.get(scope) ?? new Map<string, string>();
+  lastPublished.set(scope, seen);
+  for (const [key, value] of Object.entries(payload)) {
+    seen.set(key, JSON.stringify(value ?? null));
+  }
 };
 
 /** Forget what we published, so the next write republishes in full. */
@@ -694,72 +755,218 @@ const createPresentationUpdate = (state: RootState) => {
 };
 
 type PresentationUpdate = ReturnType<typeof createPresentationUpdate>;
+type PresentationUpdatePatch = Partial<Omit<PresentationUpdate, "outputs">> & {
+  outputs?: Record<string, unknown>;
+};
+
+/**
+ * Presentation reducers use Immer, so unchanged nested slides and media keep
+ * stable references. Compare only two object levels to avoid serializing large
+ * slide payloads on the operator's synchronous dispatch path.
+ */
+const presentationValuesMatch = (
+  left: unknown,
+  right: unknown,
+  depth = 2,
+): boolean => {
+  if (Object.is(left, right)) return true;
+  if (
+    depth === 0 ||
+    !left ||
+    !right ||
+    typeof left !== "object" ||
+    typeof right !== "object" ||
+    Array.isArray(left) ||
+    Array.isArray(right)
+  ) {
+    return false;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const keys = Object.keys(leftRecord);
+  return (
+    keys.length === Object.keys(rightRecord).length &&
+    keys.every(
+      (key) =>
+        Object.prototype.hasOwnProperty.call(rightRecord, key) &&
+        (Object.is(leftRecord[key], rightRecord[key]) ||
+          presentationValuesMatch(
+            leftRecord[key],
+            rightRecord[key],
+            depth - 1,
+          )),
+    )
+  );
+};
+
+const createPresentationUpdateDelta = (
+  previousState: RootState,
+  currentState: RootState,
+): PresentationUpdatePatch => {
+  const previous = createPresentationUpdate(previousState);
+  const current = createPresentationUpdate(currentState);
+  const delta: PresentationUpdatePatch = {};
+  const previousValues = previous as Record<string, unknown>;
+  const currentValues = current as Record<string, unknown>;
+
+  for (const [key, value] of Object.entries(currentValues)) {
+    if (key === "outputs") continue;
+    if (!presentationValuesMatch(previousValues[key], value)) {
+      (delta as Record<string, unknown>)[key] = value;
+    }
+  }
+
+  const previousOutputs = previous.outputs;
+  const currentOutputs = current.outputs;
+  const changedOutputs: Record<string, unknown> = {};
+  for (const key of new Set([
+    ...Object.keys(previousOutputs),
+    ...Object.keys(currentOutputs),
+  ])) {
+    if (!presentationValuesMatch(previousOutputs[key], currentOutputs[key])) {
+      changedOutputs[key] = currentOutputs[key] ?? null;
+    }
+  }
+  if (Object.keys(changedOutputs).length > 0) delta.outputs = changedOutputs;
+  return delta;
+};
+
+const hasPresentationUpdateDelta = (delta: PresentationUpdatePatch) =>
+  Object.keys(delta).some((key) =>
+    key === "outputs"
+      ? Object.keys(delta.outputs ?? {}).length > 0
+      : true,
+  );
+
+const refreshPresentationUpdateDelta = (
+  delta: PresentationUpdatePatch,
+  current: PresentationUpdate,
+): PresentationUpdatePatch => {
+  const refreshed = Object.fromEntries(
+    Object.keys(delta)
+      .filter((key) => key !== "outputs")
+      .map((key) => [key, current[key as keyof PresentationUpdate]]),
+  ) as PresentationUpdatePatch;
+  if (delta.outputs) {
+    refreshed.outputs = Object.fromEntries(
+      Object.keys(delta.outputs).map((outputId) => [
+        outputId,
+        current.outputs[outputId] ?? null,
+      ]),
+    );
+  }
+  return refreshed;
+};
+
+let pendingPresentationPublication:
+  | {
+      churchId: string | undefined;
+      delta: PresentationUpdatePatch;
+      triggerAction: string;
+    }
+  | undefined;
+
+const queuePresentationPublication = (
+  delta: PresentationUpdatePatch,
+  triggerAction: string,
+) => {
+  if (!hasPresentationUpdateDelta(delta)) return false;
+  const churchId = globalFireDbInfo.churchId;
+  const previous = pendingPresentationPublication;
+  const merged: PresentationUpdatePatch = {
+    ...(previous?.churchId === churchId ? previous.delta : {}),
+    ...delta,
+  };
+  if (previous?.churchId === churchId) {
+    merged.outputs = {
+      ...(previous.delta.outputs ?? {}),
+      ...(delta.outputs ?? {}),
+    };
+    if (Object.keys(merged.outputs).length === 0) delete merged.outputs;
+  }
+  pendingPresentationPublication = {
+    churchId,
+    delta: merged,
+    triggerAction,
+  };
+  return true;
+};
+
 const persistPresentationUpdateLocally = (
   state: RootState,
   presentationUpdate: PresentationUpdate,
+  delta?: PresentationUpdatePatch,
 ) => {
   const { streamInfo } = toLegacyPresentationShape(state.presentation);
+  const writeLocal = (
+    key: keyof PresentationUpdate,
+    storageKey: string,
+    value: unknown,
+  ) => {
+    if (!delta || key in delta) {
+      localStorage.setItem(storageKey, JSON.stringify(value));
+    }
+  };
 
-  localStorage.setItem(
-    "projectorInfo",
-    JSON.stringify(presentationUpdate.projectorInfo),
-  );
-  localStorage.setItem(
-    "monitorInfo",
-    JSON.stringify(presentationUpdate.monitorInfo),
-  );
-  localStorage.setItem(
+  writeLocal("projectorInfo", "projectorInfo", presentationUpdate.projectorInfo);
+  writeLocal("monitorInfo", "monitorInfo", presentationUpdate.monitorInfo);
+  writeLocal(
     "monitorBoardAliasId",
-    JSON.stringify(presentationUpdate.monitorBoardAliasId),
+    "monitorBoardAliasId",
+    presentationUpdate.monitorBoardAliasId,
   );
-  localStorage.setItem(
+  writeLocal(
     "projectorBoardAliasId",
-    JSON.stringify(presentationUpdate.projectorBoardAliasId),
+    "projectorBoardAliasId",
+    presentationUpdate.projectorBoardAliasId,
   );
-  localStorage.setItem("streamInfo", JSON.stringify(streamInfo));
-  localStorage.setItem(
-    "stream_bibleInfo",
-    JSON.stringify(streamInfo.bibleDisplayInfo),
-  );
-  localStorage.setItem(
+  writeLocal("streamInfo", "streamInfo", streamInfo);
+  writeLocal("stream_bibleInfo", "stream_bibleInfo", streamInfo.bibleDisplayInfo);
+  writeLocal(
     "stream_participantOverlayInfo",
-    JSON.stringify(streamInfo.participantOverlayInfo),
+    "stream_participantOverlayInfo",
+    streamInfo.participantOverlayInfo,
   );
-  localStorage.setItem(
-    "stream_stbOverlayInfo",
-    JSON.stringify(streamInfo.stbOverlayInfo),
-  );
-  localStorage.setItem(
-    "stream_qrCodeOverlayInfo",
-    JSON.stringify(streamInfo.qrCodeOverlayInfo),
-  );
-  localStorage.setItem(
-    "stream_imageOverlayInfo",
-    JSON.stringify(streamInfo.imageOverlayInfo),
-  );
-  localStorage.setItem(
+  writeLocal("stream_stbOverlayInfo", "stream_stbOverlayInfo", streamInfo.stbOverlayInfo);
+  writeLocal("stream_qrCodeOverlayInfo", "stream_qrCodeOverlayInfo", streamInfo.qrCodeOverlayInfo);
+  writeLocal("stream_imageOverlayInfo", "stream_imageOverlayInfo", streamInfo.imageOverlayInfo);
+  writeLocal(
     "stream_formattedTextDisplayInfo",
-    JSON.stringify(streamInfo.formattedTextDisplayInfo),
+    "stream_formattedTextDisplayInfo",
+    streamInfo.formattedTextDisplayInfo,
   );
-  localStorage.setItem(
-    "stream_boardPostStreamInfo",
-    JSON.stringify(streamInfo.boardPostStreamInfo),
-  );
-  localStorage.setItem(
+  writeLocal("stream_boardPostStreamInfo", "stream_boardPostStreamInfo", streamInfo.boardPostStreamInfo);
+  writeLocal(
     "stream_itemContentBlocked",
-    JSON.stringify(presentationUpdate.stream_itemContentBlocked),
+    "stream_itemContentBlocked",
+    presentationUpdate.stream_itemContentBlocked,
   );
-  // Nest slash-path keys so same-machine display windows can apply named
-  // outputs from the storage event without waiting on Firebase.
-  localStorage.setItem(
-    "outputs",
-    JSON.stringify(nestSlashPathOutputs(presentationUpdate.outputs)),
-  );
+
+  if (!delta || delta.outputs) {
+    const incomingOutputs = nestSlashPathOutputs(
+      delta?.outputs ?? presentationUpdate.outputs,
+    );
+    let currentOutputs: Record<string, Record<string, unknown>> = {};
+    try {
+      currentOutputs = JSON.parse(localStorage.getItem("outputs") || "{}");
+    } catch {
+      currentOutputs = {};
+    }
+    const mergedOutputs = { ...currentOutputs };
+    for (const [outputId, output] of Object.entries(incomingOutputs)) {
+      mergedOutputs[outputId] = {
+        ...(currentOutputs[outputId] ?? {}),
+        ...(output as Record<string, unknown>),
+      };
+    }
+    localStorage.setItem("outputs", JSON.stringify(mergedOutputs));
+  }
 };
 
 type PresentationWrite = {
   churchId: string;
   presentationUpdate: PresentationUpdate;
+  delta?: PresentationUpdatePatch;
   triggerAction?: string;
   streamTransmitting: boolean;
   activeOverlayLanes: string[];
@@ -784,7 +991,17 @@ const commitPresentationUpdate = async (write: PresentationWrite) => {
   if (globalFireDbInfo.churchId !== write.churchId) return false;
 
   const presentationPath = getChurchDataPath(write.churchId, "presentation");
-  const { outputs: remoteOutputs, ...legacyUpdate } = write.presentationUpdate;
+  const { outputs: fullRemoteOutputs, ...fullLegacyUpdate } =
+    write.presentationUpdate;
+  const delta = write.delta;
+  const legacyUpdate = delta
+    ? Object.fromEntries(
+        Object.entries(delta).filter(([key]) => key !== "outputs"),
+      )
+    : fullLegacyUpdate;
+  const remoteOutputs = delta
+    ? (delta.outputs ?? {})
+    : fullRemoteOutputs;
   try {
     const changedLegacy = onlyChangedSincePublish(
       "legacy",
@@ -794,6 +1011,7 @@ const commitPresentationUpdate = async (write: PresentationWrite) => {
       await Promise.resolve(
         update(ref(firebaseDb, presentationPath), changedLegacy),
       );
+      markPresentationPublished("legacy", changedLegacy, write.churchId);
     }
 
     const changedOutputs = onlyChangedSincePublish(
@@ -810,6 +1028,7 @@ const commitPresentationUpdate = async (write: PresentationWrite) => {
           changedOutputs,
         ),
       );
+      markPresentationPublished("outputs", changedOutputs, write.churchId);
     }
   } catch (error) {
     const permissionDenied = isFirebasePermissionDenied(error);
@@ -848,9 +1067,10 @@ export const clearRemoteOutputState = async (outputId: string) => {
 export const writePresentationSnapshotToFirebase = async (
   state: RootState,
   triggerAction?: string,
+  delta?: PresentationUpdatePatch,
 ) => {
   const presentationUpdate = createPresentationUpdate(state);
-  persistPresentationUpdateLocally(state, presentationUpdate);
+  persistPresentationUpdateLocally(state, presentationUpdate, delta);
   const activeOverlayLanes = getActiveOverlayLanes(state);
   const { isStreamTransmitting } = toLegacyPresentationShape(
     state.presentation,
@@ -883,6 +1103,7 @@ export const writePresentationSnapshotToFirebase = async (
   return commitPresentationUpdate({
     churchId,
     presentationUpdate,
+    delta,
     triggerAction,
     streamTransmitting: isStreamTransmitting,
     activeOverlayLanes,
@@ -924,11 +1145,13 @@ const reportPresentationDeliveryFailure = (triggerAction: string) => {
 const syncPresentationSnapshot = async (
   state: RootState,
   triggerAction: string,
+  delta?: PresentationUpdatePatch,
 ) => {
   try {
     const delivered = await writePresentationSnapshotToFirebase(
       state,
       triggerAction,
+      delta,
     );
     if (!delivered) reportPresentationDeliveryFailure(triggerAction);
   } catch {
@@ -955,8 +1178,6 @@ const excludedActions: string[] = [
   itemSlice.actions.rebaseItemPersistence.toString(),
   itemSlice.actions.mergeRemoteItemUpdate.toString(),
   itemSlice.actions.bufferRemoteItemUpdate.toString(),
-  itemSlice.actions.bufferItemRevisionConflict.toString(),
-  itemSlice.actions.bufferSongV2RevisionConflict.toString(),
   itemSlice.actions.discardPendingRemoteItem.toString(),
   itemSlice.actions.applyPendingRemoteItem.toString(),
   itemSlice.actions.applyPersistedSongAudio.toString(),
@@ -989,8 +1210,16 @@ const excludedActions: string[] = [
   creditsSlice.actions.initiateCreditsList.toString(),
   creditsSlice.actions.initiateTransitionScene.toString(),
   creditsSlice.actions.initiateCreditsScene.toString(),
+  creditsSlice.actions.initiateScheduleName.toString(),
+  creditsSlice.actions.setIsInitialized.toString(),
+  creditsSlice.actions.restoreCreditsAfterUndo.toString(),
+  creditsSlice.actions.setOrderSaveFailed.toString(),
+  creditsSlice.actions.retryCreditOrderSave.toString(),
+  creditsSlice.actions.setUndoRedoSaveStatus.toString(),
+  creditsSlice.actions.retryUndoRedoSave.toString(),
   creditsSlice.actions.initiateLiveCredits.toString(),
   creditsSlice.actions.updateCreditsListFromRemote.toString(),
+  creditsSlice.actions.markStarterCreditsPersisted.toString(),
   creditsSlice.actions.updateLiveCreditsFromRemote.toString(),
   creditsSlice.actions.updateInitialList.toString(),
   creditsSlice.actions.setIsLoading.toString(),
@@ -1083,6 +1312,9 @@ const undoableReducers = undoable(
   }),
   {
     groupBy: (action) => {
+      // A credits intent owns one undo entry and is replayed independently of
+      // unrelated Redux snapshots received between edits.
+      if (action.type.startsWith("credits/")) return null;
       const now = Date.now();
       const timeSinceLastUpdate = now - lastActionTime;
 
@@ -1123,7 +1355,6 @@ type PendingItemAutosave = {
   database: NonNullable<typeof db>;
   owner: ReturnType<typeof getItemMutationOwner>;
   mutationVersion: number;
-  resolveReplicationConflicts?: ItemState["pendingSongV2Conflicts"];
   recoveryRecordId?: string;
   recoveryState?: "interrupted" | "checkpoint-failed" | "needs-review" | "discard-failed" | "discarded";
   recoveryCheckpointRetryCount?: number;
@@ -1135,10 +1366,6 @@ const inFlightItemAutosaveDocuments = new Map<string, {
   document: DBItem;
   mutationVersion: number;
 }>();
-// A reviewed Pouch conflict leaf remains retained by CouchDB/PouchDB. Remember
-// the exact leaf set within this store session so its own save echo does not
-// reopen the same decision; a different leaf set still requires review.
-const reviewedItemRevisionConflicts = new Map<string, string>();
 // A partially committed V2 autosave must finish before a coalesced newer
 // autosave can use its original baseline. Keep that predecessor by owner/key.
 const pendingSongV2WriteRecoveries = new Map<string, PendingItemAutosave>();
@@ -1215,9 +1442,6 @@ const itemAutosaveKey = (item: ItemState) =>
     item._id,
     item.type,
   ]);
-
-const itemRevisionConflictFingerprint = (revisions: string[]) =>
-  JSON.stringify([...new Set(revisions)].sort());
 
 const logItemPersistence = (
   event: string,
@@ -1354,7 +1578,6 @@ listenerMiddleware.startListening({
       itemSlice.actions.clearTransientState,
       itemSlice.actions.markItemPersisted,
       itemSlice.actions.bufferRemoteItemUpdate,
-      itemSlice.actions.bufferSongV2RevisionConflict,
       itemSlice.actions.discardPendingRemoteItem,
       itemSlice.actions.applyPendingRemoteItem,
     );
@@ -1398,7 +1621,6 @@ listenerMiddleware.startListening({
       return;
     }
     let state = listenerApi.getState() as RootState;
-    const previousItem = (listenerApi.getOriginalState() as RootState).undoable.present.item;
     let ownedSnapshot: ItemState | undefined;
     if (itemSlice.actions.setActiveItem.match(_action)) {
       state = listenerApi.getOriginalState() as RootState;
@@ -1422,35 +1644,7 @@ listenerMiddleware.startListening({
     const explicitRemoteDecisionVersionAtStart =
       explicitRemoteDecisionByItem.get(saveKey)?.version ?? 0;
     let priorPending = pendingItemAutosaves.get(saveKey);
-    const churchIdAtStart = globalFireDbInfo.churchId;
-    const sessionTokenAtStart = dbAtStart
-      ? getContentDatabaseSessionToken(dbAtStart.name)
-      : null;
-    const mutationGuard = dbAtStart
-      ? createSongV2MutationGuard(
-        dbAtStart,
-        contentOwner,
-        churchIdAtStart,
-        sessionTokenAtStart,
-        () => sameItemMutationScope(
-          item,
-          (listenerApi.getState() as RootState).undoable.present.item,
-        ),
-      )
-      : () => false;
     if (itemSlice.actions.applyPendingRemoteItem.match(_action)) {
-      if (dbAtStart && item.docType === "song-v2-root" && previousItem.pendingSongV2Conflicts?.length) {
-        // The operator explicitly adopted the displayed revision. Retire only
-        // conflict leaves belonging to that still-current persisted content.
-        const resolved = await pruneResolvedSongV2Conflicts(dbAtStart, item, previousItem.pendingSongV2Conflicts, mutationGuard)
-          .catch(error => { console.error("Could not finish song conflict resolution", error); return undefined; });
-        const active = (listenerApi.getState() as RootState).undoable.present.item;
-        if (resolved && db === dbAtStart && !pendingItemAutosaves.has(saveKey) && sameItemMutationOwner(owner, getItemMutationOwner(active))) {
-          listenerApi.dispatch(itemSlice.actions.markItemPersisted(resolved, item));
-          const projection = songToLibraryProjection(resolved);
-          listenerApi.dispatch(allDocsSlice.actions.applyItemDocumentChange({ id: projection._id, doc: projection }));
-        }
-      }
       return;
     }
 
@@ -1487,8 +1681,6 @@ listenerMiddleware.startListening({
       database,
       owner,
       mutationVersion,
-      resolveReplicationConflicts: itemSlice.actions.keepLocalItemChanges.match(_action)
-        ? previousItem.pendingSongV2Conflicts : priorPending?.resolveReplicationConflicts,
       recoveryState: priorPending?.recoveryState === "interrupted"
         ? "interrupted" : undefined,
       recoveryRecordId: priorPending?.recoveryRecordId,
@@ -1548,33 +1740,7 @@ listenerMiddleware.startListening({
           return decision?.discarding !== true &&
             (decision?.version ?? 0) === explicitRemoteDecisionVersionAtStart;
         };
-        const readGenericItemRevision = async () => {
-          const stored = await writeDatabase.get<DBItem & { _conflicts?: string[] }>(
-            desired._id,
-            { conflicts: true },
-          );
-          const { _conflicts: revisions = [], ...item } = stored;
-          return { item: item as DBItem, revisions };
-        };
-        const bufferGenericRevisionConflict = (
-          item: DBItem,
-          revisions: string[],
-        ) => {
-          if (desired.type === "song" || revisions.length === 0) return false;
-          const fingerprint = itemRevisionConflictFingerprint(revisions);
-          if (reviewedItemRevisionConflicts.get(saveKey) === fingerprint) return false;
-          const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
-          if (!sameItemMutationOwner(
-            getItemMutationOwner(activeItem),
-            getItemMutationOwner(desired),
-          )) return true;
-          logItemPersistence("remote_revision_conflict", desired, writeDatabase, {
-            winningRevision: item._rev,
-            conflictingRevisions: revisions,
-          });
-          listenerApi.dispatch(itemSlice.actions.bufferItemRevisionConflict({ item, revisions }));
-          return true;
-        };
+        const readCurrentGenericItem = () => writeDatabase.get<DBItem>(desired._id);
         const writeMutationGuard = createSongV2MutationGuard(
           writeDatabase,
           writeContentOwner,
@@ -1583,57 +1749,10 @@ listenerMiddleware.startListening({
           operationIsRetained,
           operationIsNotExplicitlyDiscarded,
         );
-        let snapshot = writeBaseline.docType === "song-v2-root"
-          ? await loadSongV2Snapshot(writeDatabase, desired._id, true) : undefined;
-        if (snapshot?.conflicts?.length) {
-          const bufferRevisionConflict = (conflictSnapshot: Awaited<ReturnType<typeof loadSongV2Snapshot>>) => {
-            pauseAuthorizationAutosaveRetry(saveKey);
-            const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
-            if (
-              operationIsRetained() &&
-              sameItemMutationScope(desired, activeItem)
-            ) {
-              listenerApi.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-                item: conflictSnapshot.hydrated,
-                conflicts: conflictSnapshot.conflicts ?? [],
-              }));
-            }
-          };
-          if (!globalFireDbInfo.canWriteSongContent) {
-            bufferRevisionConflict(snapshot);
-            return;
-          }
-          try {
-            snapshot = await loadReconciledSongV2Snapshot(
-              writeDatabase,
-              desired._id,
-              snapshot,
-              writeMutationGuard,
-            );
-          } catch (error) {
-            if (error instanceof SongV2ReplicationConflictError) {
-              await retainSongV2AutosaveForReview(saveKey, currentPending);
-              pauseAuthorizationAutosaveRetry(saveKey);
-              bufferRevisionConflict(error.snapshot);
-              return;
-            }
-            if (isSongV2MutationNotAuthorizedError(error)) {
-              retainInterruptedSongV2Autosave(saveKey, currentPending, error);
-              const latest = await loadSongV2Snapshot(writeDatabase, desired._id, true).catch(() => null);
-              if (latest?.conflicts?.length) bufferRevisionConflict(latest);
-              return;
-            }
-            throw error;
-          }
-        }
+        const snapshot = writeBaseline.docType === "song-v2-root"
+          ? await loadSongV2Snapshot(writeDatabase, desired._id) : undefined;
         let db_item: DBItem = snapshot?.hydrated ?? await loadItemWithSongHydration(writeDatabase, desired._id);
         if (!operationIsRetained()) return;
-        if (desired.type !== "song" && db_item.docType !== "song-v2-root") {
-          const revision = await readGenericItemRevision();
-          if (!operationIsRetained()) return;
-          db_item = revision.item;
-          if (bufferGenericRevisionConflict(db_item, revision.revisions)) return;
-        }
         const changedFields = getItemPersistenceChanges(desired, writeBaseline);
         const conflicts = getItemPersistenceConflicts(
           desired,
@@ -1659,21 +1778,11 @@ listenerMiddleware.startListening({
           return;
         }
 
-        if (changedFields.length === 0) {
-          let conflictResolutionComplete = !currentPending.resolveReplicationConflicts?.length;
-          if (currentPending.resolveReplicationConflicts?.length) {
-            const resolved = await pruneResolvedSongV2Conflicts(
-              writeDatabase,
-              db_item,
-              currentPending.resolveReplicationConflicts,
-              writeMutationGuard,
-            );
-            if (resolved) {
-              db_item = resolved;
-              conflictResolutionComplete = true;
-            }
-            if (!operationIsRetained()) return;
-          }
+        const alreadyCommittedGenericIntent = desired.type !== "song" &&
+          changedFields.length > 0 && changedFields.every((field) =>
+            _.isEqual(db_item[field], desired[field]),
+          );
+        if (changedFields.length === 0 || alreadyCommittedGenericIntent) {
           const latestState = listenerApi.getState() as RootState;
           const activeItem = latestState.undoable.present.item;
           if (
@@ -1690,7 +1799,7 @@ listenerMiddleware.startListening({
           }
           const newerPending = pendingItemAutosaves.get(saveKey);
           if (!newerPending || newerPending.mutationVersion <= mutationVersion) {
-            if (conflictResolutionComplete && currentPending.recoveryRecordId && currentPending.owner) {
+            if (currentPending.recoveryRecordId && currentPending.owner) {
               await deleteSongV2AutosaveRecovery(
                 currentPending.recoveryRecordId,
                 currentPending.owner,
@@ -1739,7 +1848,6 @@ listenerMiddleware.startListening({
               desired: currentPending.desired,
               baseline: writeBaseline,
               mutationVersion,
-              resolveReplicationConflicts: currentPending.resolveReplicationConflicts,
               status: "pending",
             });
             if (!checkpointStored) {
@@ -1868,38 +1976,37 @@ listenerMiddleware.startListening({
                   attempt: attempt + 1,
                   changedFields,
                 });
-                const latest = await readGenericItemRevision();
+                const latestItem = await readCurrentGenericItem();
                 if (!operationIsRetained()) return;
-                if (bufferGenericRevisionConflict(latest.item, latest.revisions)) return;
 
                 const latestConflicts = getItemPersistenceConflicts(
                   desired,
                   writeBaseline,
-                  latest.item,
+                  latestItem,
                 );
                 if (latestConflicts.length > 0) {
                   logItemPersistence("remote_content_conflict", desired, writeDatabase, {
                     baseRevision: writeBaseline._rev,
-                    remoteRevision: latest.item._rev,
+                    remoteRevision: latestItem._rev,
                     changedFields: latestConflicts,
                   });
                   const activeItem = (listenerApi.getState() as RootState).undoable.present.item;
                   if (sameItemMutationOwner(
                     getItemMutationOwner(activeItem),
                     getItemMutationOwner(desired),
-                  )) listenerApi.dispatch(itemSlice.actions.bufferRemoteItemUpdate(latest.item));
+                  )) listenerApi.dispatch(itemSlice.actions.bufferRemoteItemUpdate(latestItem));
                   return;
                 }
-                db_item = latest.item;
-                if (changedFields.every((field) => _.isEqual(latest.item[field], desired[field]))) {
+                db_item = latestItem;
+                if (changedFields.every((field) => _.isEqual(latestItem[field], desired[field]))) {
                   // Another writer already committed this exact authored intent.
-                  result = { rev: latest.item._rev! };
+                  result = { rev: latestItem._rev! };
                   committed = true;
                   break;
                 }
                 if (attempt === maxRevisionRaceRetries) {
                   logItemPersistence("revision_retry_exhausted", desired, writeDatabase, {
-                    latestRevision: latest.item._rev,
+                    latestRevision: latestItem._rev,
                     attempts: attempt + 1,
                     changedFields,
                   });
@@ -1957,20 +2064,6 @@ listenerMiddleware.startListening({
           throw error;
         }
         db_item = { ...db_item, _rev: result.rev };
-        let conflictResolutionComplete = !currentPending.resolveReplicationConflicts?.length;
-        if (currentPending.resolveReplicationConflicts && db_item.docType === "song-v2-root") {
-          const resolved = await pruneResolvedSongV2Conflicts(
-            writeDatabase,
-            db_item,
-            currentPending.resolveReplicationConflicts,
-            writeMutationGuard,
-          )
-            .catch(error => console.error("Could not finish song conflict resolution", error));
-          if (resolved) {
-            db_item = resolved;
-            conflictResolutionComplete = true;
-          }
-        }
 
         // Accepted input can still be in the component formatting debounce.
         // Materialize it before deciding whether this acknowledgment is current.
@@ -1999,7 +2092,6 @@ listenerMiddleware.startListening({
         }
 
         if (
-          conflictResolutionComplete &&
           pendingAfterWrite?.mutationVersion === mutationVersion &&
           currentPending.recoveryRecordId &&
           currentPending.owner
@@ -2124,10 +2216,18 @@ export type SongV2DocumentChange = {
 export const songV2DocumentsChanged = createAction<SongV2DocumentChange[]>("songV2/documentsChanged");
 type SongRefreshRequest = SongV2DocumentChange & { database: PouchDB.Database; owner: ItemContentOwner | null };
 const songRefreshes = new Map<string, SongRefreshRequest>();
+const inFlightSongSnapshots = new Map<string, Promise<Awaited<ReturnType<typeof loadSongV2Snapshot>>>>();
 listenerMiddleware.startListening({
   actionCreator: songV2DocumentsChanged,
   effect: async (action, api) => {
-    await Promise.all(action.payload.map(async (change) => {
+    const activeItem = (api.getState() as RootState).undoable.present.item;
+    const slideOnlySongIds = [...new Set(action.payload
+      .filter((change) => !change.libraryChanged)
+      .map((change) => change.songId))];
+    if (slideOnlySongIds.length) api.dispatch(allDocsSlice.actions.invalidateSongContents(slideOnlySongIds));
+    if (activeItem.type !== "song" || !activeItem._id) return;
+    const activeChanges = action.payload.filter((change) => change.songId === activeItem._id);
+    await Promise.all(activeChanges.map(async (change) => {
       const database = change.database ?? db;
       if (!database || db !== database) return;
       const ownerWasCaptured = change.owner !== undefined;
@@ -2140,7 +2240,6 @@ listenerMiddleware.startListening({
       const key = JSON.stringify([databaseOwner?.scopeId ?? "unscoped", change.songId]);
       const request: SongRefreshRequest = {
         ...change,
-        libraryChanged: change.libraryChanged || !!songRefreshes.get(key)?.libraryChanged,
         database,
         owner: databaseOwner,
         ...(sessionWasCaptured ? { sessionToken } : {}),
@@ -2162,101 +2261,34 @@ listenerMiddleware.startListening({
       const stillCurrent = () => ownerIsCurrent() && songRefreshes.get(key) === request;
       if (!stillCurrent()) return;
       const itemAtStart = (api.getState() as RootState).undoable.present.item;
+      if (itemAtStart._id !== change.songId || itemAtStart.type !== "song") return;
       const itemOwner = getItemMutationOwner(itemAtStart);
-      const churchIdAtStart = globalFireDbInfo.churchId;
-      const mutationGuard = createSongV2MutationGuard(
-        database,
-        itemAtStart.contentOwner ?? databaseOwner,
-        churchIdAtStart,
-        sessionToken,
-        () => {
-          const current = (api.getState() as RootState).undoable.present.item;
-          return stillCurrent() && current._id === change.songId &&
-            sameItemMutationScope(itemAtStart, current) &&
-            current.baseItem === itemAtStart.baseItem;
-        },
-      );
       try {
-        const active = itemAtStart._id === change.songId && itemAtStart.type === "song";
-        let snapshot: Awaited<ReturnType<typeof loadSongV2Snapshot>> | undefined;
-        if (active) {
-          snapshot = await loadSongV2Snapshot(database, change.songId, true);
-          if (snapshot.conflicts?.length) {
-            if (globalFireDbInfo.canWriteSongContent) {
-              snapshot = await loadReconciledSongV2Snapshot(
-                database,
-                change.songId,
-                snapshot,
-                mutationGuard,
-              );
-            }
-          }
+        const pendingSnapshot = inFlightSongSnapshots.get(key);
+        if (pendingSnapshot) await pendingSnapshot.catch(() => undefined);
+        if (!stillCurrent()) return;
+        const snapshotPromise = loadSongV2Snapshot(database, change.songId);
+        inFlightSongSnapshots.set(key, snapshotPromise);
+        let snapshot: Awaited<ReturnType<typeof loadSongV2Snapshot>>;
+        try {
+          snapshot = await snapshotPromise;
+        } finally {
+          if (inFlightSongSnapshots.get(key) === snapshotPromise) inFlightSongSnapshots.delete(key);
         }
         if (!stillCurrent()) return;
-        if (active) {
-          const current = (api.getState() as RootState).undoable.present.item;
-          if (current.baseItem !== itemAtStart.baseItem) {
-            api.dispatch(songV2DocumentsChanged([{ ...change, libraryChanged: request.libraryChanged }]));
-            return;
-          }
-          if (current._id !== change.songId || !sameItemMutationOwner(itemOwner, getItemMutationOwner(current))) {
-            api.dispatch(allDocsSlice.actions.invalidateSongContent(change.songId));
-            return;
-          }
-        }
-        if (request.libraryChanged) {
-          const projection = snapshot ? songToLibraryProjection(snapshot.hydrated)
-            : await loadSongV2LibraryProjection(database, await database.get(getSongV2RootDocId(change.songId)));
-          if (!stillCurrent()) return;
-          api.dispatch(allDocsSlice.actions.applyItemDocumentChange({ id: projection._id, doc: projection }));
-        }
-        if (!request.libraryChanged) api.dispatch(allDocsSlice.actions.invalidateSongContent(change.songId));
-        if (!active) return;
-        if (!snapshot || !stillCurrent()) return;
         const current = (api.getState() as RootState).undoable.present.item;
-        if (!sameItemMutationOwner(itemOwner, getItemMutationOwner(current)) ||
-          current.baseItem !== itemAtStart.baseItem) return;
-        if (snapshot.conflicts?.length) {
-          api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-            item: snapshot.hydrated,
-            conflicts: snapshot.conflicts,
-          }));
+        if (current._id !== change.songId || !sameItemMutationOwner(itemOwner, getItemMutationOwner(current))) return;
+        if (current.baseItem !== itemAtStart.baseItem) {
+          api.dispatch(songV2DocumentsChanged([{ ...change, libraryChanged: request.libraryChanged }]));
           return;
         }
+        if (!snapshot) return;
         if (itemDocMatchesEditorState(snapshot.hydrated, current) ||
           (current.baseItem && itemDocMatchesEditorState(current.baseItem, snapshot.hydrated as ItemState))) return;
         // The reducer/middleware protects pending component input as well as
         // Redux drafts. Clean editors adopt through their existing UI handler.
         api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
       } catch (error) {
-        if (error instanceof SongV2ReplicationConflictError && stillCurrent()) {
-          const current = (api.getState() as RootState).undoable.present.item;
-          if (sameItemMutationOwner(itemOwner, getItemMutationOwner(current)) && current.baseItem === itemAtStart.baseItem) {
-            api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-              item: error.snapshot.hydrated, conflicts: error.snapshot.conflicts ?? [],
-            }));
-          } else if (ownerIsCurrent()) {
-            api.dispatch(allDocsSlice.actions.invalidateSongContent(change.songId));
-          }
-          return;
-        }
-        if (error instanceof SongV2MutationNotAuthorizedError && stillCurrent()) {
-          const latest = await loadSongV2Snapshot(database, change.songId, true).catch(() => null);
-          if (!stillCurrent()) return;
-          const current = (api.getState() as RootState).undoable.present.item;
-          if (latest?.conflicts?.length &&
-            sameItemMutationOwner(itemOwner, getItemMutationOwner(current)) &&
-            current.baseItem === itemAtStart.baseItem) {
-            api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-              item: latest.hydrated,
-              conflicts: latest.conflicts,
-            }));
-          }
-          return;
-        }
-        if (ownerIsCurrent() && (api.getState() as RootState).undoable.present.item._id !== change.songId) {
-          api.dispatch(allDocsSlice.actions.invalidateSongContent(change.songId));
-        }
         console.error("Could not refresh changed v2 song", change.songId, error);
       } finally {
         if (songRefreshes.get(key) === request) songRefreshes.delete(key);
@@ -2267,18 +2299,39 @@ listenerMiddleware.startListening({
 
 // Durable cache events update the editor through the existing draft/conflict checks.
 const listenerAdoptedActiveItemActions = new WeakSet<object>();
+const findCachedItemDocument = (state: RootState, id: string) =>
+  state.allDocs.allSongDocs.find((document) => document._id === id) ??
+  state.allDocs.allFreeFormDocs.find((document) => document._id === id) ??
+  state.allDocs.allTimerDocs.find((document) => document._id === id) ??
+  state.allDocs.allBibleDocs.find((document) => document._id === id) ??
+  state.allDocs.allServiceTimeDocs.find((document) => document._id === id);
+
 listenerMiddleware.startListening({
-  predicate: (action) => {
+  predicate: (action, currentState, previousState) => {
     if (listenerAdoptedActiveItemActions.has(action)) {
       listenerAdoptedActiveItemActions.delete(action);
       return false;
     }
-    return isAnyOf(
-      allDocsSlice.actions.updateAllSongDocs,
-      allDocsSlice.actions.hydrateItemCache,
-      allDocsSlice.actions.applyItemDocumentChange,
-      itemSlice.actions.setActiveItem,
-    )(action);
+    if (itemSlice.actions.setActiveItem.match(action) ||
+      allDocsSlice.actions.hydrateItemCache.match(action)) return true;
+
+    const current = currentState as RootState;
+    const previous = previousState as RootState;
+    const activeId = current.undoable.present.item._id;
+    if (!activeId) return false;
+    const changesMentionActiveItem = allDocsSlice.actions.applyItemDocumentChange.match(action)
+      ? action.payload.id === activeId
+      : allDocsSlice.actions.applyItemDocumentChanges.match(action)
+        ? action.payload.some((change) => change.id === activeId)
+        : false;
+    if (changesMentionActiveItem) return true;
+    if (allDocsSlice.actions.updateAllSongDocs.match(action)) {
+      return current.undoable.present.item.type === "song" &&
+        current.allDocs.allSongDocs !== previous.allDocs.allSongDocs &&
+        (findCachedItemDocument(current, activeId)?._id === activeId ||
+          findCachedItemDocument(previous, activeId)?._id === activeId);
+    }
+    return false;
   },
   effect: async (action, listenerApi) => {
     const state = listenerApi.getState() as RootState;
@@ -2309,11 +2362,11 @@ listenerMiddleware.startListening({
       previousTimerDocs.find((d) => d._id === activeId) ??
       previousBibleDocs.find((d) => d._id === activeId) ??
       previousServiceTimeDocs.find((d) => d._id === activeId);
-    const cacheChangedActiveItem = allDocsSlice.actions.applyItemDocumentChange.match(action) &&
-      action.payload.id === activeId;
+    const cacheChangedActiveItem = (allDocsSlice.actions.applyItemDocumentChange.match(action) &&
+      action.payload.id === activeId) ||
+      (allDocsSlice.actions.applyItemDocumentChanges.match(action) &&
+        action.payload.some((change) => change.id === activeId));
     const cacheHydrated = allDocsSlice.actions.hydrateItemCache.match(action);
-    let songV2Conflicts: Awaited<ReturnType<typeof loadSongV2Snapshot>>["conflicts"];
-
     if (doc) {
       if (!selectingItem && !cacheChangedActiveItem && !cacheHydrated &&
         doc.docType !== "song-v2-root" && _.isEqual(doc, previousDoc)) {
@@ -2332,9 +2385,8 @@ listenerMiddleware.startListening({
           try {
             const projection = doc;
             const database = db;
-            const snapshot = await loadSongV2Snapshot(database, activeId, true);
+            const snapshot = await loadSongV2Snapshot(database, activeId);
             doc = snapshot.hydrated;
-            songV2Conflicts = snapshot.conflicts;
             const latest = listenerApi.getState() as RootState;
             const latestItem = latest.undoable.present.item;
             if (db !== database || latestItem._id !== activeId || latestItem.listId !== listId ||
@@ -2360,7 +2412,10 @@ listenerMiddleware.startListening({
           : db;
         if (database) {
           try {
-            const stored = await database.get<DBItem & { _conflicts?: string[] }>(activeId, { conflicts: true });
+            // The cache only forwards PouchDB changes. Confirm the event's
+            // revision against the current winning document; historical losing
+            // leaves do not change editor eligibility.
+            const stored = await database.get<DBItem>(activeId);
             const latestState = listenerApi.getState() as RootState;
             const latestItem = latestState.undoable.present.item;
             const cachedDoc = [
@@ -2377,24 +2432,7 @@ listenerMiddleware.startListening({
               cachedDoc?._rev !== doc._rev ||
               stored._rev !== doc._rev
             ) return;
-            const conflictingRevisions = stored._conflicts ?? [];
-            const saveKey = itemAutosaveKey(latestItem);
-            const fingerprint = itemRevisionConflictFingerprint(conflictingRevisions);
-            if (latestItem.type !== "song" && conflictingRevisions.length > 0 &&
-              reviewedItemRevisionConflicts.get(saveKey) !== fingerprint) {
-              const { _conflicts: _ignoredConflicts, ...latestDocument } = stored;
-              logItemPersistence("remote_revision_conflict", latestItem, database, {
-                winningRevision: stored._rev,
-                conflictingRevisions,
-              });
-              listenerApi.dispatch(itemSlice.actions.bufferItemRevisionConflict({
-                item: latestDocument,
-                revisions: conflictingRevisions,
-              }));
-              return;
-            }
-            const { _conflicts: _ignoredConflicts, ...latestDocument } = stored;
-            doc = latestDocument;
+            doc = stored;
           } catch (error) {
             logItemPersistence("revision_check_failed", currentItem, database, {
               revision: doc._rev,
@@ -2403,18 +2441,6 @@ listenerMiddleware.startListening({
             });
           }
         }
-      }
-
-      if (songV2Conflicts?.length) {
-        // Replication owns authorized reconciliation. A read-only session must
-        // retain the leaves and surface them without adopting a partial winner.
-        if (!globalFireDbInfo.canWriteSongContent) {
-          listenerApi.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-            item: doc,
-            conflicts: songV2Conflicts,
-          }));
-        }
-        return;
       }
 
       const isSongV2Document = currentItem.docType === "song-v2-root" ||
@@ -2479,11 +2505,14 @@ listenerMiddleware.startListening({
         return;
       }
 
-      if (docMatchesBase) {
-        return;
-      }
-
-      if (docMatchesCurrent) {
+      if (docMatchesBase || docMatchesCurrent) {
+        // A winner can advance only audit metadata while retaining the saved
+        // content. Move the clean editor baseline to that revision without
+        // creating an authored undo step or another database write.
+        if (currentItem.type !== "song" && !currentItem.hasPendingUpdate &&
+          currentItem.baseItem && doc._rev !== currentItem.baseItem._rev) {
+          listenerApi.dispatch(itemSlice.actions.markItemPersisted(doc, currentItem));
+        }
         return;
       }
 
@@ -2764,6 +2793,7 @@ listenerMiddleware.startListening({
     const cacheSession = stateAtStart.allDocs.session;
     const cacheChangeVersion = stateAtStart.allDocs.changeVersion;
     let cleanupWasBlockedByOutlinePersistence = false;
+    const bibleCleanupStartedAt = performance.now();
     const cleanupResult = await deleteUnusedBibleItems({
       db: database,
       bibleItems: stateAtStart.allDocs.allBibleDocs,
@@ -2811,6 +2841,13 @@ listenerMiddleware.startListening({
         );
       },
     });
+    recordStartupAggregate("post-replication-maintenance", {
+      bibleCleanupRuns: 1,
+      bibleCleanupDurationMs: performance.now() - bibleCleanupStartedAt,
+      bibleDocumentsConsidered: stateAtStart.allDocs.allBibleDocs.length,
+      bibleDocumentsDeleted: cleanupResult?.deleted ?? 0,
+      bibleCleanupSafetyBlocked: cleanupResult === null ? 1 : 0,
+    });
 
     if (db !== database || getContentDatabaseSessionToken(database.name) !== sessionToken) {
       return;
@@ -2844,25 +2881,46 @@ listenerMiddleware.startListening({
   },
 });
 
+const isBibleCleanupNonCacheAction = isAnyOf(
+  allDocsSlice.actions.resetItemCache,
+  allDocsSlice.actions.setItemCacheError,
+  itemSlice.actions.setHasPendingUpdate,
+  itemSlice.actions.markItemPersisted,
+  itemListSlice.actions.initiateItemList,
+  itemListSlice.actions.setIsInitialized,
+  itemListSlice.actions.setHasPendingUpdate,
+  itemListsSlice.actions.initiateItemLists,
+  itemListsSlice.actions.setIsInitialized,
+  autosaveIndicatorSlice.actions.endKeyedDebouncedSave,
+  servicePlanningImportSlice.actions.completeServicePlanningSync,
+  servicePlanningImportSlice.actions.failServicePlanningSync,
+  servicePlanningImportSlice.actions.finishServicePlanningSyncCancellation,
+  servicePlanningImportSlice.actions.clearServicePlanningSyncState,
+);
+
 listenerMiddleware.startListening({
-  matcher: isAnyOf(
-    allDocsSlice.actions.hydrateItemCache,
-    allDocsSlice.actions.applyItemDocumentChange,
-    allDocsSlice.actions.resetItemCache,
-    allDocsSlice.actions.setItemCacheError,
-    itemSlice.actions.setHasPendingUpdate,
-    itemSlice.actions.markItemPersisted,
-    itemListSlice.actions.initiateItemList,
-    itemListSlice.actions.setIsInitialized,
-    itemListSlice.actions.setHasPendingUpdate,
-    itemListsSlice.actions.initiateItemLists,
-    itemListsSlice.actions.setIsInitialized,
-    autosaveIndicatorSlice.actions.endKeyedDebouncedSave,
-    servicePlanningImportSlice.actions.completeServicePlanningSync,
-    servicePlanningImportSlice.actions.failServicePlanningSync,
-    servicePlanningImportSlice.actions.finishServicePlanningSyncCancellation,
-    servicePlanningImportSlice.actions.clearServicePlanningSyncState,
-  ),
+  predicate: (action, currentState, previousState) => {
+    if (isBibleCleanupNonCacheAction(action)) return true;
+    if (allDocsSlice.actions.hydrateItemCache.match(action)) return true;
+
+    const hasBibleEntry = (state: RootState, id: string) =>
+      state.allDocs.allBibleDocs.some((document) => document._id === id);
+    const current = currentState as RootState;
+    const previous = previousState as RootState;
+    if (allDocsSlice.actions.applyItemDocumentChange.match(action)) {
+      return action.payload.doc?.type === "bible" ||
+        hasBibleEntry(previous, action.payload.id) || hasBibleEntry(current, action.payload.id);
+    }
+    if (allDocsSlice.actions.applyItemDocumentChanges.match(action)) {
+      if (action.payload.some((change) => change.doc?.type === "bible")) return true;
+      const bibleIds = new Set([
+        ...previous.allDocs.allBibleDocs.map((document) => document._id),
+        ...current.allDocs.allBibleDocs.map((document) => document._id),
+      ]);
+      return action.payload.some((change) => bibleIds.has(change.id));
+    }
+    return false;
+  },
   effect: (_action, listenerApi) => {
     listenerApi.dispatch(bibleCleanupOpportunity({}));
   },
@@ -2880,20 +2938,6 @@ listenerMiddleware.startListening({
     // Don't save until initialization is complete
     if (!state.isInitialized && !savingOutgoingOutline) return false;
 
-    const excluded = isAnyOf(
-      itemListSlice.actions.initiateItemList,
-      itemListSlice.actions.setItemListIsLoading,
-      itemListSlice.actions.setActiveItemInList,
-      itemListSlice.actions.setHasPendingUpdate,
-      itemListSlice.actions.acknowledgeOutlineSave,
-      itemListSlice.actions.addToInitialItems,
-      itemListSlice.actions.setIsInitialized,
-      itemListSlice.actions.markItemListPersisted,
-      itemListSlice.actions.recordOutlineConflict,
-      itemListSlice.actions.retryItemListLoad,
-      itemListSlice.actions.setItemListLoadError,
-      itemListSlice.actions.setItemListIsRetrying,
-    );
     const itemListChanged = !_.isEqual(
       (currentState as RootState).undoable.present.itemList.list,
       (previousState as RootState).undoable.present.itemList.list,
@@ -2903,9 +2947,9 @@ listenerMiddleware.startListening({
       selectedId && state.remoteConflicts?.[selectedId] &&
       !state.remoteConflicts[selectedId].resolutionChoice,
     );
-    const restoringResolution = itemListSlice.actions.initiateItemList.match(action) &&
-      Boolean(selectedId && state.remoteConflicts?.[selectedId]?.resolutionChoice);
     const restoringDraft = itemListSlice.actions.initiateItemList.match(action) && state.hasPendingUpdate;
+    const rebasingPendingIntent = itemListSlice.actions.updateItemListFromRemote.match(action) &&
+      previous.hasPendingUpdate && state.hasPendingUpdate;
     const resolvingConflict = itemListSlice.actions.resolveOutlineConflict.match(action) &&
       action.payload.outlineId === selectedId &&
       state.hasPendingUpdate &&
@@ -2920,6 +2964,18 @@ listenerMiddleware.startListening({
     );
     const restoringSavedIntent = itemListSlice.actions.markItemListPersisted.match(action) &&
       state.hasPendingUpdate && !hasCurrentSaveIntent;
+    const authoredMutation = isAnyOf(
+      itemListSlice.actions.updateItemList,
+      itemListSlice.actions.moveItemListRows,
+      itemListSlice.actions.removeItemFromList,
+      itemListSlice.actions.removeItemsFromList,
+      itemListSlice.actions.removeItemFromListById,
+      itemListSlice.actions.addItemToItemList,
+      itemListSlice.actions.ensureCanvaItemInItemList,
+      itemListSlice.actions.attachCloudCopyToLocalImageInItemList,
+      itemListSlice.actions.updateLocalImageReferenceInItemList,
+    )(action) || action.type === "@@redux-undo/UNDO" || action.type === "@@redux-undo/REDO";
+    const explicitRetry = itemListSlice.actions.forceUpdate.match(action) && state.hasPendingUpdate;
     const outgoingHasConflict = Boolean(
       (previousState as RootState).undoable.present.itemLists.selectedList?._id &&
       (previousState as RootState).undoable.present.itemList.remoteConflicts?.[
@@ -2931,7 +2987,7 @@ listenerMiddleware.startListening({
     if (
       itemListChanged &&
       !outlineOwnerChanged &&
-      !excluded(action) &&
+      authoredMutation &&
       !isStoreResetAction(action)
     ) {
       const currentPresent = (currentState as RootState).undoable.present;
@@ -2944,15 +3000,11 @@ listenerMiddleware.startListening({
         currentPresent.itemList.list,
       );
     }
-    return (
-      ((itemListChanged || itemListSlice.actions.forceUpdate.match(action) || restoringSavedIntent || resolvingConflict) &&
-      (!excluded(action) || restoringResolution || restoringDraft || restoringSavedIntent) &&
-      !!(currentState as RootState).undoable.present.itemList
-        .hasPendingUpdate &&
-      !hasOutlineConflict &&
-      !isStoreResetAction(action)) ||
-      (savingOutgoingOutline && !outgoingHasConflict)
-    );
+    const hasPendingAuthoredIntent = state.isInitialized && state.hasPendingUpdate &&
+      !hasOutlineConflict && !isStoreResetAction(action) &&
+      (authoredMutation || explicitRetry || restoringDraft || rebasingPendingIntent ||
+        restoringSavedIntent || resolvingConflict);
+    return Boolean(hasPendingAuthoredIntent || (savingOutgoingOutline && !outgoingHasConflict));
   },
 
   effect: async (action, listenerApi) => {
@@ -3010,8 +3062,8 @@ listenerMiddleware.startListening({
     const submittedConflict = selectedList && present.itemList.remoteConflicts?.[selectedList._id];
     const conflictReviewIsCurrent = () => {
       const current = (listenerApi.getState() as RootState).undoable.present.itemList.remoteConflicts?.[selectedList!._id];
-      return !current || (_.isEqual(current.revisionConflict, submittedConflict?.revisionConflict) &&
-        _.isEqual(current.remoteItems, submittedConflict?.remoteItems) && current.resolutionChoice === submittedConflict?.resolutionChoice);
+      return !current || (_.isEqual(current.remoteItems, submittedConflict?.remoteItems) &&
+        current.resolutionChoice === submittedConflict?.resolutionChoice);
     };
 
     if (
@@ -3028,8 +3080,7 @@ listenerMiddleware.startListening({
       return;
     }
 
-    const revisionResolution = present.itemList.pendingRevisionResolutions?.[selectedList._id];
-    const submittedItems = revisionResolution?.items ?? list;
+    const submittedItems = list;
     const submittedMoveIntents = present.itemList.pendingMoveIntents ?? [];
     if (intentOwnerKey) {
       activeOutlineSaveIntents.set(intentOwnerKey, {
@@ -3041,25 +3092,21 @@ listenerMiddleware.startListening({
     const releaseOutlinePersistence = beginOutlinePersistence(dbAtStart);
     let persistenceSucceeded = false;
     try {
-      const persisted = revisionResolution?.conflict
-        ? await resolveServiceListRevisionConflict(
-            dbAtStart,
-            selectedList._id,
-            [...submittedItems],
-            revisionResolution.conflict,
-            revisionResolution.selection,
-            sessionIsCurrent,
-          )
-        : await persistServiceListItems(
-            dbAtStart,
-            selectedList._id,
-            [...submittedItems],
-            [...baseline],
-            sessionIsCurrent,
-            [...submittedMoveIntents],
-          );
+      const save = await persistServiceListItemsWithResult(
+        dbAtStart,
+        selectedList._id,
+        [...submittedItems],
+        [...baseline],
+        sessionIsCurrent,
+        [...submittedMoveIntents],
+      );
+      const persisted = save.document;
 
       persistenceSucceeded = true;
+      listenerApi.dispatch(itemListSlice.actions.setOutlineSaveError({
+        outlineId: selectedList._id,
+        failed: false,
+      }));
       if (ownerKey) listenerApi.dispatch(itemListSlice.actions.acknowledgeOutlineSave({ ownerKey, list }));
       if (!sessionIsCurrent() || (!isSavingOutgoingOutline && (db !== dbAtStart || globalFireDbInfo?.churchId !== churchAtStart))) return;
       const afterPutState = (listenerApi.getState() as RootState).undoable.present;
@@ -3069,17 +3116,9 @@ listenerMiddleware.startListening({
           outlineId: selectedList._id,
           ownerKey,
           items: [...persisted.items],
-          submittedItems: [...(revisionResolution?.draftItems ?? submittedItems)],
+          submittedItems: [...submittedItems],
           submittedMoveIntents: [...submittedMoveIntents],
         }));
-        const latest = (listenerApi.getState() as RootState).undoable.present;
-        if (revisionResolution && latest.itemList.loadedOutlineId === selectedList._id &&
-          latest.itemLists.selectedList?._id === selectedList._id && latest.itemList.hasPendingUpdate &&
-          !latest.itemList.remoteConflicts[selectedList._id]) {
-          // Save edits made after the preview as an ordinary mutation, once
-          // the reviewed choices have been acknowledged and retired safely.
-          listenerApi.dispatch(itemListSlice.actions.forceUpdate());
-        }
       }
       listenerApi.throwIfCancelled();
       if (!lifecycleAllowsPublish()) return;
@@ -3089,13 +3128,15 @@ listenerMiddleware.startListening({
         listenerApi.dispatch(itemListSlice.actions.forceUpdate());
       }
 
-      safePostMessage({
-        type: "update",
-        data: {
-          docs: persisted,
-          hostId: globalHostId,
-        },
-      });
+      if (save.didWrite) {
+        safePostMessage({
+          type: "update",
+          data: {
+            docs: persisted,
+            hostId: globalHostId,
+          },
+        });
+      }
 
     } catch (error) {
       if (!sessionIsCurrent()) return;
@@ -3108,9 +3149,6 @@ listenerMiddleware.startListening({
             baselineItems: [...baseline],
             localItems: [...list],
             remoteItems: error.remoteItems,
-            ...(error.revisionConflict
-              ? { revisionConflict: error.revisionConflict }
-              : {}),
             ...(submittedMoveIntents.length ? { moveIntents: [...submittedMoveIntents] } : {}),
           }));
           const rechecked = (listenerApi.getState() as RootState).undoable.present;
@@ -3125,7 +3163,17 @@ listenerMiddleware.startListening({
           }
         }
       } else if (db === dbAtStart) {
-        listenerApi.dispatch(itemListSlice.actions.failOutlineResolution(selectedList._id));
+        const conflict = (listenerApi.getState() as RootState).undoable.present.itemList.remoteConflicts[
+          selectedList._id
+        ];
+        if (conflict?.resolutionChoice) {
+          listenerApi.dispatch(itemListSlice.actions.failOutlineResolution(selectedList._id));
+        } else {
+          listenerApi.dispatch(itemListSlice.actions.setOutlineSaveError({
+            outlineId: selectedList._id,
+            failed: true,
+          }));
+        }
       }
       console.error("Failed to persist item list outline:", error);
     } finally {
@@ -3332,6 +3380,7 @@ listenerMiddleware.startListening({
       overlaySlice.actions.setHasPendingUpdate,
       overlaySlice.actions.setIsOverlayLoading,
       overlaySlice.actions.markOverlayPersisted,
+      overlaySlice.actions.rebaseOverlayFromRemote,
       overlaySlice.actions.bufferRemoteOverlayUpdate,
       overlaySlice.actions.markOverlayDraftPending,
       overlaySlice.actions.clearOverlayDraftPending,
@@ -3357,6 +3406,7 @@ listenerMiddleware.startListening({
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
     if (!dbAtStart) return;
+    const sessionToken = getContentDatabaseSessionToken(dbAtStart.name);
     const persistOutgoingSelection =
       overlaySlice.actions.selectOverlay.match(action);
 
@@ -3365,7 +3415,7 @@ listenerMiddleware.startListening({
       await listenerApi.delay(1500);
     }
 
-    if (db !== dbAtStart) return;
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
 
     if (
       !(listenerApi.getState() as RootState).undoable.present.overlay
@@ -3374,25 +3424,21 @@ listenerMiddleware.startListening({
       return;
     }
 
-    const readOverlayToPersist = (): OverlayInfo | undefined => {
-      if (persistOutgoingSelection) {
-        return (listenerApi.getOriginalState() as RootState).undoable.present
-          .overlay.selectedOverlay;
-      }
-      return (listenerApi.getState() as RootState).undoable.present.overlay
-        .selectedOverlay;
-    };
-
-    let overlayToPersist = readOverlayToPersist();
-
+    const sourceState = (persistOutgoingSelection
+      ? listenerApi.getOriginalState()
+      : listenerApi.getState()) as RootState;
+    const overlayToPersist = sourceState.undoable.present.overlay.selectedOverlay;
     if (!overlayToPersist?.id) {
       listenerApi.throwIfCancelled();
       listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
       return;
     }
     listenerApi.throwIfCancelled();
-    overlayToPersist = readOverlayToPersist();
-    if (!overlayToPersist?.id) {
+    const authoredPatch = getOverlayAuthoredPatch(
+      overlayToPersist,
+      sourceState.undoable.present.overlay.baseOverlay,
+    );
+    if (Object.keys(authoredPatch).length <= 1) {
       listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
       return;
     }
@@ -3400,7 +3446,11 @@ listenerMiddleware.startListening({
     let persisted: DBOverlay | undefined;
     try {
       persisted = await listenerApi.pause(
-        persistExistingOverlayDoc(dbAtStart, overlayToPersist),
+        persistExistingOverlayDoc(
+          dbAtStart,
+          authoredPatch as OverlayInfo,
+          () => db === dbAtStart && getContentDatabaseSessionToken(dbAtStart.name) === sessionToken,
+        ),
       );
     } catch (e) {
       if (isListenerCancelledTaskError(e)) {
@@ -3416,7 +3466,7 @@ listenerMiddleware.startListening({
     }
 
     listenerApi.throwIfCancelled();
-    if (db !== dbAtStart) return;
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
     listenerApi.dispatch(overlaySlice.actions.setHasPendingUpdate(false));
     listenerApi.dispatch(
       overlaySlice.actions.markOverlayPersisted(
@@ -3433,6 +3483,7 @@ listenerMiddleware.startListening({
       overlaysSlice.actions.initiateOverlayList,
       overlaysSlice.actions.updateOverlayListFromRemote,
       overlaysSlice.actions.updateOverlaysByIdFromRemote,
+      overlaysSlice.actions.removeOverlayFromListFromRemote,
       overlaysSlice.actions.setHasPendingUpdate,
       overlaysSlice.actions.acknowledgeOutlineSave,
       overlaysSlice.actions.updateInitialList,
@@ -3498,28 +3549,36 @@ listenerMiddleware.startListening({
     const listId = selectedList._id;
     const releaseOutlinePersistence = beginOutlinePersistence(dbAtStart);
     try {
-      const saving = persistServiceListOverlays(
+      const saving = persistServiceListOverlaysWithResult(
         dbAtStart,
         listId,
         list.map((overlay) => overlay.id),
         sessionIsCurrent,
+        state.undoable.present.overlays.membershipBaselineByOutline?.[ownerKey ?? ""],
       );
       if (isSavingOutgoingOutline && (listenerApi.getState() as RootState).undoable.present.overlays.hasPendingUpdate) {
         listenerApi.dispatch(overlaysSlice.actions.forceUpdate());
       }
-      const persisted = await saving;
+      const saved = await saving;
+      const persisted = saved.document;
       if (!persisted) return;
 
-      if (ownerKey) listenerApi.dispatch(overlaysSlice.actions.acknowledgeOutlineSave({ ownerKey, list }));
+      if (ownerKey) listenerApi.dispatch(overlaysSlice.actions.acknowledgeOutlineSave({
+        ownerKey,
+        list,
+        savedMembership: persisted.overlays ?? [],
+      }));
       if (!sessionIsCurrent() || (!isSavingOutgoingOutline && (db !== dbAtStart || globalFireDbInfo?.churchId !== churchAtStart))) return;
       const latest = (listenerApi.getState() as RootState).undoable.present;
       if (latest.overlays.outlineOwnerKey !== ownerKey || latest.overlays.list !== list) return;
       listenerApi.throwIfCancelled();
       if (!lifecycleAllowsPublish()) return;
-      safePostMessage({
-        type: "update",
-        data: { docs: persisted, hostId: globalHostId },
-      });
+      if (saved.didWrite) {
+        safePostMessage({
+          type: "update",
+          data: { docs: persisted, hostId: globalHostId },
+        });
+      }
     } catch (error) {
       if (!sessionIsCurrent()) return;
       if (isListenerCancelledTaskError(error)) return;
@@ -3654,249 +3713,667 @@ listenerMiddleware.startListening({
   },
 });
 
-// handle updating credits
-listenerMiddleware.startListening({
-  predicate: (action, currentState, previousState) => {
-    const state = (currentState as RootState).undoable.present.credits;
-    // Don't save until initialization is complete
-    if (!state.isInitialized) return false;
+type CreditOrderIntent = {
+  before: string[];
+  after: string[];
+  starterRows?: CreditsInfo[];
+  writeOutcome: { value?: "not_committed" | "uncertain" };
+};
 
-    const excluded = isAnyOf(
-      creditsSlice.actions.initiateCreditsList,
-      creditsSlice.actions.initiateCreditsHistory,
-      creditsSlice.actions.initiateLiveCredits,
-      creditsSlice.actions.updateCreditsListFromRemote,
-      creditsSlice.actions.updateInitialList,
-      creditsSlice.actions.setIsLoading,
-      creditsSlice.actions.initiateTransitionScene,
-      creditsSlice.actions.initiateCreditsScene,
-      creditsSlice.actions.selectCredit,
-      creditsSlice.actions.setIsInitialized,
-      creditsSlice.actions.deleteCreditsHistoryEntry,
-      creditsSlice.actions.updateCreditsHistoryEntry,
-      creditsSlice.actions.removeCreditsHistoryLineEverywhere,
-      creditsSlice.actions.syncVisibleCreditsMirrorAndHistory,
-    );
-    const current = (currentState as RootState).undoable.present.credits;
-    const previous = (previousState as RootState).undoable.present.credits;
-    const authoredCreditsChanged = isUndoRedoAction(action)
-      ? !_.isEqual(
-        {
-          list: current.list,
-          creditsHistory: current.creditsHistory,
-          transitionScene: current.transitionScene,
-          creditsScene: current.creditsScene,
-          scheduleName: current.scheduleName,
-        },
-        {
-          list: previous.list,
-          creditsHistory: previous.creditsHistory,
-          transitionScene: previous.transitionScene,
-          creditsScene: previous.creditsScene,
-          scheduleName: previous.scheduleName,
-        },
-      )
-      : current !== previous;
-    return (
-      authoredCreditsChanged &&
-      !excluded(action) &&
-      !isStoreResetAction(action)
+type PendingCreditOrderRecovery = {
+  session: symbol | null;
+  version: number;
+  intents: CreditOrderIntent[];
+};
+
+const pendingCreditOrders = new WeakMap<PouchDB.Database, Map<string, PendingCreditOrderRecovery>>();
+const creditOrderVersions = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Map<string, number>>
+>();
+const creditOrderRetries = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Set<string>>
+>();
+
+function nextCreditOrderVersion(database: PouchDB.Database, session: symbol | null, outline: string) {
+  let sessions = creditOrderVersions.get(database);
+  if (!sessions) {
+    sessions = new Map();
+    creditOrderVersions.set(database, sessions);
+  }
+  let versions = sessions.get(session);
+  if (!versions) {
+    versions = new Map();
+    sessions.set(session, versions);
+  }
+  const next = (versions.get(outline) ?? 0) + 1;
+  versions.set(outline, next);
+  return next;
+}
+
+function creditOrderRecoveryMap(database: PouchDB.Database) {
+  let recoveries = pendingCreditOrders.get(database);
+  if (!recoveries) {
+    recoveries = new Map();
+    pendingCreditOrders.set(database, recoveries);
+  }
+  return recoveries;
+}
+
+function currentCreditsOutline(state: RootState) {
+  return state.undoable.present.itemLists.selectedList?._id ?? state.undoable.present.itemLists.activeList?._id;
+}
+
+type CreditUndoRedoField = "heading" | "text" | "hidden";
+type PendingCreditUndoRedo =
+  | {
+      key: string;
+      kind: "row";
+      id: string;
+      field: CreditUndoRedoField;
+      baseline: CreditsInfo;
+      desired: CreditsInfo;
+      projected: CreditsInfo;
+      state: "saving" | "failed" | "conflict";
+      version: number;
+    }
+  | {
+      key: string;
+      kind: "setting";
+      field: CreditSetting;
+      baseline: string;
+      desired: string;
+      state: "saving" | "failed" | "conflict";
+      version: number;
+    };
+
+const pendingCreditUndoRedo = new WeakMap<
+  PouchDB.Database,
+  Map<symbol | null, Map<string, Map<string, PendingCreditUndoRedo>>>
+>();
+const creditUndoRedoVersions = new WeakMap<PouchDB.Database, Map<string, number>>();
+const CREDIT_SETTINGS_RECOVERY_SCOPE = "__credits-settings__";
+
+function getCreditUndoRedoEntries(
+  database: PouchDB.Database,
+  session: symbol | null,
+  outline: string,
+  create = false,
+) {
+  let sessions = pendingCreditUndoRedo.get(database);
+  if (!sessions && create) {
+    sessions = new Map();
+    pendingCreditUndoRedo.set(database, sessions);
+  }
+  let outlines = sessions?.get(session);
+  if (!outlines && create) {
+    outlines = new Map();
+    sessions?.set(session, outlines);
+  }
+  let entries = outlines?.get(outline);
+  if (!entries && create) {
+    entries = new Map();
+    outlines?.set(outline, entries);
+  }
+  return entries;
+}
+
+function nextCreditUndoRedoVersion(database: PouchDB.Database, scope: string) {
+  const versions = creditUndoRedoVersions.get(database) ?? new Map<string, number>();
+  const next = (versions.get(scope) ?? 0) + 1;
+  versions.set(scope, next);
+  creditUndoRedoVersions.set(database, versions);
+  return next;
+}
+
+function creditUndoRedoStatus(entries?: Map<string, PendingCreditUndoRedo>) {
+  if (!entries?.size) return undefined;
+  const values = [...entries.values()];
+  const savingCount = values.filter(entry => entry.state === "saving").length;
+  const failedCount = values.filter(entry => entry.state === "failed").length;
+  const conflictCount = values.filter(entry => entry.state === "conflict").length;
+  const categories = [savingCount, failedCount, conflictCount].filter(Boolean).length;
+  return {
+    state: categories > 1 ? "mixed" as const
+      : savingCount ? "saving" as const
+        : conflictCount ? "conflict" as const : "failed" as const,
+    count: values.length,
+    savingCount,
+    failedCount,
+    conflictCount,
+  };
+}
+
+function refreshCreditUndoRedoStatus(
+  database: PouchDB.Database,
+  session: symbol | null,
+  outline: string,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+) {
+  const root = listenerApi.getState() as RootState;
+  const credits = root.undoable.present.credits;
+  if (currentCreditsOutline(root) !== outline || credits.indexOwner?.database !== database.name ||
+      credits.indexOwner.outlineId !== outline ||
+      getContentDatabaseSessionToken(database.name) !== session || db !== database) return;
+  const entries = new Map([
+    ...(getCreditUndoRedoEntries(database, session, outline) ?? []),
+    ...(getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE) ?? []),
+  ]);
+  listenerApi.dispatch(creditsSlice.actions.setUndoRedoSaveStatus(creditUndoRedoStatus(entries)));
+}
+
+function creditUndoRedoEntryScope(outline: string, entry: PendingCreditUndoRedo) {
+  return entry.kind === "setting" ? CREDIT_SETTINGS_RECOVERY_SCOPE : outline;
+}
+
+function refreshCurrentCreditUndoRedoStatus(
+  database: PouchDB.Database,
+  session: symbol | null,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+) {
+  const outline = currentCreditsOutline(listenerApi.getState() as RootState);
+  if (outline) refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+}
+
+function undoRedoEntryMatchesProjection(
+  entry: PendingCreditUndoRedo,
+  outline: string,
+  database: PouchDB.Database,
+  listenerApi: { getState: () => unknown },
+) {
+  const credits = (listenerApi.getState() as RootState).undoable.present.credits;
+  if (entry.kind === "setting") return credits[entry.field] === entry.desired;
+  if (credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return false;
+  const row = credits.list.find(credit => credit.id === entry.id);
+  return Boolean(row && row[entry.field] === entry.projected[entry.field]);
+}
+
+listenerMiddleware.startListening({
+  matcher: creditsSlice.actions.initiateCreditsList.match,
+  effect: (_action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const credits = root.undoable.present.credits;
+    if (!database || !outline || credits.indexOwner?.database !== database.name ||
+        credits.indexOwner.outlineId !== outline) return;
+    refreshCreditUndoRedoStatus(
+      database,
+      getContentDatabaseSessionToken(database.name),
+      outline,
+      listenerApi,
     );
   },
+});
 
-  effect: async (_action, listenerApi) => {
-    const preDelay = listenerApi.getState() as RootState;
-    const snapshotCredits = preDelay.undoable.present.credits;
-    const dbAtStart = db;
-    if (!snapshotCredits.isInitialized) return;
-    if (!dbAtStart) return;
-    const fireDbAtStart = globalFireDbInfo.db;
-    const fireChurchIdAtStart = globalFireDbInfo.churchId;
-
-    const snapshotOutlineId =
-      preDelay.undoable.present.itemLists.selectedList?._id ??
-      preDelay.undoable.present.itemLists.activeList?._id;
-    if (!snapshotOutlineId) return;
-
-    listenerApi.dispatch(
-      autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
-        AUTOSAVE_DEBOUNCE_KEYS.credits,
-      ),
-    );
-    try {
-      listenerApi.cancelActiveListeners();
-      await listenerApi.delay(1500);
-      listenerApi.throwIfCancelled();
-      if (db !== dbAtStart || globalFireDbInfo.churchId !== fireChurchIdAtStart) return;
-
-      const afterDelay = listenerApi.getState() as RootState;
-      const currentOutlineId =
-        afterDelay.undoable.present.itemLists.selectedList?._id ??
-        afterDelay.undoable.present.itemLists.activeList?._id;
-
-      const afterDelayCredits = afterDelay.undoable.present.credits;
-      /** Same outline: use latest Redux (e.g. after updateCreditsListFromRemote). Switched outline: only snapshot still matches this Pouch doc. */
-      const creditsForPersist =
-        currentOutlineId === snapshotOutlineId &&
-        afterDelayCredits.isInitialized
-          ? afterDelayCredits
-          : snapshotCredits;
-
-      const { list } = creditsForPersist;
-
-      const fireDb = fireDbAtStart;
-      const fireChurchId = fireChurchIdAtStart;
-      const shouldSyncGlobalRtdbCredits =
-        Boolean(fireDb) &&
-        Boolean(fireChurchId) &&
-        currentOutlineId === snapshotOutlineId &&
-        creditsForPersist.isInitialized;
-
-      if (shouldSyncGlobalRtdbCredits && fireDb && fireChurchId) {
-        const {
-          list: rtdbList,
-          transitionScene,
-          creditsScene,
-          scheduleName,
-        } = creditsForPersist;
-        const activeOutlineId =
-          afterDelay.undoable.present.itemLists.activeList?._id;
-        const isEditingLiveOutline =
-          activeOutlineId != null && currentOutlineId === activeOutlineId;
-        const liveCreditsForRtdb = rtdbList
-          .filter((c) => !c.hidden)
-          .map((credit) => ({ ...credit }));
-
-        if (isEditingLiveOutline) {
-          set(
-            ref(
-              fireDb,
-              getChurchDataPath(fireChurchId, "credits", "publishedList"),
-            ),
-            cleanObject(liveCreditsForRtdb),
-          );
-        }
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "transitionScene"),
-          ),
-          transitionScene,
-        );
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "creditsScene"),
-          ),
-          creditsScene,
-        );
-        set(
-          ref(
-            fireDb,
-            getChurchDataPath(fireChurchId, "credits", "scheduleName"),
-          ),
-          scheduleName,
-        );
-      }
-
-      const now = new Date().toISOString();
-      const creditIds = list.map((c) => c.id);
-      const docsToBroadcast: DBCredits[] = [];
-
-      try {
-        await ensureCreditsIndexDoc(dbAtStart, snapshotOutlineId);
-        const db_credits: DBCredits = await dbAtStart.get(
-          getCreditsDocId(snapshotOutlineId),
-        );
-        db_credits.creditIds = creditIds;
-        db_credits.updatedAt = now;
-        await dbAtStart.put(db_credits);
-        docsToBroadcast.push(db_credits);
-      } catch (e) {
-        console.error("credits index save failed", e);
-      }
-
-      if (db !== dbAtStart || globalFireDbInfo.churchId !== fireChurchIdAtStart) return;
-      safePostMessage({
-        type: "update",
-        data: {
-          docs: docsToBroadcast,
-          hostId: globalHostId,
-        },
+async function persistCreditUndoRedoEntry(
+  database: PouchDB.Database,
+  outline: string,
+  session: symbol | null,
+  entry: PendingCreditUndoRedo,
+  isCurrent: () => boolean,
+  listenerApi: { getState: () => unknown; dispatch: (action: unknown) => unknown },
+  applyConflict = false,
+  canBroadcast: () => boolean = isCurrent,
+) {
+  const entryOutline = creditUndoRedoEntryScope(outline, entry);
+  const entries = getCreditUndoRedoEntries(database, session, entryOutline);
+  const isLatest = () => entries?.get(entry.key)?.version === entry.version;
+  const isTargetCurrent = () => isCurrent() && isLatest() &&
+    undoRedoEntryMatchesProjection(entry, outline, database, listenerApi);
+  try {
+    if (entry.kind === "row") {
+      const fieldValue = entry.desired[entry.field];
+      const patch = { id: entry.id, [entry.field]: fieldValue } as
+        Pick<CreditsInfo, "id"> & Partial<Omit<CreditsInfo, "id">>;
+      const baseline = { id: entry.id, [entry.field]: entry.baseline[entry.field] } as CreditsInfo;
+      const saved = await putCreditDoc(database, outline, patch, {
+        baseline: applyConflict ? undefined : baseline,
+        canCommit: isTargetCurrent,
       });
-    } finally {
-      listenerApi.dispatch(
-        autosaveIndicatorSlice.actions.endKeyedDebouncedSave(
-          AUTOSAVE_DEBOUNCE_KEYS.credits,
-        ),
+      if (!isCurrent() || !isLatest()) return;
+      if (!saved) throw new Error("The credit is no longer available in this outline.");
+      if (isLatest() && canBroadcast()) broadcastCreditsUpdate([saved]);
+    } else {
+      const firebase = globalFireDbInfo?.db;
+      const church = globalFireDbInfo?.churchId;
+      if (!firebase || !church) throw new Error("The credits settings connection is unavailable.");
+      const canWrite = () => isCurrent() && globalFireDbInfo?.db === firebase &&
+        globalFireDbInfo?.churchId === church && globalFireDbInfo.writeCapabilities?.presentation &&
+        isTargetCurrent();
+      let conflict = false;
+      let initialNullSeen = false;
+      const result = await runTransaction(
+        ref(firebase, getChurchDataPath(church, "credits", entry.field)),
+        (currentValue: unknown) => {
+          conflict = false;
+          if (!canWrite() || !isLatest()) return;
+          if (_.isEqual(currentValue, entry.desired)) return;
+          // Firebase first calls the updater with its local null cache, then
+          // calls again with the authoritative server value.
+          if (currentValue === null && !initialNullSeen) {
+            initialNullSeen = true;
+            return entry.baseline;
+          }
+          if (!applyConflict && !_.isEqual(currentValue, entry.baseline)) {
+            conflict = true;
+            return;
+          }
+          return entry.desired;
+        },
+      );
+      if (!isCurrent() || !isLatest()) return;
+      if (conflict) throw new CreditDraftConflict("The credits setting changed elsewhere.");
+      if (!result.committed && !_.isEqual(result.snapshot.val(), entry.desired)) {
+        throw new Error("The credits setting was not saved.");
+      }
+    }
+
+    if (!isCurrent() || !isLatest()) return;
+    if (!isTargetCurrent()) {
+      entries?.delete(entry.key);
+      if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+      else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      return;
+    }
+    entries?.delete(entry.key);
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+  } catch (error) {
+    if (!isCurrent() || !isLatest()) return;
+    entry.state = error instanceof CreditDraftConflict ? "conflict" : "failed";
+    if (entry.kind === "setting") refreshCurrentCreditUndoRedoStatus(database, session, listenerApi);
+    else refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    console.error("Could not undo or redo a credits edit", error);
+  }
+}
+
+async function runCreditOrder(
+  database: PouchDB.Database,
+  outline: string,
+  intents: readonly CreditOrderIntent[],
+  canCommit?: () => boolean,
+) {
+  const starterRows = [...new Map(
+    intents.flatMap(intent => intent.starterRows ?? []).map(credit => [credit.id, credit]),
+  ).values()];
+  if (starterRows.length) {
+    await persistStarterCreditRows(database, outline, starterRows, canCommit ?? (() => true));
+  }
+  const mutations: CreditOrderMutation[] = intents.map(intent => ({
+    before: intent.before,
+    intended: intent.after,
+    baselineWasStarter: Boolean(intent.starterRows),
+    writeOutcome: intent.writeOutcome,
+  }));
+  return saveCreditOrderMutations(database, outline, mutations, canCommit);
+}
+
+async function persistCreditOrderIntent(
+  database: PouchDB.Database,
+  outline: string,
+  intent: CreditOrderIntent,
+  session: symbol | null,
+  isCurrent: () => boolean,
+  indicateFailure: (failed: boolean) => void,
+  onSaved: (saved: DBCredits) => void,
+) {
+  const recoveries = creditOrderRecoveryMap(database);
+  const previous = recoveries.get(outline);
+  const pending: PendingCreditOrderRecovery = {
+    session,
+    version: nextCreditOrderVersion(database, session, outline),
+    intents: [...(previous?.session === session ? previous.intents : []), intent],
+  };
+  recoveries.set(outline, pending);
+  const isLatest = () => recoveries.get(outline) === pending;
+
+  try {
+    const saved = await runCreditOrder(database, outline, pending.intents,
+      () => isCurrent() && isLatest());
+    if (!isCurrent() || !isLatest()) return;
+    recoveries.delete(outline);
+    indicateFailure(false);
+    if (saved) onSaved(saved);
+  } catch (error) {
+    if (!isCurrent() || !isLatest()) return;
+    indicateFailure(true);
+    console.error("Could not save credits order", error);
+  }
+}
+
+// The index has one writer per explicit intent. Successful direct writes use
+// acknowledgment actions rather than starting another index save.
+listenerMiddleware.startListening({
+  matcher: isAnyOf(
+    creditsSlice.actions.addCredit,
+    creditsSlice.actions.deleteCredit,
+    creditsSlice.actions.updateCreditsList,
+    creditsSlice.actions.retryCreditOrderSave,
+    creditsSlice.actions.initiateCreditsList,
+  ),
+  effect: async (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const credits = root.undoable.present.credits;
+    const original = (listenerApi.getOriginalState() as RootState).undoable.present.credits;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    if (!database || !outline || !credits.isInitialized ||
+        credits.indexOwner?.database !== database.name || credits.indexOwner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const sameSession = () => getContentDatabaseSessionToken(database.name) === session;
+    const sameView = () => sameSession() && db === database && globalFireDbInfo?.churchId === church;
+    const indicate = (failed: boolean) => {
+      if (sameView() && currentCreditsOutline(listenerApi.getState() as RootState) === outline) {
+        listenerApi.dispatch(creditsSlice.actions.setOrderSaveFailed(failed));
+      }
+    };
+    const recoveries = creditOrderRecoveryMap(database);
+    if (creditsSlice.actions.initiateCreditsList.match(action)) {
+      const recovery = recoveries.get(outline);
+      indicate(recovery?.session === session && recovery.intents.length > 0);
+      return;
+    }
+
+    if (creditsSlice.actions.retryCreditOrderSave.match(action)) {
+      const existing = recoveries.get(outline);
+      if (existing?.session !== session || !existing.intents.length) return;
+      let sessions = creditOrderRetries.get(database);
+      if (!sessions) {
+        sessions = new Map();
+        creditOrderRetries.set(database, sessions);
+      }
+      let retrying = sessions.get(session);
+      if (!retrying) {
+        retrying = new Set();
+        sessions.set(session, retrying);
+      }
+      if (retrying.has(outline)) return;
+      retrying.add(outline);
+      const recovery: PendingCreditOrderRecovery = {
+        ...existing,
+        version: nextCreditOrderVersion(database, session, outline),
+      };
+      recoveries.set(outline, recovery);
+      const isLatest = () => recoveries.get(outline) === recovery;
+      try {
+        const saved = await runCreditOrder(database, outline, recovery.intents,
+          () => sameSession() && isLatest());
+        if (sameSession() && isLatest()) {
+          recoveries.delete(outline);
+          indicate(false);
+          if (saved) broadcastCreditsUpdate([saved]);
+        }
+      } catch (error) {
+        if (sameSession() && isLatest()) {
+          indicate(true);
+          console.error("Could not save credits order", error);
+        }
+      } finally {
+        retrying.delete(outline);
+      }
+      return;
+    }
+
+    const edit = credits.lastEdit;
+    if (edit?.kind !== "order" || edit === original.lastEdit) return;
+    const intent: CreditOrderIntent = {
+      before: edit.before,
+      after: edit.after,
+      starterRows: edit.starter ? credits.list.filter(credit => edit.before.includes(credit.id)) : undefined,
+      writeOutcome: {},
+    };
+    // The captured database and outline remain the mutation owner. A later
+    // order edit is folded into this retained intention before one final put.
+    await persistCreditOrderIntent(database, outline, intent, session, sameSession,
+      indicate, saved => { if (sameView()) broadcastCreditsUpdate([saved]); });
+  },
+});
+
+listenerMiddleware.startListening({
+  predicate: isUndoRedoAction,
+  effect: async (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const historical = root.undoable.present.credits;
+    const previous = (listenerApi.getOriginalState() as RootState).undoable.present.credits;
+    if (historical === previous) return;
+    const sameOutline = _.isEqual(previous.indexOwner, historical.indexOwner);
+    const undo = action.type === "@@redux-undo/UNDO";
+    const edit = sameOutline && previous.lastEdit !== historical.lastEdit
+      ? (undo ? previous.lastEdit : historical.lastEdit)
+      : undefined;
+    const restored = { ...previous, lastEdit: sameOutline ? historical.lastEdit : previous.lastEdit };
+    if (edit?.kind === "setting") restored[edit.field] = undo ? edit.before : edit.after;
+    listenerApi.dispatch(creditsSlice.actions.restoreCreditsAfterUndo(restored));
+
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const owner = previous.indexOwner;
+    if (!edit || !database || !outline || owner?.database !== database.name || owner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const canCommit = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
+    const canBroadcast = () => canCommit() && db === database && globalFireDbInfo?.churchId === church &&
+      currentCreditsOutline(listenerApi.getState() as RootState) === outline;
+
+    if (edit.kind === "order") {
+      const indicate = (failed: boolean) => {
+        if (canBroadcast()) {
+          listenerApi.dispatch(creditsSlice.actions.setOrderSaveFailed(failed));
+        }
+      };
+      const intent: CreditOrderIntent = {
+        before: undo ? edit.after : edit.before,
+        after: undo ? edit.before : edit.after,
+        writeOutcome: {},
+      };
+      await persistCreditOrderIntent(database, outline, intent, session, canCommit,
+        indicate, saved => { if (canBroadcast()) broadcastCreditsUpdate([saved]); });
+      return;
+    }
+
+    const entries = getCreditUndoRedoEntries(
+      database,
+      session,
+      edit.kind === "setting" ? CREDIT_SETTINGS_RECOVERY_SCOPE : outline,
+      true,
+    )!;
+    if (edit.kind === "row") {
+      const baseline = undo ? edit.after : edit.before;
+      const desired = undo ? edit.before : edit.after;
+      const fields: CreditUndoRedoField[] = (["heading", "text", "hidden"] as const)
+        .filter(field => baseline[field] !== desired[field]);
+      const pending: PendingCreditUndoRedo[] = [];
+      for (const field of fields) {
+        const key = JSON.stringify(["row", desired.id, field]);
+        const entry: PendingCreditUndoRedo = {
+          key,
+          kind: "row",
+          id: desired.id,
+          field,
+          baseline,
+          desired,
+          projected: restored.list.find(credit => credit.id === desired.id) ?? desired,
+          state: "saving",
+          version: nextCreditUndoRedoVersion(database, JSON.stringify([outline, key])),
+        };
+        entries.set(key, entry);
+        pending.push(entry);
+      }
+      refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      for (const entry of pending) {
+        if (!entries.has(entry.key) || entries.get(entry.key)?.version !== entry.version) continue;
+        if (!undoRedoEntryMatchesProjection(entry, outline, database, listenerApi)) {
+          entries.delete(entry.key);
+          refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+          continue;
+        }
+        await persistCreditUndoRedoEntry(database, outline, session, entry, canCommit, listenerApi, false, canBroadcast);
+      }
+      return;
+    }
+
+    const desired = undo ? edit.before : edit.after;
+    const baseline = undo ? edit.after : edit.before;
+    const key = JSON.stringify(["setting", edit.field]);
+    const entry: PendingCreditUndoRedo = {
+      key,
+      kind: "setting",
+      field: edit.field,
+      baseline,
+      desired,
+      state: "saving",
+      version: nextCreditUndoRedoVersion(database, JSON.stringify([CREDIT_SETTINGS_RECOVERY_SCOPE, key])),
+    };
+    entries.set(key, entry);
+    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+    await persistCreditUndoRedoEntry(database, outline, session, entry, canCommit, listenerApi, false, canBroadcast);
+  },
+});
+
+listenerMiddleware.startListening({
+  matcher: isAnyOf(creditsSlice.actions.updateCredit, creditsSlice.actions.updateCreditFromGeneration),
+  effect: (action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const original = listenerApi.getOriginalState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    if (!database || !outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const id = creditsSlice.actions.updateCredit.match(action)
+      ? action.payload.id
+      : creditsSlice.actions.updateCreditFromGeneration.match(action)
+        ? action.payload.id
+        : undefined;
+    if (!id) return;
+    const before = original.undoable.present.credits.list.find(credit => credit.id === id);
+    const after = root.undoable.present.credits.list.find(credit => credit.id === id);
+    if (!before || !after) return;
+    const changedFields: CreditUndoRedoField[] = (["heading", "text", "hidden"] as const)
+      .filter(field => before[field] !== after[field]);
+    if (!changedFields.length) return;
+    const entries = getCreditUndoRedoEntries(database, session, outline);
+    for (const field of changedFields) entries?.delete(JSON.stringify(["row", id, field]));
+    refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+  },
+});
+
+listenerMiddleware.startListening({
+  matcher: creditsSlice.actions.retryUndoRedoSave.match,
+  effect: async (_action, listenerApi) => {
+    const root = listenerApi.getState() as RootState;
+    const database = db;
+    const outline = currentCreditsOutline(root);
+    const credits = root.undoable.present.credits;
+    if (!database || !outline || credits.indexOwner?.database !== database.name ||
+        credits.indexOwner.outlineId !== outline) return;
+    const session = getContentDatabaseSessionToken(database.name);
+    const church = globalFireDbInfo?.churchId;
+    const isCurrent = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === session &&
+      globalFireDbInfo?.churchId === church;
+    const canBroadcast = () => isCurrent() && db === database && globalFireDbInfo?.churchId === church &&
+      currentCreditsOutline(listenerApi.getState() as RootState) === outline;
+    const entries = new Map([
+      ...(getCreditUndoRedoEntries(database, session, outline) ?? []),
+      ...(getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE) ?? []),
+    ]);
+    if (!entries.size || [...entries.values()].some(entry => entry.state === "saving")) return;
+    for (const entry of entries.values()) {
+      if (!isCurrent()) return;
+      const applyConflict = entry.state === "conflict";
+      entry.state = "saving";
+      refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      await persistCreditUndoRedoEntry(
+        database, outline, session, entry, isCurrent, listenerApi, applyConflict, canBroadcast,
       );
     }
   },
 });
 
-/** When the active outline changes, push that outline's credits from Pouch to RTDB live display. */
+// Each Firebase setting has its own debounce, driven only by an authored action.
+for (const [field, author] of [
+  ["transitionScene", creditsSlice.actions.setTransitionScene],
+  ["creditsScene", creditsSlice.actions.setCreditsScene],
+  ["scheduleName", creditsSlice.actions.setScheduleName],
+] as const) {
+  listenerMiddleware.startListening({
+    matcher: author.match,
+    effect: async (_action, listenerApi) => {
+      const val = (listenerApi.getState() as RootState).undoable.present.credits[field];
+      const firebase = globalFireDbInfo?.db;
+      const church = globalFireDbInfo?.churchId;
+      const database = db;
+      const previousValue = (listenerApi.getOriginalState() as RootState).undoable.present.credits[field];
+      if (previousValue !== val && database) {
+        const session = getContentDatabaseSessionToken(database.name);
+        getCreditUndoRedoEntries(database, session, CREDIT_SETTINGS_RECOVERY_SCOPE)
+          ?.delete(JSON.stringify(["setting", field]));
+        const outline = currentCreditsOutline(listenerApi.getState() as RootState);
+        if (outline) refreshCreditUndoRedoStatus(database, session, outline, listenerApi);
+      }
+      if (!firebase || !church || !database || !globalFireDbInfo.writeCapabilities?.presentation) return;
+      const session = getContentDatabaseSessionToken(database.name);
+      listenerApi.cancelActiveListeners();
+      await listenerApi.delay(1500);
+      if (globalFireDbInfo.db !== firebase || globalFireDbInfo.churchId !== church ||
+          db !== database || getContentDatabaseSessionToken(database.name) !== session ||
+          !globalFireDbInfo.writeCapabilities?.presentation ||
+          (listenerApi.getState() as RootState).undoable.present.credits[field] !== val) return;
+      await set(ref(firebase, getChurchDataPath(church, "credits", field)), val)
+        .catch(error => console.error("Could not publish credits settings", error));
+    },
+  });
+}
+
+// Existing legacy outlines can still adopt the legacy index when made active.
 listenerMiddleware.startListening({
-  predicate: (action, currentState, previousState) => {
-    // Full RESET or controller-session soft reset clear itemLists to initial
-    // state; activeList becomes undefined transiently. Do not treat that as
-    // "no active outline" for audience RTDB — avoids wiping `publishedList`
-    // while displays stay open.
-    if (isStoreResetAction(action)) return false;
-    const prevId = (previousState as RootState).undoable.present.itemLists
-      .activeList?._id;
-    const nextId = (currentState as RootState).undoable.present.itemLists
-      .activeList?._id;
-    return prevId !== nextId;
-  },
+  predicate: (action, currentState, previousState) =>
+    !isStoreResetAction(action) &&
+    (currentState as RootState).undoable.present.itemLists.activeList?._id !==
+      (previousState as RootState).undoable.present.itemLists.activeList?._id,
   effect: async (_action, listenerApi) => {
-    const stateBefore = listenerApi.getState() as RootState;
-    const outlineId = stateBefore.undoable.present.itemLists.activeList?._id;
-    const dbAtStart = db;
-    const fireDbAtStart = globalFireDbInfo.db;
-    const churchIdAtStart = globalFireDbInfo.churchId;
-
-    if (!fireDbAtStart || !churchIdAtStart) return;
-
-    const publishedRef = ref(
-      fireDbAtStart,
-      getChurchDataPath(churchIdAtStart, "credits", "publishedList"),
-    );
-
-    if (!outlineId) {
-      set(publishedRef, []);
+    const outline = (listenerApi.getState() as RootState).undoable.present.itemLists.activeList?._id;
+    const database = db;
+    const church = globalFireDbInfo?.churchId;
+    if (!outline) {
+      listenerApi.dispatch(creditsSlice.actions.updateLiveCreditsFromRemote([]));
+      const firebase = globalFireDbInfo?.db;
+      const databaseAtStart = db;
+      const sessionToken = databaseAtStart
+        ? getContentDatabaseSessionToken(databaseAtStart.name)
+        : undefined;
+      const isCurrentClear = () => firebase !== undefined &&
+        globalFireDbInfo.db === firebase &&
+        globalFireDbInfo.churchId === church &&
+        globalFireDbInfo.writeCapabilities?.presentation === true &&
+        db === databaseAtStart &&
+        (!databaseAtStart || getContentDatabaseSessionToken(databaseAtStart.name) === sessionToken) &&
+        !(listenerApi.getState() as RootState).undoable.present.itemLists.activeList?._id;
+      if (firebase && church && isCurrentClear()) {
+        void publishOrderedCreditsList(firebase, church, [], isCurrentClear)
+          .then((committed) => {
+            if (!committed && isCurrentClear()) {
+              console.error("Could not clear published credits because the publication was superseded");
+            }
+          })
+          .catch(error => console.error("Could not clear published credits", error));
+      }
       return;
     }
-
-    if (!dbAtStart) return;
-    const isCurrentScope = () =>
-      db === dbAtStart &&
-      globalFireDbInfo.db === fireDbAtStart &&
-      globalFireDbInfo.churchId === churchIdAtStart;
-
+    if (!database || !globalFireDbInfo?.writeCapabilities?.presentation) return;
+    const session = getContentDatabaseSessionToken(database.name);
     try {
-      await migrateLegacyCreditsToActiveOutlineIfNeeded(dbAtStart, outlineId);
-      if (!isCurrentScope()) return;
-      await ensureCreditsIndexDoc(dbAtStart, outlineId);
-      if (!isCurrentScope()) return;
-      const creditsDoc = (await dbAtStart.get(
-        getCreditsDocId(outlineId),
-      )) as DBCredits;
-      if (!isCurrentScope()) return;
-      const creditIds = creditsDoc.creditIds ?? [];
-      const credits = await getCreditsByIds(dbAtStart, outlineId, creditIds);
-      if (!isCurrentScope()) return;
-      const visible = credits.filter((c) => !c.hidden).map((c) => ({ ...c }));
-
-      const stillActive = (listenerApi.getState() as RootState).undoable.present
-        .itemLists.activeList?._id;
-      if (!isCurrentScope() || stillActive !== outlineId) return;
-
-      set(publishedRef, cleanObject(visible as unknown as object));
-    } catch (e) {
-      console.error(
-        "Failed to sync published credits to RTDB after active outline change",
-        e,
-      );
+      await migrateLegacyCreditsToActiveOutlineIfNeeded(database, outline, () =>
+        db === database && globalFireDbInfo.churchId === church &&
+        globalFireDbInfo.writeCapabilities.presentation &&
+        getContentDatabaseSessionToken(database.name) === session);
+    } catch (error) {
+      console.error("Could not copy legacy credits", error);
     }
   },
 });
@@ -4253,66 +4730,521 @@ listenerMiddleware.startListening({
   },
 });
 
-// handle updating preferences
+const preferenceSaveQueues = new WeakMap<PouchDB.Database, Map<symbol | null, Map<string, Promise<void>>>>();
+
+const serializePreferenceSave = <T,>(
+  database: PouchDB.Database,
+  sessionToken: symbol | null,
+  churchId: string | undefined,
+  save: () => Promise<T>,
+): Promise<T> => {
+  const bySession = preferenceSaveQueues.get(database) ?? new Map<symbol | null, Map<string, Promise<void>>>();
+  const databaseQueue = bySession.get(sessionToken) ?? new Map<string, Promise<void>>();
+  const key = churchId ?? "local";
+  const previous = databaseQueue.get(key) ?? Promise.resolve();
+  const next = previous.then(save, save);
+  const settled = next.then(() => undefined, () => undefined);
+  databaseQueue.set(key, settled);
+  bySession.set(sessionToken, databaseQueue);
+  preferenceSaveQueues.set(database, bySession);
+  void settled.then(() => {
+    if (databaseQueue.get(key) !== settled) return;
+    databaseQueue.delete(key);
+    if (databaseQueue.size === 0) bySession.delete(sessionToken);
+    if (bySession.size === 0) preferenceSaveQueues.delete(database);
+  });
+  return next;
+};
+
+const preferenceActions = preferencesSlice.actions;
+const preferenceFieldByAction: Record<string, keyof PreferencesType> = {
+  [preferenceActions.setOverlayTargetOutputIds.type]: "overlayTargetOutputIds",
+  [preferenceActions.setDefaultSongBackgroundBrightness.type]: "defaultSongBackgroundBrightness",
+  [preferenceActions.setDefaultTimerBackgroundBrightness.type]: "defaultTimerBackgroundBrightness",
+  [preferenceActions.setDefaultBibleBackgroundBrightness.type]: "defaultBibleBackgroundBrightness",
+  [preferenceActions.setDefaultFreeFormBackgroundBrightness.type]: "defaultFreeFormBackgroundBrightness",
+  [preferenceActions.setDefaultSlidesPerRow.type]: "defaultSlidesPerRow",
+  [preferenceActions.setDefaultSlidesPerRowMobile.type]: "defaultSlidesPerRowMobile",
+  [preferenceActions.setDefaultSlidesPerRowMusic.type]: "defaultSlidesPerRowMusic",
+  [preferenceActions.setDefaultSlidesPerRowMusicMobile.type]: "defaultSlidesPerRowMusicMobile",
+  [preferenceActions.setDefaultFormattedLyricsPerRow.type]: "defaultFormattedLyricsPerRow",
+  [preferenceActions.setDefaultMediaItemsPerRow.type]: "defaultMediaItemsPerRow",
+};
+const monitorFieldByAction: Record<string, keyof MonitorSettingsType> = {
+  [preferenceActions.setMonitorShowClock.type]: "showClock",
+  [preferenceActions.setMonitorShowTimer.type]: "showTimer",
+  [preferenceActions.setMonitorClockFontSize.type]: "clockFontSize",
+  [preferenceActions.setMonitorTimerFontSize.type]: "timerFontSize",
+  [preferenceActions.setMonitorTimerId.type]: "timerId",
+  [preferenceActions.setMonitorShowNextSlide.type]: "showNextSlide",
+};
+const quickLinkActions = new Set<string>([
+  preferenceActions.setQuickLinks.type,
+  preferenceActions.setSelectedQuickLinkImage.type,
+  preferenceActions.setSelectedQuickLinkPresentation.type,
+]);
+const preferenceMutationActions = new Set([
+  preferenceActions.setDefaultPreferences.type,
+  ...Object.keys(preferenceFieldByAction),
+  ...Object.keys(monitorFieldByAction),
+  ...quickLinkActions,
+  preferenceActions.replaceMediaReferencesInPreferences.type,
+]);
+
+const changedFields = <T extends Record<string, unknown>>(before: T, after: T): Partial<T> =>
+  Object.fromEntries(Object.entries(after).filter(([key, value]) => !_.isEqual(before[key], value))) as Partial<T>;
+
+const getPreferenceMutations = (
+  action: { type: string; payload?: unknown },
+  currentRoot: RootState,
+  previousRoot: RootState,
+): PreferenceMutationValues | undefined => {
+  if (!isUndoRedoAction(action) && !preferenceMutationActions.has(action.type)) return;
+  const current = currentRoot.undoable.present.preferences;
+  const previous = previousRoot.undoable.present.preferences;
+  const result: PreferenceMutationValues = {};
+
+  if (isUndoRedoAction(action)) {
+    const preferenceFields = changedFields(
+      previous.preferences as unknown as Record<string, unknown>,
+      current.preferences as unknown as Record<string, unknown>,
+    ) as Partial<PreferencesType>;
+    const monitorFields = changedFields(
+      previous.monitorSettings as unknown as Record<string, unknown>,
+      current.monitorSettings as unknown as Record<string, unknown>,
+    ) as Partial<MonitorSettingsType>;
+    const quickLinks = diffQuickLinks(previous.quickLinks, current.quickLinks);
+    if (Object.keys(preferenceFields).length) result.preferences = preferenceFields;
+    if (Object.keys(monitorFields).length) result.monitorSettings = monitorFields;
+    if (quickLinks.additions.length || quickLinks.updates.length || quickLinks.removals.length || quickLinks.order) {
+      result.quickLinks = [quickLinks];
+    }
+    return Object.keys(result).length ? result : undefined;
+  }
+
+  if (preferenceActions.setDefaultPreferences.match(action as never)) {
+    result.preferences = action.payload as Partial<PreferencesType>;
+  } else if (preferenceActions.replaceMediaReferencesInPreferences.match(action as never)) {
+    const preferenceFields = changedFields(
+      previous.preferences as unknown as Record<string, unknown>,
+      current.preferences as unknown as Record<string, unknown>,
+    ) as Partial<PreferencesType>;
+    if (Object.keys(preferenceFields).length) result.preferences = preferenceFields;
+  } else if (preferenceFieldByAction[action.type]) {
+    const key = preferenceFieldByAction[action.type];
+    result.preferences = { [key]: current.preferences[key] } as Partial<PreferencesType>;
+  }
+
+  if (monitorFieldByAction[action.type]) {
+    const key = monitorFieldByAction[action.type];
+    if (!_.isEqual(previous.monitorSettings[key], current.monitorSettings[key])) {
+      result.monitorSettings = { [key]: current.monitorSettings[key] } as Partial<MonitorSettingsType>;
+    }
+  }
+
+  if (quickLinkActions.has(action.type) ||
+      preferenceActions.replaceMediaReferencesInPreferences.match(action as never)) {
+    const quickLinks = diffQuickLinks(previous.quickLinks, current.quickLinks);
+    if (quickLinks.additions.length || quickLinks.updates.length || quickLinks.removals.length || quickLinks.order) {
+      result.quickLinks = [quickLinks];
+    }
+  }
+
+  return Object.keys(result).length ? result : undefined;
+};
+
+type PreferenceOwner = {
+  database: NonNullable<typeof db>;
+  sessionToken: symbol | null;
+  churchId: string | undefined;
+};
+
+type PreferencePublicationRun = {
+  running?: Promise<void>;
+  generation: number;
+  timer?: ReturnType<typeof setTimeout>;
+  retryCount: number;
+  rerunRequested: boolean;
+  pendingIndicator: boolean;
+  retired: boolean;
+};
+
+const preferencePublicationRuns = new WeakMap<
+  NonNullable<typeof db>,
+  Map<symbol | null, Map<string, PreferencePublicationRun>>
+>();
+const preferencePublicationRetryDelays = [1000, 3000, 10000] as const;
+let observedPreferenceOwner: PreferenceOwner | undefined;
+
+const preferenceChurchKey = (churchId: string | undefined) => churchId ?? "local";
+
+const samePreferenceOwner = (left: PreferenceOwner | undefined, right: PreferenceOwner | undefined) =>
+  left?.database === right?.database &&
+  left?.sessionToken === right?.sessionToken &&
+  left?.churchId === right?.churchId;
+
+const currentPreferenceOwner = (): PreferenceOwner | undefined => {
+  if (!db) return;
+  return {
+    database: db,
+    sessionToken: getContentDatabaseSessionToken(db.name),
+    churchId: globalFireDbInfo?.churchId,
+  };
+};
+
+const isCurrentPreferenceOwner = (owner: PreferenceOwner) =>
+  db === owner.database &&
+  getContentDatabaseSessionToken(owner.database.name) === owner.sessionToken &&
+  globalFireDbInfo?.churchId === owner.churchId;
+
+const getPreferencePublicationRun = (
+  owner: PreferenceOwner,
+  create: boolean,
+): PreferencePublicationRun | undefined => {
+  let sessions = preferencePublicationRuns.get(owner.database);
+  if (!sessions && create) {
+    sessions = new Map();
+    preferencePublicationRuns.set(owner.database, sessions);
+  }
+  let churches = sessions?.get(owner.sessionToken);
+  if (!churches && create) {
+    churches = new Map();
+    sessions?.set(owner.sessionToken, churches);
+  }
+  const key = preferenceChurchKey(owner.churchId);
+  let run = churches?.get(key);
+  if (!run && create) {
+    run = {
+      generation: 0,
+      retryCount: 0,
+      rerunRequested: false,
+      pendingIndicator: false,
+      retired: false,
+    };
+    churches?.set(key, run);
+  }
+  return run;
+};
+
+const removePreferencePublicationRun = (owner: PreferenceOwner, run: PreferencePublicationRun) => {
+  const sessions = preferencePublicationRuns.get(owner.database);
+  const churches = sessions?.get(owner.sessionToken);
+  const key = preferenceChurchKey(owner.churchId);
+  if (churches?.get(key) !== run) return;
+  churches.delete(key);
+  if (churches.size === 0) sessions?.delete(owner.sessionToken);
+  if (sessions?.size === 0) preferencePublicationRuns.delete(owner.database);
+};
+
+const setPreferencePublicationPending = (
+  owner: PreferenceOwner,
+  run: PreferencePublicationRun,
+  pending: boolean,
+) => {
+  if (run.retired || run.pendingIndicator === pending) return;
+  run.pendingIndicator = pending;
+  store.dispatch(pending
+    ? autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(AUTOSAVE_DEBOUNCE_KEYS.preferencePublication)
+    : autosaveIndicatorSlice.actions.endKeyedDebouncedSave(AUTOSAVE_DEBOUNCE_KEYS.preferencePublication));
+  if (!pending) removePreferencePublicationRun(owner, run);
+};
+
+const retirePreferencePublicationOwner = (owner: PreferenceOwner) => {
+  retirePreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+  const run = getPreferencePublicationRun(owner, false);
+  if (!run) return;
+  run.retired = true;
+  run.generation += 1;
+  run.running = undefined;
+  run.rerunRequested = false;
+  if (run.timer !== undefined) clearTimeout(run.timer);
+  if (run.pendingIndicator) {
+    run.pendingIndicator = false;
+    store.dispatch(autosaveIndicatorSlice.actions.endKeyedDebouncedSave(
+      AUTOSAVE_DEBOUNCE_KEYS.preferencePublication,
+    ));
+  }
+  removePreferencePublicationRun(owner, run);
+};
+
+const monitorFirebasePending = (owner: PreferenceOwner) =>
+  getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId)
+    .some((mutation) => mutation.values.monitorSettingsFirebase !== undefined);
+
+const requestMonitorSettingsPublication = (
+  owner: PreferenceOwner,
+  resetRetries = false,
+) => {
+  if (!isCurrentPreferenceOwner(owner)) return;
+  const pending = getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+  if (!pending.some((mutation) => mutation.values.monitorSettingsFirebase !== undefined)) {
+    const existing = getPreferencePublicationRun(owner, false);
+    if (existing) setPreferencePublicationPending(owner, existing, false);
+    return;
+  }
+
+  const run = getPreferencePublicationRun(owner, true)!;
+  setPreferencePublicationPending(owner, run, true);
+  if (resetRetries) run.retryCount = 0;
+  if (run.running) {
+    if (!resetRetries) {
+      run.rerunRequested = true;
+      return;
+    }
+    // A Firebase promise can remain unsettled through a disconnect. Fence that
+    // attempt immediately so reconnect or an explicit retry can make progress.
+    // Its transaction callback observes the generation change before commit.
+    run.generation += 1;
+    run.running = undefined;
+    run.rerunRequested = false;
+  }
+  if (run.timer !== undefined) {
+    if (!resetRetries) return;
+    clearTimeout(run.timer);
+    run.timer = undefined;
+  }
+
+  const firebase = globalFireDbInfo.db;
+  if (!firebase || !owner.churchId || !globalFireDbInfo.isConnected ||
+      globalFireDbInfo.writeCapabilities?.presentation !== true || !remoteContentDb) return;
+
+  const isAuthorizedConnection = () =>
+    isCurrentPreferenceOwner(owner) &&
+    globalFireDbInfo.db === firebase &&
+    globalFireDbInfo.isConnected === true &&
+    globalFireDbInfo.writeCapabilities?.presentation === true;
+
+  const runGeneration = ++run.generation;
+  run.running = (async () => {
+    await Promise.resolve();
+    let retryableFailure = false;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (run.retired || !isAuthorizedConnection()) return;
+        const pendingNow = getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId);
+        const eligible = pendingNow.filter((mutation) =>
+          mutation.values.monitorSettingsFirebase !== undefined &&
+          !mutation.pendingSections.includes("monitorSettings"),
+        );
+        if (!eligible.length) return;
+
+        const replicationFence = getLiveContentReplicationFence(
+          owner.database.name,
+          owner.sessionToken,
+        );
+        if (!replicationFence || !isContentReplicationIdle(owner.database.name)) return;
+
+        const latest = eligible[eligible.length - 1];
+        const latestSequence = latest.sequence;
+        const authorityRevision = getWriteAuthorityRevision();
+        const firebaseSessionRevision = getFirebaseWriteSessionRevision();
+        const remoteDatabase = remoteContentDb;
+        const isCurrentAttempt = () =>
+          !run.retired &&
+          run.generation === runGeneration &&
+          isAuthorizedConnection() &&
+          globalFireDbInfo.db === firebase &&
+          remoteContentDb === remoteDatabase &&
+          getWriteAuthorityRevision() === authorityRevision &&
+          getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+          isContentReplicationIdle(owner.database.name) &&
+          isLiveContentReplicationFenceCurrent(owner.database.name, replicationFence) &&
+          !getPendingPreferenceMutations(owner.database, owner.sessionToken, owner.churchId)
+            .some((mutation) => mutation.sequence > latestSequence &&
+              mutation.values.monitorSettingsFirebase !== undefined);
+
+        let sequence = latest.firebasePublicationSequence;
+        if (sequence === undefined) {
+          sequence = await allocateMonitorSettingsPublicationSequence(
+            firebase,
+            owner.churchId!,
+            isCurrentAttempt,
+          );
+          if (!sequence) {
+            // A transaction can be declined without throwing when it cannot
+            // reserve against the current RTDB value. Keep eligible work on
+            // the bounded retry path while this owner remains authorized.
+            retryableFailure = isCurrentAttempt();
+            break;
+          }
+          if (!isCurrentAttempt()) return;
+          setPreferenceFirebasePublicationSequence(
+            owner.database,
+            owner.sessionToken,
+            owner.churchId,
+            latestSequence,
+            sequence,
+          );
+        }
+
+        const saved = await readFreshSavedMonitorSettings(
+          owner.database,
+          remoteDatabase,
+          isCurrentAttempt,
+        );
+        if (!saved) {
+          retryableFailure = isCurrentAttempt();
+          break;
+        }
+
+        const authoredFields = Object.assign(
+          {},
+          ...eligible.map((mutation) => mutation.values.monitorSettingsFirebase),
+        ) as Partial<MonitorSettingsType>;
+        const patch = Object.fromEntries(
+          Object.keys(authoredFields).map((field) => [
+            field,
+            saved.settings[field as keyof MonitorSettingsType],
+          ]),
+        ) as Partial<MonitorSettingsType>;
+        const result = await publishMonitorSettingsIfCurrent(
+          firebase,
+          owner.churchId!,
+          sequence,
+          saved,
+          patch,
+          isCurrentAttempt,
+        );
+        if (result === "published" || result === "already-synchronized") {
+          acknowledgePreferenceMutations(
+            owner.database,
+            owner.sessionToken,
+            owner.churchId,
+            eligible.map(({ sequence: mutationSequence }) => mutationSequence),
+            "monitorSettingsFirebase",
+          );
+          run.retryCount = 0;
+          continue;
+        }
+        if (result === "superseded") {
+          const nextSequence = await allocateMonitorSettingsPublicationSequence(
+            firebase,
+            owner.churchId!,
+            isCurrentAttempt,
+          );
+          if (nextSequence && isCurrentAttempt()) {
+            setPreferenceFirebasePublicationSequence(
+              owner.database,
+              owner.sessionToken,
+              owner.churchId,
+              latestSequence,
+              nextSequence,
+            );
+            if (attempt === 1) {
+              // Keep the latest ticket for the bounded retry timer. Without
+              // this transition, loop exhaustion strands pending work until
+              // an unrelated reconnect or operator edit arrives.
+              retryableFailure = true;
+              break;
+            }
+            continue;
+          }
+        }
+        retryableFailure = result === "not-committed" || result === "superseded";
+        break;
+      }
+    } catch (error) {
+      retryableFailure = isAuthorizedConnection();
+      console.error("Could not publish saved monitor settings", error);
+    } finally {
+      if (run.generation !== runGeneration) return;
+      run.running = undefined;
+      if (run.retired) return;
+      if (!monitorFirebasePending(owner)) {
+        setPreferencePublicationPending(owner, run, false);
+        return;
+      }
+      if (run.rerunRequested) {
+        run.rerunRequested = false;
+        requestMonitorSettingsPublication(owner);
+        return;
+      }
+      if (retryableFailure && isAuthorizedConnection() &&
+          run.retryCount < preferencePublicationRetryDelays.length) {
+        const delay = preferencePublicationRetryDelays[run.retryCount++];
+        run.timer = setTimeout(() => {
+          run.timer = undefined;
+          requestMonitorSettingsPublication(owner);
+        }, delay);
+      }
+    }
+  })();
+};
+
+const syncPreferencePublicationOwner = (retry = true) => {
+  const next = currentPreferenceOwner();
+  if (!samePreferenceOwner(observedPreferenceOwner, next)) {
+    if (observedPreferenceOwner) retirePreferencePublicationOwner(observedPreferenceOwner);
+    observedPreferenceOwner = next;
+  }
+  if (next) requestMonitorSettingsPublication(next, retry);
+};
+
+// Only authored setting actions enqueue document patches. Hydration, remote
+// projection, navigation, and render-only Redux changes have no write path.
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     const state = (currentState as RootState).undoable.present.preferences;
-    // Don't save until initialization is complete
     if (!state.isInitialized) return false;
-
-    const excluded = isAnyOf(
-      preferencesSlice.actions.initiatePreferences,
-      preferencesSlice.actions.initiateMonitorSettings,
-      preferencesSlice.actions.initiateQuickLinks,
-      preferencesSlice.actions.increaseSlides,
-      preferencesSlice.actions.increaseSlidesMobile,
-      preferencesSlice.actions.decreaseSlides,
-      preferencesSlice.actions.decreaseSlidesMobile,
-      preferencesSlice.actions.setSlides,
-      preferencesSlice.actions.setSlidesMobile,
-      preferencesSlice.actions.increaseFormattedLyrics,
-      preferencesSlice.actions.decreaseFormattedLyrics,
-      preferencesSlice.actions.setFormattedLyrics,
-      preferencesSlice.actions.setMediaItems,
-      preferencesSlice.actions.setShouldShowItemEditor,
-      preferencesSlice.actions.setIsMediaExpanded,
-      preferencesSlice.actions.setToolbarSection,
-      preferencesSlice.actions.setLastControllerConfigurationRoute,
-      preferencesSlice.actions.setOverlayControllerPanel,
-      preferencesSlice.actions.setIsLoading,
-      preferencesSlice.actions.setSelectedPreference,
-      preferencesSlice.actions.setSelectedQuickLink,
-      preferencesSlice.actions.setTab,
-      preferencesSlice.actions.setScrollbarWidth,
-      preferencesSlice.actions.updatePreferencesFromRemote,
-      preferencesSlice.actions.setMediaRouteFolder,
-      preferencesSlice.actions.initiateMediaRouteFolders,
-      preferencesSlice.actions.updateControllerMediaRouteFoldersFromRemote,
-      preferencesSlice.actions.markMediaRouteFolderPersisted,
-      preferencesSlice.actions.repairActiveMediaRouteFolders,
-      preferencesSlice.actions.replaceMediaReferencesInPreferences,
-      preferencesSlice.actions.setIsInitialized,
-    );
-    const current = (currentState as RootState).undoable.present.preferences;
-    const previous = (previousState as RootState).undoable.present.preferences;
-    const persistedPreferencesChanged = isUndoRedoAction(action)
-      ? !_.isEqual(
-        { preferences: current.preferences, monitorSettings: current.monitorSettings, quickLinks: current.quickLinks },
-        { preferences: previous.preferences, monitorSettings: previous.monitorSettings, quickLinks: previous.quickLinks },
-      )
-      : current !== previous;
-    return (
-      persistedPreferencesChanged &&
-      !excluded(action) &&
-      !isStoreResetAction(action)
-    );
+    const isMonitorAction = monitorFieldByAction[action.type] !== undefined;
+    return !isStoreResetAction(action) && (isMonitorAction || Boolean(
+      getPreferenceMutations(action, currentState as RootState, previousState as RootState),
+    ));
   },
 
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
+    const sessionToken = dbAtStart ? getContentDatabaseSessionToken(dbAtStart.name) : null;
     const fireDbAtStart = globalFireDbInfo.db;
     const fireChurchIdAtStart = globalFireDbInfo.churchId;
     if (!dbAtStart) return;
+    const mutation = getPreferenceMutations(
+      action,
+      listenerApi.getState() as RootState,
+      listenerApi.getOriginalState() as RootState,
+    );
+    const owner = {
+      database: dbAtStart,
+      sessionToken,
+      churchId: fireChurchIdAtStart,
+    };
+    const hasPendingLocalPersistence = getPendingPreferenceMutations(
+      dbAtStart,
+      sessionToken,
+      fireChurchIdAtStart,
+    ).some(({ pendingSections }) =>
+      pendingSections.some((section) => section !== "monitorSettingsFirebase"),
+    );
+    if (!mutation && !hasPendingLocalPersistence) {
+      if (monitorFieldByAction[action.type] !== undefined) {
+        const publicationRun = getPreferencePublicationRun(owner, false);
+        // An explicit repeat should release a pending retry timer. If a
+        // publication is already running, let it finish and coalesce one
+        // follow-up instead of opening a duplicate transaction concurrently.
+        requestMonitorSettingsPublication(owner, !publicationRun?.running);
+      }
+      return;
+    }
+    if (!mutation && monitorFieldByAction[action.type] === undefined) return;
+
+    const queuedMutation = mutation && fireChurchIdAtStart && mutation.monitorSettings
+      ? { ...mutation, monitorSettingsFirebase: mutation.monitorSettings }
+      : mutation;
+    if (queuedMutation) {
+      enqueuePreferenceMutation(
+        dbAtStart,
+        sessionToken,
+        fireChurchIdAtStart,
+        queuedMutation,
+      );
+    }
+    if (queuedMutation?.monitorSettingsFirebase) {
+      const publicationRun = getPreferencePublicationRun(owner, true)!;
+      setPreferencePublicationPending(owner, publicationRun, true);
+    }
+    const isCurrentScope = () => db === dbAtStart &&
+      globalFireDbInfo.churchId === fireChurchIdAtStart &&
+      getContentDatabaseSessionToken(dbAtStart.name) === sessionToken;
     listenerApi.dispatch(
       autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
         AUTOSAVE_DEBOUNCE_KEYS.preferences,
@@ -4321,118 +5253,152 @@ listenerMiddleware.startListening({
     try {
       listenerApi.cancelActiveListeners();
       await listenerApi.delay(1500);
+      listenerApi.throwIfCancelled();
 
-      if (db !== dbAtStart) return;
-
-      const { preferences, monitorSettings, quickLinks } = (
-        listenerApi.getState() as RootState
-      ).undoable.present.preferences;
-
-      if (fireDbAtStart && fireChurchIdAtStart && globalFireDbInfo.churchId === fireChurchIdAtStart) {
-        set(
-          ref(
-            fireDbAtStart,
-            getChurchDataPath(fireChurchIdAtStart, "monitorSettings"),
-          ),
-          cleanObject({
-            ...monitorSettings,
+      const pendingBeforeSave = getPendingPreferenceMutations(
+        dbAtStart,
+        sessionToken,
+        fireChurchIdAtStart,
+      );
+      const latestFirebaseMutation = pendingBeforeSave
+        .filter(({ values }) => values.monitorSettingsFirebase !== undefined)
+        .at(-1);
+      if (latestFirebaseMutation && fireDbAtStart && fireChurchIdAtStart &&
+          globalFireDbInfo.db === fireDbAtStart && globalFireDbInfo.isConnected &&
+          globalFireDbInfo.writeCapabilities?.presentation === true) {
+        const authorityRevision = getWriteAuthorityRevision();
+        const firebaseSessionRevision = getFirebaseWriteSessionRevision();
+        const isCurrentReservation = () =>
+          isCurrentScope() &&
+          globalFireDbInfo.db === fireDbAtStart &&
+          globalFireDbInfo.isConnected === true &&
+          globalFireDbInfo.writeCapabilities?.presentation === true &&
+          getWriteAuthorityRevision() === authorityRevision &&
+          getFirebaseWriteSessionRevision() === firebaseSessionRevision &&
+          getPendingPreferenceMutations(dbAtStart, sessionToken, fireChurchIdAtStart)
+            .filter(({ values }) => values.monitorSettingsFirebase !== undefined)
+            .at(-1)?.sequence === latestFirebaseMutation.sequence;
+        const reservation = allocateMonitorSettingsPublicationSequence(
+          fireDbAtStart,
+          fireChurchIdAtStart,
+          isCurrentReservation,
+        ).then((sequence) => {
+          if (sequence && isCurrentReservation()) {
+            setPreferenceFirebasePublicationSequence(
+              dbAtStart,
+              sessionToken,
+              fireChurchIdAtStart,
+              latestFirebaseMutation.sequence,
+              sequence,
+            );
+            requestMonitorSettingsPublication(owner);
+          }
+          return sequence;
+        }).catch((error) => {
+          if (isCurrentScope()) {
+            console.error("Could not reserve monitor settings publication", error);
+          }
+          return undefined;
+        });
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          reservation,
+          new Promise<void>((resolve) => {
+            timeout = setTimeout(resolve, 1000);
           }),
-        );
+        ]);
+        if (timeout !== undefined) clearTimeout(timeout);
+        listenerApi.throwIfCancelled();
       }
 
-      const pouchDb = dbAtStart;
-      const now = new Date().toISOString();
-
-      const getDoc = async (id: string) => {
-        try {
-          return await pouchDb.get(id);
-        } catch (e) {
-          if ((e as { status?: number }).status === 404) return null;
-          throw e;
-        }
-      };
-
       try {
-        const p0 = (await getDoc(PREFERENCES_POUCH_ID)) as DBPreferences | null;
-        const prefsToPut = (
-          p0
-            ? {
-                ...p0,
-                preferences,
-                updatedAt: now,
-                docType: "preferences" as const,
-              }
-            : {
-                _id: PREFERENCES_POUCH_ID,
-                preferences,
-                createdAt: now,
-                updatedAt: now,
-                docType: "preferences" as const,
-              }
-        ) as DBPreferences;
-        const prefsRes = await pouchDb.put(prefsToPut);
-        const prefsOut = {
-          ...prefsToPut,
-          _rev: (prefsRes as { rev: string }).rev,
-        } as DBPreferences;
+        await serializePreferenceSave(dbAtStart, sessionToken, fireChurchIdAtStart, async () => {
+        if (!isCurrentScope()) return;
+        // Earlier serialized writes may have acknowledged some of the
+        // mutations observed before this callback was queued. Read the queue
+        // only once this callback owns the persistence boundary so an old
+        // snapshot cannot replay acknowledged values over a peer's edit.
+        const pending = getPendingPreferenceMutations(
+          dbAtStart,
+          sessionToken,
+          fireChurchIdAtStart,
+        );
+        if (!pending.length) return;
+        const sequencesFor = (section: "preferences" | "quickLinks" | "monitorSettings") =>
+          pending
+            .filter(({ pendingSections }) => pendingSections.includes(section))
+            .map(({ sequence }) => sequence);
 
-        const ql0 = (await getDoc(
-          QUICK_LINKS_POUCH_ID,
-        )) as DBQuickLinksDoc | null;
-        const qlToPut = (
-          ql0
-            ? {
-                ...ql0,
-                quickLinks,
-                updatedAt: now,
-                docType: "quickLinks" as const,
-              }
-            : {
-                _id: QUICK_LINKS_POUCH_ID,
-                quickLinks,
-                createdAt: now,
-                updatedAt: now,
-                docType: "quickLinks" as const,
-              }
-        ) as DBQuickLinksDoc;
-        const qlRes = await pouchDb.put(qlToPut);
-        const qlOut = {
-          ...qlToPut,
-          _rev: (qlRes as { rev: string }).rev,
-        } as DBQuickLinksDoc;
+        const saved: Array<Record<string, unknown>> = [];
 
-        const m0 = (await getDoc(
-          MONITOR_SETTINGS_POUCH_ID,
-        )) as DBMonitorSettingsDoc | null;
-        const monToPut = (
-          m0
-            ? {
-                ...m0,
-                monitorSettings,
-                updatedAt: now,
-                docType: "monitorSettings" as const,
-              }
-            : {
-                _id: MONITOR_SETTINGS_POUCH_ID,
-                monitorSettings,
-                createdAt: now,
-                updatedAt: now,
-                docType: "monitorSettings" as const,
-              }
-        ) as DBMonitorSettingsDoc;
-        const monRes = await pouchDb.put(monToPut);
-        const monOut = {
-          ...monToPut,
-          _rev: (monRes as { rev: string }).rev,
-        } as DBMonitorSettingsDoc;
+        const preferenceMutations = pending.flatMap(({ values }) =>
+          values.preferences ? [values.preferences] : [],
+        );
+        if (preferenceMutations.length) {
+          const preferencePatch = Object.assign({}, ...preferenceMutations);
+          const savedPreferences = await persistPreferenceDocMutation<PreferencesType>(
+            dbAtStart,
+            PREFERENCES_POUCH_ID,
+            (current) => mergeSettingsFields(current, preferencePatch),
+            defaultPreferencesValue,
+            isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequencesFor("preferences"),
+            "preferences",
+          );
+          if (savedPreferences) saved.push(savedPreferences);
+        }
 
-        if (db !== dbAtStart) return;
-        safePostMessage({
-          type: "update",
-          data: {
-            docs: [prefsOut, qlOut, monOut],
-            hostId: globalHostId,
-          },
+        const quickLinkMutations = pending.flatMap(({ values }) => values.quickLinks ?? []);
+        if (quickLinkMutations.length) {
+          const savedQuickLinks = await persistPreferenceDocMutation<QuickLinkType[]>(
+            dbAtStart,
+            QUICK_LINKS_POUCH_ID,
+            (current) => quickLinkMutations.reduce(applyQuickLinkMutation, current),
+            defaultQuickLinksValue,
+            isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequencesFor("quickLinks"),
+            "quickLinks",
+          );
+          if (savedQuickLinks) saved.push(savedQuickLinks);
+        }
+
+        let savedMonitorSettings: Record<string, unknown> | undefined;
+        const monitorMutations = pending.flatMap(({ values }) =>
+          values.monitorSettings ? [values.monitorSettings] : [],
+        );
+        if (monitorMutations.length) {
+          const monitorPatch = Object.assign({}, ...monitorMutations);
+          savedMonitorSettings = await persistPreferenceDocMutation<MonitorSettingsType>(
+            dbAtStart,
+            MONITOR_SETTINGS_POUCH_ID,
+            (current) => mergeSettingsFields(current, monitorPatch),
+            defaultMonitorSettingsValue,
+            isCurrentScope,
+          );
+          acknowledgePreferenceMutations(
+            dbAtStart,
+            sessionToken,
+            fireChurchIdAtStart,
+            sequencesFor("monitorSettings"),
+            "monitorSettings",
+          );
+          if (savedMonitorSettings) saved.push(savedMonitorSettings);
+        }
+
+        if (saved.length && isCurrentScope()) {
+          safePostMessage({ type: "update", data: { docs: saved, hostId: globalHostId } });
+        }
+        requestMonitorSettingsPublication(owner, Boolean(queuedMutation?.monitorSettingsFirebase));
         });
       } catch (error) {
         console.error(error);
@@ -4459,6 +5425,10 @@ listenerMiddleware.startListening({
     const id = getControllerMediaRouteFoldersDocId(controllerProfileId);
     const database = db;
     if (!database) return;
+    const sessionToken = getContentDatabaseSessionToken(database.name);
+    const isCurrentScope = () => db === database &&
+      getContentDatabaseSessionToken(database.name) === sessionToken &&
+      (listenerApi.getState() as RootState).undoable.present.preferences.mediaRouteFoldersControllerProfileId === controllerProfileId;
     let databaseQueues = mediaFolderSaveQueues.get(database);
     if (!databaseQueues) {
       databaseQueues = new Map();
@@ -4466,9 +5436,9 @@ listenerMiddleware.startListening({
     }
     const previous = databaseQueues.get(id) ?? Promise.resolve();
     const save = previous.catch(() => undefined).then(async () => {
-      const saved = await patchControllerMediaRouteFolder(database, controllerProfileId, key, folderId);
+      const saved = await patchControllerMediaRouteFolder(database, controllerProfileId, key, folderId, isCurrentScope);
       const currentState = (listenerApi.getState() as RootState).undoable.present.preferences;
-      if (db !== database || currentState.mediaRouteFoldersControllerProfileId !== controllerProfileId) return;
+      if (!isCurrentScope() || currentState.mediaRouteFoldersControllerProfileId !== controllerProfileId) return;
       listenerApi.dispatch(preferencesSlice.actions.markMediaRouteFolderPersisted({ controllerProfileId, key, folderId }));
       safePostMessage({ type: "update", data: { docs: [saved], hostId: globalHostId } });
     });
@@ -4476,6 +5446,7 @@ listenerMiddleware.startListening({
     try {
       await save;
     } catch (error) {
+      if (error instanceof Error && error.message === "Controller profile save is no longer active.") return;
       console.error("Could not save controller media folder selection", error);
     } finally {
       if (databaseQueues.get(id) === save) databaseQueues.delete(id);
@@ -4484,6 +5455,7 @@ listenerMiddleware.startListening({
 });
 
 // handle updating overlay templates
+const pendingOverlayTemplateMutations = new WeakMap<PouchDB.Database, Map<symbol | null, OverlayTemplatesMutation>>();
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     const state = (currentState as RootState).undoable.present.overlayTemplates;
@@ -4518,47 +5490,79 @@ listenerMiddleware.startListening({
   effect: async (action, listenerApi) => {
     const dbAtStart = db;
     if (!dbAtStart) return;
-    listenerApi.cancelActiveListeners();
-    await listenerApi.delay(1500);
+    const sessionToken = getContentDatabaseSessionToken(dbAtStart.name);
+    const before = (listenerApi.getOriginalState() as RootState).undoable.present.overlayTemplates;
+    const after = (listenerApi.getState() as RootState).undoable.present.overlayTemplates;
+    const mutation: OverlayTemplatesMutation = {
+      templatesByType: {},
+      defaultTemplateIdsByType: {},
+    };
+    for (const type of Object.keys(after.templatesByType) as (keyof typeof after.templatesByType)[]) {
+      if (!_.isEqual(before.templatesByType[type], after.templatesByType[type])) {
+        mutation.templatesByType![type] = after.templatesByType[type];
+      }
+    }
+    const defaultTypes = new Set([
+      ...Object.keys(before.defaultTemplateIdsByType),
+      ...Object.keys(after.defaultTemplateIdsByType),
+    ] as (keyof typeof after.templatesByType)[]);
+    for (const type of defaultTypes) {
+      if (before.defaultTemplateIdsByType[type] !== after.defaultTemplateIdsByType[type]) {
+        mutation.defaultTemplateIdsByType![type] = after.defaultTemplateIdsByType[type];
+      }
+    }
+    if (
+      Object.keys(mutation.templatesByType!).length === 0 &&
+      Object.keys(mutation.defaultTemplateIdsByType!).length === 0
+    ) return;
+    const pendingBySession = pendingOverlayTemplateMutations.get(dbAtStart) ?? new Map<symbol | null, OverlayTemplatesMutation>();
+    const pending = pendingBySession.get(sessionToken) ?? {
+      templatesByType: {},
+      defaultTemplateIdsByType: {},
+    };
+    Object.assign(pending.templatesByType!, mutation.templatesByType);
+    Object.assign(pending.defaultTemplateIdsByType!, mutation.defaultTemplateIdsByType);
+    pendingBySession.set(sessionToken, pending);
+    pendingOverlayTemplateMutations.set(dbAtStart, pendingBySession);
 
-    if (db !== dbAtStart) return;
+    listenerApi.cancelActiveListeners();
+    try {
+      await listenerApi.delay(1500);
+    } catch (error) {
+      if (isListenerCancelledTaskError(error)) return;
+      throw error;
+    }
+
+    if (db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) {
+      pendingBySession.delete(sessionToken);
+      return;
+    }
+
+    const pendingMutation = pendingBySession.get(sessionToken);
+    if (!pendingMutation) return;
+    pendingBySession.delete(sessionToken);
+    if (pendingBySession.size === 0) pendingOverlayTemplateMutations.delete(dbAtStart);
 
     listenerApi.dispatch(
       overlayTemplatesSlice.actions.setHasPendingUpdate(false),
     );
 
-    // update overlay templates
-    const { templatesByType, defaultTemplateIdsByType } = (
-      listenerApi.getState() as RootState
-    ).undoable.present.overlayTemplates;
-
     try {
-      const db_templates: DBOverlayTemplates =
-        await dbAtStart.get("overlay-templates");
-      db_templates.templatesByType = templatesByType;
-      db_templates.defaultTemplateIdsByType = defaultTemplateIdsByType;
-      db_templates.updatedAt = new Date().toISOString();
-      await dbAtStart.put(db_templates);
-      // Local machine updates
-      if (db !== dbAtStart) return;
+      const saved = await persistOverlayTemplatesMutation(
+        dbAtStart,
+        pendingMutation,
+        () => db === dbAtStart && getContentDatabaseSessionToken(dbAtStart.name) === sessionToken,
+      );
+      if (!saved || db !== dbAtStart || getContentDatabaseSessionToken(dbAtStart.name) !== sessionToken) return;
       safePostMessage({
         type: "update",
         data: {
-          docs: db_templates,
+          docs: saved,
           hostId: globalHostId,
         },
       });
     } catch (error) {
-      // if the templates are not found, create a new one
-      console.error(error);
-      const db_templates = {
-        _id: "overlay-templates",
-        templatesByType: templatesByType,
-        defaultTemplateIdsByType,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      await dbAtStart.put(db_templates);
+      console.error("Could not save overlay templates", error);
     }
   },
 });
@@ -4823,6 +5827,7 @@ listenerMiddleware.startListening({
       if (dbAtStart) {
         try {
           const db_services: DBServices = await dbAtStart.get("services");
+          if (_.isEqual(db_services.list, list)) return;
           db_services.list = list;
           db_services.updatedAt = new Date().toISOString();
           await dbAtStart.put(db_services);
@@ -4892,12 +5897,17 @@ listenerMiddleware.startListening({
       // Transport-only remote apply — the originating controller already wrote.
       presentationSlice.actions.applyRemoteVideoPlayback,
     );
-    return (
+    const changed =
       (currentState as RootState).presentation !==
         (previousState as RootState).presentation &&
       !excluded(action) &&
-      !isStoreResetAction(action)
+      !isStoreResetAction(action);
+    if (!changed) return false;
+    const delta = createPresentationUpdateDelta(
+      previousState as RootState,
+      currentState as RootState,
     );
+    return queuePresentationPublication(delta, action.type);
   },
 
   effect: async (action, listenerApi) => {
@@ -4906,7 +5916,18 @@ listenerMiddleware.startListening({
     await listenerApi.delay(10);
 
     if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-    await syncPresentationSnapshot(listenerApi.getState() as RootState, action.type);
+    const publication = pendingPresentationPublication;
+    if (!publication || publication.churchId !== churchIdAtStart) return;
+    pendingPresentationPublication = undefined;
+    const state = listenerApi.getState() as RootState;
+    await syncPresentationSnapshot(
+      state,
+      publication.triggerAction || action.type,
+      refreshPresentationUpdateDelta(
+        publication.delta,
+        createPresentationUpdate(state),
+      ),
+    );
   },
 });
 
@@ -4928,10 +5949,10 @@ listenerMiddleware.startListening({
     const churchIdAtStart = globalFireDbInfo.churchId;
     await listenerApi.delay(15);
     if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-    await syncPresentationSnapshot(
-      listenerApi.getState() as RootState,
-      action.type,
-    );
+    const state = listenerApi.getState() as RootState;
+    await syncPresentationSnapshot(state, action.type, {
+      streamInfo: createPresentationUpdate(state).streamInfo,
+    });
   },
 });
 
@@ -4950,10 +5971,10 @@ listenerMiddleware.startListening({
     const churchIdAtStart = globalFireDbInfo.churchId;
     await listenerApi.delay(15);
     if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-    await syncPresentationSnapshot(
-      listenerApi.getState() as RootState,
-      action.type,
-    );
+    const state = listenerApi.getState() as RootState;
+    await syncPresentationSnapshot(state, action.type, {
+      streamInfo: createPresentationUpdate(state).streamInfo,
+    });
   },
 });
 
@@ -4975,120 +5996,249 @@ const isNewerVideoPlaybackCue = (
   (incoming?.videoPlayback?.generation ?? 0) >
   (current?.videoPlayback?.generation ?? 0);
 
+type BuiltInPresentationOutput = "projector" | "monitor" | "stream";
+type PendingBuiltInPresentation = {
+  churchId: string | undefined;
+  slide?: Presentation;
+  videoPlayback?: Presentation["videoPlayback"];
+  videoPlaybackInfo?: Presentation;
+};
+
+/**
+ * Debounced remote events can arrive before Redux commits the first event. Keep
+ * the newest slide and transport cue independently so an older slide cannot
+ * cancel a newer pending slide (and a newer cue cannot discard that slide).
+ */
+const pendingBuiltInPresentations = new Map<
+  BuiltInPresentationOutput,
+  PendingBuiltInPresentation
+>();
+
+const getBuiltInPresentation = (
+  state: RootState,
+  outputType: BuiltInPresentationOutput,
+) => toLegacyPresentationShape(state.presentation)[`${outputType}Info`];
+
+const queueIncomingBuiltInPresentation = (
+  outputType: BuiltInPresentationOutput,
+  incoming: Presentation,
+  state: RootState,
+) => {
+  const current = getBuiltInPresentation(state, outputType);
+  const existing = pendingBuiltInPresentations.get(outputType);
+  if (existing && existing.churchId !== globalFireDbInfo.churchId) {
+    recordPresentationDiagnostic({
+      event: "incoming.cancelled",
+      outputId: outputType,
+      itemId: existing.slide?.itemId,
+      slideIndex: existing.slide?.slideIndex,
+      reason: "church_scope_changed",
+    });
+    pendingBuiltInPresentations.delete(outputType);
+  }
+  const pending: PendingBuiltInPresentation =
+    existing?.churchId === globalFireDbInfo.churchId
+      ? existing
+      : { churchId: globalFireDbInfo.churchId };
+
+  const newestSlideTime = Math.max(
+    current.time ?? 0,
+    pending.slide?.time ?? 0,
+  );
+  const newestCue =
+    pending.videoPlayback === undefined
+      ? current
+      : { ...current, videoPlayback: pending.videoPlayback };
+  let accepted = false;
+
+  if (isNewerPresentationTime(incoming.time, newestSlideTime)) {
+    if (pending.slide) {
+      recordPresentationDiagnostic({
+        event: "incoming.superseded",
+        outputId: outputType,
+        itemId: pending.slide.itemId,
+        slideIndex: pending.slide.slideIndex,
+        reason: "newer_pending_slide",
+      });
+    }
+    pending.slide = incoming;
+    accepted = true;
+  }
+  if (isNewerVideoPlaybackCue(incoming, newestCue)) {
+    if (pending.videoPlaybackInfo) {
+      recordPresentationDiagnostic({
+        event: "incoming.superseded",
+        outputId: outputType,
+        itemId: pending.videoPlaybackInfo.itemId,
+        slideIndex: pending.videoPlaybackInfo.slideIndex,
+        reason: "newer_pending_video_cue",
+      });
+    }
+    pending.videoPlayback = incoming.videoPlayback;
+    pending.videoPlaybackInfo = incoming;
+    accepted = true;
+  }
+
+  if (accepted) {
+    pendingBuiltInPresentations.set(outputType, pending);
+    recordPresentationDiagnostic({
+      event: "incoming.queued",
+      outputId: outputType,
+      itemId: incoming.itemId,
+      slideIndex: incoming.slideIndex,
+      reason:
+        isNewerPresentationTime(incoming.time, newestSlideTime)
+          ? "newer_slide"
+          : "newer_video_cue",
+    });
+  } else {
+    recordPresentationDiagnostic({
+      event: "incoming.rejected",
+      outputId: outputType,
+      itemId: incoming.itemId,
+      slideIndex: incoming.slideIndex,
+      reason: "not_newer_than_committed_or_pending",
+    });
+  }
+  return accepted;
+};
+
+const applyPendingBuiltInPresentation = async (
+  outputType: BuiltInPresentationOutput,
+  listenerApi: Parameters<
+    Parameters<typeof listenerMiddleware.startListening>[0]["effect"]
+  >[1],
+) => {
+  const churchIdAtStart = globalFireDbInfo.churchId;
+  listenerApi.cancelActiveListeners();
+  await listenerApi.delay(10);
+  const pending = pendingBuiltInPresentations.get(outputType);
+  if (!pending) return;
+  if (
+    globalFireDbInfo.churchId !== churchIdAtStart ||
+    pending.churchId !== churchIdAtStart
+  ) {
+    recordPresentationDiagnostic({
+      event: "incoming.cancelled",
+      outputId: outputType,
+      itemId: pending.slide?.itemId,
+      slideIndex: pending.slide?.slideIndex,
+      reason: "church_scope_changed_before_apply",
+    });
+    if (pendingBuiltInPresentations.get(outputType) === pending) {
+      pendingBuiltInPresentations.delete(outputType);
+    }
+    return;
+  }
+
+  const current = getBuiltInPresentation(
+    listenerApi.getState() as RootState,
+    outputType,
+  );
+  if (pending.slide && isNewerPresentationTime(pending.slide.time, current.time)) {
+    if (outputType === "projector") {
+      listenerApi.dispatch(updateProjectorFromRemote(pending.slide));
+    } else if (outputType === "monitor") {
+      listenerApi.dispatch(updateMonitorFromRemote(pending.slide));
+    } else {
+      listenerApi.dispatch(updateStreamFromRemote(pending.slide));
+    }
+    recordPresentationDiagnostic({
+      event: "incoming.accepted",
+      outputId: outputType,
+      itemId: pending.slide.itemId,
+      slideIndex: pending.slide.slideIndex,
+      reason: "newer_slide_applied",
+    });
+  } else if (pending.slide) {
+    recordPresentationDiagnostic({
+      event: "incoming.rejected",
+      outputId: outputType,
+      itemId: pending.slide.itemId,
+      slideIndex: pending.slide.slideIndex,
+      reason: "local_state_advanced_before_apply",
+    });
+  }
+
+  const afterSlide = getBuiltInPresentation(
+    listenerApi.getState() as RootState,
+    outputType,
+  );
+  if (
+    pending.videoPlayback &&
+    (pending.videoPlayback.generation ?? 0) >
+      (afterSlide.videoPlayback?.generation ?? 0)
+  ) {
+    listenerApi.dispatch(
+      applyRemoteVideoPlayback({
+        outputType,
+        videoPlayback: pending.videoPlayback,
+      }),
+    );
+    recordPresentationDiagnostic({
+      event: "incoming.accepted",
+      outputId: outputType,
+      itemId: pending.videoPlaybackInfo?.itemId,
+      slideIndex: pending.videoPlaybackInfo?.slideIndex,
+      reason: "newer_video_cue_applied",
+    });
+  } else if (pending.videoPlayback) {
+    recordPresentationDiagnostic({
+      event: "incoming.rejected",
+      outputId: outputType,
+      itemId: pending.videoPlaybackInfo?.itemId,
+      slideIndex: pending.videoPlaybackInfo?.slideIndex,
+      reason: "video_cue_no_longer_newer",
+    });
+  }
+
+  if (pendingBuiltInPresentations.get(outputType) === pending) {
+    pendingBuiltInPresentations.delete(outputType);
+  }
+};
+
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     if (action.type !== "debouncedUpdateProjector") return false;
-    const state = toLegacyPresentationShape(
-      (previousState as RootState).presentation,
-    );
-    const info = action.payload as Presentation;
-    return (
-      isNewerPresentationTime(info.time, state.projectorInfo.time) ||
-      isNewerVideoPlaybackCue(info, state.projectorInfo)
+    return queueIncomingBuiltInPresentation(
+      "projector",
+      action.payload as Presentation,
+      previousState as RootState,
     );
   },
 
-  effect: async (action, listenerApi) => {
-    const churchIdAtStart = globalFireDbInfo.churchId;
-    listenerApi.cancelActiveListeners();
-    await listenerApi.delay(10);
-    if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-
-    const info = action.payload as Presentation;
-    const current = toLegacyPresentationShape(
-      (listenerApi.getState() as RootState).presentation,
-    ).projectorInfo;
-    if (isNewerPresentationTime(info.time, current.time)) {
-      listenerApi.dispatch(updateProjectorFromRemote(info));
-      return;
-    }
-    if (isNewerVideoPlaybackCue(info, current)) {
-      listenerApi.dispatch(
-        applyRemoteVideoPlayback({
-          outputType: "projector",
-          videoPlayback: info.videoPlayback,
-        }),
-      );
-    }
-  },
+  effect: async (_action, listenerApi) =>
+    applyPendingBuiltInPresentation("projector", listenerApi),
 });
 
 // handle updating from remote monitor
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     if (action.type !== "debouncedUpdateMonitor") return false;
-    const state = toLegacyPresentationShape(
-      (previousState as RootState).presentation,
-    );
-    const info = action.payload as Presentation;
-    return (
-      isNewerPresentationTime(info.time, state.monitorInfo.time) ||
-      isNewerVideoPlaybackCue(info, state.monitorInfo)
+    return queueIncomingBuiltInPresentation(
+      "monitor",
+      action.payload as Presentation,
+      previousState as RootState,
     );
   },
 
-  effect: async (action, listenerApi) => {
-    const churchIdAtStart = globalFireDbInfo.churchId;
-    listenerApi.cancelActiveListeners();
-    await listenerApi.delay(10);
-    if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-
-    const info = action.payload as Presentation;
-    const current = toLegacyPresentationShape(
-      (listenerApi.getState() as RootState).presentation,
-    ).monitorInfo;
-    if (isNewerPresentationTime(info.time, current.time)) {
-      listenerApi.dispatch(updateMonitorFromRemote(info));
-      return;
-    }
-    if (isNewerVideoPlaybackCue(info, current)) {
-      listenerApi.dispatch(
-        applyRemoteVideoPlayback({
-          outputType: "monitor",
-          videoPlayback: info.videoPlayback,
-        }),
-      );
-    }
-  },
+  effect: async (_action, listenerApi) =>
+    applyPendingBuiltInPresentation("monitor", listenerApi),
 });
 
 // handle updating from remote stream (strict > so we skip our own Firebase echo and avoid prev/current both having current slide)
 listenerMiddleware.startListening({
   predicate: (action, currentState, previousState) => {
     if (action.type !== "debouncedUpdateStream") return false;
-    const state = toLegacyPresentationShape(
-      (previousState as RootState).presentation,
-    );
-    const info = action.payload as Presentation;
-    return (
-      isNewerPresentationTime(info.time, state.streamInfo.time) ||
-      isNewerVideoPlaybackCue(info, state.streamInfo)
+    return queueIncomingBuiltInPresentation(
+      "stream",
+      action.payload as Presentation,
+      previousState as RootState,
     );
   },
 
-  effect: async (action, listenerApi) => {
-    const churchIdAtStart = globalFireDbInfo.churchId;
-    listenerApi.cancelActiveListeners();
-    await listenerApi.delay(10);
-    if (globalFireDbInfo.churchId !== churchIdAtStart) return;
-
-    const info = action.payload as Presentation;
-    const current = toLegacyPresentationShape(
-      (listenerApi.getState() as RootState).presentation,
-    ).streamInfo;
-    if (isNewerPresentationTime(info.time, current.time)) {
-      listenerApi.dispatch(updateStreamFromRemote(info));
-      return;
-    }
-    if (isNewerVideoPlaybackCue(info, current)) {
-      listenerApi.dispatch(
-        applyRemoteVideoPlayback({
-          outputType: "stream",
-          videoPlayback: info.videoPlayback,
-        }),
-      );
-    }
-  },
+  effect: async (_action, listenerApi) =>
+    applyPendingBuiltInPresentation("stream", listenerApi),
 });
 
 // handle updating outputs created after the display registry. Freshness is
@@ -5584,7 +6734,7 @@ listenerMiddleware.startListening({
     if (dbAtStart && changedOverlayDocs.length > 0) {
       for (const overlay of changedOverlayDocs) {
         try {
-          await listenerApi.pause(persistExistingOverlayDoc(dbAtStart, overlay));
+          await listenerApi.pause(persistExistingOverlayDoc(dbAtStart, overlay as OverlayInfo));
         } catch (e) {
           if (isListenerCancelledTaskError(e)) {
             return;
@@ -5704,7 +6854,7 @@ const combinedReducers = combineReducers({
   controllerProfiles: controllerProfilesSlice.reducer,
 });
 
-type RetainedOutlineState = Pick<RootState["undoable"]["present"]["itemList"], "remoteConflicts" | "pendingRevisionResolutions">;
+type RetainedOutlineState = Pick<RootState["undoable"]["present"]["itemList"], "remoteConflicts" | "saveErrorsByOutline">;
 const outlineDraftsByDb = new Map<object | string, RetainedOutlineState>();
 const outlineDraftDatabaseKey = (database: NonNullable<typeof db>) => database.name || database;
 let outlineStateDatabase = db;
@@ -5725,9 +6875,11 @@ const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAction) =
     outlineDraftsByDb.clear();
     outlineAccountSession += 1;
   } else if (outlineStateDatabase && state?.undoable?.present.itemList) {
-    const { remoteConflicts, pendingRevisionResolutions } = state.undoable.present.itemList;
+    const { remoteConflicts, saveErrorsByOutline } = state.undoable.present.itemList;
     const key = outlineDraftDatabaseKey(outlineStateDatabase);
-    if (Object.keys(remoteConflicts).length) outlineDraftsByDb.set(key, { remoteConflicts, pendingRevisionResolutions });
+    if (Object.keys(remoteConflicts).length || Object.keys(saveErrorsByOutline ?? {}).length) {
+      outlineDraftsByDb.set(key, { remoteConflicts, saveErrorsByOutline: saveErrorsByOutline ?? {} });
+    }
     else outlineDraftsByDb.delete(key);
   }
   outlineStateDatabase = db;
@@ -5800,20 +6952,28 @@ const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAction) =
         }),
       )
       : live.itemList;
+    const overlays = overlaysSlice.reducer(
+      restored.overlays,
+      overlaysSlice.actions.restoreMembershipBaselines(
+        live.overlays.membershipBaselineByOutline ?? {},
+      ),
+    );
 
     historyRestored = {
       ...reduced,
       undoable: {
         ...reduced.undoable,
-        present: { ...restored, item, itemLists, itemList },
+        present: { ...restored, item, itemLists, itemList, overlays },
       },
     };
   }
   const retained = action.type === "RESET" ? undefined : historyOutline ? {
     remoteConflicts: historyOutline.remoteConflicts,
-    pendingRevisionResolutions: historyOutline.pendingRevisionResolutions,
+    saveErrorsByOutline: historyOutline.saveErrorsByOutline ?? {},
   } : db && (isStoreResetAction(action) || databaseChanged)
-    ? outlineDraftsByDb.get(outlineDraftDatabaseKey(db)) ?? (databaseChanged ? { remoteConflicts: {}, pendingRevisionResolutions: {} } : undefined)
+    ? outlineDraftsByDb.get(outlineDraftDatabaseKey(db)) ?? (databaseChanged
+      ? { remoteConflicts: {}, saveErrorsByOutline: {} }
+      : undefined)
     : undefined;
   let next = historyRestored;
   if (retained) {
@@ -5910,42 +7070,22 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
     : !currentItem.contentOwner ||
       currentItem.contentOwner.scopeId === "unscoped";
 
-  if (
-    (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-      itemSlice.actions.bufferItemRevisionConflict.match(action) ||
-      itemSlice.actions.bufferSongV2RevisionConflict.match(action)) &&
-    !itemBelongsToActiveDatabase
-  ) {
+  if (itemSlice.actions.bufferRemoteItemUpdate.match(action) && !itemBelongsToActiveDatabase) {
     return action;
   }
 
   if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferItemRevisionConflict.match(action) ||
-    itemSlice.actions.bufferSongV2RevisionConflict.match(action) ||
     itemSlice.actions.mergeRemoteItemUpdate.match(action) ||
     itemSlice.actions.markItemPersisted.match(action)) {
     flushPendingItemMutations(currentOwner);
   }
-  if (itemSlice.actions.bufferRemoteItemUpdate.match(action) ||
-    itemSlice.actions.bufferItemRevisionConflict.match(action) ||
-    itemSlice.actions.bufferSongV2RevisionConflict.match(action)) {
+  if (itemSlice.actions.bufferRemoteItemUpdate.match(action)) {
     const pending = pendingItemAutosaves.get(itemAutosaveKey(currentItem));
     const isSongV2Conflict = currentItem.docType === "song-v2-root" ||
       pending?.desired.docType === "song-v2-root";
     if (pending && !isSongV2Conflict) pendingItemAutosaves.set(itemAutosaveKey(currentItem), {
       ...pending, mutationVersion: ++itemAutosaveMutationVersion,
     });
-  }
-
-  if (itemSlice.actions.keepLocalItemChanges.match(action) ||
-    itemSlice.actions.applyPendingRemoteItem.match(action)) {
-    const reviewedConflict = currentItem.pendingItemRevisionConflict;
-    if (reviewedConflict?.revisions.length) {
-      reviewedItemRevisionConflicts.set(
-        itemAutosaveKey(currentItem),
-        itemRevisionConflictFingerprint(reviewedConflict.revisions),
-      );
-    }
   }
 
   if (itemSlice.actions.applyPendingRemoteItem.match(action)) {
@@ -5967,18 +7107,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
     const requestedRecoveryMutationVersion = recovery?.mutationVersion;
     const requestedRemoteItem = latestItem.pendingRemoteItem;
     const requestedRemoteRevision = requestedRemoteItem?._rev;
-    const songV2ConflictFingerprint = (
-      conflicts: ItemState["pendingSongV2Conflicts"],
-    ) => JSON.stringify(
-      (conflicts ?? [])
-        .map(conflict => ({
-          documentId: conflict.documentId,
-          winningRevision: conflict.winningRevision,
-          revisions: [...conflict.revisions].sort(),
-        }))
-        .sort((left, right) => left.documentId.localeCompare(right.documentId)),
-    );
-    const requestedConflicts = songV2ConflictFingerprint(latestItem.pendingSongV2Conflicts);
     const requestedMutationVersion = pendingItemAutosaves.get(saveKey)?.mutationVersion ??
       recovery?.mutationVersion;
     const beginExplicitRemoteDecision = (discarding: boolean) => {
@@ -6025,7 +7153,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
       return decisionOwnerIsCurrent() &&
         active.pendingRemoteItem?._id === requestedRemoteItem?._id &&
         active.pendingRemoteItem?._rev === requestedRemoteRevision &&
-        songV2ConflictFingerprint(active.pendingSongV2Conflicts) === requestedConflicts &&
         (!currentPending || currentPending.mutationVersion === requestedMutationVersion);
     };
     let acquiredLock = false;
@@ -6044,7 +7171,6 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
             currentSnapshot = await loadSongV2Snapshot(
               recovery.database,
               latestItem._id,
-              true,
             );
           } catch (error) {
             console.error("Could not verify the current song before applying the remote snapshot", error);
@@ -6062,21 +7188,13 @@ const itemOwnerTransitionMiddleware: Middleware = (api) => (next) => (action: an
             sameSongV2AuthoredContent(
               serializeSongToV2Documents(requestedRemoteItem),
               currentSnapshot,
-            ) &&
-            requestedConflicts === songV2ConflictFingerprint(currentSnapshot.conflicts);
+            );
           if (!remoteSnapshotIsCurrent) {
             // A successful save may have advanced this song after the UI
             // offered its choice. Refresh the offer and let the editor apply
             // the current snapshot after the usual clean-state checks.
-            if (currentSnapshot.conflicts?.length) {
-              api.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-                item: currentSnapshot.hydrated,
-                conflicts: currentSnapshot.conflicts,
-              }));
-            } else {
-              api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(currentSnapshot.hydrated));
-              api.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
-            }
+            api.dispatch(itemSlice.actions.bufferRemoteItemUpdate(currentSnapshot.hydrated));
+            api.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
             finishExplicitRemoteDecision();
             return action;
           }
@@ -6257,7 +7375,7 @@ const restoreSongV2RecoveryDraftInEditor = (pending: PendingItemAutosave) => {
   const loadKey = `${saveKey}:${pending.recoveryRecordId ?? pending.mutationVersion}`;
   if (queuedSongV2RecoveryReviewLoads.has(loadKey)) return;
   queuedSongV2RecoveryReviewLoads.add(loadKey);
-  void loadSongV2Snapshot(pending.database, pending.desired._id, true)
+  void loadSongV2Snapshot(pending.database, pending.desired._id)
     .then(snapshot => {
       const latestItem = store.getState().undoable.present.item;
       const currentRecovery = pendingSongV2WriteRecoveries.get(saveKey);
@@ -6267,15 +7385,8 @@ const restoreSongV2RecoveryDraftInEditor = (pending: PendingItemAutosave) => {
         !songRecoveryIsReadyForOwner(owner, pending.database) ||
         !sameItemMutationOwner(getItemMutationOwner(latestItem), owner)
       ) return;
-      if (snapshot.conflicts?.length) {
-        store.dispatch(itemSlice.actions.bufferSongV2RevisionConflict({
-          item: snapshot.hydrated,
-          conflicts: snapshot.conflicts,
-        }));
-      } else {
-        store.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
-        store.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
-      }
+      store.dispatch(itemSlice.actions.bufferRemoteItemUpdate(snapshot.hydrated));
+      store.dispatch(itemSlice.actions.setRemoteUpdateReason("song-content-conflict"));
     })
     .catch(error => console.error("Could not restore the interrupted song conflict", error))
     .finally(() => queuedSongV2RecoveryReviewLoads.delete(loadKey));
@@ -6449,7 +7560,6 @@ const loadPersistedSongV2RecoveriesForOwner = async (
         // Mutation versions are process-local. Zero makes any new edit in this
         // renderer newer while keeping this persisted predecessor first.
         mutationVersion: 0,
-        resolveReplicationConflicts: record.resolveReplicationConflicts,
         recoveryRecordId: record.id,
         recoveryState: record.status === "needs-review" ? "needs-review" : undefined,
       };
@@ -6534,6 +7644,10 @@ listenerMiddleware.startListening({
     refreshServicePlanningPreviewSongMatches(listenerApi);
   },
 });
+
+subscribeToFirebaseWriteSession(() => syncPreferencePublicationOwner(true));
+subscribeToContentActivity(() => syncPreferencePublicationOwner(false));
+syncPreferencePublicationOwner(false);
 
 export default store;
 

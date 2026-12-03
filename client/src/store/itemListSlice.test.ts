@@ -15,7 +15,6 @@ import itemListReducer, {
   markItemListPersisted,
   resolveOutlineConflict,
   failOutlineResolution,
-  restoreUndoRedoState,
 } from "./itemListSlice";
 import { activateOutlineContent } from "./outlineContent";
 import { createServiceItem } from "../test/fixtures";
@@ -94,7 +93,7 @@ describe("itemListSlice", () => {
       expect(store.getState().itemList.list).toEqual(draft);
     });
 
-    it("requires a fresh decision when the winner changes while a selected resolution is retained", () => {
+    it("drops a stale current-conflict decision but keeps the unsaved draft", () => {
       const store = createStore();
       const base = [createServiceItem({ _id: "a", listId: "row", name: "Base" })];
       const draft = [{ ...base[0], name: "My edit" }];
@@ -103,13 +102,12 @@ describe("itemListSlice", () => {
       store.dispatch(initiateItemList({ outlineId: "a", items: base }));
       store.dispatch(updateItemList(draft));
       store.dispatch(updateItemListFromRemote({ outlineId: "a", items: remote }));
-      store.dispatch(resolveOutlineConflict({ outlineId: "a", choice: "keep-local", reviewedItems: remote, draftItems: draft, reviewedRemoteItems: remote }));
-      expect(store.getState().itemList.pendingRevisionResolutions.a.items).toEqual(remote);
+      store.dispatch(updateItemListFromRemote({ outlineId: "a", items: [{ ...remote[0], name: "Unseen saved edit" }] }));
+      store.dispatch(resolveOutlineConflict({ outlineId: "a", choice: "keep-local", reviewedItems: draft, draftItems: draft, reviewedRemoteItems: remote }));
       store.dispatch(activateOutlineContent({ ownerKey: "owner-b", hasSelection: true }));
       store.dispatch(activateOutlineContent({ ownerKey: "owner-a", hasSelection: true }));
       store.dispatch(initiateItemList({ outlineId: "a", items: [{ ...remote[0], name: "Unseen saved edit" }] }));
       expect(store.getState().itemList.remoteConflicts.a.resolutionChoice).toBeUndefined();
-      expect(store.getState().itemList.pendingRevisionResolutions.a).toBeUndefined();
       expect(store.getState().itemList.list).toEqual(draft);
     });
 
@@ -134,7 +132,7 @@ describe("itemListSlice", () => {
       expect(store.getState().itemList.hasPendingUpdate).toBe(pending);
     });
 
-    it("rechecks a retained conflict against the winner when the outline is reloaded", () => {
+    it("clears a conflict when the reloaded winner matches the local draft", () => {
       const store = createStore();
       const base = createServiceItem({ name: "Base", _id: "a", listId: "row" });
       const local = { ...base, name: "Local" };
@@ -150,34 +148,6 @@ describe("itemListSlice", () => {
       expect(store.getState().itemList.remoteConflicts.outline).toBeUndefined();
       expect(store.getState().itemList.list).toEqual([local]);
       expect(store.getState().itemList.hasPendingUpdate).toBe(false);
-    });
-
-    it("keeps a selected revision resolution pending when history restores the baseline rows", () => {
-      const store = createStore();
-      const base = [createServiceItem({ _id: "a", listId: "row", name: "Base" })];
-      const draft = [{ ...base[0], name: "My edit" }];
-      const remote = [{ ...base[0], name: "Saved edit" }];
-      store.dispatch(activateOutlineContent({ ownerKey: "owner-a", hasSelection: true }));
-      store.dispatch(initiateItemList({ outlineId: "a", items: base }));
-      store.dispatch(updateItemList(draft));
-      store.dispatch(updateItemListFromRemote({ outlineId: "a", items: remote }));
-      store.dispatch(resolveOutlineConflict({
-        outlineId: "a",
-        choice: "keep-local",
-        reviewedItems: remote,
-        draftItems: draft,
-        reviewedRemoteItems: remote,
-      }));
-
-      const current = store.getState().itemList;
-      store.dispatch(restoreUndoRedoState({
-        current,
-        historical: { ...current, list: remote },
-      }));
-
-      expect(store.getState().itemList.list).toEqual(remote);
-      expect(store.getState().itemList.pendingRevisionResolutions.a).toBeDefined();
-      expect(store.getState().itemList.hasPendingUpdate).toBe(true);
     });
 
     it("initiateItemList sets list and isInitialized", () => {
@@ -231,6 +201,55 @@ describe("itemListSlice", () => {
       expect(state.syncBaseline.map((item) => item.name)).toEqual(["A", "B remote"]);
       expect(state.hasPendingUpdate).toBe(true);
       expect(state.insertPointIndex).toBe(1);
+    });
+
+    it("keeps remote deletions distinct from local additions across repeated conflict refreshes", () => {
+      const base = [
+        createServiceItem({ name: "Base A", _id: "a", listId: "a" }),
+        createServiceItem({ name: "Base B", _id: "b", listId: "b" }),
+      ];
+      const localEdit = { ...base[0], name: "Local A" };
+      const remoteEdit = { ...base[0], name: "Remote A" };
+      const localAddition = createServiceItem({ name: "Local addition", _id: "local", listId: "local" });
+      const remoteAddition = createServiceItem({ name: "Remote addition", _id: "remote", listId: "remote" });
+      const store = createStore();
+      store.dispatch(initiateItemList({ outlineId: "outline", items: base }));
+      store.dispatch(updateItemList([localEdit, base[1], localAddition]));
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [remoteEdit, base[1], remoteAddition] }));
+
+      const first = store.getState().itemList.remoteConflicts.outline;
+      expect(first.localItems.map((item) => item.listId)).toEqual(["a", "b", "remote", "local"]);
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [remoteEdit, base[1]] }));
+
+      const afterDelete = store.getState().itemList.remoteConflicts.outline;
+      expect(afterDelete.localItems.map((item) => item.listId)).toEqual(["a", "b", "local"]);
+      expect(afterDelete.localItems.find((item) => item.listId === "a")?.name).toBe("Local A");
+      expect(afterDelete.remoteItems.map((item) => item.listId)).toEqual(["a", "b"]);
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [remoteEdit, base[1]] }));
+      expect(store.getState().itemList.remoteConflicts.outline.localItems.map((item) => item.listId)).toEqual(["a", "b", "local"]);
+    });
+
+    it("keeps a delete-versus-edit conflict for a remote row edited locally", () => {
+      const base = [createServiceItem({ name: "Base A", _id: "a", listId: "a" })];
+      const localEdit = { ...base[0], name: "Local A" };
+      const remoteEdit = { ...base[0], name: "Remote A" };
+      const remoteAddition = createServiceItem({ name: "Remote addition", _id: "remote", listId: "remote" });
+      const store = createStore();
+      store.dispatch(initiateItemList({ outlineId: "outline", items: base }));
+      store.dispatch(updateItemList([localEdit]));
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [remoteEdit, remoteAddition] }));
+      const firstCandidate = store.getState().itemList.remoteConflicts.outline.localItems;
+      const localEditOfRemoteRow = firstCandidate.map((item) => item.listId === "remote"
+        ? { ...item, name: "Edited remote addition" }
+        : item);
+      store.dispatch(updateItemList(localEditOfRemoteRow));
+
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [remoteEdit] }));
+
+      expect(store.getState().itemList.remoteConflicts.outline.localItems).toEqual(expect.arrayContaining([
+        expect.objectContaining({ listId: "remote", name: "Edited remote addition" }),
+      ]));
+      expect(store.getState().itemList.hasPendingUpdate).toBe(true);
     });
 
     it("retains both drafts when the same row changes concurrently and resolves explicitly", () => {
@@ -293,48 +312,41 @@ describe("itemListSlice", () => {
       expect(store.getState().itemList.hasPendingUpdate).toBe(false);
     });
 
-    it.each(["draft", "revision"])("rejects a rendered row decision after the %s changes before dispatch", (changed) => {
+    it.each(["draft", "saved document"])("rejects a rendered row decision after the %s changes before dispatch", (changed) => {
       const store = createStore();
-      const original = [createServiceItem({ _id: "a", listId: "a", name: "Welcome A" })];
-      const saved = [{ ...original[0], name: "Welcome B" }];
-      const reviewed = { graph: { winningRevision: "2-a", conflictRevisions: ["2-b"], histories: {} },
-        versions: [{ revision: "2-a", items: original }, { revision: "2-b", items: saved }],
-        itemReview: { baselineItems: [{ ...original[0], name: "Welcome" }], localItems: original, remoteItems: saved },
-      };
-      store.dispatch(initiateItemList({ outlineId: "outline", items: original }));
-      store.dispatch(recordOutlineConflict({ outlineId: "outline", baselineItems: original, localItems: original, remoteItems: saved, revisionConflict: reviewed }));
+      const baseline = [createServiceItem({ _id: "a", listId: "a", name: "Welcome" })];
+      const original = [{ ...baseline[0], name: "Welcome A" }];
+      const saved = [{ ...baseline[0], name: "Welcome B" }];
+      store.dispatch(initiateItemList({ outlineId: "outline", items: baseline }));
+      store.dispatch(updateItemList(original));
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: saved }));
       if (changed === "draft") store.dispatch(updateItemList([...original, createServiceItem({ _id: "new", listId: "new", name: "New draft row" })]));
-      else store.dispatch(recordOutlineConflict({ outlineId: "outline", baselineItems: original, localItems: original, remoteItems: saved,
-        revisionConflict: { ...reviewed, graph: { ...reviewed.graph, winningRevision: "3-new" } } }));
+      else store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: [{ ...saved[0], name: "Welcome C" }] }));
       const before = store.getState().itemList;
       store.dispatch(resolveOutlineConflict({ outlineId: "outline", choice: "keep-local", draftItems: original,
-        reviewedRevisionConflict: reviewed, reviewedItems: saved,
-        revisionSelection: { kind: "rows", review: reviewed.itemReview, choices: { '["a","name"]': "remote" } },
+        reviewedItems: saved, reviewedRemoteItems: saved,
       }));
-      expect(store.getState().itemList.pendingRevisionResolutions).toEqual({});
       expect(store.getState().itemList.list).toEqual(before.list);
       expect(store.getState().itemList.remoteConflicts.outline.resolutionChoice).toBeUndefined();
     });
 
     it("keeps the editable draft until a reviewed selection is acknowledged, including a failed save", () => {
       const store = createStore();
-      const draft = [createServiceItem({ _id: "a", listId: "a", name: "Unsaved private draft" })];
-      const remote = [{ ...draft[0], name: "Saved version" }];
-      const revision = { graph: { winningRevision: "2-a", conflictRevisions: ["2-b"], histories: {} },
-        versions: [{ revision: "2-a", items: remote }, { revision: "2-b", items: draft }],
-      };
-      store.dispatch(initiateItemList({ outlineId: "outline", items: draft }));
-      store.dispatch(recordOutlineConflict({ outlineId: "outline", baselineItems: draft, localItems: draft, remoteItems: remote, revisionConflict: revision }));
+      const baseline = [createServiceItem({ _id: "a", listId: "a", name: "Base" })];
+      const draft = [{ ...baseline[0], name: "Unsaved private draft" }];
+      const remote = [{ ...baseline[0], name: "Saved version" }];
+      store.dispatch(initiateItemList({ outlineId: "outline", items: baseline }));
+      store.dispatch(updateItemList(draft));
+      store.dispatch(updateItemListFromRemote({ outlineId: "outline", items: remote }));
       store.dispatch(resolveOutlineConflict({ outlineId: "outline", choice: "keep-local", draftItems: draft,
-        reviewedRevisionConflict: revision, reviewedItems: remote, revisionSelection: { kind: "whole", revision: "2-a" },
+        reviewedItems: draft, reviewedRemoteItems: remote,
       }));
+      expect(store.getState().itemList.hasPendingUpdate).toBe(true);
       expect(store.getState().itemList.list).toEqual(draft);
-      expect(store.getState().itemList.pendingRevisionResolutions.outline.items).toEqual(remote);
       store.dispatch(failOutlineResolution("outline"));
       expect(store.getState().itemList.list).toEqual(draft);
       expect(store.getState().itemList.remoteConflicts.outline.localItems).toEqual(draft);
       expect(store.getState().itemList.remoteConflicts.outline.saveError).toBe(true);
-      expect(store.getState().itemList.pendingRevisionResolutions).toEqual({});
     });
 
     it("keeps edits made after the conflict banner appeared", () => {
@@ -428,7 +440,6 @@ describe("itemListSlice", () => {
           syncBaseline: formattedBaseline,
           loadedOutlineId: "outline",
           remoteConflicts: {},
-          pendingRevisionResolutions: {},
           pendingMoveIntents: [],
         },
       });
@@ -553,7 +564,6 @@ describe("itemListSlice", () => {
           },
           pendingByOutline: { "owner-a": retainedDraft },
           syncBaselineByOutline: { "owner-a": submitted },
-          pendingRevisionResolutions: { "outline-a": { items: submitted } },
           pendingMoveIntents: [],
           pendingMoveIntentsByOutline: {},
         },
@@ -568,7 +578,6 @@ describe("itemListSlice", () => {
 
       expect(store.getState().itemList.list).toEqual(otherOutline);
       expect(store.getState().itemList.remoteConflicts["outline-a"]).toBeUndefined();
-      expect(store.getState().itemList.pendingRevisionResolutions["outline-a"]).toBeUndefined();
       expect(store.getState().itemList.pendingByOutline?.["owner-a"]).toEqual(retainedDraft);
       expect(store.getState().itemList.syncBaselineByOutline?.["owner-a"]).toEqual(submitted);
     });

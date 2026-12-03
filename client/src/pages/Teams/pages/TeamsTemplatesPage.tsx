@@ -3,7 +3,7 @@ import { MoreVertical, Plus } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import DeleteModal from "../../../components/Modal/DeleteModal";
 import Menu from "../../../components/Menu/Menu";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { useToast } from "../../../context/toastContext";
 import {
@@ -231,7 +231,7 @@ const TeamsTemplatesPage = () => {
           )}
         >
           {templates.length > 0 ? (
-            <Input
+            <SearchInput
               label="Search templates"
               hideLabel
               placeholder="Search templates"

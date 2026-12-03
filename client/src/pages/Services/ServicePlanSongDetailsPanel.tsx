@@ -127,21 +127,16 @@ const ServicePlanSongDetailsPanel = ({ song, canEdit = false, onEditingChange }:
     songMetadata?: SongMetadata;
   }) => {
     if (!db) throw new Error("The song library is not available. Try again.");
-    const latestSong = await loadSong(db, baselineSong._id);
-    // Keep the v2 baseline from when editing began so the writer can detect
-    // conflicts at the arrangement/slide level. Legacy songs need the newest
-    // root revision for Pouch while retaining the user's draft content.
-    const saveBaseline = latestSong.docType === "song-v2-root"
-      ? baselineSong
-      : latestSong;
     const next: DBItem = {
-      ...(latestSong.docType === "song-v2-root" ? baselineSong : latestSong),
+      ...baselineSong,
       arrangements,
       selectedArrangement,
     };
     if (songMetadata === undefined) next.songMetadata = undefined;
     else next.songMetadata = songMetadata;
-    const saved = await saveSong(db, next, saveBaseline);
+    // Keep the exact editor baseline for both storage versions so persistence
+    // can distinguish authored intent from changes saved during editing.
+    const saved = await saveSong(db, next, baselineSong);
     if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
       persistenceScopeRef.current.churchId !== churchId) return;
     dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));

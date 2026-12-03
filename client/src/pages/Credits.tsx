@@ -28,9 +28,7 @@ const Credits = () => {
     );
     onValue(liveCreditsRtdbRef, (snapshot) => {
       const data = snapshot.val();
-      if (data) {
-        dispatch(initiateLiveCredits(data));
-      }
+      dispatch(initiateLiveCredits(Array.isArray(data) ? data : []));
     });
 
     const getTransitionSceneRef = ref(

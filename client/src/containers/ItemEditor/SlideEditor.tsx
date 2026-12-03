@@ -181,7 +181,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     restoreFocusToBox,
     hasRemoteUpdate,
     remoteUpdateReason,
-    pendingSongV2Conflicts,
     itemPersistenceError,
     hasPendingUpdate,
     songMetadata,
@@ -340,13 +339,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     const hasActionableSongV2Update = remoteUpdateReason === "song-content-conflict" ||
       remoteUpdateReason === "song-version-transition" ||
       remoteUpdateReason === "song-recovery-discard-failed";
-    if (pendingSongV2Conflicts?.length) {
-      if (remoteUpdateToastIdRef.current && removeToast) {
-        removeToast(remoteUpdateToastIdRef.current);
-        remoteUpdateToastIdRef.current = null;
-      }
-      return;
-    }
     if (hasRemoteUpdate && !isLyricsEditorOpen && !hasPendingUpdate &&
       remoteUpdateReason !== "song-recovery-discard-failed") {
       dispatch(applyPendingRemoteItem(true));
@@ -409,7 +401,6 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     item.docType,
     type,
     remoteUpdateReason,
-    pendingSongV2Conflicts,
     hasPendingUpdate,
     itemTypeLabel,
     isLyricsEditorOpen,
@@ -1639,12 +1630,17 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
     if (isPresentMode) {
       if (selectedSlideMediaSource) {
         return (
-          <LocalVideoInputDetails
-            className="w-full"
-            source={selectedSlideMediaSource}
-            canEdit={canRelinkVideoInputInPresentMode}
-            onEdit={openVideoInputRelink}
-          />
+          <>
+            <LocalVideoInputDetails
+              className="w-full"
+              source={selectedSlideMediaSource}
+              canEdit={canRelinkVideoInputInPresentMode}
+              onEdit={openVideoInputRelink}
+            />
+            {type === "bible" && item.bibleInfo ? (
+              <BibleItemActions item={item} />
+            ) : null}
+          </>
         );
       }
       if (type === "timer") {
@@ -1656,6 +1652,9 @@ const SlideEditor = ({ access, presentationMode = "edit" }: { access?: AccessTyp
             className="w-full"
           />
         );
+      }
+      if (type === "bible" && item.bibleInfo) {
+        return <BibleItemActions item={item} />;
       }
       return null;
     }

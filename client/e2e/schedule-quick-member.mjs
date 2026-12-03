@@ -60,6 +60,30 @@ try {
     page.on("pageerror", (error) => { errors.push(error.message); console.error(error.message); });
     await page.goto("http://127.0.0.1:3116/schedule-quick-member");
     await page.getByRole("button", { name: "Choose assignee" }).click();
+    const memberSearch = page.getByRole("combobox", { name: "Sunday Vocal" });
+    await memberSearch.fill("Member 18");
+    await page.getByRole("option", { name: /Member 18/ }).waitFor();
+    const clearSearch = page.getByRole("button", { name: "Clear search" });
+    const [searchBounds, clearBounds, searchPaddingRight] = await Promise.all([
+      memberSearch.boundingBox(),
+      clearSearch.boundingBox(),
+      memberSearch.evaluate((element) => Number.parseFloat(getComputedStyle(element).paddingRight)),
+    ]);
+    assert.ok(searchBounds && clearBounds, "search and clear controls have browser bounds");
+    assert(
+      clearBounds.x >= searchBounds.x && clearBounds.x + clearBounds.width <= searchBounds.x + searchBounds.width,
+      "the clear button stays inside the search field",
+    );
+    assert(searchPaddingRight >= clearBounds.width, "the search text reserves room for the clear button");
+    await clearSearch.click();
+    await expect(memberSearch).toHaveValue("");
+    await page.getByRole("option", { name: "Member 1", exact: true }).waitFor();
+    assert.equal(
+      await memberSearch.evaluate((node) => node === node.ownerDocument.activeElement),
+      true,
+      "clearing returns focus to the search field",
+    );
+    assert.equal(await clearSearch.count(), 0, "clearing hides the clear button");
     const options = page.getByTestId("schedule-assignment-options");
     await options.waitFor();
     const initialMetrics = await options.evaluate((element) => ({

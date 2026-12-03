@@ -3,22 +3,23 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import Drawer from "../../components/Drawer";
 import Button from "../../components/Button/Button";
 import DeleteModal from "../../components/Modal/DeleteModal";
-import Input from "../../components/Input/Input";
+import SearchInput from "../../components/Input/SearchInput";
 import TextArea from "../../components/TextArea/TextArea";
-import { Pencil, Save, Search, Trash2, X } from "lucide-react";
+import { Pencil, Save, Trash2, X } from "lucide-react";
 import { useDispatch, useSelector } from "../../hooks";
 import { RootState } from "../../store/store";
 import {
   deleteCreditsHistoryEntry,
-  updateCreditsHistoryEntry,
 } from "../../store/creditsSlice";
-import { ControllerInfoContext } from "../../context/controllerInfo";
+import { ControllerInfoContext, globalDb } from "../../context/controllerInfo";
 import { putCreditHistoryDoc, removeCreditHistoryDoc } from "../../utils/dbUtils";
+import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
 import { cn } from "../../utils/cnHelper";
 import { INLINE_EDIT_CONFIRM_ICON_COLOR } from "../../utils/inlineEdit";
 
@@ -39,10 +40,16 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
   const [editingDrafts, setEditingDrafts] = useState<Record<string, string>>({});
   const [editingHeading, setEditingHeading] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const editOwner = useRef<{ db: PouchDB.Database; session: symbol | null; lines: string[] } | null>(null);
+  const [saveError, setSaveError] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const entries = useMemo(
     () =>
-      Object.entries(creditsHistory)
+      Object.entries(editingHeading && !Object.hasOwn(creditsHistory, editingHeading)
+        ? { ...creditsHistory, [editingHeading]: [] }
+        : creditsHistory)
         .sort(([a], [b]) => a.localeCompare(b))
         .filter(([heading, lines]) => {
           const q = searchQuery.trim().toLowerCase();
@@ -50,7 +57,7 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
           if (heading.toLowerCase().includes(q)) return true;
           return lines.some((l) => l.toLowerCase().includes(q));
         }),
-    [creditsHistory, searchQuery]
+    [creditsHistory, editingHeading, searchQuery]
   );
 
   const handleDeleteConfirm = async () => {
@@ -62,34 +69,36 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
     setHeadingToDelete(null);
   };
 
-  const handleSaveItem = useCallback(
-    (heading: string) => {
-      const draft = editingDrafts[heading];
-      const currentLines = creditsHistory[heading] ?? [];
-      const newLines =
-        draft !== undefined
-          ? draft
-            .split(/\n/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-          : currentLines;
-      if (JSON.stringify(newLines) !== JSON.stringify(currentLines)) {
-        dispatch(updateCreditsHistoryEntry({ heading, lines: newLines }));
-        if (db) {
-          putCreditHistoryDoc(db, heading, newLines).catch(console.error);
-        }
-      }
-      setEditingDrafts((prev) => {
-        const next = { ...prev };
-        delete next[heading];
-        return next;
+  const handleSaveItem = useCallback(async (heading: string) => {
+    const owner = editOwner.current;
+    if (!owner || savingRef.current) return;
+    const draft = editingDrafts[heading];
+    const next = draft === undefined ? owner.lines : draft.split(/\n/).map(line => line.trim()).filter(Boolean);
+    const canCommit = () => owner.db === globalDb &&
+      getContentDatabaseSessionToken(owner.db.name) === owner.session;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(false);
+    try {
+      await putCreditHistoryDoc(owner.db, heading, next, owner.lines, canCommit);
+      if (!canCommit()) return;
+      setEditingDrafts(previous => {
+        const updated = { ...previous };
+        delete updated[heading];
+        return updated;
       });
       setEditingHeading(null);
-    },
-    [dispatch, db, editingDrafts, creditsHistory]
-  );
+    } catch {
+      if (canCommit()) setSaveError(true);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [editingDrafts]);
 
   const handleCancelEditItem = useCallback((headingKey: string) => {
+    editOwner.current = null;
+    setSaveError(false);
     setEditingDrafts((prev) => {
       const next = { ...prev };
       delete next[headingKey];
@@ -110,16 +119,14 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
       >
         <p className="text-sm text-gray-400 pb-2">Suggestions are based on your saved credits history (shared across outlines).</p>
         <div className="flex flex-col gap-2 p-2 shrink-0 border-b border-gray-700">
-          <Input
+          <SearchInput
             label="Search"
             className="flex-1 min-w-[120px]"
             value={searchQuery}
             onChange={(val) => setSearchQuery((val as string) ?? "")}
             placeholder="Search by heading or content..."
             hideLabel
-            svgAction={searchQuery ? () => setSearchQuery("") : undefined}
-            svg={searchQuery ? X : Search}
-            svgActionAriaLabel={searchQuery ? "Clear search" : undefined}
+            showSearchIconWhenEmpty
           />
         </div>
         {entries.length === 0 ? (
@@ -166,6 +173,7 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
                       label="History lines"
                       hideLabel
                       value={draftText}
+                      disabled={saving}
                       onChange={(eOrVal) => {
                         const s =
                           typeof eOrVal === "string"
@@ -188,7 +196,7 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
                         }
                         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
                           e.preventDefault();
-                          handleSaveItem(heading);
+                          void handleSaveItem(heading);
                         }
                       }}
                     />
@@ -199,6 +207,7 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
                       ))}
                     </div>
                   )}
+                  {isEditing && saveError && <p role="status">Could not save history. Your edit is still here.</p>}
                   <div className="flex items-center justify-between gap-1">
                     {isEditing ? (
                       <>
@@ -208,9 +217,10 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
                           svg={Save}
                           padding="px-2 py-1"
                           color={INLINE_EDIT_CONFIRM_ICON_COLOR}
-                          onClick={() => handleSaveItem(heading)}
+                          disabled={saving}
+                          onClick={() => { void handleSaveItem(heading); }}
                         >
-                          Save
+                          {saving ? "Saving..." : "Save"}
                         </Button>
                         <Button
                           variant="tertiary"
@@ -232,6 +242,9 @@ const CreditHistoryDrawer = ({ isOpen, onClose, size = "lg", position = "right" 
                           padding="px-2 py-1"
                           color="#eab308"
                           onClick={() => {
+                            if (!db) return;
+                            editOwner.current = { db, session: getContentDatabaseSessionToken(db.name), lines };
+                            setEditingDrafts(previous => ({ ...previous, [heading]: lines.join("\n") }));
                             setEditingHeading(heading);
                           }}
                         >

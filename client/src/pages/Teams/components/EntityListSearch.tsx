@@ -1,6 +1,4 @@
-import { X } from "lucide-react";
-import Button from "../../../components/Button/Button";
-import Input from "../../../components/Input/Input";
+import SearchInput from "../../../components/Input/SearchInput";
 
 type EntityListSearchProps = {
   label: string;
@@ -17,28 +15,16 @@ const EntityListSearch = ({
   value,
   onChange,
   className,
-  clearable = false,
+  clearable = true,
 }: EntityListSearchProps) => (
-  <Input
+  <SearchInput
     className={className}
     label={label}
     hideLabel
     placeholder={placeholder ?? `Search ${label.toLowerCase()}…`}
     value={value}
     onChange={(next) => onChange(String(next))}
-    endAdornment={
-      clearable && value ? (
-        <Button
-          type="button"
-          variant="tertiary"
-          svg={X}
-          iconSize="sm"
-          padding="p-1"
-          aria-label="Clear search"
-          onClick={() => onChange("")}
-        />
-      ) : null
-    }
+    clearable={clearable}
   />
 );
 

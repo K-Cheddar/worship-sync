@@ -1,5 +1,11 @@
 # Concurrent editing simplification
 
+> The Song V2 merge, saved-version review, and automatic branch-retirement
+> behavior described in the November 12 sections below is historical and was
+> superseded by Phase 6. Current Song V2 policy and verification are in
+> [`phase-6-implementation-report.md`](phase-6-implementation-report.md).
+> The service-outline policy later in this document is unaffected.
+
 ## Goal and confirmed behavior
 
 Let two Controllers make compatible edits to one Song V2 arrangement or one service outline, save and replicate in either order, converge without a review prompt, and continue editing. Retain both intentions and request a focused choice only when authored content cannot be safely combined. This behavior and the focused conflict UI are authorized by the November 12, 2026 request.

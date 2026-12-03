@@ -1,4 +1,5 @@
 import { createSlice, PayloadAction } from "@reduxjs/toolkit";
+import isEqual from "lodash/isEqual";
 import {
   BibleFontMode,
   PreferencesType,
@@ -54,6 +55,7 @@ type PreferencesState = {
   isLoading: boolean;
   selectedPreference: SelectedPreferenceType;
   preferences: PreferencesType;
+  isMusic: boolean;
   monitorSettings: MonitorSettingsType;
   slidesPerRow: number;
   slidesPerRowMobile: number;
@@ -128,6 +130,7 @@ const initialState: PreferencesState = {
     defaultFreeFormFontMode: "separate",
     overlayTargetOutputIds: [],
   },
+  isMusic: false,
   monitorSettings: {
     showClock: true,
     showTimer: true,
@@ -351,7 +354,7 @@ export const preferencesSlice = createSlice({
       for (const [key, pending] of Object.entries(state.pendingMediaRouteFolderKeys)) {
         if (pending) incoming[key as MediaRouteKey] = state.mediaRouteFolders[key as MediaRouteKey];
       }
-      state.mediaRouteFolders = incoming;
+      if (!isEqual(state.mediaRouteFolders, incoming)) state.mediaRouteFolders = incoming;
     },
 
     markMediaRouteFolderPersisted: (
@@ -380,81 +383,82 @@ export const preferencesSlice = createSlice({
       }>,
     ) => {
       const { preferences, isMusic } = action.payload;
+      state.isMusic = isMusic;
 
       state.preferences = {
         defaultSongBackground: {
           background:
-            preferences.defaultSongBackground?.background ||
+            preferences.defaultSongBackground?.background ??
             initialState.preferences.defaultSongBackground.background,
           mediaInfo:
-            preferences.defaultSongBackground?.mediaInfo ||
+            preferences.defaultSongBackground?.mediaInfo ??
             initialState.preferences.defaultSongBackground.mediaInfo,
         },
         defaultTimerBackground: {
           background:
-            preferences.defaultTimerBackground?.background ||
+            preferences.defaultTimerBackground?.background ??
             initialState.preferences.defaultTimerBackground.background,
           mediaInfo:
-            preferences.defaultTimerBackground?.mediaInfo ||
+            preferences.defaultTimerBackground?.mediaInfo ??
             initialState.preferences.defaultTimerBackground.mediaInfo,
         },
         defaultBibleBackground: {
           background:
-            preferences.defaultBibleBackground?.background ||
+            preferences.defaultBibleBackground?.background ??
             initialState.preferences.defaultBibleBackground.background,
           mediaInfo:
-            preferences.defaultBibleBackground?.mediaInfo ||
+            preferences.defaultBibleBackground?.mediaInfo ??
             initialState.preferences.defaultBibleBackground.mediaInfo,
         },
         defaultFreeFormBackground: {
           background:
-            preferences.defaultFreeFormBackground?.background ||
+            preferences.defaultFreeFormBackground?.background ??
             initialState.preferences.defaultFreeFormBackground.background,
           mediaInfo:
-            preferences.defaultFreeFormBackground?.mediaInfo ||
+            preferences.defaultFreeFormBackground?.mediaInfo ??
             initialState.preferences.defaultFreeFormBackground.mediaInfo,
         },
         defaultSongBackgroundBrightness:
-          preferences.defaultSongBackgroundBrightness ||
+          preferences.defaultSongBackgroundBrightness ??
           initialState.preferences.defaultSongBackgroundBrightness,
         defaultTimerBackgroundBrightness:
-          preferences.defaultTimerBackgroundBrightness ||
+          preferences.defaultTimerBackgroundBrightness ??
           initialState.preferences.defaultTimerBackgroundBrightness,
         defaultBibleBackgroundBrightness:
-          preferences.defaultBibleBackgroundBrightness ||
+          preferences.defaultBibleBackgroundBrightness ??
           initialState.preferences.defaultBibleBackgroundBrightness,
         defaultFreeFormBackgroundBrightness:
-          preferences.defaultFreeFormBackgroundBrightness ||
+          preferences.defaultFreeFormBackgroundBrightness ??
           initialState.preferences.defaultFreeFormBackgroundBrightness,
         defaultSlidesPerRow:
-          preferences.defaultSlidesPerRow ||
+          preferences.defaultSlidesPerRow ??
           initialState.preferences.defaultSlidesPerRow,
         defaultSlidesPerRowMobile:
-          preferences.defaultSlidesPerRowMobile ||
+          preferences.defaultSlidesPerRowMobile ??
           initialState.preferences.defaultSlidesPerRowMobile,
         defaultSlidesPerRowMusic:
-          preferences.defaultSlidesPerRowMusic ||
+          preferences.defaultSlidesPerRowMusic ??
           initialState.preferences.defaultSlidesPerRowMusic,
         defaultSlidesPerRowMusicMobile:
-          preferences.defaultSlidesPerRowMusicMobile ||
+          preferences.defaultSlidesPerRowMusicMobile ??
           initialState.preferences.defaultSlidesPerRowMusicMobile,
         defaultFormattedLyricsPerRow:
-          preferences.defaultFormattedLyricsPerRow ||
+          preferences.defaultFormattedLyricsPerRow ??
           initialState.preferences.defaultFormattedLyricsPerRow,
         defaultMediaItemsPerRow:
-          preferences.defaultMediaItemsPerRow ||
+          preferences.defaultMediaItemsPerRow ??
           initialState.preferences.defaultMediaItemsPerRow,
         defaultShouldShowItemEditor:
-          preferences.defaultShouldShowItemEditor ||
+          preferences.defaultShouldShowItemEditor ??
           initialState.preferences.defaultShouldShowItemEditor,
         defaultIsMediaExpanded:
-          preferences.defaultIsMediaExpanded ||
+          preferences.defaultIsMediaExpanded ??
           initialState.preferences.defaultIsMediaExpanded,
         defaultBibleFontMode:
-          preferences.defaultBibleFontMode ||
+          preferences.defaultBibleFontMode ??
           initialState.preferences.defaultBibleFontMode,
         defaultFreeFormFontMode:
-          preferences.defaultFreeFormFontMode ||
+          preferences.defaultFreeFormFontMode ??
           initialState.preferences.defaultFreeFormFontMode,
         overlayTargetOutputIds: preferences.overlayTargetOutputIds ?? [],
       };
@@ -481,14 +485,29 @@ export const preferencesSlice = createSlice({
     ) => {
       const d = action.payload;
       if (d._id === PREFERENCES_POUCH_ID && "preferences" in d) {
-        state.preferences = {
+        const next = {
           ...state.preferences,
           ...d.preferences,
         };
+        if (!isEqual(state.preferences, next)) state.preferences = next;
+        state.slidesPerRow = (state.isMusic
+          ? next.defaultSlidesPerRowMusic
+          : next.defaultSlidesPerRow) ?? initialState.slidesPerRow;
+        state.slidesPerRowMobile = (state.isMusic
+          ? next.defaultSlidesPerRowMusicMobile
+          : next.defaultSlidesPerRowMobile) ?? initialState.slidesPerRowMobile;
+        state.formattedLyricsPerRow = next.defaultFormattedLyricsPerRow ?? initialState.formattedLyricsPerRow;
+        state.mediaItemsPerRow = next.defaultMediaItemsPerRow ?? initialState.mediaItemsPerRow;
+        state.shouldShowItemEditor = next.defaultShouldShowItemEditor ?? initialState.shouldShowItemEditor;
+        state.isMediaExpanded = next.defaultIsMediaExpanded ?? initialState.isMediaExpanded;
+        state.bibleFontMode = next.defaultBibleFontMode ?? initialState.bibleFontMode;
       } else if (d._id === QUICK_LINKS_POUCH_ID && "quickLinks" in d) {
-        state.quickLinks = d.quickLinks;
+        if (!isEqual(state.quickLinks, d.quickLinks)) state.quickLinks = d.quickLinks;
+        if (state.selectedQuickLink) {
+          state.selectedQuickLink = d.quickLinks.find((link) => link.id === state.selectedQuickLink?.id) ?? null;
+        }
       } else if (d._id === MONITOR_SETTINGS_POUCH_ID && "monitorSettings" in d) {
-        state.monitorSettings = {
+        const next = {
           showClock:
             d.monitorSettings.showClock ??
             initialState.monitorSettings.showClock,
@@ -507,10 +526,12 @@ export const preferencesSlice = createSlice({
           timerId:
             d.monitorSettings.timerId ?? initialState.monitorSettings.timerId,
         };
+        if (!isEqual(state.monitorSettings, next)) state.monitorSettings = next;
       } else if (isControllerMediaRouteFoldersDocId(d._id) && "controllerProfileId" in d) {
         if (d._id !== getControllerMediaRouteFoldersDocId(d.controllerProfileId)) return;
         if (state.mediaRouteFoldersControllerProfileId !== d.controllerProfileId) return;
-        state.mediaRouteFolders = migrateLegacyMediaRouteFolders(d.mediaRouteFolders);
+        const next = migrateLegacyMediaRouteFolders(d.mediaRouteFolders);
+        if (!isEqual(state.mediaRouteFolders, next)) state.mediaRouteFolders = next;
       }
     },
     replaceMediaReferencesInPreferences: (
@@ -669,6 +690,22 @@ export const preferencesSlice = createSlice({
         timerId: action.payload.timerId ?? initialState.monitorSettings.timerId,
       };
     },
+    updateMonitorSettingsFromRemote: (
+      state,
+      action: PayloadAction<Partial<MonitorSettingsType>>,
+    ) => {
+      const next = {
+        showClock: action.payload.showClock ?? state.monitorSettings.showClock,
+        showTimer: action.payload.showTimer ?? state.monitorSettings.showTimer,
+        showNextSlide: action.payload.showNextSlide ?? state.monitorSettings.showNextSlide,
+        clockFontSize: action.payload.clockFontSize ?? state.monitorSettings.clockFontSize,
+        timerFontSize: action.payload.timerFontSize ?? state.monitorSettings.timerFontSize,
+        timerId: action.payload.timerId !== undefined
+          ? action.payload.timerId
+          : state.monitorSettings.timerId,
+      };
+      if (!isEqual(state.monitorSettings, next)) state.monitorSettings = next;
+    },
 
     setMonitorShowClock: (state, action: PayloadAction<boolean>) => {
       state.monitorSettings.showClock = action.payload;
@@ -752,6 +789,7 @@ export const {
   setBibleFontMode,
   setScrollbarWidth,
   initiateMonitorSettings,
+  updateMonitorSettingsFromRemote,
   setMonitorShowClock,
   setMonitorShowTimer,
   setMonitorClockFontSize,

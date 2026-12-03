@@ -23,7 +23,7 @@ describe("useOverlayDraft", () => {
   });
 
   afterEach(() => {
-    jest.runOnlyPendingTimers();
+    act(() => jest.runOnlyPendingTimers());
     jest.useRealTimers();
   });
 
@@ -74,7 +74,7 @@ describe("useOverlayDraft", () => {
       result.current.patchDraft({ name: "New local name" });
     });
 
-    expect(onDraftPendingChange).toHaveBeenLastCalledWith("overlay-1", true, expect.any(String));
+    expect(onDraftPendingChange).toHaveBeenLastCalledWith("overlay-1", true, expect.any(String), ["name"]);
     expect(onCommit).not.toHaveBeenCalled();
 
     act(() => {
@@ -82,9 +82,8 @@ describe("useOverlayDraft", () => {
     });
 
     expect(onDraftPendingChange).toHaveBeenLastCalledWith("overlay-1", false, expect.any(String));
-    expect(onCommit).toHaveBeenCalledWith(
-      expect.objectContaining({ id: "overlay-1", name: "New local name" }),
-    );
+    expect(onCommit.mock.calls[0][0]).toMatchObject({ id: "overlay-1", name: "New local name" });
+    expect(onCommit.mock.calls[0][1]).toEqual({ name: "New local name" });
   });
 
   it.each(["overlay-1", "overlay-2"])("keeps the outgoing callback when a new owner selects %s", (id) => {
@@ -98,12 +97,14 @@ describe("useOverlayDraft", () => {
     );
     act(() => result.current.patchDraft({ name: "A pending" }));
     rerender({ overlay: { ...baseOverlay, id, name: "B original" }, save: saveB, owner: ownerB });
-    expect(saveA).toHaveBeenCalledWith(expect.objectContaining({ id: "overlay-1", name: "A pending" }));
+    expect(saveA.mock.calls[0][0]).toMatchObject({ id: "overlay-1", name: "A pending" });
+    expect(saveA.mock.calls[0][1]).toEqual({ name: "A pending" });
     expect(saveB).not.toHaveBeenCalled();
     expect(result.current.draft.name).toBe("B original");
     act(() => result.current.patchDraft({ name: "B pending" }));
     unmount();
-    expect(saveB).toHaveBeenCalledWith(expect.objectContaining({ id, name: "B pending" }));
+    expect(saveB.mock.calls[0][0]).toMatchObject({ id, name: "B pending" });
+    expect(saveB.mock.calls[0][1]).toEqual({ name: "B pending" });
     expect(saveA).toHaveBeenCalledTimes(1);
   });
 
@@ -128,7 +129,7 @@ describe("useOverlayDraft", () => {
     expect(newDraftId).toBeTruthy();
     expect(newDraftId).not.toBe(oldDraftId);
     expect(pendingA).toHaveBeenLastCalledWith("overlay-1", false, oldDraftId);
-    expect(pendingB).toHaveBeenLastCalledWith("overlay-1", true, newDraftId);
+    expect(pendingB).toHaveBeenLastCalledWith("overlay-1", true, newDraftId, ["name"]);
   });
 
   it("flushes a selection change with the outgoing callback and debounces the next draft", () => {
@@ -140,10 +141,12 @@ describe("useOverlayDraft", () => {
     );
     act(() => result.current.patchDraft({ name: "First pending" }));
     rerender({ overlay: { ...baseOverlay, id: "second" }, save: saveB });
-    expect(saveA).toHaveBeenCalledWith(expect.objectContaining({ id: "overlay-1", name: "First pending" }));
+    expect(saveA.mock.calls[0][0]).toMatchObject({ id: "overlay-1", name: "First pending" });
+    expect(saveA.mock.calls[0][1]).toEqual({ name: "First pending" });
     expect(saveB).not.toHaveBeenCalled();
     act(() => result.current.patchDraft({ name: "Second pending" }));
     act(() => jest.advanceTimersByTime(300));
-    expect(saveB).toHaveBeenCalledWith(expect.objectContaining({ id: "second", name: "Second pending" }));
+    expect(saveB.mock.calls[0][0]).toMatchObject({ id: "second", name: "Second pending" });
+    expect(saveB.mock.calls[0][1]).toEqual({ name: "Second pending" });
   });
 });

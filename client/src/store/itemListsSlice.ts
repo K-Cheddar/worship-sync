@@ -1,4 +1,5 @@
 import { createSlice, PayloadAction } from "@reduxjs/toolkit";
+import isEqual from "lodash/isEqual";
 import { ItemList } from "../types";
 import {
   DEFAULT_OUTLINE_SCOPE,
@@ -229,6 +230,8 @@ export const itemListsSlice = createSlice({
         };
         return;
       }
+      if (isEqual(state.registryBaseline, remoteSnapshot) &&
+        isEqual(snapshotRegistry(state), merged)) return;
       state.registryBaseline = {
         currentLists: remoteSnapshot.currentLists.map((item) => ({ ...item })),
         activeList: remoteSnapshot.activeList

@@ -38,6 +38,7 @@ function makeState(overlay: {
           hasPendingUpdate: overlay.hasPendingUpdate,
           pendingDraftOverlayId: overlay.pendingDraftOverlayId ?? null,
           pendingDraftId: null,
+          pendingDraftFields: [],
           baseOverlay: overlay.baseOverlay,
           pendingRemoteOverlay: overlay.pendingRemoteOverlay,
           hasRemoteUpdate: overlay.hasRemoteUpdate,
