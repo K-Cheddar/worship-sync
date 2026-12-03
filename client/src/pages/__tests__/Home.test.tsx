@@ -16,6 +16,7 @@ import {
 } from "../../test/mocks";
 import { usePwaInstallPrompt } from "../../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../../utils/platform";
+import { isCapacitorNative } from "../../utils/environment";
 import {
   controllerProfilesSlice,
   reorderControllerProfiles,
@@ -28,6 +29,7 @@ import {
 } from "../../utils/controllerProfiles";
 import { getDefaultDisplayOutputs } from "../../utils/displayOutputs";
 import { getHomeNavigationCacheKey, readHomeNavigationMetadata, writeHomeNavigationMetadata } from "../home/homeNavigationCache";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 jest.mock("../pageAppearances", () => {
   const actual = jest.requireActual<typeof import("../pageAppearances")>("../pageAppearances");
@@ -50,6 +52,7 @@ jest.mock("../../containers/Toolbar/ToolbarElements/UserSection", () => () => (
 jest.mock("../../utils/environment", () => ({
   ...jest.requireActual("../../utils/environment"),
   isElectron: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() => false),
   getApiBasePath: jest.fn(() => "/"),
 }));
 
@@ -75,6 +78,11 @@ jest.mock("../../hooks/usePwaInstallPrompt", () => ({
 
 const mockUsePwaInstallPrompt = jest.mocked(usePwaInstallPrompt);
 const mockGetAppOs = jest.mocked(getAppOs);
+const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 const originalUserAgent = window.navigator.userAgent;
 
 type HomeStoreOptions = {
@@ -164,6 +172,87 @@ describe("Home", () => {
       isStandalone: false,
     });
     mockGetAppOs.mockReturnValue("windows");
+    mockIsCapacitorNative.mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(false),
+    );
+  });
+
+  it("removes controller and display navigation on native while keeping supported preparation tools", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+    writeHomeNavigationMetadata({
+      churchId: "church-1",
+      controllers: [
+        { id: "presentation", name: "Cached Presentation", icon: "presentation", iconColor: "orange", order: 0 },
+        { id: "ctrl_lobby", name: "Cached Lobby", icon: "monitor", iconColor: "cyan", order: 2 },
+      ],
+      displays: [
+        { id: "projector", name: "Cached Projector", type: "projector", order: 0 },
+      ],
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/home"]}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <Home />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+      { profilesLoaded: false, displayOutputsLoaded: false },
+    );
+
+    expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("status", { name: "Loading controller settings" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Cached Presentation")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cached Lobby")).not.toBeInTheDocument();
+    expect(screen.queryByText("Display outputs")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
+
+    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
+    expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/plans");
+    expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
+    expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
+    expect(screen.getByRole("region", { name: "Service tools" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
+    expect(readHomeNavigationMetadata("church-1")?.controllers[0]?.name).toBe("Cached Presentation");
+  });
+
+  it("keeps native supported cards behind the existing permissions and hides empty service tools", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+    render(
+      <MemoryRouter initialEntries={["/home"]}>
+        <GlobalInfoContext.Provider
+          value={createMockGlobalContext({
+            role: "member",
+            access: "none",
+            permissions: { teams: "none", services: "none", teamScopes: {} },
+            canViewTeams: false,
+            canViewServices: false,
+            canEditTeams: false,
+            canEditServices: false,
+          }) as any}
+        >
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <Home />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("region", { name: "Service tools" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Management" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Song Library/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /My schedule/ })).toHaveAttribute("href", "/my-schedule");
   });
 
   it("uses the same two, three, and four column grid across launcher sections", () => {

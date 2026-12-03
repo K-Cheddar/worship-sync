@@ -3,8 +3,41 @@ import {
   getDefaultRouteForSession,
   isRouteAllowedForSession,
 } from "./sessionRouteAccess";
+import * as platformCapabilities from "./platformCapabilities";
+
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
+
+afterEach(() => {
+  mockGetPlatformCapabilities.mockReturnValue(
+    platformCapabilities.resolvePlatformCapabilities(false),
+  );
+});
 
 describe("sessionRouteAccess", () => {
+  it("recovers deferred native routes and still applies session permissions to supported paths", () => {
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+    const human = {
+      sessionKind: "human" as const,
+      loginState: "success" as const,
+      access: "full" as const,
+      permissions: { teams: "view" as const, services: "view" as const },
+    };
+
+    expect(isRouteAllowedForSession("/controller/outline", human)).toBe(false);
+    expect(isRouteAllowedForSession("/projector", human)).toBe(false);
+    expect(getAllowedRouteOrDefault("/controller/songs/create", human)).toBe(
+      "/song-library/create",
+    );
+    expect(isRouteAllowedForSession("/song-library", human)).toBe(true);
+    expect(isRouteAllowedForSession("/teams-and-services/plans", human)).toBe(true);
+    expect(isRouteAllowedForSession("/boards/controller", human)).toBe(true);
+  });
+
   it("allows projector for full human sessions", () => {
     expect(
       isRouteAllowedForSession("/projector", {

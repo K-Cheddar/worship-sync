@@ -13,6 +13,7 @@ import { isLocalImageUploadJobRunnable } from "./localImageUploadScheduling";
 import { isRecognizedImageFile } from "./mediaFileTypes";
 import { isMediaLibraryV2 } from "./mediaDocUtils";
 import { isPouchNotFoundError, loadSong, saveSong } from "./songPersistence";
+import { allDocsByRangeBatched } from "./nativeDatabaseQueries";
 
 const DB_NAME = "worshipsync-local-assets";
 const DB_VERSION = 4;
@@ -1811,7 +1812,7 @@ export const cleanupOrphanedLocalImages = async ({
   }
   const [storedImages, allDocs] = await Promise.all([
     listLocalImagesForWorkspace(workspaceId),
-    db.allDocs({ include_docs: true }),
+    allDocsByRangeBatched(db, { include_docs: true }),
   ]);
   const referenced = new Set<string>();
   allDocs.rows.forEach((row) => {
@@ -1848,7 +1849,7 @@ export const cleanupLocalImagesForDeletedItem = async ({
 }) => {
   const candidateIds = collectLocalImageAssetIds(item);
   if (candidateIds.size === 0) return 0;
-  const allDocs = await db.allDocs({ include_docs: true });
+  const allDocs = await allDocsByRangeBatched(db, { include_docs: true });
   allDocs.rows.forEach((row) => {
     if (!isPersistedItem(row.doc)) return;
     collectLocalImageAssetIds(row.doc).forEach((id) => candidateIds.delete(id));

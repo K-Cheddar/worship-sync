@@ -7,6 +7,8 @@ import {
   KeyRound,
   Layers,
   MessagesSquare,
+  Music2,
+  ScrollText,
   Presentation,
   UserRound,
   type LucideIcon,
@@ -21,6 +23,7 @@ import { getAuthRedirectToFromState } from "../utils/authRedirectPath";
 import { getStoredServerSessionHint } from "../utils/authStorage";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
 import { getAllowedRouteOrDefault } from "../utils/sessionRouteAccess";
+import { isCapacitorNative } from "../utils/environment";
 
 type EntryStep = "landing" | "link";
 
@@ -57,9 +60,38 @@ const productHighlights: ProductHighlight[] = [
   },
 ];
 
+const nativeProductHighlights: ProductHighlight[] = [
+  {
+    title: "Song library",
+    description: "Browse cached songs, create new ones, and edit lyrics and details.",
+    icon: Music2,
+  },
+  {
+    title: "Service plans",
+    description: "Build service outlines and prepare upcoming services.",
+    icon: ScrollText,
+  },
+  {
+    title: "Teams and scheduling",
+    description: "Assign roles and keep volunteer schedules current each week.",
+    icon: CalendarClock,
+  },
+  {
+    title: "Resources and church tools",
+    description: "Manage shared resources, church settings, and team information.",
+    icon: Building2,
+  },
+  {
+    title: "Boards and credits",
+    description: "Moderate audience posts and prepare service credits.",
+    icon: MessagesSquare,
+  },
+];
+
 const AppEntry = () => {
   const location = useLocation();
   const context = useContext(GlobalInfoContext);
+  const isNativeMobile = isCapacitorNative();
   const [entryStep, setEntryStep] = useState<EntryStep>("landing");
   const [isRetryingAuthConnection, setIsRetryingAuthConnection] =
     useState(false);
@@ -310,11 +342,15 @@ const AppEntry = () => {
               <h1 className="mt-5 text-2xl font-semibold sm:text-3xl">
                 {isStoredServerSessionBlocked
                   ? "Reconnect to continue"
-                  : "Keep every part of worship in sync"}
+                  : isNativeMobile
+                    ? "Prepare every part of worship"
+                    : "Keep every part of worship in sync"}
               </h1>
               <p className="mt-2 max-w-2xl text-sm text-gray-200 sm:text-base">
                 {isStoredServerSessionBlocked
                   ? "This device has a saved sign-in or link."
+                  : isNativeMobile
+                  ? "Prepare songs, service plans, schedules, and resources wherever your team works."
                   : "Presentation, scheduling, chat, and discussion boards—so the room, the stream, and the team stay connected."}
               </p>
             </div>
@@ -330,7 +366,7 @@ const AppEntry = () => {
                 What you can do
               </h2>
               <ul className="mt-4 grid gap-4 sm:grid-cols-2">
-                {productHighlights.map((highlight) => (
+                {(isNativeMobile ? nativeProductHighlights : productHighlights).map((highlight) => (
                   <li key={highlight.title} className="flex gap-3 text-left">
                     <span
                       aria-hidden
@@ -367,21 +403,23 @@ const AppEntry = () => {
                 More ways to get started
               </h2>
               <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Button
-                  component="button"
-                  type="button"
-                  variant="secondary"
-                  svg={KeyRound}
-                  iconSize="sm"
-                  gap="gap-2"
-                  className="w-full justify-center"
-                  disabled={isServerBackedModeDisabled}
-                  onClick={() => {
-                    setEntryStep("link");
-                  }}
-                >
-                  Link with code
-                </Button>
+                {!isNativeMobile ? (
+                  <Button
+                    component="button"
+                    type="button"
+                    variant="secondary"
+                    svg={KeyRound}
+                    iconSize="sm"
+                    gap="gap-2"
+                    className="w-full justify-center"
+                    disabled={isServerBackedModeDisabled}
+                    onClick={() => {
+                      setEntryStep("link");
+                    }}
+                  >
+                    Link with code
+                  </Button>
+                ) : null}
                 <Button
                   component="button"
                   type="button"

@@ -98,6 +98,7 @@
     "esbuild": "^0.27.2"
   },
   "scripts": {
+    "postinstall": "node scripts/apply-pouchdb-sqlite-changes-patch.mjs",
     "preelectron": "node scripts/prepare-video-tools.mjs",
     "dev": "npm run electron",
     "build": "vite build",

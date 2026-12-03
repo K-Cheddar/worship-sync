@@ -90,6 +90,10 @@ import {
 import { useYouTubeConnectionStatus } from "../boards/useYouTubeConnectionStatus";
 import { classifyBoardControllerChange } from "../boards/boardControllerChangeHandling";
 import { getLocalBoardPosts } from "../boards/boardSyncData";
+import {
+  allDocsByKeysBatched,
+  allDocsByRangeBatched,
+} from "../utils/nativeDatabaseQueries";
 
 type AllDocsResult<T> = {
   rows: Array<{ doc?: T }>;
@@ -142,7 +146,7 @@ const getSafeAliasDocs = async (
   db: PouchDB.Database,
   database: string,
 ): Promise<DBBoardAlias[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardAlias>(db, {
     include_docs: true,
     startkey: "alias:",
     endkey: getAliasRangeEndKey(),
@@ -159,7 +163,7 @@ const getAliasDocs = async (
   db: PouchDB.Database,
   database: string,
 ): Promise<DBBoardAlias[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardAlias>(db, {
     include_docs: true,
     startkey: "alias:",
     endkey: "alias:￿",
@@ -176,10 +180,11 @@ const getBoardDocsById = async (
   boardIds: string[],
 ): Promise<Record<string, DBBoard>> => {
   if (boardIds.length === 0) return {};
-  const result = (await db.allDocs({
-    include_docs: true,
-    keys: boardIds.map((boardId) => getBoardDocId(boardId)),
-  })) as AllDocsResult<DBBoard>;
+  const result = (await allDocsByKeysBatched<DBBoard>(
+    db,
+    boardIds.map((boardId) => getBoardDocId(boardId)),
+    { include_docs: true },
+  )) as AllDocsResult<DBBoard>;
 
   return result.rows.reduce<Record<string, DBBoard>>((acc, row) => {
     if (row.doc) acc[row.doc.id] = row.doc;

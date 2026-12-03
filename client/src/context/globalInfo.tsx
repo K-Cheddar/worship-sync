@@ -173,6 +173,7 @@ import {
   setFirebaseDiagnosticContext,
   subscribeWithPermissionRetry,
 } from "../utils/firebaseListeners";
+import { canInitializePresentationRuntime } from "../utils/platformCapabilities";
 import { notifyFirebaseWriteSessionChanged } from "../utils/firebaseWriteSession";
 import { getAuthErrorDetails, logAuthDiagnostic } from "../utils/authDiagnostics";
 // import { useRealtimeDatabaseHealthCheck } from "@/hooks/useRealtimeDatabaseHealthCheck";
@@ -616,6 +617,7 @@ const getStableHostId = () => {
 export const globalHostId = getStableHostId();
 
 const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
+  const startsPresentationRuntime = canInitializePresentationRuntime();
   const [firebaseDb, setFirebaseDb] = useState<Database | undefined>();
   const [isSharedDataReady, setIsSharedDataReady] = useState(false);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
@@ -2392,7 +2394,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     }
 
     if (onValueRef.current) {
-      const keys = Object.keys(onValueRef.current);
+      const keys = Object.keys(onValueRef.current).filter(
+        (key) => key === "serviceTimes" || startsPresentationRuntime,
+      );
       for (const key of keys) {
         const _key = key as keyof typeof onValueRef.current; // Define type
         // unsubscribe from any previous listeners
@@ -2520,6 +2524,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     sharedDataSessionScope,
     updateFromRemote,
     clearPresentationFirebaseListeners,
+    startsPresentationRuntime,
   ]);
 
   // Function to set up storage listener
@@ -2531,7 +2536,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
     const applyStorageValue = (key: string | null, newValue: string | null) => {
       if (!key || newValue == null) return;
-      const onValueKeys = Object.keys(onValueRef.current);
+      const onValueKeys = Object.keys(onValueRef.current).filter(
+        (candidate) => candidate === "serviceTimes" || startsPresentationRuntime,
+      );
       if (key === "serviceTimes" && loginState === "success") return;
       if (!onValueKeys.some((e) => e === key)) return;
       try {
@@ -2553,7 +2560,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     // Newly opened same-machine display windows (Electron shared partition) already
     // have the live snapshot in localStorage, but would otherwise wait on Firebase
     // (or the next controller transmit) before painting current content.
-    for (const key of Object.keys(onValueRef.current)) {
+    const listenerKeys = Object.keys(onValueRef.current).filter(
+      (key) => key === "serviceTimes" || startsPresentationRuntime,
+    );
+    for (const key of listenerKeys) {
       applyStorageValue(key, localStorage.getItem(key));
     }
 
@@ -2563,7 +2573,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     };
     storageListenerCleanupRef.current = cleanup;
     return cleanup;
-  }, [loginState, updateFromRemote]);
+  }, [loginState, updateFromRemote, startsPresentationRuntime]);
 
   // Function to refresh both listeners (exposed in context)
   const refreshPresentationListeners = useCallback(() => {

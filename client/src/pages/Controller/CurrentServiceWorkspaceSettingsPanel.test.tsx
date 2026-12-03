@@ -2,6 +2,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { CurrentServiceWorkspaceSettingsPanel } from "./CurrentServiceWorkspaceSettingsPanel";
 import { createDefaultCurrentServiceWorkspace } from "../../utils/currentServiceWorkspace";
+import { isCapacitorNative } from "../../utils/environment";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 const mockShowToast = jest.fn();
 const mockUpdateCurrentServiceWorkspace = jest.fn();
@@ -17,6 +19,10 @@ const mockOutputState = {
     ],
   },
 };
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 
 jest.mock("../../hooks", () => ({
   useSelector: (selector: (state: typeof mockOutputState) => unknown) =>
@@ -39,6 +45,31 @@ jest.mock("../../api/auth", () => ({
 describe("CurrentServiceWorkspaceSettingsPanel", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(false),
+    );
+  });
+
+  it("hides display controls on native while keeping shared workspace settings", () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+
+    render(
+      <CurrentServiceWorkspaceSettingsPanel
+        churchId="church-1"
+        configuration={createDefaultCurrentServiceWorkspace()}
+        configurationStatus="ready"
+      />,
+    );
+
+    expect(screen.queryByRole("checkbox", { name: "Displays" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Output previews" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Credits" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Team" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Chat" })).toBeInTheDocument();
   });
 
   it("renders the four tool controls and saves only changed settings", async () => {

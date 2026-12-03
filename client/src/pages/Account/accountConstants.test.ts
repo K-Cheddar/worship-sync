@@ -4,8 +4,10 @@ import {
   getLegacyAccountTabPath,
   getActiveAccountNavGroup,
   getActiveAccountSection,
+  getVisibleAccountNavGroups,
   parseLegacyAccountTab,
 } from "./accountConstants";
+import { resolvePlatformCapabilities } from "../../utils/platformCapabilities";
 
 describe("Account data transfer navigation", () => {
   it("labels the existing account export route Data export", () => {
@@ -32,6 +34,20 @@ describe("Account data transfer navigation", () => {
       "/account/integrations",
       "/account/data-transfer",
     ]);
+  });
+
+  it("hides native controller administration and chooses a supported group default", () => {
+    const groups = getVisibleAccountNavGroups(resolvePlatformCapabilities(true));
+    const serviceTools = groups.find((group) => group.id === "service-tools");
+
+    expect(serviceTools?.sections.map((section) => section.id)).toEqual([
+      "workspace",
+    ]);
+    expect(serviceTools?.defaultSectionId).toBe("workspace");
+    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities(true)).flatMap(
+      (group) => group.sections,
+    ).some((section) => section.path === "/account/controllers")).toBe(false);
+    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities(false))).toHaveLength(3);
   });
 
   it.each([

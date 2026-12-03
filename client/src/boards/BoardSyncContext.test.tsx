@@ -155,6 +155,7 @@ describe("BoardSyncProvider auth gating", () => {
     mockCredentialListeners.length = 0;
     mockPouchDB.mockReset();
     mockPouchDB.mockImplementation(() => ({
+      info: jest.fn(async () => ({ update_seq: 0 })),
       close: jest.fn(),
       sync: jest.fn(),
       changes: jest.fn(() => createMockPouchEvent()),
@@ -195,6 +196,7 @@ describe("BoardSyncProvider auth gating", () => {
     (globalThis as any).__worshipSyncScopedCouchDbAuth = true;
     const initialReplication = createMockPouchEvent();
     const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
       close: jest.fn(),
       changes: jest.fn(() => createMockPouchEvent()),
       sync: jest.fn(() => createMockPouchEvent()),
@@ -237,6 +239,7 @@ describe("BoardSyncProvider auth gating", () => {
       }
       const local = {
         name,
+        info: jest.fn(async () => ({ update_seq: 0 })),
         close: jest.fn().mockResolvedValue(undefined),
         changes: jest.fn(() => createMockPouchEvent()),
         sync: jest.fn(() => {
@@ -300,6 +303,7 @@ describe("BoardSyncProvider auth gating", () => {
     const initialReplication = createMockPouchEvent();
     const liveSyncs: MockPouchEvent[] = [];
     const localDb = {
+      info: jest.fn(async () => ({ update_seq: 0 })),
       close: jest.fn(),
       changes: jest.fn(() => createMockPouchEvent()),
       sync: jest.fn(() => {

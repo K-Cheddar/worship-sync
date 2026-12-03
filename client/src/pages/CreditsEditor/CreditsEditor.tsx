@@ -78,6 +78,7 @@ import { useAboutChangelogMenu } from "../../hooks/useAboutChangelogMenu";
 import { useInterfaceZoom } from "../../hooks/useInterfaceZoom";
 import { interfaceZoomMenuItem } from "../../components/InterfaceZoomMenuControl/InterfaceZoomMenuControl";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 
 export type CreditsEditorProps = {
   /** Render inside overlay controller shell (no duplicate menu, outlines, or full-page loading). */
@@ -394,7 +395,9 @@ const CreditsEditor = ({
   }, [navigate]);
 
   const creditsMenuItems = useMemo(
-    () => [
+    () => {
+      const capabilities = getPlatformCapabilities();
+      return [
       {
         element: (
           <div className="flex items-center gap-2 max-md:min-h-12">
@@ -455,7 +458,12 @@ const CreditsEditor = ({
           },
         ]
         : []),
-    ],
+      ].filter((item) => {
+        if (item.to === "/controller") return capabilities.presentationController;
+        if (item.to === "/overlay-controller") return capabilities.overlayController;
+        return true;
+      });
+    },
     [aboutChangelogMenuItems, handleBack, navigate, canEditCredits]
   );
 

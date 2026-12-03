@@ -62,6 +62,7 @@ import { isViewOnlyAccess } from "../../utils/accessTiers";
 import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
 import { removeFirebaseTimerWithTransaction } from "../../utils/firebaseTimerDeletion";
 import { usePresentationControllerMode } from "../../context/presentationControllerMode";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import type { LibraryFilter } from "../../store/itemLibraryUiSlice";
 import Checkbox from "../Checkbox/Checkbox";
 import {
@@ -465,7 +466,9 @@ const FilteredItems = ({
   const showSelectionControls = showLibraryControls && allowDelete && !isLoading;
   const allowCreateAndExternal = showCreateAndExternal ?? canMutateLibrary;
   /** Attach mode always shows the primary action even for view-only library access. */
-  const allowAdd = onAddItem ? true : canMutateLibrary;
+  const allowAdd = onAddItem
+    ? true
+    : canMutateLibrary && getPlatformCapabilities().outputControl;
 
   const searchItems = useMemo(
     () => (rawSearchValue: string, filter: LibraryFilter = effectiveFilter) =>

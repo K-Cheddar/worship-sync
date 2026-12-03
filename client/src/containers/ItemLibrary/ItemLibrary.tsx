@@ -11,6 +11,7 @@ import { RootState } from "../../store/store";
 import { NEXT_SERVICE_UPCOMING_REFRESH_GRACE_MS, SERVICE_TIME_COUNTDOWN_ID } from "../../constants/nextServiceTimer";
 import useDisplayedUpcomingService from "../../hooks/useDisplayedUpcomingService";
 import type { DBItem } from "../../types";
+import type { NormalizedLrclibTrack } from "../../utils/lrclib";
 
 const routeFilterBySegment: Record<string, LibraryFilter> = {
   songs: "song",
@@ -33,9 +34,15 @@ const filterLabel: Record<LibraryFilter, string> = {
 type ItemLibraryProps = {
   /** Keeps directly rendered legacy containers aligned with their route. */
   routeFilter?: LibraryFilter;
+  onCreateNew?: () => void;
+  onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
 };
 
-const ItemLibrary = ({ routeFilter }: ItemLibraryProps) => {
+const ItemLibrary = ({
+  routeFilter,
+  onCreateNew,
+  onCreateFromExternal,
+}: ItemLibraryProps) => {
   const dispatch = useDispatch();
   const location = useLocation();
   const library = useSelector(selectUnifiedItemLibrary);
@@ -103,6 +110,8 @@ const ItemLibrary = ({ routeFilter }: ItemLibraryProps) => {
         setSearchValue={(value) => dispatch(setLibrarySearchValue(value))}
         libraryFilter={libraryFilter}
         onLibraryFilterChange={(filter) => dispatch(setLibraryFilter(filter))}
+        onCreateNew={onCreateNew}
+        onCreateFromExternal={onCreateFromExternal}
         pinnedTopContent={libraryFilter === "timer" ? pinnedTopContent : undefined}
       />
     </ErrorBoundary>

@@ -19,6 +19,7 @@ import * as authApi from "../api/auth";
 import { requestAuthRecovery } from "../api/authErrorBus";
 import * as firebaseApps from "../firebase/apps";
 import * as environmentUtils from "../utils/environment";
+import * as platformCapabilityUtils from "../utils/platformCapabilities";
 import { AccountPageProvider } from "../pages/Account/AccountPageContext";
 import AccountPeoplePage from "../pages/Account/pages/AccountPeoplePage";
 import UserSection from "../containers/Toolbar/ToolbarElements/UserSection";
@@ -46,6 +47,10 @@ import {
 import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 
 const mockDispatch = jest.fn();
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilityUtils,
+  "getPlatformCapabilities",
+);
 const onValueCallbacks = new Map<string, (snapshot: any) => void>();
 const onValueErrorCallbacks = new Map<string, (error: unknown) => void>();
 const onValueCallbackHistory = new Map<string, Array<(snapshot: any) => void>>();
@@ -612,6 +617,10 @@ const VerificationOwnershipProbe = () => {
 
 describe("GlobalInfoProvider presentation listener contracts", () => {
   beforeEach(() => {
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities(false),
+    );
     localStorage.clear();
     sessionStorage.clear();
     mockDispatch.mockClear();
@@ -1569,6 +1578,38 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
       );
     });
     expect(mockDispatch).not.toHaveBeenCalled();
+  });
+
+  it("skips native presentation listeners while retaining shared service-time synchronization", async () => {
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities(true),
+    );
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("user", "Test User");
+    localStorage.setItem("database", "main");
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+
+    renderProvider();
+
+    await waitFor(() =>
+      expect(onValueCallbacks.has("churches/church-1/data/services")).toBe(true),
+    );
+    expect(onValueCallbacks.has("churches/church-1/data/presentation/projectorInfo")).toBe(false);
+    expect(onValueCallbacks.has("churches/church-1/data/presentation/monitorInfo")).toBe(false);
+    expect(onValueCallbacks.has("churches/church-1/data/presentation/streamInfo")).toBe(false);
+    expect(onValueCallbacks.has("churches/church-1/data/presentation/outputs")).toBe(false);
+
+    mockDispatch.mockClear();
+    onValueCallbacks
+      .get("churches/church-1/data/services")
+      ?.(snapshotFor([{ id: "service-1", name: "Shared Service" }]));
+    await waitFor(() =>
+      expect(mockDispatch).toHaveBeenCalledWith({
+        type: "debouncedUpdateServiceTimes",
+        payload: [{ id: "service-1", name: "Shared Service" }],
+      }),
+    );
   });
 
   it("publishes only a complete same-database Controller inventory for cleanup gating", async () => {

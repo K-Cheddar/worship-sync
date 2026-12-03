@@ -18,6 +18,8 @@ import {
   createMockPouchDB,
 } from "../../../test/mocks";
 import { SLOW_STARTUP_MESSAGE_DELAY_MS } from "../../../constants";
+import { isCapacitorNative } from "../../../utils/environment";
+import * as platformCapabilities from "../../../utils/platformCapabilities";
 
 // controllerInfo uses import.meta – replaced by jest.config.cjs moduleNameMapper (__mocks__)
 // ResizeObserver – setupTests.ts
@@ -153,6 +155,10 @@ jest.mock("../../../hooks/reduxHooks", () => {
 });
 
 describe("CreditsEditor", () => {
+  const mockGetPlatformCapabilities = jest.spyOn(
+    platformCapabilities,
+    "getPlatformCapabilities",
+  );
   let mockDispatch: jest.Mock;
   let mockStore: ReturnType<typeof configureStore>;
 
@@ -176,6 +182,10 @@ describe("CreditsEditor", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(false),
+    );
     mockDispatch = jest.fn();
     require("../../../hooks/reduxHooks").__setMockDispatch(mockDispatch);
 
@@ -357,6 +367,20 @@ describe("CreditsEditor", () => {
         }),
       );
     });
+  });
+
+  it("keeps Credits Editor available while hiding deferred controller shortcuts on native", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<CreditsEditor />);
+
+    expect(screen.getByTestId("credits-editor")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /open menu/i }));
+    expect(screen.queryByRole("menuitem", { name: /Presentation Controller/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Overlay Controller/i })).not.toBeInTheDocument();
   });
 
 

@@ -120,7 +120,6 @@ jest.mock("pouchdb-browser", () => {
         if (!doc) throw Object.assign(new Error("missing"), { status: 404, name: "not_found" });
         return { ...doc };
       }),
-      info: jest.fn().mockResolvedValue({ doc_count: 0 }),
       put: jest.fn(async (doc: Record<string, unknown>) => {
         const stored = { ...doc, _rev: "1-local" };
         localDocs.set(String(doc._id), stored);
@@ -143,8 +142,17 @@ jest.mock("pouchdb-browser", () => {
         to: jest.fn((target: { name?: string }, options?: Record<string, unknown>) => {
           const handle = createSyncHandle(completeInitialPullAutomatically);
           replicationCalls.push({ name, targetName: target?.name, options, handle });
-          if (!name.includes("bibles") && options?.batch_size === 150) initialPullHandles.push(handle);
-          if (options?.batch_size === 1000 && !options.live) bibleInitialPullHandles.push(handle);
+          if (
+            !name.includes("bibles") &&
+            !options?.live &&
+            !options?.doc_ids &&
+            (options?.batch_size === 150 || options?.batch_size === 20)
+          ) initialPullHandles.push(handle);
+          if (
+            options?.batch_size !== undefined &&
+            [1000, 64].includes(Number(options.batch_size)) &&
+            !options.live
+          ) bibleInitialPullHandles.push(handle);
           return handle;
         }),
       },
@@ -213,6 +221,7 @@ describe("ControllerInfoProvider", () => {
   };
 
   beforeEach(() => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -716,7 +725,40 @@ describe("ControllerInfoProvider", () => {
     });
   });
 
+  it("uses smaller native SQLite budgets for content, Bible, and live sync", async () => {
+    enableNativeSqlite();
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(replicationCalls).toHaveLength(2));
+    expect(replicationCalls.find(({ name }) => !name.includes("bibles"))?.options).toMatchObject({
+      batch_size: 20,
+      batches_limit: 2,
+      selector: { _id: { $ne: "media" } },
+    });
+    expect(replicationCalls.find(({ name }) => name.includes("bibles"))?.options).toMatchObject({
+      batch_size: 64,
+      batches_limit: 1,
+    });
+    await waitFor(() => expect(liveSyncOptions.some(({ batch_size }) => batch_size === 16)).toBe(true));
+    expect(liveSyncOptions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ batch_size: 16, batches_limit: 1 }),
+    ]));
+    expect(startupDiagnostics.recordStartupDiagnostic).toHaveBeenCalledWith(
+      "startup",
+      "database-plan",
+      expect.objectContaining({
+        nativeSqlite: true,
+        contentInitialPullBatchSize: 20,
+        contentInitialPullBatchesLimit: 2,
+        bibleInitialPullBatchSize: 64,
+        bibleInitialPullBatchesLimit: 1,
+      }),
+    );
+  });
+
   it("waits for content's initial pull before opening the Bible database in sequential mode", async () => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("sequential");
     resolveCouchSession();
     completeInitialPullAutomatically = false;
@@ -757,44 +799,41 @@ describe("ControllerInfoProvider", () => {
   });
 
   it("keeps subsequent Bible synchronization active with the original settings", async () => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    completeInitialPullAutomatically = false;
     resolveCouchSession();
     const { unmount } = renderAuthenticatedStartup();
 
-    await waitFor(() => expect(
-      replicationCalls.some(({ name }) => name.includes("bibles")),
-    ).toBe(true));
-    await waitFor(() => expect(
-      changeFeedHandles.some(({ databaseName }) => databaseName.includes("bibles")),
-    ).toBe(true));
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
     expect(replicationCalls.find(({ name }) => name.includes("bibles"))?.options).toEqual(
       expect.objectContaining({ batch_size: 1000, batches_limit: 25 }),
     );
+    act(() => bibleInitialPullHandles[0].emit("complete", { ok: true }));
+    await waitFor(() => expect(replicationCalls.some(
+      ({ name, options }) => name.includes("bibles") && options?.live === true,
+    )).toBe(true));
+    const bibleLiveReplication = replicationCalls.find(
+      ({ name, options }) => name.includes("bibles") && options?.live === true,
+    )!;
+    expect(bibleLiveReplication.options).toEqual(
+      expect.objectContaining({ batch_size: 1000, batches_limit: 25 }),
+    );
 
-    jest.useFakeTimers();
     try {
-      const bibleChangeFeed = changeFeedHandles.find(({ databaseName }) =>
-        databaseName.includes("bibles"),
-      )!;
-      act(() => bibleChangeFeed.emit("change"));
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(10_000);
-      });
-      const bibleLiveSyncIndex = liveSyncOwners.lastIndexOf("worship-sync-bibles");
-      expect(bibleLiveSyncIndex).toBeGreaterThanOrEqual(0);
-      expect(liveSyncOptions[bibleLiveSyncIndex]).toEqual(expect.objectContaining({
-        retry: true,
-        batch_size: 1000,
-        batches_limit: 25,
-      }));
+      act(() => bibleLiveReplication.handle.emit("change", { docs: [{ _id: "bible-test" }] }));
+      expect(bibleLiveReplication.handle.cancel).not.toHaveBeenCalled();
+      expect(replicationCalls.filter(
+        ({ name, options }) => name.includes("bibles") && options?.live === true,
+      )).toHaveLength(1);
     } finally {
       unmount();
-      jest.useRealTimers();
     }
   });
 });
 
 describe("controller replication 413 batch policy", () => {
   beforeEach(() => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -1137,7 +1176,6 @@ describe("controller replication 413 batch policy", () => {
   });
 
   it("keeps a previously verified local database ready while the server is unavailable", async () => {
-    jest.useFakeTimers();
     completeInitialPullAutomatically = false;
     verifiedCheckpointDatabaseNames.add("worship-sync-offline-ready");
     (global.fetch as jest.Mock).mockResolvedValue({
@@ -1162,7 +1200,6 @@ describe("controller replication 413 batch policy", () => {
     expect(screen.getByTestId("progress")).toHaveTextContent("100");
     expect(screen.getByTestId("has-db")).toHaveTextContent("yes");
     expect(initialPullHandles).toHaveLength(0);
-    jest.clearAllTimers();
   });
 
   it("exposes failed initial replication results without granting readiness", async () => {
@@ -1241,7 +1278,7 @@ describe("controller replication 413 batch policy", () => {
     await act(async () => {
       await jest.runAllTimersAsync();
     });
-    expect(global.fetch).toHaveBeenCalledTimes(6);
+    expect(global.fetch).toHaveBeenCalledTimes(7);
     expect(screen.getByTestId("startup-failure")).toHaveTextContent(
       "server-connection",
     );
@@ -1269,7 +1306,7 @@ describe("controller replication 413 batch policy", () => {
     await act(async () => {
       await jest.runAllTimersAsync();
     });
-    expect(global.fetch).toHaveBeenCalledTimes(6);
+    expect(global.fetch).toHaveBeenCalledTimes(7);
     expect(screen.getByTestId("startup-failure")).toHaveTextContent(
       "authentication",
     );

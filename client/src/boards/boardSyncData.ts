@@ -1,5 +1,6 @@
 import type PouchDB from "pouchdb-browser";
 import type { DBBoardPost } from "../types";
+import { allDocsByRangeBatched } from "../utils/nativeDatabaseQueries";
 import { getBoardPostRange, sortBoardPostsAscending } from "./boardUtils";
 
 type AllDocsResult<T> = {
@@ -11,7 +12,7 @@ export const getLocalBoardPosts = async (
   db: PouchDB.Database,
   boardId: string,
 ): Promise<DBBoardPost[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardPost>(db, {
     include_docs: true,
     ...getBoardPostRange(boardId),
   })) as AllDocsResult<DBBoardPost>;

@@ -114,6 +114,7 @@ import {
   type CurrentServiceWorkspacePreviewSection,
   type CurrentServiceWorkspacePreviewTab,
 } from "../../utils/currentServiceWorkspace";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import { useCurrentServiceOccurrence } from "./useCurrentServiceOccurrence";
 import { hydrateOccurrenceSchedules } from "../../utils/hydrateOccurrenceSchedules";
 import { onlyHydratedSchedules } from "../../api/authTypes";
@@ -679,10 +680,15 @@ const CurrentServiceWorkspace = () => {
     useState<ServicePlanTimingSource | null>(null);
 
   const availableSections = useMemo(
-    () =>
-      resolveCurrentServiceWorkspaceSections(currentServiceWorkspace, {
-        team: Boolean(canViewTeams),
-      }),
+    () => {
+      const sections = resolveCurrentServiceWorkspaceSections(
+        currentServiceWorkspace,
+        { team: Boolean(canViewTeams) },
+      );
+      return getPlatformCapabilities().displayOutputs
+        ? sections
+        : sections.filter((section) => section.key !== "displays");
+    },
     [canViewTeams, currentServiceWorkspace],
   );
   const availableSectionKeys = useMemo(

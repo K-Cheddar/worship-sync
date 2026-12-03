@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useState } from "react";
 import type { MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
+import { useLocation } from "react-router-dom";
 import {
   Building2,
   CalendarClock,
@@ -8,6 +9,7 @@ import {
   Info,
   LayoutDashboard,
   MessagesSquare,
+  Music2,
   Monitor,
   Presentation,
   Projector,
@@ -82,6 +84,11 @@ import {
   HomeOutputLinkCard,
 } from "./home/HomeNavigation";
 import { PAGE_APPEARANCES } from "./pageAppearances";
+import {
+  getPlatformCapabilities,
+  getRequiredCapabilityForPath,
+} from "../utils/platformCapabilities";
+import { isCapacitorNative } from "../utils/environment";
 
 type HomeLink = {
   title: string;
@@ -116,6 +123,22 @@ const secondaryControllers: HomeLink[] = [
     description: "Prepare and run service credits.",
   },
 ];
+
+const nativeSongLibraryLink: HomeLink = {
+  title: "Song Library",
+  to: "/song-library",
+  icon: Music2,
+  iconColorClass: "text-cyan-300",
+  description: "Browse, create, and edit songs.",
+};
+
+const nativeServicePlansLink: HomeLink = {
+  title: "Service Plans",
+  to: "/teams-and-services/plans",
+  icon: CalendarClock,
+  iconColorClass: "text-blue-300",
+  description: "Browse plans and prepare upcoming services.",
+};
 
 const adminLinks: HomeLink[] = [
   {
@@ -190,6 +213,14 @@ const getPrimaryControllerLink = (profile: ControllerProfile): HomeLink => ({
   ),
   iconRef: getRenderableControllerHomeIcon(profile.homeIcon),
 });
+
+const isHomeLinkAvailable = (
+  link: Pick<HomeLink, "to">,
+  capabilities: ReturnType<typeof getPlatformCapabilities>,
+) => {
+  const required = getRequiredCapabilityForPath(link.to);
+  return !required || capabilities[required];
+};
 
 const asDisplayOutput = (output: {
   id: string;
@@ -330,6 +361,7 @@ const HomeOutputGroup = ({
 );
 
 const Welcome = () => {
+  const location = useLocation();
   const {
     loginState,
     role,
@@ -340,6 +372,8 @@ const Welcome = () => {
     churchId,
   } = useContext(GlobalInfoContext) || {};
   const { installMenuItems, installHelpDialogs } = useAppInstallChrome();
+  const capabilities = getPlatformCapabilities();
+  const isNativeMobile = isCapacitorNative();
   const controllerProfiles = useSelector(selectControllerProfiles);
   const controllerProfilesLoaded = useSelector(selectControllerProfilesLoaded);
   const controllerProfilesChurchId = useSelector(
@@ -367,23 +401,28 @@ const Welcome = () => {
   const displayRegistryMatchesChurch =
     Boolean(churchId) && displayOutputsChurchId === churchId;
   const controllerRegistryReady =
-    (controllerProfilesLoaded && controllerRegistryMatchesChurch) || isGuest;
+    !capabilities.presentationController ||
+    (controllerProfilesLoaded && controllerRegistryMatchesChurch) ||
+    isGuest;
   const controllerNavigationProfiles = useMemo(
     () =>
-      controllerRegistryReady
+      capabilities.presentationController && controllerRegistryReady
         ? getControllerProfilesInNavigationOrder(controllerProfiles)
         : EMPTY_CONTROLLER_PROFILES,
-    [controllerProfiles, controllerRegistryReady],
+    [capabilities.presentationController, controllerProfiles, controllerRegistryReady],
   );
   const cachedNavigation = useMemo(
-    () => readHomeNavigationMetadata(churchId),
-    [churchId],
+    () =>
+      capabilities.presentationController || capabilities.displayOutputs
+        ? readHomeNavigationMetadata(churchId)
+        : null,
+    [capabilities.displayOutputs, capabilities.presentationController, churchId],
   );
 
   useEffect(() => {
-    const profilesAreCurrent =
+    const profilesAreCurrent = capabilities.presentationController &&
       controllerProfilesLoaded && controllerRegistryMatchesChurch;
-    const displaysAreCurrent =
+    const displaysAreCurrent = capabilities.displayOutputs &&
       displayOutputsLoaded && displayRegistryMatchesChurch;
     if (!churchId || isGuest || (!profilesAreCurrent && !displaysAreCurrent))
       return;
@@ -430,6 +469,8 @@ const Welcome = () => {
     displayOutputsLoaded,
     displayRegistryMatchesChurch,
     isGuest,
+    capabilities.displayOutputs,
+    capabilities.presentationController,
   ]);
 
   const visibleAdminLinks = adminLinks.filter(
@@ -440,12 +481,15 @@ const Welcome = () => {
     .filter(
       (profile) => !isMusicAccess || profile.id === PRESENTATION_CONTROLLER_ID,
     )
-    .map(getPrimaryControllerLink);
+    .map(getPrimaryControllerLink)
+    .filter((link) => isHomeLinkAvailable(link, capabilities));
   const visiblePrimaryControllers = hasOperatorControllerAccess
     ? primaryControllerLinks
     : [];
   const showPendingControllers =
-    hasOperatorControllerAccess && !controllerRegistryReady;
+    capabilities.presentationController &&
+    hasOperatorControllerAccess &&
+    !controllerRegistryReady;
   const cachedControllerLinks = getControllerProfilesInNavigationOrder(
     cachedNavigation?.controllers ?? [],
   )
@@ -468,39 +512,59 @@ const Welcome = () => {
         getDefaultControllerProfileDescription(
           getControllerProfileTypeForId(profile.id),
         ),
-    }));
+    }))
+    .filter((link) => isHomeLinkAvailable(link, capabilities));
   const visibleSecondaryControllers = !hasOperatorControllerAccess
     ? []
     : isMusicAccess
       ? []
       : isLoggedIn
         ? secondaryControllers.filter((link) =>
-            isViewOnlyAccess(access) ? link.to !== "/boards/controller" : true,
+            (!isViewOnlyAccess(access) || link.to !== "/boards/controller") &&
+            isHomeLinkAvailable(link, capabilities),
           )
         : secondaryControllers.filter(
-            (link) => link.to !== "/boards/controller",
+            (link) =>
+              link.to !== "/boards/controller" &&
+              isHomeLinkAvailable(link, capabilities),
           );
 
-  const showServiceWorkspace = Boolean(canViewTeams);
-  const showCurrentServiceViewer = Boolean(canViewServices);
+  const showServiceWorkspace =
+    capabilities.currentServiceWorkspace && Boolean(canViewTeams);
+  const showCurrentServiceViewer =
+    capabilities.servicePlans && Boolean(canViewServices);
+  const showSongLibrary =
+    isNativeMobile &&
+    capabilities.songLibrary &&
+    (hasOperatorControllerAccess || isGuest);
+  const showServicePlans =
+    isNativeMobile && capabilities.servicePlans && Boolean(canViewServices);
   const showMySchedule = isLoggedIn && isHumanSession;
   const showMyTeams = isLoggedIn && isHumanSession && !canViewTeams;
 
   const displayMetadataPending =
+    capabilities.displayOutputs &&
     isLoggedIn &&
     access === "full" &&
     !(displayOutputsLoaded && displayRegistryMatchesChurch);
   const visibleOutputs =
-    displayOutputsLoaded && displayRegistryMatchesChurch
+    capabilities.displayOutputs && displayOutputsLoaded && displayRegistryMatchesChurch
       ? getEnabledDisplayOutputs(displayOutputs).map((output) => ({
           id: output.id,
           type: output.type,
           name: output.name,
           order: output.order,
         }))
-      : (cachedNavigation?.displays ?? []);
+      : (capabilities.displayOutputs ? (cachedNavigation?.displays ?? []) : []);
   const fullscreenDisplayLinks = getDisplayLinks(visibleOutputs, "fullscreen");
   const browserSourceLinks = getDisplayLinks(visibleOutputs, "browser-source");
+  const platformNotice = (
+    location.state as
+      | { platformFeatureUnavailable?: { message?: unknown } }
+      | null
+  )?.platformFeatureUnavailable?.message;
+  const platformNoticeMessage =
+    typeof platformNotice === "string" ? platformNotice : null;
 
   const closeLockedFeaturePrompt = () => setLockedFeaturePrompt(null);
   const updateShowDescriptions = (nextValue: boolean) => {
@@ -573,6 +637,15 @@ const Welcome = () => {
         data-testid="home-content"
         className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-4 pb-8 pt-5 sm:px-5 lg:pt-6"
       >
+        {platformNoticeMessage ? (
+          <p
+            role="status"
+            className="rounded-lg border border-cyan-400/25 bg-cyan-500/5 px-3 py-2.5 text-sm text-gray-200"
+          >
+            {platformNoticeMessage}
+          </p>
+        ) : null}
+
         {isGuest ? (
           <section
             className="w-full rounded-lg border border-orange-400/25 bg-orange-500/5 px-3 py-2.5"
@@ -585,8 +658,9 @@ const Welcome = () => {
               Offline demo
             </h2>
             <p className="mt-1 text-xs text-gray-300">
-              Presentation tools work on this device. Sign in to use scheduling,
-              boards, church administration, and display links.
+              {isNativeMobile
+                ? "Browse and edit songs offline. Sign in to access service plans, scheduling, teams, resources, and church tools."
+                : "Presentation tools work on this device. Sign in to use scheduling, boards, church administration, and display links."}
             </p>
           </section>
         ) : null}
@@ -628,7 +702,9 @@ const Welcome = () => {
         {showMySchedule ||
         showMyTeams ||
         showServiceWorkspace ||
-        showCurrentServiceViewer ? (
+        showCurrentServiceViewer ||
+        showSongLibrary ||
+        showServicePlans ? (
           <HomeNavigationSection
             title="Personal and service tools"
             description="View your assignments and prepare for services."
@@ -677,6 +753,18 @@ const Welcome = () => {
                   showDescriptions={showDescriptions}
                 />
               ) : null}
+              {showSongLibrary ? (
+                <HomeNavigationLink
+                  {...nativeSongLibraryLink}
+                  showDescriptions={showDescriptions}
+                />
+              ) : null}
+              {showServicePlans ? (
+                <HomeNavigationLink
+                  {...nativeServicePlansLink}
+                  showDescriptions={showDescriptions}
+                />
+              ) : null}
             </div>
           </HomeNavigationSection>
         ) : null}
@@ -685,8 +773,12 @@ const Welcome = () => {
         visibleSecondaryControllers.length > 0 ||
         showPendingControllers ? (
           <HomeNavigationSection
-            title="Controllers"
-            description="Run presentations, stream graphics, and displays."
+            title={isNativeMobile ? "Service tools" : "Controllers"}
+            description={
+              isNativeMobile
+                ? "Moderate audience posts and prepare service credits."
+                : "Run presentations, stream graphics, and displays."
+            }
             showDescriptions={showDescriptions}
             icon={LayoutDashboard}
             iconColorClass="text-orange-300"
@@ -695,7 +787,11 @@ const Welcome = () => {
             <div
               className={HOME_NAVIGATION_GRID_CLASS}
               role="group"
-              aria-label="Controllers navigation"
+              aria-label={
+                isNativeMobile
+                  ? "Service tools navigation"
+                  : "Controllers navigation"
+              }
             >
               {controllerRegistryReady
                 ? visiblePrimaryControllers.map((link) => (
@@ -769,21 +865,23 @@ const Welcome = () => {
               role="group"
               aria-label="Guest navigation"
             >
-              {guestLockedFeatures.map((feature) => (
-                <HomeLockedFeatureCard
-                  key={feature.title}
-                  {...feature}
-                  showDescriptions={showDescriptions}
-                  onSelect={() =>
-                    setLockedFeaturePrompt({ title: feature.title })
-                  }
-                />
-              ))}
+              {guestLockedFeatures
+                .filter((feature) => isHomeLinkAvailable(feature, capabilities))
+                .map((feature) => (
+                  <HomeLockedFeatureCard
+                    key={feature.title}
+                    {...feature}
+                    showDescriptions={showDescriptions}
+                    onSelect={() =>
+                      setLockedFeaturePrompt({ title: feature.title })
+                    }
+                  />
+                ))}
             </div>
           </HomeNavigationSection>
         ) : null}
 
-        {isLoggedIn && access === "full" ? (
+        {capabilities.displayOutputs && isLoggedIn && access === "full" ? (
           <details
             data-testid="display-outputs-details"
             open={displayOutputsDetailsOpen}
@@ -847,7 +945,7 @@ const Welcome = () => {
               </div>
             </AnimateCollapse>
           </details>
-        ) : !isLoggedIn && !isGuest ? (
+        ) : capabilities.displayOutputs && !isLoggedIn && !isGuest ? (
           <HomeNavigationSection
             title="Display outputs"
             description="Sign in to open or copy links for room screens and streaming software."

@@ -44,8 +44,8 @@ import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
 import {
   isCapacitorNative,
+  getApiBasePath,
 } from "../utils/environment";
-import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
@@ -93,6 +93,7 @@ import { createReplicationProgressTracker } from "../utils/replicationProgress";
 import {
   beginStartupReplication,
   getStartupDiagnosticMode,
+  getReplicationOptions,
   isStartupDiagnosticsActive,
   recordStartupAggregate,
   recordStartupDiagnostic,
@@ -102,7 +103,6 @@ import {
   markReplicationBatchCheckpoint,
   recordReplicationWriteTransaction,
   resolveStartupDatabasePlan,
-  REPLICATION_OPTIONS,
   type ReplicationBatchDiagnosticToken,
   type StartupDatabaseKind,
   type StartupReplicationRun,
@@ -678,15 +678,6 @@ const ControllerInfoProvider = ({ children }: any) => {
     },
     [],
   );
-  const setBibleStartupFailure = useCallback(
-    (sessionKey: string, failure: StartupFailure) => {
-      if (databaseSessionRef.current !== sessionKey) return;
-      setBibleFailureSession((current) =>
-        current.sessionKey === sessionKey ? { ...current, failure } : current,
-      );
-    },
-    [],
-  );
   const setReplicationPhase = useCallback(
     (sessionKey: string, phase: StartupReplicationPhase) => {
       if (databaseSessionRef.current !== sessionKey) return;
@@ -719,10 +710,13 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [databaseSessionKey, initialStartupMetadata]);
 
   useEffect(() => {
-    const contentReplicationOptions = REPLICATION_OPTIONS.content;
-    const bibleReplicationOptions = REPLICATION_OPTIONS.bible;
+    const replicationOptions = getReplicationOptions(isCapacitorNative());
+    const contentReplicationOptions = replicationOptions.content;
+    const contentLiveReplicationOptions = replicationOptions.contentLive;
+    const bibleReplicationOptions = replicationOptions.bible;
     recordStartupDiagnostic("startup", "database-plan", {
       mode: startupDiagnosticMode,
+      nativeSqlite: isCapacitorNative(),
       content: startupDatabasePlan.content,
       bible: startupDatabasePlan.bible,
       sequential: startupDatabasePlan.sequential,
@@ -736,6 +730,10 @@ const ControllerInfoProvider = ({ children }: any) => {
       bibleInitialPullNominalQueuedChangeRows:
         bibleReplicationOptions.batch_size *
         bibleReplicationOptions.batches_limit,
+      contentLiveBatchSize: contentLiveReplicationOptions.batch_size,
+      contentLiveBatchesLimit: contentLiveReplicationOptions.batches_limit,
+      bibleLiveBatchSize: replicationOptions.bibleLive.batch_size,
+      bibleLiveBatchesLimit: replicationOptions.bibleLive.batches_limit,
     });
   }, [
     startupDatabasePlan.bible,
@@ -1017,7 +1015,9 @@ const ControllerInfoProvider = ({ children }: any) => {
   const manualContentPullActivityRef =
     useRef<ContentReplicationActivity | null>(null);
   const syncGenerationRef = useRef(0);
-  const syncBatchSizeRef = useRef(40);
+  const syncBatchSizeRef = useRef<number>(
+    getReplicationOptions(isCapacitorNative()).contentLive.batch_size,
+  );
   const contentLiveSyncDiagnosticRunRef = useRef<StartupReplicationRun | null>(
     null,
   );
@@ -1033,6 +1033,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const bibleSyncRef = useRef<any>(null);
   const bibleSyncRetryRef = useRef(0);
   const bibleReplicateRef = useRef<any>(null);
+  const bibleReplicateRetryRef = useRef(0);
   const bibleRemoteDbRef = useRef<PouchDB.Database | null>(null);
   const bibleSetupSessionRef = useRef<string | null>(null);
   const bibleSetupGenerationRef = useRef(0);
@@ -1279,17 +1280,30 @@ const cancelInitialContentReplication = useCallback(async () => {
               if (typeof documentId === "string" && documentId) deniedIds.add(documentId);
               else unscopedFailure = true;
             };
-            const targetedRetry = localDb.replicate.to(remoteDb, {
-              retry: false,
-              doc_ids: pendingIds,
-              batch_size: 50,
-            }).on("denied", (error: any) => {
-              rememberDeniedId(error);
-            });
-            const retryResult: any = await targetedRetry;
-            for (const error of retryResult?.errors || []) {
-              rememberDeniedId(error);
+            const nativeRetry = isCapacitorNative();
+            const retryIdBatchSize = nativeRetry ? 100 : pendingIds.length;
+            const retryOptions = getReplicationOptions(nativeRetry).contentRetry;
+            for (let index = 0; index < pendingIds.length; index += retryIdBatchSize) {
+              if (
+                generation !== syncGenerationRef.current ||
+                activeDatabaseKeyRef.current !== churchKey
+              ) return;
+              const targetedRetry = localDb.replicate.to(remoteDb, {
+                retry: false,
+                doc_ids: pendingIds.slice(index, index + retryIdBatchSize),
+                ...retryOptions,
+              }).on("denied", (error: any) => {
+                rememberDeniedId(error);
+              });
+              const retryResult: any = await targetedRetry;
+              for (const error of retryResult?.errors || []) {
+                rememberDeniedId(error);
+              }
             }
+            if (
+              generation !== syncGenerationRef.current ||
+              activeDatabaseKeyRef.current !== churchKey
+            ) return;
             await clearDeniedContentDocuments(
               localDb,
               pendingIds.filter((documentId) => !unscopedFailure && !deniedIds.has(documentId)),
@@ -1310,12 +1324,13 @@ const cancelInitialContentReplication = useCallback(async () => {
             generation !== syncGenerationRef.current ||
             activeDatabaseKeyRef.current !== churchKey
           ) return;
+          const contentLiveOptions = getReplicationOptions(isCapacitorNative()).contentLive;
           const syncOptions = {
             retry: true,
             live: true,
             selector: { _id: { $ne: "media" } },
             batch_size: syncBatchSizeRef.current,
-            batches_limit: 5,
+            batches_limit: contentLiveOptions.batches_limit,
           };
           const diagnosticRun = beginStartupReplication("content", {
             kind: "live-sync",
@@ -1547,7 +1562,11 @@ const cancelInitialContentReplication = useCallback(async () => {
     const activity = trackContentReplication(db.name);
     manualContentPullActivityRef.current = activity;
     const pull = remote.replicate
-      .to(db, { retry: false, selector: { _id: { $ne: "media" } } })
+      .to(db, {
+        retry: false,
+        ...getReplicationOptions(isCapacitorNative()).content,
+        selector: { _id: { $ne: "media" } },
+      })
       .on("change", (info: any) => {
         if (info.docs?.length) {
           updater.current.dispatchEvent(
@@ -1575,7 +1594,7 @@ const cancelInitialContentReplication = useCallback(async () => {
   const bibleSyncDb = useCallback(
     (localDb: PouchDB.Database, remoteDb: PouchDB.Database, isCurrentSetup: () => boolean) => {
       bibleSyncRef.current?.cancel();
-      const replicationOptions = REPLICATION_OPTIONS.bible;
+      const replicationOptions = getReplicationOptions(isCapacitorNative()).bibleLive;
       const diagnosticRun = beginStartupReplication("bible", {
         kind: "live-pull",
         batchSize: replicationOptions.batch_size,
@@ -2379,7 +2398,7 @@ const cancelInitialContentReplication = useCallback(async () => {
         noteStartupActivity(sessionAtStart, true);
         const progressForThisReplication = createReplicationProgressTracker();
         let lastObservedPendingChangeRows: number | null = null;
-        const replicationOptions = REPLICATION_OPTIONS.content;
+        const replicationOptions = getReplicationOptions(isCapacitorNative()).content;
         initialPullDiagnosticRun = beginStartupReplication("content", {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
@@ -2608,7 +2627,7 @@ const cancelInitialContentReplication = useCallback(async () => {
               }
               setConnectionStatus({
                 status: "failed",
-                retryCount: replicateRetryRef.current,
+                retryCount: syncRetryRef.current,
                 failureReason: "replication",
                 message: "CouchDB denied content access. Local content remains on this device and was not removed.",
               });
@@ -2847,7 +2866,29 @@ const cancelInitialContentReplication = useCallback(async () => {
       initialContentReplicationActivityRef.current?.release();
       initialContentReplicationActivityRef.current = null;
     };
-  }, [db, hasCouchSession, isAuthenticatedSession, databaseSessionKey, activeDatabaseKey, broadcastDatabaseKey, isGuestSession, initialPullRestartVersion, syncDb, getCouchSession, cancelInitialContentReplication, scopedCouchDbAuthEnabled, churchId, contentAccountId]);
+  }, [
+    db,
+    hasCouchSession,
+    isAuthenticatedSession,
+    databaseSessionKey,
+    activeDatabaseKey,
+    broadcastDatabaseKey,
+    isGuestSession,
+    initialPullRestartVersion,
+    syncDb,
+    getCouchSession,
+    cancelInitialContentReplication,
+    scopedCouchDbAuthEnabled,
+    churchId,
+    contentAccountId,
+    canStartContentPull,
+    isSequentialStartup,
+    noteStartupActivity,
+    setReplicationPhase,
+    setStartupFailure,
+    shouldInitializeContentDatabase,
+    startupDiagnosticMode,
+  ]);
 
   useEffect(() => {
     if (
@@ -2864,6 +2905,7 @@ const cancelInitialContentReplication = useCallback(async () => {
     let localDb: PouchDB.Database | undefined;
     let ownershipTransferred = false;
     let localSetupFinished = false;
+    let pendingMax = 0;
     let biblePullDiagnosticRun: StartupReplicationRun | null = null;
     const isCurrentBibleSetup = () =>
       generationAtStart === bibleSetupGenerationRef.current &&
@@ -2990,7 +3032,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       bibleSyncRef.current?.cancel();
       bibleReplicateRef.current?.cancel();
       pendingMax = 0;
-      const replicationOptions = REPLICATION_OPTIONS.bible;
+      const replicationOptions = getReplicationOptions(isCapacitorNative()).bible;
       biblePullDiagnosticRun = beginStartupReplication("bible", {
         batchSize: replicationOptions.batch_size,
         batchesLimit: replicationOptions.batches_limit,
@@ -3078,6 +3120,7 @@ const cancelInitialContentReplication = useCallback(async () => {
           setBibleDbProgress(100);
           setBibleDb(localDb);
           setIsBibleDbSetup(true);
+          bibleReplicateRetryRef.current = 0;
           globalBibleDb = localDb;
           if (isAuthenticatedSession) {
             bibleSyncDb(localDb!, remoteDb, isCurrentBibleSetup);
@@ -3221,7 +3264,8 @@ const cancelInitialContentReplication = useCallback(async () => {
       return;
     }
     if (prev !== null) {
-      syncBatchSizeRef.current = 40;
+      syncBatchSizeRef.current =
+        getReplicationOptions(isCapacitorNative()).contentLive.batch_size;
       syncRetryRef.current = 0;
     }
 

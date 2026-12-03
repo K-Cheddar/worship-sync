@@ -1,5 +1,9 @@
 import { getDisplayHomePath } from "./displaySurface";
 import { hasControllerAccess, isControllerViewOnly } from "./accessTiers";
+import {
+  getPlatformRouteFallback,
+  isPlatformPathAvailable,
+} from "./platformCapabilities";
 
 type LoginState =
   | "idle"
@@ -38,6 +42,7 @@ type RouteSessionContext = {
 const GUEST_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
 const GUEST_ALLOWED_EXACT = new Set([
   "/home",
+  "/song-library",
   "/overlay-controller",
   "/credits-editor",
 ]);
@@ -49,7 +54,11 @@ export const isTeamsWorkspacePath = (pathname: string): boolean =>
   pathname === "/teams-and-services" ||
   pathname.startsWith("/teams-and-services/");
 
-const CONTROLLER_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
+const CONTROLLER_ALLOWED_PREFIXES = [
+  "/controller",
+  "/aux-controller",
+  "/song-library",
+];
 const CONTROLLER_ALLOWED_EXACT = new Set([
   "/overlay-controller",
   "/credits-editor",
@@ -58,7 +67,12 @@ const CONTROLLER_ALLOWED_EXACT = new Set([
 export const isControllerSurfacePath = (pathname: string): boolean =>
   matchesAllowedRoute(pathname, CONTROLLER_ALLOWED_EXACT, CONTROLLER_ALLOWED_PREFIXES);
 
-const HUMAN_ALLOWED_PREFIXES = ["/controller", "/account", "/aux-controller"];
+const HUMAN_ALLOWED_PREFIXES = [
+  "/controller",
+  "/account",
+  "/aux-controller",
+  "/song-library",
+];
 const HUMAN_ALLOWED_EXACT = new Set([
   "/home",
   "/resources",
@@ -85,7 +99,11 @@ const HUMAN_ALLOWED_EXACT = new Set([
 // access-blocked before it can redirect.
 const TEAMS_ALLOWED_PREFIXES = ["/teams", "/teams-and-services"];
 
-const WORKSTATION_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
+const WORKSTATION_ALLOWED_PREFIXES = [
+  "/controller",
+  "/aux-controller",
+  "/song-library",
+];
 
 /** Output / audience surfaces a workstation may open before an operator name is set. */
 export const WORKSTATION_DISPLAY_SURFACE_EXACT = new Set([
@@ -180,6 +198,7 @@ export const isRouteAllowedForSession = (
   pathname: string,
   context: RouteSessionContext,
 ): boolean => {
+  if (!isPlatformPathAvailable(pathname)) return false;
   if (!pathname || pathname === "/") {
     return false;
   }
@@ -302,6 +321,9 @@ export const getAllowedRouteOrDefault = (
   const destinationPath = searchIndex === -1 ? beforeHash : beforeHash.slice(0, searchIndex);
   const searchSuffix = searchIndex === -1 ? "" : beforeHash.slice(searchIndex);
   const hashSuffix = hashIndex === -1 ? "" : to.slice(hashIndex);
+  if (!isPlatformPathAvailable(destinationPath)) {
+    return getPlatformRouteFallback(destinationPath);
+  }
   if (isRouteAllowedForSession(destinationPath, context)) {
     return `${destinationPath}${searchSuffix}${hashSuffix}`;
   }

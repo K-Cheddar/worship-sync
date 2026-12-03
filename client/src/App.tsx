@@ -46,6 +46,7 @@ import { useDocumentPageTitle } from "./hooks/useDocumentPageTitle";
 import WebUpdateCoordinator from "./components/WebUpdateCoordinator/WebUpdateCoordinator";
 import { RehearsalPlaybackProvider } from "./components/RehearsalPlayer/RehearsalPlaybackContext";
 import StartupDiagnosticsPanel from "./components/StartupDiagnosticsPanel";
+import PlatformCapabilityRouteGuard from "./components/PlatformCapabilityRouteGuard/PlatformCapabilityRouteGuard";
 import {
   getStartupDiagnosticMode,
   recordStartupDiagnostic,
@@ -53,6 +54,10 @@ import {
 } from "./utils/startupDiagnostics";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
 import { isCapacitorNative } from "./utils/environment";
+import {
+  canInitializePresentationRuntime,
+  getPlatformCapabilities,
+} from "./utils/platformCapabilities";
 
 /**
  * Route-level code splitting.
@@ -105,6 +110,7 @@ const PreparedVideoSurfaces = lazyRoute(
 const NativeStorageDiagnostics = lazyRoute(
   () => import("./pages/NativeStorageDiagnostics"),
 );
+const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"));
 
 // Planning / people
 const MySchedule = lazyRoute(() => import("./pages/MySchedule"));
@@ -390,7 +396,19 @@ export const AppRoutes = () => {
                 path="/controller/*"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <Controller />
+                    <PlatformCapabilityRouteGuard>
+                      <Controller />
+                    </PlatformCapabilityRouteGuard>
+                  </AuthGate>
+                }
+              />
+              <Route
+                path="/song-library/*"
+                element={
+                  <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
+                    <PlatformCapabilityRouteGuard>
+                      <SongLibrary />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -416,7 +434,9 @@ export const AppRoutes = () => {
                 path="/overlay-controller"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <OverlayController />
+                    <PlatformCapabilityRouteGuard>
+                      <OverlayController />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -424,7 +444,9 @@ export const AppRoutes = () => {
                 path="/aux-controller/:profileId/*"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <AuxController />
+                    <PlatformCapabilityRouteGuard>
+                      <AuxController />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -457,11 +479,19 @@ export const AppRoutes = () => {
               <Route path="/recovery/confirm" element={<RecoveryConfirm />} />
               <Route
                 path="/workstation/pair"
-                element={<WorkstationPair lockedPairType="workstation" />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationPair lockedPairType="workstation" />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/display/pair"
-                element={<WorkstationPair lockedPairType="display" />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationPair lockedPairType="display" />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/device-pairing/approve/:requestId"
@@ -524,13 +554,19 @@ export const AppRoutes = () => {
               <Route path="/services/:shareId" element={<ServicePublic />} />
               <Route
                 path="/workstation/operator"
-                element={<WorkstationOperator />}
+                element={
+                  <PlatformCapabilityRouteGuard>
+                    <WorkstationOperator />
+                  </PlatformCapabilityRouteGuard>
+                }
               />
               <Route
                 path="/credits-editor"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
-                    <CreditsEditor />
+                    <PlatformCapabilityRouteGuard>
+                      <CreditsEditor />
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -538,9 +574,11 @@ export const AppRoutes = () => {
                 path="/boards/controller"
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]}>
-                    <ViewAccessBlockedRedirect>
-                      <BoardController />
-                    </ViewAccessBlockedRedirect>
+                    <PlatformCapabilityRouteGuard>
+                      <ViewAccessBlockedRedirect>
+                        <BoardController />
+                      </ViewAccessBlockedRedirect>
+                    </PlatformCapabilityRouteGuard>
                   </AuthGate>
                 }
               />
@@ -549,22 +587,33 @@ export const AppRoutes = () => {
               path="/boards/display"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <BoardDisplay />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <BoardDisplay />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
             {/* Public share links (buildBoardPublicUrl) — no WorshipSync session required */}
             <Route path="/boards/:aliasId" element={<BoardPage />} />
-            <Route path="/boards/present/:aliasId" element={<BoardPresent />} />
+            <Route
+              path="/boards/present/:aliasId"
+              element={
+                <PlatformCapabilityRouteGuard>
+                  <BoardPresent />
+                </PlatformCapabilityRouteGuard>
+              }
+            />
             <Route
               path="/projector"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Projector />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Projector />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -572,9 +621,11 @@ export const AppRoutes = () => {
               path="/projector-full"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <ProjectorFull />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <ProjectorFull />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -582,9 +633,11 @@ export const AppRoutes = () => {
               path="/monitor"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Monitor />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Monitor />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -592,9 +645,11 @@ export const AppRoutes = () => {
               path="/stream"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Stream />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Stream />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -602,9 +657,11 @@ export const AppRoutes = () => {
               path="/stream-info"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <StreamInfo />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <StreamInfo />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -612,9 +669,11 @@ export const AppRoutes = () => {
               path="/credits"
               element={
                 <AuthGate allowedKinds={["human", "display", "workstation"]}>
-                  <ViewAccessBlockedRedirect>
-                    <Credits />
-                  </ViewAccessBlockedRedirect>
+                  <PlatformCapabilityRouteGuard>
+                    <ViewAccessBlockedRedirect>
+                      <Credits />
+                    </ViewAccessBlockedRedirect>
+                  </PlatformCapabilityRouteGuard>
                 </AuthGate>
               }
             />
@@ -645,6 +704,8 @@ const App: React.FC = () => {
     window.location.hash.startsWith("#/local-video-capture-host");
   const skipGlobalManagers =
     isReplicationOnlyDiagnosticMode && !isElectronCaptureHost;
+  const capabilities = getPlatformCapabilities();
+  const startsPresentationRuntime = canInitializePresentationRuntime(capabilities);
 
   useEffect(() => {
     recordStartupDiagnostic(
@@ -656,14 +717,14 @@ const App: React.FC = () => {
         chat: !skipGlobalManagers,
         chatWindowHost: !skipGlobalManagers,
         routePersistence: !skipGlobalManagers,
-        displayOutputsSync: !skipGlobalManagers,
-        controllerProfilesSync: !skipGlobalManagers,
-        timerManager: !skipGlobalManagers,
+        displayOutputsSync: !skipGlobalManagers && startsPresentationRuntime,
+        controllerProfilesSync: !skipGlobalManagers && startsPresentationRuntime,
+        timerManager: !skipGlobalManagers && startsPresentationRuntime,
         rehearsalPlaybackProvider: !skipGlobalManagers,
         rehearsalPlayerHost: !skipGlobalManagers,
       },
     );
-  }, [skipGlobalManagers]);
+  }, [skipGlobalManagers, startsPresentationRuntime]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -709,7 +770,7 @@ const App: React.FC = () => {
                   <ToastProvider>
                     <ChatProvider>
                       <RoutePersistence />
-                      {!isNativeMobile ? (
+                      {startsPresentationRuntime ? (
                         <>
                           <DisplayOutputsSync />
                           <ControllerProfilesSync />

@@ -9,6 +9,7 @@ import {
 } from "react";
 import PouchDB from "pouchdb-browser";
 import { isCapacitorNative } from "../utils/environment";
+import { getReplicationOptions } from "../utils/startupDiagnostics";
 import {
   createLocalPouchDatabase,
   isClosedNativeSqliteDatabaseError,
@@ -157,6 +158,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
   const isAuthenticated = loginState === "success";
   const scopedCouchDbAuthEnabled = isScopedCouchDbAuthEnabled();
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
+  const [changesReadyDb, setChangesReadyDb] = useState<PouchDB.Database | undefined>(undefined);
   const [retryNonce, setRetryNonce] = useState(0);
   const [connectionStatus, setConnectionStatus] =
     useState<BoardSyncConnectionStatus>({
@@ -276,6 +278,7 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
     if (!localDb || !remoteDb || !database) return;
     remoteDb.replicate.to(localDb, {
       retry: false,
+      ...getReplicationOptions(isCapacitorNative()).board,
       selector: { database },
     });
   }, [database]);
@@ -307,19 +310,37 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
   useEffect(() => {
     if (!db) return;
-
-    const changes = db
-      .changes({ since: "now", live: true, include_docs: true })
-      .on("change", (change) => {
-        changeListenersRef.current.forEach((listener) => {
-          listener(change as BoardSyncChange);
+    let active = true;
+    let changes: PouchDB.Core.Changes<Record<string, unknown>> | undefined;
+    setChangesReadyDb(undefined);
+    void db.info().then((info) => {
+      if (!active) return;
+      // Capture the sequence before exposing the DB to consumers. Writes after
+      // this boundary are delivered by the feed; earlier writes are visible to
+      // the consumers' initial reads.
+      changes = db
+        .changes({ since: info.update_seq, live: true, include_docs: true })
+        .on("change", (change) => {
+          if (!active) return;
+          changeListenersRef.current.forEach((listener) => {
+            listener(change as BoardSyncChange);
+          });
+        })
+        .on("error", () => {
+          if (!active) return;
+          setChangesReadyDb(undefined);
+          retryNow();
         });
-      });
+      setChangesReadyDb(db);
+    }).catch(() => {
+      if (active) retryNow();
+    });
 
     return () => {
-      changes.cancel();
+      active = false;
+      changes?.cancel();
     };
-  }, [db]);
+  }, [db, retryNow]);
 
   useEffect(() => {
     // Still loading the church context — genuinely mid-connect.
@@ -481,11 +502,11 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
       remoteDb: PouchDB.Database,
     ) {
       syncRef.current?.cancel();
+      const replicationOptions = getReplicationOptions(isCapacitorNative()).boardLive;
       const liveSync = localDb.sync(remoteDb, {
         live: true,
         retry: true,
-        batch_size: 40,
-        batches_limit: 5,
+        ...replicationOptions,
         selector: { database },
       });
       syncRef.current = liveSync;
@@ -571,12 +592,12 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
         localDbRef.current = localDb;
         remoteDbRef.current = remoteDb;
 
+        const initialReplicationOptions = getReplicationOptions(isCapacitorNative()).board;
         await new Promise<void>((resolve, reject) => {
           remoteDb
             .replicate.to(localDb, {
               retry: false,
-              batch_size: 100,
-              batches_limit: 10,
+              ...initialReplicationOptions,
               selector: { database },
             })
             .on("complete", () => resolve())
@@ -638,14 +659,14 @@ const BoardSyncProvider = ({ children }: { children: React.ReactNode }) => {
 
   const value = useMemo(
     () => ({
-      db,
+      db: changesReadyDb === db ? db : undefined,
       status: connectionStatus.status,
       connectionStatus,
       subscribeToChanges,
       pullFromRemote,
       retryNow,
     }),
-    [db, connectionStatus, pullFromRemote, retryNow, subscribeToChanges],
+    [db, changesReadyDb, connectionStatus, pullFromRemote, retryNow, subscribeToChanges],
   );
 
   return (

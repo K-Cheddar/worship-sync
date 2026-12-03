@@ -15,6 +15,8 @@ import { useAboutChangelogMenu } from "../hooks/useAboutChangelogMenu";
 import type { RootState } from "../store/store";
 import { PAGE_APPEARANCES } from "./pageAppearances";
 import { getLucideIconInnerMarkup } from "../test/lucideIconTestUtils";
+import { isCapacitorNative } from "../utils/environment";
+import * as platformCapabilities from "../utils/platformCapabilities";
 
 jest.mock("../hooks", () => {
   const actual = jest.requireActual("../hooks") as typeof import("../hooks");
@@ -115,6 +117,10 @@ const mockUseAboutChangelogMenu = jest.mocked(useAboutChangelogMenu);
 const mockUseElectronWindows = jest.mocked(useElectronWindows);
 const mockUseMediaQuery = jest.mocked(useMediaQuery);
 let mockBoardDb: any;
+const mockGetPlatformCapabilities = jest.spyOn(
+  platformCapabilities,
+  "getPlatformCapabilities",
+);
 
 /** Board tools live in the right column on desktop (lg+); the mock uses desktop layout. */
 const findBoardToolsPanel = () =>
@@ -335,6 +341,10 @@ describe("BoardControllerContent", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(isCapacitorNative).mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(false),
+    );
     mockUseMediaQuery.mockImplementation(() => true);
     localStorage.clear();
     mockBoardDb = createMockBoardDb();
@@ -618,6 +628,19 @@ describe("BoardControllerContent", () => {
     );
 
     openSpy.mockRestore();
+  });
+
+  it("keeps board moderation available but hides display launching on native", async () => {
+    jest.mocked(isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(true),
+    );
+    const user = userEvent.setup();
+    renderPage();
+
+    expect(await screen.findByRole("heading", { name: "Sunday Board" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Open menu/i }));
+    expect(screen.queryByRole("menuitem", { name: /Open Board/i })).not.toBeInTheDocument();
   });
 
   it("selecting a discussion board closes the mobile manage boards sheet", async () => {

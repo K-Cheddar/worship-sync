@@ -36,6 +36,16 @@ Android builds require a supported JDK. The generated Gradle 8.14.3 wrapper was 
 
 Normal web, PWA, and Electron targets keep their existing build output and API URL behavior. Capacitor assets use a separate output directory, and the SQLite-compatible build defines `global` as `globalThis`.
 
+## Native mobile feature scope
+
+The app uses Capacitor's native-platform API to choose mobile capabilities. Screen size, touch support, and user-agent strings do not change this scope, so mobile browsers, installed web PWAs, and Electron keep the controller and display workflows they already support.
+
+Native Home is focused on service preparation. Users with the existing permissions can open the Song Library and edit songs, browse Service Plans, use the Current Service Workspace, view schedules and teams, manage resources, and use supported board moderation and credits tools. The song library reuses the shared library and song detail editor; it does not add songs directly to a live outline.
+
+Presentation Controller, Overlay Controller, dynamically configured auxiliary controllers, display output discovery and launch links, live presentation, and output control are deferred on native. Their direct routes return to Home with an explanation. Board moderation remains available, but its Open Board display action is hidden. Credits Editor remains available without its Presentation and Overlay Controller shortcuts. The Current Service Workspace keeps its plan, team, credits, and chat tools while hiding Displays and output previews. Each capability has its own switch in `client/src/utils/platformCapabilities.ts` for future native phases.
+
+Native startup skips controller-profile and display-output registry synchronization, the presentation timer manager, and presentation-only Firebase state listeners. Shared service-time synchronization remains active for service workflows. Authentication, secure storage, content and Bible database synchronization, song caching, service-plan synchronization, board synchronization, offline data, church switching, and authorization checks remain in place. These UI and startup gates do not change database adapters or replication settings.
+
 ## Authentication and replication status
 
 Capacitor uses the existing Firebase email/password and WorshipSync human session flows. The WorshipSync bearer token and Firebase Auth persistence use the native secure-storage plugin, backed by Android Keystore and iOS Keychain; browser cookie authentication and packaged Electron behavior remain on their existing paths. Google and Microsoft login still need a system-browser plus app-link return flow before they should be considered supported on native.

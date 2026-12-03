@@ -17,6 +17,10 @@ const config: CapacitorConfig = {
     // consumers. Native HTTP replacement is intentionally not enabled.
     CapacitorHttp: { enabled: false },
   },
+  // Cordova bridge calls can contain secure-storage values in their payloads.
+  // Keep Capacitor and WebView console forwarding out of Logcat in every build.
+  loggingBehavior: "none",
+  android: { loggingBehavior: "none" },
 };
 
 export default config;
