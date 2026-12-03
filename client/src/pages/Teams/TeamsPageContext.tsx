@@ -8,6 +8,8 @@ import type {
 } from "./hooks/useTeamsLiveSync";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
 import { CurrentMemberIdentityProvider } from "./components/CurrentUserMemberIndicator";
+import { GlobalInfoContext } from "../../context/globalInfo";
+import { useServicePlanLiveSync, type ServicePlanStreamEvent } from "../Services/useServicePlanLiveSync";
 
 export type TeamsPageState = ReturnType<typeof useTeamsPageState> &
   ReturnType<typeof useTeamsDomainResources> & {
@@ -18,6 +20,7 @@ export type TeamsPageState = ReturnType<typeof useTeamsPageState> &
 const TeamsPageContext = createContext<TeamsPageState | null>(null);
 
 export const TeamsPageProvider = ({ children }: { children: ReactNode }) => {
+  const authContext = useContext(GlobalInfoContext);
   const churchTimeZone = useChurchServiceTimeZone();
   const serviceTimeZone = churchTimeZone.timeZone || "";
   const domainResources = useTeamsDomainResources();
@@ -26,29 +29,46 @@ export const TeamsPageProvider = ({ children }: { children: ReactNode }) => {
   const { remove: removeTemplate } = domainResources.templates;
   const onTemplateEvent = useCallback((
     event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent | ServicePlanTemplatesInvalidatedEvent,
-  ) => {
+  ): Promise<boolean> | boolean => {
     if (
       event.type === "service-plan-template-updated" ||
       event.type === "service-plan-templates-invalidated"
     ) {
       if (templatesLoaded || domainResources.templates.loading) {
-        void refreshTemplates().catch((error: unknown) => {
+        return refreshTemplates().then(() => true).catch((error: unknown) => {
           console.error("Could not refresh service plan templates.", error);
+          return false;
         });
       }
+      return true;
     } else {
       removeTemplate(event.templateId);
+      return true;
     }
   }, [domainResources.templates.loading, refreshTemplates, removeTemplate, templatesLoaded]);
-  const onTemplateRecovery = useCallback(() => {
-    if (!templatesLoaded) return;
-    void refreshTemplates().catch((error: unknown) => {
-      // Reconnect recovery stays silent; the resource keeps its last good data
-      // visible and a later reconnect/focus recovery can retry.
-      console.error("Could not reconcile service plan templates.", error);
-    });
-  }, [refreshTemplates, templatesLoaded]);
-  const pageState = useTeamsPageState(onTemplateEvent, onTemplateRecovery);
+  const pageState = useTeamsPageState(onTemplateEvent);
+  const refreshServicePlanSummaries = pageState.refreshServicePlanSummaries;
+  const handleServicesStreamEvent = useCallback(async (event: ServicePlanStreamEvent) => {
+    if (event.type === "service-plans-invalidated") {
+      return await refreshServicePlanSummaries();
+    }
+    if (event.type === "service-plan-templates-invalidated") {
+      if (!templatesLoaded && !domainResources.templates.loading) return true;
+      try {
+        await refreshTemplates();
+        return true;
+      } catch (error) {
+        console.error("Could not reconcile service plan templates.", error);
+        return false;
+      }
+    }
+    return true;
+  }, [domainResources.templates.loading, refreshServicePlanSummaries, refreshTemplates, templatesLoaded]);
+  useServicePlanLiveSync(
+    authContext?.churchId,
+    handleServicesStreamEvent,
+    Boolean(authContext?.canViewServices),
+  );
   const value = useMemo(() => ({
     ...pageState,
     ...domainResources,

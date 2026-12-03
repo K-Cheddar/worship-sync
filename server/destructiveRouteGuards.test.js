@@ -11,12 +11,30 @@ import { dirname, join } from "node:path";
 const rootDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const serverSource = readFileSync(join(rootDir, "server.js"), "utf8");
 
-test("boards admin API stays behind app session + full app access middleware", () => {
+test("board moderator APIs admit board-only members and gate destructive operations separately", () => {
   assert.match(serverSource, /createAppSessionGuards/);
   assert.match(
     serverSource,
+    /app\.use\(\s*["']\/api\/boards\/admin["']\s*,\s*requireAppSession\s*,\s*requireBoardModeration\s*\)/,
+  );
+  assert.doesNotMatch(
+    serverSource,
     /app\.use\(\s*["']\/api\/boards\/admin["']\s*,\s*requireAppSession\s*,\s*requireFullAppAccess\s*\)/,
   );
+  for (const [method, path] of [
+    ["post", "/api/boards/admin/aliases"],
+    ["post", "/api/boards/admin/aliases/:aliasId/soft-reset"],
+    ["post", "/api/boards/admin/aliases/:aliasId/hard-reset"],
+    ["post", "/api/boards/admin/aliases/:aliasId/title"],
+    ["delete", "/api/boards/admin/aliases/:aliasId"],
+    ["post", "/api/boards/admin/aliases/:aliasId/presentation-font-scale"],
+  ]) {
+    const escapedPath = path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.match(
+      serverSource,
+      new RegExp(`app\\.${method}\\(\\s*["']${escapedPath}["']\\s*,\\s*requireBoardAdministration\\s*,\\s*requireMutationCsrf`),
+    );
+  }
 });
 
 test("song-audio API stays behind app session middleware", () => {

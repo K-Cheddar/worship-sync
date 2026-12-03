@@ -1,39 +1,37 @@
-# Active-Stream Authorization Containment
+# Teams and Services Active Stream Containment
 
 **Updated:** 2026-12-03 (America/New_York)
-**Status:** Source implementation present; emulator, load, browser, and deployment verification remain incomplete.
+**Checkout:** `worship-sync-4`, branch `in-progress-4`
+**Reviewed base HEAD:** `ebb5e3a59bf81607dfcf776196fb84326993581c`
+**Status:** Shared lifecycle, cross-instance revision recovery, and a safe same-instance targeted schedule refresh are implemented in source. Phase 0 acceptance remains incomplete pending representative workload and browser/Electron evidence.
 
-## Before behavior
+## Before and after
 
-`GET /api/churches/:churchId/teams/stream` checked broad Teams access only at admission. The process-local stream registry then broadcast complete schedule documents and other producer payloads until the socket closed. A revoked member or workstation could continue receiving later changes; another server instance could not notify the local registry.
+Before this increment, Teams and Services had separate stream lifecycles. Teams emitted broad payload-free invalidations, while Services had separate authorization and did not use the same fresh delivery checks. A single Firestore revision could not reliably tell a reconnecting client which data families had changed.
 
-## Implemented source behavior
+Now both channels use `createAuthenticatedSseRouteHandler` with their own current-authority policy. The handler checks access at admission, before each protected event, and on a bounded heartbeat; authorizations time out after 10 seconds; connections end after 15 minutes; revocation closes the connection; and subscriber/timer cleanup runs on close. Teams requires broad church-wide Teams view. Services independently requires Services view, so a Services-only user does not need Teams access.
 
-- The route requires an authenticated app session and a matching church at admission. It makes an uncached authorization call to `requireBroadTeamsViewSession`, which reloads current human membership or workstation state.
-- Every Teams invalidation is authorized immediately before delivery. A fresh membership/device lookup failure denies access, sends only `access-revoked`, closes the stream, and removes its subscriber record.
-- A 25-second heartbeat also revalidates current access. Connections are closed after 15 minutes to bound the lifetime and force new admission.
-- Teams SSE carries only `{type:"teams-data-changed", scope}`. It does not include schedule IDs, assignments, volunteer data, private notes, contact fields, service-plan content, or producer payloads. Service Plans keeps its separate plan-key channel.
-- Firestore provides cross-instance delivery through one opaque revision document per church and a snapshot listener only while that process has an active Teams subscriber for that church. Event bursts are coalesced for 100 ms into one transaction; mixed scopes become `all`. The revision document contains only the church ID, revision, instance ID, scope, and update time.
-- Teams and Controller clients refresh current data through existing authorized REST projections, not the stream payload. The Teams view debounces refresh by 300 ms, deduplicates an in-flight bootstrap, coalesces further invalidations, and hydrates only the selected schedule through the authorized detail endpoint. The Controller and plan source use their existing authorized bootstrap, plan, and assignment reads; current Service Plan editors use the Services-only plan invalidation channel.
-- The restricted Teams bootstrap and schedule-detail JSON endpoints return `Cache-Control: private, no-store`; shared caches must not retain those authorized projections.
-- A shared projection generation prevents a slower earlier bootstrap or schedule-detail result from overwriting newer state. An `access-revoked` event closes the stream permanently for the current hook instance and clears restricted Teams state from memory. REST 403 also clears access.
-- Services plan/template invalidations use their existing authorized list/detail refresh flows. No new persistent cache or paid service was added.
+## Event and revision design
 
-## Current guarantees and residual window
+Teams and Services deliver generic family invalidations rather than schedules, plans, participants, contact information, notes, or other resource payloads. For one same-instance schedule update, the Teams stream may include that schedule ID because the channel requires admin or church-wide Teams edit authority. The client refreshes the selected schedule through its authorized detail endpoint. Multiple schedule IDs, an unselected schedule, deletions, and other unknown structural changes use the broader authorized bootstrap. The cross-instance revision document carries no resource IDs, so cross-instance Teams changes also use that broad fallback. The Services stream has separate plan and template invalidations. Teams and Services event policies enforce separate allowlists and projections.
 
-No restricted schedule document is sent over the Teams stream. An unauthorized subscriber cannot open the route; if membership, workstation validity, or broad Teams authority changes, the next event check or heartbeat closes the stream. Authorization lookup failures fail closed. Cross-instance changes are forwarded through the Firestore revision listener while a subscriber is active.
+Each church has one hashed-ID Firestore checkpoint document with `teamsRevision`, `servicePlansRevision`, and `templatesRevision`. Atomic increments preserve concurrent writes; a 100 ms server-side coalescer batches related families. One Firestore snapshot listener is shared by active subscribers of that church on each server instance. The initial snapshot is delivered, family changes are derived independently, listener failures retry with bounded backoff, and listeners stop when the church has no active subscribers. Missing, reset, or untrusted revision state causes a safe broader refresh.
 
-The maximum idle detection interval is one heartbeat (25 seconds), plus lookup/close latency. A mutation can race after an authorization lookup succeeds but before the event write; the next event/heartbeat detects the change. The stream carries no protected document during that interval, but the client may learn that a generic change occurred. Already-delivered client state cannot be remotely wiped on a disconnected device; the connected client clears its in-memory Teams state on revoke.
+Clients serialize stream reconciliation. A family checkpoint advances only after its authorized REST reconciliation succeeds. A missed revision or reconnect triggers reconciliation; an update arriving during an existing refresh is queued for another pass. The Teams revision document intentionally contains no resource identifiers, so a cross-instance Teams invalidation still performs the authorized Teams bootstrap and, when a schedule is selected, a schedule-detail read. The selected-schedule path therefore does not yet meet the requested narrow refresh target for routine assignment changes. Services plan changes refresh the active plan in the editor/viewer, while Teams service summaries share one authorized summary read.
 
-## Request and cost model
+## Access loss and failure behavior
 
-- A connected idle stream performs about 2.4 heartbeat revalidations per minute (`60 / 25`), deduplicated with a simultaneous event check for that response. Actual Firestore reads per authorization call depend on the existing auth bootstrap path and were not measured in this increment.
-- Each active church/server process watches one revision document regardless of its subscriber count. Each process-local burst within 100 ms creates one Firestore transaction read/write; different churches have independent queues. The emulator transaction/read counts and real production cost have not yet been measured.
-- Each client burst within the 300 ms window starts one Teams bootstrap. An invalidation that arrives during a request schedules at most one follow-up pass. This is behavioral coalescing evidence, not a load benchmark.
-- A single scope-specific event is retained cross-instance; mixed event types in one burst use `all`, which can fetch more authorized data. This favors correctness over narrow refresh under mixed bursts.
+- Admission and protected delivery require a fresh authoritative result. Failed or timed-out authorization fails closed; revocation closes the stream.
+- SSE 401 uses the existing one-time authentication recovery. Confirmed 403/revocation clears only the affected Teams or Services state and invalidates pending results. Account/church identity changes reset scoped state.
+- Connectivity and 5xx failures preserve authorized offline state and retry. A disconnected device cannot be remotely wiped.
+- A small unavoidable window remains between a successful current-authority check and writing the generic SSE event. No permission-version shortcut is used; reliable atomic permission revisions remain future AUTH-001/AUTH-002 work.
 
-## Verification
+The church service-timezone stream was reviewed and left unchanged. It emits only a narrow timezone revision to its existing church-member/display consumers and carries no Teams or Services projection.
 
-`server/teamsSse.test.js` exercises payload redaction, Services channel compatibility, event-time authorization, auth failure, per-client in-flight scope coalescing, remote revision snapshots, and a synthetic burst of 100 changes coalesced to one Firestore revision. `server/teamsStreamRoute.test.js` exercises route admission, church mismatch, fresh checks before event delivery, heartbeat revocation, payload redaction, and bounded connection lifetime. The complete `server/teamsApi.test.js` file passed 320 tests with 2 skipped. Client Teams-state, Controller plan-source, Service Plan editor, and both stream-hook suites passed; the latter consumer changes refresh through authorized APIs. Focused tests passed under Node 24; see [Phase 0 status](phase-0-status.md).
+## Verification and remaining evidence
 
-Not verified: actual Firestore emulator event propagation, Firestore read/write counts and latency, high-concurrency request volume, browser/Electron reconnect behavior, production session/device revocation, and deployed instance topology. F-10 remains High until those required gates are satisfied.
+The shared lifecycle/transport/route tests passed 18/18, including same-instance targeted event projection, duplicate suppression, and mixed-family origin handling. The selected-schedule client state suite passed 37/37, including targeted detail-only refresh, broader fallback for coalesced IDs, and a local edit arriving during a pending targeted refresh. The Services-only stream API authorization test passed 1/1; `server/teamsApi.test.js` passed 320 with 2 skipped. Two-server Firestore stream tests passed 2/2, covering cross-instance delivery, missed snapshots/reconnect, revocation, atomic family counters, and coalesced writes. The emulator suite ran against local Firestore emulator 1.20.4 under Node `v24.12.0` and Temurin Java `21.0.13.1` using local Firebase CLI `15.13.0`; CI is pinned to CLI `14.4.0`.
+
+The mocked refresh tests measured incremental request counts after page load: one known selected-schedule event used 0 bootstrap requests plus 1 schedule-detail request; the broad multi-schedule fallback used 1 bootstrap plus 1 selected-schedule detail request. A mocked coalescer test emitted 100 rapid family changes and observed one Firestore `set`. The Firestore emulator burst test confirms fewer than 40 writes for a 40-event mixed-family burst, but does not record the exact count. These are reproducible unit/emulator checks, not a representative workload benchmark. No representative multi-subscriber workload was measured for authorization reads, Firestore reads, contention, response payload sizes, refresh latency, batch edits, or reconnect. The board-only browser fixture could not reach browser launch because Vite/esbuild was blocked by the workspace filesystem boundary; Electron acceptance and the complete repository regression were not verified. The full server suite also remains incomplete because an existing desktop-broker test requires a Firebase network request unavailable in this environment.
+
+No deployment, production data, or live service was accessed. This note records source behavior and local test evidence; it is not a production release sign-off.

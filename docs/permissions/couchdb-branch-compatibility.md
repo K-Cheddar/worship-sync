@@ -6,6 +6,21 @@ In `in-progress-4`, arbitrary `/db` proxy traffic is retired with HTTP 410. `/ap
 
 Therefore the changes reduce unauthenticated exposure but **do not resolve F-01**. The configured CouchDB user's grant set, `_security` documents, validators, node configuration, and deployed client versions were not inspected. No CouchDB service was reachable in this workspace.
 
+The `/api/getDbSession` application-session guard contains anonymous credential issuance, but the route still issues the shared server CouchDB session to authenticated callers. Existing Controller and Board replication clients depend on that route. Disabling it without a compatible credential/migration path would break those sync workflows and would not by itself provide enforceable read-only board access, so the shared-session route remains a Critical blocker pending the scoped integration.
+
+## Approved long-term board architecture
+
+The approved direction is to preserve board replication for authorized moderators, with these boundaries:
+
+- Each church has a private board database, and credentials are limited to the caller's church and required board capability.
+- Authorized board moderators may read hidden posts in their own church through read-only replication.
+- Non-moderators do not receive private board replication credentials.
+- Moderation edits and all destructive board administration go through server APIs with current authorization and CSRF/origin checks.
+- Attendee access uses restricted public APIs; display clients use restricted public projections.
+- Client-side selectors, PouchDB replication filters, and UI hiding are not confidentiality controls.
+
+This is the target architecture, not a verified property of the current deployment. The integration must prove tenant and board boundaries on the exact supported CouchDB version before any credential cutover.
+
 ## Candidate work on `in-progress-2`
 
 The following commits are present on the sibling branch and are not ancestors of the target branch:

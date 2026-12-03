@@ -42,7 +42,7 @@ describe("useTeamsLiveSync", () => {
     mockConnectAuthenticatedSse.mockClear();
   });
 
-  it("opens an authenticated church-scoped stream and forwards events", () => {
+  it("opens an authenticated church-scoped stream and forwards events", async () => {
     const onMessage = jest.fn();
     const { result } = renderHook(() =>
       useTeamsLiveSync("church-1", onMessage, true),
@@ -59,7 +59,11 @@ describe("useTeamsLiveSync", () => {
       type: "schedule-updated",
       schedule: { scheduleId: "s1" },
     };
-    act(() => mockConnections[0].handlers.onMessage(JSON.stringify(event)));
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify(event));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(onMessage).toHaveBeenCalledWith(event);
   });
 
@@ -215,11 +219,15 @@ describe("useTeamsLiveSync", () => {
     expect(result.current.connectionState).toBe("unavailable");
   });
 
-  it("reports an unknown event when the payload is not valid JSON", () => {
+  it("reports an unknown event when the payload is not valid JSON", async () => {
     const onMessage = jest.fn();
     renderHook(() => useTeamsLiveSync("church-1", onMessage, true));
 
-    act(() => mockConnections[0].handlers.onMessage("not json"));
+    await act(async () => {
+      mockConnections[0].handlers.onMessage("not json");
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(onMessage).toHaveBeenCalledWith({ type: "unknown" });
   });
 });

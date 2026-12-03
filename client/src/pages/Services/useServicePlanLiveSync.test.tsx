@@ -42,7 +42,7 @@ describe("useServicePlanLiveSync", () => {
     mockConnectAuthenticatedSse.mockClear();
   });
 
-  it("opens the Services stream and forwards plan invalidations", () => {
+  it("opens the Services stream and forwards plan invalidations", async () => {
     const onMessage = jest.fn();
     const { result } = renderHook(() =>
       useServicePlanLiveSync("church-1", onMessage, true),
@@ -59,8 +59,54 @@ describe("useServicePlanLiveSync", () => {
       churchId: "church-1",
       planKey: "sunday@2026-11-01",
     };
-    act(() => mockConnections[0].handlers.onMessage(JSON.stringify(event)));
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify(event));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(onMessage).toHaveBeenCalledWith(event);
+  });
+
+  it("does not acknowledge a revision until refresh succeeds and ignores an unchanged checkpoint", async () => {
+    const onMessage = jest.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(true);
+    renderHook(() => useServicePlanLiveSync("church-1", onMessage, true));
+    const snapshot = {
+      type: "stream-revisions",
+      revisions: { teams: 2, "service-plans": 7, templates: 1 },
+      trusted: true,
+      initial: true,
+    };
+
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify(snapshot));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify({ ...snapshot, initial: false }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onMessage).toHaveBeenCalledTimes(3);
+    expect(onMessage).toHaveBeenNthCalledWith(3, {
+      type: "service-plans-invalidated",
+      revision: 7,
+    });
+
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify({
+        ...snapshot,
+        initial: false,
+        revisions: { ...snapshot.revisions, "service-plans": 8 },
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onMessage).toHaveBeenCalledTimes(4);
   });
 
   it.each([
@@ -120,5 +166,20 @@ describe("useServicePlanLiveSync", () => {
 
     expect(connection.close).toHaveBeenCalledTimes(1);
     expect(onMessage).not.toHaveBeenCalled();
+  });
+
+  it("routes confirmed access loss through the consumer cleanup callback", async () => {
+    const onMessage = jest.fn();
+    const { result } = renderHook(() =>
+      useServicePlanLiveSync("church-1", onMessage, true),
+    );
+    await act(async () => {
+      mockConnections[0].handlers.onMessage(JSON.stringify({ type: "access-revoked" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onMessage).toHaveBeenCalledWith({ type: "access-revoked" });
+    expect(result.current.connectionState).toBe("unavailable");
+    expect(mockConnections[0].close).toHaveBeenCalledTimes(1);
   });
 });

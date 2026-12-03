@@ -192,6 +192,101 @@ describe("useTeamsPageState bootstrap recovery", () => {
     unmount();
   });
 
+  it("refreshes only the selected schedule for one exact schedule invalidation", async () => {
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: { scheduleId: "schedule-1", churchId: "church-1", assignments: {} },
+      relatedSchedules: [],
+    } as never);
+    const { result, unmount } = renderPageState();
+    await flushMicrotasks();
+    act(() => result.current.updateSelectedScheduleId("schedule-1"));
+
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "teams-data-changed",
+      scope: "teams",
+      scheduleIds: ["schedule-1"],
+    })));
+    await flushMicrotasks();
+
+    expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1);
+    expect(mockGetTeamScheduleDetail).toHaveBeenCalledTimes(1);
+    expect(mockGetTeamScheduleDetail).toHaveBeenCalledWith("church-1", "schedule-1");
+    unmount();
+  });
+
+  it("uses the broader bootstrap when a coalesced invalidation has multiple schedules", async () => {
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: { scheduleId: "schedule-1", churchId: "church-1", assignments: {} },
+      relatedSchedules: [],
+    } as never);
+    const { result, unmount } = renderPageState();
+    await flushMicrotasks();
+    act(() => result.current.updateSelectedScheduleId("schedule-1"));
+
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "teams-data-changed",
+      scope: "teams",
+      scheduleIds: ["schedule-1", "schedule-2"],
+    })));
+    await flushMicrotasks();
+
+    expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(2);
+    expect(mockGetTeamScheduleDetail).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it("does not apply a targeted response that started before a local schedule edit", async () => {
+    const pendingDetail = deferred<{
+      success: boolean;
+      schedule: { scheduleId: string; churchId: string; assignments: Record<string, string> };
+      relatedSchedules: [];
+    }>();
+    const savedSchedule = {
+      scheduleId: "schedule-1",
+      churchId: "church-1",
+      assignments: { state: "saved" },
+    };
+    mockGetTeamsBootstrap
+      .mockResolvedValueOnce(emptyBootstrap as never)
+      .mockResolvedValueOnce({ ...emptyBootstrap, schedules: [savedSchedule] } as never);
+    mockGetTeamScheduleDetail
+      .mockReturnValueOnce(pendingDetail.promise as never)
+      .mockResolvedValue({ success: true, schedule: savedSchedule, relatedSchedules: [] } as never);
+    const { result, unmount } = renderPageState();
+    await flushMicrotasks();
+    act(() => result.current.updateSelectedScheduleId("schedule-1"));
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "teams-data-changed",
+      scope: "teams",
+      scheduleIds: ["schedule-1"],
+    })));
+    await waitFor(() => expect(mockGetTeamScheduleDetail).toHaveBeenCalledTimes(1));
+
+    act(() => result.current.upsertData("schedules", "scheduleId", {
+      scheduleId: "schedule-1",
+      churchId: "church-1",
+      assignments: { state: "optimistic" },
+    } as never));
+    act(() => jest.advanceTimersByTime(3100));
+    await act(async () => {
+      pendingDetail.resolve({
+        success: true,
+        schedule: { scheduleId: "schedule-1", churchId: "church-1", assignments: { state: "stale" } },
+        relatedSchedules: [],
+      });
+      await pendingDetail.promise;
+    });
+    await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mockGetTeamScheduleDetail).toHaveBeenCalledTimes(2));
+
+    const refreshedSchedule = result.current.pageData.schedules[0];
+    expect("assignments" in refreshedSchedule ? refreshedSchedule.assignments : undefined)
+      .toEqual({ state: "saved" });
+    unmount();
+  });
+
   it("does not let a stale bootstrap restore Teams data after access is revoked", async () => {
     const pendingBootstrap = deferred<typeof emptyBootstrap>();
     mockGetTeamsBootstrap.mockReturnValueOnce(pendingBootstrap.promise as never);
@@ -901,6 +996,7 @@ describe("useTeamsPageState bootstrap recovery", () => {
     act(() =>
       handlers.onMessage(JSON.stringify({ type: "teams-data-changed", scope: "templates" })),
     );
+    await flushMicrotasks();
 
     expect(onTemplateEvent).toHaveBeenNthCalledWith(1, {
       type: "service-plan-template-updated",

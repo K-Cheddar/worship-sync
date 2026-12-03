@@ -221,6 +221,34 @@ export const authenticatedApiFetch = (
   });
 };
 
+/**
+ * Raw authenticated fetch for streaming responses. Unlike apiFetch, this keeps
+ * the successful response body untouched, while still using the established
+ * session-recovery flow once after a 401.
+ */
+export const authenticatedStreamFetch = async (
+  path: string,
+  options: RequestInit = {},
+  extraHeaders?: Record<string, string>,
+) => {
+  const response = await authenticatedApiFetch(path, options, extraHeaders);
+  if (
+    response.status !== 401 ||
+    !isAuthenticatedSessionExpected() ||
+    options.signal?.aborted
+  ) return response;
+
+  await response.body?.cancel().catch(() => {});
+  let recovered = false;
+  try {
+    recovered = await requestAuthRecovery();
+  } catch {
+    recovered = false;
+  }
+  if (!recovered || options.signal?.aborted) return response;
+  return authenticatedApiFetch(path, options, extraHeaders);
+};
+
 const performApiRequest = async <T>(
   path: string,
   options: RequestInit = {},

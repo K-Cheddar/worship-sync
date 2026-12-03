@@ -2,8 +2,9 @@
 
 **Updated:** 2026-12-03 (America/New_York)  
 **Checkout:** `worship-sync-4`, branch `in-progress-4`  
-**Base HEAD:** `633b3a30624a9cf8182233bdd63eee1ced8da396`  
-**Commit status:** No commits created for this increment; current changes are uncommitted.  
+**Reviewed base HEAD:** `ebb5e3a59bf81607dfcf776196fb84326993581c`
+**Current HEAD:** `ebb5e3a59bf81607dfcf776196fb84326993581c` (increment changes are uncommitted).
+**Commit status:** No commits created for this increment.
 **Deployment status:** No deployment or production data/configuration access was performed.
 
 Implementation progress is separate from security severity. A Critical or High finding remains open at that severity until its acceptance criteria and operational evidence are satisfied.
@@ -13,13 +14,16 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Description:** Eliminate shared CouchDB authority and direct database access that bypasses church-scoped application policy.
 - **Severity:** Critical; production release blocker.
 - **Implementation status:** Partially remediated in earlier source work. Arbitrary `/db` proxy access is retired, but the shared Couch identity and direct PouchDB replication remain.
-- **Verification status:** The earlier HTTP containment tests are source evidence only. No isolated CouchDB integration or hostile-client test was run in this increment.
+- **Verification status:** This increment did not access a CouchDB service or run isolated CouchDB integration or hostile-client tests. `/db` is retired and `/api/getDbSession` remains application-session guarded, but the route still issues the shared CouchDB session needed by existing synchronization clients. No safe compatible scoped credential path is integrated in this checkout.
 - **Deployment status:** Not deployed; live grants and configuration are unknown.
-- **Dependencies:** Reviewed tenant-scoped CouchDB architecture; compatible client migration; authorized operations evidence.
+- **Dependencies:** Integrate and validate the existing tenant-scoped branch chain (`33dd9c7f1`, `e67c09929`, `b056bc250` on `in-progress-2`); compatible client migration; isolated CouchDB configuration and authorized operations evidence.
 - **Acceptance:** Raw client credentials cannot read/write across tenants or bypass board, content, and resource projections; validators and database grants enforce ownership.
-- **Source evidence:** `server.js`, `client/src/boards/BoardSyncContext.tsx`, [critical finding](critical-finding-couchdb-proxy.md), [database evidence](database-authorization-evidence.md).
-- **Owner:** Unassigned; requires assignment.
-- **Blockers:** Shared Couch identity and direct replication path remain an independent Critical gap.
+- **Approved board replication direction:** Preserve read-only replication for authorized moderators from private per-church board databases. Route moderation edits and all board administration through server APIs. Keep public attendee and display access on restricted projections. Client selectors and replication filters are not confidentiality boundaries.
+- **Required configuration evidence:** Exact CouchDB version and node auth settings; `require_valid_user`; database `_security`; validators and enforced read-only roles; CORS; JWT issuer/audience/expiry and key custody; per-church and board database provisioning; deployed client versions and replication checkpoints.
+- **Integration recommendation:** Produce a file-level dependency map for the three existing `in-progress-2` commits, carry the independent Board Moderation grant into that complete chain, and validate two synthetic churches plus board and shared Bible access before any cutover. Do not cherry-pick token issuance alone or replace board replication with REST/SSE without evidence.
+- **Source evidence:** `server.js`, `client/src/boards/BoardSyncContext.tsx`, [critical finding](critical-finding-couchdb-proxy.md), [database evidence](database-authorization-evidence.md), [branch compatibility plan](couchdb-branch-compatibility.md).
+- **Owner / target date:** Unassigned; assign a responsible owner and remediation or decision date.
+- **Blockers:** Shared Couch identity/session issuance and direct replication remain an independent Critical gap. Required configuration and deployment evidence is unavailable. The legacy session route was not disabled because current Controller/Board replication callers depend on it; disabling it without the compatible tenant-scoped client/server chain would break those workflows and would not enforce read-only board access.
 - **Relevant commits:** None for this increment.
 
 ## SEC-002 — Board visibility and attendee ownership
@@ -41,13 +45,13 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Description:** Grant human board moderation independently of Controller, Teams, and Services access, while preserving inherited grants.
 - **Severity:** High authorization priority.
 - **Implementation status:** Implemented in source with additive `permissions.boards.moderate`, a shared effective policy, Account/invite controls, board-only route/nav support, and separate destructive board administration checks.
-- **Verification status:** Focused policy, app-session, board-route, Account, Home, direct-route, and BoardPage suites passed under Node 24; the focused client batch passed 160 tests. Client lint and type-check passed. The full client Jest run did not finish after no progress output. Browser/Electron board-only workflows and full repository server checks remain outstanding.
+- **Verification status:** Board-only route, global-context, Home/navigation, Account, BoardSync, BoardPage, BoardController, route-access, and owner-credential focused client suites passed (315 tests across the two focused runs). Server app-session, effective policy, board routes, destructive-route guards, and invitation/access suites passed. The browser fixture failed before launch because Vite/esbuild could not traverse the sandboxed parent directory and then could not resolve package files; Electron acceptance was not run. These results establish application-layer behavior, not the CouchDB boundary.
 - **Deployment status:** Not deployed.
 - **Dependencies:** SEC-001 remains a board-data boundary dependency; later migration into AUTH-001.
 - **Acceptance:** Admin, Full human Controller, eligible Full workstation, or explicit human grant can moderate in their own church; explicit grant alone cannot create/reset/delete/configure boards or enable unrelated application areas.
 - **Source evidence:** `server/boardAccessPolicy.js`, `server/appSessionGuards.js`, `authService.js`, `client/src/pages/Account`, `client/src/utils/sessionRouteAccess.ts`, `client/src/pages/BoardController.tsx`, [authorization contract](authorization-contract.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** End-to-end browser/Electron verification and broader server regression. Invitation create/edit/acceptance is covered by focused local tests.
+- **Blockers:** Browser/Electron board-only acceptance and direct database confidentiality remain outstanding. The shared Couch identity is a SEC-001 release blocker. Invitation create/edit/acceptance is covered by focused local tests.
 - **Relevant commits:** None for this increment.
 
 ## SEC-004 — Board CSRF protection
@@ -83,13 +87,13 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Description:** Keep at least one active administrator across concurrent demotions/removals and commit the audit event atomically.
 - **Severity:** Medium continuity/security risk.
 - **Implementation status:** Firestore transaction path and process-local fallback guard were implemented earlier; emulator transaction tests were added in this increment.
-- **Verification status:** Five emulator-only test cases cover concurrent/stale reductions, final-admin rejection, audit write/rollback, church boundaries, and the recovery promotion/count path. The run was attempted but Firebase CLI could not spawn Java (`java` is unavailable), so no emulator result is claimed.
+- **Verification status:** All five Firestore emulator tests passed under Node `v24.12.0`, Java Temurin `21.0.13.1`, local Firebase CLI `15.13.0`, and Firestore emulator `1.20.4`. Coverage includes concurrent demotion/removal, sole-admin rejection, stale reduction, audit rollback, church isolation, and recovery promotion/count. The CI workflow remains pinned to `firebase-tools@14.4.0`; local verification used the installed 15.13.0 CLI and should be repeated by CI on its pinned version.
 - **Deployment status:** Not deployed.
-- **Dependencies:** Firestore emulator; documented distributed fallback limits.
+- **Dependencies:** CI Firestore emulator verification on the workflow-pinned Firebase CLI; documented distributed fallback limits.
 - **Acceptance:** Concurrent operations cannot leave an active church without an administrator; transaction retries recalculate counts; successful mutations and audit records commit together.
 - **Source evidence:** `authService.js`, `server/adminTransactions.firestore.test.js`, `server/accountTeamLeads.test.js`.
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** Actual Firestore emulator run is a required gate.
+- **Blockers:** No local emulator blocker remains. CI confirmation on its pinned CLI and full repository regression are still pending.
 - **Relevant commits:** None for this increment.
 
 ## SEC-007 — Existing pending administrator invitation audit
@@ -122,16 +126,18 @@ Implementation progress is separate from security severity. A Critical or High f
 
 ## SEC-009 — Active-stream authorization
 
-- **Description:** Replace full schedule SSE payloads with minimal invalidations and revalidate current broad Teams authorization before delivery.
+- **Description:** Use one authenticated Teams/Services SSE lifecycle, minimize invalidation data, and revalidate current authority before protected delivery.
 - **Severity:** High.
-- **Implementation status:** Implemented in source: fresh membership/device resolution at admission, heartbeat and event delivery; 25-second revalidation; 15-minute maximum lifetime; opaque scoped invalidations; Firestore revision bridge across instances; client REST refresh, debounce, in-flight coalescing, stale-response generation checks, and local data clearing on revoke.
-- **Verification status:** Focused Node 24 route/transport/Teams API and protected REST cache-header tests passed; the full Teams API file passed 320 tests with 2 skipped. Controller plan source and Service Plan editor tests passed (187), stream hooks and Teams state passed (53), and client lint/type-check passed. Repository-wide checks remain network-blocked. Emulator event propagation, read/write counts, refresh volume/latency, and production behavior are unmeasured.
+- **Implementation status:** Shared source lifecycle, independent Services authorization, generic protected invalidations, atomic per-family counters, cross-instance listener sharing, bounded retry/coalescing, and client checkpoint-after-success recovery are implemented. A same-instance update for one schedule carries only its ID to the broad Teams channel and refreshes selected schedule detail; multiple IDs, unselected schedules, structural/deletion changes, and cross-instance revisions without resource IDs use the broader authorized bootstrap fallback.
+- **Verification status:** Shared lifecycle/transport/route tests passed (18/18), including targeted schedule projection, duplicate suppression, and mixed-family origin handling; the selected-schedule client state suite passed (37/37), including stale detail after a local edit; Services-only API stream authorization passed; full `server/teamsApi.test.js` passed (320 passed, 2 skipped); two-instance Firestore stream tests passed (2/2); admin Firestore transactions passed (5/5); focused client streaming/Services/Teams tests passed (277/277 plus authenticated stream utility 6/6); Board-only/account/navigation/route/client suites passed (315 focused tests); `App`, `GlobalInfo`, and `ControllerInfo` passed (139/139); client lint and TypeScript passed. The browser board-controller fixture could not run because Vite/esbuild hit the workspace filesystem boundary before browser launch. The full repository server suite and broad browser/Electron regression are not verified.
+- **Targeted refresh and performance status:** The Service Plan Editor/viewer refreshes only the active plan; Teams shares one Services summary read and refreshes templates through the Services stream. Teams requests only selected schedule detail for a single known same-instance schedule update; the broad authorized fallback remains for other events. Mocked incremental counts after page load measured one selected-schedule event at 0 bootstrap + 1 detail request, versus 1 bootstrap + 1 detail for a multi-schedule fallback. A mocked 100-event mixed-family burst emitted 1 Firestore `set`; the two-instance emulator test observed fewer than 40 writes for 40 mixed events. These are reproducible checks, not representative workload measurements. Authorization/Firestore reads, contention, payload sizes, latency, and refresh frequency across multiple subscribers were not measured.
+- **Access-loss behavior:** Explicit revocation and confirmed 403 clear the affected Teams or Services state and invalidate pending results. Stream 401 uses the existing single recovery flow; connectivity/5xx failures preserve authorized state and retry. Account/church identity changes reset scoped state. A disconnected device cannot be remotely wiped.
 - **Deployment status:** Not deployed.
-- **Dependencies:** Firestore emulator for bridge verification; current broad Teams REST authorization.
-- **Acceptance:** No schedule/roster/private payload is sent on Teams stream; denied/expired/revoked subscriber fails closed; each refresh uses current REST authorization; stale responses cannot restore cleared data.
-- **Source evidence:** `server/teamsStreamRoute.js`, `server/teamsSse.js`, `client/src/boards/useTeamsLiveSync.ts`, `client/src/pages/Teams/hooks/useTeamsPageState.ts`, [stream containment](active-stream-containment.md).
-- **Owner:** Unassigned; requires assignment.
-- **Blockers:** Emulator and performance measurements; bounded residual race is between current authorization lookup and subsequent event write.
+- **Dependencies:** Existing authoritative membership/device and Services-view helpers; Firestore emulator verification is complete locally but CI confirmation on its pinned CLI remains. No permission-version shortcut is introduced.
+- **Acceptance:** Teams and Services receive only authorized minimum invalidations; schedule identifiers are limited to broad Teams viewers and never included in the cross-instance revision document. Independent revisions survive missed snapshots and reconnect; each family checkpoint follows a successful authorized refresh; confirmed access loss clears affected state and stale responses cannot restore it. Production behavior and measured workload performance remain release evidence, not inferred source guarantees.
+- **Source evidence:** `server/authenticatedSseRoute.js`, `server/teamsStreamRoute.js`, `server/teamsAuthHandlers.js`, `server/teamsSse.js`, `client/src/utils/authenticatedSse.ts`, `client/src/pages/Services/useServicePlanLiveSync.ts`, `client/src/pages/Teams/hooks/useTeamsLiveSync.ts`, [stream containment](active-stream-containment.md).
+- **Owner:** Unassigned; assign a performance/release evidence owner.
+- **Blockers:** Representative workload measurements; board-only browser/Electron acceptance; broad repository regression. Cross-instance Teams revisions intentionally omit schedule IDs and therefore use the broad fallback. Residual event race is the interval after a successful authoritative check and before the generic event write. Timezone revision SSE was reviewed and left unchanged because it sends only a narrow settings revision to church members/displays and does not carry Teams or Services projections.
 - **Relevant commits:** None for this increment.
 
 ## AUTH-001 — Centralized permission evaluator
@@ -146,6 +152,7 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Source evidence:** [authorization contract](authorization-contract.md).
 - **Owner:** Unassigned; requires assignment.
 - **Blockers:** Separate implementation increment.
+- **Development readiness:** Under the requested complete-before-AUTH-001 sequence, this increment is not ready to close because representative workload evidence, Board-only browser/Electron acceptance, broad repository regression, and CI-pinned emulator confirmation remain open. Once those development gates are completed or explicitly rescoped, SEC-001/SEC-008 production cutover is not a prerequisite for isolated AUTH-001 development.
 - **Relevant commits:** None.
 
 ## AUTH-002 — Durable authentication and sessions

@@ -30,6 +30,7 @@ import {
   abandonPreparedAvailabilityBatch,
   apiFetch,
   authenticatedApiFetch,
+  authenticatedStreamFetch,
   dispatchAvailabilityNotificationBatch,
   createHumanSession,
   getAuthBootstrap,
@@ -515,6 +516,30 @@ describe("api/auth", () => {
 
     expect(recoveryHandler).toHaveBeenCalledTimes(1);
     expect(authErrorHandler).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers a streaming 401 once without consuming the successful body", async () => {
+    setAuthenticatedSessionExpected(true);
+    const recoveryHandler = jest.fn(() => Promise.resolve(true));
+    const unsubscribeRecovery = registerAuthRecoveryHandler(recoveryHandler);
+    const firstBody = { cancel: jest.fn(() => Promise.resolve()) };
+    const streamBody = { getReader: jest.fn() };
+    const retryResponse = { status: 200, ok: true, body: streamBody };
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({ status: 401, ok: false, body: firstBody })
+      .mockResolvedValueOnce(retryResponse);
+
+    try {
+      const response = await authenticatedStreamFetch("api/stream");
+      expect(response).toBe(retryResponse);
+    } finally {
+      unsubscribeRecovery();
+    }
+
+    expect(firstBody.cancel).toHaveBeenCalledTimes(1);
+    expect(streamBody.getReader).not.toHaveBeenCalled();
+    expect(recoveryHandler).toHaveBeenCalledTimes(1);
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
 

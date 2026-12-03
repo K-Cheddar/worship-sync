@@ -10,6 +10,10 @@ import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import * as auth from "../authService.js";
 
+if (process.env.FIRESTORE_EMULATOR_REQUIRED === "true" && !process.env.FIRESTORE_EMULATOR_HOST) {
+  throw new Error("FIRESTORE_EMULATOR_REQUIRED is set but FIRESTORE_EMULATOR_HOST is missing.");
+}
+
 const { COLLECTIONS: C, authHandlers } = auth;
 let counter = 0;
 
@@ -132,7 +136,7 @@ test("Firestore emulator enforces final-admin invariant across concurrent reduct
     .get();
   assert.equal(audit.docs.filter((document) => document.get("type") === "admin_removed").length, 1);
 
-  const soleAdmin = admins.docs[0].get("userId") === adminAId ? adminA : adminB;
+  const soleAdmin = admins[0].get("userId") === adminAId ? adminA : adminB;
   const memberRemovals = await Promise.all([
     call(authHandlers.removeMember, soleAdmin, { params: { userId: memberAId } }),
     call(authHandlers.removeMember, soleAdmin, { params: { userId: memberBId } }),
@@ -252,7 +256,7 @@ test("Firestore emulator serializes competing admin reductions and preserves one
     params: { userId: soleAdminId },
   });
   assert.notEqual(finalAdminAttempt.statusCode, 200);
-  assert.match(finalAdminAttempt.payload.error, /own admin access/i);
+  assert.match(finalAdminAttempt.payload.errorMessage, /own admin access/i);
   assert.equal((await db.collection(C.churches).doc(churchId).get()).get("adminCount"), 1);
   const audit = await db.collection(C.securityEvents)
     .where("churchId", "==", churchId)
@@ -297,7 +301,7 @@ test("Firestore transaction rejects a stale reduction that would remove the fina
   });
   assert.equal(reductionRaceInjected, true);
   assert.equal(result.statusCode, 400);
-  assert.match(result.payload.error, /last admin/i);
+  assert.match(result.payload.errorMessage, /last admin/i);
   const target = await db.collection(C.memberships).doc(`${churchId}_${adminBId}`).get();
   assert.equal(target.get("role"), "admin");
   const church = await db.collection(C.churches).doc(churchId).get();

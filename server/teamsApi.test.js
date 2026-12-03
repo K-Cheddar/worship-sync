@@ -2635,7 +2635,7 @@ test("Services plan stream authorizes Services viewers without granting Teams SS
       stream.writes
         .filter((write) => write.startsWith("data: "))
         .map((write) => JSON.parse(write.slice("data: ".length).trim())),
-      [{ type: "connected", churchId: owner.churchId }],
+      [{ type: "connected" }],
     );
 
     const request = createReq({
@@ -2656,13 +2656,11 @@ test("Services plan stream authorizes Services viewers without granting Teams SS
       servicePlan: { name: "private plan content" },
       member: { name: "private roster data" },
     });
+    await new Promise((resolve) => setImmediate(resolve));
     const events = stream.writes
       .filter((write) => write.startsWith("data: "))
       .map((write) => JSON.parse(write.slice("data: ".length).trim()));
-    assert.deepEqual(events.at(-1), {
-      type: "service-plan-updated",
-      planKey: "sunday@2026-11-01",
-    });
+    assert.deepEqual(events.at(-1), { type: "service-plans-invalidated" });
     assert.equal(JSON.stringify(events).includes("private"), false);
     stream.close();
   }
@@ -6687,7 +6685,7 @@ test("native overlay projection resolves assigned people without opt-in or roste
   assert.equal(projectionJson.includes("Lead"), false);
 });
 
-test("schedule assignment broadcasts a payload-free invalidation over SSE", async (t) => {
+test("schedule assignment broadcasts a minimal selected-schedule invalidation over SSE", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("sse_broadcast");
   const { teamId, positionIds, memberIds } = await seedTeam(context, {
@@ -6761,8 +6759,8 @@ test("schedule assignment broadcasts a payload-free invalidation over SSE", asyn
   assert.equal(assign.statusCode, 200);
   await flushAsyncWork();
   const updates = sseClient.events();
-  assert.deepEqual(updates, [{ type: "teams-data-changed", scope: "teams" }]);
-  assert.equal(JSON.stringify(updates).includes(scheduleId), false);
+  assert.deepEqual(updates, [{ type: "teams-data-changed", scope: "teams", scheduleIds: [scheduleId] }]);
+  assert.equal(JSON.stringify(updates).includes("assignments"), false);
   assert.equal(JSON.stringify(updates).includes(memberIds.Avery), false);
   assert.equal(publicSseClient.events().at(-1)?.type, "service-updated");
 });
@@ -9139,15 +9137,12 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   );
 
   await flushAsyncWork();
-  const createEvent = sseClient.events().find(
-    (event) => event.type === "teams-data-changed" && event.scope === "service-plans",
+  const createEvent = servicePlanSseClient.events().find(
+    (event) => event.type === "service-plans-invalidated",
   );
   assert.ok(createEvent, "expected a service-plans invalidation");
   assert.equal("planKey" in createEvent, false);
-  assert.deepEqual(servicePlanSseClient.events().at(-1), {
-    type: "service-plan-updated",
-    planKey,
-  });
+  assert.equal(sseClient.events().some((event) => event.scope === "service-plans"), false);
 
   const fetched = await callHandler(authHandlers.getServicePlan, {
     context,
@@ -9235,16 +9230,13 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   assert.equal(updated.payload.servicePlan.revision, 2);
   assert.equal(updated.payload.servicePlan.saveOperationId, undefined);
   await flushAsyncWork();
-  const updateEvent = sseClient
+  const updateEvent = servicePlanSseClient
     .events()
-    .filter((event) => event.type === "teams-data-changed" && event.scope === "service-plans")
+    .filter((event) => event.type === "service-plans-invalidated")
     .at(-1);
   assert.ok(updateEvent, "expected a service-plans invalidation after update");
   assert.equal("planKey" in updateEvent, false);
-  assert.deepEqual(servicePlanSseClient.events().at(-1), {
-    type: "service-plan-updated",
-    planKey,
-  });
+  assert.equal(sseClient.events().some((event) => event.scope === "service-plans"), false);
   const recovered = await callHandler(authHandlers.getServicePlan, {
     context,
     params: { planKey },
@@ -9541,10 +9533,8 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   });
   assert.equal(pausedLive.statusCode, 200);
   assert.equal(pausedLive.payload.servicePlan.publicLive.mode, "manual");
-  assert.deepEqual(servicePlanSseClient.events().at(-1), {
-    type: "service-plan-updated",
-    planKey,
-  });
+  await flushAsyncWork();
+  assert.equal(servicePlanSseClient.events().at(-1)?.type, "service-plans-invalidated");
 
   const resumedSchedule = await callHandler(authHandlers.updateServicePlanPublicLive, {
     context,
@@ -9558,10 +9548,8 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
     params: { planKey },
   });
   assert.equal(servicePlanAfterResume.payload.servicePlan.publicLive.mode, "schedule");
-  assert.deepEqual(servicePlanSseClient.events().at(-1), {
-    type: "service-plan-updated",
-    planKey,
-  });
+  await flushAsyncWork();
+  assert.equal(servicePlanSseClient.events().at(-1)?.type, "service-plans-invalidated");
 
   const unknownPublicSnapshotRes = createRes();
   await authHandlers.getPublicServicePlan(
@@ -10141,15 +10129,12 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   removeServiceFlowSseClient(publicToken, deleteSseClient);
 
   await flushAsyncWork();
-  const removeEvent = sseClient
+  const removeEvent = servicePlanSseClient
     .events()
-    .find((event) => event.type === "teams-data-changed" && event.scope === "service-plans");
+    .find((event) => event.type === "service-plans-invalidated");
   assert.ok(removeEvent, "expected a service-plans invalidation after removal");
   assert.equal("planKey" in removeEvent, false);
-  assert.deepEqual(servicePlanSseClient.events().at(-1), {
-    type: "service-plan-removed",
-    planKey,
-  });
+  assert.equal(sseClient.events().some((event) => event.scope === "service-plans"), false);
 
   const afterDelete = await callHandler(authHandlers.getServicePlan, {
     context,

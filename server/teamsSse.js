@@ -1,298 +1,443 @@
 import { createHash, randomUUID } from "node:crypto";
+import { FieldValue } from "firebase-admin/firestore";
 
-// Teams data remains in Firestore. A single revision document per church lets
-// server instances forward only an opaque invalidation; it carries no schedule,
-// roster, service-plan, or assignment data.
+// The document is an invalidation checkpoint only. It contains monotonic
+// counters, not event payloads, schedule IDs, plan IDs, or member information.
 const TEAMS_STREAM_COLLECTION = "teamsStreamInvalidations";
-const instanceId = randomUUID();
-const teamsSseClients = new Map();
-const teamsSseFirestoreListeners = new Map();
-const pendingFirestoreInvalidations = new Map();
-const servicePlanSseClients = new Map();
-const churchServiceTimeZoneSseClients = new Map();
-let getFirestoreForTeamsSse = null;
-const defaultTeamsSseErrorReporter = (message, error) => console.error(message, error);
-let reportTeamsSseError = defaultTeamsSseErrorReporter;
-let invalidationCoalesceMs = 100;
-
-export const configureTeamsSseTransport = ({
-  getFirestore,
-  onError,
-  coalesceMs = 100,
-} = {}) => {
-  getFirestoreForTeamsSse = typeof getFirestore === "function" ? getFirestore : null;
-  reportTeamsSseError = typeof onError === "function" ? onError : defaultTeamsSseErrorReporter;
-  invalidationCoalesceMs = Number.isFinite(coalesceMs) && coalesceMs >= 0 ? coalesceMs : 100;
+const FAMILY_FIELDS = {
+  teams: "teamsRevision",
+  "service-plans": "servicePlansRevision",
+  templates: "templatesRevision",
 };
-
-const getInvalidationDocId = (churchId) =>
+const REVISION_FAMILIES = Object.keys(FAMILY_FIELDS);
+const hashChurchId = (churchId) =>
   createHash("sha256").update(String(churchId)).digest("hex");
+const defaultErrorReporter = (message, error) => console.error(message, error);
 
-const getClients = (clientsByChurch, churchId) => clientsByChurch.get(churchId);
-
-const addClient = (clientsByChurch, churchId, res) => {
-  if (!churchId || !res) return;
-  const clients = clientsByChurch.get(churchId);
-  if (clients) {
-    clients.add(res);
-    return;
-  }
-  clientsByChurch.set(churchId, new Set([res]));
-};
-
-const removeClient = (clientsByChurch, churchId, res) => {
-  const clients = clientsByChurch.get(churchId);
-  if (!clients) return;
-  clients.delete(res);
-  if (clients.size === 0) clientsByChurch.delete(churchId);
-};
-
-const stopFirestoreListenerIfUnused = (churchId) => {
-  if (teamsSseClients.has(churchId)) return;
-  const listener = teamsSseFirestoreListeners.get(churchId);
-  if (!listener) return;
-  teamsSseFirestoreListeners.delete(churchId);
-  listener.unsubscribe();
-};
-
-const startFirestoreListener = (churchId) => {
-  if (!getFirestoreForTeamsSse || teamsSseFirestoreListeners.has(churchId)) return;
-  try {
-    const db = getFirestoreForTeamsSse();
-    const reference = db
-      .collection(TEAMS_STREAM_COLLECTION)
-      .doc(getInvalidationDocId(churchId));
-    let isInitialSnapshot = true;
-    let lastRevision = null;
-    const unsubscribe = reference.onSnapshot(
-      (snapshot) => {
-        const current = snapshot.exists ? snapshot.data() : null;
-        if (isInitialSnapshot) {
-          isInitialSnapshot = false;
-          lastRevision = Number(current?.revision) || 0;
-          return;
-        }
-        const revision = Number(current?.revision) || 0;
-        if (
-          revision === lastRevision ||
-          current?.instanceId === instanceId
-        ) return;
-        lastRevision = revision;
-        const scope = ["teams", "service-plans", "templates"].includes(current?.scope)
-          ? current.scope
-          : "all";
-        emitTeamsInvalidationLocally(churchId, scope);
-      },
-      (error) => reportTeamsSseError("Teams SSE Firestore listener failed.", error),
-    );
-    teamsSseFirestoreListeners.set(churchId, { unsubscribe });
-  } catch (error) {
-    reportTeamsSseError("Could not start the Teams SSE Firestore listener.", error);
-  }
-};
-
-const publishTeamsInvalidation = async (churchId, scope = "all") => {
-  if (!getFirestoreForTeamsSse) return;
-  const db = getFirestoreForTeamsSse();
-  const reference = db
-    .collection(TEAMS_STREAM_COLLECTION)
-    .doc(getInvalidationDocId(churchId));
-  await db.runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(reference);
-    const revision = (Number(snapshot.data()?.revision) || 0) + 1;
-    transaction.set(reference, {
-      churchId,
-      revision,
-      instanceId,
-      scope,
-      updatedAt: new Date().toISOString(),
-    });
+const parseRevisionDocument = (snapshot) => {
+  const data = snapshot?.exists ? snapshot.data() : null;
+  const revisions = {};
+  const trusted = !data || REVISION_FAMILIES.every((family) => {
+    const value = data[FAMILY_FIELDS[family]];
+    return value === undefined || (Number.isSafeInteger(value) && value >= 0);
   });
-};
-
-const queueCrossInstanceInvalidation = (churchId, scope) => {
-  if (!getFirestoreForTeamsSse) return;
-  const pending = pendingFirestoreInvalidations.get(churchId);
-  if (pending) {
-    pending.scope = combineScopes(pending.scope, scope);
-    return;
+  for (const family of REVISION_FAMILIES) {
+    const value = Number(data?.[FAMILY_FIELDS[family]]);
+    revisions[family] = Number.isSafeInteger(value) && value >= 0 ? value : 0;
   }
-  const record = { scope, timer: null };
-  record.timer = setTimeout(() => {
-    pendingFirestoreInvalidations.delete(churchId);
-    void publishTeamsInvalidation(churchId, record.scope).catch((error) =>
-      reportTeamsSseError("Could not publish cross-instance Teams invalidation.", error),
-    );
-  }, invalidationCoalesceMs);
-  pendingFirestoreInvalidations.set(churchId, record);
+  return {
+    revisions,
+    trusted,
+    epoch: typeof data?.epoch === "string" ? data.epoch : null,
+    teamsInstanceId: typeof data?.teamsInstanceId === "string" ? data.teamsInstanceId : null,
+  };
 };
 
-const writeEvent = (client, event) => {
-  if (client.destroyed || client.res.writableEnded || client.res.destroyed) return;
-  try {
-    client.res.write(`data: ${JSON.stringify(event)}\n\n`);
-  } catch (error) {
-    reportTeamsSseError("Could not write Teams SSE event.", error);
-  }
+const changedFamilies = (previous, next) => REVISION_FAMILIES.filter(
+  (family) => previous.revisions[family] !== next.revisions[family],
+);
+
+const scopeForEvent = (type) => {
+  if (String(type || "").startsWith("service-plan-template-")) return "templates";
+  if (String(type || "").startsWith("service-plan-")) return "service-plans";
+  return "teams";
 };
 
-const revokeClient = (client) => {
-  if (client.destroyed) return;
-  writeEvent(client, { type: "access-revoked" });
-  client.destroyed = true;
-  client.res.end();
-};
+/** A transport factory lets emulator tests run two independent server instances. */
+export const createTeamsSseTransport = ({
+  getFirestore = () => null,
+  onError = defaultErrorReporter,
+  coalesceMs = 100,
+  retryBaseMs = 500,
+  retryMaxMs = 30_000,
+  increment = FieldValue.increment,
+  serverTimestamp = FieldValue.serverTimestamp,
+  onFirestoreWrite,
+} = {}) => {
+  const instanceId = randomUUID();
+  const clientsByChurch = new Map();
+  const firestoreListeners = new Map();
+  const observedRevisions = new Map();
+  const pendingWrites = new Map();
+  const timeZoneClients = new Map();
 
-const combineScopes = (first, next) => first === next ? first : "all";
+  const log = (message, error) => {
+    try { onError(message, error); } catch { /* logging must not break delivery */ }
+  };
 
-const deliverTeamsInvalidation = async (client, scope = "all") => {
-  if (client.destroyed || client.res.writableEnded || client.res.destroyed) return;
-  if (client.authorizing) {
-    client.pendingInvalidation = true;
-    client.pendingScope = client.pendingScope
-      ? combineScopes(client.pendingScope, scope)
-      : scope;
-    return;
-  }
-  client.authorizing = true;
-  try {
-    let authorized = false;
-    try {
-      authorized = await client.authorize();
-    } catch (error) {
-      reportTeamsSseError("Teams SSE subscriber authorization failed.", error);
+  const currentCoalesceMs = () => {
+    const value = typeof coalesceMs === "function" ? coalesceMs() : coalesceMs;
+    return Number.isFinite(value) && value >= 0 ? value : 100;
+  };
+
+  const emitTo = (churchId, streamKind, event) => {
+    const clients = clientsByChurch.get(churchId);
+    if (!clients) return;
+    for (const client of clients) {
+      if (client.streamKind === streamKind && !client.isClosed?.()) {
+        Promise.resolve(client.deliverProtectedEvent(event)).catch((error) => {
+          log(`${streamKind} SSE event delivery failed.`, error);
+          client.revoke?.();
+        });
+      }
     }
-    if (!authorized) {
-      revokeClient(client);
+  };
+
+  const emitRevisionSnapshot = (churchId, client, state, initial = false) => {
+    Promise.resolve(client.deliverProtectedEvent({
+      type: "stream-revisions",
+      revisions: state.revisions,
+      trusted: state.trusted,
+      initial,
+    })).catch((error) => {
+      log("Could not deliver SSE revision checkpoint.", error);
+      client.revoke?.();
+    });
+  };
+
+  const deliverFamilyChange = (churchId, family, revision) => {
+    if (family === "teams") {
+      emitTo(churchId, "teams", {
+        type: "teams-data-changed",
+        scope: "teams",
+        revision,
+      });
+    } else if (family === "service-plans") {
+      emitTo(churchId, "services", {
+        type: "service-plans-invalidated",
+        revision,
+      });
+    } else if (family === "templates") {
+      emitTo(churchId, "services", { type: "service-plan-templates-invalidated", revision });
+    }
+  };
+
+  const stopFirestoreListenerIfUnused = (churchId) => {
+    if (clientsByChurch.has(churchId)) return;
+    const listener = firestoreListeners.get(churchId);
+    if (!listener) return;
+    firestoreListeners.delete(churchId);
+    clearTimeout(listener.retryTimer);
+    try { listener.unsubscribe?.(); } catch { /* already closed */ }
+    observedRevisions.delete(churchId);
+  };
+
+  const handleSnapshot = (churchId, listener, snapshot) => {
+    const next = parseRevisionDocument(snapshot);
+    const previous = observedRevisions.get(churchId);
+    observedRevisions.set(churchId, next);
+    listener.retryCount = 0;
+
+    if (!previous) {
+      const clients = clientsByChurch.get(churchId);
+      for (const client of clients || []) emitRevisionSnapshot(churchId, client, next, true);
       return;
     }
-    writeEvent(client, { type: "teams-data-changed", scope });
-  } finally {
-    client.authorizing = false;
-    if (client.pendingInvalidation && !client.destroyed) {
-      client.pendingInvalidation = false;
-      const pendingScope = client.pendingScope || "all";
-      client.pendingScope = null;
-      void deliverTeamsInvalidation(client, pendingScope);
+
+    const changes = changedFamilies(previous, next);
+    const reset = !next.trusted || REVISION_FAMILIES.some(
+      (family) => next.revisions[family] < previous.revisions[family],
+    ) || (previous.epoch && next.epoch && previous.epoch !== next.epoch && changes.length === 0);
+    if (reset) {
+      emitTo(churchId, "teams", { type: "teams-data-changed", scope: "all" });
+      emitTo(churchId, "services", { type: "service-plans-invalidated" });
+      const clients = clientsByChurch.get(churchId);
+      for (const client of clients || []) emitRevisionSnapshot(churchId, client, next, false);
+      return;
     }
-  }
-};
 
-const emitTeamsInvalidationLocally = (churchId, scope = "all") => {
-  const clients = getClients(teamsSseClients, churchId);
-  if (!clients?.size) return;
-  for (const client of clients) void deliverTeamsInvalidation(client, scope);
-};
-
-export const addTeamsSseClient = (churchId, res, { authorize } = {}) => {
-  if (!churchId || !res || typeof authorize !== "function") return;
-  const clients = teamsSseClients.get(churchId) || new Set();
-  clients.add({
-    res,
-    authorize,
-    authorizing: false,
-    pendingInvalidation: false,
-    pendingScope: null,
-    destroyed: false,
-  });
-  teamsSseClients.set(churchId, clients);
-  startFirestoreListener(churchId);
-};
-
-export const removeTeamsSseClient = (churchId, res) => {
-  const clients = teamsSseClients.get(churchId);
-  if (!clients) return;
-  for (const client of clients) {
-    if (client.res === res) {
-      client.destroyed = true;
-      clients.delete(client);
-      break;
+    for (const family of changes) {
+      // The originating instance already delivered its local invalidation.
+      // Suppress only a single known local revision; a multi-revision jump can
+      // include remote work and must still reconcile through the broad path.
+      if (
+        family === "teams" &&
+        next.teamsInstanceId === instanceId &&
+        next.revisions.teams - previous.revisions.teams === 1
+      ) continue;
+      deliverFamilyChange(churchId, family, next.revisions[family]);
     }
-  }
-  if (clients.size === 0) {
-    teamsSseClients.delete(churchId);
+  };
+
+  const scheduleListenerRetry = (churchId, listener) => {
+    if (listener.retryTimer || !clientsByChurch.has(churchId)) return;
+    const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(listener.retryCount, 8));
+    listener.retryCount += 1;
+    listener.retryTimer = setTimeout(() => {
+      listener.retryTimer = null;
+      startFirestoreListener(churchId, listener);
+    }, delay);
+  };
+
+  const startFirestoreListener = (churchId, existingListener = null) => {
+    const database = getFirestore?.();
+    if (!database || !clientsByChurch.has(churchId)) return;
+    const listener = existingListener || firestoreListeners.get(churchId) || {
+      unsubscribe: null,
+      retryTimer: null,
+      retryCount: 0,
+      active: false,
+    };
+    if (listener.active || listener.retryTimer) return;
+    firestoreListeners.set(churchId, listener);
+    listener.active = true;
+    try {
+      const reference = database
+        .collection(TEAMS_STREAM_COLLECTION)
+        .doc(hashChurchId(churchId));
+      listener.unsubscribe = reference.onSnapshot(
+        (snapshot) => {
+          if (firestoreListeners.get(churchId) === listener) handleSnapshot(churchId, listener, snapshot);
+        },
+        (error) => {
+          if (firestoreListeners.get(churchId) !== listener) return;
+          log("Teams/Services SSE Firestore listener failed; retrying.", error);
+          listener.active = false;
+          try { listener.unsubscribe?.(); } catch { /* listener already stopped */ }
+          listener.unsubscribe = null;
+          scheduleListenerRetry(churchId, listener);
+        },
+      );
+    } catch (error) {
+      listener.active = false;
+      log("Could not start the Teams/Services SSE Firestore listener.", error);
+      scheduleListenerRetry(churchId, listener);
+    }
+  };
+
+  const publishInvalidation = async (churchId, families) => {
+    const database = getFirestore?.();
+    if (!database) return;
+    const reference = database
+      .collection(TEAMS_STREAM_COLLECTION)
+      .doc(hashChurchId(churchId));
+    const write = {
+      churchId,
+      epoch: randomUUID(),
+      updatedAt: serverTimestamp(),
+    };
+    for (const family of families) {
+      write[FAMILY_FIELDS[family]] = increment(1);
+    }
+    if (families.includes("teams")) write.teamsInstanceId = instanceId;
+    await reference.set(write, { merge: true });
+    onFirestoreWrite?.({ churchId, families: [...families] });
+  };
+
+  const schedulePendingWrite = (churchId, pending, delay) => {
+    if (pending.timer || pending.writing || pending.families.size === 0) return;
+    pending.timer = setTimeout(() => {
+      pending.timer = null;
+      void flushPendingWrite(churchId, pending);
+    }, delay);
+  };
+
+  const flushPendingWrite = async (churchId, pending) => {
+    if (pending.writing || pending.families.size === 0) return;
+    pending.writing = true;
+    const families = [...pending.families];
+    pending.families.clear();
+    try {
+      await publishInvalidation(churchId, families);
+      pending.retryCount = 0;
+    } catch (error) {
+      log("Could not publish cross-instance Teams/Services invalidation.", error);
+      families.forEach((family) => pending.families.add(family));
+      pending.retryCount += 1;
+    } finally {
+      pending.writing = false;
+      if (pending.families.size > 0) {
+        const delay = pending.retryCount > 0
+          ? Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(pending.retryCount, 8))
+          : currentCoalesceMs();
+        schedulePendingWrite(churchId, pending, delay);
+      } else if (pendingWrites.get(churchId) === pending) {
+        pendingWrites.delete(churchId);
+      }
+    }
+  };
+
+  const queueInvalidation = (churchId, family) => {
+    if (!getFirestore?.() || !FAMILY_FIELDS[family]) return;
+    let pending = pendingWrites.get(churchId);
+    if (!pending) {
+      pending = { families: new Set(), timer: null, writing: false, retryCount: 0 };
+      pendingWrites.set(churchId, pending);
+    }
+    pending.families.add(family);
+    schedulePendingWrite(churchId, pending, currentCoalesceMs());
+  };
+
+  const registerSubscriber = (churchId, client, streamKind) => {
+    if (!churchId || !client) return null;
+    const subscriber = client.deliverProtectedEvent
+      ? client
+      : createLegacySubscriber(churchId, client, streamKind);
+    subscriber.streamKind = streamKind;
+    const clients = clientsByChurch.get(churchId) || new Set();
+    if (clients.has(subscriber)) return subscriber;
+    clients.add(subscriber);
+    clientsByChurch.set(churchId, clients);
+    startFirestoreListener(churchId);
+    const current = observedRevisions.get(churchId);
+    if (current) emitRevisionSnapshot(churchId, subscriber, current, false);
+    return subscriber;
+  };
+
+  const createLegacySubscriber = (churchId, response, streamKind, authorize) => {
+    let closed = false;
+    const write = (event) => {
+      if (closed || response.writableEnded || response.destroyed) return false;
+      try { return response.write(`data: ${JSON.stringify(event)}\n\n`); } catch (error) {
+        log(`${streamKind} SSE response write failed.`, error);
+        return false;
+      }
+    };
+    const subscriber = {
+      res: response,
+      streamKind,
+      isClosed: () => closed || response.writableEnded || response.destroyed,
+      async deliverProtectedEvent(event) {
+        if (subscriber.isClosed()) return;
+        let allowed = false;
+        try { allowed = await (authorize ? authorize() : true); } catch (error) {
+          log(`${streamKind} SSE authorization failed.`, error);
+        }
+        if (!allowed) {
+          write({ type: "access-revoked" });
+          closed = true;
+          response.end?.();
+          detachSubscriber(churchId, subscriber);
+          return;
+        }
+        write(event);
+      },
+      revoke() {
+        if (closed) return;
+        write({ type: "access-revoked" });
+        closed = true;
+        response.end?.();
+        detachSubscriber(churchId, subscriber);
+      },
+      close() { closed = true; },
+    };
+    return subscriber;
+  };
+
+  const detachSubscriber = (churchId, subscriberOrResponse) => {
+    const clients = clientsByChurch.get(churchId);
+    if (!clients) return;
+    for (const client of clients) {
+      if (client === subscriberOrResponse || client.res === subscriberOrResponse) clients.delete(client);
+    }
+    if (clients.size === 0) clientsByChurch.delete(churchId);
     stopFirestoreListenerIfUnused(churchId);
-  }
-};
+  };
 
-export const addServicePlanSseClient = (churchId, res) => {
-  addClient(servicePlanSseClients, churchId, res);
-};
+  const addTeamsSseClient = (churchId, client, { authorize } = {}) => {
+    const subscriber = client.deliverProtectedEvent
+      ? client
+      : createLegacySubscriber(churchId, client, "teams", authorize);
+    registerSubscriber(churchId, subscriber, "teams");
+  };
 
-export const removeServicePlanSseClient = (churchId, res) => {
-  removeClient(servicePlanSseClients, churchId, res);
-};
+  const removeTeamsSseClient = (churchId, client) => detachSubscriber(churchId, client);
+  const addServicePlanSseClient = (churchId, client) => registerSubscriber(churchId, client, "services");
+  const removeServicePlanSseClient = (churchId, client) => detachSubscriber(churchId, client);
 
-export const addChurchServiceTimeZoneSseClient = (churchId, res) => {
-  addClient(churchServiceTimeZoneSseClients, churchId, res);
-};
-
-export const removeChurchServiceTimeZoneSseClient = (churchId, res) => {
-  removeClient(churchServiceTimeZoneSseClients, churchId, res);
-};
-
-export const emitChurchServiceTimeZoneInvalidation = (
-  churchId,
-  serviceTimeZoneRevision,
-) => {
-  const clients = churchServiceTimeZoneSseClients.get(churchId);
-  if (!clients?.size || typeof serviceTimeZoneRevision !== "string") return;
-
-  const event = JSON.stringify({
-    type: "service-time-zone-revision",
-    churchId,
-    serviceTimeZoneRevision,
-  });
-
-  clients.forEach((client) => {
-    try {
-      client.write(`data: ${event}\n\n`);
-    } catch (error) {
-      reportTeamsSseError("Could not write church service timezone SSE event:", error);
+  const emitTeamsEvent = (churchId, type, payload = {}) => {
+    if (!churchId) return;
+    const scope = scopeForEvent(type);
+    if (scope === "teams") {
+      const scheduleId = type === "schedule-updated" &&
+        typeof payload?.schedule?.scheduleId === "string"
+        ? payload.schedule.scheduleId.trim()
+        : "";
+      emitTo(churchId, "teams", {
+        type: "teams-data-changed",
+        scope,
+        ...(scheduleId ? { scheduleIds: [scheduleId] } : {}),
+      });
+    } else if (scope === "service-plans") {
+      emitTo(churchId, "services", { type: "service-plans-invalidated" });
+    } else {
+      emitTo(churchId, "services", { type: "service-plan-templates-invalidated" });
     }
-  });
-};
+    queueInvalidation(churchId, scope);
+  };
 
-/** Emits only a generic invalidation to Teams clients, never producer payloads. */
-export const emitTeamsEvent = (churchId, type, _payload = {}) => {
-  if (!churchId) return;
-  const eventType = String(type || "");
-  const scope = eventType.startsWith("service-plan-template-")
-    ? "templates"
-    : eventType.startsWith("service-plan-")
-      ? "service-plans"
-      : "teams";
-  emitTeamsInvalidationLocally(churchId, scope);
-  queueCrossInstanceInvalidation(churchId, scope);
-};
+  const emitServicePlanEvent = (churchId, type, payload = {}) => {
+    if (
+      !churchId ||
+      (type !== "service-plan-updated" && type !== "service-plan-removed") ||
+      typeof payload.planKey !== "string" ||
+      !payload.planKey.trim()
+    ) return;
+    emitTeamsEvent(churchId, type);
+  };
 
-/**
- * Services keeps its own plan-key channel. The Teams stream receives only a
- * generic invalidation so its subscriber must use its current authorized APIs.
- */
-export const emitServicePlanEvent = (churchId, type, payload = {}) => {
-  if (
-    !churchId ||
-    (type !== "service-plan-updated" && type !== "service-plan-removed") ||
-    typeof payload.planKey !== "string" ||
-    !payload.planKey.trim()
-  ) return;
+  const addTimeZoneClient = (churchId, client) => {
+    const clients = timeZoneClients.get(churchId) || new Set();
+    clients.add(client);
+    timeZoneClients.set(churchId, clients);
+  };
 
-  emitTeamsEvent(churchId, type);
+  const removeTimeZoneClient = (churchId, client) => {
+    const clients = timeZoneClients.get(churchId);
+    if (!clients) return;
+    clients.delete(client);
+    if (clients.size === 0) timeZoneClients.delete(churchId);
+  };
 
-  const clients = servicePlanSseClients.get(churchId);
-  if (!clients?.size) return;
-
-  const event = JSON.stringify({
-    type,
-    planKey: payload.planKey,
-  });
-
-  clients.forEach((client) => {
-    try {
-      client.write(`data: ${event}\n\n`);
-    } catch (error) {
-      reportTeamsSseError("Could not write Services plan SSE event:", error);
+  const emitChurchServiceTimeZoneInvalidation = (churchId, revision) => {
+    const clients = timeZoneClients.get(churchId);
+    if (!clients?.size || typeof revision !== "string") return;
+    const event = `data: ${JSON.stringify({
+      type: "service-time-zone-revision",
+      churchId,
+      serviceTimeZoneRevision: revision,
+    })}\n\n`;
+    for (const client of clients) {
+      try { client.write(event); } catch (error) {
+        log("Could not write church service timezone SSE event.", error);
+      }
     }
-  });
+  };
+
+  return {
+    addTeamsSseClient,
+    removeTeamsSseClient,
+    addServicePlanSseClient,
+    removeServicePlanSseClient,
+    addChurchServiceTimeZoneSseClient: addTimeZoneClient,
+    removeChurchServiceTimeZoneSseClient: removeTimeZoneClient,
+    emitChurchServiceTimeZoneInvalidation,
+    emitTeamsEvent,
+    emitServicePlanEvent,
+    getActiveListenerCount: () => [...firestoreListeners.values()].filter((listener) => listener.active).length,
+    getPendingWriteCount: () => pendingWrites.size,
+  };
 };
+
+const defaultConfig = { getFirestore: null, onError: defaultErrorReporter, coalesceMs: 100 };
+const defaultTransport = createTeamsSseTransport({
+  getFirestore: () => defaultConfig.getFirestore?.(),
+  onError: (message, error) => defaultConfig.onError(message, error),
+  coalesceMs: () => defaultConfig.coalesceMs,
+});
+
+export const configureTeamsSseTransport = ({ getFirestore, onError, coalesceMs = 100 } = {}) => {
+  defaultConfig.getFirestore = typeof getFirestore === "function" ? getFirestore : null;
+  defaultConfig.onError = typeof onError === "function" ? onError : defaultErrorReporter;
+  defaultConfig.coalesceMs = Number.isFinite(coalesceMs) && coalesceMs >= 0 ? coalesceMs : 100;
+};
+
+export const addTeamsSseClient = (...args) => defaultTransport.addTeamsSseClient(...args);
+export const removeTeamsSseClient = (...args) => defaultTransport.removeTeamsSseClient(...args);
+export const addServicePlanSseClient = (...args) => defaultTransport.addServicePlanSseClient(...args);
+export const removeServicePlanSseClient = (...args) => defaultTransport.removeServicePlanSseClient(...args);
+export const addChurchServiceTimeZoneSseClient = (...args) => defaultTransport.addChurchServiceTimeZoneSseClient(...args);
+export const removeChurchServiceTimeZoneSseClient = (...args) => defaultTransport.removeChurchServiceTimeZoneSseClient(...args);
+export const emitChurchServiceTimeZoneInvalidation = (...args) => defaultTransport.emitChurchServiceTimeZoneInvalidation(...args);
+export const emitTeamsEvent = (...args) => defaultTransport.emitTeamsEvent(...args);
+export const emitServicePlanEvent = (...args) => defaultTransport.emitServicePlanEvent(...args);

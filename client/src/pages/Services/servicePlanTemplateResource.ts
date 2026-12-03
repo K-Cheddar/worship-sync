@@ -7,6 +7,7 @@ export type ServicePlanTemplateResource = {
   loading: boolean;
   error: unknown | null;
   ensureLoaded: () => Promise<void>;
+  refresh?: () => Promise<void>;
   upsert?: (template: ServicePlanTemplate) => void;
   remove?: (templateId: string) => void;
 };

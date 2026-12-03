@@ -46,6 +46,7 @@ import {
   subscribeServerTimeOffset,
 } from "../utils/serverTime";
 import { getServicePlanKey } from "../utils/servicePlanKeys";
+import { getApiErrorStatus } from "../utils/apiErrorToast";
 import { calendarDateInTimeZone, serviceDateTimeInTimeZone } from "../utils/teamScheduleOccurrences";
 import { formatPlainDate, parsePlainDate } from "../utils/plainDate";
 import ServicePublicView from "./ServicePublicView";
@@ -248,7 +249,7 @@ type ViewerData = {
   isLoadingPlan: boolean;
   planError: string | null;
   liveConnectionState: ServicePlanLiveConnectionState;
-  refresh: () => Promise<void>;
+  refresh: () => Promise<boolean>;
 };
 
 type ViewerPlanState =
@@ -303,7 +304,7 @@ const useCurrentServiceViewerData = (
   const refreshInFlightRef = useRef<{
     churchId: string;
     planKey: string;
-    promise: Promise<void>;
+    promise: Promise<boolean>;
   } | null>(null);
   const lastRefreshAtRef = useRef(0);
   const lastScopeKeyRef = useRef(scopeKey);
@@ -324,7 +325,7 @@ const useCurrentServiceViewerData = (
     force?: boolean;
     preserveLoadedPlan?: boolean;
   }) => {
-    if (!churchId || !canViewServices || !activePlanKey) return;
+    if (!churchId || !canViewServices || !activePlanKey) return true;
     const inFlight = refreshInFlightRef.current;
     if (
       !options?.force &&
@@ -364,7 +365,7 @@ const useCurrentServiceViewerData = (
           requestId !== detailRequestIdRef.current ||
           scopeKeyRef.current !== scopeKey ||
           activePlanKeyRef.current !== activePlanKey
-        ) return;
+        ) return false;
         if (requiresDetailedSnapshot && response.plan && !response.snapshot) {
           planCacheRef.current.set(activePlanKey, {
             plan: response.plan,
@@ -378,7 +379,7 @@ const useCurrentServiceViewerData = (
             publicSnapshot: null,
             message: "Detailed service information is unavailable.",
           });
-          return;
+          return true;
         }
         const publicSnapshot = response.snapshot ?? null;
         planCacheRef.current.set(activePlanKey, {
@@ -392,13 +393,28 @@ const useCurrentServiceViewerData = (
           plan: response.plan,
           publicSnapshot,
         });
+        return true;
       })
       .catch((error: unknown) => {
         if (
           requestId !== detailRequestIdRef.current ||
           scopeKeyRef.current !== scopeKey ||
           activePlanKeyRef.current !== activePlanKey
-        ) return;
+        ) return false;
+        if (getApiErrorStatus(error) === 403 || getApiErrorStatus(error) === 404) {
+          planCacheRef.current.delete(activePlanKey);
+          setPlanState({
+            kind: "error",
+            scopeKey,
+            planKey: activePlanKey,
+            plan: null,
+            publicSnapshot: null,
+            message: getApiErrorStatus(error) === 403
+              ? "Access to this service has changed."
+              : "This service is no longer available.",
+          });
+          return true;
+        }
         setPlanState((current) => {
           const hasCurrentPlan =
             current.kind !== "idle" &&
@@ -421,6 +437,7 @@ const useCurrentServiceViewerData = (
             message: getErrorMessage(error, "Could not load this service plan."),
           };
         });
+        return false;
       })
       .finally(() => {
         if (requestId === detailRequestIdRef.current) {
@@ -448,21 +465,39 @@ const useCurrentServiceViewerData = (
   const handleStreamEvent = useCallback(
     (event: ServicePlanStreamEvent) => {
       if (event.type === "connected") {
-        const inFlight = refreshInFlightRef.current;
-        if (inFlight?.churchId === churchId && inFlight.planKey === activePlanKey) return;
-        void refresh({ force: true, preserveLoadedPlan: true });
+        return refresh({ preserveLoadedPlan: true });
+      }
+      if (event.type === "access-revoked") {
+        detailRequestIdRef.current += 1;
+        planCacheRef.current.clear();
+        refreshInFlightRef.current = null;
+        if (activePlanKey) {
+          setPlanState({
+            kind: "error",
+            scopeKey,
+            planKey: activePlanKey,
+            plan: null,
+            publicSnapshot: null,
+            message: "Access to this service has changed.",
+          });
+        } else {
+          setPlanState({ kind: "idle" });
+        }
         return;
       }
+      if (event.type === "service-plan-templates-invalidated") return true;
       if (isServicePlanInvalidationEvent(event)) {
         if (event.type === "service-plan-removed") {
           planCacheRef.current.delete(event.planKey);
         }
-        if (event.planKey === activePlanKeyRef.current) {
-          void refresh({ force: true, preserveLoadedPlan: true });
-        }
+        if (
+          event.type === "service-plans-invalidated" ||
+          event.planKey === activePlanKeyRef.current
+        ) return refresh({ force: true, preserveLoadedPlan: true });
       }
+      return undefined;
     },
-    [activePlanKey, churchId, refresh],
+    [activePlanKey, refresh, scopeKey],
   );
 
   const { connectionState: liveConnectionState } = useServicePlanLiveSync(

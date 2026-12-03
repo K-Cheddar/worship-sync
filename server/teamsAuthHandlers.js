@@ -28,6 +28,10 @@ import {
   removeChurchServiceTimeZoneSseClient,
 } from "./teamsSse.js";
 import {
+  createAuthenticatedSseRouteHandler,
+  createServicesSseEventPolicy,
+} from "./authenticatedSseRoute.js";
+import {
   addServiceFlowSseClient,
   emitServiceFlowUpdated,
   removeServiceFlowSseClient,
@@ -21772,48 +21776,20 @@ export const createTeamsAuthHandlers = ({
     },
 
     async streamServicePlanUpdates(req, res) {
-      const churchId = req.params.churchId;
-      let subscriber = null;
-      let heartbeat = null;
-      let streamStarted = false;
-      let closed = false;
-      const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        if (heartbeat) clearInterval(heartbeat);
-        if (subscriber) removeServicePlanSseClient(churchId, subscriber);
-      };
-
-      try {
-        await requireServicesView(req, churchId);
-        res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Connection", "keep-alive");
-        res.flushHeaders?.();
-        streamStarted = true;
-
-        subscriber = { write: (chunk) => res.write(chunk) };
-        addServicePlanSseClient(churchId, subscriber);
-        heartbeat = setInterval(() => {
-          res.write(": keep-alive\n\n");
-        }, 25000);
-        req.on("close", () => {
-          cleanup();
-          res.end();
-        });
-        res.write(`data: ${JSON.stringify({ type: "connected", churchId })}\n\n`);
-      } catch (error) {
-        cleanup();
-        if (streamStarted) {
-          res.end();
-          return;
-        }
-        return sendTeamsJsonError(
-          res,
-          error,
-          "Could not open the service plan update stream.",
-        );
-      }
+      const handleStream = createAuthenticatedSseRouteHandler({
+        policy: createServicesSseEventPolicy(async (freshReq, churchId) => {
+          const principal = await requireServicesView(freshReq, churchId);
+          if (
+            !principal ||
+            principal.churchId !== churchId ||
+            !["human", "workstation"].includes(principal.sessionKind)
+          ) return null;
+          return principal;
+        }),
+        addClient: addServicePlanSseClient,
+        removeClient: removeServicePlanSseClient,
+      });
+      return handleStream(req, res);
     },
 
     async updateChurchServiceTimeZone(req, res) {

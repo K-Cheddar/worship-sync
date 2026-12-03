@@ -7,11 +7,13 @@ import {
 import type { TeamSchedule } from "../../../api/authTypes";
 export type TeamsStreamEvent =
   | { type: "connected"; churchId?: string }
-  | { type: "teams-data-changed"; scope?: "teams" | "service-plans" | "templates" | "all" }
+  | { type: "teams-data-changed"; scope?: "teams" | "service-plans" | "templates" | "all"; revision?: number; scheduleIds?: string[] }
+  | { type: "stream-revisions"; revisions: Partial<Record<"teams" | "service-plans" | "templates", number>>; trusted: boolean; initial: boolean }
   | { type: "access-revoked" }
   | { type: "schedule-updated"; schedule: TeamSchedule }
   | { type: "schedule-removed"; scheduleId: string }
   | { type: "team-positions-reordered" }
+  | { type: "service-plans-invalidated"; revision?: number }
   | { type: "service-plan-updated"; planKey: string; saveOperationId?: string }
   | { type: "service-plan-removed"; planKey: string }
   | { type: "service-plan-template-updated"; templateId: string }
@@ -83,7 +85,7 @@ export const isServicePlanTemplateRemovedEvent = (
  */
 export const useTeamsLiveSync = (
   churchId: string | null | undefined,
-  onMessage: (event: TeamsStreamEvent) => void,
+  onMessage: (event: TeamsStreamEvent) => boolean | void | Promise<boolean | void>,
   canUseTeamsLiveSync: boolean,
 ) => {
   const authContext = useContext(GlobalInfoContext);
@@ -103,7 +105,55 @@ export const useTeamsLiveSync = (
     let interrupted = false;
     let disposed = false;
     let accessRevoked = false;
+    const lastReconciledRevisions: Record<"teams" | "service-plans" | "templates", number | null> = {
+      teams: null,
+      "service-plans": null,
+      templates: null,
+    };
+    let messageQueue = Promise.resolve();
     let closeStream = () => {};
+    const queueMessage = (event: TeamsStreamEvent) => {
+      messageQueue = messageQueue.then(async () => {
+        if (disposed) return;
+        if (event.type === "stream-revisions") {
+          const revisions = (event as {
+            revisions?: Partial<Record<"teams" | "service-plans" | "templates", number>>;
+          }).revisions;
+          for (const family of ["teams", "service-plans", "templates"] as const) {
+            const revision = revisions?.[family];
+            if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) continue;
+            const previous = lastReconciledRevisions[family];
+            if (
+              event.trusted &&
+              !event.initial &&
+              previous !== null &&
+              revision === previous
+            ) continue;
+            const result = await onMessageRef.current({
+              type: "teams-data-changed",
+              scope: family,
+              revision,
+            });
+            if (result === true) lastReconciledRevisions[family] = revision;
+          }
+          return;
+        }
+
+        const result = await onMessageRef.current(event);
+        if (
+          result === true &&
+          event.type === "teams-data-changed" &&
+          Number.isSafeInteger(event.revision)
+        ) {
+          const family = event.scope === "service-plans" || event.scope === "templates"
+            ? event.scope
+            : "teams";
+          lastReconciledRevisions[family] = event.revision as number;
+        }
+      }).catch(() => {
+        // Leave the revision checkpoint unchanged so a reconnect can retry.
+      });
+    };
     setConnectionState("connecting");
     setReconnectVersion(0);
     setConnectionFailure(null);
@@ -135,6 +185,11 @@ export const useTeamsLiveSync = (
             failure.kind === "invalid-response"
           ) {
             setConnectionState("unavailable");
+            if (failure.kind === "permission") {
+              accessRevoked = true;
+              closeStream();
+              onMessageRef.current({ type: "access-revoked" });
+            }
             return;
           }
           interrupted = true;
@@ -150,9 +205,9 @@ export const useTeamsLiveSync = (
               setConnectionFailure("permission");
               closeStream();
             }
-            onMessageRef.current(data);
+            queueMessage(data);
           } catch {
-            onMessageRef.current({ type: "unknown" });
+            queueMessage({ type: "unknown" });
           }
         },
       },
