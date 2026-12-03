@@ -6,17 +6,23 @@ import {
   resolveSmsMemberEligibility,
 } from "./smsEligibility.js";
 import {
+  churchMessagingConfigurationFingerprint,
   isChurchMessagingReady,
   normalizeChurchMessagingConfig,
 } from "./churchMessagingConfig.js";
 import { buildTeamIntakeSms, measureSmsMessage } from "./smsMessage.js";
 import {
   createFakeSmsProvider,
+  createSmsProviderForConfig,
   createTwilioSmsProvider,
+  getTwilioServerReadiness,
   SMS_PROVIDER_REQUEST_TIMEOUT_MS,
   normalizeTwilioStatus,
   resolveTwilioAccountConfiguration,
   resolveTwilioStatusCallbackUrl,
+  resolveTwilioWebhookAuthToken,
+  resolveTwilioWebhookAuthTokens,
+  validateTwilioWebhookSignatureForConfiguredTokens,
   validateTwilioWebhookSignature,
 } from "./smsProvider.js";
 import {
@@ -25,6 +31,33 @@ import {
 } from "./smsDeliveryAttempts.js";
 
 const member = (phoneNumber) => ({ memberId: "member_1", phoneNumber });
+
+const verifiedConfig = (overrides = {}) => {
+  const value = {
+    churchId: "church_1",
+    provider: "twilio",
+    twilioAccountSid: `AC${"a".repeat(32)}`,
+    messagingServiceId: `MG${"b".repeat(32)}`,
+    senderPhoneNumber: "+19545551234",
+    registrationStatus: "approved",
+    manualSmsEnabled: true,
+    revision: 2,
+    configRevision: 1,
+    ...overrides,
+  };
+  value.providerVerification = {
+    status: "verified",
+    accountSid: value.twilioAccountSid,
+    messagingServiceId: value.messagingServiceId,
+    senderPhoneNumber: value.senderPhoneNumber,
+    senderPoolPhoneNumbers: [value.senderPhoneNumber],
+    configurationFingerprint: churchMessagingConfigurationFingerprint(value),
+    configRevision: value.configRevision,
+    inboundCallbackUrl: "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound",
+    inboundCallbackVerified: true,
+  };
+  return value;
+};
 
 test("SMS eligibility requires a church-scoped opted-in consent", () => {
   assert.equal(
@@ -118,23 +151,20 @@ test("invalid and missing member phone numbers are not eligible", () => {
   );
 });
 
-test("church messaging config is server-side and only approved enabled configs send", () => {
-  const config = normalizeChurchMessagingConfig({
-    churchId: "church_1",
-    provider: "twilio",
-    providerAccountId: "AC123",
-    messagingServiceId: "MG123",
-    registrationStatus: "approved",
-    enabled: true,
-    authToken: "must-not-survive-normalization",
-  });
+test("church messaging config requires current account, sender, callback, and approved registration verification", () => {
+  const config = normalizeChurchMessagingConfig({ ...verifiedConfig(), authToken: "must-not-survive-normalization" });
   assert.equal(isChurchMessagingReady(config), true);
   assert.equal(config.authToken, undefined);
-  assert.equal(config.twilioAccountSid, "AC123");
+  assert.equal(config.twilioAccountSid, verifiedConfig().twilioAccountSid);
   assert.equal(
     isChurchMessagingReady({ ...config, registrationStatus: "pending" }),
     false,
   );
+  assert.equal(isChurchMessagingReady({ ...config, senderPhoneNumber: "+19545550000" }), false);
+  assert.equal(isChurchMessagingReady({ ...config, providerVerification: null }), false);
+  assert.equal(isChurchMessagingReady(normalizeChurchMessagingConfig({
+    ...verifiedConfig(), senderPhoneNumber: "not-a-phone",
+  })), false);
 });
 
 test("centralized intake SMS contains a personalized URL and exposes segment length", () => {
@@ -210,6 +240,7 @@ test("fake provider is deterministic and Twilio responses normalize inside the p
     parentAccountSid: "AC_parent",
     authToken: "token",
     messagingServiceId: "MG123",
+    senderPhoneNumber: "+19545551234",
     clientFactory: (...args) => {
       factoryArgs = args;
       return {
@@ -227,7 +258,7 @@ test("fake provider is deterministic and Twilio responses normalize inside the p
     { providerMessageId: "SM123", status: "accepted" },
   );
   assert.equal(created[0].messagingServiceSid, "MG123");
-  assert.equal(created[0].from, undefined);
+  assert.equal(created[0].from, "+19545551234");
   assert.deepEqual(factoryArgs, [
     "AC_parent",
     "token",
@@ -376,4 +407,55 @@ test("Twilio adapter requires explicit REST rejection evidence, not a code alone
     await assert.rejects(provider.sendMessage({ to: "+14155550124", body: "test" }), (error) =>
       error.definitiveRejection === expected && error.retryable === expectedRetryable);
   }
+});
+
+test("Twilio target accounts and webhook signing tokens are explicitly account scoped", () => {
+  const parentSid = `AC${"a".repeat(32)}`;
+  const churchSid = `AC${"b".repeat(32)}`;
+  const env = {
+    NODE_ENV: "production",
+    TWILIO_ACCOUNT_SID: parentSid,
+    TWILIO_AUTH_TOKEN: "parent-auth-token",
+    TWILIO_WEBHOOK_AUTH_TOKENS_JSON: JSON.stringify({ [churchSid]: "church-auth-token" }),
+    TWILIO_INBOUND_CALLBACK_URL: "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound",
+    TWILIO_STATUS_CALLBACK_URL: "https://www.worshipsync.net/api/webhooks/twilio/sms-status",
+  };
+  assert.equal(resolveTwilioWebhookAuthToken({ accountSid: churchSid, env }), "church-auth-token");
+  assert.equal(resolveTwilioWebhookAuthToken({ accountSid: parentSid, env }), "parent-auth-token");
+  assert.equal(resolveTwilioWebhookAuthToken({ accountSid: `AC${"c".repeat(32)}`, env }), "");
+  assert.equal(getTwilioServerReadiness({ config: verifiedConfig({ twilioAccountSid: churchSid }), env }).ready, true);
+  assert.throws(() => createSmsProviderForConfig({
+    config: { provider: "twilio", senderPhoneNumber: "+19545551234" },
+    env: { ...env, TWILIO_MESSAGING_SERVICE_SID: `MG${"d".repeat(32)}`, TWILIO_FROM_NUMBER: "+19545551234" },
+  }), /church-specific SMS sending configuration is incomplete/i);
+  assert.throws(() => createSmsProviderForConfig({
+    config: { provider: "twilio", twilioAccountSid: churchSid },
+    env: { ...env, TWILIO_FROM_NUMBER: "+19545551234" },
+  }), /church-specific SMS sending configuration is incomplete/i);
+});
+
+test("webhook token rotation is scoped to one known account and rejects ambiguous signatures", () => {
+  const accountSid = `AC${"b".repeat(32)}`;
+  const env = {
+    TWILIO_ACCOUNT_SID: `AC${"a".repeat(32)}`,
+    TWILIO_AUTH_TOKEN: "primary-account-token",
+    TWILIO_WEBHOOK_AUTH_TOKENS_JSON: JSON.stringify({
+      [accountSid]: ["current-account-token", "secondary-account-token"],
+    }),
+  };
+  assert.deepEqual(resolveTwilioWebhookAuthTokens({ accountSid, env }), [
+    "current-account-token", "secondary-account-token",
+  ]);
+  assert.deepEqual(resolveTwilioWebhookAuthTokens({ accountSid: env.TWILIO_ACCOUNT_SID, env }), [
+    "primary-account-token",
+  ]);
+  assert.deepEqual(resolveTwilioWebhookAuthTokens({ accountSid: `AC${"c".repeat(32)}`, env }), []);
+  assert.equal(validateTwilioWebhookSignatureForConfiguredTokens({
+    authTokens: ["old", "new"], signature: "signature", url: "https://example.test/hook", params: {},
+    validateSignature: ({ authToken }) => authToken === "new",
+  }), true);
+  assert.equal(validateTwilioWebhookSignatureForConfiguredTokens({
+    authTokens: ["old", "new"], signature: "signature", url: "https://example.test/hook", params: {},
+    validateSignature: () => true,
+  }), false);
 });

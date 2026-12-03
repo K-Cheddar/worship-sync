@@ -15,6 +15,14 @@ process.env.RESEND_API_KEY = "";
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  configureTwilioTestEnvironment,
+  createReadyChurchMessagingConfig,
+  TEST_TWILIO_CHURCH_ACCOUNT_SID,
+  TEST_TWILIO_CHURCH_AUTH_TOKEN,
+  TEST_TWILIO_MESSAGING_SERVICE_SID,
+  TEST_TWILIO_SENDER_PHONE_NUMBER,
+} from "./testSmsConfiguration.js";
 import express from "express";
 import twilio from "twilio";
 import { createHash, randomBytes } from "node:crypto";
@@ -83,6 +91,8 @@ import { createVolunteerContactIndex, volunteerContactIndexFields } from "./volu
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
 import { schedulingCycleIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
+
+configureTwilioTestEnvironment();
 
 // Minimal stand-in for an SSE response: captures the `data:` frames the teams
 // broadcaster writes. Shares the same teamsSse.js singleton the handlers use.
@@ -15310,14 +15320,8 @@ test("Phase 6A replacement preparation rechecks vacancy, eligibility, conflicts,
   await setDoc(COLLECTIONS.teamRosterMembers, recurringId, { recurringAvailability: {} }, { merge: true });
 
   const phoneNumber = "+19545551377";
-  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId, {
-    churchId: context.churchId,
-    provider: "twilio",
-    providerAccountId: "AC_test",
-    messagingServiceId: "MG_test",
-    registrationStatus: "approved",
-    enabled: true,
-  });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, context.churchId,
+    createReadyChurchMessagingConfig({ churchId: context.churchId }));
   await setDoc(COLLECTIONS.teamRosterMembers, qualifiedId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: context.churchId, phoneNumber, status: "opted_in" });
   const provider = createFakeSmsProvider({ response: { providerMessageId: "SM_phase6a", status: "accepted" } });
@@ -15776,10 +15780,8 @@ test("Phase 7A.1 SMS replacement invitations use the shared accountless response
   const phoneNumber = "+19545551731";
   await setDoc(COLLECTIONS.teamRosterMembers, candidateId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: leader.churchId, phoneNumber, status: "opted_in" });
-  await setDoc(COLLECTIONS.churchMessagingConfigs, leader.churchId, {
-    churchId: leader.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, leader.churchId,
+    createReadyChurchMessagingConfig({ churchId: leader.churchId }));
 
   const prepare = (channel = "sms") => callHandler(authHandlers.prepareReplacementInvitation, { context: leader,
     body: { scheduleId: assigned.scheduleId, occurrenceId: assigned.occurrenceId,
@@ -15914,10 +15916,8 @@ test("public replacement responses require the stored invitation expiry even whe
   const phoneNumber = "+19545551732";
   await setDoc(COLLECTIONS.teamRosterMembers, candidateId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: leader.churchId, phoneNumber, status: "opted_in" });
-  await setDoc(COLLECTIONS.churchMessagingConfigs, leader.churchId, {
-    churchId: leader.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, leader.churchId,
+    createReadyChurchMessagingConfig({ churchId: leader.churchId }));
 
   const prepareAndSend = async () => {
     const prepared = await callHandler(authHandlers.prepareReplacementInvitation, { context: leader,
@@ -16457,10 +16457,8 @@ test("Phase 3B schedule messaging uses current Team ownership through production
   const foreign = await createAdminContext("phase3b_foreign");
   const phoneNumber = "+19545551333";
   await seedSmsConsentForServerTests({ churchId: admin.churchId, phoneNumber, status: "opted_in" });
-  await setDoc("churchMessagingConfigs", admin.churchId, {
-    churchId: admin.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  });
+  await setDoc("churchMessagingConfigs", admin.churchId,
+    createReadyChurchMessagingConfig({ churchId: admin.churchId }));
   const fake = createFakeSmsProvider({ response: { providerMessageId: "SM_phase3b", status: "accepted" } });
   const emails = [];
   setSmsProviderForServerTests(fake);
@@ -16650,14 +16648,8 @@ test("Phase 3C schedule SMS review uses current Team access and never sends", as
   await setDoc("teamRosterMembers", assigned.memberId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: admin.churchId, phoneNumber, status: "opted_in" });
   await seedSmsConsentForServerTests({ churchId: admin.churchId, phoneNumber: extraMembers[2].phoneNumber, status: "opted_out", optedOutAt: "2026-10-01T00:00:00.000Z" });
-  await setDoc("churchMessagingConfigs", admin.churchId, {
-    churchId: admin.churchId,
-    provider: "twilio",
-    providerAccountId: "AC_test",
-    messagingServiceId: "MG_test",
-    registrationStatus: "approved",
-    enabled: true,
-  });
+  await setDoc("churchMessagingConfigs", admin.churchId,
+    createReadyChurchMessagingConfig({ churchId: admin.churchId }));
   const fake = createFakeSmsProvider({ response: { providerMessageId: "SM_phase3c", status: "accepted" } });
   const emails = [];
   setSmsProviderForServerTests(fake);
@@ -18283,10 +18275,8 @@ test("availability SMS batch fences first invitations and allows reviewed resend
   const phoneNumber = "+19545551235";
   await setDoc("teamRosterMembers", memberId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: context.churchId, phoneNumber, status: "opted_in" });
-  await setDoc("churchMessagingConfigs", context.churchId, {
-    churchId: context.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  }, { merge: false });
+  await setDoc("churchMessagingConfigs", context.churchId,
+    createReadyChurchMessagingConfig({ churchId: context.churchId }), { merge: false });
   const form = await callHandler(authHandlers.createTeamIntakeForm, {
     context, body: {
       name: "Batch form", startDate: calendarDaysFromToday(0), endDate: calendarDaysFromToday(30),
@@ -18302,12 +18292,19 @@ test("availability SMS batch fences first invitations and allows reviewed resend
   let providerSendCount = 0;
   const fake = createFakeSmsProvider({ sendMessage: async ({ statusCallbackUrl }) => {
     const providerMessageId = `SM_foundation_batch_${++providerSendCount}`;
-    const params = { MessageSid: providerMessageId, MessageStatus: "delivered", To: phoneNumber, AccountSid: "AC_test" };
+    const params = {
+      MessageSid: providerMessageId,
+      MessageStatus: "delivered",
+      To: phoneNumber,
+      From: TEST_TWILIO_SENDER_PHONE_NUMBER,
+      AccountSid: TEST_TWILIO_CHURCH_ACCOUNT_SID,
+      MessagingServiceSid: TEST_TWILIO_MESSAGING_SERVICE_SID,
+    };
     const url = new URL(statusCallbackUrl);
     const response = { statusCode: 200, status(code) { this.statusCode = code; return this; }, json(payload) { this.payload = payload; return this; } };
     await authHandlers.handleSmsStatusWebhook({
       originalUrl: url.pathname + url.search,
-      headers: { "x-twilio-signature": twilio.getExpectedTwilioSignature("fake-signing-secret", statusCallbackUrl, params) }, body: params,
+      headers: { "x-twilio-signature": twilio.getExpectedTwilioSignature(TEST_TWILIO_CHURCH_AUTH_TOKEN, statusCallbackUrl, params) }, body: params,
     }, response);
     assert.equal(response.statusCode, 200);
     assert.equal(response.payload.updated, true);
@@ -18378,10 +18375,8 @@ test("custom volunteer messages send through existing SMS eligibility and admini
   const phoneNumber = "+19545551339";
   await setDoc("teamRosterMembers", memberId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: admin.churchId, phoneNumber, status: "opted_in" });
-  await setDoc("churchMessagingConfigs", admin.churchId, {
-    churchId: admin.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  }, { merge: false });
+  await setDoc("churchMessagingConfigs", admin.churchId,
+    createReadyChurchMessagingConfig({ churchId: admin.churchId }), { merge: false });
   const viewer = await createHumanContext("custom_volunteer_messages_viewer", {
     churchId: admin.churchId, role: "member", appAccess: "view", permissions: { teams: "view" },
   });
@@ -18446,10 +18441,8 @@ test("custom SMS batch dispatch keeps the authenticated HTTP request and rejects
   const phoneNumber = "+19545551341";
   await setDoc("teamRosterMembers", memberId, { phoneNumber }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: admin.churchId, phoneNumber, status: "opted_in" });
-  await setDoc("churchMessagingConfigs", admin.churchId, {
-    churchId: admin.churchId, provider: "twilio", providerAccountId: "AC_test",
-    messagingServiceId: "MG_test", registrationStatus: "approved", enabled: true,
-  }, { merge: false });
+  await setDoc("churchMessagingConfigs", admin.churchId,
+    createReadyChurchMessagingConfig({ churchId: admin.churchId }), { merge: false });
 
   const fake = createFakeSmsProvider();
   setSmsProviderForServerTests(fake);
@@ -18527,19 +18520,8 @@ test("individual intake SMS records one shared notification attempt and blocks d
     phoneNumber,
     status: "opted_in",
   });
-  await setDoc(
-    "churchMessagingConfigs",
-    context.churchId,
-    {
-      churchId: context.churchId,
-      provider: "twilio",
-      providerAccountId: "AC_test",
-      messagingServiceId: "MG_test",
-      registrationStatus: "approved",
-      enabled: true,
-    },
-    { merge: false },
-  );
+  await setDoc("churchMessagingConfigs", context.churchId,
+    createReadyChurchMessagingConfig({ churchId: context.churchId }), { merge: false });
   const form = await callHandler(authHandlers.createTeamIntakeForm, {
     context,
     body: {
@@ -18797,19 +18779,8 @@ test("individual intake SMS records provider failure and blocks missing consent,
       context,
       params: { formId: form.payload.form.formId, recipientId },
     });
-  await setDoc(
-    "churchMessagingConfigs",
-    context.churchId,
-    {
-      churchId: context.churchId,
-      provider: "twilio",
-      providerAccountId: "AC_test",
-      messagingServiceId: "MG_test",
-      registrationStatus: "approved",
-      enabled: true,
-    },
-    { merge: false },
-  );
+  await setDoc("churchMessagingConfigs", context.churchId,
+    createReadyChurchMessagingConfig({ churchId: context.churchId }), { merge: false });
   const noConsent = await previewSms();
   assert.equal(noConsent.statusCode, 200);
   assert.equal(noConsent.payload.preview.eligible, false);
@@ -18820,19 +18791,8 @@ test("individual intake SMS records provider failure and blocks missing consent,
     phoneNumber,
     status: "opted_in",
   });
-  await setDoc(
-    "churchMessagingConfigs",
-    context.churchId,
-    {
-      churchId: context.churchId,
-      provider: "twilio",
-      providerAccountId: "AC_test",
-      messagingServiceId: "MG_test",
-      registrationStatus: "approved",
-      enabled: true,
-    },
-    { merge: false },
-  );
+  await setDoc("churchMessagingConfigs", context.churchId,
+    createReadyChurchMessagingConfig({ churchId: context.churchId }), { merge: false });
   const failingProvider = createFakeSmsProvider({
     sendMessage: async () => {
       const error = new Error("provider rejected message");
@@ -18865,7 +18825,7 @@ test("individual intake SMS records provider failure and blocks missing consent,
   await setDoc(
     "churchMessagingConfigs",
     context.churchId,
-    { enabled: true },
+    { manualSmsEnabled: true },
     { merge: true },
   );
   const beforeDisabled = await previewSms();
@@ -18873,7 +18833,7 @@ test("individual intake SMS records provider failure and blocks missing consent,
   await setDoc(
     "churchMessagingConfigs",
     context.churchId,
-    { enabled: false },
+    { manualSmsEnabled: false },
     { merge: true },
   );
   const disabled = await callHandler(authHandlers.sendTeamIntakeRecipientSms, {
@@ -18889,7 +18849,7 @@ test("individual intake SMS records provider failure and blocks missing consent,
   await setDoc(
     "churchMessagingConfigs",
     context.churchId,
-    { enabled: true },
+    { manualSmsEnabled: true },
     { merge: true },
   );
   await setDoc(

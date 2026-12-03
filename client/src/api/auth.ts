@@ -2743,6 +2743,32 @@ export type SchedulingAutomationResponse = {
   };
 };
 
+export type ChurchMessagingStatusResponse = {
+  success: boolean;
+  messaging: {
+    churchId: string;
+    setupStatus: "not_configured" | "setup_pending" | "registration_pending" | "needs_attention" | "ready" | "disabled";
+    senderPhoneNumber: string;
+    registrationStatus: "not_configured" | "pending" | "approved" | "blocked";
+    configurationVerificationStatus: "verified" | "not_verified";
+    providerReady: boolean;
+    manualSmsEnabled: boolean;
+    manualSmsAvailable: boolean;
+    automaticSmsAuthorized: boolean;
+    automaticSmsServerGateEnabled: boolean;
+    automaticSmsAvailable: boolean;
+    automaticSmsReadinessMessage: string;
+    revision: number;
+    updatedAt: string;
+    problems: string[];
+  };
+};
+
+export const getChurchMessagingStatus = async (churchId: string) =>
+  apiFetch<ChurchMessagingStatusResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/messaging/status`,
+  );
+
 export const getSchedulingAutomation = async (
   churchId: string,
   { teamId, periodId }: { teamId?: string; periodId?: string } = {},

@@ -26,7 +26,7 @@ From Teams → Members, an administrator edits a member's mobile number and save
 
 - Editing a number never opts a member in or overrides STOP.
 - Team-scoped managers and read-only users cannot record consent.
-- Existing SMS delivery, retry, and Twilio behavior is unchanged.
+- This consent workflow does not change delivery or retry behavior. Current provider configuration and callback checks follow the [Church SMS configuration and onboarding contract](church-messaging-configuration.md).
 - A refresh result for an earlier phone, another member, or another church must not replace newer state.
 
 ## Implementation references
@@ -36,3 +36,5 @@ From Teams → Members, an administrator edits a member's mobile number and save
 - Eligibility display and consent action: `client/src/pages/Teams/managers/MemberManager.tsx`
 - Server authority: `server/smsEligibility.js`, `server/teamsAuthHandlers.js`, `authService.js`
 - Tests: `client/src/pages/Teams/pages/TeamsMembersPage.test.tsx`, `client/src/pages/Teams/hooks/useTeamsPageState.test.tsx`, `client/src/pages/Teams/managers/MemberManager.test.tsx`, `server/smsMessaging.test.js`, `server/teamsApi.test.js`
+
+Church-level Twilio setup and registration readiness are covered by the [Church SMS configuration and onboarding contract](church-messaging-configuration.md). Provider readiness never replaces the member-and-phone consent rules in this contract.

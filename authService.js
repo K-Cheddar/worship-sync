@@ -119,11 +119,16 @@ import {
 } from "./server/smsInboundWebhook.js";
 import {
   getSmsProviderForConfig,
+  getTwilioServerReadiness,
   normalizeTwilioStatus,
+  resolveTwilioWebhookAuthTokens,
   resolveTwilioStatusCallbackUrl,
   twilioStatusCallbackUrlForRequest,
   validateTwilioWebhookSignature,
 } from "./server/smsProvider.js";
+import { getChurchMessagingStatusProjection } from "./server/churchMessagingAdmin.js";
+import { resolveScheduleSmsDispatchConfig } from "./server/scheduleSmsDispatchConfig.js";
+import { schedulingSettingsIdFor } from "./server/schedulingCycles.js";
 
 let churchContentDatabaseProvisionersForServerTests = null;
 const ensureChurchContentDatabase = (...args) =>
@@ -7508,6 +7513,7 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   resolveRequestBootstrap,
   getSessionActorUid,
   requireFirestore,
+  smsServerReadiness: (config) => getTwilioServerReadiness({ config }),
   saveNotificationEventIntents: (...args) =>
     notificationIntentHandlers.saveEventIntents(...args),
   dispatchAutomaticScheduleSms: (...args) =>
@@ -7586,7 +7592,15 @@ const smsInboundWebhookHandler = createSmsInboundWebhookHandler({
   requireFirestore,
   setDoc,
   validateSignature: validateTwilioWebhookSignature,
-  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
+  getAuthTokensForAccount: async (accountSid) => {
+    const [current, legacy] = await Promise.all([
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "twilioAccountSid", value: accountSid }], { limit: 3 }),
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "providerAccountId", value: accountSid }], { limit: 3 }),
+    ]);
+    if (![...current, ...legacy].some((config) => config?.id && config.churchId === config.id &&
+        (config.twilioAccountSid || config.providerAccountId) === accountSid)) return "";
+    return resolveTwilioWebhookAuthTokens({ accountSid });
+  },
   getCallbackUrl: () => resolveTwilioInboundCallbackUrl(),
 });
 
@@ -7620,6 +7634,7 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
       smsConsentIdForChurchPhone(churchId, phoneNumber),
     ),
   smsProviderFactory: getSmsProviderForConfig,
+  smsServerReadiness: (config) => getTwilioServerReadiness({ config }),
   validateTwilioStatusCallbackUrl: () => resolveTwilioStatusCallbackUrl(),
   setDoc,
   prepareAvailabilityNotificationRecipients: (...args) =>
@@ -7646,7 +7661,15 @@ const smsStatusWebhookHandler = createSmsStatusWebhookHandler({
   nowIso,
   validateSignature: validateTwilioWebhookSignature,
   normalizeStatus: normalizeTwilioStatus,
-  getAuthToken: () => process.env.TWILIO_AUTH_TOKEN || "",
+  getAuthTokensForAccount: async (accountSid) => {
+    const [current, legacy] = await Promise.all([
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "twilioAccountSid", value: accountSid }], { limit: 3 }),
+      queryDocs(COLLECTIONS.churchMessagingConfigs, [{ field: "providerAccountId", value: accountSid }], { limit: 3 }),
+    ]);
+    if (![...current, ...legacy].some((config) => config?.id && config.churchId === config.id &&
+        (config.twilioAccountSid || config.providerAccountId) === accountSid)) return "";
+    return resolveTwilioWebhookAuthTokens({ accountSid });
+  },
   getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(resolveTwilioStatusCallbackUrl(), req),
   onAccepted: (...args) => notificationIntentHandlers.reconcileAcceptedSmsDelivery(...args),
 });
@@ -7710,6 +7733,42 @@ const getAcceptedInviteSmsContext = async ({ inviteToken, idToken }) => {
 export const authHandlers = {
   handleSmsStatusWebhook: smsStatusWebhookHandler,
   handleSmsInboundWebhook: smsInboundWebhookHandler,
+  async getChurchSmsMessagingStatus(req, res) {
+    try {
+      const churchId = String(req.params.churchId || "").trim();
+      if (!churchId) throw httpError(400, "Church ID is required.");
+      await requireAdminSession(req, churchId);
+      const [config, defaults] = await Promise.all([
+        getDoc(COLLECTIONS.churchMessagingConfigs, churchId),
+        getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
+      ]);
+      const smsDispatchConfig = resolveScheduleSmsDispatchConfig();
+      const automaticSmsServerGateEnabled = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED === "true" && smsDispatchConfig.enabled;
+      const automaticSmsServerGateReadinessMessage = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED !== "true"
+        ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
+        : !smsDispatchConfig.enabled
+          ? smsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server."
+          : "";
+      const messaging = getChurchMessagingStatusProjection({
+        config,
+        churchId,
+        automaticSmsAuthorized: defaults?.automaticSmsDeliveryEnabled === true,
+        automaticSmsServerGateEnabled,
+        automaticSmsServerGateReadinessMessage,
+        serverReadiness: config ? getTwilioServerReadiness({ config }) : {
+          ready: false,
+          problems: ["Server messaging credentials or callback setup is incomplete."],
+        },
+      });
+      return res.json({ success: true, messaging });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json(serializeAuthError(error, {
+        errorMessage: error.statusCode && error.statusCode < 500
+          ? error.message
+          : "Could not load church text message setup.",
+      }));
+    }
+  },
   ...notificationIntentHandlers,
   async getAuthMe(req, res) {
     try {

@@ -3,9 +3,14 @@ process.env.FIREBASE_PROJECT_ID = "";
 process.env.FIREBASE_CLIENT_EMAIL = "";
 process.env.FIREBASE_PRIVATE_KEY = "";
 process.env.RESEND_API_KEY = "";
+process.env.SCHEDULING_AUTOMATION_SMS_ENABLED = "false";
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { configureTwilioTestEnvironment, createReadyChurchMessagingConfig } from "./testSmsConfiguration.js";
+import { schedulingSettingsIdFor } from "./schedulingCycles.js";
+
+configureTwilioTestEnvironment();
 
 const {
   authHandlers,
@@ -121,6 +126,43 @@ const dateFromToday = (days) => {
   return date.toISOString().slice(0, 10);
 };
 
+test("church messaging status is church-admin-only and separates manual availability from automatic authorization", async () => {
+  const admin = await createHumanContext("messaging_status_admin");
+  const config = createReadyChurchMessagingConfig({
+    churchId: admin.churchId,
+    senderPhoneNumber: "+19545550991",
+    manualSmsEnabled: false,
+  });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, admin.churchId, {
+    ...config,
+    authToken: "never-return-this",
+  }, { merge: false });
+  const settingsId = schedulingSettingsIdFor({ churchId: admin.churchId });
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, settingsId, {
+    settingsId, churchId: admin.churchId, teamId: null, scopeType: "church_defaults",
+    automaticSmsDeliveryEnabled: true,
+  }, { merge: false });
+
+  const response = await callHandler(authHandlers.getChurchSmsMessagingStatus, { context: admin });
+  assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
+  assert.equal(response.payload.messaging.providerReady, true);
+  assert.equal(response.payload.messaging.manualSmsEnabled, false);
+  assert.equal(response.payload.messaging.manualSmsAvailable, false);
+  assert.equal(response.payload.messaging.automaticSmsAuthorized, true);
+  assert.equal(response.payload.messaging.automaticSmsServerGateEnabled, false);
+  assert.equal(response.payload.messaging.automaticSmsAvailable, false);
+  assert.match(response.payload.messaging.automaticSmsReadinessMessage, /server gate is off/i);
+  assert.doesNotMatch(JSON.stringify(response.payload), /never-return-this|TWILIO_WEBHOOK|AC[a-f0-9]{32}|MG[a-f0-9]{32}/i);
+
+  const member = await createHumanContext("messaging_status_member", {
+    churchId: admin.churchId,
+    role: "member",
+    permissions: { teams: "view" },
+  });
+  const denied = await callHandler(authHandlers.getChurchSmsMessagingStatus, { context: member });
+  assert.equal(denied.statusCode, 403);
+});
+
 const makeAvailabilityForm = (teamIds, name = "Team availability") => {
   const startDate = dateFromToday(0);
   const serviceDate = dateFromToday(14);
@@ -179,14 +221,9 @@ test("selected-Team availability creation, read, SMS, and response application s
     notes: "another Team's note",
   }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: owner.churchId, phoneNumber, status: "opted_in" });
-  await setDoc(COLLECTIONS.churchMessagingConfigs, owner.churchId, {
-    churchId: owner.churchId,
-    provider: "twilio",
-    providerAccountId: "AC_test",
-    messagingServiceId: "MG_test",
-    registrationStatus: "approved",
-    enabled: true,
-  }, { merge: false });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, owner.churchId,
+    createReadyChurchMessagingConfig({ churchId: owner.churchId, senderPhoneNumber: "+19545550991" }),
+  { merge: false });
 
   const managerUserId = "phase3a_worship_manager";
   const worshipManager = await createHumanContext("phase3a_worship_manager", {

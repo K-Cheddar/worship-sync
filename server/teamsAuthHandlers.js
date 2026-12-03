@@ -338,6 +338,7 @@ export const createTeamsAuthHandlers = ({
   resolveRequestBootstrap,
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
+  smsServerReadiness = () => ({ ready: true, problems: [] }),
   saveNotificationEventIntents = async () => [],
   dispatchAutomaticScheduleSms = async () => ({ blocked: true, completed: false, reason: "Automatic schedule SMS delivery is unavailable." }),
   dispatchSchedulingAssignmentSms = async () => ({ blocked: true, completed: false, reason: "Automatic assignment SMS delivery is unavailable." }),
@@ -16362,13 +16363,15 @@ export const createTeamsAuthHandlers = ({
         const config = normalizeChurchMessagingConfig(
           await getDoc(COLLECTIONS.churchMessagingConfigs, churchId), churchId,
         );
-        const smsMessagingReady = Boolean(config && isChurchMessagingReady(config));
+        const providerReadiness = config ? smsServerReadiness(config) : { ready: false, problems: [] };
+        const smsMessagingReady = Boolean(config && isChurchMessagingReady(config, { requireManualEnabled: false }) &&
+          providerReadiness?.ready === true);
         const smsDispatchConfig = resolveScheduleSmsDispatchConfig();
         const serverEnvironmentEnabled = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED === "true";
         return {
           smsMessagingReady,
           smsMessagingReadinessMessage: smsMessagingReady
-            ? "" : "Church SMS messaging is not configured and ready.",
+            ? "" : providerReadiness?.problems?.join(" ") || "Church SMS messaging is not configured and ready.",
           smsServerGateEnabled: serverEnvironmentEnabled && smsDispatchConfig.enabled,
           smsServerGateReadinessMessage: !serverEnvironmentEnabled
             ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."

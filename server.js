@@ -1026,6 +1026,7 @@ app.post("/api/sms-consent/:churchId", authHandlers.submitSmsConsent);
 app.post("/api/sms-consent/:churchId/verify", authHandlers.verifySmsConsent);
 app.post("/api/sms-consent/:churchId/cancel", authHandlers.cancelSmsConsent);
 app.post("/api/sms-consent/:churchId/admin-record", authHandlers.recordMemberSmsConsent);
+app.get("/api/churches/:churchId/messaging/status", authHandlers.getChurchSmsMessagingStatus);
 // Twilio authenticates this endpoint with X-Twilio-Signature; it deliberately
 // does not use browser session or CSRF authentication.
 app.post(

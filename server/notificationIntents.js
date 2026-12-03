@@ -282,6 +282,7 @@ export const createNotificationIntentHandlers = ({
   resolveScheduleNotificationContext = async () => null,
   validateReplacementCandidate = async () => { throw httpError(501, "Replacement candidate validation is unavailable."); },
   smsProviderFactory,
+  smsServerReadiness = () => ({ ready: true, problems: [] }),
   validateTwilioStatusCallbackUrl,
   setDoc,
   automaticSendsDisabled = AUTOMATIC_NOTIFICATION_SENDS_DISABLED,
@@ -290,6 +291,17 @@ export const createNotificationIntentHandlers = ({
   scheduleSmsDispatchConfig = resolveScheduleSmsDispatchConfig(),
   logger = console,
 }) => {
+  const isSmsConfigurationReady = (config, { requireManualEnabled = true } = {}) => {
+    const normalized = normalizeChurchMessagingConfig(config, config?.churchId);
+    return Boolean(normalized && isChurchMessagingReady(normalized, { requireManualEnabled }) &&
+      smsServerReadiness(normalized)?.ready === true);
+  };
+  const smsConfigurationReadinessMessage = (config, { requireManualEnabled = true } = {}) => {
+    const normalized = normalizeChurchMessagingConfig(config, config?.churchId);
+    if (!normalized || !isChurchMessagingReady(normalized, { requireManualEnabled })) return SMS_MESSAGING_UNAVAILABLE_ERROR;
+    const serverProblems = smsServerReadiness(normalized)?.problems || [];
+    return serverProblems.length ? serverProblems.join(" ") : SMS_MESSAGING_UNAVAILABLE_ERROR;
+  };
   const saveAcceptedInitialScheduleSms = async ({ intent, attempt, acceptedAt, read, write, transaction }) => {
     const db = requireFirestore();
     const source = Array.isArray(attempt?.assignmentCoverage) ? attempt.assignmentCoverage : [];
@@ -631,7 +643,8 @@ export const createNotificationIntentHandlers = ({
     return Boolean(deadline && deadline < new Date().toISOString().slice(0, 10));
   };
 
-  const validateIntent = async (intent, { requireConsent = true, records = null, responseUrlOverride = "", requireMessagingReady = true } = {}) => {
+  const validateIntent = async (intent, { requireConsent = true, records = null, responseUrlOverride = "", requireMessagingReady = true,
+    requireManualEnabled = !intent?.automaticAuthorization } = {}) => {
     if (!intent || !NOTIFICATION_INTENT_TYPES.includes(intent.intentType)) {
       throw httpError(404, "Message preview not found.");
     }
@@ -849,7 +862,8 @@ export const createNotificationIntentHandlers = ({
       throw httpError(409, "This notification type does not match an intake request.");
     }
     const normalizedConfig = normalizeChurchMessagingConfig(config, churchId);
-    if (requireMessagingReady && (normalizedConfig?.churchId !== churchId || !isChurchMessagingReady(normalizedConfig))) {
+    if (requireMessagingReady && (normalizedConfig?.churchId !== churchId ||
+        !isSmsConfigurationReady(normalizedConfig, { requireManualEnabled }))) {
       throw httpError(503, SMS_MESSAGING_UNAVAILABLE_ERROR);
     }
     const eligibility = resolveSmsMemberEligibility({ member, churchId, consent: null });
@@ -1122,7 +1136,7 @@ export const createNotificationIntentHandlers = ({
       return stale("The current volunteer contact, SMS consent, or church messaging configuration is no longer eligible.", "recipient_ineligible");
     }
     if (requireServerGate && (!normalizeChurchMessagingConfig(config, churchId) ||
-        !isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId)))) {
+        !isSmsConfigurationReady(normalizeChurchMessagingConfig(config, churchId), { requireManualEnabled: false }))) {
       return stale("The current church messaging configuration is not ready for automatic schedule SMS.", "configuration_unavailable");
     }
     if (requireServerGate && (!automaticSmsDeliveryEnabled || !isScheduleBulkDispatchReady())) {
@@ -1220,10 +1234,10 @@ export const createNotificationIntentHandlers = ({
           !isNotificationEnabled(preferenceCategory, preferences)))) {
       return stale("Current mobile, consent, preference, or shared-number eligibility changed.", "recipient_ineligible");
     }
-    if (requireServerGate && (!isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId)) ||
+    if (requireServerGate && (!isSmsConfigurationReady(normalizeChurchMessagingConfig(config, churchId), { requireManualEnabled: false }) ||
         !automaticSmsDeliveryEnabled || !isScheduleBulkDispatchReady())) {
       return stale(!automaticSmsDeliveryEnabled ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
-        : !isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId))
+        : !isSmsConfigurationReady(normalizeChurchMessagingConfig(config, churchId), { requireManualEnabled: false })
           ? "Church SMS messaging is not ready for automatic availability SMS."
           : scheduleSmsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server.",
       "configuration_unavailable");
@@ -1441,10 +1455,10 @@ export const createNotificationIntentHandlers = ({
             normalizeNotificationPreferences(membership.notifications).scheduleAssignments)))) {
       return stale("The current volunteer contact, consent, preference, or shared-phone eligibility changed.", "recipient_ineligible");
     }
-    if (requireServerGate && (!isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId)) ||
+    if (requireServerGate && (!isSmsConfigurationReady(normalizeChurchMessagingConfig(config, churchId), { requireManualEnabled: false }) ||
         !automaticSmsDeliveryEnabled || !isScheduleBulkDispatchReady())) {
       return stale(!automaticSmsDeliveryEnabled ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
-        : !isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId))
+        : !isSmsConfigurationReady(normalizeChurchMessagingConfig(config, churchId), { requireManualEnabled: false })
           ? "Church SMS messaging is not ready for automatic assignment SMS."
           : scheduleSmsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server.",
       "configuration_unavailable");
@@ -1880,9 +1894,9 @@ export const createNotificationIntentHandlers = ({
           effectiveChannel,
           smsAuthorizationEnabled: defaults?.automaticSmsDeliveryEnabled === true,
           smsServerGateEnabled: automaticSmsDeliveryEnabled && isScheduleBulkDispatchReady(),
-          smsMessagingReady: Boolean(messagingStatus && isChurchMessagingReady(messagingStatus)),
-          smsMessagingReadinessMessage: messagingStatus && isChurchMessagingReady(messagingStatus)
-            ? "" : "Church SMS messaging is not configured and ready.",
+          smsMessagingReady: Boolean(messagingStatus && isSmsConfigurationReady(messagingStatus, { requireManualEnabled: false })),
+          smsMessagingReadinessMessage: messagingStatus && isSmsConfigurationReady(messagingStatus, { requireManualEnabled: false })
+            ? "" : smsConfigurationReadinessMessage(messagingStatus, { requireManualEnabled: false }),
           published: scheduleAccess.schedule.published !== false,
           actionState: action?.churchId === churchId && action?.scheduleId === scheduleId
             ? action.state || "pending" : "",
@@ -2263,7 +2277,9 @@ export const createNotificationIntentHandlers = ({
         }
         const messageMeasure = measureSmsMessage(result.validated.message);
         const attempt = {
-          callbackToken, providerAccountId: result.validated.config.twilioAccountSid || process.env.TWILIO_ACCOUNT_SID || "",
+          callbackToken, providerAccountId: result.validated.config.twilioAccountSid || "",
+          senderPhoneNumberSnapshot: result.validated.config.senderPhoneNumber || "",
+          messagingServiceIdSnapshot: result.validated.config.messagingServiceId || "",
           attemptId, churchId, recipientType: "notification_intent", recipientId: current.recipientId || current.memberId,
           notificationIntentId: intentId, memberId: current.memberId, formId: current.formId || "",
           scheduleId: current.sourceType === "team_schedule" ? current.sourceId : "",
@@ -2327,7 +2343,9 @@ export const createNotificationIntentHandlers = ({
       }
       const messageMeasure = measureSmsMessage(result.validated.message);
       const attempt = {
-        callbackToken, providerAccountId: result.validated.config.twilioAccountSid || process.env.TWILIO_ACCOUNT_SID || "",
+        callbackToken, providerAccountId: result.validated.config.twilioAccountSid || "",
+        senderPhoneNumberSnapshot: result.validated.config.senderPhoneNumber || "",
+        messagingServiceIdSnapshot: result.validated.config.messagingServiceId || "",
         attemptId, churchId, recipientType: "notification_intent", recipientId: current.recipientId || current.memberId,
         notificationIntentId: intentId, memberId: current.memberId, formId: current.formId || "",
         scheduleId: current.sourceType === "team_schedule" ? current.sourceId : "",

@@ -11,7 +11,7 @@ const deferred = () => { let resolve; const promise = new Promise((r) => { resol
 const copy = (value) => value ? structuredClone(value) : null;
 const fixture = (transactional) => {
   const intent = { intentId: "i", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", batchId: "b", attemptId: "a", status: "sending", sendStartedAt: "2020-01-01", approvedByUid: "operator", approvalSnapshot: { approvalVersion: "approval-v1", expiresAt: Date.now() + 60_000 } };
-  const attempt = { attemptId: "a", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", notificationIntentId: "i", phoneNumberSnapshot: "+14155550123", providerAccountId: "AC1", callbackToken: "a".repeat(64), status: "pending", providerCallStarted: true };
+  const attempt = { attemptId: "a", churchId: "c", memberId: "m", recipientId: "r", sourceId: "r", notificationIntentId: "i", phoneNumberSnapshot: "+14155550123", senderPhoneNumberSnapshot: "+14155550999", providerAccountId: `AC${"1".repeat(32)}`, callbackToken: "a".repeat(64), status: "pending", providerCallStarted: true };
   const docs = new Map([["notificationIntents/i", copy(intent)], ["smsDeliveryAttempts/a", copy(attempt)]]);
   const versions = new Map();
   const hooks = { beforeCommit: null, beforeWrite: null, beforeRead: null, retries: 0 };
@@ -62,10 +62,12 @@ const fixture = (transactional) => {
   const handler = createSmsStatusWebhookHandler({ ...deps,
     queryDocs: async (_collection, filters) => [...docs.values()].filter((v) => filters.every((f) => v[f.field] === f.value)),
     validateSignature: validateTwilioWebhookSignature, normalizeStatus: normalizeTwilioStatus,
-    getAuthToken: () => "secret", getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(base, req),
+    getAuthTokenForAccount: (accountSid) => accountSid === attempt.providerAccountId ? "secret" : "",
+    getCallbackUrl: (req) => twilioStatusCallbackUrlForRequest(base, req),
   });
   const callback = async (status, { callbackUrl = url, body = {}, signature } = {}) => {
-    const params = { MessageSid: "SM1", MessageStatus: status, To: attempt.phoneNumberSnapshot, AccountSid: "AC1", ...body };
+    const params = { MessageSid: "SM1", MessageStatus: status, To: attempt.phoneNumberSnapshot,
+      From: attempt.senderPhoneNumberSnapshot, AccountSid: attempt.providerAccountId, ...body };
     const res = response();
     await handler({ originalUrl: new URL(callbackUrl).pathname + new URL(callbackUrl).search, headers: { "x-twilio-signature": signature || twilio.getExpectedTwilioSignature("secret", callbackUrl, params) }, body: params }, res);
     return res;
@@ -221,7 +223,7 @@ for (const transactional of [false, true]) {
     assert.equal((await h.callback("sent", { signature: "forged" })).statusCode, 403);
     assert.equal((await h.callback("sent", { callbackUrl: h.url.replace("correlation=" + "a".repeat(64), "correlation=" + "b".repeat(64)) })).payload.ignored, true);
     assert.equal((await h.callback("sent", { body: { To: "+14155550999" } })).payload.ignored, true);
-    assert.equal((await h.callback("sent", { body: { AccountSid: "AC2" } })).payload.ignored, true);
+    assert.equal((await h.callback("sent", { body: { AccountSid: `AC${"2".repeat(32)}` } })).statusCode, 403);
     assert.equal((await h.callback("mystery")).payload.ignored, true);
     assert.equal(h.docs.get("smsDeliveryAttempts/a").status, "pending");
     await h.accepted();

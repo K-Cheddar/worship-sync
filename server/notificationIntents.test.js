@@ -24,6 +24,7 @@ import { schedulingActionIdFor, schedulingCycleIdFor, schedulingSettingsIdFor } 
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { createSchedulingAutomationProcessor } from "./schedulingAutomationProcessor.js";
 import { createScheduleSmsRunBudget } from "./scheduleSmsDispatchBudget.js";
+import { createReadyChurchMessagingConfig } from "./testSmsConfiguration.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 
 const firestoreEmulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
@@ -87,10 +88,7 @@ const createHarness = ({
     assignments: {},
   };
   const member = { memberId: "member_a", churchId, firstName: "Rae", lastName: "Rivera", phoneNumber };
-  const config = {
-    churchId, provider: "twilio", twilioAccountSid: "AC1", senderPhoneNumber: "+14155550999",
-    enabled: true, registrationStatus: "approved",
-  };
+  const config = createReadyChurchMessagingConfig({ churchId, senderPhoneNumber: "+14155550999" });
   storeFor("churches").set(churchId, { churchId, name: "First Church" });
   storeFor("teamSchedules").set(schedule.scheduleId, schedule);
   storeFor("teamIntakeForms").set(form.formId, form);
@@ -1390,7 +1388,7 @@ test("custom dispatch rechecks church SMS configuration and returns an actionabl
   assert.equal(prepared.statusCode, 200, prepared.payload?.errorMessage);
   assert.equal(prepared.payload.batch.summary.eligible, 1);
   const config = h.storeFor("churchMessagingConfigs").get(h.churchId);
-  h.storeFor("churchMessagingConfigs").set(h.churchId, { ...config, enabled: false });
+  h.storeFor("churchMessagingConfigs").set(h.churchId, { ...config, manualSmsEnabled: false });
   const blocked = await h.dispatch(prepared.payload.batch.batchId);
   assert.equal(blocked.statusCode, 200, JSON.stringify(blocked.payload));
   assert.equal(h.providerCalls, 0);
@@ -2583,8 +2581,10 @@ test("Firestore accepted initial schedule SMS creates one SMS-authorized assignm
         const response = { statusCode: 200,
           status(code) { this.statusCode = code; return this; },
           json(payload) { this.payload = payload; return this; } };
+        const config = fixture.h.storeFor("churchMessagingConfigs").get(fixture.h.churchId);
         await webhook({ headers: {}, body: { MessageSid: `SM${providerAttemptCount}`,
-          MessageStatus: "delivered", To: to, AccountSid: "AC1" } }, response);
+          MessageStatus: "delivered", To: to, From: config.senderPhoneNumber,
+          AccountSid: config.twilioAccountSid, MessagingServiceSid: config.messagingServiceId } }, response);
         assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
         throw Object.assign(new Error("provider response lost after the signed acceptance callback"), { code: "ECONNRESET" });
       } });
@@ -3358,7 +3358,7 @@ test("replacement SMS dispatch rechecks eligibility and permission after the att
     }],
     ["church SMS disablement", (h) => {
       h.storeFor("churchMessagingConfigs").set(h.churchId, {
-        ...h.storeFor("churchMessagingConfigs").get(h.churchId), enabled: false,
+        ...h.storeFor("churchMessagingConfigs").get(h.churchId), manualSmsEnabled: false,
       });
     }],
     ["candidate unavailability", (h) => {
@@ -3605,7 +3605,10 @@ for (const firestore of [false, true]) {
         getAuthToken: () => "test", getCallbackUrl: () => statusCallbackUrl,
       });
       const res = { status(code) { this.statusCode = code; return this; }, json(payload) { this.payload = payload; return this; } };
-      await handler({ headers: {}, body: { MessageSid: "SMearly", MessageStatus: "delivered", To: h.phoneNumber, AccountSid: "AC1" } }, res);
+      const config = h.storeFor("churchMessagingConfigs").get(h.churchId);
+      await handler({ headers: {}, body: { MessageSid: "SMearly", MessageStatus: "delivered", To: h.phoneNumber,
+        From: config.senderPhoneNumber, AccountSid: config.twilioAccountSid,
+        MessagingServiceSid: config.messagingServiceId } }, res);
       assert.equal(res.payload.updated, true);
       throw Object.assign(new Error("request timed out after acceptance"), { code: 21609 });
     } });
@@ -4422,7 +4425,10 @@ test("Firestore emulator preserves callback evidence through duplicate, delayed,
     const res = h.makeResponse();
     await webhook({
       headers: { "x-twilio-signature": "emulator-test" },
-      body: { MessageSid: "SM_emulator_callback", MessageStatus: status, To: h.phoneNumber, AccountSid: "AC1" },
+      body: { MessageSid: "SM_emulator_callback", MessageStatus: status, To: h.phoneNumber,
+        From: h.storeFor("churchMessagingConfigs").get(h.churchId).senderPhoneNumber,
+        AccountSid: h.storeFor("churchMessagingConfigs").get(h.churchId).twilioAccountSid,
+        MessagingServiceSid: h.storeFor("churchMessagingConfigs").get(h.churchId).messagingServiceId },
     }, res);
     assert.equal(res.statusCode, 200);
     assert.equal(res.payload.success, true);

@@ -80,6 +80,7 @@ import {
 import { useScheduleWorkspacePeriod } from "./useScheduleWorkspacePeriod";
 import ScheduleStaffingSummary from "./ScheduleStaffingSummary";
 import SchedulingAutomationPanel from "../components/SchedulingAutomationPanel";
+import ChurchMessagingStatusPanel from "../components/ChurchMessagingStatusPanel";
 import ScheduleWorkspaceToolbar, {
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
@@ -7269,6 +7270,8 @@ const ScheduleTab = ({
             </div>
             {scheduleWorkflowActions}
           </header>
+
+          {isChurchAdmin && churchId ? <ChurchMessagingStatusPanel churchId={churchId} /> : null}
 
           {workspaceTeamId && scheduleTeamFilter !== "" && (isChurchAdmin || editableTeamIds?.has(workspaceTeamId)) ? (
             <SchedulingAutomationPanel
