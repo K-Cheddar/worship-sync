@@ -6,6 +6,7 @@ Run these commands from the repository root:
 | --- | --- |
 | `npm run test:quick` | The existing `npm run checks` pipeline: server tests, client Jest tests, ESLint, and TypeScript checking. It does not run browser E2E suites. |
 | `npm run test:e2e:all` | The three authenticated Playwright suites and every standalone client browser suite listed below. It runs E2E only. |
+| `npm run test:e2e:critical` | Three isolated controller/projector multi-client journeys using local Firebase Auth and Realtime Database emulators. It does not use the saved church account or live services. |
 | `npm run test:all` | Quick checks followed by all E2E suites, even if the quick checks fail. |
 
 The aggregates run sequentially. A failed suite does not stop later suites. Each attempted suite has a status and duration in the final report. Failed and skipped suites are listed at the end. The process exits unsuccessfully if a check or suite fails, or if a required suite cannot run because a prerequisite is missing.
@@ -31,13 +32,26 @@ Every pull request and manual `Checks` run uses the same four ordinary Jest shar
 | Scheduling quick-member workflow | `npm run test:e2e:schedule-quick-member --prefix client` |
 | My Schedule cards | `npm run test:e2e:my-schedule-cards --prefix client` |
 | Service-plan refresh | `npm run test:e2e:service-plan-refresh --prefix client` |
+| Unavailable-source thumbnail layering | `npm run test:e2e:unavailable-source-thumbnail --prefix client` |
 | Availability workspace | `npm run test:e2e:availability-workspace --prefix client` |
+| Team availability intake | `npm run test:e2e:team-availability-intake --prefix client` |
+| Schedule shadow-chip layout | `npm run test:e2e:schedule-shadow-chip-layout --prefix client` |
 | Resources responsive | `npm run test:e2e:resources-responsive --prefix client` |
 | Teams responsive navigation | `npm run test:e2e:teams-responsive-navigation --prefix client` |
 | Teams responsive-navigation smoke | `npm run test:e2e:responsive-navigation:smoke --prefix client` |
 | Schedules performance | `npm run test:e2e:schedules-performance --prefix client` |
+| Schedule staffing responsive | `npm run test:e2e:schedule-staffing-responsive --prefix client` |
 
-The existing `npm run test:e2e:browser --prefix client` remains available and still runs only Account responsive navigation and mobile board controller. The aggregate invokes those two individually so it does not duplicate them. `run-browser-suite.mjs`, Playwright setup, and fixture-management or policy scripts are utilities or safeguards, not independent browser suites.
+The existing `npm run test:e2e:browser --prefix client` alias still runs Account responsive navigation, mobile board controller, and schedule quick-member. The aggregate invokes each once by its standalone command. `run-browser-suite.mjs`, Playwright setup, and fixture-management or policy scripts are utilities or safeguards, not independent browser suites.
+
+Two commands are intentionally manual and are not in `test:e2e:all`:
+
+| Check | Individual command | Why separate |
+| --- | --- | --- |
+| Credits storage sharing | `npm run test:e2e:credits-storage-sharing --prefix client` | Raw PouchDB fixture across Chromium and Electron storage partitions; it does not boot WorshipSync. |
+| Local video sharing | `npm run test:e2e:local-video-sharing --prefix client` | Native Electron/Chromium capture acceptance check with platform media requirements. |
+
+The full command-to-status map is checked by `npm run test:aggregate-runner`. See [coverage inventory](coverage-inventory.md) for covered behaviors, known gaps, and the isolated critical suite rollout state.
 
 ## Prerequisites
 
@@ -50,12 +64,15 @@ The existing `npm run test:e2e:browser --prefix client` remains available and st
 - To configure the dedicated account using WorshipSync's existing controls, open **Account → People**, find the test account, choose **Edit access**, and save only the required access levels. Keep its role as **Member**. Smoke/navigation needs **Global Teams access: Edit** (it opens team and member editors) and **Service access: View**; controller navigation also needs operator-controller access and an enabled Presentation Controller profile. The Presentation Controller E2E suite needs **Controller access: Full** because it edits its outline and songs. Scheduling alone can use **Global Teams access: Edit** or a per-team **Edit** scope for `e2e-scheduling-2a97516c354b6884` (`WorshipSync E2E Scheduling`). Existing admin access also satisfies these requirements, but the test setup does not grant it.
 - Scheduling additionally needs the existing Firebase Admin configuration (`FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, and `FIREBASE_DATABASE_URL`). The runner checks permission on the reserved team before launching the suite, and the scheduling fixture repeats the authenticated `demo` identity and exact edit-scope assertion before fixture writes. Missing credentials skip only that suite; the runner does not create a church or grant access.
 - Client browser suites use their local browser fixtures and need the ports each fixture reserves to be free. The aggregate executes them one at a time.
+- The isolated critical suite requires Firebase CLI and a Java runtime supported by the Firebase Emulator Suite. It starts fresh Auth and Realtime Database emulators on loopback-only ports and fails closed if either emulator or the app fixture cannot start. It uses a temporary environment directory so developer `.env` files are not loaded. Install Chromium with Playwright as above.
 
 ## Authentication and fixture safety
 
 Before authenticated suites, the runner executes `npm run test:e2e:auth:validate`, which selects only Playwright's existing `setup` project. That code validates and safely reuses the saved session, including its existing silent recovery path. If validation fails or needs an email code, the authenticated suites are reported as skipped with a prerequisite failure. No password sign-in, verification email, MailSlurp request, or SMS/invitation/notification is attempted. The aggregate excludes both `test:e2e:auth` and the explicit `test:e2e:auth:refresh` workflow. The authenticated Playwright projects keep their own setup dependencies and browser safety guards.
 
 Scheduling and Presentation Controller continue using their existing ownership markers and `finally` cleanup. Cleanup failures fail the suite and are included in its log. A hard process interruption may bypass `finally`; inspect the manifest under `playwright/.fixtures/` and use the existing inventory tools before any manual recovery. The aggregate never performs cleanup recovery or removes ambiguous records.
+
+The isolated critical suite owns a fresh emulator project namespace and short-lived browser contexts. Its fixtures use synthetic local identities; it has no email, SMS, cloud upload, analytics, production Firebase, or public network path. Contexts and emulator processes are closed in `finally`, and temporary rules/configuration are removed. Until the three journeys pass individually and three consecutive full runs on supported developer and CI environments, this command remains opt-in and is not added to the required `checks` status.
 
 ## Results and troubleshooting
 

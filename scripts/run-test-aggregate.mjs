@@ -76,6 +76,11 @@ export const E2E_SUITES = [
     client: true,
   },
   {
+    name: "Unavailable-source thumbnail layering",
+    script: "test:e2e:unavailable-source-thumbnail",
+    client: true,
+  },
+  {
     name: "Service public efficiency",
     script: "test:e2e:service-public-efficiency",
     client: true,
@@ -83,6 +88,16 @@ export const E2E_SUITES = [
   {
     name: "Availability workspace",
     script: "test:e2e:availability-workspace",
+    client: true,
+  },
+  {
+    name: "Team availability intake",
+    script: "test:e2e:team-availability-intake",
+    client: true,
+  },
+  {
+    name: "Schedule shadow-chip layout",
+    script: "test:e2e:schedule-shadow-chip-layout",
     client: true,
   },
   {
@@ -110,6 +125,27 @@ export const E2E_SUITES = [
     script: "test:e2e:schedule-staffing-responsive",
     client: true,
   },
+];
+
+/** Standalone native/fixture checks have commands but are outside test:e2e:all. */
+export const MANUAL_E2E_SUITES = [
+  {
+    name: "Credits storage sharing (Chromium and Electron)",
+    script: "test:e2e:credits-storage-sharing",
+    client: true,
+    reason: "Raw PouchDB storage fixture; does not boot WorshipSync.",
+  },
+  {
+    name: "Local video sharing (Electron capture)",
+    script: "test:e2e:local-video-sharing",
+    client: true,
+    reason: "Native Electron capture acceptance check.",
+  },
+];
+
+export const E2E_SCRIPT_INVENTORY = [
+  ...E2E_SUITES.map((suite) => ({ ...suite, status: "aggregate" })),
+  ...MANUAL_E2E_SUITES.map((suite) => ({ ...suite, status: "manual" })),
 ];
 
 const firebaseSchedulingEnv = [
