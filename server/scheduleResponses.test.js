@@ -249,10 +249,35 @@ function describe_applyAssignmentResponses() {
     });
 
     assert.equal(result.applied, 2);
+    assert.equal(result.changed, true);
     assert.equal(
       result.responses["svc@2026-09-13"]["cam::0"].response,
       "accepted",
     );
+  });
+
+  test("an identical repeated answer preserves its original timestamp", () => {
+    const respondedAt = "2026-09-01T00:00:00.000Z";
+    const current = {
+      ...schedule,
+      responses: {
+        "svc@2026-09-06": {
+          "cam::0": { memberId: "m1", response: "declined", respondedAt },
+        },
+      },
+    };
+    const result = applyAssignmentResponses(current, {
+      memberId: "m1",
+      targets: [{ occurrenceId: "svc@2026-09-06", cellKey: "cam::0" }],
+      response: "declined",
+      respondedAt: "2026-09-01T00:01:00.000Z",
+      readHolder,
+    });
+
+    assert.equal(result.applied, 1);
+    assert.equal(result.changed, false);
+    assert.deepEqual(result.changedTargets, []);
+    assert.equal(result.responses["svc@2026-09-06"]["cam::0"].respondedAt, respondedAt);
   });
 
   test("skips slots that moved on rather than failing the batch", () => {

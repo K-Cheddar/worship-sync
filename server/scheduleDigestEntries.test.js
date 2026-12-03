@@ -25,6 +25,12 @@ const schedule = {
     },
     { occurrenceId: "occ-13", name: "Evening", startsAt: "" },
   ],
+  assignments: {
+    "occ-06": {
+      "drums::0": "m1",
+      "cam::0": "guest-1",
+    },
+  },
   responses: {
     "occ-06": {
       "drums::0": {
@@ -88,6 +94,17 @@ test("a line names the person, the service, and what they were asked to do", () 
   assert.equal(entry.kind, "declined");
 });
 
+test("digest service dates and times use the church time zone", () => {
+  const [entry] = buildScheduleDigestEntries({
+    schedule,
+    since: "2026-09-01T00:00:00.000Z",
+    nameById,
+    positionNameById,
+    serviceTimeZone: "America/New_York",
+  });
+  assert.equal(entry.when, "Sun, Sep 6, 10:00 AM");
+});
+
 test("guests are named like anyone else", () => {
   const entries = buildScheduleDigestEntries({
     schedule,
@@ -114,6 +131,7 @@ test("an unknown member still produces a usable line", () => {
           },
         },
       },
+      assignments: { "occ-06": { "drums::0": "gone" } },
     },
     since: "2026-09-01T00:00:00.000Z",
     nameById,
@@ -143,17 +161,28 @@ test("an occurrence with no date says so rather than rendering Invalid Date", ()
   assert.equal(entry.when, "Date to be confirmed");
 });
 
-test("a slot on an occurrence that no longer exists is still listed", () => {
-  // Better a vague line than silence: the owner is the one who can find out
-  // what happened to the service.
+test("a response for an occurrence no longer on the schedule is ignored", () => {
   const [entry] = buildScheduleDigestEntries({
-    schedule: { occurrences: [], responses: schedule.responses },
+    schedule: { occurrences: [], assignments: schedule.assignments, responses: schedule.responses },
     since: "2026-09-01T00:00:00.000Z",
     nameById,
     positionNameById,
   });
 
-  assert.equal(entry.serviceName, "Service");
+  assert.equal(entry, undefined);
+});
+
+test("a stale response for a previous holder is not reported", () => {
+  const entries = buildScheduleDigestEntries({
+    schedule: {
+      ...schedule,
+      assignments: { "occ-06": { "drums::0": "m2" } },
+    },
+    since: "2026-09-01T00:00:00.000Z",
+    nameById,
+    positionNameById,
+  });
+  assert.deepEqual(entries, []);
 });
 
 test("blockouts and answers interleave by when they happened", () => {

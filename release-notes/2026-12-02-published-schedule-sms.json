@@ -1,0 +1,7 @@
+{
+  "id": "published-schedule-sms-notifications",
+  "date": "2026-12-02",
+  "type": "new",
+  "title": "Published schedule SMS",
+  "description": "Church administrators can authorize SMS for newly published schedules, with separate channel controls, volunteer consent checks, and personal schedule links."
+}

@@ -12,19 +12,27 @@ export type ScheduleReplacementVacancy = {
   memberIds: string[];
 };
 
-const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstNames, onPrepare }: {
+const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstNames, onPrepare, prefill }: {
   vacancies: ScheduleReplacementVacancy[];
   members: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
-  onPrepare: (vacancy: ScheduleReplacementVacancy, memberId: string) => Promise<void>;
+  onPrepare: (vacancy: ScheduleReplacementVacancy, memberId: string, channel: "sms" | "email") => Promise<void>;
+  prefill?: { occurrenceId: string; cellKey: string; memberId: string };
 }) => {
   const [vacancyKey, setVacancyKey] = useState("");
   const [memberId, setMemberId] = useState("");
+  const [channel, setChannel] = useState<"sms" | "email">("sms");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const active = useRef(true);
   const preparing = useRef(false);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  useEffect(() => {
+    if (!prefill) return;
+    setVacancyKey(JSON.stringify([prefill.occurrenceId, prefill.cellKey]));
+    setMemberId(prefill.memberId);
+    setError("");
+  }, [prefill]);
   const keyFor = (item: ScheduleReplacementVacancy) => JSON.stringify([item.occurrenceId, item.cellKey]);
   const vacancy = vacancies.find((item) => keyFor(item) === vacancyKey);
   const candidates = members.filter((member) => vacancy?.memberIds.includes(member.memberId));
@@ -33,16 +41,16 @@ const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstN
     preparing.current = true;
     setPending(true);
     setError("");
-    try { await onPrepare(vacancy, memberId); }
+    try { await onPrepare(vacancy, memberId, channel); }
     catch (caught) { if (active.current) setError(caught instanceof Error ? caught.message : "Could not prepare this invitation."); }
     finally { preparing.current = false; if (active.current) setPending(false); }
   };
   if (vacancies.length === 0) return null;
   return (
-    <details className="mb-4 border-b border-gray-700 pb-4">
-      <summary className="cursor-pointer text-sm text-gray-100">Invite a replacement by text message</summary>
+    <details open={Boolean(prefill)} className="mb-4 border-b border-gray-700 pb-4">
+      <summary className="cursor-pointer text-sm text-gray-100">Invite a replacement</summary>
       <div className="mt-3 space-y-3">
-        <p className="text-xs text-gray-400">Review one invitation before sending. Assign the volunteer separately after they reply.</p>
+        <p className="text-xs text-gray-400">Review one invitation before sending. The declined assignment stays in place until the volunteer accepts.</p>
         <Select label="Vacant or declined assignment" value={vacancyKey} disabled={pending}
           options={[{ value: "", label: "Choose an assignment" }, ...vacancies.map((item) => ({ value: keyFor(item), label: item.label }))]}
           onChange={(value) => { setVacancyKey(value); setMemberId(""); setError(""); }} />
@@ -56,8 +64,13 @@ const ScheduleReplacementInvitationForm = ({ vacancies, members, duplicateFirstN
             };
           })]}
           onChange={setMemberId} />
+        <Select label="Send invitation by" value={channel} disabled={pending}
+          options={[{ value: "sms", label: "Text message" }, { value: "email", label: "Email with response link" }]}
+          onChange={(value) => setChannel(value === "email" ? "email" : "sms")} />
         {error ? <p role="alert" className="text-sm text-red-200">{error}</p> : null}
-        <Button variant="secondary" disabled={pending || !candidates.some((member) => member.memberId === memberId)} isLoading={pending} onClick={() => void prepare()}>Review replacement text message</Button>
+        <Button variant="secondary" disabled={pending || !candidates.some((member) => member.memberId === memberId)} isLoading={pending} onClick={() => void prepare()}>
+          {channel === "email" ? "Review replacement email" : "Review replacement text message"}
+        </Button>
       </div>
     </details>
   );

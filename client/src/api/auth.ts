@@ -2,7 +2,16 @@ import {
   getApiBasePath,
   isPackagedElectronRenderer,
 } from "../utils/environment";
-import type { VolunteerAvailabilityRequest, VolunteerBulkResult } from "../pages/myScheduleOperations";
+import type {
+  VolunteerAvailabilityRead,
+  VolunteerAvailabilityReadOptions,
+  VolunteerAvailabilityRequest,
+  VolunteerAvailabilitySaveResult,
+  VolunteerBulkResult,
+  VolunteerSchedulingPreferencesSave,
+  VolunteerSchedulingPreferences,
+  MyScheduleMember,
+} from "../pages/myScheduleOperations";
 import {
   getCsrfToken,
   getHumanApiToken,
@@ -82,6 +91,12 @@ import type {
   TeamScheduleGuest,
   TeamSchedulePublicSnapshot,
   TeamScheduleShadowKind,
+  SchedulingAutomationSettings,
+  PublishedScheduleNotificationStatus,
+  SchedulingCycleAction,
+  SchedulingCycleRecord,
+  SchedulingEffectiveSettings,
+  SchedulingSettingsRecord,
   TeamsBootstrap,
   PortableDataType,
   PortableImportRow,
@@ -1448,10 +1463,12 @@ export type TeamIntakeSubmissionPayload = {
   title?: string;
   birthDate?: import("./authTypes").BirthDate | null;
   positionIds: string[];
-  occurrenceAvailability: TeamIntakeSubmission["occurrenceAvailability"];
-  /** Present on current public clients to bind complete answers to the dates shown. */
+  occurrenceAvailability: NonNullable<TeamIntakeSubmission["occurrenceAvailability"]>;
+  /** Server-issued per-occurrence revisions from a recipient preview. */
+  availabilityRevision?: Record<string, number>;
+  /** Current public clients bind complete answers to the dates shown. */
   availabilityOccurrenceIds?: string[];
-  blockoutRanges: TeamIntakeSubmission["blockoutRanges"];
+  blockoutRanges: NonNullable<TeamIntakeSubmission["blockoutRanges"]>;
   notes?: string;
   servingFrequency?: TeamIntakeSubmission["servingFrequency"];
   recurringAvailability?: TeamIntakeSubmission["recurringAvailability"];
@@ -1478,6 +1495,7 @@ export const getNotificationIntents = async (
   filter: {
     formId?: string;
     scheduleId?: string;
+    intentType?: "replacement_request";
     limit?: number;
     cursor?: string;
   } = {},
@@ -1485,6 +1503,7 @@ export const getNotificationIntents = async (
   const query = new URLSearchParams();
   if (filter.formId) query.set("formId", filter.formId);
   if (filter.scheduleId) query.set("scheduleId", filter.scheduleId);
+  if (filter.intentType) query.set("intentType", filter.intentType);
   if (filter.limit) query.set("limit", String(filter.limit));
   if (filter.cursor) query.set("cursor", filter.cursor);
   return apiFetch<{
@@ -1492,6 +1511,7 @@ export const getNotificationIntents = async (
     intents: NotificationIntent[];
     nextCursor: string;
     limit: number;
+    publishedScheduleNotification?: PublishedScheduleNotificationStatus;
   }>(
     `api/churches/${churchId}/notification-intents${query.size ? `?${query.toString()}` : ""}`,
   );
@@ -1591,11 +1611,35 @@ export const prepareReplacementNotificationIntent = async (
     occurrenceId: string;
     cellKey: string;
     memberId: string;
+    channel?: "sms" | "email";
   },
 ) =>
   apiFetch<{ success: boolean; intent: NotificationIntent }>(
     `api/churches/${churchId}/notification-intents/replacement-invitation`,
     { method: "POST", body: JSON.stringify(body) },
+  );
+
+export type ReplacementInvitationEmailPreview = {
+  intentId: string;
+  channel: "email";
+  recipientEmail: string;
+  subject: string;
+  text: string;
+  html: string;
+  previewVersion: string;
+  expiresAt: string;
+};
+
+export const getReplacementInvitationEmailPreview = async (churchId: string, intentId: string) =>
+  apiFetch<{ success: boolean; preview: ReplacementInvitationEmailPreview }>(
+    `api/churches/${churchId}/notification-intents/${encodeURIComponent(intentId)}/replacement-email-preview`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+
+export const sendReplacementInvitationEmail = async (churchId: string, intentId: string, previewVersion: string) =>
+  apiFetch<{ success: boolean; alreadySent?: boolean; intentId: string; deliveryStatus?: string; replacementState?: string; expiresAt?: string }>(
+    `api/churches/${churchId}/notification-intents/${encodeURIComponent(intentId)}/replacement-email`,
+    { method: "POST", body: JSON.stringify({ previewVersion }) },
   );
 
 export const resolveReplacementNotificationIntent = async (
@@ -2144,6 +2188,31 @@ export const getAssignmentResponseContext = async (token: string) =>
     assignments: AssignmentResponseSlot[];
   }>(`api/team-schedule-response?${new URLSearchParams({ token }).toString()}`);
 
+export type ReplacementInvitationResponseContext = {
+  success: boolean;
+  state: "preparation" | "not_sent" | "awaiting_response" | "accepted" | "declined" | "expired" | "canceled" | "obsolete" | "delivery_review_required";
+  response: "accepted" | "declined" | "";
+  expiresAt: string;
+  churchName: string;
+  teamName: string;
+  serviceName: string;
+  startsAt: string;
+  positionName: string;
+  serviceTimeZone: string;
+  firstName: string;
+};
+
+export const getReplacementInvitationResponseContext = async (token: string) =>
+  apiFetch<ReplacementInvitationResponseContext>(
+    `api/replacement-invitation-response?${new URLSearchParams({ token }).toString()}`,
+  );
+
+export const respondToReplacementInvitationByToken = async (body: { token: string; response: "accepted" | "declined" }) =>
+  apiFetch<{ success: boolean; state: string; response: "accepted" | "declined" }>(
+    "api/replacement-invitation-response",
+    { method: "POST", body: JSON.stringify(body) },
+  );
+
 /**
  * Answer from an emailed link. Omit `occurrenceId`/`cellKey` to answer every
  * slot the link covers — answering four services should not need four links.
@@ -2266,12 +2335,43 @@ export const acceptPendingMyAssignments = async (
 export const acceptMyUnansweredAssignments = (churchId: string, afterScheduleId?: string) => apiFetch<VolunteerBulkResult>(
   `api/churches/${churchId}/my-assignments/accept-unanswered`, { method: "POST", body: JSON.stringify(afterScheduleId ? { afterScheduleId } : {}) },
 );
-export const getMyVolunteerAvailability = (churchId: string) => apiFetch<{ success: boolean; requests: VolunteerAvailabilityRequest[] }>(
-  `api/churches/${churchId}/my-availability`,
+export const getMyVolunteerAvailability = (
+  churchId: string,
+  options: VolunteerAvailabilityReadOptions = {},
+) => {
+  const query = new URLSearchParams();
+  if (options.summary) query.set("summary", "1");
+  if (options.includeMemberSnapshot) query.set("includeMemberSnapshot", "1");
+  if (options.history) query.set("history", "1");
+  if (options.recipientId) query.set("recipientId", options.recipientId);
+  const search = query.toString();
+  const suffix = search ? `?${search}` : "";
+  return apiFetch<VolunteerAvailabilityRead>(
+    `api/churches/${churchId}/my-availability${suffix}`,
+  );
+};
+export const submitMyVolunteerAvailability = (
+  churchId: string,
+  recipientId: string,
+  occurrenceAvailability: VolunteerAvailabilityRequest["availability"],
+  availabilityRevision: VolunteerAvailabilityRequest["availabilityRevision"],
+) => apiFetch<VolunteerAvailabilitySaveResult>(
+  `api/churches/${churchId}/my-availability`, {
+    method: "POST",
+    body: JSON.stringify({ recipientId, occurrenceAvailability, availabilityRevision }),
+  },
 );
-export const submitMyVolunteerAvailability = (churchId: string, recipientId: string, occurrenceAvailability: VolunteerAvailabilityRequest["availability"]) => apiFetch<{ success: boolean }>(
-  `api/churches/${churchId}/my-availability`, { method: "POST", body: JSON.stringify({ recipientId, occurrenceAvailability }) },
-);
+export const updateMySchedulingPreferences = (
+  churchId: string,
+  preferences: VolunteerSchedulingPreferencesSave,
+) => apiFetch<{
+  success: boolean;
+  schedulingPreferences: VolunteerSchedulingPreferences;
+  memberSnapshot: MyScheduleMember;
+}>(`api/churches/${churchId}/my-scheduling-preferences`, {
+  method: "POST",
+  body: JSON.stringify(preferences),
+});
 
 export const manageVolunteerPersonalAccess = (churchId: string, memberId: string,
   action: "status" | "prepare" | "replace" | "revoke" | "restore" | "verify-contact/start" | "verify-contact/complete", body: unknown = {}) => apiFetch<{
@@ -2300,7 +2400,7 @@ export const updateMyBlockoutDates = async (
   blockoutDates: TeamRosterMember["blockoutDates"],
   expectedUpdatedAt: string,
 ) =>
-  apiFetch<{ success: boolean; member: TeamRosterMember }>(
+  apiFetch<{ success: boolean; member: TeamRosterMember; memberSnapshot: MyScheduleMember }>(
     `api/churches/${churchId}/my-blockout-dates`,
     {
       method: "POST",
@@ -2604,6 +2704,291 @@ export const ensureTeamScheduleForPeriod = async (
     { method: "POST", body: JSON.stringify(body) },
   );
 
+export type SchedulingAutomationResponse = {
+  success: boolean;
+  churchId: string;
+  team: { teamId: string; name: string } | null;
+  serviceTimeZone: string | null;
+  defaults: SchedulingSettingsRecord;
+  override: SchedulingSettingsRecord | null;
+  effective: SchedulingEffectiveSettings;
+  availabilityNotificationChannels?: {
+    availabilityRequest: "off" | "email" | "sms" | "both";
+    availabilityFollowUp: "off" | "email" | "sms" | "both";
+  };
+  assignmentNotificationChannels?: {
+    assignmentConfirmationFollowUp: "off" | "email" | "sms" | "both";
+    upcomingServiceReminder: "off" | "email" | "sms" | "both";
+  };
+  smsMessagingReady?: boolean;
+  smsMessagingReadinessMessage?: string;
+  smsServerGateEnabled?: boolean;
+  smsServerGateReadinessMessage?: string;
+  savedCycle: SchedulingCycleRecord | null;
+  savedActions: SchedulingCycleAction[];
+  upcomingServiceReminderSummary?: {
+    windowDays: number;
+    truncated: boolean;
+    nextDueAt: string | null;
+    queuedMessageCount: number;
+    queuedRecipientCount: number;
+    queuedAssignmentCount: number;
+    providerAcceptedMessageCount: number;
+    providerAcceptedAssignmentCount: number;
+    suppressedMessageCount: number;
+    suppressedAssignmentCount: number;
+    retryableMessageCount: number;
+    uncertainMessageCount: number;
+    commonReasons: { reason: string; count: number }[];
+  };
+};
+
+export type ChurchMessagingStatusResponse = {
+  success: boolean;
+  messaging: {
+    churchId: string;
+    setupStatus: "not_configured" | "setup_pending" | "registration_pending" | "needs_attention" | "ready" | "disabled";
+    senderPhoneNumber: string;
+    registrationStatus: "not_configured" | "pending" | "approved" | "blocked";
+    configurationVerificationStatus: "verified" | "not_verified";
+    providerReady: boolean;
+    manualSmsEnabled: boolean;
+    manualSmsAvailable: boolean;
+    automaticSmsAuthorized: boolean;
+    automaticSmsServerGateEnabled: boolean;
+    automaticSmsAvailable: boolean;
+    automaticSmsReadinessMessage: string;
+    revision: number;
+    updatedAt: string;
+    problems: string[];
+  };
+};
+
+export const getChurchMessagingStatus = async (churchId: string) =>
+  apiFetch<ChurchMessagingStatusResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/messaging/status`,
+  );
+
+export const getSchedulingAutomation = async (
+  churchId: string,
+  { teamId, periodId }: { teamId?: string; periodId?: string } = {},
+) => {
+  const query = new URLSearchParams();
+  if (teamId) query.set("teamId", teamId);
+  if (periodId) query.set("period", periodId);
+  const suffix = query.toString();
+  return apiFetch<SchedulingAutomationResponse>(
+    `api/churches/${encodeURIComponent(churchId)}/scheduling-automation${suffix ? `?${suffix}` : ""}`,
+  );
+};
+
+export const getSchedulingCycle = async (
+  churchId: string,
+  teamId: string,
+  periodId: string,
+) => apiFetch<{
+  success: boolean;
+  savedCycle: SchedulingCycleRecord | null;
+  savedActions: SchedulingCycleAction[];
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/cycles/${encodeURIComponent(periodId)}`);
+
+export const previewSchedulingCycle = async (
+  churchId: string,
+  body: {
+    teamId: string;
+    periodId: string;
+    draftDefaults?: SchedulingAutomationSettings;
+    draftOverride?: { mode: "inherit" | "customize" | "disabled"; settings?: SchedulingAutomationSettings | null };
+  },
+) => apiFetch<{
+  success: boolean;
+  preview: {
+    cycle: SchedulingCycleRecord;
+    actions: SchedulingCycleAction[];
+    requestTiming: { eligible: boolean; status: string; reason: string | null } | null;
+  };
+  savedCycle: SchedulingCycleRecord | null;
+  isUnsavedPreview: boolean;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/preview`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const saveChurchSchedulingDefaults = async (
+  churchId: string,
+  body: {
+    settings: SchedulingAutomationSettings;
+    revision: number;
+    availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both";
+    availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both";
+    assignmentConfirmationFollowUpNotificationChannel?: "off" | "email" | "sms" | "both";
+    upcomingServiceReminderNotificationChannel?: "off" | "email" | "sms" | "both";
+  },
+) => apiFetch<{ success: boolean; defaults: SchedulingSettingsRecord }>(
+  `api/churches/${encodeURIComponent(churchId)}/scheduling-automation/defaults`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const setAvailabilityAutomation = async (
+  churchId: string,
+  body: {
+    enabled: boolean;
+    formCreationEnabled: boolean;
+    revision: number;
+    teamId: string;
+    periodId: string;
+    confirmAlreadyStarted: boolean;
+  },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+  activationImpact: {
+    churchWide: boolean;
+    selectedTeamId: string | null;
+    selectedPeriodId: string | null;
+    selectedPeriodStarted: boolean;
+    upcomingActions: import("./authTypes").SchedulingCycleAction[];
+    notificationDeliveryEnabled: boolean;
+  };
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/activation`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setAvailabilityEmailDelivery = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+  availabilitySmsDeliveryEnabled: false;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/email-delivery`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setAutomaticPublishedScheduleNotifications = async (
+  churchId: string,
+  body: { channel?: "off" | "email" | "sms" | "both"; enabled?: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+  availabilitySmsDeliveryEnabled: false;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/published-schedule-notifications`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setAutomaticSmsDeliveryAuthorization = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>("api/churches/" + encodeURIComponent(churchId) + "/scheduling-automation/sms-delivery", {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setAutomaticDraftPreparation = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/draft-preparation`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const authorizeSchedulingEmailCatchUp = async (
+  churchId: string,
+  teamId: string,
+  actionId: string,
+) => apiFetch<{
+  success: boolean;
+  action: SchedulingCycleAction;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/actions/${encodeURIComponent(actionId)}/catch-up`, {
+  method: "POST",
+  body: JSON.stringify({ confirmed: true }),
+});
+
+export const authorizeSchedulingDraftPreparation = async (
+  churchId: string,
+  teamId: string,
+  actionId: string,
+) => apiFetch<{
+  success: boolean;
+  action: SchedulingCycleAction;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/actions/${encodeURIComponent(actionId)}/authorize-preparation`, {
+  method: "POST",
+  body: JSON.stringify({ confirmed: true }),
+});
+
+export const saveTeamSchedulingOverride = async (
+  churchId: string,
+  teamId: string,
+  body: {
+    mode: "inherit" | "customize" | "disabled";
+    settings?: SchedulingAutomationSettings | null;
+    automaticDraftPreparationMode?: "inherit" | "disabled";
+    automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+    publishedScheduleNotificationChannelMode?: "inherit" | "override";
+    publishedScheduleNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    availabilityRequestNotificationChannelMode?: "inherit" | "override";
+    availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    availabilityFollowUpNotificationChannelMode?: "inherit" | "override";
+    availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    assignmentConfirmationFollowUpNotificationChannelMode?: "inherit" | "override";
+    assignmentConfirmationFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    upcomingServiceReminderNotificationChannelMode?: "inherit" | "override";
+    upcomingServiceReminderNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+    automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
+    automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
+    automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";
+    automaticUpcomingServiceReminderAfterDays?: number | null;
+    revision: number;
+  },
+) => apiFetch<{ success: boolean; override: SchedulingSettingsRecord }>(
+  `api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const setAssignmentConfirmationFollowUps = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/assignment-confirmation-follow-ups`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const setUpcomingServiceReminders = async (
+  churchId: string,
+  body: { enabled: boolean; revision: number; confirmed: boolean },
+) => apiFetch<{
+  success: boolean;
+  defaults: import("./authTypes").SchedulingSettingsRecord;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/upcoming-service-reminders`, {
+  method: "POST",
+  body: JSON.stringify(body),
+});
+
+export const ensureSchedulingCycle = async (
+  churchId: string,
+  teamId: string,
+  periodId: string,
+) => apiFetch<{
+  success: boolean;
+  cycle: SchedulingCycleRecord;
+  actionsCreated: boolean;
+}>(`api/churches/${encodeURIComponent(churchId)}/scheduling-automation/teams/${encodeURIComponent(teamId)}/cycles/ensure`, {
+  method: "POST",
+  body: JSON.stringify({ periodId }),
+});
+
 export const updateTeamSchedule = async (
   churchId: string,
   scheduleId: string,
@@ -2672,6 +3057,12 @@ export const updateTeamScheduleAssignment = async (
     allowRecurringAvailability?: boolean;
     /** A server-issued fingerprint for the exact occurrence conflicts reviewed by the operator. */
     confirmedOccurrenceConflictFingerprint?: string;
+    /** Restricts a recommendation-based replacement to the same declined primary holder. */
+    expectedDeclinedAssignment?: {
+      occurrenceId: string;
+      cellKey: string;
+      originalMemberId: string;
+    };
   },
 ) =>
   apiFetch<{ success: boolean; schedule: TeamSchedule }>(
@@ -3507,3 +3898,14 @@ export const downloadPortableData = async (
     `${type}${type === "all" ? ".zip" : ".csv"}`;
   return { blob: await response.blob(), filename };
 };
+
+export const getIntakeFormDefaults = (churchId: string) =>
+  apiFetch<import("./authTypes").IntakeFormDefaultsResponse>(`api/churches/${churchId}/team-intake/defaults`);
+
+export const saveIntakeFormDefaults = (
+  churchId: string,
+  body: { purpose: "general_intake"; settings: NonNullable<import("./authTypes").IntakeFormDefaults["general_intake"]>; revision: string }
+    | { purpose: "team_availability"; settings: NonNullable<import("./authTypes").IntakeFormDefaults["team_availability"]>; revision: string },
+) => apiFetch<import("./authTypes").IntakeFormDefaultsResponse>(`api/churches/${churchId}/team-intake/defaults`, {
+  method: "POST", body: JSON.stringify(body),
+});

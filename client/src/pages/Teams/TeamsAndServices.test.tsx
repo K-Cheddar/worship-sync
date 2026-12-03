@@ -4428,7 +4428,7 @@ describe("Teams", () => {
 
     renderTeams();
     await openVocalSlot(user);
-    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2));
 
     expect(await screen.findByRole("button", { name: /Assign Morgan/i })).toBeEnabled();
     expect(
@@ -4811,7 +4811,7 @@ describe("Teams", () => {
         },
       );
     });
-    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(1);
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2);
   });
 
   it("does not focus the assignment search when opening a schedule cell", async () => {
@@ -6432,7 +6432,7 @@ describe("Teams", () => {
         },
       );
     });
-    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(1);
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2);
   });
 
   it("confirms a hydrated conflict only once using the server fingerprint", async () => {

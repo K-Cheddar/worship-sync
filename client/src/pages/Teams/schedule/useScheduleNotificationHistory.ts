@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getNotificationIntents } from "../../../api/auth";
-import type { NotificationIntent } from "../../../api/authTypes";
+import type { NotificationIntent, PublishedScheduleNotificationStatus } from "../../../api/authTypes";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import {
   isPersistedScheduleId,
@@ -20,8 +20,11 @@ export const useScheduleNotificationHistory = ({
   showToast: Parameters<typeof showApiErrorToast>[0];
 }) => {
   const [intents, setIntents] = useState<NotificationIntent[]>([]);
+  const [publishedScheduleNotification, setPublishedScheduleNotification] = useState<PublishedScheduleNotificationStatus | null>(null);
   const [nextCursor, setNextCursor] = useState("");
   const [loading, setLoading] = useState(false);
+  const [replacementInvitationsLoaded, setReplacementInvitationsLoaded] = useState(false);
+  const [replacementInvitationsHaveMore, setReplacementInvitationsHaveMore] = useState(false);
   const [historyScope, setHistoryScope] = useState("");
   const requestGenerationRef = useRef(0);
   const requestScopeRef = useRef("");
@@ -35,7 +38,10 @@ export const useScheduleNotificationHistory = ({
     requestScopeRef.current = scope;
     setHistoryScope(scope);
     setIntents([]);
+    setPublishedScheduleNotification(null);
     setNextCursor("");
+    setReplacementInvitationsLoaded(false);
+    setReplacementInvitationsHaveMore(false);
     setLoading(Boolean(scope));
 
     if (!scope) {
@@ -49,11 +55,24 @@ export const useScheduleNotificationHistory = ({
 
     let active = true;
     const isCurrent = () => active && requestGenerationRef.current === generation && requestScopeRef.current === scope;
-    void getNotificationIntents(churchId, { scheduleId })
-      .then((response) => {
+    void Promise.allSettled([
+      getNotificationIntents(churchId, { scheduleId, limit: 100 }),
+      getNotificationIntents(churchId, { scheduleId, intentType: "replacement_request", limit: 100 }),
+    ])
+      .then(([historyResult, replacementResult]) => {
         if (!isCurrent()) return;
-        setIntents(response.intents || []);
-        setNextCursor(response.nextCursor || "");
+        if (historyResult.status === "rejected") throw historyResult.reason;
+        const history = historyResult.value;
+        const replacementIntents = replacementResult.status === "fulfilled"
+          ? replacementResult.value.intents || []
+          : [];
+        setIntents(mergeScheduleNotificationIntents(history.intents || [], replacementIntents));
+        setPublishedScheduleNotification(history.publishedScheduleNotification || null);
+        setNextCursor(history.nextCursor || "");
+        setReplacementInvitationsLoaded(replacementResult.status === "fulfilled");
+        setReplacementInvitationsHaveMore(
+          replacementResult.status === "fulfilled" && Boolean(replacementResult.value.nextCursor),
+        );
       })
       .catch((error) => {
         if (isCurrent()) showApiErrorToast(showToast, error, "Could not load schedule message status.");
@@ -80,10 +99,23 @@ export const useScheduleNotificationHistory = ({
     ) return;
     const scope = scheduleNotificationHistoryScope(churchId, scheduleId, canEdit);
     const generation = requestGenerationRef.current;
-    const response = await getNotificationIntents(churchId, { scheduleId: requestedScheduleId });
+    const [historyResult, replacementResult] = await Promise.allSettled([
+      getNotificationIntents(churchId, { scheduleId: requestedScheduleId, limit: 100 }),
+      getNotificationIntents(churchId, { scheduleId: requestedScheduleId, intentType: "replacement_request", limit: 100 }),
+    ]);
     if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
-    setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
+    if (historyResult.status === "rejected") throw historyResult.reason;
+    const response = historyResult.value;
+    setIntents((current) => mergeScheduleNotificationIntents(current, [
+      ...(response.intents || []),
+      ...(replacementResult.status === "fulfilled" ? replacementResult.value.intents || [] : []),
+    ]));
+    setPublishedScheduleNotification(response.publishedScheduleNotification || null);
     setNextCursor(response.nextCursor || "");
+    setReplacementInvitationsLoaded(replacementResult.status === "fulfilled");
+    setReplacementInvitationsHaveMore(
+      replacementResult.status === "fulfilled" && Boolean(replacementResult.value.nextCursor),
+    );
   }, [canEdit, churchId, scheduleId]);
 
   const currentGeneration = requestGenerationRef.current;
@@ -110,7 +142,10 @@ export const useScheduleNotificationHistory = ({
       const response = await getNotificationIntents(churchId, { scheduleId, cursor });
       if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
       setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
+      setPublishedScheduleNotification(response.publishedScheduleNotification || null);
       setNextCursor(response.nextCursor || "");
+      if (response.intents?.some((intent) => intent.intentType === "replacement_request")) setReplacementInvitationsLoaded(true);
+      if (!response.nextCursor) setReplacementInvitationsHaveMore(false);
     } catch (error) {
       if (requestGenerationRef.current === generation && requestScopeRef.current === scope) {
         showApiErrorToast(showToast, error, "Could not load older schedule message history.");
@@ -122,8 +157,22 @@ export const useScheduleNotificationHistory = ({
     }
   }, [churchId, currentScope, hasCurrentHistory, loading, nextCursor, scheduleId, showToast]);
 
+  useEffect(() => {
+    if (!hasCurrentHistory || !["pending", "claimed", "retryable_failure"].includes(publishedScheduleNotification?.actionState || "")) {
+      return undefined;
+    }
+    const interval = window.setInterval(() => {
+      void refresh(scheduleId).catch((error) =>
+        showApiErrorToast(showToast, error, "Could not refresh schedule email status."));
+    }, 30_000);
+    return () => window.clearInterval(interval);
+  }, [hasCurrentHistory, publishedScheduleNotification?.actionState, refresh, scheduleId, showToast]);
+
   return {
     intents: hasCurrentHistory ? intents : [],
+    publishedScheduleNotification: hasCurrentHistory ? publishedScheduleNotification : null,
+    replacementInvitationsLoaded: hasCurrentHistory && replacementInvitationsLoaded,
+    replacementInvitationsHaveMore: hasCurrentHistory && replacementInvitationsHaveMore,
     nextCursor: hasCurrentHistory ? nextCursor : "",
     loading: Boolean(currentScope) && (!hasCurrentHistory || loading),
     refresh,

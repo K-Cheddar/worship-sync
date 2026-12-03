@@ -5,12 +5,13 @@ import type {
   TeamRosterMember,
   TeamScheduleAssignments,
 } from "../../../api/authTypes";
-import { countScheduleAssignmentsForMember, getCellMemberIds, getCellPrimaryMemberId } from "../teamsUtils";
+import { countScheduleAssignmentsForMember, getCellMemberIds, getCellPrimaryMemberId } from "./scheduleRoster";
 import { getRequiredCount, type ScheduleSlotColumn } from "./scheduleRequirements";
 import {
   buildScheduleMemberPickerMembers,
   computeLevelBalanceBoost,
   type ScheduleMemberRecommendationStats,
+  type ScheduleMemberPickerMember,
 } from "./scheduleMemberPickerUtils";
 import { servingFrequencyTargetReached } from "../memberPreferences";
 
@@ -57,6 +58,204 @@ export type BuildAutoFillPlanArgs = {
   getServiceAvailabilityWarning: (memberId: string, occurrenceId: string) => string;
   /** Existing cross-team double-booking check. Auto-fill excludes these outright rather than confirming, unlike interactive assignment. */
   getCrossTeamConflictWarning: (memberId: string, occurrenceId: string) => string;
+};
+
+type AutoFillCandidateRowsArgs = {
+  members: TeamRosterMember[];
+  positionId: string;
+  occurrenceId: string;
+  duplicateFirstNames: Set<string>;
+  usedMemberIds: Set<string>;
+  excludeMemberIds?: string[];
+  getAssignmentIssue: (memberId: string, occurrenceId: string, positionId: string) => string;
+  getServiceAvailabilityWarning: (memberId: string, occurrenceId: string) => string;
+  getCrossTeamConflictWarning: (memberId: string, occurrenceId: string) => string;
+  recommendationStats?: Map<string, ScheduleMemberRecommendationStats>;
+  includeUnqualifiedMembers?: boolean;
+};
+
+/** One hard eligibility boundary for Auto-fill and replacement recommendations. */
+export const getAutoFillCandidateIssue = ({
+  memberId,
+  occurrenceId,
+  positionId,
+  usedMemberIds,
+  getAssignmentIssue,
+  getServiceAvailabilityWarning,
+  getCrossTeamConflictWarning,
+}: Pick<AutoFillCandidateRowsArgs, "occurrenceId" | "positionId" | "usedMemberIds" | "getAssignmentIssue" | "getServiceAvailabilityWarning" | "getCrossTeamConflictWarning"> & { memberId: string }) =>
+  getAssignmentIssue(memberId, occurrenceId, positionId) ||
+  (usedMemberIds.has(memberId) ? "Already assigned in this service" : "") ||
+  (getCrossTeamConflictWarning(memberId, occurrenceId) ? "Cross-team conflict" : "") ||
+  getServiceAvailabilityWarning(memberId, occurrenceId);
+
+/** The manual picker's existing order with Auto-fill's hard eligibility rules. */
+export const buildAutoFillCandidateRows = ({
+  members,
+  positionId,
+  occurrenceId,
+  duplicateFirstNames,
+  usedMemberIds,
+  excludeMemberIds = [],
+  getAssignmentIssue,
+  getServiceAvailabilityWarning,
+  getCrossTeamConflictWarning,
+  recommendationStats,
+  includeUnqualifiedMembers = false,
+}: AutoFillCandidateRowsArgs): ScheduleMemberPickerMember[] => {
+  const excluded = new Set(excludeMemberIds);
+  return buildScheduleMemberPickerMembers({
+    members: members.filter((member) => !excluded.has(member.memberId)),
+    positionId,
+    assignmentQuery: "",
+    currentPrimaryMemberId: "",
+    hasPrimaryAssignee: false,
+    duplicateFirstNames,
+    getIssue: (memberId) => getAutoFillCandidateIssue({
+      memberId,
+      occurrenceId,
+      positionId,
+      usedMemberIds,
+      getAssignmentIssue,
+      getServiceAvailabilityWarning,
+      getCrossTeamConflictWarning,
+    }),
+    recommendationStats,
+    filterByQuery: false,
+    includeUnqualifiedMembers,
+  });
+};
+
+export type ReplacementCandidateRecommendation = {
+  member: TeamRosterMember;
+  availabilityAnswer: "available" | "unavailable" | undefined;
+  lastServedDate?: string;
+  assignmentCount: number;
+  servingFrequencyTargetReached?: boolean;
+  desiresPosition: boolean;
+};
+
+/**
+ * Builds a bounded, ranked advisory list using Auto-fill's existing eligibility
+ * and picker ordering. The returned candidates are snapshots; callers must
+ * still use the normal assignment or invitation action, which revalidates.
+ */
+export const buildReplacementCandidateRecommendations = ({
+  occurrence,
+  column,
+  columns,
+  requirements,
+  assignments,
+  occurrences,
+  members,
+  positions,
+  qualificationLevels,
+  duplicateFirstNames,
+  getAssignmentIssue,
+  getServiceAvailabilityWarning,
+  getAvailabilityAnswer,
+  getCrossTeamConflictWarning,
+  getLastServedDate,
+  originalMemberId,
+  limit = 5,
+}: {
+  occurrence: { occurrenceId: string; startsAt?: string };
+  column: ScheduleSlotColumn;
+  columns: ScheduleSlotColumn[];
+  requirements: PositionRequirement[];
+  assignments: TeamScheduleAssignments | undefined;
+  occurrences: { occurrenceId: string; startsAt?: string }[];
+  members: TeamRosterMember[];
+  positions: TeamPosition[];
+  qualificationLevels: TeamQualificationLevel[];
+  duplicateFirstNames: Set<string>;
+  getAssignmentIssue: (memberId: string, occurrenceId: string, positionId: string) => string;
+  getServiceAvailabilityWarning: (memberId: string, occurrenceId: string) => string;
+  getAvailabilityAnswer: (memberId: string, occurrenceId: string) => "available" | "unavailable" | undefined;
+  getCrossTeamConflictWarning: (memberId: string, occurrenceId: string) => string;
+  getLastServedDate: (memberId: string) => string | undefined;
+  originalMemberId: string;
+  limit?: number;
+}): ReplacementCandidateRecommendation[] => {
+  const occurrenceIndex = occurrences.findIndex((item) => item.occurrenceId === occurrence.occurrenceId);
+  const occurrenceDate = occurrence.startsAt ? new Date(occurrence.startsAt) : undefined;
+  const targetDate = occurrenceDate && !Number.isNaN(occurrenceDate.getTime()) ? occurrenceDate : undefined;
+  const assignedCount = new Map<string, number>();
+  const nearestDistance = new Map<string, number>();
+  const assignedDates = new Map<string, Date[]>();
+  occurrences.forEach((item, index) => {
+    const row = assignments?.[item.occurrenceId] || {};
+    const date = item.startsAt ? new Date(item.startsAt) : undefined;
+    const validDate = date && !Number.isNaN(date.getTime()) ? date : undefined;
+    Object.values(row).forEach((cell) => {
+      getCellMemberIds(cell).forEach((memberId) => {
+        assignedCount.set(memberId, (assignedCount.get(memberId) || 0) + 1);
+        if (occurrenceIndex >= 0) {
+          const distance = Math.abs(index - occurrenceIndex);
+          nearestDistance.set(memberId, Math.min(nearestDistance.get(memberId) ?? Infinity, distance));
+        }
+        if (validDate) {
+          const dates = assignedDates.get(memberId) || [];
+          dates.push(validDate);
+          assignedDates.set(memberId, dates);
+        }
+      });
+    });
+  });
+  const stats = new Map<string, ScheduleMemberRecommendationStats>();
+  const siblingIds = columns
+    .filter((item) => item.positionId === column.positionId && item.columnKey !== column.columnKey)
+    .map((item) => getCellPrimaryMemberId(assignments?.[occurrence.occurrenceId]?.[item.columnKey]))
+    .filter((memberId): memberId is string => Boolean(memberId));
+  const position = positions.find((item) => item.positionId === column.positionId);
+  const levelBalanceBoost = position
+    ? computeLevelBalanceBoost({
+        position,
+        requiredCountForOccurrence: getRequiredCount(requirements, column.positionId),
+        siblingAssignedMemberIds: siblingIds,
+        members,
+        qualificationLevels,
+      })
+    : new Map<string, boolean>();
+  members.forEach((member) => {
+    stats.set(member.memberId, {
+      assignmentCount: assignedCount.get(member.memberId) || 0,
+      nearestAssignmentDistance: nearestDistance.get(member.memberId) ?? null,
+      servingFrequencyTargetReached: servingFrequencyTargetReached({
+        servingFrequency: member.servingFrequency,
+        occurrenceDate: targetDate,
+        assignedDates: assignedDates.get(member.memberId) || [],
+      }),
+      levelBalanceBoost: levelBalanceBoost.get(member.memberId),
+    });
+  });
+  const usedMemberIds = new Set(
+    Object.entries(assignments?.[occurrence.occurrenceId] || {})
+      .filter(([cellKey]) => cellKey !== column.columnKey)
+      .flatMap(([, cell]) => getCellMemberIds(cell)),
+  );
+  return buildAutoFillCandidateRows({
+    members,
+    positionId: column.positionId,
+    occurrenceId: occurrence.occurrenceId,
+    duplicateFirstNames,
+    usedMemberIds,
+    excludeMemberIds: [originalMemberId],
+    getAssignmentIssue,
+    getServiceAvailabilityWarning,
+    getCrossTeamConflictWarning,
+    recommendationStats: stats,
+  })
+    .filter((row) => row.eligible)
+    .slice(0, Math.max(0, limit))
+    .map((row) => ({
+      member: row.member,
+      availabilityAnswer: getAvailabilityAnswer(row.member.memberId, occurrence.occurrenceId),
+      lastServedDate: getLastServedDate(row.member.memberId),
+      assignmentCount: row.recommendationStats?.assignmentCount || 0,
+      servingFrequencyTargetReached: row.recommendationStats?.servingFrequencyTargetReached,
+      desiresPosition: row.desiresPosition,
+    }));
 };
 
 /**
@@ -157,19 +356,18 @@ export const buildAutoFillPlan = ({
     // silently placing someone who marked themselves unavailable would be an
     // invisible, unreviewable surprise. Leaving the slot unfilled instead
     // routes it into the normal "assign this one by hand" path.
-    const isBlockedForAutoFill = (memberId: string, positionId: string): string =>
-      getAssignmentIssue(memberId, occurrenceId, positionId) ||
-      (used.has(memberId) ? "Already assigned in this service" : "") ||
-      (getCrossTeamConflictWarning(memberId, occurrenceId) ? "Cross-team conflict" : "") ||
-      getServiceAvailabilityWarning(memberId, occurrenceId);
-
     // Fill the scarcest (hardest to staff) positions in this occurrence first.
     const scarcity = (column: ScheduleSlotColumn) =>
-      members.reduce(
-        (count, member) =>
-          isBlockedForAutoFill(member.memberId, column.positionId) ? count : count + 1,
-        0,
-      );
+      buildAutoFillCandidateRows({
+        members,
+        positionId: column.positionId,
+        occurrenceId,
+        duplicateFirstNames,
+        usedMemberIds: used,
+        getAssignmentIssue,
+        getServiceAvailabilityWarning,
+        getCrossTeamConflictWarning,
+      }).filter((row) => row.eligible).length;
     const orderedColumns = [...emptyColumns].sort((a, b) => scarcity(a) - scarcity(b));
 
     orderedColumns.forEach((column) => {
@@ -227,16 +425,16 @@ export const buildAutoFillPlan = ({
         });
       });
 
-      const rows = buildScheduleMemberPickerMembers({
+      const rows = buildAutoFillCandidateRows({
         members,
         positionId: column.positionId,
-        assignmentQuery: "",
-        currentPrimaryMemberId: "",
-        hasPrimaryAssignee: false,
+        occurrenceId,
         duplicateFirstNames,
-        getIssue: (memberId) => isBlockedForAutoFill(memberId, column.positionId),
+        usedMemberIds: used,
+        getAssignmentIssue,
+        getServiceAvailabilityWarning,
+        getCrossTeamConflictWarning,
         recommendationStats,
-        filterByQuery: false,
       });
 
       // After serving preference, the shared ranking checks fairness (fewest

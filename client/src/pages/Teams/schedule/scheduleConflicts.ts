@@ -4,7 +4,7 @@ import type {
   TeamScheduleOccurrence,
 } from "../../../api/authTypes";
 import { getOccurrenceDate } from "../../../utils/teamScheduleOccurrences";
-import { getCellMemberIds } from "../teamsUtils";
+import { getCellMemberIds } from "./scheduleRoster";
 
 export type ScheduleAssignmentConflict = {
   memberId: string;

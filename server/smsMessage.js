@@ -51,7 +51,8 @@ export const measureSmsMessage = (body) => {
   };
 };
 
-export const buildTeamIntakeSms = ({ churchName, formName, publicUrl, intentType = "availability_request", collectsAvailability = false }) => {
+export const buildTeamIntakeSms = ({ churchName, formName, publicUrl, intentType = "availability_request", collectsAvailability = false,
+  periodLabel = "", responseDeadline = "" }) => {
   const safeChurchName =
     String(churchName || "WorshipSync").trim() || "WorshipSync";
   const safeFormName =
@@ -62,6 +63,9 @@ export const buildTeamIntakeSms = ({ churchName, formName, publicUrl, intentType
   const request = collectsAvailability
     ? `submit your ${safeFormName}`
     : `complete the ${safeFormName} form`;
-  const body = `${safeChurchName}: ${action} ${request}: ${safePublicUrl} Reply STOP to opt out.`;
+  const period = String(periodLabel || "").trim();
+  const deadline = String(responseDeadline || "").trim();
+  const context = [period, deadline ? `Reply by ${deadline}` : ""].filter(Boolean).join(". ");
+  const body = `${safeChurchName}: ${action} ${request}${context ? ` (${context})` : ""}: ${safePublicUrl} Reply STOP to opt out.`;
   return { body, ...measureSmsMessage(body) };
 };

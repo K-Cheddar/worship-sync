@@ -1026,6 +1026,7 @@ app.post("/api/sms-consent/:churchId", authHandlers.submitSmsConsent);
 app.post("/api/sms-consent/:churchId/verify", authHandlers.verifySmsConsent);
 app.post("/api/sms-consent/:churchId/cancel", authHandlers.cancelSmsConsent);
 app.post("/api/sms-consent/:churchId/admin-record", authHandlers.recordMemberSmsConsent);
+app.get("/api/churches/:churchId/messaging/status", authHandlers.getChurchSmsMessagingStatus);
 // Twilio authenticates this endpoint with X-Twilio-Signature; it deliberately
 // does not use browser session or CSRF authentication.
 app.post(
@@ -1474,6 +1475,14 @@ app.post(
   authHandlers.prepareReplacementInvitation,
 );
 app.post(
+  "/api/churches/:churchId/notification-intents/:intentId/replacement-email-preview",
+  authHandlers.getReplacementInvitationEmailPreview,
+);
+app.post(
+  "/api/churches/:churchId/notification-intents/:intentId/replacement-email",
+  authHandlers.sendReplacementInvitationEmail,
+);
+app.post(
   "/api/churches/:churchId/notification-intents/:intentId/resolve-replacement",
   authHandlers.resolveReplacementInvitation,
 );
@@ -1481,6 +1490,8 @@ app.get(
   "/api/churches/:churchId/team-intake/forms/:formId/sms-attempts",
   authHandlers.getTeamIntakeSmsAttempts,
 );
+app.get("/api/churches/:churchId/team-intake/defaults", authHandlers.getIntakeFormDefaults);
+app.post("/api/churches/:churchId/team-intake/defaults", authHandlers.saveIntakeFormDefaults);
 app.post(
   "/api/churches/:churchId/team-intake/forms",
   authHandlers.createTeamIntakeForm,
@@ -1586,6 +1597,14 @@ app.post(
 app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/unpublish",
   authHandlers.unpublishTeamSchedule,
+);
+app.get(
+  "/api/replacement-invitation-response",
+  authHandlers.getReplacementInvitationResponseContext,
+);
+app.post(
+  "/api/replacement-invitation-response",
+  authHandlers.respondToReplacementInvitationByToken,
 );
 app.get(
   "/api/team-schedule-response",
@@ -1712,6 +1731,66 @@ app.post(
 app.post(
   "/api/churches/:churchId/team-schedules/ensure",
   authHandlers.ensureTeamScheduleForPeriod,
+);
+app.get(
+  "/api/churches/:churchId/scheduling-automation",
+  authHandlers.getSchedulingAutomation,
+);
+app.get(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId/cycles/:periodId",
+  authHandlers.getSchedulingCycle,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/preview",
+  authHandlers.previewSchedulingCycle,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/defaults",
+  authHandlers.saveChurchSchedulingDefaults,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/activation",
+  authHandlers.setAvailabilityAutomation,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/email-delivery",
+  authHandlers.setAvailabilityEmailDelivery,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/published-schedule-notifications",
+  authHandlers.setAutomaticPublishedScheduleNotifications,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/sms-delivery",
+  authHandlers.setAutomaticSmsDeliveryAuthorization,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/assignment-confirmation-follow-ups",
+  authHandlers.setAssignmentConfirmationFollowUps,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/upcoming-service-reminders",
+  authHandlers.setUpcomingServiceReminders,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/draft-preparation",
+  authHandlers.setAutomaticDraftPreparation,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId/actions/:actionId/catch-up",
+  authHandlers.authorizeSchedulingEmailCatchUp,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId/actions/:actionId/authorize-preparation",
+  authHandlers.authorizeSchedulingDraftPreparation,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId",
+  authHandlers.saveTeamSchedulingOverride,
+);
+app.post(
+  "/api/churches/:churchId/scheduling-automation/teams/:teamId/cycles/ensure",
+  authHandlers.ensureSchedulingCycle,
 );
 app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId",

@@ -114,6 +114,8 @@ export type NotificationPreference = "on" | "off" | "default";
 export type MemberNotifications = {
   /** Added to, moved on, or removed from a schedule. */
   scheduleAssignments: NotificationPreference;
+  /** Personalized requests to share availability for an upcoming period. */
+  availabilityRequests: NotificationPreference;
   /** A nudge before a service you are on. */
   scheduleReminders: NotificationPreference;
   /** Someone accepted, declined, or blocked out a date they are on. */
@@ -291,6 +293,8 @@ export type TeamRosterMember = {
    * constraint: the member cannot be assigned to that occurrence.
    */
   serviceAvailability?: Record<string, "available" | "unavailable">;
+  /** Server-owned per-occurrence preconditions used by availability response writes. */
+  serviceAvailabilityRevisions?: Record<string, number>;
   teamMemberships?: Record<string, TeamMemberMembership>;
   qualifications?: TeamMemberQualification[];
   blockoutDates: TeamBlockoutDateRange[];
@@ -375,6 +379,174 @@ export type TeamRecord = {
   usesIemAssignments?: boolean;
   // a team's positions are derived from positions where position.teamId === teamId
   archivedAt?: string | null;
+};
+
+export type SchedulingAutomationSettings = {
+  frequency: "monthly";
+  preparationDay: number;
+  availabilityRequestLeadDays: number;
+  followUpAfterDays: number;
+  /** Calendar days after provider acceptance of the initial schedule email. */
+  assignmentConfirmationFollowUpAfterDays?: number;
+  /** Church-local calendar days before each scheduled occurrence; default is seven. */
+  upcomingServiceReminderAfterDays?: number;
+  leaderSummaryAfterDays: number;
+  /** Calendar days before preparation by which volunteers should respond; default is three. */
+  availabilityResponseLeadDays: number;
+  localExecutionTime: string;
+  publicationPolicy: "manual";
+};
+
+export type SchedulingSettingsRecord = {
+  settingsId: string;
+  churchId: string;
+  teamId: string | null;
+  scopeType: "church_defaults" | "team_override";
+  mode?: "inherit" | "customize" | "disabled";
+  settings: SchedulingAutomationSettings | null;
+  availabilityAutomationEnabled?: boolean;
+  availabilityFormCreationEnabled?: boolean;
+  availabilityFormCreationActivatedAt?: string | null;
+  availabilityFormCreationDisabledAt?: string | null;
+  availabilityAutomationActivatedAt?: string | null;
+  availabilityAutomationDisabledAt?: string | null;
+  availabilityEmailDeliveryEnabled?: boolean;
+  availabilityEmailDeliveryActivatedAt?: string | null;
+  availabilityEmailDeliveryDisabledAt?: string | null;
+  availabilityRequestNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  availabilityRequestNotificationChannelMode?: "inherit" | "override";
+  availabilityRequestNotificationChannelRevision?: number;
+  availabilityRequestNotificationChannelUpdatedAt?: string | null;
+  availabilityFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  availabilityFollowUpNotificationChannelMode?: "inherit" | "override";
+  availabilityFollowUpNotificationChannelRevision?: number;
+  availabilityFollowUpNotificationChannelUpdatedAt?: string | null;
+  availabilitySmsDeliveryEnabled?: boolean;
+  automaticPublishedScheduleNotificationsEnabled?: boolean;
+  automaticPublishedScheduleNotificationsActivatedAt?: string | null;
+  automaticPublishedScheduleNotificationsDisabledAt?: string | null;
+  automaticPublishedScheduleNotificationsMode?: "inherit" | "disabled";
+  publishedScheduleNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  publishedScheduleNotificationChannelMode?: "inherit" | "override";
+  publishedScheduleNotificationChannelRevision?: number;
+  automaticSmsDeliveryEnabled?: boolean;
+  automaticSmsDeliveryActivatedAt?: string | null;
+  automaticSmsDeliveryDisabledAt?: string | null;
+  automaticSmsDeliveryAuthorizedBy?: string | null;
+  automaticSmsDeliveryAuthorizedAt?: string | null;
+  automaticSmsDeliveryAuthorizationRevision?: number;
+  automaticAssignmentConfirmationFollowUpsEnabled?: boolean;
+  automaticAssignmentConfirmationFollowUpsActivatedAt?: string | null;
+  automaticAssignmentConfirmationFollowUpsDisabledAt?: string | null;
+  automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
+  automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
+  assignmentConfirmationFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  assignmentConfirmationFollowUpNotificationChannelMode?: "inherit" | "override";
+  assignmentConfirmationFollowUpNotificationChannelRevision?: number;
+  assignmentConfirmationFollowUpNotificationChannelUpdatedAt?: string | null;
+  automaticUpcomingServiceRemindersEnabled?: boolean;
+  automaticUpcomingServiceRemindersActivatedAt?: string | null;
+  automaticUpcomingServiceRemindersDisabledAt?: string | null;
+  automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";
+  automaticUpcomingServiceReminderAfterDays?: number | null;
+  upcomingServiceReminderNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  upcomingServiceReminderNotificationChannelMode?: "inherit" | "override";
+  upcomingServiceReminderNotificationChannelRevision?: number;
+  upcomingServiceReminderNotificationChannelUpdatedAt?: string | null;
+  automaticDraftPreparationEnabled?: boolean;
+  automaticDraftPreparationActivatedAt?: string | null;
+  automaticDraftPreparationDisabledAt?: string | null;
+  automaticDraftPreparationMode?: "inherit" | "disabled";
+  notificationDeliveryEnabled?: boolean;
+  revision: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type SchedulingEffectiveSettings = {
+  mode: "inherit" | "customize" | "disabled";
+  enabled: boolean;
+  settings: SchedulingAutomationSettings;
+  configurationRevision: string;
+  source: "church" | "team" | "disabled";
+};
+
+export type SchedulingCycleAction = {
+  actionId: string;
+  id: string;
+  cycleId: string;
+  churchId: string;
+  teamId: string;
+  periodId: string;
+  actionType: string;
+  localDate: string | null;
+  localTime: string | null;
+  serviceTimeZone: string;
+  dueAt: string | null;
+  state: "planned" | "pending" | "claimed" | "completed" | "retryable_failure" | "review_required" | "skipped" | "canceled" | "permanent_failure" | "manual";
+  enabled: boolean;
+  relatedFormId: string | null;
+  relatedScheduleId: string | null;
+  configurationRevision: string;
+  idempotencyKey: string;
+  cancelReason: string | null;
+  supersededByActionId: string | null;
+  attemptCount: number;
+  claimToken?: string | null;
+  claimOwner?: string | null;
+  claimedAt: string | null;
+  claimExpiresAt: string | null;
+  lastAttemptAt: string | null;
+  nextAttemptAt?: string | null;
+  requiresCatchUpAuthorization?: boolean;
+  requiresPreparationAuthorization?: boolean;
+  selectedChannels?: { email: boolean; sms: boolean };
+  preparationAuthorization?: {
+    kind: "manual";
+    authorizedAt: string;
+    authorizedBy: string;
+    activationBoundaryAt: string | null;
+  };
+  deliveryAuthorization?: {
+    kind: "automatic" | "catch_up";
+    authorizedAt: string;
+    activationBoundaryAt: string;
+    authorizedBy: string | null;
+  } | null;
+  completedAt: string | null;
+  lastFailureClassification?: "transient" | "review_required" | "uncertain_or_permanent" | null;
+  lastError: string | null;
+  result: Record<string, unknown> | null;
+  schemaVersion: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SchedulingCycleRecord = {
+  cycleId: string;
+  churchId: string;
+  scopeType: "team";
+  teamId: string;
+  periodId: string;
+  periodStart: string;
+  periodEnd: string;
+  serviceTimeZone: string;
+  configurationRevision: string;
+  effectiveConfiguration: SchedulingAutomationSettings;
+  lifecycleState: "planned" | "active" | "complete" | "cancelled";
+  automationEnabled: boolean;
+  availabilityFormCreationEnabled?: boolean;
+  automaticDraftPreparationEnabled?: boolean;
+  automaticDraftPreparationActivationBoundaryAt?: string | null;
+  activationBoundaryAt?: string | null;
+  publicationPolicy: "manual";
+  availabilityFormIds: string[];
+  scheduleIds: string[];
+  plannedActionIds: string[];
+  deadlines: Record<string, { localDate: string; localTime: string | null; dueAt: string }>;
+  schemaVersion: number;
+  createdAt: string;
+  updatedAt: string;
 };
 
 export type TeamRole = {
@@ -811,6 +983,9 @@ export type NotificationIntentType =
   | "schedule_change"
   | "replacement_request"
   | "schedule_initial_notification"
+  | "schedule_assignment_email_notification"
+  | "assignment_confirmation_follow_up"
+  | "upcoming_service_reminder"
   | "custom_message";
 
 export type NotificationIntentStatus =
@@ -820,7 +995,9 @@ export type NotificationIntentStatus =
   | "sent"
   | "failed"
   | "unknown"
-  | "suppressed";
+  | "suppressed"
+  | "retryable_failure"
+  | "review_required";
 
 export type NotificationIntent = {
   intentId: string;
@@ -832,12 +1009,13 @@ export type NotificationIntent = {
   memberId: string;
   formId?: string;
   recipientId?: string;
+  recipientType?: "guest" | "roster_member";
   batchId?: string;
   reminderRound?: number;
   occurrenceId: string;
   cellKey?: string;
   idempotencyKey?: string;
-  channel: "sms";
+  channel: "sms" | "email";
   message?: string;
   messagePreview?: string;
   status: NotificationIntentStatus;
@@ -845,6 +1023,13 @@ export type NotificationIntent = {
   createdAt: string;
   updatedAt: string;
   sentAt?: string;
+  replacementState?: "preparation" | "awaiting_response" | "accepted" | "declined" | "expired" | "canceled" | "obsolete" | "delivery_review_required";
+  replacementStateReason?: string;
+  replacementResponse?: "accepted" | "declined" | "";
+  replacementRespondedAt?: string;
+  replacementExpiresAt?: string;
+  vacancyGeneration?: string;
+  invitationAttempt?: number;
   previewEligible?: boolean;
   previewError?: string;
   attemptStatus?: SmsDeliveryAttemptStatus;
@@ -852,10 +1037,82 @@ export type NotificationIntent = {
   respondedAt?: string;
   responded?: boolean;
   replacementResolvedAt?: string;
+  operationId?: string;
+  suppressionReason?: string;
+  preparationEligibility?: string;
+  reviewReason?: string;
+  failureClassification?: string;
+  providerAcceptedAt?: string;
+  sendLeaseExpiresAt?: string;
   approvalVersion?: string;
   segmentCount?: number;
   maskedPhoneNumber?: string;
   phoneNumberSnapshot?: string;
+};
+
+export type PublishedScheduleNotificationStatus = {
+  enabled: boolean;
+  channels?: { email: boolean; sms: boolean };
+  effectiveChannel?: "off" | "email" | "sms" | "both";
+  smsAuthorizationEnabled?: boolean;
+  smsServerGateEnabled?: boolean;
+  smsMessagingReady?: boolean;
+  smsMessagingReadinessMessage?: string;
+  published?: boolean;
+  actionState: "pending" | "claimed" | "completed" | "skipped" | "retryable_failure" | "review_required" | "";
+  lastError?: string;
+  cancelRequestedAt?: string;
+  result?: {
+    recipientCount?: number;
+    emailEligibleCount?: number;
+    acceptedCount?: number;
+    noEmailContactCount?: number;
+    preferenceSkippedCount?: number;
+    suppressedCount?: number;
+    failedCount?: number;
+    pendingCount?: number;
+    retryableFailureCount?: number;
+    uncertainCount?: number;
+    intentCount?: number;
+    lifecycle?: string;
+    reason?: string;
+    smsRecipientCount?: number;
+    smsEligibleCount?: number;
+    smsPreparedCount?: number;
+    smsPendingCount?: number;
+    smsQueuedCount?: number;
+    smsAcceptedCount?: number;
+    smsAcceptedSegmentCount?: number;
+    smsDeliveredCount?: number;
+    smsFailedCount?: number;
+    smsRetryableFailureCount?: number;
+    smsUncertainCount?: number;
+    smsUncertainSegmentCount?: number;
+    smsExcludedCount?: number;
+    smsMissingConsentCount?: number;
+    smsOptedOutCount?: number;
+    smsNoMobileCount?: number;
+    smsSharedNumberCount?: number;
+    smsSegmentCount?: number;
+    smsReviewRequiredCount?: number;
+    smsFailureReasons?: string[];
+  } | null;
+  confirmationFollowUps?: {
+    enabled: boolean;
+    eligibleAfterDays: number;
+    unansweredRecipientCount: number;
+    unansweredAssignmentCount: number;
+    queuedRecipientCount: number;
+    queuedAssignmentCount: number;
+    acceptedRecipientCount: number;
+    acceptedAssignmentCount: number;
+    suppressedRecipientCount: number;
+    suppressedAssignmentCount: number;
+    reviewRecipientCount: number;
+    reviewAssignmentCount: number;
+    nextEligibleAt?: string;
+    reviewRequired?: boolean;
+  };
 };
 
 export type NotificationBatchRecipient = {
@@ -1002,9 +1259,10 @@ export type TeamIntakeSubmission = {
   title?: string;
   birthDate?: BirthDate | null;
   normalizedName: string;
-  positionIds: string[];
-  occurrenceAvailability: Record<string, "available" | "unavailable">;
-  blockoutRanges: TeamIntakeBlockoutRange[];
+  /** Absent when the form did not collect this field; empty means explicitly cleared. */
+  positionIds?: string[];
+  occurrenceAvailability?: Record<string, "available" | "unavailable">;
+  blockoutRanges?: TeamIntakeBlockoutRange[];
   notes?: string;
   servingFrequency?: TeamMemberServingFrequency;
   recurringAvailability?: TeamMemberRecurringAvailability;
@@ -1051,6 +1309,8 @@ export type TeamIntakePreview = {
   recipient?: {
     firstName: string;
     missingFields?: TeamIntakeMemberDetailField[];
+    /** Hidden save precondition for this recipient link's occurrence scope. */
+    availabilityRevision?: Record<string, number>;
   };
   /** Allowlisted position fields only — the public link never ships internal columns. */
   positions: Pick<TeamPosition, "positionId" | "teamId" | "name" | "icon">[];
@@ -1177,4 +1437,22 @@ export type DevicePairingRequestStatusResponse = {
   success: boolean;
   status: DevicePairingRequestStatus;
   expiresAt: string;
+};
+
+/** Reusable creation settings only; scheduling and response data never belong here. */
+export type IntakeFormDefaults = {
+  general_intake?: {
+    enabledFields: TeamIntakeFieldId[];
+    welcomeMessage: string;
+    positionsMessage: string;
+    availabilityMessage: string;
+    notesMessage: string;
+  };
+  team_availability?: { welcomeMessage: string; availabilityMessage: string };
+};
+export type IntakeFormDefaultsResponse = {
+  success: boolean;
+  defaults: IntakeFormDefaults;
+  revisions: Record<"general_intake" | "team_availability", string>;
+  canEdit: boolean;
 };

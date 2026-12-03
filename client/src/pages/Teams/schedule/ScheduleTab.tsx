@@ -1,3 +1,4 @@
+import { scheduleAssignmentIssue } from "./scheduleRoster";
 import {
   Fragment,
   startTransition,
@@ -11,7 +12,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CalendarDays,
   Clipboard,
@@ -78,6 +79,8 @@ import {
 } from "./schedulePeriodUtils";
 import { useScheduleWorkspacePeriod } from "./useScheduleWorkspacePeriod";
 import ScheduleStaffingSummary from "./ScheduleStaffingSummary";
+import SchedulingAutomationPanel from "../components/SchedulingAutomationPanel";
+import ChurchMessagingStatusPanel from "../components/ChurchMessagingStatusPanel";
 import ScheduleWorkspaceToolbar, {
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
@@ -85,6 +88,7 @@ import ScheduleWorkspaceToolbar, {
 import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
 import { getScheduleSendScope, resolveScheduleWorkspace } from "./scheduleWorkspaceModel";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
+import { getServiceAvailabilityAnswer, hasUnavailableAvailabilityAnswer } from "./serviceAvailability";
 import { useScheduleNotificationHistory } from "./useScheduleNotificationHistory";
 import RangeSelector from "../components/RangeSelector";
 import { shiftRange } from "../rangeSelection";
@@ -112,8 +116,10 @@ import {
   addTeamSchedulePositionSlot,
   removeTeamSchedulePositionSlot,
   getNotificationIntentPreview,
+  getReplacementInvitationEmailPreview,
   resolveReplacementNotificationIntent,
   prepareReplacementNotificationIntent,
+  sendReplacementInvitationEmail,
   sendNotificationIntent,
 } from "../../../api/auth";
 import { useMediaQuery } from "../../../hooks/useMediaQuery";
@@ -165,6 +171,7 @@ import {
   type TeamScheduleShadowKind,
   type NotificationIntent,
 } from "../../../api/authTypes";
+import type { ReplacementInvitationEmailPreview } from "../../../api/auth";
 import type { ServiceEquipment, ServicePlanMicrophone } from "../../../types/servicePlan";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { useToast } from "../../../context/toastContext";
@@ -209,7 +216,6 @@ import {
 } from "../teamsUtils";
 import { buildScheduleReturnTo } from "../teamsReturnNavigation";
 import {
-  isMemberAvailableOnDate,
   servingFrequencyTargetReached,
 } from "../memberPreferences";
 import {
@@ -243,9 +249,16 @@ import {
   getManualScheduleAssignmentIssue,
   type ScheduleMemberRecommendationStats,
 } from "./scheduleMemberPickerUtils";
-import { buildAutoFillPlan, type AutoFillEntry } from "./scheduleAutoFill";
+import {
+  buildAutoFillPlan,
+  buildReplacementCandidateRecommendations,
+  type AutoFillEntry,
+} from "./scheduleAutoFill";
 import ScheduleMembersPanel from "./ScheduleMembersPanel";
 import ScheduleMessagesPanel from "./ScheduleMessagesPanel";
+import ScheduleNeedsAttention, { type ScheduleNeedsAttentionItem } from "./ScheduleNeedsAttention";
+import { findUpcomingDeclinedPrimarySlots, type ScheduleDeclinedSlot } from "./scheduleDeclines";
+import { readAssignmentResponse, readCellPrimaryMemberId } from "./scheduleResponseState";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
 import ScheduleInitialSmsSendFlow from "./ScheduleInitialSmsSendFlow";
 import {
@@ -491,6 +504,7 @@ const ScheduleTab = ({
   const context = useContext(GlobalInfoContext);
   const { showToast, removeToast } = useToast();
   const churchId = context?.churchId || "";
+  const [searchParams] = useSearchParams();
   const isChurchAdmin = context?.role === "admin";
   const churchName = context?.churchName || "";
   const activeTeams = useMemo(() => data.teams.filter(isActive), [data.teams]);
@@ -569,6 +583,27 @@ const ScheduleTab = ({
     scheduleId: string;
   } | null>(null);
   const periodSelectionScope = `${workspaceTeamId}:${periodPreset}:${periodRange.start}:${periodRange.end}`;
+  const requestedScheduleId = searchParams.get("scheduleId") || "";
+  const requestedSchedule = requestedScheduleId
+    ? schedules.find((schedule) => schedule.scheduleId === requestedScheduleId) || null
+    : null;
+  const handledRequestedScheduleIdRef = useRef("");
+  useEffect(() => {
+    if (!requestedSchedule || handledRequestedScheduleIdRef.current === requestedScheduleId) return;
+    if (requestedSchedule.teamId !== workspaceTeamId) {
+      updateScheduleTeamFilter(requestedSchedule.teamId);
+      return;
+    }
+    handledRequestedScheduleIdRef.current = requestedScheduleId;
+    markExplicitPeriodSelection();
+    setPeriodScheduleSelection(null);
+    setViewingSavedSchedule(true);
+    if (requestedSchedule.startDate && requestedSchedule.endDate) {
+      setPeriodSelection("custom", { start: requestedSchedule.startDate, end: requestedSchedule.endDate });
+    }
+    setSelectedScheduleId(requestedScheduleId, true);
+  }, [markExplicitPeriodSelection, requestedSchedule, requestedScheduleId, setPeriodSelection,
+    setSelectedScheduleId, updateScheduleTeamFilter, workspaceTeamId]);
   const canEdit = viewingSavedSchedule
     ? canEditSelectedSchedule
     : Boolean(
@@ -614,6 +649,13 @@ const ScheduleTab = ({
     workspaceTeamId,
   ]);
   const matchedPeriodSchedule = periodScheduleMatch.schedule;
+  const schedulingCycleScheduleStatus = periodScheduleMatch.ownershipConflict || periodScheduleMatch.ambiguous
+    ? "Saved schedule ownership needs review."
+    : periodScheduleMatch.schedule
+      ? periodScheduleMatch.schedule.published === false
+        ? "Existing schedule: Draft."
+        : "Existing schedule: Published."
+      : "No saved schedule for this period.";
   const overlappingPeriodSchedules = useMemo(() => viewingSavedSchedule
     ? []
     : findOverlappingPeriodSchedules({
@@ -1580,6 +1622,8 @@ const ScheduleTab = ({
   const [autoFilling, setAutoFilling] = useState(false);
   const {
     intents: scheduleNotificationIntents,
+    publishedScheduleNotification,
+    replacementInvitationsLoaded,
     nextCursor: scheduleNotificationNextCursor,
     loading: loadingScheduleNotifications,
     refresh: refreshScheduleNotificationHistory,
@@ -1600,10 +1644,28 @@ const ScheduleTab = ({
     segmentCount: number;
     approvalVersion: string;
   } | null>(null);
+  const [replacementEmailPreview, setReplacementEmailPreview] = useState<{
+    intent: NotificationIntent;
+    preview: ReplacementInvitationEmailPreview;
+    workspaceIdentity: string;
+  } | null>(null);
+  const [sendingReplacementEmail, setSendingReplacementEmail] = useState(false);
   const [sendingScheduleSms, setSendingScheduleSms] = useState(false);
   const scheduleSmsSendLockRef = useRef(false);
   const [replacementIntentToClose, setReplacementIntentToClose] = useState<NotificationIntent | null>(null);
   const [closingReplacement, setClosingReplacement] = useState(false);
+  const [replacementInvitationPrefill, setReplacementInvitationPrefill] = useState<{
+    scheduleId: string;
+    occurrenceId: string;
+    cellKey: string;
+    memberId: string;
+  } | null>(null);
+  const [candidateReviewLoadingKey, setCandidateReviewLoadingKey] = useState("");
+  const [candidateReviewErrorKey, setCandidateReviewErrorKey] = useState("");
+  const [candidateReviewConflictSchedules, setCandidateReviewConflictSchedules] = useState<{
+    scheduleId: string;
+    schedules: TeamSchedule[];
+  } | null>(null);
   const [scheduleMessagesOpen, setScheduleMessagesOpen] = useState(false);
   const [scheduleInitialSmsOpen, setScheduleInitialSmsOpen] = useState(false);
   const [scheduleInitialSmsOrigin, setScheduleInitialSmsOrigin] = useState<{
@@ -1619,12 +1681,37 @@ const ScheduleTab = ({
     const responseTrackedIntents = scheduleNotificationIntents.filter((intent) => intent.intentType !== "schedule_initial_notification");
     const responded = responseTrackedIntents.filter((intent) => {
       if (intent.intentType === "replacement_request") return Boolean(intent.replacementResolvedAt);
+      if (intent.intentType === "schedule_assignment_email_notification") {
+        return Object.values(selectedSchedule?.responses || {}).some((occurrenceResponses) =>
+          Object.values(occurrenceResponses || {}).some((response) =>
+            response?.memberId === intent.memberId && ["accepted", "declined"].includes(response.response),
+          ),
+        );
+      }
       const response = selectedSchedule?.responses?.[intent.occurrenceId]?.[intent.cellKey || ""];
       return response?.memberId === intent.memberId && ["accepted", "declined"].includes(response.response);
     }).length;
     return {
       requested: scheduleNotificationIntents.length,
       accepted: scheduleNotificationIntents.filter((intent) => ["accepted", "sent", "delivered"].includes(intent.attemptStatus || "")).length,
+      emailAccepted: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && intent.status === "sent").length,
+      emailPending: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["ready", "sending", "retryable_failure"].includes(intent.status)).length,
+      emailNeedsReview: scheduleNotificationIntents.filter((intent) => intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)).length,
+      smsAccepted: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "sent" || ["accepted", "sent", "delivered"].includes(intent.attemptStatus || ""))).length,
+      smsPending: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["ready", "sending", "retryable_failure"].includes(intent.status)).length,
+      smsNeedsReview: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["unknown", "review_required", "failed"].includes(intent.status)).length,
+      smsFailed: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "failed" || ["failed", "undelivered"].includes(intent.attemptStatus || ""))).length,
+      smsUncertain: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        (intent.status === "unknown" || intent.attemptOutcome === "unknown")).length,
+      smsReviewRequired: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        intent.status === "review_required").length,
+      smsSegments: scheduleNotificationIntents.filter((intent) => intent.intentType === "schedule_initial_notification" &&
+        ["ready", "sending", "sent", "unknown", "failed", "review_required"].includes(intent.status))
+        .reduce((total, intent) => total + Number(intent.segmentCount || 0), 0),
       delivered: scheduleNotificationIntents.filter((intent) => intent.attemptStatus === "delivered").length,
       failed: scheduleNotificationIntents.filter((intent) => ["failed", "undelivered"].includes(intent.attemptStatus || "")).length,
       uncertain: scheduleNotificationIntents.filter((intent) => intent.status === "unknown" || intent.attemptOutcome === "unknown").length,
@@ -1640,6 +1727,7 @@ const ScheduleTab = ({
     (intent) =>
       ["preview", "ready"].includes(intent.status) ||
       ["failed", "undelivered"].includes(intent.attemptStatus || "") ||
+      (intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)) ||
       intent.status === "unknown" ||
       intent.attemptOutcome === "unknown",
   ).length;
@@ -1673,6 +1761,63 @@ const ScheduleTab = ({
       } catch { /* Keep the last known queue visible. */ }
     } finally {
       if (!awaitingConfirmation) setSendingNotificationIntentId("");
+    }
+  };
+
+  const reviewReplacementEmail = async (intent: NotificationIntent) => {
+    if (!canEdit || sendingNotificationIntentId || intent.churchId !== churchId || intent.channel !== "email") return;
+    setSendingNotificationIntentId(intent.intentId);
+    try {
+      const result = await getReplacementInvitationEmailPreview(churchId, intent.intentId);
+      if (latestScheduleRef.current?.scheduleId !== intent.sourceId || latestScheduleRef.current?.churchId !== churchId) return;
+      setReplacementEmailPreview({
+        intent,
+        preview: result.preview,
+        workspaceIdentity: scheduleWorkspaceActionIdentityRef.current,
+      });
+    } catch (error) {
+      showApiErrorToast(showToast, error, "Could not prepare this invitation email.");
+      try { await refreshScheduleNotificationHistory(intent.sourceId); } catch { /* Keep the last known history visible. */ }
+    } finally {
+      setSendingNotificationIntentId("");
+    }
+  };
+
+  const confirmReplacementEmail = async () => {
+    const current = replacementEmailPreview;
+    if (!current || sendingReplacementEmail || current.intent.churchId !== churchId) return;
+    if (!isCurrentScheduleAction({ churchId, scheduleId: current.intent.sourceId }, current.workspaceIdentity)) {
+      showToast("The active schedule changed while the invitation was open. Review it from the selected schedule before sending.", "error");
+      return;
+    }
+    setSendingReplacementEmail(true);
+    setSendingNotificationIntentId(current.intent.intentId);
+    try {
+      const schedule = latestScheduleRef.current?.scheduleId === current.intent.sourceId && latestScheduleRef.current.churchId === churchId
+        ? latestScheduleRef.current
+        : schedulesByOwnerRef.current.get(virtualSchedulePreviewKey(churchId, current.intent.sourceId));
+      if (!schedule || !(await flushPendingScheduleSaves(schedule, "send"))) return;
+      if (!isCurrentScheduleAction(schedule, current.workspaceIdentity)) {
+        showToast("The schedule changed while assignments were saving. Review the invitation again before sending.", "error");
+        return;
+      }
+      const result = await sendReplacementInvitationEmail(churchId, current.intent.intentId, current.preview.previewVersion);
+      await refreshScheduleNotificationHistory(current.intent.sourceId);
+      setReplacementEmailPreview(null);
+      showToast(
+        result.deliveryStatus === "sent" || result.alreadySent
+          ? "The invitation email was accepted by the provider. The volunteer can respond from its link."
+          : result.replacementState === "delivery_review_required"
+            ? "The provider outcome needs review before another invitation email can be sent."
+            : "The invitation email was not sent. Review delivery history before trying again.",
+        result.deliveryStatus === "sent" || result.alreadySent ? "success" : "neutral",
+      );
+    } catch (error) {
+      showApiErrorToast(showToast, error, "Could not send this invitation email.");
+      try { await refreshScheduleNotificationHistory(current.intent.sourceId); } catch { /* Keep the last known history visible. */ }
+    } finally {
+      setSendingReplacementEmail(false);
+      setSendingNotificationIntentId("");
     }
   };
 
@@ -1899,6 +2044,13 @@ const ScheduleTab = ({
     writeScheduleOrganizeMode(mode);
   }, []);
   const [activeSlot, setActiveSlot] = useState<ScheduleFocusedCell | null>(null);
+  const replacementVacancyFenceRef = useRef<{
+    churchId: string;
+    scheduleId: string;
+    occurrenceId: string;
+    cellKey: string;
+    originalMemberId: string;
+  } | null>(null);
   const quickMemberContextScope = JSON.stringify([churchId, workspaceTeamId, periodSelectionScope,
     viewingSavedSchedule ? selectedScheduleRecord?.scheduleId : operatorSelectedPeriodScheduleId]);
   const quickMemberScope = JSON.stringify([quickMemberContextScope, activeSlot?.occurrenceId, activeSlot?.columnKey]);
@@ -2273,6 +2425,7 @@ const ScheduleTab = ({
     setHighlightedMemberIds([]);
     setMemberPositionFilterIds([]);
     setActiveSlot(null);
+    replacementVacancyFenceRef.current = null;
     setAssignmentQuery("");
     setPickerAnchorEl(null);
     setPendingCrossTeamConflict(null);
@@ -2282,6 +2435,7 @@ const ScheduleTab = ({
 
   const clearActiveSlot = useCallback(() => {
     setActiveSlot(null);
+    replacementVacancyFenceRef.current = null;
     setSlotPickerMode("assign");
     setAssignmentQuery("");
     setPickerAnchorEl(null);
@@ -2300,11 +2454,13 @@ const ScheduleTab = ({
           timeZone: serviceTimeZone,
           // Conflict checks only need the schedules overlapping this one, and
           // selecting a schedule hydrates exactly that set.
-          schedules: onlyHydratedSchedules(data.schedules),
+          schedules: candidateReviewConflictSchedules && candidateReviewConflictSchedules.scheduleId === selectedSchedule?.scheduleId
+            ? candidateReviewConflictSchedules.schedules
+            : onlyHydratedSchedules(data.schedules),
           teams: data.teams,
         }),
       ),
-    [activeSlot?.columnKey, data.schedules, data.teams, selectedSchedule, serviceTimeZone],
+    [activeSlot?.columnKey, candidateReviewConflictSchedules, data.schedules, data.teams, selectedSchedule, serviceTimeZone],
   );
 
   const hasUnhydratedOverlappingTeamSchedule = useMemo(
@@ -2606,6 +2762,7 @@ const ScheduleTab = ({
       anchorEl: HTMLElement,
       mode: "assign" | "replace" = "assign",
     ) => {
+      replacementVacancyFenceRef.current = null;
       setActiveSlot(cell);
       setSlotPickerMode(mode);
       setPickerAnchorEl(anchorEl);
@@ -2870,24 +3027,7 @@ const ScheduleTab = ({
     ) => {
       const member = data.members.find((item) => item.memberId === memberId);
       const occurrence = scheduleOccurrences.find((item) => item.occurrenceId === occurrenceId);
-      if (!member || !occurrence || !selectedTeam) return "Not available";
-      if (member.archivedAt) return "Member archived";
-      if (!selectedTeam.memberIds.includes(memberId)) return "Not on this team";
-      // Being already assigned in this service is the dominant, most actionable
-      // reason — it applies even to eligible members and tells the admin the
-      // person is taken (vs. simply not eligible). Surface it before the
-      // eligibility/blockout checks so those don't mask it.
-      if (assignmentKind !== "shadow" && !(member.positionIds || []).includes(positionId)) {
-        return "Not eligible for this position";
-      }
-      if (serviceDateBlockedOut(member, getOccurrenceDate(occurrence, serviceTimeZone))) return "Blocked out";
-      if (!isMemberAvailableOnDate(member, getOccurrenceDate(occurrence, serviceTimeZone))) {
-        return "Unavailable this week of the month";
-      }
-      // Intake service availability is intentionally not a hard block; it is
-      // surfaced as a soft warning. Blockouts and recurring availability need
-      // an explicit confirmation before a manual assignment can continue.
-      return "";
+      return scheduleAssignmentIssue(member, occurrence, selectedTeam, positionId, serviceTimeZone, assignmentKind);
     },
     [data.members, scheduleOccurrences, selectedTeam, serviceTimeZone],
   );
@@ -2898,12 +3038,13 @@ const ScheduleTab = ({
   const getServiceAvailabilityWarning = useCallback(
     (memberId: string, occurrenceId: string) => {
       const member = data.members.find((item) => item.memberId === memberId);
-      if (member?.serviceAvailability?.[occurrenceId] === "unavailable") {
+      const occurrence = scheduleOccurrences.find((item) => item.occurrenceId === occurrenceId);
+      if (hasUnavailableAvailabilityAnswer(member, occurrence, serviceTimeZone)) {
         return "Marked this service unavailable on intake";
       }
       return "";
     },
-    [data.members],
+    [data.members, scheduleOccurrences, serviceTimeZone],
   );
 
   const getBlockoutWarning = useCallback(
@@ -2918,6 +3059,141 @@ const ScheduleTab = ({
     },
     [data.members, scheduleOccurrences, serviceTimeZone],
   );
+
+  const currentScheduleOccurrenceIds = useMemo(() => {
+    if (!selectedSchedule) return new Set<string>();
+    const storedOccurrences = selectedSchedule.occurrences || [];
+    if (storedOccurrences.length === 0 || !regeneratedOccurrences) {
+      return new Set(scheduleOccurrences.map((occurrence) => occurrence.occurrenceId));
+    }
+    const { matches, ambiguousCurrentIds } = matchOccurrencesByIdentity(
+      storedOccurrences,
+      regeneratedOccurrences,
+      serviceTimeZone,
+    );
+    return new Set(
+      [...matches]
+        .filter(([currentId]) => !ambiguousCurrentIds.has(currentId))
+        .map(([, stored]) => stored.occurrenceId),
+    );
+  }, [regeneratedOccurrences, scheduleOccurrences, selectedSchedule, serviceTimeZone]);
+
+  const upcomingDeclinedSlots = useMemo(
+    () => findUpcomingDeclinedPrimarySlots({
+      schedule: selectedSchedule,
+      occurrences: scheduleOccurrences,
+      currentOccurrenceIds: currentScheduleOccurrenceIds,
+      columns: scheduleColumns,
+      requirementsByOccurrence,
+      additionalPositionSlots: selectedSchedule?.additionalPositionSlots,
+      intents: scheduleNotificationIntents,
+      nowMs: serverNow(),
+      teamArchived: Boolean(selectedTeam?.archivedAt),
+    }),
+    [currentScheduleOccurrenceIds, requirementsByOccurrence, scheduleColumns, scheduleNotificationIntents, scheduleOccurrences, selectedSchedule, selectedTeam?.archivedAt],
+  );
+
+  const isCurrentDeclinedVacancy = useCallback((item: ScheduleDeclinedSlot) => {
+    const current = latestScheduleRef.current;
+    const occurrence = scheduleOccurrences.find((entry) => entry.occurrenceId === item.occurrence.occurrenceId);
+    if (!current || current.churchId !== churchId || current.scheduleId !== selectedSchedule?.scheduleId || current.archivedAt || current.published === false || !currentScheduleOccurrenceIds.has(item.occurrence.occurrenceId) || !occurrence || Date.parse(occurrence.startsAt || "") <= serverNow()) return false;
+    const holderId = readCellPrimaryMemberId(current.assignments?.[item.occurrence.occurrenceId]?.[item.column.columnKey]);
+    return holderId === item.holderId && readAssignmentResponse(
+      current.responses?.[item.occurrence.occurrenceId]?.[item.column.columnKey],
+      holderId,
+    ) === "declined";
+  }, [churchId, currentScheduleOccurrenceIds, scheduleOccurrences, selectedSchedule?.scheduleId]);
+
+  const reviewReplacementCandidates = useCallback(async (item: ScheduleNeedsAttentionItem) => {
+    const key = JSON.stringify([item.occurrence.occurrenceId, item.column.columnKey]);
+    setCandidateReviewErrorKey("");
+    if (!isCurrentDeclinedVacancy(item)) {
+      setCandidateReviewErrorKey(key);
+      showToast("This decline changed. Refresh the schedule before reviewing replacements.", "neutral");
+      return;
+    }
+    if (!hasUnhydratedOverlappingTeamSchedule || candidateReviewConflictSchedules?.scheduleId === selectedSchedule?.scheduleId) return;
+    if (!selectedSchedule || !churchId) return;
+    setCandidateReviewLoadingKey(key);
+    try {
+      const detail = await getTeamScheduleDetail(churchId, selectedSchedule.scheduleId);
+      if (latestScheduleRef.current?.churchId !== churchId || latestScheduleRef.current?.scheduleId !== selectedSchedule.scheduleId) return;
+      setCandidateReviewConflictSchedules({ scheduleId: selectedSchedule.scheduleId, schedules: detail.relatedSchedules });
+    } catch {
+      setCandidateReviewErrorKey(key);
+    } finally {
+      setCandidateReviewLoadingKey((current) => current === key ? "" : current);
+    }
+  }, [candidateReviewConflictSchedules?.scheduleId, churchId, hasUnhydratedOverlappingTeamSchedule, isCurrentDeclinedVacancy, selectedSchedule, showToast]);
+
+  const replacementCandidateItems = useMemo<ScheduleNeedsAttentionItem[]>(() => upcomingDeclinedSlots.map((slot) => {
+    const key = JSON.stringify([slot.occurrence.occurrenceId, slot.column.columnKey]);
+    const canCheckCrossTeam = !hasUnhydratedOverlappingTeamSchedule || candidateReviewConflictSchedules?.scheduleId === selectedSchedule?.scheduleId;
+    const candidates = canCheckCrossTeam
+      ? buildReplacementCandidateRecommendations({
+          occurrence: slot.occurrence,
+          column: slot.column,
+          columns: scheduleColumns,
+          requirements: requirementsByOccurrence.get(slot.occurrence.occurrenceId) || [],
+          assignments: selectedSchedule?.assignments,
+          occurrences: scheduleOccurrences,
+          members: activeTeamMembers,
+          positions: data.positions,
+          qualificationLevels: data.qualificationLevels,
+          duplicateFirstNames: duplicateScheduleFirstNames,
+          getAssignmentIssue: (memberId, occurrenceId, positionId) => getAssignmentIssue(memberId, occurrenceId, positionId),
+          getServiceAvailabilityWarning,
+          getAvailabilityAnswer: (memberId, occurrenceId) => {
+            const member = activeTeamMembers.find((candidate) => candidate.memberId === memberId);
+            const occurrence = scheduleOccurrences.find((candidate) => candidate.occurrenceId === occurrenceId);
+            return getServiceAvailabilityAnswer(member, occurrence, serviceTimeZone);
+          },
+          getCrossTeamConflictWarning,
+          getLastServedDate: (memberId) => memberServingHistory.get(memberId)?.lastServedDate,
+          originalMemberId: slot.holderId,
+        })
+      : [];
+    return {
+      ...slot,
+      candidates,
+      candidatesLoading: !canCheckCrossTeam && candidateReviewErrorKey !== key,
+      candidateError: candidateReviewErrorKey === key
+        ? "Could not verify overlapping team schedules. Retry the review before choosing a candidate."
+        : "",
+    };
+  }), [activeTeamMembers, candidateReviewConflictSchedules?.scheduleId, candidateReviewErrorKey, data.positions, data.qualificationLevels, duplicateScheduleFirstNames, getAssignmentIssue, getCrossTeamConflictWarning, getServiceAvailabilityWarning, hasUnhydratedOverlappingTeamSchedule, memberServingHistory, requirementsByOccurrence, scheduleColumns, scheduleOccurrences, selectedSchedule?.assignments, selectedSchedule?.scheduleId, serviceTimeZone, upcomingDeclinedSlots]);
+
+  const assignReplacementCandidate = useCallback((item: ScheduleNeedsAttentionItem, memberId: string, anchor: HTMLButtonElement) => {
+    const member = activeTeamMembers.find((candidate) => candidate.memberId === memberId);
+    const occurrenceIsUpcoming = Date.parse(item.occurrence.startsAt || "") > serverNow();
+    if (!canEdit || !member || !isCurrentDeclinedVacancy(item) || !occurrenceIsUpcoming) {
+      showToast("This recommendation is no longer current. Review the latest schedule before choosing a replacement.", "neutral");
+      return;
+    }
+    activateSlot({ occurrenceId: item.occurrence.occurrenceId, columnKey: item.column.columnKey }, anchor, "replace");
+    replacementVacancyFenceRef.current = {
+      churchId,
+      scheduleId: selectedSchedule?.scheduleId || "",
+      occurrenceId: item.occurrence.occurrenceId,
+      cellKey: item.column.columnKey,
+      originalMemberId: item.holderId,
+    };
+    setAssignmentQuery(scheduleMemberName(member, duplicateScheduleFirstNames));
+  }, [activateSlot, activeTeamMembers, canEdit, churchId, duplicateScheduleFirstNames, isCurrentDeclinedVacancy, selectedSchedule?.scheduleId, showToast]);
+
+  const prepareReplacementInvitationFromRecommendation = useCallback((item: ScheduleNeedsAttentionItem, memberId: string) => {
+    if (!canEdit || !isCurrentDeclinedVacancy(item)) {
+      showToast("This decline changed. Refresh the schedule before preparing an invitation.", "neutral");
+      return;
+    }
+    setReplacementInvitationPrefill({
+      scheduleId: selectedSchedule?.scheduleId || "",
+      occurrenceId: item.occurrence.occurrenceId,
+      cellKey: item.column.columnKey,
+      memberId,
+    });
+    setScheduleMessagesOpen(true);
+  }, [canEdit, isCurrentDeclinedVacancy, selectedSchedule?.scheduleId, showToast]);
 
   const [isSendingSchedule, setIsSendingSchedule] = useState(false);
   const [isPreparingScheduleSend, setIsPreparingScheduleSend] = useState(false);
@@ -3243,6 +3519,7 @@ const ScheduleTab = ({
     allowBlockout = false,
     allowRecurringAvailability = false,
     confirmedOccurrenceConflictFingerprint,
+    expectedDeclinedAssignment,
   }: {
     serviceId: string;
     cellKey: string;
@@ -3253,6 +3530,7 @@ const ScheduleTab = ({
     allowBlockout?: boolean;
     allowRecurringAvailability?: boolean;
     confirmedOccurrenceConflictFingerprint?: string;
+    expectedDeclinedAssignment?: { occurrenceId: string; cellKey: string; originalMemberId: string };
   }) => {
     if (!canEdit) return;
     if (!selectedSchedule) return;
@@ -3278,6 +3556,7 @@ const ScheduleTab = ({
               sourcePositionSlotKey,
               allowBlockout: true,
               allowRecurringAvailability,
+              expectedDeclinedAssignment,
             }),
         });
         return;
@@ -3300,6 +3579,7 @@ const ScheduleTab = ({
               sourcePositionSlotKey,
               allowBlockout,
               allowRecurringAvailability: true,
+              expectedDeclinedAssignment,
             }),
         });
         return;
@@ -3463,6 +3743,7 @@ const ScheduleTab = ({
               ? { allowRecurringAvailability: true }
               : {}),
             ...assignmentConflictPayload(fingerprint),
+            ...(expectedDeclinedAssignment ? { expectedDeclinedAssignment } : {}),
           },
         ));
         if (!assignmentUndoRecorded) {
@@ -5315,6 +5596,19 @@ const ScheduleTab = ({
     if (!activeSlot || !activeSlotMeta) return;
     const moveSource = getActiveSlotMoveSource(memberId);
     if (slotPickerMode === "replace") {
+      const fence = replacementVacancyFenceRef.current;
+      const reviewedVacancy = fence && selectedSchedule?.churchId === fence.churchId && selectedSchedule.scheduleId === fence.scheduleId
+        ? upcomingDeclinedSlots.find((item) =>
+            item.occurrence.occurrenceId === fence.occurrenceId &&
+            item.column.columnKey === fence.cellKey &&
+            item.holderId === fence.originalMemberId,
+          )
+        : null;
+      if (fence && (!reviewedVacancy || !isCurrentDeclinedVacancy(reviewedVacancy))) {
+        clearActiveSlot();
+        showToast("This declined assignment changed. Refresh the schedule before choosing a replacement.", "neutral");
+        return;
+      }
       // Day-of replacement: swap the fill-in straight into the slot without the
       // replace/shadow confirmation step.
       void commitAssignment({
@@ -5324,6 +5618,13 @@ const ScheduleTab = ({
         memberId,
         sourceServiceId: moveSource?.serviceId,
         sourcePositionSlotKey: moveSource?.positionSlotKey,
+        ...(fence ? {
+          expectedDeclinedAssignment: {
+            occurrenceId: fence.occurrenceId,
+            cellKey: fence.cellKey,
+            originalMemberId: fence.originalMemberId,
+          },
+        } : {}),
       });
       return;
     }
@@ -6970,6 +7271,21 @@ const ScheduleTab = ({
             {scheduleWorkflowActions}
           </header>
 
+          {isChurchAdmin && churchId ? <ChurchMessagingStatusPanel churchId={churchId} /> : null}
+
+          {workspaceTeamId && scheduleTeamFilter !== "" && (isChurchAdmin || editableTeamIds?.has(workspaceTeamId)) ? (
+            <SchedulingAutomationPanel
+              churchId={churchId}
+              teamId={workspaceTeamId}
+              teamName={activeTeams.find((team) => team.teamId === workspaceTeamId)?.name || ""}
+              periodId={periodRange.start.slice(0, 7)}
+              existingScheduleStatus={schedulingCycleScheduleStatus}
+              serviceTimeZone={serviceTimeZone}
+              canManageTeam={isChurchAdmin || Boolean(editableTeamIds?.has(workspaceTeamId))}
+              canManageDefaults={isChurchAdmin}
+            />
+          ) : null}
+
           <section className={cn(panelShellClassName, "w-full shrink-0 px-3 py-3")}>
             <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-start sm:gap-4">
               <Select
@@ -7188,6 +7504,23 @@ const ScheduleTab = ({
                       onOpenChange={setPdfPreviewOpen}
                     />
                   </div>
+
+              {canEdit && selectedSchedule?.published !== false && isPersistedScheduleId(selectedSchedule?.scheduleId || "") && replacementCandidateItems.length ? (
+                <ScheduleNeedsAttention
+                  items={replacementCandidateItems.map((item) => ({
+                    ...item,
+                    candidatesLoading: item.candidatesLoading || candidateReviewLoadingKey === JSON.stringify([item.occurrence.occurrenceId, item.column.columnKey]),
+                  }))}
+                  teamName={selectedTeam?.name || "Team"}
+                  members={activeTeamMembers}
+                  duplicateFirstNames={duplicateScheduleFirstNames}
+                  serviceTimeZone={serviceTimeZone}
+                  invitationStatusLoaded={replacementInvitationsLoaded}
+                  onReviewCandidates={reviewReplacementCandidates}
+                  onAssignCandidate={(item, memberId, anchor) => assignReplacementCandidate(item, memberId, anchor)}
+                  onPrepareInvitation={prepareReplacementInvitationFromRecommendation}
+                />
+              ) : null}
 
               {(occurrencesStale || (canEdit && refreshBlocked)) && !showForm ? (
                 <div className="mt-4 flex shrink-0 flex-col gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 sm:flex-row sm:items-center sm:justify-between">
@@ -7738,6 +8071,7 @@ const ScheduleTab = ({
                   open={scheduleMessagesOpen}
                   onOpenChange={setScheduleMessagesOpen}
                   intents={scheduleNotificationIntents}
+                  publishedScheduleNotification={publishedScheduleNotification}
                   members={data.members}
                   duplicateFirstNames={duplicateScheduleFirstNames}
                   counts={scheduleNotificationCounts}
@@ -7745,11 +8079,25 @@ const ScheduleTab = ({
                   nextCursor={scheduleNotificationNextCursor}
                   sendingIntentId={sendingNotificationIntentId}
                   getVolunteerResponse={(intent) => {
+                    if (intent.intentType === "schedule_assignment_email_notification") {
+                      const responses = Object.entries(selectedSchedule.assignments || {}).flatMap(([occurrenceId, cells]) =>
+                        Object.entries(cells || {}).filter(([, cell]) =>
+                          (typeof cell === "string" ? cell : cell?.primaryMemberId) === intent.memberId,
+                        ).map(([cellKey]) => selectedSchedule.responses?.[occurrenceId]?.[cellKey]),
+                      ).filter((response) => response?.memberId === intent.memberId);
+                      const accepted = responses.filter((response) => response?.response === "accepted").length;
+                      const declined = responses.filter((response) => response?.response === "declined").length;
+                      if (declined) return `declined ${declined} assignment${declined === 1 ? "" : "s"}`;
+                      if (responses.length > 0 && accepted === responses.length) return "accepted all assignments";
+                      if (accepted) return `accepted ${accepted} assignment${accepted === 1 ? "" : "s"}`;
+                      return "waiting for a response";
+                    }
                     const response = selectedSchedule.responses?.[intent.occurrenceId]?.[intent.cellKey || ""];
                     return response?.memberId === intent.memberId ? response.response : "waiting";
                   }}
                   onSend={(intent) => void handleSendScheduleIntent(intent)}
                   onCloseInvitation={(intent) => void handleResolveReplacementIntent(intent)}
+                  onReviewReplacementEmail={(intent) => void reviewReplacementEmail(intent)}
                   onLoadOlder={() => void loadOlderScheduleNotifications()}
                   replacementVacancies={!scheduleMessagesOpen || selectedSchedule.scheduleId.startsWith("virtual:") ? [] : scheduleOccurrences.flatMap((occurrence) => scheduleColumns.flatMap((column) => {
                     if (!isOccurrenceStaffingSlot(column, requirementsByOccurrence.get(occurrence.occurrenceId), selectedSchedule.additionalPositionSlots?.[occurrence.occurrenceId])) return [];
@@ -7758,15 +8106,24 @@ const ScheduleTab = ({
                     if (holderId && selectedSchedule.responses?.[occurrence.occurrenceId]?.[column.columnKey]?.response !== "declined") return [];
                     return [{ occurrenceId: occurrence.occurrenceId, cellKey: column.columnKey,
                       label: `${occurrence.name} · ${formatOccurrenceRowLabel(occurrence, { sharedWeekday: null, sharedTime: null }, serviceTimeZone)} · ${column.label}`,
-                      memberIds: activeTeamMembers.filter((member) => member.memberId !== holderId && member.positionIds.includes(column.positionId) && member.serviceAvailability?.[occurrence.occurrenceId] !== "unavailable").map((member) => member.memberId),
+                      memberIds: activeTeamMembers.filter((member) => member.memberId !== holderId && member.positionIds.includes(column.positionId) && !hasUnavailableAvailabilityAnswer(member, occurrence, serviceTimeZone)).map((member) => member.memberId),
                     }];
                   }))}
-                  onPrepareReplacement={async (vacancy, memberId) => {
+                  replacementPrefill={replacementInvitationPrefill?.scheduleId === selectedSchedule.scheduleId
+                    ? {
+                        occurrenceId: replacementInvitationPrefill.occurrenceId,
+                        cellKey: replacementInvitationPrefill.cellKey,
+                        memberId: replacementInvitationPrefill.memberId,
+                      }
+                    : undefined}
+                  onPrepareReplacement={async (vacancy, memberId, channel) => {
                     const scheduleId = selectedSchedule.scheduleId;
-                    const result = await prepareReplacementNotificationIntent(churchId, { scheduleId, occurrenceId: vacancy.occurrenceId, cellKey: vacancy.cellKey, memberId });
+                    const result = await prepareReplacementNotificationIntent(churchId, { scheduleId, occurrenceId: vacancy.occurrenceId, cellKey: vacancy.cellKey, memberId, channel });
                     if (latestScheduleRef.current?.scheduleId !== scheduleId || latestScheduleRef.current?.churchId !== churchId) return;
+                    setReplacementInvitationPrefill(null);
                     addScheduleNotificationIntents([result.intent]);
-                    await handleSendScheduleIntent(result.intent);
+                    if (channel === "email") await reviewReplacementEmail(result.intent);
+                    else await handleSendScheduleIntent(result.intent);
                   }}
                 />
               ) : null}
@@ -7824,6 +8181,40 @@ const ScheduleTab = ({
                 onCancel={cancelScheduleSms}
                 onSend={() => void confirmScheduleSms()}
               /> : null}
+              <Modal
+                isOpen={Boolean(replacementEmailPreview)}
+                onClose={() => {
+                  if (sendingReplacementEmail) return;
+                  setReplacementEmailPreview(null);
+                  setSendingNotificationIntentId("");
+                }}
+                title="Review replacement invitation email"
+                description="Review the personalized invitation before sending it."
+                size="lg"
+                busy={sendingReplacementEmail}
+              >
+                {replacementEmailPreview ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1 text-sm text-gray-200">
+                      <p><span className="font-medium">To:</span> {replacementEmailPreview.preview.recipientEmail}</p>
+                      <p><span className="font-medium">Subject:</span> {replacementEmailPreview.preview.subject}</p>
+                      <p className="text-xs text-gray-400">The invitation expires 48 hours after sending or when the service starts, whichever comes first.</p>
+                    </div>
+                    <pre aria-label="Invitation email preview" className="max-h-[45vh] overflow-auto whitespace-pre-wrap break-words rounded border border-gray-700 bg-gray-950 p-3 text-xs text-gray-200">
+                      {replacementEmailPreview.preview.text}
+                    </pre>
+                    <div className="flex justify-end gap-2">
+                      <Button variant="secondary" disabled={sendingReplacementEmail} onClick={() => {
+                        setReplacementEmailPreview(null);
+                        setSendingNotificationIntentId("");
+                      }}>Cancel</Button>
+                      <Button variant="cta" disabled={sendingReplacementEmail} isLoading={sendingReplacementEmail} onClick={() => void confirmReplacementEmail()}>
+                        Send invitation email
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </Modal>
               <Modal
                 isOpen={Boolean(publishAndCopyLink)}
                 onClose={() => setPublishAndCopyLink(null)}

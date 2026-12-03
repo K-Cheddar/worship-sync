@@ -10,8 +10,9 @@ import { smsConsentIdForChurchPhone } from "./smsConsent.js";
 const makeHarness = ({ valid = true } = {}) => {
   const docs = new Map();
   const key = (collection, id) => `${collection}:${id}`;
-  const churchA = { id: "church_a", churchId: "church_a", senderPhoneNumber: "+14155550999" };
-  const churchB = { id: "church_b", churchId: "church_b", senderPhoneNumber: "+14155550888" };
+  const accountSid = `AC${"a".repeat(32)}`;
+  const churchA = { id: "church_a", churchId: "church_a", provider: "twilio", twilioAccountSid: accountSid, senderPhoneNumber: "+14155550999", manualSmsEnabled: false };
+  const churchB = { id: "church_b", churchId: "church_b", provider: "twilio", twilioAccountSid: accountSid, senderPhoneNumber: "+14155550888" };
   docs.set(key("churchMessagingConfigs", "a"), churchA);
   docs.set(key("churchMessagingConfigs", "b"), churchB);
   const phone = "+14155550123";
@@ -36,11 +37,11 @@ const makeHarness = ({ valid = true } = {}) => {
       const old = docs.get(key(collection, id)) || {};
       docs.set(key(collection, id), merge ? { ...old, ...value } : value);
     },
-    validateSignature: () => valid,
-    getAuthToken: () => "token",
+    validateSignature: ({ authToken }) => valid && Boolean(authToken),
+    getAuthTokenForAccount: (incomingAccountSid) => incomingAccountSid === accountSid ? "account-a-token" : "",
     getCallbackUrl: () => "https://example.test/api/webhooks/twilio/sms-inbound",
   });
-  const invoke = async ({ to = "+14155550999", body = "STOP", sid = "SM1" } = {}) => {
+  const invoke = async ({ to = "+14155550999", body = "STOP", sid = "SM1", incomingAccountSid = accountSid, optOutType } = {}) => {
     const res = {
       statusCode: 200,
       status(code) { this.statusCode = code; return this; },
@@ -49,7 +50,8 @@ const makeHarness = ({ valid = true } = {}) => {
     };
     await handler({
       headers: { "x-twilio-signature": "signature" },
-      body: { To: to, From: phone, Body: body, MessageSid: sid },
+      body: { To: to, From: phone, Body: body, MessageSid: sid, AccountSid: incomingAccountSid,
+        ...(optOutType ? { OptOutType: optOutType } : {}) },
     }, res);
     return res;
   };
@@ -108,6 +110,32 @@ test("START restores a verified invitation signup after STOP", async () => {
   assert.equal(restored.inviteId, "invite-1");
 });
 
+test("Twilio Advanced Opt-Out commands are applied without duplicate keyword replies", async () => {
+  const h = makeHarness();
+  const stop = await h.invoke({ body: "an unrelated body", optOutType: "STOP", sid: "SM_ADV_STOP" });
+  assert.equal(stop.body, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Response/>");
+  assert.equal(h.docs.get(h.key("smsConsents", h.consentA)).status, "opted_out");
+  const command = [...h.docs.entries()].find(([id]) => id.startsWith("smsInboundCommands:"))[1];
+  assert.equal(command.optOutType, "STOP");
+  assert.equal(command.keyword, "STOP");
+
+  await h.invoke({ body: "START", optOutType: "START", sid: "SM_ADV_START" });
+  assert.equal(h.docs.get(h.key("smsConsents", h.consentA)).status, "opted_in");
+  await h.invoke({ body: "HELP", optOutType: "HELP", sid: "SM_ADV_HELP" });
+  assert.equal(h.docs.get(h.key("smsConsents", h.consentA)).status, "opted_in");
+});
+
+test("legacy providerAccountId configuration remains account-scoped for inbound STOP", async () => {
+  const h = makeHarness();
+  const config = h.docs.get(h.key("churchMessagingConfigs", "a"));
+  delete config.twilioAccountSid;
+  config.providerAccountId = `AC${"a".repeat(32)}`;
+  h.docs.set(h.key("churchMessagingConfigs", "a"), config);
+  const response = await h.invoke({ body: "STOP", sid: "SM_LEGACY_ACCOUNT" });
+  assert.equal(response.statusCode, 200);
+  assert.equal(h.docs.get(h.key("smsConsents", h.consentA)).status, "opted_out");
+});
+
 test("START restores prior verbal or signed consent after STOP without an OTP verifiedAt", async () => {
   for (const source of ["admin_verbal", "admin_signed_form"]) {
     const h = makeHarness();
@@ -164,6 +192,11 @@ test("unsigned and ambiguous/unmapped sender callbacks never change consent", as
   const ignored = await unmatched.invoke({ to: "+14155550777", body: "STOP" });
   assert.equal(ignored.statusCode, 200);
   assert.equal(unmatched.docs.get(unmatched.key("smsConsents", unmatched.consentA)).status, "opted_in");
+
+  const unknownAccount = makeHarness();
+  const rejectedAccount = await unknownAccount.invoke({ incomingAccountSid: `AC${"b".repeat(32)}`, body: "STOP" });
+  assert.equal(rejectedAccount.statusCode, 403);
+  assert.equal(unknownAccount.docs.get(unknownAccount.key("smsConsents", unknownAccount.consentA)).status, "opted_in");
 });
 
 test("Twilio STOP, START, and HELP aliases normalize without sending a response", () => {

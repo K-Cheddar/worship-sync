@@ -1,6 +1,6 @@
 # Credits revision replication benchmark
 
-**Date:** November 27, 2026  
+**Date:** November 27, 2026
 **Runtime:** Chromium 156, PouchDB 9.0.0, fresh IndexedDB targets, local HTTP fixture handler
 
 ## Exact fixture and safety

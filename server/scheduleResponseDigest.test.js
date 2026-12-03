@@ -24,9 +24,15 @@ const fixture = async ({ firestore = false, old = true } = {}) => {
   const teamId = `${id}_team`;
   const since = new Date(Date.now() - (old ? 21 * 60 * 1000 : 1000)).toISOString();
   const seed = {
+    [C.churches]: { [churchId]: { churchId, serviceTimeZone: "America/New_York" } },
     [C.teams]: { [teamId]: { teamId, churchId, name: "Media" } },
     [C.teamSchedules]: { [id]: { scheduleId: id, churchId, teamId, name: "Sunday",
       pendingResponseDigestSince: since,
+      occurrences: [
+        { occurrenceId: "sunday", name: "Sunday", startsAt: "2026-12-06T14:00:00.000Z" },
+        { occurrenceId: "next", name: "Next Sunday", startsAt: "2026-12-13T14:00:00.000Z" },
+      ],
+      assignments: { sunday: { "camera::0": "avery" } },
       responses: { sunday: { "camera::0": { memberId: "avery", response: "accepted", respondedAt: since } } },
     } },
     [C.users]: {}, [C.memberships]: {},
@@ -64,6 +70,7 @@ test("three failed attempts complete the batch without duplicates and allow the 
         if (sent.length === 4) {
           newerAt = new Date(Date.now() + 1000).toISOString();
           await auth.setDoc(C.teamSchedules, id, {
+            assignments: { next: { "camera::1": "jordan" } },
             responses: { next: { "camera::1": { memberId: "jordan", response: "declined", respondedAt: newerAt } } },
             pendingBlockoutConflicts: { added: conflict },
           }, { merge: true });
@@ -237,6 +244,20 @@ test("missing provider never records delivery or advances the schedule batch", a
   assert.equal((await auth.queryDocs(C.notificationDeliveries, [{ field: "subject", value: id }])).length, 0);
 });
 
+test("invalid church timezone keeps a response digest pending without sending UTC details", async () => {
+  const { id, churchId, since } = await fixture();
+  await auth.setDoc(C.churches, churchId, { serviceTimeZone: "Mars/Canal" }, { merge: true });
+  const sent = [];
+  auth.setSendEmailForServerTests(async (email) => sent.push(email));
+
+  await auth.sendScheduleResponseDigest(id);
+
+  const schedule = await auth.getDoc(C.teamSchedules, id);
+  assert.equal(sent.length, 0);
+  assert.equal(schedule.pendingResponseDigestSince, since);
+  assert.equal(schedule.pendingResponseDigestBatch?.email, undefined);
+});
+
 test("partial failure freezes payload, skips accepted recipients, and preserves responses arriving during send", async () => {
   const { id, since } = await fixture({ firestore: true });
   const sent = [];
@@ -249,9 +270,12 @@ test("partial failure freezes payload, skips accepted recipients, and preserves 
       const schedule = await auth.getDoc(C.teamSchedules, id);
       // A later response belongs to the next batch even if it arrives mid-send.
       newerAt = new Date(Date.now() + 1000).toISOString();
-      await auth.setDoc(C.teamSchedules, id, { responses: { ...schedule.responses, next: {
-        "camera::1": { memberId: "jordan", response: "declined", respondedAt: newerAt },
-      } } }, { merge: true });
+      await auth.setDoc(C.teamSchedules, id, {
+        assignments: { ...schedule.assignments, next: { "camera::1": "jordan" } },
+        responses: { ...schedule.responses, next: {
+          "camera::1": { memberId: "jordan", response: "declined", respondedAt: newerAt },
+        } },
+      }, { merge: true });
     }
   });
   await auth.sendScheduleResponseDigest(id);

@@ -253,6 +253,9 @@ const TeamIntakePublic = () => {
           lastName: payload.lastName.trim(),
           email: normalizedEmail,
           occurrenceAvailability,
+          ...(preview?.recipient?.availabilityRevision
+            ? { availabilityRevision: preview.recipient.availabilityRevision }
+            : {}),
           ...(collectsAvailability
             ? { availabilityOccurrenceIds: occurrenceIds }
             : {}),

@@ -949,4 +949,3 @@ export const getReplicationDiagnosticsSnapshot = (
   },
   recoveredInterruptedBatches: detailed ? recoveredBatches.map((entry) => ({ ...entry })) : [],
 });
-

@@ -34,7 +34,7 @@ const isNonPublicIpv6 = (hostname) => {
   return Boolean(mappedIpv4 && isNonPublicIpv4(mappedIpv4[1]));
 };
 
-const isPublicTwilioStatusCallbackUrl = (value) => {
+export const isPublicTwilioCallbackUrl = (value) => {
   let url;
   try {
     url = new URL(value);
@@ -54,7 +54,7 @@ export const resolveTwilioStatusCallbackUrl = ({
 } = {}) => {
   const configured = String(env.TWILIO_STATUS_CALLBACK_URL || "").trim();
   const production = env.NODE_ENV === "production";
-  if (configured && isPublicTwilioStatusCallbackUrl(configured)) return configured;
+  if (configured && isPublicTwilioCallbackUrl(configured)) return configured;
   if (production) {
     const error = new Error(configured
       ? "TWILIO_STATUS_CALLBACK_URL must be a valid public HTTPS URL in production."
@@ -111,7 +111,7 @@ export const createTwilioSmsProvider = ({
     !normalizedAccountSid ||
     !normalizedParentAccountSid ||
     !normalizedAuthToken ||
-    (!normalizedMessagingServiceId && !normalizedSenderPhoneNumber)
+    !normalizedSenderPhoneNumber
   ) {
     const error = new Error("SMS messaging is not configured on this server.");
     error.statusCode = 503;
@@ -138,7 +138,7 @@ export const createTwilioSmsProvider = ({
           body,
           ...(statusCallbackUrl ? { statusCallback: statusCallbackUrl } : {}),
           ...(normalizedMessagingServiceId
-            ? { messagingServiceSid: normalizedMessagingServiceId }
+            ? { messagingServiceSid: normalizedMessagingServiceId, from: normalizedSenderPhoneNumber }
             : { from: normalizedSenderPhoneNumber }),
         });
       } catch (error) {
@@ -147,6 +147,10 @@ export const createTwilioSmsProvider = ({
         error.definitiveRejection = Number.isInteger(error.status) &&
           error.status >= 400 && error.status < 500 && error.status !== 408 &&
           Number.isInteger(error.code) && error.code >= 20000 && error.code < 30000;
+        // Twilio's explicit REST 429 rejection confirms the message was not
+        // accepted and is safe to retry after pacing. Other failures may have
+        // an uncertain provider outcome.
+        error.retryable = error.definitiveRejection && error.status === 429;
         throw error;
       }
       if (!message?.sid) {
@@ -168,24 +172,98 @@ export const resolveTwilioAccountConfiguration = ({
   targetAccountSid: String(
     config?.twilioAccountSid ||
       config?.providerAccountId ||
-      env.TWILIO_ACCOUNT_SID ||
       "",
   ).trim(),
 });
 
+export const resolveTwilioWebhookAuthTokens = ({ accountSid, env = process.env } = {}) => {
+  const normalizedAccountSid = String(accountSid || "").trim();
+  if (!/^AC[0-9a-fA-F]{32}$/.test(normalizedAccountSid)) return [];
+  let accountTokens = {};
+  try {
+    accountTokens = JSON.parse(String(env.TWILIO_WEBHOOK_AUTH_TOKENS_JSON || "{}"));
+  } catch {
+    return [];
+  }
+  const configuredValue = accountTokens && typeof accountTokens === "object" && !Array.isArray(accountTokens)
+    ? accountTokens[normalizedAccountSid]
+    : undefined;
+  const candidates = Array.isArray(configuredValue) ? configuredValue : [configuredValue];
+  const mappedTokens = [...new Set(candidates.filter((token) => typeof token === "string")
+    .map((token) => token.trim()).filter(Boolean))];
+  if (mappedTokens.length) return mappedTokens.length <= 2 ? mappedTokens : [];
+  const primaryToken = normalizedAccountSid === String(env.TWILIO_ACCOUNT_SID || "").trim()
+    ? String(env.TWILIO_AUTH_TOKEN || "").trim()
+    : "";
+  return primaryToken ? [primaryToken] : [];
+};
+
+export const resolveTwilioWebhookAuthToken = (options = {}) =>
+  resolveTwilioWebhookAuthTokens(options)[0] || "";
+
+export const validateTwilioWebhookSignatureForConfiguredTokens = ({
+  authTokens,
+  signature,
+  url,
+  params,
+  validateSignature = validateTwilioWebhookSignature,
+} = {}) => {
+  const tokens = [...new Set((Array.isArray(authTokens) ? authTokens : [authTokens])
+    .filter((token) => typeof token === "string").map((token) => token.trim()).filter(Boolean))];
+  if (!tokens.length || tokens.length > 2) return false;
+  let matches = 0;
+  for (const authToken of tokens) {
+    try {
+      if (validateSignature({ authToken, signature, url, params: params || {} })) matches += 1;
+    } catch {
+      // A malformed signature is simply not a match for this configured key.
+    }
+  }
+  return matches === 1;
+};
+
+export const getTwilioServerReadiness = ({ config, env = process.env } = {}) => {
+  const problems = [];
+  const { parentAccountSid, targetAccountSid } = resolveTwilioAccountConfiguration({ config, env });
+  if (!/^AC[0-9a-fA-F]{32}$/.test(parentAccountSid) || !String(env.TWILIO_AUTH_TOKEN || "").trim()) {
+    problems.push("Primary Twilio credentials are missing.");
+  }
+  if (!targetAccountSid) problems.push("This church has no explicitly configured Twilio account.");
+  if (!resolveTwilioWebhookAuthTokens({ accountSid: targetAccountSid, env }).length) {
+    problems.push("A webhook-signing credential is missing for this Twilio account.");
+  }
+  if (env.NODE_ENV === "production") {
+    try { resolveTwilioStatusCallbackUrl({ env }); } catch { problems.push("The public Twilio status callback is not configured."); }
+    try {
+      const inboundUrl = String(env.TWILIO_INBOUND_CALLBACK_URL || "").trim();
+      if (!inboundUrl || !isPublicTwilioCallbackUrl(inboundUrl)) problems.push("The public Twilio inbound callback is not configured.");
+    } catch { problems.push("The public Twilio inbound callback is not configured."); }
+  }
+  const configuredInboundUrl = String(env.TWILIO_INBOUND_CALLBACK_URL ||
+    `${String(env.AUTH_APP_BASE_URL || "https://www.worshipsync.net").replace(/\/$/, "")}/api/webhooks/twilio/sms-inbound`).trim();
+  if (config?.providerVerification?.inboundCallbackVerified !== true ||
+      config?.providerVerification?.inboundCallbackUrl !== configuredInboundUrl) {
+    problems.push("The Twilio inbound callback is not verified for this configuration.");
+  }
+  return { ready: problems.length === 0, problems };
+};
+
 export const createSmsProviderForConfig = ({ config, env = process.env } = {}) => {
   const credentials = resolveTwilioAccountConfiguration({ config, env });
+  const senderPhoneNumber = String(config?.senderPhoneNumber || "").trim();
+  const messagingServiceId = String(config?.messagingServiceId || "").trim();
+  if (!senderPhoneNumber || !credentials.targetAccountSid) {
+    const error = new Error("Church-specific SMS sending configuration is incomplete.");
+    error.statusCode = 503;
+    error.code = "sms_provider_not_configured";
+    throw error;
+  }
   return createTwilioSmsProvider({
     accountSid: credentials.targetAccountSid,
     parentAccountSid: credentials.parentAccountSid,
     authToken: env.TWILIO_AUTH_TOKEN,
-    messagingServiceId:
-      config?.messagingServiceId || env.TWILIO_MESSAGING_SERVICE_SID,
-    senderPhoneNumber:
-      config?.senderPhoneNumber ||
-      env.TWILIO_SMS_FROM_NUMBER ||
-      env.TWILIO_FROM_NUMBER ||
-      env.TWILIO_PHONE_NUMBER,
+    messagingServiceId,
+    senderPhoneNumber,
   });
 };
 

@@ -1,0 +1,7 @@
+{
+  "id": "2026-11-29-automated-draft-preparation",
+  "date": "2026-11-29",
+  "type": "improved",
+  "title": "Automated schedule drafts",
+  "description": "Scheduling Automation can prepare a private draft using the same Auto-fill rules as the schedule workspace. Existing assignments stay intact, leaders receive a separate draft-ready notification, and publication remains manual."
+}

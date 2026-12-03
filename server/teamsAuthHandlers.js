@@ -1,8 +1,16 @@
 import { normalizeServicePlanSourceImport, normalizePlanningCenterPdfMatchKey, normalizeServicePlanImportSourceState } from "../shared/servicePlanImportMetadata.ts";
 import crypto from "node:crypto";
+import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail } from "./publishedScheduleManualDeliveryFence.js";
 import { createVolunteerMutations } from "./volunteerMutations.js";
 import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "./volunteerPersonalAccess.js";
 import { createVolunteerPortalHandlers } from "./volunteerPortalHandlers.js";
+import { projectVolunteerAvailabilityResponse } from "./volunteerAvailabilityProjection.js";
+import {
+  getVolunteerAvailabilityCurrentDate,
+  isVolunteerAvailabilityFormCurrent,
+  mapVolunteerAvailabilityReads,
+  VOLUNTEER_AVAILABILITY_READ_CONCURRENCY,
+} from "./volunteerAvailabilityReadModel.js";
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
 import { volunteerContactIndexFields } from "./volunteerContactIndex.js";
 import { sendSmsConsentVerificationCode } from "./smsConsent.js";
@@ -49,7 +57,25 @@ import {
   readAssignmentCellHolderId,
   readAssignmentResponse,
 } from "./scheduleResponses.js";
+import { primaryAssignmentCreatedAtForChange } from "./schedulingAssignmentTiming.js";
 import { createVolunteerOperations } from "./volunteerOperations.js";
+import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
+import { isChurchMessagingReady, normalizeChurchMessagingConfig } from "./churchMessagingConfig.js";
+import { resolveScheduleSmsDispatchConfig } from "./scheduleSmsDispatchConfig.js";
+import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailabilityEmailOperations.js";
+import { resolveEffectiveSchedulingSettings, resolvePublishedScheduleNotificationChannel,
+  publishedScheduleNotificationChannelIncludes, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
+import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
+import { scheduleAssignmentIssue } from "../client/src/pages/Teams/schedule/scheduleRoster.ts";
+import { hasUnavailableAvailabilityAnswer } from "../client/src/pages/Teams/schedule/serviceAvailability.ts";
+import { createSchedulingDraftPreparationOperation, draftPreparationOverlapQuery, MAX_PREPARATION_SCHEDULES,
+  schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
+import { createSchedulingDraftReadyNotificationOperation } from "./schedulingDraftReadyNotification.js";
+import {
+  createSchedulingPublishedScheduleNotificationOperation,
+  publishedScheduleAssignmentSnapshotHash,
+} from "./schedulingPublishedScheduleNotification.js";
 import { resolveSignedInVolunteerMember } from "./volunteerIdentity.js";
 import {
   ASSIGNMENT_TOKEN_TTL_MS,
@@ -57,11 +83,39 @@ import {
   readAssignmentResponseToken,
 } from "./assignmentResponseToken.js";
 import {
+  createReplacementInvitationResponseUrl,
+  readReplacementInvitationToken,
+  replacementInvitationTokenSecret,
+} from "./replacementInvitationToken.js";
+import {
+  replacementInvitationExpiry,
+  replacementVacancyClaimId,
+  replacementVacancyGeneration,
+} from "./replacementInvitationIdentity.js";
+import {
   findNewlyBlockedSlots,
   hasAddedBlockoutRanges,
   newBlockoutConflictEntries,
 } from "./blockoutConflicts.js";
-import { createNotificationLedger, deliveryKey } from "./notificationLedger.js";
+import {
+  acceptScheduleAssignmentEmail,
+  claimScheduleAssignmentEmail,
+  confirmScheduleAssignmentEmailDispatch,
+  finishScheduleAssignmentEmail,
+  isScheduleAssignmentCoverageAccepted,
+  rearmSuppressedScheduleAssignmentEmailForManual,
+  scheduleAssignmentCoverageRows,
+  scheduleAssignmentEmailIdentity,
+} from "./scheduleAssignmentEmailDelivery.js";
+import {
+  buildAcceptedAssignmentConfirmationFollowUpWork,
+  createSchedulingAssignmentConfirmationFollowUpOperation,
+} from "./schedulingAssignmentConfirmationFollowUp.js";
+import { createSchedulingUpcomingServiceReminderOperation } from "./schedulingUpcomingServiceReminder.js";
+import {
+  availabilityOccurrenceScopesOverlap,
+  canonicalizeAvailabilityOccurrenceScope,
+} from "./teamAvailabilityOccurrenceScope.js";
 import {
   isNotificationEnabled,
   normalizeNotificationPreferences,
@@ -76,6 +130,7 @@ import {
   getScheduleAssignedMemberIds,
   getScheduleMemberAssignments,
   mapWithConcurrency,
+  scheduleSlotMemberId,
 } from "./scheduleInitialSms.js";
 import {
   createTeamIntakeRecipientToken,
@@ -121,22 +176,30 @@ const APP_BASE_URL =
   process.env.AUTH_APP_BASE_URL?.replace(/\/$/, "") ||
   "https://www.worshipsync.net";
 
-const churchServiceTimeZoneWriteQueues = new Map();
-const withChurchServiceTimeZoneWriteLock = async (churchId, operation) => {
+const MAX_SCHEDULE_EMAIL_RECIPIENTS = 200;
+const MAX_SCHEDULE_EMAIL_ASSIGNMENT_SLOTS = 400;
+const MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES = 12;
+const SCHEDULE_EMAIL_DISPATCH_CONCURRENCY = 4;
+const SCHEDULE_EMAIL_SEND_LEASE_MS = 5 * 60_000;
+const SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS = 23 * 60 * 60_000;
+const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+
+const churchSettingsWriteQueues = new Map();
+const withChurchSettingsWriteLock = async (churchId, operation) => {
   const previous =
-    churchServiceTimeZoneWriteQueues.get(churchId) || Promise.resolve();
+    churchSettingsWriteQueues.get(churchId) || Promise.resolve();
   let release;
   const current = new Promise((resolve) => {
     release = resolve;
   });
-  churchServiceTimeZoneWriteQueues.set(churchId, current);
+  churchSettingsWriteQueues.set(churchId, current);
   await previous;
   try {
     return await operation();
   } finally {
     release();
-    if (churchServiceTimeZoneWriteQueues.get(churchId) === current) {
-      churchServiceTimeZoneWriteQueues.delete(churchId);
+    if (churchSettingsWriteQueues.get(churchId) === current) {
+      churchSettingsWriteQueues.delete(churchId);
     }
   }
 };
@@ -147,7 +210,6 @@ const assignmentResponseTokenSecret =
   process.env.AUTH_ASSIGNMENT_RESPONSE_TOKEN_SECRET ||
   process.env.AUTH_SESSION_SECRET ||
   "dev-auth-secret";
-
 const teamIntakeTokenSecret =
   process.env.AUTH_TEAM_INTAKE_TOKEN_SECRET ||
   process.env.AUTH_SESSION_SECRET ||
@@ -158,6 +220,7 @@ const teamIntakeRecipientTokenSecret = resolveTeamIntakeRecipientTokenSecret();
 // Upper bound for a single church's per-collection bootstrap query. Sized to
 // cover realistic roster/submission growth while still bounding Firestore reads.
 const TEAM_COLLECTION_QUERY_LIMIT = 5000;
+const VOLUNTEER_AVAILABILITY_FORM_ID_QUERY_LIMIT = 30;
 
 // Bounds for the self-service blockout endpoint only.
 //
@@ -275,7 +338,10 @@ export const createTeamsAuthHandlers = ({
   resolveRequestBootstrap,
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
+  smsServerReadiness = () => ({ ready: true, problems: [] }),
   saveNotificationEventIntents = async () => [],
+  dispatchAutomaticScheduleSms = async () => ({ blocked: true, completed: false, reason: "Automatic schedule SMS delivery is unavailable." }),
+  dispatchSchedulingAssignmentSms = async () => ({ blocked: true, completed: false, reason: "Automatic assignment SMS delivery is unavailable." }),
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
   setDoc,
@@ -284,10 +350,18 @@ export const createTeamsAuthHandlers = ({
   getUserByUid,
   getChurchById,
   getSmsConsentForChurchPhone = async () => null,
+  isUniqueSmsMemberPhone = async () => false,
   sendEmail,
   servicePlanFromEmail,
   emailDeliveryConfigured = false,
+  automaticEmailDeliveryEnabled = false,
+  getMembershipForUser = async () => null,
   renderScheduleAssignmentEmail,
+  renderReplacementInvitationEmail,
+  renderAvailabilityRequestEmail,
+  renderAvailabilityReminderEmail,
+  renderAvailabilitySummaryEmail,
+  renderDraftReadyNotificationEmail,
   renderServicePlanShareEmail,
   sendRosterMemberInvite,
   linkVolunteerRosterMember,
@@ -480,11 +554,11 @@ export const createTeamsAuthHandlers = ({
    * not POST, so the write stays with the reader. (Share links are path-based
    * for Open Graph previews; GET on this URL must never mutate schedule state.)
    */
-  const buildAssignmentResponseUrl = (payload, response = "") => {
+  const buildAssignmentResponseUrl = (payload, response = "", expiresAtMs = Date.now() + ASSIGNMENT_TOKEN_TTL_MS) => {
     const token = createAssignmentResponseToken(
       assignmentResponseTokenSecret,
       payload,
-      Date.now() + ASSIGNMENT_TOKEN_TTL_MS,
+      expiresAtMs,
     );
     const query = response
       ? `?${new URLSearchParams({ respond: response }).toString()}`
@@ -493,49 +567,6 @@ export const createTeamsAuthHandlers = ({
     // served for `/schedule-response/...` and browsers redirect into HashRouter.
     return `${APP_BASE_URL}/schedule-response/${encodeURIComponent(token)}${query}`;
   };
-
-  /**
-   * Ledger store over Firestore. Doc id is a hash of church + delivery key, so
-   * a "have we sent this?" check is a direct get rather than a query — the
-   * batch is one read per candidate and needs no index.
-   */
-  const notificationLedger = createNotificationLedger({
-    listKeys: async (churchId, keys) => {
-      const rows = await Promise.all(
-        keys.map(async (key) => {
-          const doc = await getDoc(
-            COLLECTIONS.notificationDeliveries,
-            hashValue(`${churchId}|${key}`),
-          );
-          return doc ? key : "";
-        }),
-      );
-      return rows.filter(Boolean);
-    },
-    saveKey: async (churchId, entry) =>
-      setDoc(
-        COLLECTIONS.notificationDeliveries,
-        hashValue(`${churchId}|${entry.deliveryKey}`),
-        { ...entry, churchId, createdAt: nowIso() },
-        { merge: true },
-      ),
-  });
-
-  /**
-   * Delivery identity for one assignment notification.
-   *
-   * The slot is part of it, not just the service: someone already told about
-   * Sunday who is then *also* given a second position that day must still hear
-   * about it. Keyed on the occurrence alone, that second slot is suppressed
-   * forever — invisible to any roster member without an account, since the app
-   * is the only other place it would show.
-   */
-  const assignmentDeliveryId = (schedule, entry) => ({
-    recipient: entry.email,
-    event: "schedule.assigned",
-    subject: schedule.scheduleId,
-    occurrence: `${entry.occurrenceId}#${entry.cellKey}`,
-  });
 
   /** Local date/time for an occurrence, as the reader would say it aloud. */
   const formatAssignmentWhen = (startsAt, timeZone) => {
@@ -564,166 +595,276 @@ export const createTeamsAuthHandlers = ({
    * 3. **Not already sent** — the ledger, keyed per occurrence, so adding one
    *    person and re-sending mails only the new slots.
    */
-  const notifyScheduleAssignments = async ({ churchId, schedule, slots }) => {
+  const notifyScheduleAssignments = async ({ churchId, schedule, slots, actorUid, revalidateRecipient,
+    actionId, manualDeliveryClaim }) => {
+    const db = requireFirestore?.();
+    if (!db?.runTransaction) throw httpError(503, "Durable schedule email delivery is unavailable. Try again when the server connection is restored.");
     const church = await getChurchById(churchId);
     if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
-      throw httpError(
-        409,
-        "Set a valid church time zone in Service setup before sending this schedule.",
-      );
+      throw httpError(409, "Set a valid church time zone in Service setup before sending this schedule.");
     }
-    const memberships = (await listMembershipsForChurch(churchId)) || [];
-    const membershipByUserId = new Map(
-      memberships
-        .filter((row) => row.status === "active")
-        .map((row) => [row.userId, row]),
-    );
-
-    // Account addresses for linked members, resolved once.
+    const assignedUserIds = [...new Set(slots.map((slot) => slot.member.userId).filter(Boolean))];
+    const membershipRows = await mapWithConcurrency(assignedUserIds,
+      SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (userId) => [userId, await getMembershipForUser(userId, churchId)]);
+    const membershipByUserId = new Map(membershipRows.filter(([, membership]) => membership?.status === "active"));
     const accountByUserId = new Map();
-    await Promise.all(
-      [...new Set(slots.map((slot) => slot.member.userId).filter(Boolean))].map(
-        async (userId) => {
-          const user = await getUserByUid(userId);
-          accountByUserId.set(userId, {
-            email: user?.primaryEmail || user?.email || "",
-          });
-        },
-      ),
-    );
+    await mapWithConcurrency(assignedUserIds,
+      SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (userId) => {
+        const user = await getUserByUid(userId);
+        accountByUserId.set(userId, { email: user?.primaryEmail || user?.email || "" });
+      });
     const lookupAccount = (userId) => accountByUserId.get(userId) || null;
-
-    const unreachableMemberIds = [
-      ...new Set(
-        findUnreachableMemberIds(
-          slots.map((slot) => slot.member),
-          lookupAccount,
-        ),
-      ),
-    ];
-
+    const unreachableMemberIds = [...new Set(findUnreachableMemberIds(slots.map((slot) => slot.member), lookupAccount))];
     const candidates = [];
     for (const slot of slots) {
-      const { email, reachable } = resolveMemberAddress(
-        slot.member,
-        lookupAccount,
-      );
+      const { email, reachable } = resolveMemberAddress(slot.member, lookupAccount);
       if (!reachable) continue;
-      const membership = slot.member.userId
-        ? membershipByUserId.get(slot.member.userId)
-        : null;
-      // Unlinked members have no membership and so no stored preference; the
-      // category default (on) applies, which is what keeps a roster-only
-      // volunteer reachable at all.
-      if (
-        membership &&
-        !isNotificationEnabled(
-          "scheduleAssignments",
-          normalizeNotificationPreferences(membership.notifications)
-            .scheduleAssignments,
-        )
-      ) {
-        continue;
-      }
-      candidates.push({ ...slot, email });
+      const membership = slot.member.userId ? membershipByUserId.get(slot.member.userId) : null;
+      if (membership && !isNotificationEnabled("scheduleAssignments",
+        normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) continue;
+      candidates.push({ ...slot, email: normalizeEmail(email) });
     }
 
-    const { pending } = await notificationLedger.selectPending(
-      churchId,
-      candidates.map((candidate) => assignmentDeliveryId(schedule, candidate)),
-    );
-    const pendingKeys = new Set(pending.map((entry) => entry.deliveryKey));
-    const toSend = candidates.filter((candidate) =>
-      pendingKeys.has(deliveryKey(assignmentDeliveryId(schedule, candidate))),
-    );
-
-    // One email per person listing every slot, not one per slot: three emails
-    // for three Sundays is how people learn to ignore them.
+    const coverageByCandidate = await mapWithConcurrency(candidates, SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (candidate) => {
+      const rows = scheduleAssignmentCoverageRows({ churchId, scheduleId: schedule.scheduleId,
+        recipientEmail: candidate.email, memberId: candidate.member.memberId, slots: [candidate],
+        hashValue, collections: COLLECTIONS, db, schedule });
+      return { candidate, row: rows[0], existing: await getDoc(COLLECTIONS.notificationDeliveries, rows[0].id) };
+    });
+    const toSend = coverageByCandidate.filter(({ row, existing }) =>
+      !isScheduleAssignmentCoverageAccepted(existing, row.recipientId)).map(({ candidate }) => candidate);
     const byRecipient = new Map();
     for (const candidate of toSend) {
-      const bucket = byRecipient.get(candidate.email) || [];
+      const bucket = byRecipient.get(candidate.member.memberId) || [];
       bucket.push(candidate);
-      byRecipient.set(candidate.email, bucket);
+      byRecipient.set(candidate.member.memberId, bucket);
     }
 
     let sentCount = 0;
-    await Promise.all(
-      [...byRecipient.entries()].map(async ([email, entries]) => {
-        const ordered = [...entries].sort((a, b) =>
-          String(a.startsAt).localeCompare(String(b.startsAt)),
-        );
-        try {
-          const { html, text } = await renderScheduleAssignmentEmail({
-            churchName: church?.name || "",
-            memberFirstName: ordered[0]?.member?.firstName || "",
-            scheduleUrl: `${APP_BASE_URL}/#/my-schedule`,
-            // One link for the whole email. It opens a page listing every
-            // service below, answerable individually or all at once — four
-            // services once meant four links to a page that could not even say
-            // which service it was asking about.
-            acceptUrl: buildAssignmentResponseUrl(
-              {
-                churchId,
-                scheduleId: schedule.scheduleId,
-                memberId: ordered[0].member.memberId,
-              },
-              "accepted",
-            ),
-            declineUrl: buildAssignmentResponseUrl(
-              {
-                churchId,
-                scheduleId: schedule.scheduleId,
-                memberId: ordered[0].member.memberId,
-              },
-              "declined",
-            ),
-            assignments: ordered.map((entry) => ({
-              serviceName: entry.serviceName,
-              when: formatAssignmentWhen(
-                entry.startsAt,
-                church.serviceTimeZone,
-              ),
-              positionName: entry.positionName,
-              teamName: schedule.teamName || "",
-            })),
+    let alreadyNotified = candidates.length - toSend.length;
+    let pendingCount = Math.max(0, byRecipient.size - MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES);
+    let manualDeliveryReconciliationRequired = false;
+    const actionRef = manualDeliveryClaim?.claimToken
+      ? db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId) : null;
+    const orderedRecipients = [...byRecipient.values()].slice(0, MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES);
+    const dispatchResults = await mapWithConcurrency(orderedRecipients, SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (entries) => {
+      const email = entries[0].email;
+      const memberId = entries[0].member.memberId;
+      let ordered = [...entries].sort((a, b) => String(a.startsAt).localeCompare(String(b.startsAt)));
+      const intentSlots = ordered.map((entry) => ({ occurrenceId: entry.occurrenceId, cellKey: entry.cellKey }));
+      const identity = scheduleAssignmentEmailIdentity({ churchId, scheduleId: schedule.scheduleId,
+        memberId, email, slots: intentSlots, hashValue });
+      const ref = db.collection(COLLECTIONS.notificationIntents).doc(identity.intentId);
+      const coverageRows = scheduleAssignmentCoverageRows({ churchId, scheduleId: schedule.scheduleId,
+        recipientEmail: email, memberId, slots: intentSlots, hashValue, collections: COLLECTIONS, db, schedule });
+      const deliveryAuthorization = { kind: "manual", actorUid: actorUid || null, authorizedAt: nowIso(), action: "send" };
+      let intentSnapshot = await ref.get();
+      if (!intentSnapshot.exists) {
+        const createdAt = nowIso();
+        const assignmentSnapshotHash = hashValue(JSON.stringify(ordered.map((entry) =>
+          [entry.occurrenceId, entry.cellKey, entry.serviceName, entry.startsAt, entry.positionName])));
+        await db.runTransaction(async (transaction) => {
+          const current = await transaction.get(ref);
+          if (current.exists) return;
+          transaction.create(ref, {
+            ...identity, churchId, teamId: schedule.teamId, scheduleId: schedule.scheduleId,
+            sourceType: "team_schedule", sourceId: schedule.scheduleId,
+            intentType: "schedule_assignment_email_notification", channel: "email",
+            recipientId: memberId, memberId, recipientType: entries[0].member.isGuest ? "guest" : "roster_member",
+            recipientEmail: email, operationId: actionId, deliveryAuthorization, assignmentSnapshotHash,
+            assignedSlotSnapshotHash: hashValue(JSON.stringify(intentSlots.map((slot) => [slot.occurrenceId, slot.cellKey]))),
+            assignmentCoverage: coverageRows.map(({ id, occurrenceId, cellKey, logicalOccurrenceId, positionId,
+              assignmentGeneration, assignmentCreatedAt }) => ({ id, occurrenceId, cellKey,
+              ...(logicalOccurrenceId ? { logicalOccurrenceId } : {}), ...(positionId ? { positionId } : {}),
+              ...(assignmentGeneration ? { assignmentGeneration, assignmentCreatedAt } : {}) })),
+            messageFingerprint: "", status: "ready", attemptCount: 0, createdByAutomation: false,
+            createdAt, updatedAt: createdAt,
           });
-          await sendEmail({
-            to: email,
-            subject:
-              ordered.length === 1
-                ? `You are scheduled for ${ordered[0].serviceName}`
-                : `You are scheduled for ${ordered.length} services`,
-            textBody: text,
-            htmlBody: html,
-            tags: { type: "schedule_assigned" },
-          });
-          sentCount += 1;
-          // Recorded only after the send succeeds: a failure should retry on
-          // the next send, not be silently marked delivered.
-          await Promise.all(
-            ordered.map((entry) =>
-              notificationLedger.record(
-                churchId,
-                assignmentDeliveryId(schedule, entry),
-              ),
-            ),
-          );
-        } catch (error) {
-          logAuthEvent("warn", "schedule.assigned.send-error", {
-            scheduleId: schedule.scheduleId,
-            errorMessage: error?.message || "send failed",
-          });
+        });
+        intentSnapshot = await ref.get();
+      }
+      if (!intentSnapshot.exists) return { review: true };
+      const intent = intentSnapshot.data();
+      if (intent.churchId !== churchId || intent.scheduleId !== schedule.scheduleId ||
+          intent.recipientId !== memberId || intent.operationId !== actionId ||
+          intent.intentType !== "schedule_assignment_email_notification" || intent.channel !== "email" ||
+          intent.idempotencyKey !== identity.idempotencyKey ||
+          intent.providerIdempotencyKey !== identity.providerIdempotencyKey) return { review: true };
+      if (intent.status === "sent" || intent.suppressionReason === "assignment_coverage_already_accepted") {
+        return { alreadyNotified: true };
+      }
+      if (["unknown", "review_required"].includes(intent.status)) {
+        return { review: true };
+      }
+      if (intent.status === "sending") {
+        const recovered = await claimScheduleAssignmentEmail({ db, ref, actionRef,
+          actionClaimToken: manualDeliveryClaim?.claimToken || null, coverageRows, recipientId: memberId,
+          claimToken: crypto.randomUUID(), timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, now: () => new Date() });
+        return { alreadyNotified: recovered.terminal === "sent", review: recovered.terminal === "review",
+          pending: recovered.terminal === "in_progress" || recovered.terminal === "stale" };
+      }
+      const firstCheck = await revalidateRecipient({ memberId, expectedSlots: intentSlots, expectedEmail: email });
+      if (!firstCheck?.eligible || firstCheck.email !== email) return { skipped: true, reason: firstCheck?.reason || "recipient_changed_before_dispatch" };
+
+      if (intent.status === "suppressed") {
+        const rearmed = await rearmSuppressedScheduleAssignmentEmailForManual({ db, ref, actionRef,
+          actionClaimToken: manualDeliveryClaim?.claimToken || null, deliveryAuthorization,
+          timestamp: nowIso, now: () => new Date() });
+        if (!rearmed) {
+          const latestIntent = await ref.get();
+          return latestIntent.exists && ["suppressed", "unknown", "review_required"].includes(latestIntent.data().status)
+            ? { review: true } : { pending: true };
         }
-      }),
-    );
+      }
 
-    return {
-      notified: sentCount,
-      alreadyNotified: candidates.length - toSend.length,
-      unreachableMemberIds,
-    };
+      const claimToken = crypto.randomUUID();
+      const claimed = await claimScheduleAssignmentEmail({ db, ref, actionRef,
+        actionClaimToken: manualDeliveryClaim?.claimToken || null, coverageRows, recipientId: memberId,
+        claimToken, timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, allowKnownFailedRetry: true });
+      if (claimed.terminal !== "claimed") {
+        return { alreadyNotified: claimed.terminal === "sent",
+          pending: ["in_progress", "retry_later"].includes(claimed.terminal),
+          review: claimed.terminal === "review", retryAt: claimed.nextAttemptAt };
+      }
+      const claimedSlotKeys = new Set(claimed.toSendRows.map((row) => `${row.occurrenceId}#${row.cellKey}`));
+      ordered = ordered.filter((entry) => claimedSlotKeys.has(`${entry.occurrenceId}#${entry.cellKey}`));
+      const latest = await revalidateRecipient({ memberId, expectedSlots: intentSlots, expectedEmail: email });
+      if (!latest?.eligible || latest.email !== email) {
+        const finalized = await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows,
+          claimToken, actionRef, actionClaimToken: manualDeliveryClaim?.claimToken || null,
+          status: "suppressed", failureClassification: "eligibility_changed_before_dispatch",
+          reviewReason: latest?.reason || "recipient_changed_before_dispatch", timestamp: nowIso });
+        return finalized ? { skipped: true, reason: latest?.reason } : { pending: true };
+      }
+      ordered = latest.slots.filter((slot) => claimedSlotKeys.has(`${slot.occurrenceId}#${slot.cellKey}`))
+        .map((slot) => ({ ...slot, member: latest.member, email: latest.email }));
+
+      const assignmentGroups = new Map();
+      for (const entry of ordered) {
+        const group = assignmentGroups.get(entry.occurrenceId) || {
+          occurrenceId: entry.occurrenceId, serviceName: entry.serviceName || "Service",
+          serviceDate: "", startsAt: entry.startsAt || "", positionNames: [],
+        };
+        group.positionNames.push(entry.positionName || "Volunteer position");
+        assignmentGroups.set(entry.occurrenceId, group);
+      }
+      const assignments = [...assignmentGroups.values()].map((row) => ({ ...row,
+        positionName: [...new Set(row.positionNames)].sort().join(", ") }));
+      const responseExpiresAt = Date.parse(intent.createdAt || "") + 120 * 24 * 60 * 60 * 1000;
+      if (!Number.isFinite(responseExpiresAt) || responseExpiresAt <= Date.now()) {
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          actionRef, actionClaimToken: manualDeliveryClaim?.claimToken || null, status: "review_required",
+          failureClassification: "response_token_expired", reviewReason: "The response link expired before delivery.",
+          timestamp: nowIso });
+        return { review: true };
+      }
+      const tokenPayload = { churchId, scheduleId: schedule.scheduleId, memberId };
+      let rendered;
+      let subject;
+      let fingerprint;
+      try {
+        rendered = await renderScheduleAssignmentEmail({
+          churchName: clean(latest.church?.name) || "WorshipSync",
+          memberFirstName: latest.firstName || ordered[0]?.member?.firstName || "",
+          scheduleUrl: APP_BASE_URL + "/#/my-schedule",
+          acceptUrl: buildAssignmentResponseUrl(tokenPayload, "accepted", responseExpiresAt),
+          declineUrl: buildAssignmentResponseUrl(tokenPayload, "declined", responseExpiresAt),
+          assignments: assignments.map((assignment) => ({
+            serviceName: clean(assignment.serviceName) || "Service",
+            when: formatAssignmentWhen(assignment.startsAt, latest.church.serviceTimeZone),
+            positionName: assignment.positionName,
+            teamName: clean(latest.team?.name || ""),
+          })),
+        });
+        subject = assignments.length === 1
+          ? "You are scheduled for " + (clean(assignments[0].serviceName) || "a service")
+          : "You are scheduled for " + assignments.length + " services";
+        fingerprint = hashValue(JSON.stringify([subject, rendered.text, rendered.html]));
+      } catch (error) {
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          actionRef, actionClaimToken: manualDeliveryClaim?.claimToken || null, status: "failed",
+          failureClassification: "manual_message_preparation_failed",
+          lastError: "The schedule email could not be prepared for delivery.", timestamp: nowIso });
+        return { failed: true };
+      }
+      if (intent.messageFingerprint && intent.messageFingerprint !== fingerprint) {
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          actionRef, actionClaimToken: manualDeliveryClaim?.claimToken || null, status: "review_required",
+          failureClassification: "message_changed", reviewReason: "The email content changed after it was prepared.",
+          timestamp: nowIso });
+        return { review: true };
+      }
+      await db.runTransaction(async (transaction) => {
+        const [currentIntent, currentAction] = await Promise.all([
+          transaction.get(ref), actionRef ? transaction.get(actionRef) : Promise.resolve(null),
+        ]);
+        if (actionRef && (!currentAction?.exists || currentAction.data().claimToken !== manualDeliveryClaim.claimToken ||
+            currentAction.data().manualDeliveryInProgress?.claimToken !== manualDeliveryClaim.claimToken)) return;
+        if (!currentIntent.exists || currentIntent.data().claimToken !== claimToken || currentIntent.data().status !== "sending") return;
+        transaction.set(ref, { messageFingerprint: fingerprint, deliveryAuthorization, updatedAt: nowIso() }, { merge: true });
+      });
+      if (!await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows: claimed.toSendRows,
+        actionRef, actionClaimToken: manualDeliveryClaim?.claimToken || null, claimToken,
+        allowManualFence: Boolean(manualDeliveryClaim?.claimToken) })) return { pending: true };
+
+      let providerResponse;
+      try {
+        providerResponse = await sendEmail({ to: latest.email, subject, textBody: rendered.text, htmlBody: rendered.html,
+          tags: { type: "schedule_assigned", source: "manual_schedule_send" },
+          idempotencyKey: identity.providerIdempotencyKey, requireProviderAcceptance: true, timeoutMs: 25_000 });
+      } catch (error) {
+        const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
+        if (statusCode === 429) {
+          const retryAt = new Date(Date.now() + 60_000).toISOString();
+          const safeToRetryUntil = new Date(Date.parse(intent.firstAttemptAt || nowIso()) + SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS).toISOString();
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "retryable_failure", nextAttemptAt: retryAt, safeToRetryUntil,
+            failureClassification: "provider_rejected_retryable",
+            lastError: "Email provider asked the sender to retry later.", timestamp: nowIso });
+          return { retryAt };
+        }
+        const definiteRejection = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          status: definiteRejection ? "failed" : "unknown",
+          failureClassification: definiteRejection ? "provider_rejected" : "provider_outcome_uncertain",
+          reviewReason: definiteRejection ? null : "The provider outcome could not be confirmed; automatic resend is held.",
+          lastError: definiteRejection ? "The email provider rejected the request." : "Email outcome could not be confirmed.",
+          timestamp: nowIso });
+        return definiteRejection ? { failed: true } : { review: true };
+      }
+      const providerMessageId = String(providerResponse?.id || "").trim();
+      if (!providerMessageId) {
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          status: "unknown", failureClassification: "missing_provider_receipt",
+          reviewReason: "The provider response did not include an acceptance receipt.", timestamp: nowIso });
+        return { review: true };
+      }
+      try {
+        const accepted = await acceptScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows,
+          recipientId: memberId, claimToken, providerMessageId, timestamp: nowIso,
+          buildConfirmationFollowUpWork: (args) => buildAcceptedAssignmentConfirmationFollowUpWork({
+            ...args, collections: COLLECTIONS, hashValue,
+          }) });
+        return accepted ? { accepted: true } : { review: true };
+      } catch (error) {
+        await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+          status: "unknown", failureClassification: "acceptance_reconciliation_failed",
+          reviewReason: "The provider accepted the email, but durable assignment coverage could not be reconciled.",
+          providerMessageId, timestamp: nowIso }).catch(() => {});
+        return { review: true };
+      }
+    });
+
+    for (const result of dispatchResults) {
+      if (result?.accepted) sentCount += 1;
+      if (result?.alreadyNotified) alreadyNotified += 1;
+      if (result?.pending || result?.retryAt) pendingCount += 1;
+      if (result?.review || result?.failed) manualDeliveryReconciliationRequired = true;
+    }
+    return { notified: sentCount, alreadyNotified, pendingCount,
+      reviewRequiredCount: dispatchResults.filter((result) => result?.review).length,
+      unreachableMemberIds, manualDeliveryReconciliationRequired };
   };
-
   /**
    * Verify an emailed response token, or throw the message the reader needs.
    * Expired is worth distinguishing: they did nothing wrong and the fix is to
@@ -800,7 +941,7 @@ export const createTeamsAuthHandlers = ({
    * batch: with one link covering a whole schedule, an owner reshuffling one
    * date must not block the reader from answering the other three.
    */
-  const { writeAssignmentResponses, saveBlockouts } = createVolunteerMutations({
+  const { writeAssignmentResponses, saveBlockouts, saveSchedulingPreferences } = createVolunteerMutations({
     COLLECTIONS, requireFirestore, getDoc, updateDocFields, nowIso, httpError,
     enqueueSchedule: enqueueInMemoryScheduleSave,
     enqueueMember: enqueueInMemoryRosterMemberMutation,
@@ -843,6 +984,20 @@ export const createTeamsAuthHandlers = ({
     firstName: member.firstName || "", lastName: member.lastName || "",
     blockoutDates: member.blockoutDates || [], updatedAt: member.updatedAt || "",
   } : member;
+
+  // A confirmed self-service write can advance the member revision shared by
+  // both editors. Return the fields needed to reconcile the other editor from
+  // the same transaction snapshot, while keeping the personal projection narrow.
+  const projectVolunteerMutationMember = (member) => ({
+    memberId: member.memberId,
+    churchId: member.churchId,
+    firstName: member.firstName || "",
+    lastName: member.lastName || "",
+    blockoutDates: member.blockoutDates || [],
+    servingFrequency: member.servingFrequency,
+    recurringAvailability: member.recurringAvailability,
+    updatedAt: member.updatedAt || "",
+  });
 
   const saveVolunteerBlockouts = async ({ churchId, memberId, actorUid, actorId, authorize, access }, body) => {
     const expectedUpdatedAt = normalizeShortText(body?.expectedUpdatedAt, { max: 64 });
@@ -920,7 +1075,36 @@ export const createTeamsAuthHandlers = ({
       }),
     );
 
-    return { success: true, member: projectVolunteerMember(saved, access) };
+    return {
+      success: true,
+      member: projectVolunteerMember(saved, access),
+      memberSnapshot: projectVolunteerMutationMember(saved),
+    };
+  };
+
+  const saveVolunteerSchedulingPreferences = async ({ churchId, memberId, actorUid, actorId, authorize }, body) => {
+    const expectedUpdatedAt = normalizeShortText(body?.expectedUpdatedAt, { max: 64 });
+    const servingFrequency = normalizeTeamMemberServingFrequency(body?.servingFrequency);
+    const recurringAvailability = normalizeTeamMemberRecurringAvailability(body?.recurringAvailability);
+    const { member } = await saveSchedulingPreferences({
+      churchId, memberId, actorUid, actorId, authorize,
+      expectedUpdatedAt, servingFrequency, recurringAvailability,
+    });
+    await addSecurityEvent({
+      type: "team_roster_member_scheduling_preferences_self_updated",
+      churchId, userId: actorUid || actorId, memberId,
+    }).catch((error) => logAuthEvent("warn", "schedule.preferences.audit-error", {
+      churchId, memberId, errorMessage: error?.message || "audit failed",
+    }));
+    return {
+      success: true,
+      schedulingPreferences: {
+        servingFrequency: member.servingFrequency,
+        recurringAvailability: member.recurringAvailability,
+        updatedAt: member.updatedAt || "",
+      },
+      memberSnapshot: projectVolunteerMutationMember(member),
+    };
   };
 
   const respondToVolunteerAssignment = async (identity, body) => {
@@ -941,13 +1125,32 @@ export const createTeamsAuthHandlers = ({
 
     // Same writer as the emailed path, so the two can never disagree about
     // who may answer or how a concurrent answer is handled.
-    const { schedule } = await writeAssignmentResponses({
+    const { schedule, changed, changedTargets } = await writeAssignmentResponses({
       ...identity,
       scheduleId,
       targets: [{ occurrenceId, cellKey }],
       response,
     });
-    await notifyAssignmentResponse(schedule);
+    if (changed && response === "accepted") {
+      for (const target of changedTargets) {
+        try {
+          await closeResolvedReplacementInvitations({
+            churchId: schedule.churchId,
+            scheduleId: schedule.scheduleId,
+            ...target,
+          });
+        } catch (error) {
+          logAuthEvent("warn", "schedule.replacement.close-after-accept-error", {
+            churchId: schedule.churchId,
+            scheduleId: schedule.scheduleId,
+            occurrenceId: target.occurrenceId,
+            cellKey: target.cellKey,
+            errorMessage: error?.message || "close failed",
+          });
+        }
+      }
+    }
+    if (changed) await notifyAssignmentResponse(schedule);
     return { success: true, response };
   };
 
@@ -1669,6 +1872,50 @@ export const createTeamsAuthHandlers = ({
       }
     }
   };
+  const assertAutomatedDraftPreparationFence = async ({ transaction, db, fence }) => {
+    if (!fence) return null;
+    const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(fence.actionId);
+    const cycleRef = db.collection(COLLECTIONS.teamSchedulingCycles).doc(fence.cycleId);
+    const defaultsRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+      .doc(schedulingSettingsIdFor({ churchId: fence.churchId }));
+    const overrideRef = db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+      .doc(schedulingSettingsIdFor({ churchId: fence.churchId, teamId: fence.teamId }));
+    const teamRef = db.collection(COLLECTIONS.teams).doc(fence.teamId);
+    const [actionSnapshot, cycleSnapshot, defaultsSnapshot, overrideSnapshot, teamSnapshot, churchSnapshot] = await Promise.all([
+      transaction.get(actionRef), transaction.get(cycleRef), transaction.get(defaultsRef),
+      transaction.get(overrideRef), transaction.get(teamRef),
+      transaction.get(db.collection(COLLECTIONS.churches).doc(fence.churchId)),
+    ]);
+    const action = actionSnapshot.exists ? actionSnapshot.data() : null;
+    const cycle = cycleSnapshot.exists ? cycleSnapshot.data() : null;
+    const defaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
+    const override = overrideSnapshot.exists ? overrideSnapshot.data() : null;
+    const team = teamSnapshot.exists ? teamSnapshot.data() : null;
+    const church = churchSnapshot.exists ? churchSnapshot.data() : null;
+    const leaseExpiresAt = Date.parse(action?.claimExpiresAt || "");
+    const fenceNow = typeof fence.now === "function" ? fence.now().getTime() : Date.now();
+    if (!action || action.state !== "claimed" || action.claimToken !== fence.claimToken ||
+        !Number.isFinite(leaseExpiresAt) || leaseExpiresAt <= fenceNow) {
+      const error = httpError(409, "The preparation claim changed before the schedule could be saved.");
+      error.staleClaim = true;
+      throw error;
+    }
+    if (!church || church.archivedAt || (church.serviceTimeZone || "UTC") !== fence.serviceTimeZone ||
+        !team || team.churchId !== fence.churchId || team.archivedAt ||
+        !defaults?.availabilityAutomationEnabled || defaults.automaticDraftPreparationEnabled !== true ||
+        defaults.automaticDraftPreparationActivatedAt !== fence.activationBoundaryAt ||
+        (override?.automaticDraftPreparationMode || "inherit") === "disabled" ||
+        override?.mode === "disabled" || !cycle || cycle.churchId !== fence.churchId ||
+        cycle.teamId !== fence.teamId || cycle.automationEnabled !== true ||
+        cycle.automaticDraftPreparationEnabled !== true ||
+        cycle.automaticDraftPreparationActivationBoundaryAt !== fence.activationBoundaryAt) {
+      const error = httpError(409, "Draft preparation settings or team eligibility changed before the schedule could be saved.");
+      error.retryable = true;
+      error.code = "ABORTED";
+      throw error;
+    }
+    return { actionRef, cycleRef, cycle, team };
+  };
   const persistTeamScheduleWithOccurrenceOwnership = async ({
     churchId,
     scheduleId = `teamSchedule_${crypto.randomUUID()}`,
@@ -1676,13 +1923,23 @@ export const createTeamsAuthHandlers = ({
     adminUserId,
     timeZone,
     existingSchedule = null,
+    automationFence = null,
+    requireUnpublished = false,
   }) => {
     const db = requireFirestore();
     const buildSchedule = (current) => {
       const now = nowIso();
+      const assignments = payload.assignments || current?.assignments || {};
       return {
         ...(current || {}),
         ...payload,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: current?.assignments || {},
+          assignments,
+          previousCreatedAt: current?.primaryAssignmentCreatedAt || {},
+          changedAt: now,
+          initializeMissing: !current,
+        }),
         scheduleId,
         churchId,
         archivedAt: null,
@@ -1707,9 +1964,18 @@ export const createTeamsAuthHandlers = ({
 
     if (db) {
       return db.runTransaction(async (transaction) => {
-        const allSnapshot = await transaction.get(
-          db.collection(COLLECTIONS.teamSchedules).where("churchId", "==", churchId),
-        );
+        const fenceState = automationFence
+          ? await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence })
+          : null;
+        const ownershipQuery = automationFence
+          ? draftPreparationOverlapQuery({ db, collection: COLLECTIONS.teamSchedules, churchId, teamId: payload.teamId,
+              startDate: payload.startDate, endDate: payload.endDate })
+          : db.collection(COLLECTIONS.teamSchedules)
+            .where("churchId", "==", churchId)
+            .where("teamId", "==", payload.teamId)
+            .limit(MAX_PREPARATION_SCHEDULES + 1);
+        const allSnapshot = await transaction.get(ownershipQuery);
+        if (allSnapshot.size > MAX_PREPARATION_SCHEDULES) throw httpError(409, "The team schedule ownership scope exceeded its safe review limit.");
         const allSchedules = allSnapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
         const ref = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
         const snapshot = await transaction.get(ref);
@@ -1719,11 +1985,20 @@ export const createTeamsAuthHandlers = ({
           throw httpError(409, "This schedule changed while you were editing it. Refresh before saving again.");
         }
         if (!existingSchedule && current) throw httpError(409, "This schedule already exists. Refresh before continuing.");
+        if (requireUnpublished && current && current.published !== false) {
+          throw httpError(409, "This schedule is published or has unknown publication state; it was left unchanged.");
+        }
         if (current && hasOccurrenceIdentityAmbiguity(current.occurrences || [], payload.occurrences || [], timeZone)) {
           throw httpError(409, "The schedule's service identities changed in a way that cannot be reconciled safely. Its data was preserved.");
         }
         const next = buildSchedule(current);
         const activeSchedules = allSchedules.filter((item) => !item.archivedAt);
+        if (automationFence && activeSchedules.some((item) => item.scheduleId !== scheduleId &&
+            scheduleOverlapsDateRange(item, automationFence.startDate, automationFence.endDate))) {
+          const error = httpError(409, "Another team schedule overlaps this preparation period.");
+          error.reviewRequired = true;
+          throw error;
+        }
         const occurrenceOwnershipChanged = !current || current.teamId !== next.teamId ||
           !isDeepStrictEqual(ownershipSignature(current), ownershipSignature(next));
         if (occurrenceOwnershipChanged) {
@@ -1748,6 +2023,10 @@ export const createTeamsAuthHandlers = ({
           db,
         });
         transaction.set(ref, next, { merge: false });
+        if (fenceState) {
+          const scheduleIds = [...new Set([...(fenceState.cycle.scheduleIds || []), scheduleId])];
+          transaction.set(fenceState.cycleRef, { scheduleIds, updatedAt: nowIso() }, { merge: true });
+        }
         return next;
       });
     }
@@ -3738,17 +4017,133 @@ export const createTeamsAuthHandlers = ({
   };
 
   // Per-occurrence availability map keyed by occurrenceId (`serviceId@startsAt`).
-  // Any value other than "unavailable" is treated as available.
   const normalizeServiceAvailability = (value) => {
     const result = {};
-    if (value && typeof value === "object") {
-      Object.entries(value).forEach(([occurrenceId, status]) => {
-        const key = normalizeShortText(occurrenceId, { max: 200 });
-        if (!key) return;
-        result[key] = status === "unavailable" ? "unavailable" : "available";
-      });
+    if (value === undefined) return result;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw httpError(400, "Availability answers are invalid.");
     }
+    Object.entries(value).forEach(([occurrenceId, status]) => {
+      const key = normalizeShortText(occurrenceId, { max: 200 });
+      if (!key) return;
+      if (status !== "available" && status !== "unavailable") {
+        throw httpError(400, "Choose available or unavailable for each service date.");
+      }
+      if (Object.hasOwn(result, key)) {
+        throw httpError(400, "Availability answers contain a duplicate service date.");
+      }
+      result[key] = status;
+    });
     return result;
+  };
+
+  const normalizeServiceAvailabilityRevisions = (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    return Object.fromEntries(Object.entries(value).filter(([, revision]) =>
+      Number.isSafeInteger(revision) && revision >= 0,
+    ));
+  };
+
+  const getServiceAvailabilityRevision = (member, occurrenceId) => {
+    const revisions = member?.serviceAvailabilityRevisions;
+    const revision = revisions && typeof revisions === "object" && !Array.isArray(revisions)
+      ? revisions[occurrenceId]
+      : undefined;
+    return Number.isSafeInteger(revision) ? revision : 0;
+  };
+
+  const getFormAvailabilityOccurrenceIds = (form) => Array.from(new Set(
+    (Array.isArray(form?.availabilityOccurrences) ? form.availabilityOccurrences : [])
+      .map((occurrence) => String(occurrence?.occurrenceId || "").trim())
+      .filter(Boolean),
+  ));
+
+  const getServiceAvailabilityRevisionSnapshot = (member, occurrenceIds) =>
+    Object.fromEntries(occurrenceIds.map((occurrenceId) => [
+      occurrenceId,
+      getServiceAvailabilityRevision(member, occurrenceId),
+    ]));
+
+  const normalizeSubmittedServiceAvailabilityRevision = (value, occurrenceIds) => {
+    // Deployed recipient-link clients predate revisions. Their safe legacy
+    // baseline is revision zero; once an occurrence has changed under this
+    // version, they receive 409 instead of being allowed to replace it stale.
+    if (value === undefined) return Object.fromEntries(occurrenceIds.map((id) => [id, 0]));
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw httpError(400, "Reload this availability request before saving.");
+    }
+    const expectedIds = new Set(occurrenceIds);
+    const suppliedIds = Object.keys(value);
+    if (suppliedIds.length !== expectedIds.size || suppliedIds.some((id) => !expectedIds.has(id))) {
+      throw httpError(409, "The service dates in this request changed. Reload the latest availability before saving.");
+    }
+    const revisions = {};
+    for (const occurrenceId of occurrenceIds) {
+      const revision = value[occurrenceId];
+      if (!Number.isSafeInteger(revision) || revision < 0) {
+        throw httpError(400, "Reload this availability request before saving.");
+      }
+      revisions[occurrenceId] = revision;
+    }
+    return revisions;
+  };
+
+  const assertServiceAvailabilityRevisionCurrent = (member, expectedRevisions) => {
+    for (const [occurrenceId, expected] of Object.entries(expectedRevisions || {})) {
+      if (getServiceAvailabilityRevision(member, occurrenceId) !== expected) {
+        throw httpError(409, "Availability changed since you opened this request. Reload the latest answers before saving.");
+      }
+    }
+  };
+
+  const normalizeTeamIntakeAvailabilityRevision = ({
+    value,
+    form,
+    submittedAvailability,
+    mergePartial,
+  }) => {
+    const formOccurrenceIds = getFormAvailabilityOccurrenceIds(form);
+    const allowedOccurrenceIds = new Set(formOccurrenceIds);
+    const submittedOccurrenceIds = Object.keys(submittedAvailability || {}).filter((id) =>
+      allowedOccurrenceIds.has(id),
+    );
+    const revisionIds = value === undefined && mergePartial
+      ? submittedOccurrenceIds
+      : formOccurrenceIds;
+    const revisions = normalizeSubmittedServiceAvailabilityRevision(value, revisionIds);
+    const checkedIds = mergePartial ? submittedOccurrenceIds : formOccurrenceIds;
+    return Object.fromEntries(checkedIds.map((id) => [id, revisions[id]]));
+  };
+
+  const nextServiceAvailabilityRevision = (revisions, member, occurrenceId) => {
+    const next = getServiceAvailabilityRevision(member, occurrenceId) + 1;
+    if (!Number.isSafeInteger(next)) {
+      throw httpError(409, "Availability changed too many times. Reload the latest answers before saving.");
+    }
+    revisions[occurrenceId] = next;
+  };
+
+  const replaceServiceAvailabilityWithRevisions = ({ member, serviceAvailability }) => {
+    const existingAvailability = member?.serviceAvailability || {};
+    const nextRevisions = normalizeServiceAvailabilityRevisions(
+      member?.serviceAvailabilityRevisions,
+    );
+    const occurrenceIds = new Set([
+      ...Object.keys(existingAvailability),
+      ...Object.keys(serviceAvailability || {}),
+    ]);
+    for (const occurrenceId of occurrenceIds) {
+      if (!isDeepStrictEqual(
+        existingAvailability[occurrenceId],
+        serviceAvailability?.[occurrenceId],
+      )) {
+        nextServiceAvailabilityRevision(nextRevisions, member, occurrenceId);
+      }
+    }
+    return {
+      serviceAvailability: serviceAvailability || {},
+      serviceAvailabilityRevisions: nextRevisions,
+    };
   };
 
   const isServiceAvailabilityKeyForOccurrence = ({
@@ -3781,6 +4176,11 @@ export const createTeamsAuthHandlers = ({
     replacementAvailability,
     form,
   }) => {
+    if (
+      !form ||
+      !normalizeTeamIntakeFields(undefined, form.enabledFields).includes("availability") ||
+      replacementAvailability === undefined
+    ) return existingAvailability || {};
     const formOccurrenceIds = new Set(
       (Array.isArray(form?.availabilityOccurrences)
         ? form.availabilityOccurrences
@@ -3794,7 +4194,56 @@ export const createTeamsAuthHandlers = ({
         ([occurrenceId]) => !formOccurrenceIds.has(occurrenceId),
       ),
     );
-    return { ...preserved, ...(replacementAvailability || {}) };
+    return { ...preserved, ...Object.fromEntries(
+      Object.entries(replacementAvailability || {}).filter(([id]) => formOccurrenceIds.has(id)),
+    ) };
+  };
+
+  const replaceServiceAvailabilityForFormWithRevisions = ({
+    member,
+    replacementAvailability,
+    form,
+  }) => {
+    const serviceAvailability = replaceServiceAvailabilityForForm({
+      existingAvailability: member?.serviceAvailability,
+      replacementAvailability,
+      form,
+    });
+    const revisions = normalizeServiceAvailabilityRevisions(
+      member?.serviceAvailabilityRevisions,
+    );
+    for (const occurrenceId of getFormAvailabilityOccurrenceIds(form)) {
+      // A submitted map is a complete write of this occurrence scope. Advancing
+      // even unchanged answers also gives the development fallback a durable
+      // marker for recovering a response after the member write succeeds.
+      nextServiceAvailabilityRevision(revisions, member, occurrenceId);
+    }
+    return { serviceAvailability, serviceAvailabilityRevisions: revisions };
+  };
+
+  const mergeServiceAvailabilityForFormWithRevisions = ({
+    member,
+    submittedAvailability,
+    form,
+  }) => {
+    const allowedOccurrenceIds = new Set(getFormAvailabilityOccurrenceIds(form));
+    const serviceAvailability = {
+      ...(member?.serviceAvailability || {}),
+      ...Object.fromEntries(
+        Object.entries(submittedAvailability || {}).filter(([occurrenceId]) =>
+          allowedOccurrenceIds.has(occurrenceId),
+        ),
+      ),
+    };
+    const revisions = normalizeServiceAvailabilityRevisions(
+      member?.serviceAvailabilityRevisions,
+    );
+    for (const occurrenceId of Object.keys(submittedAvailability || {})) {
+      if (!allowedOccurrenceIds.has(occurrenceId)) continue;
+      // Legacy partial answers only advance the dates they actually change.
+      nextServiceAvailabilityRevision(revisions, member, occurrenceId);
+    }
+    return { serviceAvailability, serviceAvailabilityRevisions: revisions };
   };
 
   // Combine the notes of merged blockout ranges, de-duplicating individual
@@ -5055,24 +5504,62 @@ export const createTeamsAuthHandlers = ({
     return teamIds;
   };
 
-  const isMemberWithinTeamAvailabilityScope = ({ form, member, teams }) => {
+  const isMemberWithinTeamAvailabilityScope = ({ form, member, teams, positions = [] }) => {
     const teamIds = teamAvailabilityFormTeamIds(form);
     if (
       !teamIds.length ||
       !member?.memberId ||
-      (member.churchId && member.churchId !== form.churchId)
+      member.churchId !== form.churchId
     ) {
       return false;
     }
-    const teamById = new Map((teams || []).map((team) => [team.teamId, team]));
+    const teamById = new Map((teams || []).map((team) => [team.teamId || team.id, team]));
     if (teamIds.some((teamId) => {
       const team = teamById.get(teamId);
       return !team || team.churchId !== form.churchId || team.archivedAt;
     })) return false;
-    return teamIds.some((teamId) =>
-      Array.isArray(teamById.get(teamId)?.memberIds) &&
-      teamById.get(teamId).memberIds.includes(member.memberId),
-    );
+    const positionTeamIds = new Set((positions || [])
+      .filter((position) => position?.churchId === form.churchId && !position.archivedAt &&
+        (member.positionIds || []).includes(position.positionId))
+      .map((position) => position.teamId));
+    return teamIds.some((teamId) => {
+      const membership = member.teamMemberships?.[teamId];
+      const hasMemberSideMembership = Boolean(
+        membership && typeof membership === "object" && !Array.isArray(membership) &&
+        (!membership.teamId || membership.teamId === teamId) &&
+        !["inactive", "removed", "archived", "disabled"].includes(String(membership.status || "").toLowerCase()) &&
+        membership.active !== false && membership.isActive !== false &&
+        !membership.archivedAt && !membership.removedAt,
+      );
+      return hasMemberSideMembership || positionTeamIds.has(teamId) ||
+        (Array.isArray(teamById.get(teamId)?.memberIds) && teamById.get(teamId).memberIds.includes(member.memberId));
+    });
+  };
+
+  const getTeamAvailabilityScopeRecords = async ({ form, members, transaction = null }) => {
+    const memberRows = (Array.isArray(members) ? members : []).filter(Boolean);
+    const teamIds = teamAvailabilityFormTeamIds(form);
+    const positionIds = normalizeIdArray(memberRows.flatMap((member) => member.positionIds || []));
+    if (positionIds.length > 1000) {
+      throw httpError(409, "Availability team membership could not be verified within the safe read limit.");
+    }
+    const db = requireFirestore?.();
+    const read = async (collection, id, key) => {
+      if (transaction && db) {
+        const snapshot = await transaction.get(db.collection(collection).doc(id));
+        return snapshot.exists ? { ...snapshot.data(), [key]: snapshot.id } : null;
+      }
+      const row = await getDoc(collection, id);
+      return row ? { ...row, [key]: row[key] || id } : null;
+    };
+    const [teams, positions] = await Promise.all([
+      Promise.all(teamIds.map((teamId) => read(COLLECTIONS.teams, teamId, "teamId"))),
+      Promise.all(positionIds.map((positionId) => read(COLLECTIONS.teamPositions, positionId, "positionId"))),
+    ]);
+    return {
+      teams: teams.filter(Boolean),
+      positions: positions.filter((position) => position && teamIds.includes(position.teamId)),
+    };
   };
 
   // Drop a member from the given teams' rosters. The mirror of
@@ -6556,6 +7043,10 @@ export const createTeamsAuthHandlers = ({
   }) => {
     const config = TEAM_ENTITY_CONFIG[kind];
     const db = requireFirestore();
+    if (kind === "member" && id && Object.hasOwn(payload, "serviceAvailability") &&
+        expectedUpdatedAt === undefined) {
+      throw httpError(409, "Reload this member before changing service availability.");
+    }
     const now = nowIso();
     const nextId = id || (portableCreateKey
       ? `${config.idPrefix}_${portableCreateKey.slice(0, 40)}`
@@ -6663,15 +7154,23 @@ export const createTeamsAuthHandlers = ({
         if (current.memberId && current.memberId !== nextId) {
           throw httpError(409, "Member ownership is invalid.");
         }
-        if (current.updatedAt && expectedUpdatedAt !== current.updatedAt) {
+        if ((current.updatedAt || Object.hasOwn(payload, "serviceAvailability")) &&
+            expectedUpdatedAt !== current.updatedAt) {
           throw httpError(409, "This member changed somewhere else. Reload and try again.");
         }
+        const availabilityMutation = Object.hasOwn(payload, "serviceAvailability")
+          ? replaceServiceAvailabilityWithRevisions({
+              member: current,
+              serviceAvailability: payload.serviceAvailability,
+            })
+          : {};
         if (hasMemberships) {
           // Keep the established per-team key updates while binding them to
           // the same revision check as the member fields. Reading the current
           // map inside this transaction also preserves team keys added since
           // the editor loaded.
-          const { teamMemberships, ...memberFields } = doc;
+          const { teamMemberships, ...memberDocFields } = doc;
+          const memberFields = { ...memberDocFields, ...availabilityMutation };
           await updateDocMapKeys(
             config.collection,
             nextId,
@@ -6686,15 +7185,19 @@ export const createTeamsAuthHandlers = ({
             },
           );
         } else if (transaction) {
-          transaction.set(ref, {
+          transaction.update(ref, {
             ...doc,
+            ...availabilityMutation,
             ...volunteerContactIndexFields(
-              { ...current, ...doc },
+              { ...current, ...doc, ...availabilityMutation },
               process.env.AUTH_VOLUNTEER_PORTAL_SECRET,
             ),
-          }, { merge: true });
+          });
         } else {
-          await setDoc(config.collection, nextId, doc, { merge: true });
+          await setDoc(config.collection, nextId, {
+            ...doc,
+            ...availabilityMutation,
+          }, { merge: true });
         }
       };
       if (db?.runTransaction) {
@@ -7107,7 +7610,11 @@ export const createTeamsAuthHandlers = ({
         current.assignments,
       );
       if (!changed) return;
-      const patch = { assignments: nextAssignments, ...touch };
+      const patch = { assignments: nextAssignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: current.assignments || {}, assignments: nextAssignments,
+          previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: touch.updatedAt,
+        }), ...touch };
       if (transaction) transaction.update(ref, patch);
       else await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, patch);
     };
@@ -7880,6 +8387,39 @@ export const createTeamsAuthHandlers = ({
       : normalizedFields;
   };
 
+  const validateIntakeFormDefaults = (settings, purpose) => {
+    const keys = purpose === "team_availability"
+      ? ["welcomeMessage", "availabilityMessage"]
+      : ["enabledFields", "welcomeMessage", "positionsMessage", "availabilityMessage", "notesMessage"];
+    if (!settings || typeof settings !== "object" || Array.isArray(settings) ||
+        Object.keys(settings).some((key) => !keys.includes(key))) {
+      throw httpError(400, "Choose supported form defaults only.");
+    }
+    const normalized = {};
+    for (const key of keys) {
+      if (key === "enabledFields") {
+        if (!Array.isArray(settings[key]) || settings[key].some((field) => !TEAM_INTAKE_FIELD_IDS.has(field))) {
+          throw httpError(400, "Choose supported form fields only.");
+        }
+        normalized[key] = normalizeTeamIntakeFields(settings[key]);
+      } else {
+        if (typeof settings[key] !== "string" || settings[key].length > 500) {
+          throw httpError(400, "Form messages must be text with 500 characters or fewer.");
+        }
+        normalized[key] = normalizeLongText(settings[key], { max: 500 });
+      }
+    }
+    return normalized;
+  };
+
+  const readIntakeFormDefaults = (church) => ({
+    defaults: church.intakeFormDefaults || {},
+    revisions: {
+      general_intake: church.intakeFormDefaultsRevisions?.general_intake || "legacy",
+      team_availability: church.intakeFormDefaultsRevisions?.team_availability || "legacy",
+    },
+  });
+
   const validateTeamIntakeFormPayload = (body, existing = null) => {
     const name = normalizeShortText(body?.name ?? existing?.name);
     if (!name) {
@@ -8192,10 +8732,12 @@ export const createTeamsAuthHandlers = ({
           },
         )
       : [];
-    const formOccurrenceIds = (form.availabilityOccurrences || [])
-      .map((occurrence) => occurrence?.occurrenceId)
-      .filter((occurrenceId) => typeof occurrenceId === "string" && occurrenceId);
-    const occurrenceIds = new Set(formOccurrenceIds);
+    const occurrenceIds = new Set(
+      (form.availabilityOccurrences || []).map(
+        (occurrence) => String(occurrence?.occurrenceId || "").trim(),
+      ).filter(Boolean),
+    );
+    const collects = (field, key) => enabledFields.has(field) && Object.hasOwn(body || {}, key);
     const occurrenceAvailability = {};
     const rawAvailability = body?.occurrenceAvailability;
     if (
@@ -8221,9 +8763,11 @@ export const createTeamsAuthHandlers = ({
     if (malformedAnswer) {
       throw httpError(400, "Choose available or unavailable for each service date.");
     }
-    availabilityEntries.forEach(([occurrenceId, availability]) => {
-      occurrenceAvailability[occurrenceId] = availability;
-    });
+    if (collects("availability", "occurrenceAvailability")) {
+      availabilityEntries.forEach(([occurrenceId, availability]) => {
+        occurrenceAvailability[occurrenceId] = availability;
+      });
+    }
     if (body?.availabilityOccurrenceIds !== undefined) {
       const rawCoverageIds = body.availabilityOccurrenceIds;
       if (
@@ -8255,9 +8799,8 @@ export const createTeamsAuthHandlers = ({
       occurrenceIds.size &&
       !availabilityEntries.length
     ) {
-      // Older clients may still send partial maps, which remain valid. An
-      // empty map cannot distinguish an untouched form from an explicit
-      // all-unavailable response, so it is never recorded as a new answer.
+      // Legacy clients may submit partial maps, but an empty map cannot
+      // distinguish an untouched form from an explicit all-unavailable answer.
       throw httpError(400, "Select at least one service date or indicate that none work.");
     }
     return {
@@ -8268,38 +8811,24 @@ export const createTeamsAuthHandlers = ({
       birthDate,
       ...(personalizedMember ? { submittedMemberDetails } : {}),
       normalizedName: normalizePersonNameKey(firstName, lastName),
-      positionIds,
-      occurrenceAvailability,
-      blockoutRanges: enabledFields.has("blockoutDates")
-        ? normalizeIntakeBlockoutRanges(
-            body?.blockoutRanges,
-            form.startDate,
-            form.endDate,
-          )
-        : [],
+      ...(collects("positions", "positionIds") ? { positionIds } : {}),
+      ...(collects("availability", "occurrenceAvailability") ? { occurrenceAvailability } : {}),
+      ...(collects("blockoutDates", "blockoutRanges") ? {
+        blockoutRanges: normalizeIntakeBlockoutRanges(
+          body.blockoutRanges,
+          form.startDate,
+          form.endDate,
+        ),
+      } : {}),
       notes: enabledFields.has("notes")
         ? normalizeLongText(body?.notes, { max: 2000 })
         : "",
-      ...(enabledFields.has("schedulingFrequency") ||
-      enabledFields.has("recurringAvailability")
-        ? {
-            ...(enabledFields.has("schedulingFrequency")
-              ? {
-                  servingFrequency: normalizeTeamMemberServingFrequency(
-                    body?.servingFrequency,
-                  ),
-                }
-              : {}),
-            ...(enabledFields.has("recurringAvailability")
-              ? {
-                  recurringAvailability:
-                    normalizeTeamMemberRecurringAvailability(
-                      body?.recurringAvailability,
-                    ),
-                }
-              : {}),
-          }
-        : {}),
+      ...(collects("schedulingFrequency", "servingFrequency") ? {
+        servingFrequency: normalizeTeamMemberServingFrequency(body.servingFrequency),
+      } : {}),
+      ...(collects("recurringAvailability", "recurringAvailability") ? {
+        recurringAvailability: normalizeTeamMemberRecurringAvailability(body.recurringAvailability),
+      } : {}),
     };
   };
 
@@ -8776,13 +9305,13 @@ export const createTeamsAuthHandlers = ({
     }
   };
 
-  const assertTeamIntakeFormResponseDeadline = (form) => {
+  const assertTeamIntakeFormResponseDeadline = (form, serviceTimeZone = "UTC") => {
     const responseDeadline = String(
       form?.responseDeadline || form?.endDate || "",
     ).trim();
     if (
       responseDeadline &&
-      responseDeadline < new Date().toISOString().slice(0, 10)
+      responseDeadline < getVolunteerAvailabilityCurrentDate(serviceTimeZone)
     ) {
       throw httpError(409, "The response deadline for this form has passed.");
     }
@@ -8793,6 +9322,37 @@ export const createTeamsAuthHandlers = ({
 
   const TEAM_AVAILABILITY_SCOPE_LOCK_FIELD = "teamAvailabilityScopeLocked";
   const teamAvailabilityFormQueues = new Map();
+  let memoryAvailabilityFormCreationQueue = Promise.resolve();
+  const withMemoryAvailabilityFormCreationLock = async (task) => {
+    const previous = memoryAvailabilityFormCreationQueue;
+    let release;
+    memoryAvailabilityFormCreationQueue = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try { return await task(); } finally { release(); }
+  };
+  const availabilityFormGuardId = (churchId, teamId) =>
+    `availability-form-guard_${hashValue(`${churchId}|${teamId}`).slice(0, 40)}`;
+  const availabilityFormsOverlap = (requested, existing, timeZone = "UTC") => {
+    if (!existing || existing.churchId !== requested.churchId || existing.purpose !== "team_availability" ||
+        existing.active !== true || existing.archivedAt ||
+        String(existing.endDate || "") < String(requested.startDate || "") ||
+        String(existing.startDate || "") > String(requested.endDate || "") ||
+        !normalizeIdArray(existing.teamIds).some((teamId) => normalizeIdArray(requested.teamIds).includes(teamId))) {
+      return false;
+    }
+    const requestedScope = canonicalizeAvailabilityOccurrenceScope(requested.availabilityOccurrences || [], timeZone);
+    const existingScope = canonicalizeAvailabilityOccurrenceScope(existing.availabilityOccurrences || [], timeZone);
+    if (requestedScope.ambiguous || existingScope.ambiguous || !requestedScope.rows.length || !existingScope.rows.length) return true;
+    return availabilityOccurrenceScopesOverlap(requestedScope.rows, existingScope.rows);
+  };
+  const assertAvailabilityFormCreationIsUnambiguous = ({ requested, existingForms, timeZone }) => {
+    const overlaps = (existingForms || []).filter((existing) => availabilityFormsOverlap(requested, existing, timeZone));
+    if (overlaps.length) {
+      const error = httpError(409, "An active availability form overlaps this request. Review it before creating another form.");
+      error.reviewRequired = true;
+      throw error;
+    }
+  };
   const withTeamAvailabilityFormLock = (formId, task) => {
     const previous = teamAvailabilityFormQueues.get(formId) || Promise.resolve();
     const run = previous.then(task, task);
@@ -8815,6 +9375,7 @@ export const createTeamsAuthHandlers = ({
     churchId,
     members = [],
     teams = [],
+    positions = [],
   }) => {
     if (!currentForm || currentForm.churchId !== churchId) {
       throw httpError(404, "Intake form not found.");
@@ -8839,6 +9400,7 @@ export const createTeamsAuthHandlers = ({
           form: currentForm,
           member,
           teams,
+          positions,
         })
       ) {
         throw httpError(
@@ -8869,7 +9431,12 @@ export const createTeamsAuthHandlers = ({
   const ensureTeamIntakeRecipientToken = async (
     recipient,
     updatedByUid,
-    { form: expectedForm = null, member: expectedMember = null, teams: expectedTeams = null } = {},
+    {
+      form: expectedForm = null,
+      member: expectedMember = null,
+      teams: expectedTeams = null,
+      positions: expectedPositions = null,
+    } = {},
   ) => {
     const form = expectedForm || await getDoc(
       COLLECTIONS.teamIntakeForms,
@@ -8880,19 +9447,20 @@ export const createTeamsAuthHandlers = ({
         COLLECTIONS.teamRosterMembers,
         recipient.memberId,
       );
-      const teams = expectedTeams || await listTeamCollectionForChurch(
-        COLLECTIONS.teams,
-        "teamId",
-        form.churchId,
-      );
+      const scopeRecords = expectedTeams && expectedPositions
+        ? { teams: expectedTeams, positions: expectedPositions }
+        : await getTeamAvailabilityScopeRecords({ form, members: [member] });
+      const teams = expectedTeams || scopeRecords.teams;
+      const positions = expectedPositions || scopeRecords.positions;
       const db = requireFirestore?.();
-      const ensureWithCurrentRecords = async (currentForm, currentRecipient, transaction = null, refs = null) => {
+      const ensureWithCurrentRecords = async (currentForm, currentRecipient, currentMember = member, currentTeams = teams, currentPositions = positions, transaction = null, refs = null) => {
         const validatedForm = validateCurrentTeamAvailabilityForm({
           currentForm,
           expectedForm: form,
           churchId: form.churchId,
-          members: [member],
-          teams,
+          members: [currentMember],
+          teams: currentTeams,
+          positions: currentPositions,
         });
         if (
           !currentRecipient ||
@@ -8973,11 +9541,20 @@ export const createTeamsAuthHandlers = ({
         const recipientRef = db
           .collection(COLLECTIONS.teamIntakeRecipients)
           .doc(recipient.recipientId);
+        const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(member.memberId);
         return db.runTransaction(async (transaction) => {
-          const [formSnapshot, recipientSnapshot] = await Promise.all([
+          const [formSnapshot, recipientSnapshot, memberSnapshot] = await Promise.all([
             transaction.get(formRef),
             transaction.get(recipientRef),
+            transaction.get(memberRef),
           ]);
+          const currentMember = memberSnapshot.exists
+            ? { memberId: memberSnapshot.id, ...memberSnapshot.data() }
+            : null;
+          if (!currentMember || currentMember.churchId !== form.churchId || currentMember.archivedAt) {
+            throw httpError(409, "This individual intake request is no longer available.");
+          }
+          const currentScope = await getTeamAvailabilityScopeRecords({ form, members: [currentMember], transaction });
           return ensureWithCurrentRecords(
             formSnapshot.exists
               ? { formId: formSnapshot.id, ...formSnapshot.data() }
@@ -8985,6 +9562,9 @@ export const createTeamsAuthHandlers = ({
             recipientSnapshot.exists
               ? { recipientId: recipientSnapshot.id, ...recipientSnapshot.data() }
               : null,
+            currentMember,
+            currentScope.teams,
+            currentScope.positions,
             transaction,
             { form: formRef, recipient: recipientRef },
           );
@@ -8995,7 +9575,12 @@ export const createTeamsAuthHandlers = ({
           getDoc(COLLECTIONS.teamIntakeForms, form.formId),
           getDoc(COLLECTIONS.teamIntakeRecipients, recipient.recipientId),
         ]);
-        return ensureWithCurrentRecords(currentForm, currentRecipient);
+        const currentMember = await getDoc(COLLECTIONS.teamRosterMembers, member.memberId);
+        if (!currentMember || currentMember.churchId !== form.churchId || currentMember.archivedAt) {
+          throw httpError(409, "This individual intake request is no longer available.");
+        }
+        const currentScope = await getTeamAvailabilityScopeRecords({ form, members: [currentMember] });
+        return ensureWithCurrentRecords(currentForm, currentRecipient, currentMember, currentScope.teams, currentScope.positions);
       });
     }
 
@@ -9045,7 +9630,7 @@ export const createTeamsAuthHandlers = ({
 
   const getTeamIntakeRecipientContext = async (
     recipient,
-    { requireTokenHash = true } = {},
+    { requireTokenHash = true, allowClosed = false } = {},
   ) => {
     const recipientId = String(
       recipient?.recipientId || recipient?.id || "",
@@ -9072,16 +9657,15 @@ export const createTeamsAuthHandlers = ({
     ) {
       throw httpError(404, "Request not found.");
     }
-    assertTeamIntakeFormIsOpen(form);
+    if (!allowClosed) assertTeamIntakeFormIsOpen(form);
     if (form.purpose === "team_availability") {
-      const teamIds = teamAvailabilityFormTeamIds(form);
-      const teams = await Promise.all(
-        teamIds.map(async (teamId) => {
-          const team = await getDoc(COLLECTIONS.teams, teamId);
-          return team ? { ...team, teamId } : null;
-        }),
-      );
-      if (!isMemberWithinTeamAvailabilityScope({ form, member, teams })) {
+      const scopeRecords = await getTeamAvailabilityScopeRecords({ form, members: [member] });
+      if (!isMemberWithinTeamAvailabilityScope({
+        form,
+        member,
+        teams: scopeRecords.teams,
+        positions: scopeRecords.positions,
+      })) {
         throw httpError(404, "This request is no longer available.");
       }
     }
@@ -9112,50 +9696,473 @@ export const createTeamsAuthHandlers = ({
     return getTeamIntakeRecipientContext(recipient);
   };
 
-  const getVolunteerAvailabilityContext = async (identity, recipientId) => {
+  const getVolunteerAvailabilityContext = async (
+    identity,
+    recipientId,
+    { forRead = false } = {},
+  ) => {
     await identity.authorize?.();
     const recipient = await getDoc(COLLECTIONS.teamIntakeRecipients, recipientId);
     if (!recipient || recipient.churchId !== identity.churchId || recipient.memberId !== identity.memberId) {
       throw httpError(404, "This availability request is no longer available.");
     }
-    const context = await getTeamIntakeRecipientContext({ recipientId, ...recipient }, { requireTokenHash: false });
+    const context = await getTeamIntakeRecipientContext(
+      { recipientId, ...recipient },
+      { requireTokenHash: false, allowClosed: forRead },
+    );
     if (context.form.purpose !== "team_availability" ||
         (identity.actorUid && context.member.userId !== identity.actorUid)) {
       throw httpError(404, "This availability request is no longer available.");
     }
-    assertTeamIntakeFormResponseDeadline(context.form);
+    if (!forRead) {
+      const church = await getDoc(COLLECTIONS.churches, identity.churchId);
+      assertTeamIntakeFormResponseDeadline(
+        context.form,
+        church?.serviceTimeZone,
+      );
+    }
     return context;
   };
 
-  const getVolunteerAvailability = async (identity) => {
-    const recipients = await queryDocs(COLLECTIONS.teamIntakeRecipients, [
-      { field: "churchId", value: identity.churchId },
-      { field: "memberId", value: identity.memberId },
-    ], { limit: TEAM_COLLECTION_QUERY_LIMIT });
-    const requests = [];
-    for (const recipient of recipients) {
+  const getVolunteerAvailability = async (
+    identity,
+    {
+      summaryOnly = false,
+      historyOnly = false,
+      includeMemberSnapshot = false,
+      recipientId = "",
+      endpointStartedAt = null,
+      identityResolutionMs = 0,
+    } = {},
+  ) => {
+    historyOnly = Boolean(historyOnly && !recipientId);
+    summaryOnly = Boolean(summaryOnly || historyOnly);
+    const startedAt = performance.now();
+    const phaseMs = {};
+    const readCounts = { getDoc: 0, queryDocs: 0, serviceCatalog: 0 };
+    const diagnostics = {
+      activeFormCount: 0,
+      historicalFormCount: 0,
+      candidateRecipientCount: 0,
+      scopedRecipientCount: 0,
+      teamReadCount: 0,
+      scheduleQueryCount: 0,
+      requestCount: 0,
+      payloadBytes: 0,
+    };
+    const measure = async (phase, operation) => {
+      const phaseStartedAt = performance.now();
       try {
-        const { form, member, recipient: current } = await getVolunteerAvailabilityContext(
-          identity, recipient.recipientId || recipient.id,
-        );
-        const occurrenceIds = new Set((form.availabilityOccurrences || []).map((item) => item.occurrenceId));
-        requests.push({
-          recipientId: current.recipientId, formId: form.formId, name: form.name,
-          responseDeadline: form.responseDeadline || form.endDate || "",
-          availabilityMessage: form.availabilityMessage || "",
-          occurrences: (form.availabilityOccurrences || []).map((item) => ({
-            occurrenceId: item.occurrenceId, name: item.name || "Service", startsAt: item.startsAt || "",
-          })),
-          availability: Object.fromEntries(Object.entries(member.serviceAvailability || {})
-            .filter(([id]) => occurrenceIds.has(id))),
-          respondedAt: current.respondedAt || "",
-        });
-      } catch (error) {
-        // Revoked/closed/out-of-scope requests disappear; datastore failures do not.
-        if (![400, 403, 404, 409].includes(error?.status || error?.statusCode)) throw error;
+        return await operation();
+      } finally {
+        phaseMs[phase] = (phaseMs[phase] || 0) + performance.now() - phaseStartedAt;
       }
+    };
+    const readDoc = async (...args) => {
+      readCounts.getDoc += 1;
+      return getDoc(...args);
+    };
+    const readQuery = async (...args) => {
+      readCounts.queryDocs += 1;
+      return queryDocs(...args);
+    };
+    const logDiagnostics = () => {
+      if (
+        process.env.NODE_ENV === "production" ||
+        process.env.WORSHIPSYNC_AVAILABILITY_DIAGNOSTICS !== "1" ||
+        typeof logAuthEvent !== "function"
+      ) return;
+      try {
+        logAuthEvent("info", "availability.read.diagnostics", {
+          ...Object.fromEntries(Object.entries(phaseMs).map(([key, value]) => [
+            key,
+            Number(value.toFixed(2)),
+          ])),
+          totalMs: Number((performance.now() - (endpointStartedAt || startedAt)).toFixed(2)),
+          availabilityProcessingMs: Number((performance.now() - startedAt).toFixed(2)),
+          identityResolutionMs: Number(identityResolutionMs.toFixed(2)),
+          firestoreGetDocCount: readCounts.getDoc,
+          firestoreQueryCount: readCounts.queryDocs,
+          serviceCatalogReadCount: readCounts.serviceCatalog,
+          ...diagnostics,
+          summaryOnly,
+          historyOnly,
+          hasRecipientFilter: Boolean(recipientId),
+        });
+      } catch {
+        // Diagnostics are optional and must not change a volunteer read result.
+      }
+    };
+
+    try {
+      await measure("authorizationMs", () => identity.authorize?.());
+      const [church, linkedMember] = await measure("churchMemberLookupMs", () => Promise.all([
+        readDoc(COLLECTIONS.churches, identity.churchId),
+        identity.memberId
+          ? readDoc(COLLECTIONS.teamRosterMembers, identity.memberId)
+          : Promise.resolve(null),
+      ]));
+      const preferencesMember = linkedMember &&
+        linkedMember.churchId === identity.churchId &&
+        !linkedMember.archivedAt &&
+        (!identity.actorUid || linkedMember.userId === identity.actorUid)
+        ? { ...linkedMember, memberId: identity.memberId }
+        : null;
+      const serviceTimeZone = isValidPortableTimeZone(church?.serviceTimeZone)
+        ? church.serviceTimeZone
+        : null;
+      const currentDate = getVolunteerAvailabilityCurrentDate(serviceTimeZone || "UTC");
+      const formFields = [
+        "formId", "churchId", "purpose", "active", "archivedAt", "teamIds",
+        "name", "responseDeadline", "endDate",
+        ...(summaryOnly ? [] : ["availabilityMessage", "availabilityOccurrences"]),
+      ];
+      const recipientFields = [
+        "recipientId", "churchId", "memberId", "formId", "revokedAt",
+        "respondedAt", "submissionId",
+      ];
+      let formsById = new Map();
+      let targetedRecipients = null;
+      if (preferencesMember && recipientId) {
+        const [recipient] = recipientId.includes("/")
+          ? []
+          : await measure("recipientLookupMs", () => readQuery(
+            COLLECTIONS.teamIntakeRecipients,
+            [{ field: "__name__", value: recipientId }],
+            { limit: 1, select: recipientFields },
+          ));
+        targetedRecipients = recipient ? [recipient] : [];
+        const belongsToCurrentMember = recipient &&
+          recipient.churchId === identity.churchId &&
+          recipient.memberId === identity.memberId &&
+          !recipient.revokedAt &&
+          String(recipient.recipientId || recipient.id || "").trim() === recipientId;
+        const requestedFormId = belongsToCurrentMember
+          ? String(recipient.formId || "").trim()
+          : "";
+        if (requestedFormId && !requestedFormId.includes("/")) {
+          const [form] = await measure("formLookupMs", () => readQuery(
+            COLLECTIONS.teamIntakeForms,
+            [{ field: "__name__", value: requestedFormId }],
+            { limit: 1, select: formFields },
+          ));
+          if (form && form.churchId === identity.churchId &&
+              form.purpose === "team_availability" && !form.archivedAt) {
+            formsById.set(requestedFormId, { ...form, formId: requestedFormId });
+          }
+        }
+      } else if (preferencesMember && historyOnly) {
+        const historicalRecipients = await measure("recipientLookupMs", () => readQuery(
+          COLLECTIONS.teamIntakeRecipients,
+          [
+            { field: "churchId", value: identity.churchId },
+            { field: "memberId", value: identity.memberId },
+          ],
+          { limit: TEAM_COLLECTION_QUERY_LIMIT + 1, select: recipientFields },
+        ));
+        if (historicalRecipients.length > TEAM_COLLECTION_QUERY_LIMIT) {
+          throw httpError(503, "Past availability requests could not be loaded.");
+        }
+        targetedRecipients = historicalRecipients;
+        const historicalFormIds = [...new Set(historicalRecipients
+          .filter((recipient) => recipient.churchId === identity.churchId &&
+            recipient.memberId === identity.memberId && !recipient.revokedAt)
+          .map((recipient) => String(recipient.formId || "").trim())
+          .filter((formId) => formId && !formId.includes("/")))];
+        if (historicalFormIds.length > TEAM_COLLECTION_QUERY_LIMIT) {
+          throw httpError(503, "Past availability requests could not be loaded.");
+        }
+        const historicalFormBatches = [];
+        for (let index = 0; index < historicalFormIds.length; index += VOLUNTEER_AVAILABILITY_FORM_ID_QUERY_LIMIT) {
+          historicalFormBatches.push(historicalFormIds.slice(index, index + VOLUNTEER_AVAILABILITY_FORM_ID_QUERY_LIMIT));
+        }
+        const historicalFormRows = await measure("formLookupMs", () => mapVolunteerAvailabilityReads(
+          historicalFormBatches,
+          (ids) => readQuery(
+            COLLECTIONS.teamIntakeForms,
+            [{ field: "__name__", op: "in", value: ids }],
+            { limit: ids.length, select: formFields },
+          ),
+        ));
+        for (const form of historicalFormRows.flat()) {
+          const id = String(form.formId || form.id || "").trim();
+          if (!id || form.churchId !== identity.churchId ||
+              form.purpose !== "team_availability" || form.archivedAt ||
+              isVolunteerAvailabilityFormCurrent(form, currentDate)) continue;
+          formsById.set(id, { ...form, formId: id });
+        }
+      } else if (preferencesMember) {
+        const formsByDeadline = await measure("formLookupMs", () => Promise.all(
+          [
+            { field: "responseDeadline", op: ">=", value: currentDate },
+            { field: "endDate", op: ">=", value: currentDate },
+            { field: "responseDeadline", op: "==", value: "" },
+          ].map(({ field, op, value }) => readQuery(
+            COLLECTIONS.teamIntakeForms,
+            [
+              { field: "churchId", value: identity.churchId },
+              { field: "purpose", value: "team_availability" },
+              { field: "active", value: true },
+              { field, op, value },
+            ],
+            {
+              limit: TEAM_COLLECTION_QUERY_LIMIT + 1,
+              select: formFields,
+            },
+          )),
+        ));
+        if (formsByDeadline.some((rows) => rows.length > TEAM_COLLECTION_QUERY_LIMIT)) {
+          throw httpError(503, "Availability requests could not be loaded.");
+        }
+        formsById = new Map();
+        for (const row of formsByDeadline.flat()) {
+          const id = String(row.formId || row.id || "").trim();
+          if (!id || row.churchId !== identity.churchId ||
+              !isVolunteerAvailabilityFormCurrent(row, currentDate)) continue;
+          formsById.set(id, { ...row, formId: id });
+        }
+        if (formsById.size > TEAM_COLLECTION_QUERY_LIMIT) {
+          throw httpError(503, "Availability requests could not be loaded.");
+        }
+      }
+      diagnostics[historyOnly ? "historicalFormCount" : "activeFormCount"] = formsById.size;
+
+      const formIds = [...formsById.keys()].sort();
+      const formIdBatches = [];
+      if (!recipientId && !historyOnly) {
+        for (let index = 0; index < formIds.length; index += VOLUNTEER_AVAILABILITY_FORM_ID_QUERY_LIMIT) {
+          formIdBatches.push(formIds.slice(index, index + VOLUNTEER_AVAILABILITY_FORM_ID_QUERY_LIMIT));
+        }
+      }
+      const recipients = targetedRecipients || [];
+      for (let index = 0; index < formIdBatches.length; index += VOLUNTEER_AVAILABILITY_READ_CONCURRENCY) {
+        const batch = formIdBatches.slice(index, index + VOLUNTEER_AVAILABILITY_READ_CONCURRENCY);
+        const remaining = TEAM_COLLECTION_QUERY_LIMIT - recipients.length;
+        if (remaining < 0) throw httpError(503, "Availability requests could not be loaded.");
+        const recipientRows = await measure("recipientLookupMs", () => mapVolunteerAvailabilityReads(
+          batch,
+          (ids) => readQuery(
+            COLLECTIONS.teamIntakeRecipients,
+            [
+              { field: "churchId", value: identity.churchId },
+              { field: "memberId", value: identity.memberId },
+              { field: "formId", op: "in", value: ids },
+            ],
+            { limit: remaining + 1, select: recipientFields },
+          ),
+        ));
+        recipients.push(...recipientRows.flat());
+        if (recipients.length > TEAM_COLLECTION_QUERY_LIMIT) {
+          throw httpError(503, "Availability requests could not be loaded.");
+        }
+      }
+
+      const candidates = recipients.filter((recipient) => {
+        const storedId = String(recipient.recipientId || recipient.id || "").trim();
+        return recipient.churchId === identity.churchId &&
+          recipient.memberId === identity.memberId &&
+          !recipient.revokedAt &&
+          formsById.has(String(recipient.formId || "")) &&
+          (!recipientId || recipientId === storedId);
+      });
+      diagnostics.candidateRecipientCount = candidates.length;
+
+      const teamIds = new Set();
+      const teamIdsByFormId = new Map();
+      candidates.forEach((recipient) => {
+        const formId = String(recipient.formId || "");
+        if (teamIdsByFormId.has(formId)) return;
+        const ids = teamAvailabilityFormTeamIds(formsById.get(formId));
+        teamIdsByFormId.set(formId, ids);
+        ids.forEach((teamId) => teamIds.add(teamId));
+      });
+      if (teamIds.size > TEAM_COLLECTION_QUERY_LIMIT) {
+        throw httpError(503, "Availability requests could not be loaded.");
+      }
+      diagnostics.teamReadCount = teamIds.size;
+      const contexts = [];
+      const availabilityScopeCache = new Map();
+      for (const recipient of candidates) {
+        const formId = String(recipient.formId || "");
+        const form = formsById.get(formId);
+        const teamIdsForForm = teamIdsByFormId.get(formId) || [];
+        if (!form || !teamIdsForForm.length) continue;
+        const scopeCacheKey = JSON.stringify([
+          form.churchId,
+          [...teamIdsForForm].sort(),
+          normalizeIdArray(preferencesMember.positionIds).sort(),
+        ]);
+        let scopeRecordsPromise = availabilityScopeCache.get(scopeCacheKey);
+        if (!scopeRecordsPromise) {
+          scopeRecordsPromise = getTeamAvailabilityScopeRecords({ form, members: [preferencesMember] });
+          availabilityScopeCache.set(scopeCacheKey, scopeRecordsPromise);
+          const loadedScope = await scopeRecordsPromise;
+          diagnostics.teamReadCount += loadedScope.teams.length;
+          diagnostics.positionReadCount = (diagnostics.positionReadCount || 0) + loadedScope.positions.length;
+        }
+        const scopeRecords = await scopeRecordsPromise;
+        if (!isMemberWithinTeamAvailabilityScope({
+          form,
+          member: preferencesMember,
+          teams: scopeRecords.teams,
+          positions: scopeRecords.positions,
+        })) continue;
+        contexts.push({
+          form,
+          member: preferencesMember,
+          current: {
+            ...recipient,
+            recipientId: String(recipient.recipientId || recipient.id || "").trim(),
+          },
+        });
+      }
+      diagnostics.scopedRecipientCount = contexts.length;
+
+      const hasPossibleHistoricalPair = contexts.some(({ form }) => {
+        const occurrences = form.availabilityOccurrences || [];
+        return occurrences.some((occurrence) => String(occurrence.occurrenceId || "").startsWith("group:")) &&
+          occurrences.some((occurrence) => occurrence.serviceId && !String(occurrence.occurrenceId || "").startsWith("group:"));
+      });
+      let services = [];
+      let schedules = [];
+      let evidenceComplete = Boolean(serviceTimeZone);
+      if (hasPossibleHistoricalPair && evidenceComplete) {
+        const reconciliationStartedAt = performance.now();
+        try {
+          readCounts.serviceCatalog += 1;
+          services = await readChurchServiceTimes(identity.churchId);
+          const serviceById = new Map((Array.isArray(services) ? services : []).map((service) => [
+            String(service?.serviceId || service?.id || ""), service,
+          ]));
+          const formsWithPossiblePair = contexts.filter(({ form }) => {
+            const rows = form.availabilityOccurrences || [];
+            const groupedRows = rows.filter((occurrence) =>
+              String(occurrence?.occurrenceId || "").startsWith("group:"),
+            );
+            const standaloneRows = rows.filter((occurrence) =>
+              occurrence?.serviceId && !String(occurrence.occurrenceId || "").startsWith("group:"),
+            );
+            return groupedRows.some((grouped) => {
+              const match = String(grouped.occurrenceId || "").match(/^group:(.+)@(\d{4}-\d{2}-\d{2})$/);
+              if (!match) return false;
+              const [, groupId, serviceDate] = match;
+              const groupedIdentity = resolveOccurrenceIdentity(grouped, serviceTimeZone);
+              if (groupedIdentity?.logicalOccurrenceId !== logicalOccurrenceIdForGroup(groupId, serviceDate)) return false;
+              return standaloneRows.some((candidate) => {
+                const candidateIdentity = resolveOccurrenceIdentity(candidate, serviceTimeZone);
+                const service = serviceById.get(String(candidate.serviceId || ""));
+                return candidateIdentity?.serviceDate === serviceDate &&
+                  service && !service.archivedAt && service.serviceGroupId === groupId;
+              });
+            });
+          });
+          if (formsWithPossiblePair.length) {
+            const relevantTeamIds = [...new Set(formsWithPossiblePair.flatMap(({ form }) =>
+              teamAvailabilityFormTeamIds(form),
+            ))];
+            diagnostics.scheduleQueryCount = relevantTeamIds.length;
+            const schedulesByTeam = await mapVolunteerAvailabilityReads(
+              relevantTeamIds,
+              (teamId) => readQuery(COLLECTIONS.teamSchedules, [
+                { field: "churchId", value: identity.churchId },
+                { field: "teamId", value: teamId },
+              ], { limit: TEAM_COLLECTION_QUERY_LIMIT }),
+            );
+            schedules = schedulesByTeam.flat();
+            if (schedulesByTeam.some((rows) => rows.length >= TEAM_COLLECTION_QUERY_LIMIT)) {
+              evidenceComplete = false;
+            }
+          }
+        } catch (error) {
+          evidenceComplete = false;
+          logAuthEvent("warn", "availability.projection.evidence-error", {
+            churchId: identity.churchId,
+            errorMessage: error?.message || "schedule evidence unavailable",
+          });
+        } finally {
+          phaseMs.historicalReconciliationMs = performance.now() - reconciliationStartedAt;
+        }
+      }
+
+      let schedulingPreferences = null;
+      if (preferencesMember) {
+        try {
+          schedulingPreferences = {
+            servingFrequency: TEAM_MEMBER_SERVING_FREQUENCIES.has(preferencesMember.servingFrequency)
+              ? preferencesMember.servingFrequency
+              : "as_needed",
+            recurringAvailability: normalizeTeamMemberRecurringAvailability(preferencesMember.recurringAvailability),
+            updatedAt: preferencesMember.updatedAt || "",
+          };
+        } catch (error) {
+          logAuthEvent("warn", "availability.preferences.invalid", {
+            churchId: identity.churchId,
+            memberId: identity.memberId,
+            errorMessage: error?.message || "stored preferences are invalid",
+          });
+        }
+      }
+
+      const requestSummaries = contexts.map(({ form, current }) => ({
+        recipientId: current.recipientId,
+        formId: form.formId,
+        name: form.name || "",
+        responseDeadline: form.responseDeadline || form.endDate || "",
+        respondedAt: current.respondedAt || "",
+        submissionId: current.submissionId || "",
+        editable: isVolunteerAvailabilityFormCurrent(form, currentDate),
+      }));
+      let requests = [];
+      if (!summaryOnly) {
+        requests = await measure("projectionMs", async () => {
+          const projectionByFormId = new Map();
+          return contexts.map(({ form, member, current }) => {
+            let projection = projectionByFormId.get(form.formId);
+            if (!projection) {
+              projection = projectVolunteerAvailabilityResponse({
+                form, member, serviceTimeZone: church?.serviceTimeZone,
+                services, schedules, evidenceComplete,
+              });
+              projectionByFormId.set(form.formId, projection);
+            }
+            return {
+              recipientId: current.recipientId,
+              formId: form.formId,
+              name: form.name,
+              responseDeadline: form.responseDeadline || form.endDate || "",
+              availabilityMessage: form.availabilityMessage || "",
+              occurrences: projection.occurrences,
+              availability: projection.availability,
+              unansweredOccurrenceIds: projection.unansweredOccurrenceIds,
+              availabilityRevision: projection.availabilityRevision,
+              conflictingOccurrenceIds: projection.conflictingOccurrenceIds,
+              respondedAt: current.respondedAt || "",
+              submissionId: current.submissionId || "",
+              editable: isVolunteerAvailabilityFormCurrent(form, currentDate),
+            };
+          });
+        });
+      }
+      diagnostics.requestCount = summaryOnly ? requestSummaries.length : requests.length;
+      const response = {
+        success: true,
+        serviceTimeZone,
+        requests,
+        schedulingPreferences,
+        ...(includeMemberSnapshot ? {
+          memberSnapshot: preferencesMember
+            ? projectVolunteerMutationMember(preferencesMember)
+            : null,
+        } : {}),
+        ...(summaryOnly ? { requestSummaries } : {}),
+      };
+      const serializationStartedAt = performance.now();
+      diagnostics.payloadBytes = Buffer.byteLength(JSON.stringify(response));
+      phaseMs.serializationMs = performance.now() - serializationStartedAt;
+      return response;
+    } finally {
+      logDiagnostics();
     }
-    return { success: true, requests };
   };
 
   const writeTeamIntakeRecipientBatch = async (
@@ -9188,6 +10195,7 @@ export const createTeamsAuthHandlers = ({
       churchId,
       members,
       teams,
+      positions = [],
     } = availabilityContext;
     const validate = (currentForm, currentRecipients) => {
       const validatedForm = validateCurrentTeamAvailabilityForm({
@@ -9196,6 +10204,7 @@ export const createTeamsAuthHandlers = ({
         churchId,
         members,
         teams,
+        positions,
       });
       const latestById = new Map(
         currentRecipients
@@ -9239,11 +10248,24 @@ export const createTeamsAuthHandlers = ({
         .doc(form.formId);
       return db.runTransaction(async (transaction) => {
         const formSnapshot = await transaction.get(formRef);
-        const recipientSnapshots = await Promise.all(
+        const [recipientSnapshots, memberSnapshots] = await Promise.all([
+          Promise.all(
           writes.map(({ id }) => transaction.get(
             db.collection(COLLECTIONS.teamIntakeRecipients).doc(id),
           )),
-        );
+          ),
+          Promise.all(members.map((member) => transaction.get(
+            db.collection(COLLECTIONS.teamRosterMembers).doc(member.memberId),
+          ))),
+        ]);
+        const currentMembers = memberSnapshots.flatMap((snapshot) => snapshot.exists
+          ? [{ memberId: snapshot.id, ...snapshot.data() }]
+          : []);
+        if (currentMembers.length !== members.length || currentMembers.some((member) =>
+          member.churchId !== churchId || member.archivedAt)) {
+          throw httpError(409, "One or more selected members are no longer available.");
+        }
+        const currentScope = await getTeamAvailabilityScopeRecords({ form, members: currentMembers, transaction });
         const currentForm = formSnapshot.exists
           ? { formId: formSnapshot.id, ...formSnapshot.data() }
           : null;
@@ -9253,6 +10275,14 @@ export const createTeamsAuthHandlers = ({
             : [],
         );
         const result = validate(currentForm, currentRecipients);
+        validateCurrentTeamAvailabilityForm({
+          currentForm,
+          expectedForm: form,
+          churchId,
+          members: currentMembers,
+          teams: currentScope.teams,
+          positions: currentScope.positions,
+        });
         if (result.needsScopeMarker) {
           transaction.set(
             formRef,
@@ -9302,34 +10332,78 @@ export const createTeamsAuthHandlers = ({
     createMember = false,
     personalizedSubmission = false,
     submittedMemberDetails = {},
+    expectedAvailabilityRevision,
+    memberMutationAlreadyQueued = false,
     adminUserId,
     now = nowIso(),
   }) => {
     const formBelongsToChurch = Boolean(form && form.churchId === churchId);
+    const enabledFields = new Set(formBelongsToChurch
+      ? normalizeTeamIntakeFields(undefined, form.enabledFields) : []);
+    const collects = (field, key) => enabledFields.has(field) && Object.hasOwn(submission, key);
+    const db = requireFirestore?.();
+    const memberRef = memberId ? db?.collection(COLLECTIONS.teamRosterMembers).doc(memberId) : null;
+    const readMember = async (transaction) => {
+      if (formBelongsToChurch) {
+        const currentForm = transaction
+          ? (await transaction.get(db.collection(COLLECTIONS.teamIntakeForms).doc(submission.formId))).data()
+          : await getDoc(COLLECTIONS.teamIntakeForms, submission.formId);
+        const fields = ["churchId", "purpose", "enabledFields", "teamIds", "startDate", "endDate", "availabilityOccurrences"];
+        if (!currentForm || fields.some((field) => !isDeepStrictEqual(currentForm[field], form[field]))) {
+          throw httpError(409, "This form changed somewhere else. Reload and try again.");
+        }
+      }
+      if (!transaction) return assertTeamEntityInChurch("member", memberId, churchId, { label: "Member", active: false });
+      const snapshot = await transaction.get(memberRef);
+      if (!snapshot.exists || snapshot.data().churchId !== churchId) throw httpError(404, "Member not found.");
+      return { ...snapshot.data(), memberId: snapshot.id };
+    };
+    const writeMember = async (transaction, member, patch) => {
+      if (transaction) {
+        transaction.update(memberRef, {
+          ...patch,
+          ...volunteerContactIndexFields({ ...member, ...patch }, process.env.AUTH_VOLUNTEER_PORTAL_SECRET),
+        });
+      } else {
+        await setDoc(COLLECTIONS.teamRosterMembers, member.memberId, patch, { merge: true });
+      }
+      return { ...member, ...patch };
+    };
     if (formBelongsToChurch && form.purpose === "team_availability") {
       if (createMember) {
         throw httpError(400, "Availability responses can only update an existing Team member.");
       }
-      const updateMember = async () => {
-        const member = await assertTeamEntityInChurch("member", memberId, churchId, {
-          label: "Member",
-          active: false,
-        });
-        const teams = await listTeamCollectionForChurch(
-          COLLECTIONS.teams,
-          "teamId",
-          churchId,
-        );
+      const updateMember = async (transaction) => {
+        const member = await readMember(transaction);
+        const teamIds = teamAvailabilityFormTeamIds(form);
+        const teams = transaction
+          ? (await Promise.all(teamIds.map((teamId) =>
+              transaction.get(db.collection(COLLECTIONS.teams).doc(teamId)),
+            )))
+              .filter((snapshot) => snapshot.exists)
+              .map((snapshot) => ({ ...snapshot.data(), teamId: snapshot.id }))
+          : await listTeamCollectionForChurch(
+              COLLECTIONS.teams,
+              "teamId",
+              churchId,
+            );
         if (
           member.archivedAt ||
           !isMemberWithinTeamAvailabilityScope({ form, member, teams })
         ) {
           throw httpError(409, "This member is outside the form's current Team scope.");
         }
-        const serviceAvailability = {
-          ...(member.serviceAvailability || {}),
-          ...normalizeServiceAvailability(submission.occurrenceAvailability),
-        };
+        let availabilityMutation = {};
+        if (collects("availability", "occurrenceAvailability")) {
+          if (expectedAvailabilityRevision) {
+            assertServiceAvailabilityRevisionCurrent(member, expectedAvailabilityRevision);
+          }
+          availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
+            member,
+            submittedAvailability: normalizeServiceAvailability(submission.occurrenceAvailability),
+            form,
+          });
+        }
         const memberDetailPatch = personalizedSubmission
           ? buildTeamIntakeMissingMemberDetailPatch({
               member,
@@ -9337,22 +10411,21 @@ export const createTeamsAuthHandlers = ({
               form,
             })
           : {};
-        await setDoc(
-          COLLECTIONS.teamRosterMembers,
-          member.memberId,
+        await writeMember(transaction, member,
           {
-            serviceAvailability,
+            ...availabilityMutation,
             ...memberDetailPatch,
             updatedAt: now,
             updatedByUid: adminUserId,
           },
-          { merge: true },
         );
         return member.memberId;
       };
-      const memberIdForResponse = requireFirestore?.()?.runTransaction
-        ? await updateMember()
-        : await enqueueInMemoryRosterMemberMutation(memberId, updateMember);
+      const memberIdForResponse = db?.runTransaction
+        ? await db.runTransaction(updateMember)
+        : memberMutationAlreadyQueued
+          ? await updateMember(null)
+          : await enqueueInMemoryRosterMemberMutation(memberId, updateMember);
       return {
         member: await getTeamEntity("member", memberIdForResponse),
         updatedTeams: [],
@@ -9368,20 +10441,18 @@ export const createTeamsAuthHandlers = ({
     const formCollectsBlockouts =
       formBelongsToChurch &&
       Boolean(form.startDate && form.endDate) &&
-      normalizeTeamIntakeFields(undefined, form.enabledFields).includes(
-        "blockoutDates",
-      );
+      collects("blockoutDates", "blockoutRanges");
     const blockoutDates = mergeBlockoutDateRanges(
-      (submission.blockoutRanges || []).map((range) => ({
+      (collects("blockoutDates", "blockoutRanges") ? submission.blockoutRanges || [] : []).map((range) => ({
         startDate: range.startDate,
         endDate: range.endDate,
         notes: "From intake form",
       })),
     );
-    const desiredPositionIds = submission.positionIds || [];
-    const submissionAvailability = normalizeServiceAvailability(
-      submission.occurrenceAvailability,
-    );
+    const desiredPositionIds = collects("positions", "positionIds") ? submission.positionIds : [];
+    const submissionAvailability = collects("availability", "occurrenceAvailability")
+      ? normalizeServiceAvailability(submission.occurrenceAvailability)
+      : undefined;
     const formTeamIds = formBelongsToChurch
       ? normalizeIdArray(form.teamIds)
       : [];
@@ -9401,9 +10472,9 @@ export const createTeamsAuthHandlers = ({
           email: normalizeMemberEmail(submission.email),
           birthDate: normalizeBirthDate(submission.birthDate),
           isMinor: isMinorFromBirthDate(submission.birthDate) ?? false,
-          servingFrequency: submission.servingFrequency || "as_needed",
+          servingFrequency: (collects("schedulingFrequency", "servingFrequency") && submission.servingFrequency) || "as_needed",
           recurringAvailability:
-            submission.recurringAvailability ||
+            (collects("recurringAvailability", "recurringAvailability") && submission.recurringAvailability) ||
             normalizeTeamMemberRecurringAvailability(null),
           positionIds: [],
           desiredPositionIds,
@@ -9434,11 +10505,8 @@ export const createTeamsAuthHandlers = ({
       const submittedEmail = normalizeMemberEmail(submission.email);
       const submittedTitle = normalizeShortText(submission.title, { max: 40 });
       const submittedBirthDate = normalizeBirthDate(submission.birthDate);
-      const updateMember = async () => {
-        const currentMember = await assertTeamEntityInChurch("member", memberId, churchId, {
-          label: "Member",
-          active: false,
-        });
+      const updateMember = async (transaction) => {
+        const currentMember = await readMember(transaction);
         const nextBlockoutDates = formCollectsBlockouts
           ? replaceBlockoutDateRangesInPeriod({
               existingRanges: currentMember.blockoutDates,
@@ -9446,17 +10514,18 @@ export const createTeamsAuthHandlers = ({
               startDate: form.startDate,
               endDate: form.endDate,
             })
-          : formBelongsToChurch
-            ? currentMember.blockoutDates || []
-            : mergeBlockoutDateRanges([
-                ...(currentMember.blockoutDates || []),
-                ...blockoutDates,
-              ]);
-        const nextServiceAvailability = replaceServiceAvailabilityForForm({
-          existingAvailability: currentMember.serviceAvailability,
-          replacementAvailability: submissionAvailability,
-          form,
-        });
+          : currentMember.blockoutDates || [];
+        let availabilityMutation = {};
+        if (submissionAvailability !== undefined) {
+          if (expectedAvailabilityRevision) {
+            assertServiceAvailabilityRevisionCurrent(currentMember, expectedAvailabilityRevision);
+          }
+          availabilityMutation = replaceServiceAvailabilityForFormWithRevisions({
+            member: currentMember,
+            replacementAvailability: submissionAvailability,
+            form,
+          });
+        }
         const memberDetailPatch = personalizedSubmission
           ? buildTeamIntakeMissingMemberDetailPatch({
               member: currentMember,
@@ -9481,30 +10550,28 @@ export const createTeamsAuthHandlers = ({
                   }
                 : {}),
             };
-        await setDoc(
-          COLLECTIONS.teamRosterMembers,
-          currentMember.memberId,
+        return writeMember(transaction, currentMember,
           {
-            desiredPositionIds: nextDesiredPositionIds,
-            serviceAvailability: nextServiceAvailability,
-            blockoutDates: nextBlockoutDates,
+            ...(collects("positions", "positionIds") ? { desiredPositionIds: nextDesiredPositionIds } : {}),
+            ...availabilityMutation,
+            ...(formCollectsBlockouts ? { blockoutDates: nextBlockoutDates } : {}),
             ...memberDetailPatch,
-            ...(submission.servingFrequency
+            ...(collects("schedulingFrequency", "servingFrequency") && submission.servingFrequency
               ? { servingFrequency: submission.servingFrequency }
               : {}),
-            ...(submission.recurringAvailability
+            ...(collects("recurringAvailability", "recurringAvailability") && submission.recurringAvailability
               ? { recurringAvailability: submission.recurringAvailability }
               : {}),
             updatedAt: now,
             updatedByUid: adminUserId,
           },
-          { merge: true },
         );
-        return getTeamEntity("member", currentMember.memberId);
       };
-      member = requireFirestore?.()?.runTransaction
-        ? await updateMember()
-        : await enqueueInMemoryRosterMemberMutation(memberId, updateMember);
+      member = db?.runTransaction
+        ? await db.runTransaction(updateMember)
+        : memberMutationAlreadyQueued
+          ? await updateMember(null)
+          : await enqueueInMemoryRosterMemberMutation(memberId, updateMember);
       trackTeams(
         await addMemberToTeamsForPositions({
           churchId,
@@ -9537,6 +10604,18 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
+
+  const projectCommittedAvailabilityRequestSummary = ({ recipient, form, submissionId, submittedAt }) => ({
+    recipientId: recipient.recipientId,
+    formId: form.formId,
+    name: String(form.name || ""),
+    responseDeadline: String(form.responseDeadline || ""),
+    respondedAt: submittedAt,
+    submissionId,
+    // The form, deadline, recipient scope, and member scope were verified in
+    // the same transaction that committed this accepted response.
+    editable: true,
+  });
   const getValidatedAvailabilitySubmissionAnswers = (submission, form) => {
     const allowedOccurrenceIds = new Set(
       (form.availabilityOccurrences || [])
@@ -9683,10 +10762,12 @@ export const createTeamsAuthHandlers = ({
         );
       }
       const answers = getValidatedAvailabilitySubmissionAnswers(currentSubmission, form);
-      const serviceAvailability = {
-        ...(member.serviceAvailability || {}),
-        ...answers,
-      };
+      const availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
+        member,
+        submittedAvailability: answers,
+        form,
+      });
+      const { serviceAvailability } = availabilityMutation;
       const application = {
         status: "applied",
         reviewedAt: now,
@@ -9700,7 +10781,7 @@ export const createTeamsAuthHandlers = ({
       };
       const updatedSubmission = { ...currentSubmission, ...application };
       transaction.set(memberRef, {
-        serviceAvailability,
+        ...availabilityMutation,
         updatedAt: now,
         updatedByUid: adminUserId,
       }, { merge: true });
@@ -9807,7 +10888,12 @@ export const createTeamsAuthHandlers = ({
             );
           }
           const answers = getValidatedAvailabilitySubmissionAnswers(currentSubmission, currentForm);
-          const serviceAvailability = { ...(member.serviceAvailability || {}), ...answers };
+          const availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
+            member,
+            submittedAvailability: answers,
+            form: currentForm,
+          });
+          const { serviceAvailability } = availabilityMutation;
           const application = {
             status: "applied",
             availabilityResponseSource: "general",
@@ -9821,7 +10907,7 @@ export const createTeamsAuthHandlers = ({
             updatedByUid: adminUserId,
           };
           await setDoc(COLLECTIONS.teamRosterMembers, normalizedMemberId, {
-            serviceAvailability,
+            ...availabilityMutation,
             updatedAt: now,
             updatedByUid: adminUserId,
           }, { merge: true });
@@ -9838,11 +10924,14 @@ export const createTeamsAuthHandlers = ({
     return db?.runTransaction ? applyInFirestore() : applyInMemory();
   };
 
+
   const submitTeamIntakeRecipientWithFirestoreTransaction = async ({
     token,
     body,
     identity,
     recipientId,
+    expectedRecipient,
+    includeAvailabilitySummary = false,
   }) => {
     const db = requireFirestore?.();
     if (!db) return null;
@@ -9867,6 +10956,13 @@ export const createTeamsAuthHandlers = ({
         recipientId: recipientDocument.id,
         ...recipientDocument.data(),
       };
+      if (!expectedRecipient ||
+          recipient.recipientId !== expectedRecipient.recipientId ||
+          recipient.churchId !== expectedRecipient.churchId ||
+          recipient.memberId !== expectedRecipient.memberId ||
+          recipient.formId !== expectedRecipient.formId) {
+        throw httpError(409, "This request changed while you were saving. Reopen the request and try again.");
+      }
       if (recipient.revokedAt) throw httpError(404, "Request not found.");
 
       const formRef = db
@@ -9898,7 +10994,18 @@ export const createTeamsAuthHandlers = ({
       }
 
 
-      if (identity) assertTeamIntakeFormResponseDeadline(form);
+      if (identity) {
+        let serviceTimeZone = "UTC";
+        if (form.purpose === "team_availability") {
+          const churchSnapshot = await transaction.get(
+            db.collection(COLLECTIONS.churches).doc(form.churchId),
+          );
+          serviceTimeZone = churchSnapshot.exists
+            ? churchSnapshot.data()?.serviceTimeZone
+            : "UTC";
+        }
+        assertTeamIntakeFormResponseDeadline(form, serviceTimeZone);
+      }
       // Revalidate submitted fields against the member and form read in this
       // transaction so a value filled after preview cannot be overwritten.
       const currentPayload = await validateTeamIntakeSubmissionPayload(
@@ -9910,6 +11017,10 @@ export const createTeamsAuthHandlers = ({
       const submissionId =
         recipient.submissionId ||
         `teamIntakeSubmission_${hashValue(recipient.recipientId).slice(0, 32)}`;
+      const submissionRef = db.collection(COLLECTIONS.teamIntakeSubmissions).doc(submissionId);
+      const previousSubmissionSnapshot = await transaction.get(submissionRef);
+      const previousSubmission = previousSubmissionSnapshot.exists ? previousSubmissionSnapshot.data() : null;
+      const responseDigest = hashValue(stablePortableJson(body || {}));
 
       if (availabilityOnly) {
         const [formSubmissionsSnapshot, formRecipientsSnapshot] = await Promise.all([
@@ -9946,8 +11057,10 @@ export const createTeamsAuthHandlers = ({
       }
 
       const desiredPositionIds = normalizeIdArray(currentPayload.positionIds);
+      const currentPositionIds = normalizeIdArray(member.positionIds || []);
+      const scopePositionIds = normalizeIdArray([...desiredPositionIds, ...currentPositionIds]);
       const positionSnapshots = [];
-      for (const positionId of desiredPositionIds) {
+      for (const positionId of scopePositionIds) {
         positionSnapshots.push(
           await transaction.get(
             db.collection(COLLECTIONS.teamPositions).doc(positionId),
@@ -9956,7 +11069,8 @@ export const createTeamsAuthHandlers = ({
       }
       const formTeamIds = new Set(normalizeIdArray(form.teamIds));
       const positionTeamIds = new Set();
-      for (const positionSnapshot of positionSnapshots) {
+      for (const positionSnapshot of positionSnapshots.filter((snapshot) =>
+        desiredPositionIds.includes(snapshot.id))) {
         if (!positionSnapshot.exists) {
           throw httpError(
             400,
@@ -9989,12 +11103,56 @@ export const createTeamsAuthHandlers = ({
         teams: teamSnapshots
           .filter((snapshot) => snapshot.exists)
           .map((snapshot) => ({ ...snapshot.data(), teamId: snapshot.id })),
+        positions: positionSnapshots
+          .filter((snapshot) => snapshot.exists)
+          .map((snapshot) => ({ ...snapshot.data(), positionId: snapshot.id })),
       })) {
         throw httpError(404, "This request is no longer available.");
       }
 
+      // A lost acknowledgment must not replay a completed write over a later
+      // member edit. Authorization and current form scope still run above.
+      if (previousSubmission?.status === "applied" && previousSubmission.responseDigest === responseDigest &&
+          previousSubmission.appliedMemberId === member.memberId) {
+        return {
+          success: true,
+          submissionId,
+          formId: form.formId,
+          submittedAt: previousSubmission.submittedAt,
+          ...(includeAvailabilitySummary && availabilityOnly ? {
+            requestSummary: projectCommittedAvailabilityRequestSummary({
+              recipient, form, submissionId, submittedAt: previousSubmission.submittedAt,
+            }),
+          } : {}),
+        };
+      }
+
+      const availabilityMutation = Object.hasOwn(currentPayload, "occurrenceAvailability")
+        ? (() => {
+            const expectedRevisions = normalizeTeamIntakeAvailabilityRevision({
+              value: body?.availabilityRevision,
+              form,
+              submittedAvailability: currentPayload.occurrenceAvailability,
+              mergePartial: availabilityOnly,
+            });
+            assertServiceAvailabilityRevisionCurrent(member, expectedRevisions);
+            return availabilityOnly
+              ? mergeServiceAvailabilityForFormWithRevisions({
+                  member,
+                  submittedAvailability: currentPayload.occurrenceAvailability,
+                  form,
+                })
+              : replaceServiceAvailabilityForFormWithRevisions({
+                  member,
+                  replacementAvailability: currentPayload.occurrenceAvailability,
+                  form,
+                });
+          })()
+        : null;
+
       const formCollectsBlockouts =
         Boolean(form.startDate && form.endDate) &&
+        Object.hasOwn(currentPayload, "blockoutRanges") &&
         normalizeTeamIntakeFields(undefined, form.enabledFields).includes(
           "blockoutDates",
         );
@@ -10013,16 +11171,6 @@ export const createTeamsAuthHandlers = ({
             endDate: form.endDate,
           })
         : member.blockoutDates || [];
-      const submittedAvailability = normalizeServiceAvailability(
-        currentPayload.occurrenceAvailability,
-      );
-      const nextServiceAvailability = availabilityOnly
-        ? { ...(member.serviceAvailability || {}), ...submittedAvailability }
-        : replaceServiceAvailabilityForForm({
-            existingAvailability: member.serviceAvailability,
-            replacementAvailability: submittedAvailability,
-            form,
-          });
       const memberDetailPatch = buildTeamIntakeMissingMemberDetailPatch({
         member,
         submittedMemberDetails: currentPayload.submittedMemberDetails,
@@ -10030,9 +11178,9 @@ export const createTeamsAuthHandlers = ({
       });
       const adminUserId = `recipient:${recipient.recipientId}`;
       const memberUpdate = {
-        desiredPositionIds,
-        serviceAvailability: nextServiceAvailability,
-        blockoutDates: nextBlockoutDates,
+        ...(Object.hasOwn(currentPayload, "positionIds") ? { desiredPositionIds } : {}),
+        ...(availabilityMutation ? availabilityMutation : {}),
+        ...(formCollectsBlockouts ? { blockoutDates: nextBlockoutDates } : {}),
         ...memberDetailPatch,
         ...(currentPayload.servingFrequency
           ? { servingFrequency: currentPayload.servingFrequency }
@@ -10056,7 +11204,9 @@ export const createTeamsAuthHandlers = ({
         ...submissionPayload
       } = currentPayload;
       const submission = {
+        ...previousSubmission,
         ...submissionPayload,
+        responseDigest,
         submissionId,
         formId: form.formId,
         churchId: form.churchId,
@@ -10070,7 +11220,7 @@ export const createTeamsAuthHandlers = ({
       };
       const memberPatch = availabilityOnly
         ? {
-            serviceAvailability: nextServiceAvailability,
+            ...(availabilityMutation ? availabilityMutation : {}),
             ...memberDetailPatch,
             updatedAt: submittedAt,
             updatedByUid: adminUserId,
@@ -10085,15 +11235,13 @@ export const createTeamsAuthHandlers = ({
         transaction,
         formRef,
         formSnapshot,
-        submissionRef: db
-          .collection(COLLECTIONS.teamIntakeSubmissions)
-          .doc(submissionId),
+        submissionRef,
         submission,
       });
-      transaction.set(memberRef, {
+      transaction.update(memberRef, {
         ...memberPatch,
         ...volunteerContactIndexFields({ ...member, ...memberPatch }, process.env.AUTH_VOLUNTEER_PORTAL_SECRET),
-      }, { merge: true });
+      });
       for (const teamSnapshot of availabilityOnly ? [] : teamSnapshots) {
         if (!teamSnapshot.exists) continue;
         const team = teamSnapshot.data();
@@ -10129,6 +11277,11 @@ export const createTeamsAuthHandlers = ({
         submissionId,
         formId: form.formId,
         submittedAt,
+        ...(includeAvailabilitySummary && availabilityOnly ? {
+          requestSummary: projectCommittedAvailabilityRequestSummary({
+            recipient, form, submissionId, submittedAt,
+          }),
+        } : {}),
       };
     });
   };
@@ -10151,7 +11304,13 @@ export const createTeamsAuthHandlers = ({
     return run;
   };
 
-  const submitTeamIntakeRecipient = async (req, token, identity, recipientId) => {
+  const submitTeamIntakeRecipient = async (
+    req,
+    token,
+    identity,
+    recipientId,
+    { includeAvailabilitySummary = false } = {},
+  ) => {
     const readContext = () => identity
       ? getVolunteerAvailabilityContext(identity, recipientId)
       : getTeamIntakeRecipientContextByToken(token);
@@ -10160,6 +11319,12 @@ export const createTeamsAuthHandlers = ({
       async () => {
         let { recipient, form, member } =
           await readContext();
+        const expectedRecipient = {
+          recipientId: recipient.recipientId,
+          churchId: recipient.churchId,
+          memberId: recipient.memberId,
+          formId: recipient.formId,
+        };
         let payload = await validateTeamIntakeSubmissionPayload(
           req.body,
           form,
@@ -10171,18 +11336,71 @@ export const createTeamsAuthHandlers = ({
             body: req.body,
             identity,
             recipientId,
+            expectedRecipient,
+            includeAvailabilitySummary,
           });
         if (transactionalResult) return transactionalResult;
-        const persistFallback = async () => {
-          if (form.purpose === "team_availability") {
-            // The in-memory store has no transaction. Re-read authorization and
-            // form state while holding the same form lock used by manual applies.
+
+        const commitFallback = async (memberMutationAlreadyQueued = false) => {
+          if (form.purpose === "team_availability" || Object.hasOwn(payload, "occurrenceAvailability")) {
+            // The in-memory store has no transaction. Serialize the current
+            // member check, revision compare, and field-scoped write locally.
             ({ recipient, form, member } = await readContext());
+            if (recipient.recipientId !== expectedRecipient.recipientId ||
+                recipient.churchId !== expectedRecipient.churchId ||
+                recipient.memberId !== expectedRecipient.memberId ||
+                recipient.formId !== expectedRecipient.formId) {
+              throw httpError(409, "This request changed while you were saving. Reopen the request and try again.");
+            }
             payload = await validateTeamIntakeSubmissionPayload(
               req.body,
               form,
               { member },
             );
+          }
+          const expectedAvailabilityRevision = Object.hasOwn(payload, "occurrenceAvailability")
+            ? normalizeTeamIntakeAvailabilityRevision({
+                value: req.body?.availabilityRevision,
+                form,
+                submittedAvailability: payload.occurrenceAvailability,
+                mergePartial: form.purpose === "team_availability",
+              })
+            : undefined;
+          const submittedAt = nowIso();
+        const {
+          submittedMemberDetails = {},
+          ...submissionPayload
+        } = payload;
+        const submissionId =
+          recipient.submissionId ||
+          `teamIntakeSubmission_${hashValue(recipient.recipientId).slice(0, 32)}`;
+        const previousSubmission = await getDoc(COLLECTIONS.teamIntakeSubmissions, submissionId);
+        const responseDigest = hashValue(stablePortableJson(req.body || {}));
+        if (previousSubmission?.status === "applied" && previousSubmission.responseDigest === responseDigest &&
+            previousSubmission.appliedMemberId === member.memberId) {
+          // Resume after the member/application checkpoint if the final
+          // recipient write was interrupted; never replay the member changes.
+          if (recipient.submissionId !== submissionId || !recipient.respondedAt) {
+            await setDoc(COLLECTIONS.teamIntakeRecipients, recipient.recipientId, {
+              submissionId,
+              respondedAt: previousSubmission.submittedAt,
+              updatedAt: nowIso(),
+              updatedByUid: `recipient:${recipient.recipientId}`,
+            }, { merge: true });
+          }
+          return {
+            success: true,
+            submissionId,
+            formId: form.formId,
+            submittedAt: previousSubmission.submittedAt,
+            ...(includeAvailabilitySummary && form.purpose === "team_availability" ? {
+              requestSummary: projectCommittedAvailabilityRequestSummary({
+                recipient, form, submissionId, submittedAt: previousSubmission.submittedAt,
+              }),
+            } : {}),
+          };
+        }
+          if (form.purpose === "team_availability") {
             const [formSubmissions, formRecipients] = await Promise.all([
               queryDocs(
                 COLLECTIONS.teamIntakeSubmissions,
@@ -10199,6 +11417,7 @@ export const createTeamsAuthHandlers = ({
               formRecipients.map((item) => item.submissionId).filter(Boolean),
             );
             if (formSubmissions.some((other) =>
+              other.submissionId !== submissionId &&
               other.status === "applied" &&
               other.appliedMemberId === member.memberId &&
               !other.appliedMemberCreated &&
@@ -10210,81 +11429,98 @@ export const createTeamsAuthHandlers = ({
               );
             }
           }
-          const submittedAt = nowIso();
-          const {
-            submittedMemberDetails = {},
-            ...submissionPayload
-          } = payload;
-          const submissionId =
-            recipient.submissionId ||
-            `teamIntakeSubmission_${hashValue(recipient.recipientId).slice(0, 32)}`;
-          const submission = {
-            ...submissionPayload,
-            submissionId,
-            formId: form.formId,
-            churchId: form.churchId,
-            status: "new",
-            submittedAt,
-          };
+          if (expectedAvailabilityRevision) {
+          assertServiceAvailabilityRevisionCurrent(member, expectedAvailabilityRevision);
+        }
+        const submission = {
+          ...previousSubmission,
+          ...submissionPayload,
+          responseDigest,
+          submissionId,
+          formId: form.formId,
+          churchId: form.churchId,
+          status: "new",
+          submittedAt,
+        };
 
-          // Reusing a deterministic recipient row makes retries safe.
-          if (persistTeamIntakeSubmission) {
-            await persistTeamIntakeSubmission(submission);
-          } else {
-            await setDoc(
-              COLLECTIONS.teamIntakeSubmissions,
-              submissionId,
-              submission,
-              { merge: false },
-            );
-          }
-          const application = await applyTeamIntakeSubmissionToMember({
-            submission,
-            form,
-            churchId: form.churchId,
-            memberId: member.memberId,
-            personalizedSubmission: true,
-            submittedMemberDetails,
-            adminUserId: `recipient:${recipient.recipientId}`,
-            now: submittedAt,
-          });
-          const applicationUpdate = {
-            ...application.application,
-            ...(form.purpose === "team_availability"
-              ? { availabilityResponseSource: "personalized" }
-              : {}),
-            reviewedAt: submittedAt,
-            reviewedByUid: `recipient:${recipient.recipientId}`,
-            updatedAt: submittedAt,
-            updatedByUid: `recipient:${recipient.recipientId}`,
-          };
+        // A recipient has one current response. Reusing its deterministic audit
+        // record makes retries safe: a lost response or a second submission never
+        // creates a second applied side effect or a second queue row.
+        if (persistTeamIntakeSubmission) {
+          await persistTeamIntakeSubmission(submission);
+        } else {
           await setDoc(
             COLLECTIONS.teamIntakeSubmissions,
             submissionId,
-            applicationUpdate,
-            { merge: true },
+            submission,
+            { merge: false },
           );
-          await setDoc(
-            COLLECTIONS.teamIntakeRecipients,
-            recipient.recipientId,
-            {
-              respondedAt: submittedAt,
-              submissionId,
-              updatedAt: submittedAt,
-              updatedByUid: `recipient:${recipient.recipientId}`,
-            },
-            { merge: true },
-          );
-          return {
-            success: true,
-            submissionId,
-            formId: form.formId,
-            submittedAt,
-          };
+        }
+        const application = await applyTeamIntakeSubmissionToMember({
+          submission: { ...submissionPayload, submissionId, formId: form.formId },
+          form,
+          churchId: form.churchId,
+          memberId: member.memberId,
+          personalizedSubmission: true,
+          submittedMemberDetails,
+          expectedAvailabilityRevision,
+          memberMutationAlreadyQueued,
+          adminUserId: `recipient:${recipient.recipientId}`,
+          now: submittedAt,
+        });
+        const applicationUpdate = {
+          ...application.application,
+          ...(form.purpose === "team_availability"
+            ? { availabilityResponseSource: "personalized" }
+            : {}),
+          reviewedAt: submittedAt,
+          reviewedByUid: `recipient:${recipient.recipientId}`,
+          updatedAt: submittedAt,
+          updatedByUid: `recipient:${recipient.recipientId}`,
         };
-        return form.purpose === "team_availability"
-          ? withTeamAvailabilityFormLock(form.formId, persistFallback)
-          : persistFallback();
+        await setDoc(
+          COLLECTIONS.teamIntakeSubmissions,
+          submissionId,
+          applicationUpdate,
+          { merge: true },
+        );
+        await setDoc(
+          COLLECTIONS.teamIntakeRecipients,
+          recipient.recipientId,
+          {
+            respondedAt: submittedAt,
+            submissionId,
+            updatedAt: submittedAt,
+            updatedByUid: `recipient:${recipient.recipientId}`,
+          },
+          { merge: true },
+        );
+        return {
+          success: true,
+          submissionId,
+          formId: form.formId,
+          submittedAt,
+          ...(includeAvailabilitySummary && form.purpose === "team_availability" ? {
+            requestSummary: projectCommittedAvailabilityRequestSummary({
+              recipient, form, submissionId, submittedAt,
+            }),
+          } : {}),
+        };
+        };
+        const serializesAvailability = Boolean(
+          form.purpose === "team_availability" ||
+          Object.hasOwn(payload, "occurrenceAvailability"),
+        );
+        if (!serializesAvailability) return commitFallback();
+        if (form.purpose === "team_availability") {
+          return withTeamAvailabilityFormLock(form.formId, () =>
+            enqueueInMemoryRosterMemberMutation(member.memberId, () => commitFallback(true)),
+          );
+        }
+        return enqueueInMemoryRosterMemberMutation(
+          member.memberId,
+          () => commitFallback(true),
+        );
       },
     );
     // Both the Firestore transaction and the fallback have committed all
@@ -10305,22 +11541,22 @@ export const createTeamsAuthHandlers = ({
   const submitVolunteerAvailability = async (identity, body) => {
     const recipientId = normalizeShortText(body?.recipientId, { max: 160 });
     if (!recipientId) throw httpError(404, "This availability request is no longer available.");
-    const { form } = await getVolunteerAvailabilityContext(identity, recipientId);
-    const occurrenceIds = new Set(
-      (form.availabilityOccurrences || []).map((item) => item.occurrenceId),
-    );
-    const rawAvailability = body?.occurrenceAvailability;
-    const occurrenceAvailability = rawAvailability &&
-      typeof rawAvailability === "object" &&
-      !Array.isArray(rawAvailability)
-      ? Object.fromEntries(
-          Object.entries(rawAvailability).filter(([id]) => occurrenceIds.has(id)),
-        )
-      : rawAvailability;
     const result = await submitTeamIntakeRecipient({ body: {
-      occurrenceAvailability,
-    } }, "", identity, recipientId);
-    return { success: result.success, submissionId: result.submissionId };
+
+      ...(Object.hasOwn(body || {}, "occurrenceAvailability")
+        ? { occurrenceAvailability: body.occurrenceAvailability }
+        : {}),
+      ...(Object.hasOwn(body || {}, "availabilityRevision")
+        ? { availabilityRevision: body.availabilityRevision }
+        : {}),
+    } }, "", identity, recipientId, { includeAvailabilitySummary: true });
+    return {
+      success: result.success,
+      recipientId,
+      submissionId: result.submissionId,
+      submittedAt: result.submittedAt,
+      ...(result.requestSummary ? { requestSummary: result.requestSummary } : {}),
+    };
   };
 
   const getScheduleAssignmentCellMemberIds = (cell) => {
@@ -11236,6 +12472,7 @@ export const createTeamsAuthHandlers = ({
     transaction,
     db,
     occurrenceIds,
+    boundedForPreparation = false,
   }) => {
     const { startDate, endDate } = occurrenceIds?.length
       ? getScheduleConflictDateRangeForOccurrences(schedule, occurrenceIds)
@@ -11265,13 +12502,18 @@ export const createTeamsAuthHandlers = ({
     // incomplete occurrence details, in which case conflict matching falls
     // back to overlapping schedule ranges. Firestore uses this composite index
     // to read only schedules whose ranges can overlap this schedule window.
-    let query = firestore.collection(COLLECTIONS.teamSchedules)
-      .where("churchId", "==", churchId)
-      .where("startDate", "<=", endDate)
-      .where("endDate", ">=", startDate);
+    const query = boundedForPreparation
+      ? draftPreparationOverlapQuery({ db: firestore, collection: COLLECTIONS.teamSchedules, churchId, startDate, endDate })
+      : firestore.collection(COLLECTIONS.teamSchedules)
+        .where("churchId", "==", churchId)
+        .where("startDate", "<=", endDate)
+        .where("endDate", ">=", startDate);
     const snapshot = transaction
       ? await transaction.get(query)
       : await query.get();
+    if (boundedForPreparation && snapshot.size > MAX_PREPARATION_SCHEDULES) {
+      throw httpError(409, "Cross-team schedule conflicts exceeded the safe preparation limit.");
+    }
     return snapshot.docs.map((doc) => ({ scheduleId: doc.id, ...doc.data() }));
   };
 
@@ -11306,8 +12548,33 @@ export const createTeamsAuthHandlers = ({
     allowBlockout,
     allowRecurringAvailability,
     allowCrossTeamConflict,
+    expectedDeclinedAssignment,
     adminUserId,
   }) => {
+    const assertExpectedDeclinedAssignment = (schedule) => {
+      if (!expectedDeclinedAssignment) return;
+      const occurrence = (schedule.occurrences || []).find(
+        (item) => item?.occurrenceId === expectedDeclinedAssignment.occurrenceId,
+      );
+      const startsAt = Date.parse(occurrence?.startsAt || "");
+      const holderId = readAssignmentCellHolderId(
+        schedule.assignments?.[expectedDeclinedAssignment.occurrenceId]?.[expectedDeclinedAssignment.cellKey],
+      );
+      if (
+        schedule.published === false ||
+        schedule.archivedAt ||
+        !occurrence ||
+        !Number.isFinite(startsAt) ||
+        startsAt <= Date.now() ||
+        holderId !== expectedDeclinedAssignment.originalMemberId ||
+        readAssignmentResponse(
+          schedule.responses?.[expectedDeclinedAssignment.occurrenceId]?.[expectedDeclinedAssignment.cellKey],
+          holderId,
+        ).response !== "declined"
+      ) {
+        throw httpError(409, "This declined assignment changed. Refresh the schedule before choosing a replacement.");
+      }
+    };
     const db = requireFirestore();
     if (!db) {
       return enqueueInMemoryScheduleSave(scheduleId, async () => {
@@ -11317,6 +12584,7 @@ export const createTeamsAuthHandlers = ({
           churchId,
           { label: "Schedule" },
         );
+        assertExpectedDeclinedAssignment(current);
         const { assignments, guests } = await validateScheduleAssignment({
           churchId,
           scheduleId,
@@ -11334,15 +12602,20 @@ export const createTeamsAuthHandlers = ({
           allowCrossTeamConflict,
           currentSchedule: current,
         });
+        const updatedAt = nowIso();
         const nextSchedule = {
           ...current,
           assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: current.assignments || {}, assignments,
+            previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           guests,
           responses: prunedResponsesForAssignments(
             current.responses,
             assignments,
           ),
-          updatedAt: nowIso(),
+          updatedAt,
           updatedByUid: adminUserId,
         };
         await setDoc(COLLECTIONS.teamSchedules, scheduleId, nextSchedule, {
@@ -11365,6 +12638,7 @@ export const createTeamsAuthHandlers = ({
       if (schedule.churchId !== churchId) {
         throw httpError(404, "Schedule not found.");
       }
+      assertExpectedDeclinedAssignment(schedule);
 
       const teamSnap = await transaction.get(
         db.collection(COLLECTIONS.teams).doc(schedule.teamId),
@@ -11455,8 +12729,13 @@ export const createTeamsAuthHandlers = ({
           targetOccurrenceId: serviceId,
         });
       }
+      const updatedAt = nowIso();
       const update = {
         assignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
         guests: resolvedGuest.guests,
         // Re-derived against the new map so an answer cannot outlive the slot
         // it was about. Without this, clearing someone and putting them back
@@ -11465,7 +12744,7 @@ export const createTeamsAuthHandlers = ({
           schedule.responses,
           assignments,
         ),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
       };
       // Use update (not set with merge) so the assignments map is replaced
@@ -11530,13 +12809,18 @@ export const createTeamsAuthHandlers = ({
         });
       }
 
+      const updatedAt = nowIso();
       return {
         guests,
         ...(remove ? {
           assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           responses: prunedResponsesForAssignments(schedule.responses, assignments),
         } : {}),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
       };
     };
@@ -11580,9 +12864,11 @@ export const createTeamsAuthHandlers = ({
     adminUserId,
     operationId,
     operationFingerprint,
+    automationFence = null,
   }) => {
     const MAX_SCHEDULE_ASSIGNMENT_BATCH_RECEIPTS = 100;
     const db = requireFirestore();
+    if (automationFence && !db) throw httpError(503, "Durable automatic schedule preparation is unavailable.");
     const receiptFor = (schedule, ledger) => {
       if (!operationId) return null;
       const receipt = (Array.isArray(ledger?.operations) ? ledger.operations : [])
@@ -11633,7 +12919,28 @@ export const createTeamsAuthHandlers = ({
         ].slice(-MAX_SCHEDULE_ASSIGNMENT_BATCH_RECEIPTS),
       };
     };
-    const applyBatch = async (schedule, team, candidateSchedules) => {
+    const applyBatch = async (schedule, team, candidateSchedules, transaction = null) => {
+      if (automationFence) {
+        if (!transaction || schedule.published !== false || schedule.archivedAt) {
+          const error = httpError(409, "This draft is no longer unpublished and active; automatic assignments were not applied.");
+          error.reviewRequired = true;
+          throw error;
+        }
+        await assertAutomatedDraftPreparationFence({ transaction, db, fence: automationFence });
+        if (candidateSchedules.some((candidate) => candidate.scheduleId !== schedule.scheduleId &&
+            candidate.teamId === team.teamId && !candidate.archivedAt && candidate.published !== false)) {
+          const error = httpError(409, "Another schedule was published for this team during preparation.");
+          error.reviewRequired = true;
+          throw error;
+        }
+        if (automationFence.scheduleShapeSignature &&
+            schedulePreparationShapeSignature(schedule) !== automationFence.scheduleShapeSignature) {
+          const error = httpError(409, "The draft's service occurrences or staffing requirements changed during preparation.");
+          error.retryable = true;
+          error.code = "ABORTED";
+          throw error;
+        }
+      }
       const assignments = JSON.parse(JSON.stringify(schedule.assignments || {}));
       const accepted = [];
       const skipped = [];
@@ -11641,6 +12948,8 @@ export const createTeamsAuthHandlers = ({
       const targetOccurrenceIds = [...new Set(changes.map((change) => change.serviceId))];
       const introducedMemberIds = new Set();
       const targetMemberIdsByOccurrence = {};
+      const freshMembers = new Map();
+      const freshPositions = new Map();
 
       for (const change of changes) {
         const occurrence = getScheduleOccurrencesForConflict(schedule).find(
@@ -11653,7 +12962,20 @@ export const createTeamsAuthHandlers = ({
           occurrenceId: change.serviceId,
           positionSlotKey: change.positionSlotKey,
         });
-        const position = await assertTeamEntityInChurch("position", slot.slot.positionId, churchId, { label: "Position" });
+        let position = await assertTeamEntityInChurch("position", slot.slot.positionId, churchId, { label: "Position" });
+        if (automationFence) {
+          if (!freshPositions.has(slot.slot.positionId)) {
+            const positionSnapshot = await transaction.get(db.collection(COLLECTIONS.teamPositions).doc(slot.slot.positionId));
+            freshPositions.set(slot.slot.positionId, readTransactionTeamEntity(positionSnapshot, "positionId", "Position"));
+          }
+          position = freshPositions.get(slot.slot.positionId);
+          if (position.churchId !== churchId || position.teamId !== team.teamId || position.archivedAt) {
+            const error = httpError(409, "Position eligibility changed during automatic preparation.");
+            error.retryable = true;
+            error.code = "ABORTED";
+            throw error;
+          }
+        }
         if (position.teamId !== team.teamId) throw httpError(400, "That position is not part of this team.");
 
         const row = { ...(assignments[change.serviceId] || {}) };
@@ -11687,7 +13009,24 @@ export const createTeamsAuthHandlers = ({
         const serviceDate = String(change.serviceDate || occurrence.serviceDate || occurrence.startsAt || "").slice(0, 10);
         const normalized = normalizeScheduleAssignmentCell(desired);
         for (const memberId of desiredMemberIds) {
-          const member = await assertTeamEntityInChurch("member", memberId, churchId, { label: "Member" });
+          let member;
+          if (automationFence) {
+            if (!freshMembers.has(memberId)) {
+              const memberSnapshot = await transaction.get(db.collection(COLLECTIONS.teamRosterMembers).doc(memberId));
+            freshMembers.set(memberId, readTransactionTeamEntity(memberSnapshot, "memberId", "Member", { active: false }));
+            }
+            member = freshMembers.get(memberId);
+            if (member.churchId !== churchId) throw httpError(404, "Member not found.");
+            const issue = scheduleAssignmentIssue(member, occurrence, team, slot.slot.positionId, automationFence.serviceTimeZone);
+            if (issue || hasUnavailableAvailabilityAnswer(member, occurrence, automationFence.serviceTimeZone)) {
+              const error = httpError(409, issue || "The volunteer marked this service unavailable during automatic preparation.");
+              error.retryable = true;
+              error.code = "ABORTED";
+              throw error;
+            }
+          } else {
+            member = await assertTeamEntityInChurch("member", memberId, churchId, { label: "Member" });
+          }
           if (!(team.memberIds || []).includes(memberId)) throw httpError(400, "That member is not part of this team.");
           if (normalized.primaryMemberId === memberId && !(member.positionIds || []).includes(slot.slot.positionId)) {
             throw httpError(400, "That member cannot serve in this position.");
@@ -11750,10 +13089,15 @@ export const createTeamsAuthHandlers = ({
         const team = await assertTeamEntityInChurch("team", schedule.teamId, churchId, { label: "Team" });
         const candidateSchedules = await listScheduleConflictCandidates({ churchId, schedule, occurrenceIds: [...new Set(changes.map((change) => change.serviceId))] });
         const result = await applyBatch(schedule, team, candidateSchedules);
+        const updatedAt = nowIso();
         const update = {
           assignments: result.assignments,
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments: result.assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
           responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
-          updatedAt: nowIso(),
+          updatedAt,
           updatedByUid: adminUserId,
         };
         const nextSchedule = { ...schedule, ...update };
@@ -11793,15 +13137,21 @@ export const createTeamsAuthHandlers = ({
         churchId,
         schedule,
         occurrenceIds: [...new Set(changes.map((change) => change.serviceId))],
+        boundedForPreparation: Boolean(automationFence),
       });
-      const result = await applyBatch(schedule, team, candidateSchedules);
-      const update = {
+      const result = await applyBatch(schedule, team, candidateSchedules, transaction);
+      const updatedAt = nowIso();
+      const update = result.accepted.length ? {
         assignments: result.assignments,
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments: result.assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
         responses: prunedResponsesForAssignments(schedule.responses, result.assignments),
-        updatedAt: nowIso(),
+        updatedAt,
         updatedByUid: adminUserId,
-      };
-      transaction.update(scheduleRef, update);
+      } : {};
+      if (result.accepted.length) transaction.update(scheduleRef, update);
       if (operationId) {
         transaction.set(
           receiptRef,
@@ -11809,7 +13159,8 @@ export const createTeamsAuthHandlers = ({
           { merge: false },
         );
       }
-      return { schedule: { ...schedule, ...update }, accepted: result.accepted, skipped: result.skipped };
+      return { schedule: { ...schedule, ...update }, accepted: result.accepted, skipped: result.skipped,
+        ...(result.accepted.length ? {} : { unchanged: true }) };
     });
   };
 
@@ -11921,12 +13272,17 @@ export const createTeamsAuthHandlers = ({
         confirmedFingerprint: allowCrossTeamConflict,
         targetOccurrenceId: serviceId,
       });
+      const updatedAt = nowIso();
       await setDoc(
         COLLECTIONS.teamSchedules,
         scheduleId,
         {
           assignments,
-          updatedAt: nowIso(),
+          primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+            previousAssignments: schedule.assignments || {}, assignments,
+            previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+          }),
+          updatedAt,
           updatedByUid: adminUserId,
         },
         { merge: true },
@@ -12039,9 +13395,14 @@ export const createTeamsAuthHandlers = ({
         confirmedFingerprint: allowCrossTeamConflict,
         targetOccurrenceId: serviceId,
       });
+      const updatedAt = nowIso();
       const update = {
         assignments,
-        updatedAt: nowIso(),
+        primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+          previousAssignments: schedule.assignments || {}, assignments,
+          previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+        }),
+        updatedAt,
         updatedByUid: adminUserId,
       };
       transaction.update(scheduleRef, update);
@@ -12068,6 +13429,7 @@ export const createTeamsAuthHandlers = ({
     member,
     actorUid,
     teams,
+    positions,
     allowResponded = false,
   }) => {
     const recipientId = createTeamIntakeRecipientId(
@@ -12079,6 +13441,9 @@ export const createTeamsAuthHandlers = ({
     const buildOrReuse = async (
       currentForm,
       existing,
+      currentMember = member,
+      currentTeams = teams,
+      currentPositions = positions,
       transaction = null,
       refs = null,
     ) => {
@@ -12087,8 +13452,9 @@ export const createTeamsAuthHandlers = ({
             currentForm,
             expectedForm: form,
             churchId: form.churchId,
-            members: [member],
-            teams,
+            members: [currentMember],
+            teams: currentTeams,
+            positions: currentPositions,
           })
         : currentForm || form;
       if (availabilityOnly) {
@@ -12196,19 +13562,29 @@ export const createTeamsAuthHandlers = ({
         const formRef = availabilityOnly
           ? db.collection(COLLECTIONS.teamIntakeForms).doc(form.formId)
           : null;
-        const [formSnapshot, recipientSnapshot] = availabilityOnly
+        const [formSnapshot, recipientSnapshot, memberSnapshot] = availabilityOnly
           ? await Promise.all([
               transaction.get(formRef),
               transaction.get(recipientRef),
+              transaction.get(db.collection(COLLECTIONS.teamRosterMembers).doc(member.memberId)),
             ])
-          : [null, await transaction.get(recipientRef)];
+          : [null, await transaction.get(recipientRef), null];
+        const currentMember = availabilityOnly && memberSnapshot?.exists
+          ? { memberId: memberSnapshot.id, ...memberSnapshot.data() }
+          : member;
+        if (availabilityOnly && (!memberSnapshot?.exists || currentMember.churchId !== form.churchId || currentMember.archivedAt)) {
+          throw httpError(409, "This availability request is no longer available.");
+        }
         const currentForm = availabilityOnly && formSnapshot.exists
           ? { formId: formSnapshot.id, ...formSnapshot.data() }
           : form;
         const existing = recipientSnapshot.exists
           ? { recipientId: recipientSnapshot.id, ...recipientSnapshot.data() }
           : null;
-        return buildOrReuse(currentForm, existing, transaction, {
+        const currentScope = availabilityOnly
+          ? await getTeamAvailabilityScopeRecords({ form: currentForm, members: [currentMember], transaction })
+          : { teams, positions };
+        return buildOrReuse(currentForm, existing, currentMember, currentScope.teams, currentScope.positions, transaction, {
           form: formRef,
           recipient: recipientRef,
         });
@@ -12241,11 +13617,16 @@ export const createTeamsAuthHandlers = ({
       });
     }
     return withTeamAvailabilityFormLock(form.formId, async () => {
-      const [currentForm, existing] = await Promise.all([
+      const [currentForm, existing, currentMember] = await Promise.all([
         getDoc(COLLECTIONS.teamIntakeForms, form.formId),
         getDoc(COLLECTIONS.teamIntakeRecipients, recipientId),
+        getDoc(COLLECTIONS.teamRosterMembers, member.memberId),
       ]);
-      return buildOrReuse(currentForm, existing);
+      if (!currentMember || currentMember.churchId !== form.churchId || currentMember.archivedAt) {
+        throw httpError(409, "This availability request is no longer available.");
+      }
+      const currentScope = await getTeamAvailabilityScopeRecords({ form, members: [currentMember] });
+      return buildOrReuse(currentForm, existing, currentMember, currentScope.teams, currentScope.positions);
     });
   };
 
@@ -12256,7 +13637,7 @@ export const createTeamsAuthHandlers = ({
     teams,
   }) => {
     if (form?.purpose === "team_availability") {
-      return isMemberWithinTeamAvailabilityScope({ form, member, teams });
+      return isMemberWithinTeamAvailabilityScope({ form, member, teams, positions });
     }
     const formTeamIds = new Set(normalizeIdArray(form.teamIds));
     if (formTeamIds.size === 0) return true;
@@ -12300,15 +13681,11 @@ export const createTeamsAuthHandlers = ({
       member.churchId !== churchId ||
       member.archivedAt
     ) return false;
-    const teams = await listTeamCollectionForChurch(
-      COLLECTIONS.teams,
-      "teamId",
-      churchId,
-    );
+    const { teams, positions } = await getTeamAvailabilityScopeRecords({ form, members: [member] });
     return assertMemberWithinIntakeFormScope({
       form,
       member,
-      positions: [],
+      positions,
       teams,
     });
   };
@@ -12320,6 +13697,9 @@ export const createTeamsAuthHandlers = ({
     purpose,
     audienceType = "",
     actorUid,
+    scopeData = null,
+    channel = "sms",
+    skipResponseDeadlineCheck = false,
   }) => {
     const form = await getDoc(COLLECTIONS.teamIntakeForms, formId);
     if (!form || form.churchId !== churchId || form.archivedAt) {
@@ -12329,7 +13709,7 @@ export const createTeamsAuthHandlers = ({
     // check ensures every requested member still belongs to a Team in its
     // explicit scope when notification recipients are materialized.
     assertTeamIntakeFormIsOpen(form);
-    assertTeamIntakeFormResponseDeadline(form);
+    if (!skipResponseDeadlineCheck) assertTeamIntakeFormResponseDeadline(form);
     const selectedMemberIds = normalizeIdArray(memberIds);
     if (selectedMemberIds.length > 500) {
       throw httpError(400, "Select 500 or fewer volunteers, then try again.");
@@ -12349,20 +13729,26 @@ export const createTeamsAuthHandlers = ({
         "This intake form has no response fields for an existing volunteer.",
       );
     }
-    const [members, positions, teams, church] = await Promise.all([
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamRosterMembers,
-        "memberId",
-        churchId,
-      ),
-      listTeamCollectionForChurch(
-        COLLECTIONS.teamPositions,
-        "positionId",
-        churchId,
-      ),
-      listTeamCollectionForChurch(COLLECTIONS.teams, "teamId", churchId),
-      getChurchById(churchId),
-    ]);
+    let members;
+    let positions;
+    let teams;
+    let church;
+    if (scopeData) {
+      [members, positions, teams, church] = [
+        scopeData.members || [], scopeData.positions || [], scopeData.teams || [], scopeData.church || null,
+      ];
+    } else {
+      members = (await Promise.all(selectedMemberIds.map(async (memberId) => {
+        const member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+        return member ? { ...member, memberId: member.memberId || memberId } : null;
+      }))).filter(Boolean);
+      const scopeRecords = await getTeamAvailabilityScopeRecords({ form, members });
+      [positions, teams, church] = [
+        scopeRecords.positions,
+        scopeRecords.teams,
+        await getChurchById(churchId),
+      ];
+    }
     const results = [];
     for (const memberId of selectedMemberIds) {
       const member = members.find((item) => item.memberId === memberId);
@@ -12396,6 +13782,7 @@ export const createTeamsAuthHandlers = ({
           member,
           actorUid,
           teams,
+          positions,
           allowResponded: audienceType === "specific",
         });
         recipient = ensured.recipient;
@@ -12443,24 +13830,24 @@ export const createTeamsAuthHandlers = ({
         const ensured = await ensureTeamIntakeRecipientToken(
           recipient,
           actorUid,
-          { form, member, teams },
+          { form, member, teams, positions },
         );
         recipient = ensured.recipient;
         token = ensured.token;
       }
-      const preliminary = resolveSmsMemberEligibility({
+      const preliminary = channel === "sms" ? resolveSmsMemberEligibility({
         member,
         churchId,
         consent: null,
-      });
-      const consent = preliminary.phoneNumber
+      }) : null;
+      const consent = preliminary?.phoneNumber
         ? await getSmsConsentForChurchPhone(churchId, preliminary.phoneNumber)
         : null;
-      const eligibility = resolveSmsMemberEligibility({
+      const eligibility = channel === "sms" ? resolveSmsMemberEligibility({
         member,
         churchId,
         consent,
-      });
+      }) : { eligible: true, status: "not_applicable", phoneNumber: "" };
       const publicUrl = token ? buildTeamIntakeRecipientPublicUrl(token) : "";
       results.push({
         memberId,
@@ -12488,6 +13875,46 @@ export const createTeamsAuthHandlers = ({
     return { form: { formId, ...form }, results };
   };
 
+  const automatedAvailabilityEmailOperations = createSchedulingAvailabilityEmailOperations({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getChurchById,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    assertTeamIntakeFormIsOpen,
+    assertTeamIntakeFormResponseDeadline,
+    prepareAvailabilityNotificationRecipients,
+    getTeamAvailabilityScopeRecords,
+    isMemberWithinTeamAvailabilityScope,
+    hashValue,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderAvailabilityRequestEmail,
+    renderAvailabilityReminderEmail,
+    renderAvailabilitySummaryEmail,
+    appBaseUrl: APP_BASE_URL,
+  });
+
+  const deliverAutomatedAvailabilityEmails = (options = {}) =>
+    automatedAvailabilityEmailOperations.deliver({
+      ...options,
+      purpose: options.purpose || "availability_request",
+      now: options.now || (() => new Date()),
+    });
+
+  const previewAutomatedAvailabilityEmails = (options = {}) =>
+    automatedAvailabilityEmailOperations.preview({
+      ...options,
+      now: options.now || (() => new Date()),
+    });
+  const getAutomatedAvailabilityEmailInitialAcceptance = (options = {}) =>
+    automatedAvailabilityEmailOperations.getAcceptedInitialContact(options);
   const resolveAvailabilityNotificationContext = async (
     intent,
     actorUid = "",
@@ -12508,18 +13935,19 @@ export const createTeamsAuthHandlers = ({
     }
     const { form, member } = await getTeamIntakeRecipientContext(recipient);
     let teams = [];
+    let positions = [];
     if (form.purpose === "team_availability") {
-      teams = await listTeamCollectionForChurch(
-        COLLECTIONS.teams,
-        "teamId",
-        intent.churchId,
-      );
-      if (!assertMemberWithinIntakeFormScope({ form, member, positions: [], teams })) {
+      const scopeRecords = await getTeamAvailabilityScopeRecords({ form, members: [member] });
+      teams = scopeRecords.teams;
+      positions = scopeRecords.positions;
+      if (!assertMemberWithinIntakeFormScope({ form, member, positions, teams })) {
         throw httpError(409, "The recipient is no longer on a Team in this availability form.");
       }
     }
     assertTeamIntakeFormIsOpen(form);
-    assertTeamIntakeFormResponseDeadline(form);
+    if (intent.automaticAuthorization?.kind !== "automatic_availability") {
+      assertTeamIntakeFormResponseDeadline(form);
+    }
     if (recipient.revokedAt)
       throw httpError(409, "This intake request was revoked.");
     if (recipient.respondedAt && intent.audienceType !== "specific")
@@ -12538,7 +13966,7 @@ export const createTeamsAuthHandlers = ({
     const ensured = await ensureTeamIntakeRecipientToken(
       recipient,
       actorUid,
-      { form, member, teams },
+          { form, member, teams, positions },
     );
     return {
       form: ensured.form || form,
@@ -12560,14 +13988,7 @@ export const createTeamsAuthHandlers = ({
     }
     const member = await getDoc(COLLECTIONS.teamRosterMembers, intent.memberId);
     if (intent.intentType === "schedule_initial_notification") {
-      const [positions, church] = await Promise.all([
-        listTeamCollectionForChurch(
-          COLLECTIONS.teamPositions,
-          "positionId",
-          intent.churchId,
-        ),
-        getChurchById(intent.churchId),
-      ]);
+      const church = await getChurchById(intent.churchId);
       if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
         throw httpError(
           409,
@@ -12589,11 +14010,28 @@ export const createTeamsAuthHandlers = ({
         personalLink = { token: url.hash.slice(1), ...validated.identity };
       } else personalLink = await personalAccess.current(identity);
       if (!personalLink) throw httpError(409, "Prepare and review this schedule message again.");
+      const assignmentSchedule = intent.automaticAuthorization
+        ? (() => {
+            const upcomingIds = new Set((schedule.occurrences || []).filter((occurrence) => {
+              const startsAt = Date.parse(occurrence?.startsAt || "");
+              return Number.isFinite(startsAt) && startsAt > Date.now();
+            }).map((occurrence) => occurrence.occurrenceId));
+            return { ...schedule,
+              occurrences: (schedule.occurrences || []).filter((occurrence) => upcomingIds.has(occurrence.occurrenceId)),
+              assignments: Object.fromEntries(Object.entries(schedule.assignments || {}).filter(([occurrenceId]) => upcomingIds.has(occurrenceId))),
+            };
+          })()
+        : schedule;
+      const positionIds = [...new Set(Object.entries(assignmentSchedule.assignments || {}).flatMap(([, cells]) =>
+        Object.entries(cells || {}).filter(([, cell]) => scheduleSlotMemberId(cell) === intent.memberId)
+          .map(([cellKey]) => String(cellKey).split("::")[0]).filter(Boolean)))];
+      const positions = (await Promise.all(positionIds.map((positionId) =>
+        getDoc(COLLECTIONS.teamPositions, positionId)))).filter(Boolean);
       return {
         schedule,
         member,
         church,
-        assignments: getScheduleMemberAssignments({ schedule, memberId: intent.memberId, positions }),
+        assignments: getScheduleMemberAssignments({ schedule: assignmentSchedule, memberId: intent.memberId, positions }),
         serviceTimeZone: church.serviceTimeZone,
         personalAccessExpiresAt: personalLink.expiresAt,
         responseUrl: `${APP_BASE_URL}/s#${personalLink.token}`,
@@ -12624,17 +14062,40 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
-  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule }) => {
-    const [members, positions] = await Promise.all([
-      listTeamCollectionForChurch(COLLECTIONS.teamRosterMembers, "memberId", churchId),
-      listTeamCollectionForChurch(COLLECTIONS.teamPositions, "positionId", churchId),
+  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule, automatic = false,
+    now = () => new Date(), runCache = null }) => {
+    const upcomingIds = automatic ? new Set((schedule.occurrences || []).filter((occurrence) => {
+      const startsAt = Date.parse(occurrence?.startsAt || "");
+      return Number.isFinite(startsAt) && startsAt > now().getTime();
+    }).map((occurrence) => occurrence.occurrenceId)) : null;
+    const audienceSchedule = automatic ? { ...schedule,
+      occurrences: (schedule.occurrences || []).filter((occurrence) => upcomingIds.has(occurrence.occurrenceId)),
+      assignments: Object.fromEntries(Object.entries(schedule.assignments || {}).filter(([occurrenceId]) => upcomingIds.has(occurrenceId))),
+    } : schedule;
+    const assignedMemberIds = getScheduleAssignedMemberIds(audienceSchedule);
+    const assignedPositionIds = [...new Set(Object.values(audienceSchedule.assignments || {}).flatMap((cells) =>
+      Object.entries(cells || {}).filter(([, cell]) => Boolean(scheduleSlotMemberId(cell)))
+        .map(([cellKey]) => String(cellKey).split("::")[0]).filter(Boolean)))];
+    const readCached = async (collection, id) => {
+      const cacheKey = `doc:${churchId}:${collection}:${id}`;
+      if (!runCache) return getDoc(collection, id);
+      if (runCache.has(cacheKey)) return runCache.get(cacheKey);
+      const pending = Promise.resolve().then(() => getDoc(collection, id));
+      runCache.set(cacheKey, pending);
+      try { return await pending; } catch (error) { runCache.delete(cacheKey); throw error; }
+    };
+    const [members, positions, team] = await Promise.all([
+      mapWithConcurrency(assignedMemberIds, 16, (memberId) => readCached(COLLECTIONS.teamRosterMembers, memberId)),
+      mapWithConcurrency(assignedPositionIds, 16, (positionId) => readCached(COLLECTIONS.teamPositions, positionId)),
+      readCached(COLLECTIONS.teams, schedule.teamId),
     ]);
-    const memberById = new Map(members.map((member) => [member.memberId, member]));
+    const memberById = new Map(members.filter(Boolean).map((member) => [member.memberId || member.id, member]));
+    const currentPositions = positions.filter(Boolean);
     const guests = new Map((schedule.guests || []).filter((guest) => guest?.guestId).map((guest) => [guest.guestId, guest]));
-    return mapWithConcurrency(getScheduleAssignedMemberIds(schedule), 8, async (memberId) => {
+    return mapWithConcurrency(assignedMemberIds, 8, async (memberId) => {
       const member = memberById.get(memberId) || null;
       const guest = guests.get(memberId) || null;
-      const assignments = getScheduleMemberAssignments({ schedule, memberId, positions });
+      const assignments = getScheduleMemberAssignments({ schedule: audienceSchedule, memberId, positions: currentPositions });
       let eligibility = { status: "no_mobile", eligible: false, phoneNumber: "" };
       let exclusionReason = "";
       let exclusionKind = "";
@@ -12644,25 +14105,63 @@ export const createTeamsAuthHandlers = ({
       } else if (!member || member.churchId !== churchId) {
         exclusionKind = "unlinked";
         exclusionReason = "This assignment is not linked to an active roster member.";
-      } else if (member.archivedAt) {
+      } else if (member.archivedAt || member.status && ["inactive", "archived"].includes(member.status)) {
         exclusionKind = "archived";
         exclusionReason = "Archived roster members cannot receive schedule SMS.";
+      } else if (automatic && (!team || team.churchId !== churchId || team.archivedAt ||
+          !Array.isArray(team.memberIds) || !team.memberIds.includes(memberId) ||
+          (member.teamMemberships?.[schedule.teamId] &&
+            (member.teamMemberships[schedule.teamId].active === false || member.teamMemberships[schedule.teamId].status === "inactive")))) {
+        exclusionKind = "inactive_team_member";
+        exclusionReason = "This volunteer is no longer active on the schedule's team.";
       } else if (!assignments.length) {
         exclusionKind = "team_mismatch";
         exclusionReason = "No current assignment belongs to this schedule's Team.";
       } else {
+        if (automatic && member.userId) {
+          const [membership, user] = await Promise.all([
+            getMembershipForUser(member.userId, churchId), getUserByUid(member.userId),
+          ]);
+          if (!membership || membership.status !== "active" || !user || user.disabled === true || user.disabledAt || user.archivedAt) {
+            exclusionKind = "inactive_account";
+            exclusionReason = "The linked volunteer account is inactive.";
+          } else if (!isNotificationEnabled("scheduleAssignments",
+            normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) {
+            exclusionKind = "preference_disabled";
+            exclusionReason = "Schedule assignments are turned off in this account's notification preferences.";
+          }
+        }
         const preliminary = resolveSmsMemberEligibility({ member, churchId, consent: null });
         const consent = preliminary.phoneNumber
           ? await getSmsConsentForChurchPhone(churchId, preliminary.phoneNumber)
           : null;
         eligibility = resolveSmsMemberEligibility({ member, churchId, consent });
-        exclusionReason = eligibility.eligible
-          ? ""
-          : {
-              no_mobile: "No valid mobile number.",
-              consent_needed: "SMS consent is needed for this phone number.",
-              opted_out: "This phone number opted out of SMS.",
-            }[eligibility.status];
+        if (automatic && eligibility.eligible) {
+          const uniqueCacheKey = `unique:${churchId}:${memberId}:${eligibility.phoneNumber}`;
+          let isUniqueOwner;
+          if (runCache?.has(uniqueCacheKey)) isUniqueOwner = await runCache.get(uniqueCacheKey);
+          else {
+            const pending = Promise.resolve().then(() => isUniqueSmsMemberPhone({
+              churchId, memberId, phoneNumber: eligibility.phoneNumber,
+            }));
+            if (runCache) runCache.set(uniqueCacheKey, pending);
+            try { isUniqueOwner = await pending; } catch (error) {
+              runCache?.delete(uniqueCacheKey);
+              throw error;
+            }
+          }
+          if (!isUniqueOwner) {
+            exclusionKind = "shared_mobile_number";
+            exclusionReason = "This mobile number is shared by more than one active church volunteer.";
+            eligibility = { ...eligibility, status: "shared_number", eligible: false };
+          }
+        }
+        if (automatic && exclusionReason) eligibility = { ...eligibility, eligible: false };
+        exclusionReason = eligibility.eligible ? "" : exclusionReason || ({
+          no_mobile: "No valid mobile number.",
+          consent_needed: "SMS consent is needed for this phone number.",
+          opted_out: "This phone number opted out of SMS.",
+        }[eligibility.status] || "This volunteer is not currently eligible for SMS.");
       }
       const displayName = member
         ? `${member.firstName || ""} ${member.lastName || ""}`.trim() || "Roster member"
@@ -12676,7 +14175,7 @@ export const createTeamsAuthHandlers = ({
         assignments,
         eligibilityStatus: eligibility.status,
         phoneNumber: eligibility.phoneNumber || "",
-        eligible: Boolean(member && !member.archivedAt && assignments.length && eligibility.eligible),
+        eligible: Boolean(member && !member.archivedAt && assignments.length && eligibility.eligible && !exclusionReason),
         exclusionReason,
       };
     });
@@ -12688,44 +14187,50 @@ export const createTeamsAuthHandlers = ({
     occurrenceId,
     cellKey,
   }) => {
-    const intents = await queryDocs(
-      COLLECTIONS.notificationIntents,
-      [
-        { field: "churchId", value: churchId },
-        { field: "sourceId", value: scheduleId },
-        { field: "sourceType", value: "team_schedule" },
-      ],
-      { limit: 250 },
-    );
     const now = nowIso();
-    for (const intent of intents) {
-      if (
-        intent.intentType !== "replacement_request" ||
-        intent.occurrenceId !== occurrenceId ||
-        intent.cellKey !== cellKey ||
-        intent.replacementResolvedAt
-      )
-        continue;
-      await setDoc(
-        COLLECTIONS.notificationIntents,
-        intent.intentId || intent.id,
-        {
-          replacementResolvedAt: now,
-          replacementResolvedBy: "schedule_assignment",
-          updatedAt: now,
-        },
-        { merge: true },
-      );
-      const claimId = hashValue(
-        `${churchId}|replacement-vacancy|${scheduleId}|${occurrenceId}|${cellKey}`,
-      );
-      await setDoc(
-        COLLECTIONS.notificationBatches,
-        claimId,
-        { releasedAt: now, status: "released" },
-        { merge: true },
-      );
+    const claimId = replacementVacancyClaimId({ churchId, scheduleId, occurrenceId, cellKey, hashValue });
+    const db = requireFirestore();
+    if (db) {
+      await db.runTransaction(async (transaction) => {
+        const claimRef = db.collection(COLLECTIONS.notificationBatches).doc(claimId);
+        const claimSnapshot = await transaction.get(claimRef);
+        const claim = claimSnapshot.exists ? claimSnapshot.data() : null;
+        if (!claim?.intentId) return;
+        const intentRef = db.collection(COLLECTIONS.notificationIntents).doc(claim.intentId);
+        const intentSnapshot = await transaction.get(intentRef);
+        if (!intentSnapshot.exists) {
+          transaction.set(claimRef, { status: "released", releasedAt: now }, { merge: true });
+          return;
+        }
+        const intent = intentSnapshot.data();
+        if (intent.churchId !== churchId || intent.sourceId !== scheduleId ||
+            intent.occurrenceId !== occurrenceId || intent.cellKey !== cellKey ||
+            intent.intentType !== "replacement_request") return;
+        if (!intent.replacementResolvedAt && !["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+          transaction.set(intentRef, {
+            replacementState: "obsolete",
+            replacementStateReason: "vacancy_resolved_by_schedule_assignment",
+            replacementResolvedAt: now,
+            replacementResolvedBy: "schedule_assignment",
+            updatedAt: now,
+          }, { merge: true });
+        }
+        transaction.set(claimRef, { releasedAt: now, status: "released" }, { merge: true });
+      });
+      return;
     }
+    const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+    if (!claim?.intentId) return;
+    const intent = await getDoc(COLLECTIONS.notificationIntents, claim.intentId);
+    if (!intent || intent.churchId !== churchId || intent.sourceId !== scheduleId ||
+        intent.occurrenceId !== occurrenceId || intent.cellKey !== cellKey || intent.intentType !== "replacement_request") return;
+    if (!intent.replacementResolvedAt && !["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+      await setDoc(COLLECTIONS.notificationIntents, claim.intentId, {
+        replacementState: "obsolete", replacementStateReason: "vacancy_resolved_by_schedule_assignment",
+        replacementResolvedAt: now, replacementResolvedBy: "schedule_assignment", updatedAt: now,
+      }, { merge: true });
+    }
+    await setDoc(COLLECTIONS.notificationBatches, claimId, { releasedAt: now, status: "released" }, { merge: true });
   };
 
   const validateReplacementCandidate = async ({
@@ -12750,9 +14255,17 @@ export const createTeamsAuthHandlers = ({
       );
     const positionId = String(cellKey || "").split("::")[0];
     const cell = schedule.assignments?.[occurrenceId]?.[cellKey];
-    const holderId =
-      typeof cell === "string" ? cell : cell?.primaryMemberId || "";
-    const response = schedule.responses?.[occurrenceId]?.[cellKey]?.response;
+      const holderId = readAssignmentCellHolderId(cell);
+      const response = readAssignmentResponse(
+        schedule.responses?.[occurrenceId]?.[cellKey],
+        holderId,
+      ).response;
+      if (schedule.published === false) {
+        throw httpError(409, "Replacement invitations are available only for published schedules.");
+      }
+      if (!Number.isFinite(Date.parse(occurrence.startsAt || "")) || Date.parse(occurrence.startsAt) <= Date.now()) {
+        throw httpError(409, "Replacement invitations are available only for upcoming services.");
+      }
     if (holderId && response !== "declined") {
       throw httpError(
         409,
@@ -12768,9 +14281,12 @@ export const createTeamsAuthHandlers = ({
         "The volunteer who declined cannot receive the replacement invitation.",
       );
     }
-    const churchTeam = await getDoc(COLLECTIONS.teams, schedule.teamId);
-    const position = await getDoc(COLLECTIONS.teamPositions, positionId);
-    const member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+    const [churchTeam, position, member, church] = await Promise.all([
+      getDoc(COLLECTIONS.teams, schedule.teamId),
+      getDoc(COLLECTIONS.teamPositions, positionId),
+      getDoc(COLLECTIONS.teamRosterMembers, memberId),
+      getDoc(COLLECTIONS.churches, churchId),
+    ]);
     if (
       !churchTeam ||
       churchTeam.churchId !== churchId ||
@@ -12785,7 +14301,44 @@ export const createTeamsAuthHandlers = ({
         "Replacement candidate or schedule position not found in this church.",
       );
     }
-    if (member.serviceAvailability?.[occurrenceId] === "unavailable") {
+    if (churchTeam.archivedAt || !churchTeam.memberIds?.includes(memberId)) {
+      throw httpError(409, "This volunteer is no longer an active member of the schedule team.");
+    }
+    if (position.teamId !== schedule.teamId) {
+      throw httpError(409, "This position is no longer part of the schedule team.");
+    }
+    const serviceIds = Array.isArray(occurrence.serviceIds) && occurrence.serviceIds.length
+      ? occurrence.serviceIds
+      : [occurrence.serviceId];
+    if (!serviceIds.every((serviceId) => (schedule.serviceIds || []).includes(serviceId))) {
+      throw httpError(409, "This service occurrence is no longer part of the schedule.");
+    }
+    if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
+      throw httpError(409, "Set a valid church time zone in Service setup before scheduling.");
+    }
+    const timeZone = church.serviceTimeZone;
+    const servicesById = new Map(
+      (await readChurchServiceTimes(churchId))
+        .filter((service) => !service?.archivedAt)
+        .map((service) => [normalizeShortText(service?.serviceId || service?.id, { max: 160 }), service]),
+    );
+    if (!serviceIds.every((serviceId) => servicesById.has(serviceId))) {
+      throw httpError(409, "This service is no longer active. Refresh the schedule before preparing an invitation.");
+    }
+    const localParts = getOccurrenceCalendarParts(occurrence.startsAt, timeZone);
+    assertOccurrenceServiceGroup({
+      serviceId: occurrence.serviceId,
+      serviceIds,
+      groupId: normalizeShortText(occurrence.groupId, { max: 160 }) || undefined,
+      logicalOccurrenceId: normalizeShortText(occurrence.logicalOccurrenceId, { max: 260 }) || undefined,
+      occurrenceId,
+      startsAt: occurrence.startsAt,
+      serviceDate: occurrence.serviceDate,
+      localParts,
+      timeZone,
+      servicesById,
+    });
+    if (hasUnavailableAvailabilityAnswer(member, occurrence, timeZone)) {
       throw httpError(
         409,
         "This volunteer marked the service unavailable on intake.",
@@ -12821,11 +14374,12 @@ export const createTeamsAuthHandlers = ({
       allowRecurringAvailability: false,
       allowOccurrenceConflict: false,
     });
-    const schedules = await listTeamCollectionForChurch(
-      COLLECTIONS.teamSchedules,
-      "scheduleId",
+    const schedules = await listScheduleConflictCandidates({
       churchId,
-    );
+      schedule,
+      occurrenceId,
+      boundedForPreparation: true,
+    });
     assertNoCrossTeamScheduleAssignmentConflicts({
       schedule: vacancySchedule,
       assignments: validated.assignments,
@@ -12842,6 +14396,7 @@ export const createTeamsAuthHandlers = ({
       team: churchTeam,
       position,
       holderId,
+      church,
     };
   };
 
@@ -13916,7 +15471,8 @@ export const createTeamsAuthHandlers = ({
     const admin = await requireTeamsEditForTeam(req, churchId, existing.teamId);
     const actorUid = sessionActorUid(admin);
     const updatedAt = nowIso();
-    const update = { published, updatedAt, updatedByUid: actorUid };
+    const update = { published, updatedAt, updatedByUid: actorUid,
+      ...(published ? { publishedAt: updatedAt, unpublishedAt: null } : { unpublishedAt: updatedAt }) };
     const publicationId = createId("teamSchedulePublication");
     const securityEvent = {
       eventId: createId("event"),
@@ -13984,6 +15540,85 @@ export const createTeamsAuthHandlers = ({
       return current;
     };
 
+    const publishedNotificationActionId = hashValue(
+      `${churchId}|published_schedule_assignment_email|${scheduleId}`,
+    );
+    const buildPublishedNotificationAction = ({ schedule, defaults, override, church }) => {
+      const selectedChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
+      const publishedAtMs = Date.parse(updatedAt);
+      const masterEnabled = defaults?.availabilityAutomationEnabled === true;
+      const emailBoundary = defaults?.automaticPublishedScheduleNotificationsActivatedAt || "";
+      const emailActivationAt = Date.parse(emailBoundary);
+      const emailAuthorized = masterEnabled &&
+        publishedScheduleNotificationChannelIncludes(selectedChannel, "email") &&
+        defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
+        defaults?.availabilityEmailDeliveryEnabled === true &&
+        Number.isFinite(emailActivationAt) && emailActivationAt <= publishedAtMs;
+      const smsBoundary = defaults?.automaticSmsDeliveryActivatedAt || "";
+      const smsActivationAt = Date.parse(smsBoundary);
+      const smsAuthorized = masterEnabled &&
+        publishedScheduleNotificationChannelIncludes(selectedChannel, "sms") &&
+        defaults?.automaticSmsDeliveryEnabled === true &&
+        Boolean(String(defaults?.automaticSmsDeliveryAuthorizedBy || "").trim()) &&
+        Number.isFinite(smsActivationAt) && smsActivationAt <= publishedAtMs;
+      if (!emailAuthorized && !smsAuthorized) return null;
+      const dates = (schedule.occurrences || []).map((occurrence) => {
+        if (/^\d{4}-\d{2}-\d{2}$/.test(String(occurrence?.serviceDate || ""))) return occurrence.serviceDate;
+        if (isValidPortableTimeZone(church?.serviceTimeZone) && occurrence?.startsAt) {
+          try { return calendarDateInTimeZone(occurrence.startsAt, church.serviceTimeZone); } catch { return ""; }
+        }
+        return "";
+      }).filter(Boolean).sort();
+      const periodId = (dates[0] || String(schedule.startDate || "")).slice(0, 7);
+      return {
+        actionId: publishedNotificationActionId,
+        churchId,
+        teamId: schedule.teamId,
+        scheduleId,
+        cycleId: "",
+        actionType: "published_schedule_assignment_notification",
+        periodId: /^\d{4}-(0[1-9]|1[0-2])$/.test(periodId) ? periodId : "",
+        dueAt: updatedAt,
+        nextAttemptAt: updatedAt,
+        enabled: true,
+        state: "pending",
+        attemptCount: 0,
+        assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(schedule, hashValue),
+        notificationActivationBoundaryAt: emailAuthorized ? emailBoundary : "",
+        availabilityAutomationActivationBoundaryAt: defaults.availabilityAutomationActivatedAt || "",
+        availabilityEmailActivationBoundaryAt: emailAuthorized ? defaults.availabilityEmailDeliveryActivatedAt || "" : "",
+        notificationChannels: { email: emailAuthorized, sms: smsAuthorized },
+        notificationSettingsRevision: {
+          church: Number(defaults?.revision || 0),
+          team: Number(override?.revision || 0),
+          channel: Number(defaults?.publishedScheduleNotificationChannelRevision || 0),
+        },
+        emailAuthorization: emailAuthorized ? {
+          activationBoundaryAt: emailBoundary,
+          deliveryActivationBoundaryAt: defaults.availabilityEmailDeliveryActivatedAt || "",
+        } : null,
+        smsAuthorization: smsAuthorized ? {
+          kind: "church_admin",
+          publicationEventId: publicationId,
+          authorizedBy: defaults.automaticSmsDeliveryAuthorizedBy,
+          authorizedAt: defaults.automaticSmsDeliveryAuthorizedAt || smsBoundary,
+          activationBoundaryAt: smsBoundary,
+          authorizationRevision: Number(defaults.automaticSmsDeliveryAuthorizationRevision || 0),
+          churchSettingsRevision: Number(defaults.revision || 0),
+          teamSettingsRevision: Number(override?.revision || 0),
+          channelSettingsRevision: Number(defaults?.publishedScheduleNotificationChannelRevision || 0),
+          teamChannelOverride: override?.publishedScheduleNotificationChannelMode === "override"
+            ? override.publishedScheduleNotificationChannel : "inherit",
+          effectiveChannel: selectedChannel,
+        } : null,
+        publicationTransitionAt: updatedAt,
+        publicationEventId: publicationId,
+        createdAt: updatedAt,
+        updatedAt,
+        result: { lifecycle: "awaiting_published_schedule_notification", channels: { email: emailAuthorized, sms: smsAuthorized } },
+      };
+    };
+
     const db = requireFirestore();
     let result;
     if (db?.runTransaction) {
@@ -14007,6 +15642,24 @@ export const createTeamsAuthHandlers = ({
         if ((current.published !== false) === published) {
           return { schedule: current, changed: false };
         }
+        const notificationActionRef = db.collection(COLLECTIONS.teamSchedulingActions)
+          .doc(publishedNotificationActionId);
+        const notificationActionSnapshot = await transaction.get(notificationActionRef);
+        let notificationDefaults = null;
+        let notificationOverride = null;
+        let notificationChurch = null;
+        if (published) {
+          const [defaultsSnapshot, overrideSnapshot, churchSnapshot] = await Promise.all([
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+              .doc(schedulingSettingsIdFor({ churchId }))),
+            transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
+              .doc(schedulingSettingsIdFor({ churchId, teamId: current.teamId }))),
+            transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+          ]);
+          notificationDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
+          notificationOverride = overrideSnapshot.exists ? overrideSnapshot.data() : null;
+          notificationChurch = churchSnapshot.exists ? churchSnapshot.data() : null;
+        }
         const events = buildPublicationEvents(current);
         transaction.update(scheduleRef, update);
         events.forEach((event) => transaction.set(
@@ -14014,6 +15667,26 @@ export const createTeamsAuthHandlers = ({
           event,
           { merge: false },
         ));
+        if (published && !notificationActionSnapshot.exists) {
+          const notificationAction = buildPublishedNotificationAction({ schedule: current,
+            defaults: notificationDefaults, override: notificationOverride, church: notificationChurch });
+          if (notificationAction) transaction.create(notificationActionRef, notificationAction);
+        } else if (!published && notificationActionSnapshot.exists &&
+            ["pending", "retryable_failure", "claimed"].includes(notificationActionSnapshot.data().state)) {
+          transaction.set(notificationActionRef, {
+            state: "pending",
+            enabled: true,
+            cancelRequestedAt: updatedAt,
+            dueAt: updatedAt,
+            nextAttemptAt: updatedAt,
+            claimToken: null,
+            claimOwner: null,
+            claimedAt: null,
+            claimExpiresAt: null,
+            lastError: "The schedule was unpublished before initial email delivery.",
+            updatedAt,
+          }, { merge: true });
+        }
         return {
           schedule: { ...current, ...update },
           changed: true,
@@ -14035,6 +15708,24 @@ export const createTeamsAuthHandlers = ({
             }
             await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, update);
             const events = buildPublicationEvents(current);
+            const existingNotificationAction = await getDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId);
+            if (published && !existingNotificationAction) {
+              const [defaults, override, church] = await Promise.all([
+                getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
+                getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId, teamId: current.teamId })),
+                getDoc(COLLECTIONS.churches, churchId),
+              ]);
+              const notificationAction = buildPublishedNotificationAction({ schedule: current, defaults, override, church });
+              if (notificationAction) await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, notificationAction);
+            } else if (!published && existingNotificationAction &&
+                ["pending", "retryable_failure", "claimed"].includes(existingNotificationAction.state)) {
+              await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, {
+                state: "pending", enabled: true, cancelRequestedAt: updatedAt,
+                dueAt: updatedAt, nextAttemptAt: updatedAt, claimToken: null, claimOwner: null,
+                claimedAt: null, claimExpiresAt: null,
+                lastError: "The schedule was unpublished before initial email delivery.", updatedAt,
+              }, { merge: true });
+            }
             try {
               await Promise.all(events.map((event) =>
                 setDoc(COLLECTIONS.teamSchedulePublicationEvents, event.id, event),
@@ -14060,7 +15751,636 @@ export const createTeamsAuthHandlers = ({
     return result.schedule;
   };
 
+  const createAutomatedAvailabilityRequest = async ({ churchId, teamId, cycle, operationId, dryRun = false }) => {
+    const [church, team] = await Promise.all([
+      getDoc(COLLECTIONS.churches, churchId),
+      getDoc(COLLECTIONS.teams, teamId),
+    ]);
+    if (!church || !team || team.churchId !== churchId || team.archivedAt) {
+      const error = new Error("The church or team is no longer available.");
+      error.safeMessage = error.message;
+      throw error;
+    }
+    if (cycle?.churchId !== churchId || cycle?.teamId !== teamId || !cycle?.cycleId || !operationId) {
+      const error = new Error("The saved cycle scope is invalid.");
+      error.safeMessage = error.message;
+      throw error;
+    }
+    const [services, positions, scheduleRows, allForms] = await Promise.all([
+      readChurchServiceTimes(churchId),
+      queryDocs(COLLECTIONS.teamPositions, [
+        { field: "churchId", value: churchId },
+        { field: "teamId", value: teamId },
+      ], { limit: 1000 }),
+      queryDocs(COLLECTIONS.teamSchedules, [
+        { field: "churchId", value: churchId },
+        { field: "teamId", value: teamId },
+      ], { limit: 500 }),
+      queryDocs(COLLECTIONS.teamIntakeForms, [
+        { field: "churchId", value: churchId },
+        { field: "purpose", value: "team_availability" },
+        { field: "active", value: true },
+        { field: "endDate", op: ">=", value: cycle.periodStart },
+      ], { limit: 500 }),
+    ]);
+    if (positions.length >= 1000 || scheduleRows.length >= 500 || allForms.length >= 500) {
+      const error = new Error("The matching scope exceeded its safe review limit. Narrow or archive existing records before retrying.");
+      error.safeMessage = error.message;
+      error.reviewRequired = true;
+      throw error;
+    }
+    const rosterById = new Map();
+    const addRosterRows = (rows) => (rows || []).forEach((member) => {
+      const memberId = String(member?.memberId || member?.id || "").trim();
+      if (memberId && member.churchId === churchId) rosterById.set(memberId, { ...member, memberId });
+    });
+    const activeTeamPositionIds = normalizeIdArray(positions
+      .filter((position) => position.teamId === teamId && !position.archivedAt)
+      .map((position) => position.positionId));
+    const directMemberIds = normalizeIdArray(team.memberIds);
+    if (directMemberIds.length >= 5000) {
+      const error = new Error("The team roster exceeded its safe recipient limit; a leader must review this cycle.");
+      error.safeMessage = error.message;
+      error.reviewRequired = true;
+      throw error;
+    }
+    const db = requireFirestore?.();
+    if (db) {
+      for (let offset = 0; offset < directMemberIds.length; offset += 100) {
+        const members = await Promise.all(directMemberIds.slice(offset, offset + 100).map((memberId) =>
+          getDoc(COLLECTIONS.teamRosterMembers, memberId)));
+        addRosterRows(members);
+      }
+      const membershipSnapshot = await db.collection(COLLECTIONS.teamRosterMembers)
+        .where(`teamMemberships.${teamId}.teamId`, "==", teamId)
+        .limit(5001)
+        .get();
+      if (membershipSnapshot.size > 5000) {
+        const error = new Error("The team membership exceeded its safe recipient limit; a leader must review this cycle.");
+        error.safeMessage = error.message;
+        error.reviewRequired = true;
+        throw error;
+      }
+      addRosterRows(membershipSnapshot.docs.map((doc) => ({ ...doc.data(), memberId: doc.id })));
+      for (let offset = 0; offset < activeTeamPositionIds.length; offset += 30) {
+        const positionSnapshot = await db.collection(COLLECTIONS.teamRosterMembers)
+          .where("churchId", "==", churchId)
+          .where("positionIds", "array-contains-any", activeTeamPositionIds.slice(offset, offset + 30))
+          .limit(5001)
+          .get();
+        if (positionSnapshot.size > 5000) {
+          const error = new Error("The position roster exceeded its safe recipient limit; a leader must review this cycle.");
+          error.safeMessage = error.message;
+          error.reviewRequired = true;
+          throw error;
+        }
+        addRosterRows(positionSnapshot.docs.map((doc) => ({ ...doc.data(), memberId: doc.id })));
+      }
+    } else {
+      // The memory adapter has no indexed array queries. Production Firestore
+      // uses the targeted queries above; keep this bounded fallback for tests.
+      const memoryRoster = await queryDocs(COLLECTIONS.teamRosterMembers,
+        [{ field: "churchId", value: churchId }], { limit: 5000 });
+      if (memoryRoster.length >= 5000) {
+        const error = new Error("The church roster exceeded its safe review limit; a leader must review this cycle.");
+        error.safeMessage = error.message;
+        error.reviewRequired = true;
+        throw error;
+      }
+      const directIds = new Set(directMemberIds);
+      const teamPositionIds = new Set(activeTeamPositionIds);
+      addRosterRows(memoryRoster.filter((member) => directIds.has(member.memberId) ||
+        Object.hasOwn(member.teamMemberships || {}, teamId) ||
+        (member.positionIds || []).some((positionId) => teamPositionIds.has(positionId))));
+    }
+    const rosterMembers = [...rosterById.values()];
+    const period = buildTeamSchedulePeriod({
+      services: services.filter((service) => !service.archivedAt),
+      positions: positions.filter((position) => position.teamId === teamId && !position.archivedAt),
+      teamId,
+      schedules: scheduleRows.filter((schedule) => !schedule.archivedAt),
+      startDate: cycle.periodStart,
+      endDate: cycle.periodEnd,
+      timeZone: church.serviceTimeZone || "UTC",
+    });
+    const includedOccurrences = omitRedundantGroupedMemberOccurrences(
+      period.occurrences,
+      services.filter((service) => !service.archivedAt),
+      church.serviceTimeZone || "UTC",
+    ).map((occurrence) => ({
+      occurrenceId: occurrence.occurrenceId,
+      logicalOccurrenceId: occurrence.logicalOccurrenceId || resolveOccurrenceIdentity(occurrence, church.serviceTimeZone || "UTC")?.logicalOccurrenceId,
+      serviceId: occurrence.serviceId,
+      serviceIds: occurrence.serviceIds || resolveOccurrenceIdentity(occurrence, church.serviceTimeZone || "UTC")?.serviceIds,
+      ...(occurrence.groupId ? { groupId: occurrence.groupId } : {}),
+      name: occurrence.name,
+      startsAt: occurrence.startsAt,
+      ...(occurrence.serviceDate ? { serviceDate: occurrence.serviceDate } : {}),
+    }));
+    if (!includedOccurrences.length) {
+      return { skipped: true, reason: "No eligible service occurrences were found for this team and period." };
+    }
+    const deadline = cycle.deadlines?.availabilityResponse?.localDate;
+    if (!deadline) {
+      const error = new Error("The saved cycle has no availability response deadline.");
+      error.safeMessage = error.message;
+      throw error;
+    }
+    const sameIds = (left, right) => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+    const canonicalOccurrenceScope = (occurrences) => canonicalizeAvailabilityOccurrenceScope(
+      occurrences,
+      church.serviceTimeZone || "UTC",
+    );
+    const isSameTeamPeriod = (form) =>
+      form.churchId === churchId && form.purpose === "team_availability" && !form.archivedAt &&
+      form.startDate === cycle.periodStart && form.endDate === cycle.periodEnd &&
+      form.responseDeadline === deadline && sameIds(form.teamIds || [], [teamId]) &&
+      sameIds((form.enabledFields || []).filter(Boolean), ["availability"]);
+    const requestedCanonicalScope = canonicalOccurrenceScope(includedOccurrences);
+    const isExactOccurrenceScope = (form) => {
+      const existingScope = canonicalOccurrenceScope(form.availabilityOccurrences || []);
+      return !requestedCanonicalScope.ambiguous && !existingScope.ambiguous && sameIds(existingScope.keys, requestedCanonicalScope.keys);
+    };
+    const validateDeterministicWinner = (candidate) => {
+      const valid = candidate && candidate.churchId === churchId && candidate.purpose === "team_availability" &&
+        candidate.createdByAutomation === true && candidate.schedulingCycleId === cycle.cycleId &&
+        candidate.automationOperationId === operationId && isSameTeamPeriod(candidate) &&
+        candidate.startDate === cycle.periodStart && candidate.endDate === cycle.periodEnd &&
+        candidate.responseDeadline === deadline && candidate.active === true && !candidate.archivedAt &&
+        isExactOccurrenceScope(candidate);
+      if (!valid) {
+        const error = new Error("The durable availability form identity is occupied by a changed or unrelated form.");
+        error.safeMessage = error.message;
+        error.reviewRequired = true;
+        throw error;
+      }
+      return candidate;
+    };
+    const exactMatches = allForms.filter((form) => isSameTeamPeriod(form) && isExactOccurrenceScope(form));
+    const operationMatches = exactMatches.filter((form) => form.automationOperationId === operationId);
+    if (operationMatches.length > 1 || exactMatches.length > 1) {
+      const error = new Error("Multiple availability forms match this cycle. Review the existing forms before continuing.");
+      error.safeMessage = error.message;
+      error.reviewRequired = true;
+      throw error;
+    }
+    const overlap = allForms.filter((form) => {
+      if (form.churchId !== churchId || form.purpose !== "team_availability" || form.archivedAt) return false;
+      if (!(form.teamIds || []).includes(teamId)) return false;
+      if (String(form.endDate || "") < cycle.periodStart || String(form.startDate || "") > cycle.periodEnd) return false;
+      const existingScope = canonicalOccurrenceScope(form.availabilityOccurrences || []);
+      if (existingScope.ambiguous || requestedCanonicalScope.ambiguous) return true;
+      return availabilityOccurrenceScopesOverlap(existingScope.rows, requestedCanonicalScope.rows);
+    });
+    if (!operationMatches.length && exactMatches.length === 0 && overlap.length > 0) {
+      const error = new Error("An existing availability form overlaps this cycle. Review it before creating another request.");
+      error.safeMessage = error.message;
+      error.reviewRequired = true;
+      throw error;
+    }
+
+    let form = operationMatches[0] || exactMatches[0] || null;
+    let wouldCreateForm = false;
+    let reused = Boolean(form);
+    if (form && (!form.active || String(form.responseDeadline || "") < getVolunteerAvailabilityCurrentDate(church.serviceTimeZone || "UTC"))) {
+      const error = new Error("The matching availability form is closed or expired and needs leader review.");
+      error.safeMessage = error.message;
+      error.reviewRequired = true;
+      throw error;
+    }
+    if (!form) {
+      const formId = `teamIntakeAutomation_${hashValue(cycle.cycleId).slice(0, 40)}`;
+      const existingById = await getDoc(COLLECTIONS.teamIntakeForms, formId);
+      if (existingById) {
+        form = validateDeterministicWinner(existingById);
+        reused = true;
+      } else {
+        const churchIntakeDefaults = church.intakeFormDefaults?.team_availability || {};
+        const serviceById = new Map(services.map((service) => [service.serviceId, service]));
+        const availabilityServices = [...new Set(period.serviceIds)].map((serviceId) => ({
+          serviceId,
+          name: serviceById.get(serviceId)?.name || serviceId,
+        }));
+        const payload = validateTeamIntakeFormPayload({
+          name: `${team.name || "Team"} availability - ${cycle.periodId}`,
+          startDate: cycle.periodStart,
+          endDate: cycle.periodEnd,
+          responseDeadline: deadline,
+          availabilityServices,
+          availabilityOccurrences: includedOccurrences,
+          teamIds: [teamId],
+          purpose: "team_availability",
+          enabledFields: ["availability"],
+          active: true,
+          welcomeMessage: churchIntakeDefaults.welcomeMessage || "",
+          availabilityMessage: churchIntakeDefaults.availabilityMessage ||
+            `Please share your availability for ${team.name || "this team"} for ${cycle.periodId}. Respond by ${deadline}.`,
+        });
+        if (dryRun) {
+          form = {
+            ...payload,
+            formId,
+            churchId,
+            schedulingCycleId: cycle.cycleId,
+            automationOperationId: operationId,
+            createdByAutomation: true,
+          };
+          reused = false;
+          wouldCreateForm = true;
+        } else {
+        const publicLinkToken = createTeamIntakeShortPublicToken();
+        const timestamp = nowIso();
+        const nextForm = {
+          ...payload,
+          formId,
+          churchId,
+          publicLinkToken,
+          publicTokenHash: hashValue(publicLinkToken),
+          archivedAt: null,
+          createdAt: timestamp,
+          createdByUid: "scheduling-automation",
+          updatedAt: timestamp,
+          updatedByUid: "scheduling-automation",
+          schedulingCycleId: cycle.cycleId,
+          automationOperationId: operationId,
+          createdByAutomation: true,
+        };
+        const db = requireFirestore();
+        if (db) {
+          const formRef = db.collection(COLLECTIONS.teamIntakeForms).doc(formId);
+          const created = await db.runTransaction(async (transaction) => {
+            const guardRef = db.collection(COLLECTIONS.teamAvailabilityFormCreationGuards)
+              .doc(availabilityFormGuardId(churchId, teamId));
+            const overlapQuery = db.collection(COLLECTIONS.teamIntakeForms)
+              .where("churchId", "==", churchId)
+              .where("purpose", "==", "team_availability")
+              .where("active", "==", true)
+              .where("teamIds", "array-contains", teamId)
+              .where("endDate", ">=", cycle.periodStart)
+              .limit(501);
+            const [snapshot, guardSnapshot, overlapSnapshot] = await Promise.all([
+              transaction.get(formRef),
+              transaction.get(guardRef),
+              transaction.get(overlapQuery),
+            ]);
+            if (snapshot.exists) return { form: validateDeterministicWinner({ formId: snapshot.id, ...snapshot.data() }), created: false };
+            if (overlapSnapshot.size > 500) {
+              const error = new Error("The active availability form scope exceeded its safe review limit.");
+              error.safeMessage = error.message;
+              error.reviewRequired = true;
+              throw error;
+            }
+            const currentForms = overlapSnapshot.docs.map((row) => ({ formId: row.id, ...row.data() }));
+            const currentExact = currentForms.filter((candidate) =>
+              isSameTeamPeriod(candidate) && isExactOccurrenceScope(candidate) && !candidate.archivedAt,
+            );
+            const currentOverlaps = currentForms.filter((candidate) => availabilityFormsOverlap(
+              nextForm, candidate, church.serviceTimeZone || "UTC",
+            ));
+            if (currentExact.length === 1 && currentOverlaps.length === 1) {
+              return { form: currentExact[0], created: false };
+            }
+            if (currentExact.length > 0 || currentOverlaps.length > 0) {
+              const error = new Error("A manual or automatic availability form overlaps this cycle. Review the existing request before continuing.");
+              error.safeMessage = error.message;
+              error.reviewRequired = true;
+              throw error;
+            }
+            transaction.create(formRef, nextForm);
+            transaction.set(guardRef, {
+              churchId,
+              teamId,
+              revision: Number(guardSnapshot.exists ? guardSnapshot.data().revision || 0 : 0) + 1,
+              lastFormId: formId,
+              updatedAt: timestamp,
+            }, { merge: false });
+            return { form: nextForm, created: true };
+          });
+          form = created.form;
+          reused = !created.created;
+          if (created.created) await addSecurityEvent({
+            type: "team_availability_form_automatically_created",
+            churchId,
+            formId,
+            details: { teamId, cycleId: cycle.cycleId, operationId },
+          });
+        } else {
+          await setDoc(COLLECTIONS.teamIntakeForms, formId, nextForm, { merge: false });
+          form = nextForm;
+          reused = false;
+        }
+        }
+      }
+    }
+
+    const scopedTeams = [{ ...team, teamId }];
+    const memberIds = normalizeIdArray([
+      ...normalizeIdArray(team.memberIds),
+      ...rosterMembers.filter((member) => !member.archivedAt && member.churchId === churchId &&
+        isMemberWithinTeamAvailabilityScope({ form, member, teams: scopedTeams, positions }))
+        .map((member) => member.memberId),
+    ]);
+    const scopeData = { members: rosterMembers, positions, teams: scopedTeams, church };
+    if (dryRun) {
+      const preview = {
+        formId: form.formId,
+        formAction: wouldCreateForm ? "create" : "reuse",
+        reused: !wouldCreateForm,
+        recipientCount: 0,
+        emailEligibleCount: 0,
+        noEmailContactCount: 0,
+        preferenceSkippedCount: 0,
+        skippedRecipientCount: 0,
+      };
+      for (const memberId of memberIds) {
+        const member = rosterMembers.find((row) => row.memberId === memberId);
+        if (!member || member.archivedAt || member.churchId !== churchId ||
+            !assertMemberWithinIntakeFormScope({ form, member, positions: scopeData.positions, teams: scopeData.teams })) {
+          preview.skippedRecipientCount += 1;
+          continue;
+        }
+        const recipientId = createTeamIntakeRecipientId(form.formId, memberId);
+        const recipient = await getDoc(COLLECTIONS.teamIntakeRecipients, recipientId);
+        if (recipient?.revokedAt || recipient?.respondedAt) {
+          preview.skippedRecipientCount += 1;
+          continue;
+        }
+        preview.recipientCount += 1;
+        const linkedUser = member.userId ? await getUserByUid(member.userId) : null;
+        const membership = member.userId ? await getMembershipForUser(member.userId, churchId) : null;
+        if (member.userId && (!membership || membership.status !== "active")) {
+          preview.preferenceSkippedCount += 1;
+          continue;
+        }
+        const address = resolveMemberAddress(member, () => ({
+          email: linkedUser?.primaryEmail || linkedUser?.email || "",
+        }));
+        const email = normalizeEmail(address.email || "");
+        if (!address.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          preview.noEmailContactCount += 1;
+          continue;
+        }
+        if (membership && !isNotificationEnabled("availabilityRequests",
+          normalizeNotificationPreferences(membership.notifications).availabilityRequests)) {
+          preview.preferenceSkippedCount += 1;
+          continue;
+        }
+        preview.emailEligibleCount += 1;
+      }
+      return preview;
+    }
+    const preparedResults = [];
+    for (let offset = 0; offset < memberIds.length; offset += 500) {
+      const prepared = await prepareAvailabilityNotificationRecipients({
+        churchId,
+        formId: form.formId,
+        memberIds: memberIds.slice(offset, offset + 500),
+        purpose: "availability_request",
+        audienceType: "not_contacted",
+        actorUid: "scheduling-automation",
+        scopeData,
+      });
+      preparedResults.push(...(prepared.results || []));
+    }
+    const materialized = preparedResults.filter((result) => result.recipient && !result.recipient.revokedAt);
+    return {
+      formId: form.formId,
+      recipientCount: materialized.length,
+      skippedRecipientCount: Math.max(0, preparedResults.length - materialized.length),
+      reused,
+    };
+  };
+
+  const prepareAutomatedDraftSchedule = createSchedulingDraftPreparationOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    queryDocs,
+    readChurchServiceTimes,
+    mapWithConcurrency,
+    generatedPeriodKeyFor,
+    generatedPeriodScheduleId,
+    scheduleOccurrenceOwnerDocumentId,
+    persistTeamScheduleWithOccurrenceOwnership,
+    updateTeamScheduleAssignmentsBatchInStore,
+  });
+
+  const automatedDraftReadyNotification = createSchedulingDraftReadyNotificationOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    mapWithConcurrency,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderDraftReadyNotificationEmail,
+    appBaseUrl: APP_BASE_URL,
+  });
+
+  const automatedPublishedScheduleNotification = createSchedulingPublishedScheduleNotificationOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    dispatchAutomaticScheduleSms,
+    appBaseUrl: APP_BASE_URL,
+  });
+
+  const automatedAssignmentConfirmationFollowUp = createSchedulingAssignmentConfirmationFollowUpOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    appBaseUrl: APP_BASE_URL,
+    dispatchSchedulingSms: dispatchSchedulingAssignmentSms,
+  });
+
+  const automatedUpcomingServiceReminder = createSchedulingUpcomingServiceReminderOperation({
+    COLLECTIONS,
+    requireFirestore,
+    getDoc,
+    getUserByUid,
+    getMembershipForUser,
+    normalizeEmail,
+    resolveMemberAddress,
+    normalizeNotificationPreferences,
+    isNotificationEnabled,
+    hashValue,
+    isValidPortableTimeZone,
+    sendEmail,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
+    renderScheduleAssignmentEmail,
+    buildAssignmentResponseUrl,
+    appBaseUrl: APP_BASE_URL,
+    dispatchSchedulingSms: dispatchSchedulingAssignmentSms,
+  });
+
+  const loadReplacementInvitationEmailContext = async (req, churchId, intentId) => {
+    const intent = await getDoc(COLLECTIONS.notificationIntents, intentId);
+    if (!intent || intent.churchId !== churchId || intent.intentType !== "replacement_request" ||
+        intent.sourceType !== "team_schedule" || intent.channel !== "email") {
+      throw httpError(404, "Replacement invitation not found.");
+    }
+    const schedule = await getDoc(COLLECTIONS.teamSchedules, intent.sourceId);
+    if (!schedule || schedule.churchId !== churchId) throw httpError(404, "Schedule not found.");
+    const { admin } = await requireTeamScheduleNotificationEdit(req, churchId, schedule, intent.cellKey);
+    const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
+      churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+    });
+    const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+    if (!claim || claim.churchId !== churchId || claim.scheduleId !== intent.sourceId ||
+        claim.occurrenceId !== intent.occurrenceId || claim.cellKey !== intent.cellKey ||
+        claim.intentId !== intentId || claim.memberId !== intent.memberId ||
+        claim.vacancyGeneration !== intent.vacancyGeneration || claim.status !== "active" || claim.releasedAt) {
+      throw httpError(409, "This invitation is no longer active. Refresh the schedule before sending.");
+    }
+    const context = await validateReplacementCandidate({
+      churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId,
+      cellKey: intent.cellKey, memberId: intent.memberId, originalMemberId: intent.originalMemberId,
+    });
+    const generation = replacementVacancyGeneration({
+      schedule: context.schedule, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+    });
+    if (!generation || generation !== (claim.vacancyGeneration || intent.vacancyGeneration)) {
+      throw httpError(409, "This declined assignment changed. Refresh the schedule before sending.");
+    }
+    const account = context.member.userId ? await getUserByUid(context.member.userId) : null;
+    const address = resolveMemberAddress(context.member, () => ({
+      email: account?.primaryEmail || account?.email || "",
+    }));
+    const email = normalizeEmail(address.email || "");
+    if (!address.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw httpError(409, "This volunteer has no valid email address on file.");
+    }
+    const membership = context.member.userId ? await getMembershipForUser(context.member.userId, churchId) : null;
+    if (context.member.userId && membership?.notifications && !isNotificationEnabled(
+      "scheduleAssignments", normalizeNotificationPreferences(membership.notifications).scheduleAssignments,
+    )) {
+      throw httpError(409, "This volunteer has turned off schedule assignment emails.");
+    }
+    return { intent, schedule: context.schedule, occurrence: context.occurrence, member: context.member,
+      team: context.team, position: context.position, church: context.church, claim, claimId, email, admin };
+  };
+
+  const replacementInvitationPreviewVersion = ({ intent, occurrence, member, church, team, position, email }) => hashValue(JSON.stringify({
+    intentId: intent.intentId, vacancyGeneration: intent.vacancyGeneration || "", invitationAttempt: intent.invitationAttempt || 1,
+    email, churchName: church?.name || "", teamName: team?.name || "", memberFirstName: member?.firstName || "",
+    serviceName: occurrence?.name || "Service", startsAt: occurrence?.startsAt || "", positionName: position?.name || position?.label || "",
+  }));
+
+  const replacementInvitationExpiryForDelivery = ({ intent, serviceStartsAt, authorizedAtMs }) => {
+    const storedExpiry = Date.parse(intent?.expiresAt || "");
+    if (Number.isFinite(storedExpiry)) return storedExpiry > authorizedAtMs ? storedExpiry : null;
+    return replacementInvitationExpiry({ authorizedAtMs, serviceStartsAt });
+  };
+
+  const replacementInvitationClaimMatchesIntent = ({ claim, intent, churchId, invitationId }) => Boolean(
+    claim && claim.churchId === churchId && claim.scheduleId === intent.sourceId &&
+    claim.occurrenceId === intent.occurrenceId && claim.cellKey === intent.cellKey &&
+    claim.intentId === invitationId && claim.memberId === intent.memberId &&
+    claim.vacancyGeneration === intent.vacancyGeneration && claim.status === "active" && !claim.releasedAt,
+  );
+
+  const renderReplacementInvitationMessage = async ({ intent, occurrence, member, church, team, position, email, expiresAt }) => {
+    const expiresAtMs = Date.parse(expiresAt || "");
+    if (!Number.isFinite(expiresAtMs)) throw httpError(409, "This service does not have a valid invitation expiry.");
+    const responseUrl = createReplacementInvitationResponseUrl({
+      payload: { invitationId: intent.intentId, churchId: intent.churchId, memberId: intent.memberId },
+      expiresAtMs,
+      appBaseUrl: APP_BASE_URL,
+    });
+    const when = formatAssignmentWhen(occurrence.startsAt, church?.serviceTimeZone || "UTC");
+    const rendered = await renderReplacementInvitationEmail({
+      churchName: clean(church?.name) || "WorshipSync",
+      teamName: clean(team?.name) || "Worship team",
+      memberFirstName: clean(member?.firstName || member?.name || "").split(/\s+/)[0],
+      serviceName: clean(occurrence?.name) || "Service",
+      when,
+      positionName: clean(position?.name || position?.label) || "Volunteer position",
+      acceptUrl: `${responseUrl}?${new URLSearchParams({ choice: "accepted" }).toString()}`,
+      declineUrl: `${responseUrl}?${new URLSearchParams({ choice: "declined" }).toString()}`,
+    });
+    const subject = `Invitation to serve at ${clean(occurrence?.name) || "a service"}`;
+    return { subject, rendered, previewVersion: replacementInvitationPreviewVersion({
+      intent, occurrence, member, church, team, position, email,
+    }), responseUrl, when };
+  };
+
   return {
+    createAutomatedAvailabilityRequest,
+    prepareAutomatedDraftSchedule,
+    deliverAutomatedDraftReadyNotification: (options = {}) => automatedDraftReadyNotification.deliver(options),
+    deliverAutomatedPublishedScheduleNotification: (options = {}) => automatedPublishedScheduleNotification.deliver(options),
+    deliverAutomatedAssignmentConfirmationFollowUp: (options = {}) => automatedAssignmentConfirmationFollowUp.deliver(options),
+    deliverAutomatedUpcomingServiceReminder: (options = {}) => automatedUpcomingServiceReminder.deliver(options),
+    deliverAutomatedAvailabilityEmails,
+    previewAutomatedAvailabilityEmails,
+    getAutomatedAvailabilityEmailInitialAcceptance,
+    ...createSchedulingCycleHandlers({
+      COLLECTIONS,
+      assertCsrf,
+      addSecurityEvent,
+      getDoc,
+      httpError,
+      nowIso,
+      requireAdminSession,
+      requireTeamsEditForTeamSession: requireTeamsEditForTeam,
+      requireFirestore,
+      setDoc,
+      getSmsDeliveryReadiness: async (churchId) => {
+        const config = normalizeChurchMessagingConfig(
+          await getDoc(COLLECTIONS.churchMessagingConfigs, churchId), churchId,
+        );
+        const providerReadiness = config ? smsServerReadiness(config) : { ready: false, problems: [] };
+        const smsMessagingReady = Boolean(config && isChurchMessagingReady(config, { requireManualEnabled: false }) &&
+          providerReadiness?.ready === true);
+        const smsDispatchConfig = resolveScheduleSmsDispatchConfig();
+        const serverEnvironmentEnabled = process.env.SCHEDULING_AUTOMATION_SMS_ENABLED === "true";
+        return {
+          smsMessagingReady,
+          smsMessagingReadinessMessage: smsMessagingReady
+            ? "" : providerReadiness?.problems?.join(" ") || "Church SMS messaging is not configured and ready.",
+          smsServerGateEnabled: serverEnvironmentEnabled && smsDispatchConfig.enabled,
+          smsServerGateReadinessMessage: !serverEnvironmentEnabled
+            ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
+            : !smsDispatchConfig.enabled
+              ? smsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server."
+              : "",
+        };
+      },
+    }),
     ...createVolunteerPortalHandlers({
       getAccessStore: getVolunteerAccessStore, appBaseUrl: APP_BASE_URL,
       getRecoveryStore: getVolunteerRecoveryStore,
@@ -14069,6 +16389,7 @@ export const createTeamsAuthHandlers = ({
       getSchedule: getVolunteerSchedule, respond: respondToVolunteerAssignment,
       acceptUnanswered: acceptUnansweredVolunteerAssignments,
       saveBlockouts: saveVolunteerBlockouts, getAvailability: getVolunteerAvailability,
+      saveSchedulingPreferences: saveVolunteerSchedulingPreferences,
       submitAvailability: submitVolunteerAvailability,
     }),
     recoverPendingTeamSchedulePublicationEvents,
@@ -16621,6 +18942,7 @@ export const createTeamsAuthHandlers = ({
                   importedGuests.forEach((guest) => {
                     if (!guestIds.has(guest.guestId)) guests.push(guest);
                   });
+                  const updatedAt = nowIso();
                   return {
                     ...current,
                     name: payload.name,
@@ -16639,9 +18961,13 @@ export const createTeamsAuthHandlers = ({
                       .at(-1),
                     occurrences,
                     assignments,
+                    primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+                      previousAssignments: current.assignments || {}, assignments,
+                      previousCreatedAt: current.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+                    }),
                     additionalPositionSlots,
                     guests,
-                    updatedAt: nowIso(),
+                    updatedAt,
                     updatedByUid: admin.user.uid,
                   };
                 };
@@ -18082,6 +20408,33 @@ export const createTeamsAuthHandlers = ({
           if (String(current.updatedAt || "") !== expectedUpdatedAt) {
             throw httpError(409, "This member changed somewhere else. Refresh and review the latest availability.");
           }
+          const existingAvailability = current.serviceAvailability || {};
+          const nextAvailability = { ...existingAvailability };
+          remove.forEach((key) => delete nextAvailability[key]);
+          Object.assign(nextAvailability, set);
+          const availabilityRevisions = normalizeServiceAvailabilityRevisions(
+            current.serviceAvailabilityRevisions,
+          );
+          changes.forEach((change) => {
+            const matchingKeys = new Set([
+              ...Object.keys(existingAvailability),
+              ...Object.keys(nextAvailability),
+            ].filter((key) => isServiceAvailabilityKeyForOccurrence({
+              key,
+              occurrence: change.canonicalOccurrence,
+              timeZone,
+            })));
+            if ([...matchingKeys].some((key) => !isDeepStrictEqual(
+              existingAvailability[key],
+              nextAvailability[key],
+            ))) {
+              nextServiceAvailabilityRevision(
+                availabilityRevisions,
+                current,
+                change.logicalOccurrenceId,
+              );
+            }
+          });
           await updateDocMapKeys(
             COLLECTIONS.teamRosterMembers,
             memberId,
@@ -18089,7 +20442,11 @@ export const createTeamsAuthHandlers = ({
             {
               set,
               remove: [...remove],
-              fields: { updatedAt: now, updatedByUid: editor.user.uid },
+              fields: {
+                updatedAt: now,
+                updatedByUid: editor.user.uid,
+                serviceAvailabilityRevisions: availabilityRevisions,
+              },
               transaction,
             },
           );
@@ -18415,10 +20772,12 @@ export const createTeamsAuthHandlers = ({
     /**
      * Tell people they are on this schedule.
      *
-     * Sending is a **deliberate act, separate from building**. An owner shuffles
-     * a grid for twenty minutes; if every assignment mailed on save, volunteers
-     * would get a stream of contradictory notices and stop reading them. Nothing
-     * leaves until someone presses send, and `sentAt` records that they did.
+     * Manual sending is a **deliberate act, separate from building**. An owner
+     * shuffles a grid for twenty minutes; if every assignment mailed on save,
+     * volunteers would get a stream of contradictory notices and stop reading
+     * them. A separate, explicit church opt-in can send once after manual
+     * publication. This operator action remains available and shares a durable
+     * action fence with automatic delivery.
      *
      * Idempotent by (recipient, event, schedule, occurrence) through the ledger,
      * so pressing send twice does not re-mail anyone. Adding one person later
@@ -18446,23 +20805,34 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           schedule,
         );
+        const church = await getChurchById(req.params.churchId);
+        if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
+          throw httpError(409, "Set a valid church time zone in Service setup before sending this schedule.");
+        }
 
-        const [members, positions, teams] = await Promise.all([
-          listTeamCollectionForChurch(
-            COLLECTIONS.teamRosterMembers,
-            "memberId",
-            req.params.churchId,
-          ),
-          listTeamCollectionForChurch(
-            COLLECTIONS.teamPositions,
-            "positionId",
-            req.params.churchId,
-          ),
-          listTeamCollectionForChurch(
-            COLLECTIONS.teams,
-            "teamId",
-            req.params.churchId,
-          ),
+        const assignmentSlotCount = Object.values(schedule.assignments || {}).reduce((total, row) =>
+          total + Object.keys(row || {}).length, 0);
+        if (assignmentSlotCount > MAX_SCHEDULE_EMAIL_ASSIGNMENT_SLOTS) {
+          throw httpError(409, `This schedule has ${assignmentSlotCount} assignment slots; the safe limit is ${MAX_SCHEDULE_EMAIL_ASSIGNMENT_SLOTS}. Split the schedule or remove assignments before sending.`);
+        }
+        const assignedRecipientCount = getScheduleAssignedMemberIds(schedule).length;
+        if (assignedRecipientCount > MAX_SCHEDULE_EMAIL_RECIPIENTS) {
+          throw httpError(409, `This schedule has ${assignedRecipientCount} recipients; the safe limit is ${MAX_SCHEDULE_EMAIL_RECIPIENTS}. Reduce the audience before sending.`);
+        }
+
+        const assignedMemberIds = getScheduleAssignedMemberIds(schedule);
+        const positionIds = [...new Set(Object.values(schedule.assignments || {}).flatMap((row) =>
+          Object.keys(row || {}).map((cellKey) => String(cellKey).split(SCHEDULE_SLOT_KEY_SEPARATOR)[0])))];
+        const [members, positions, team] = await Promise.all([
+          mapWithConcurrency(assignedMemberIds, SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (memberId) => {
+            const member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+            return member ? { ...member, memberId: member.memberId || memberId } : null;
+          }),
+          mapWithConcurrency(positionIds, SCHEDULE_EMAIL_DISPATCH_CONCURRENCY, async (positionId) => {
+            const position = await getDoc(COLLECTIONS.teamPositions, positionId);
+            return position ? { ...position, positionId: position.positionId || positionId } : null;
+          }),
+          getDoc(COLLECTIONS.teams, schedule.teamId),
         ]);
         /**
          * Holders include schedule guests, not just the roster.
@@ -18473,22 +20843,23 @@ export const createTeamsAuthHandlers = ({
          * Guests have no account, so they resolve through `member.email` and
          * have no stored preference, which defaults them to on.
          */
-        const memberById = new Map(members.map((row) => [row.memberId, row]));
+        const memberById = new Map(members.filter(Boolean).map((row) => [row.memberId, row]));
         (schedule.guests || []).forEach((guest) => {
-          if (!guest?.guestId || memberById.has(guest.guestId)) return;
+          if (!guest?.guestId || memberById.get(guest.guestId)) return;
           const name = String(guest.name || "").trim();
           memberById.set(guest.guestId, {
             memberId: guest.guestId,
             firstName: name.split(/\s+/)[0] || name,
             lastName: "",
+            isGuest: true,
             ...(guest.email ? { email: guest.email } : {}),
           });
         });
         const positionNameById = new Map(
           positions.map((row) => [row.positionId, row.name]),
         );
-        const teamName =
-          teams.find((row) => row.teamId === schedule.teamId)?.name || "";
+        const teamName = team?.teamId === schedule.teamId && team.churchId === req.params.churchId
+          ? team.name || "" : "";
 
         // One entry per (member, occurrence, slot) actually assigned.
         const slots = [];
@@ -18515,11 +20886,105 @@ export const createTeamsAuthHandlers = ({
           },
         );
 
-        const notified = await notifyScheduleAssignments({
-          churchId: req.params.churchId,
-          schedule,
-          slots,
+        const actionId = hashValue(`${req.params.churchId}|published_schedule_assignment_email|${req.params.scheduleId}`);
+        const manualDeliveryClaim = await claimManualPublishedScheduleEmail({
+          db: requireFirestore?.(),
+          collections: COLLECTIONS,
+          actionId,
+          actorUid: sessionActorUid(admin),
+          httpError,
         });
+        let notified;
+        try {
+          notified = await notifyScheduleAssignments({
+            churchId: req.params.churchId,
+            schedule,
+            slots,
+            actorUid: admin.user.uid,
+            actionId,
+            manualDeliveryClaim,
+            revalidateRecipient: async ({ memberId, expectedSlots, expectedEmail }) => {
+              try {
+                const currentSchedule = await getDoc(COLLECTIONS.teamSchedules, req.params.scheduleId);
+                if (!currentSchedule || currentSchedule.churchId !== req.params.churchId ||
+                    currentSchedule.teamId !== schedule.teamId || currentSchedule.archivedAt || currentSchedule.published === false) {
+                  return { eligible: false, reason: "schedule_no_longer_published" };
+                }
+                await requireTeamScheduleNotificationEdit(req, req.params.churchId, currentSchedule,
+                  expectedSlots.map((slot) => slot.cellKey));
+                const team = await getDoc(COLLECTIONS.teams, currentSchedule.teamId);
+                if (!team || team.churchId !== req.params.churchId || team.archivedAt) {
+                  return { eligible: false, reason: "team_no_longer_active" };
+                }
+                const occurrenceById = new Map((currentSchedule.occurrences || [])
+                  .map((occurrence) => [occurrence.occurrenceId, occurrence]));
+                const currentSlots = [];
+                for (const expected of expectedSlots) {
+                  const cell = currentSchedule.assignments?.[expected.occurrenceId]?.[expected.cellKey];
+                  const holderId = scheduleSlotMemberId(cell);
+                  if (holderId !== memberId) return { eligible: false, reason: "assignment_changed_before_dispatch" };
+                  const occurrence = occurrenceById.get(expected.occurrenceId);
+                  if (!occurrence) return { eligible: false, reason: "assignment_occurrence_missing" };
+                  const positionId = String(expected.cellKey).split("::")[0];
+                  const position = await getDoc(COLLECTIONS.teamPositions, positionId);
+                  if (!position || position.churchId !== req.params.churchId ||
+                      position.teamId !== currentSchedule.teamId || position.archivedAt) {
+                    return { eligible: false, reason: "assignment_position_ownership_changed" };
+                  }
+                  currentSlots.push({ ...expected, occurrence, position, serviceName: occurrence.name || "Service",
+                    startsAt: occurrence.startsAt || "", positionName: position.name || position.label || "Volunteer position" });
+                }
+                const guest = (currentSchedule.guests || []).find((row) => row?.guestId === memberId);
+                const rosterMember = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
+                let member = rosterMember && rosterMember.churchId === req.params.churchId && !rosterMember.archivedAt &&
+                  (!rosterMember.status || !["inactive", "archived"].includes(rosterMember.status)) ? rosterMember : null;
+                const isGuest = !member && Boolean(guest);
+                if (isGuest) member = { memberId, ...(guest.email ? { email: guest.email } : {}),
+                  firstName: String(guest.name || "").trim().split(/\s+/)[0] || "", isGuest: true };
+                if (!member) return { eligible: false, reason: "recipient_no_longer_active" };
+                if (!isGuest && (!Array.isArray(team.memberIds) || !team.memberIds.includes(memberId) ||
+                    (member.teamMemberships?.[team.teamId] &&
+                      (member.teamMemberships[team.teamId].active === false || member.teamMemberships[team.teamId].status === "inactive")))) {
+                  return { eligible: false, reason: "recipient_no_longer_on_team" };
+                }
+                let membership = null;
+                let user = null;
+                if (!isGuest && member.userId) {
+                  [membership, user] = await Promise.all([
+                    getMembershipForUser(member.userId, req.params.churchId), getUserByUid(member.userId),
+                  ]);
+                  if (!membership || membership.status !== "active" || !user || user.disabled === true || user.disabledAt || user.archivedAt) {
+                    return { eligible: false, reason: "account_not_active" };
+                  }
+                  if (!isNotificationEnabled("scheduleAssignments",
+                    normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) {
+                    return { eligible: false, reason: "email_preference_disabled" };
+                  }
+                }
+                const address = resolveMemberAddress(member,
+                  () => ({ email: user?.primaryEmail || user?.email || "" }));
+                const email = normalizeEmail(address?.email || "");
+                if (!address?.reachable || !email) return { eligible: false, reason: "email_contact_unavailable" };
+                if (email !== expectedEmail) return { eligible: false, reason: "recipient_contact_changed" };
+                const currentChurch = await getChurchById(req.params.churchId);
+                if (!isValidPortableTimeZone(currentChurch?.serviceTimeZone)) {
+                  return { eligible: false, reason: "church_time_zone_unavailable" };
+                }
+                return { eligible: true, member, memberId, email, firstName: member.firstName || "",
+                  slots: currentSlots, schedule: currentSchedule, team, church: currentChurch };
+              } catch (error) {
+                if (Number(error?.statusCode || 0) === 403) return { eligible: false, reason: "operator_permission_changed" };
+                throw error;
+              }
+            },
+          });
+        } finally {
+          await releaseManualPublishedScheduleEmail({
+            db: requireFirestore?.(),
+            claim: manualDeliveryClaim,
+            reviewRequired: notified?.manualDeliveryReconciliationRequired === true,
+          });
+        }
 
         const sentAt = nowIso();
         await setDoc(
@@ -18575,9 +21040,549 @@ export const createTeamsAuthHandlers = ({
       try {
         await assertCsrf(req);
         const schedule = await updateTeamSchedulePublication(req, false);
+        for (const [occurrenceId, row] of Object.entries(schedule.assignments || {})) {
+          for (const [cellKey, cell] of Object.entries(row || {})) {
+            const holderId = readAssignmentCellHolderId(cell);
+            if (!holderId || readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], holderId).response !== "declined") continue;
+            await closeResolvedReplacementInvitations({ churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId, occurrenceId, cellKey });
+          }
+        }
         return res.json({ success: true, schedule });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not unpublish this schedule.");
+      }
+    },
+
+    async getReplacementInvitationEmailPreview(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = String(req.params.churchId || "").trim();
+        const intentId = String(req.params.intentId || "").trim();
+        const context = await loadReplacementInvitationEmailContext(req, churchId, intentId);
+        if (context.intent.replacementState !== "preparation" || !["ready", "failed", "retryable_failure"].includes(context.intent.status)) {
+          throw httpError(409, "This invitation is no longer waiting to be sent.");
+        }
+        const projectedExpiry = replacementInvitationExpiryForDelivery({
+          intent: context.intent, authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
+        });
+        if (!projectedExpiry) throw httpError(409, "This service has already started or has an invalid start time.");
+        const message = await renderReplacementInvitationMessage({ ...context, expiresAt: new Date(projectedExpiry).toISOString() });
+        return res.json({ success: true, preview: {
+          intentId, channel: "email", recipientEmail: context.email,
+          subject: message.subject, text: message.rendered.text, html: message.rendered.html,
+          previewVersion: message.previewVersion,
+          expiresAt: new Date(projectedExpiry).toISOString(),
+        } });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not prepare this invitation email preview.");
+      }
+    },
+
+    async sendReplacementInvitationEmail(req, res) {
+      let context = null;
+      let claimToken = "";
+      let coverageRows = [];
+      let ref = null;
+      try {
+        await assertCsrf(req);
+        const churchId = String(req.params.churchId || "").trim();
+        const intentId = String(req.params.intentId || "").trim();
+        if (!emailDeliveryConfigured) throw httpError(503, "Email delivery is unavailable right now.");
+        const db = requireFirestore();
+        if (!db) throw httpError(503, "Email delivery is unavailable right now.");
+        context = await loadReplacementInvitationEmailContext(req, churchId, intentId);
+        if (context.intent.replacementState !== "preparation") throw httpError(409, "This invitation is no longer waiting to be sent.");
+        if (!["ready", "failed", "retryable_failure"].includes(context.intent.status)) {
+          if (context.intent.status === "sent") return res.json({ success: true, alreadySent: true, intentId });
+          throw httpError(409, context.intent.status === "unknown" || context.intent.status === "review_required"
+            ? "The email provider outcome needs review before another send."
+            : "Review the email again before sending.");
+        }
+        const preview = await renderReplacementInvitationMessage({
+          ...context, expiresAt: new Date(replacementInvitationExpiry({
+            authorizedAtMs: Date.now(), serviceStartsAt: context.occurrence.startsAt,
+          }) || 0).toISOString(),
+        });
+        if (!req.body?.previewVersion || req.body.previewVersion !== preview.previewVersion) {
+          throw httpError(409, "The invitation details changed. Review the current email before sending.");
+        }
+
+        const slots = [{ occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey,
+          coverageOccurrenceId: `${context.intent.occurrenceId}|${context.intent.vacancyGeneration}|${context.intent.invitationAttempt || 1}` }];
+        const deliveryIdentity = scheduleAssignmentEmailIdentity({
+          churchId, scheduleId: context.intent.sourceId, memberId: context.intent.memberId, email: context.email,
+          slots, purpose: `replacement_request:${context.intent.vacancyGeneration}:${context.intent.invitationAttempt || 1}`, hashValue,
+        });
+        coverageRows = scheduleAssignmentCoverageRows({
+          churchId, scheduleId: context.intent.sourceId, recipientEmail: context.email, memberId: context.intent.memberId,
+          slots, hashValue, collections: COLLECTIONS, db, event: "schedule.replacement_invited",
+        });
+        ref = db.collection(COLLECTIONS.notificationIntents).doc(intentId);
+        claimToken = crypto.randomUUID();
+        const claimed = await claimScheduleAssignmentEmail({
+          db, ref, coverageRows, recipientId: context.intent.memberId, claimToken,
+          timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, allowKnownFailedRetry: true,
+        });
+        if (claimed.terminal !== "claimed") {
+          if (claimed.terminal === "sent") return res.json({ success: true, alreadySent: true, intentId });
+          throw httpError(409, claimed.terminal === "review"
+            ? "The email provider outcome needs review before another send."
+            : "This invitation is already being sent. Refresh before trying again.");
+        }
+
+        const latestIntent = await getDoc(COLLECTIONS.notificationIntents, intentId);
+        if (!latestIntent || latestIntent.churchId !== churchId || latestIntent.attemptCount < 1) {
+          throw httpError(409, "This invitation changed before it could be sent. Refresh the schedule.");
+        }
+        context = { ...context, intent: latestIntent };
+
+        const dispatchAuthorizedAt = new Date();
+        const expiresAtMs = replacementInvitationExpiryForDelivery({
+          intent: context.intent, authorizedAtMs: dispatchAuthorizedAt.getTime(), serviceStartsAt: context.occurrence.startsAt,
+        });
+        if (!expiresAtMs) {
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "failed", failureClassification: "service_already_started", lastError: "Service has started.",
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ({ replacementState: "expired",
+              replacementStateReason: "invitation_expired_before_retry", replacementResolvedAt: intent.replacementResolvedAt || nowIso() }),
+          });
+          await closeResolvedReplacementInvitations({ churchId, scheduleId: context.intent.sourceId,
+            occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey });
+          throw httpError(409, "This invitation has expired. Prepare a new invitation.");
+        }
+        const expiresAt = new Date(expiresAtMs).toISOString();
+        const deliveryMessage = await renderReplacementInvitationMessage({ ...context, expiresAt });
+        const deliveryAuthorization = context.intent.deliveryAuthorization?.kind === "manual"
+          ? context.intent.deliveryAuthorization
+          : { kind: "manual", actorUid: context.admin.user.uid,
+              authorizedAt: dispatchAuthorizedAt.toISOString(), action: "replacement_invitation" };
+        const messageFingerprint = hashValue(JSON.stringify([
+          deliveryMessage.subject, deliveryMessage.rendered.text, deliveryMessage.rendered.html,
+        ]));
+        let attemptedPayloadChanged = false;
+        const validateDispatch = async ({ transaction, intent }) => {
+          if (intent.messageFingerprint && intent.messageFingerprint !== messageFingerprint) {
+            attemptedPayloadChanged = true;
+            return false;
+          }
+          const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(context.intent.sourceId);
+          const claimRef = db.collection(COLLECTIONS.notificationBatches).doc(context.claimId);
+          const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(context.intent.memberId);
+          const teamRef = db.collection(COLLECTIONS.teams).doc(context.schedule.teamId);
+          const positionRef = db.collection(COLLECTIONS.teamPositions).doc(String(context.intent.cellKey).split("::")[0]);
+          const [scheduleSnapshot, claimSnapshot, memberSnapshot, teamSnapshot, positionSnapshot] = await Promise.all([
+            transaction.get(scheduleRef), transaction.get(claimRef), transaction.get(memberRef),
+            transaction.get(teamRef), transaction.get(positionRef),
+          ]);
+          const schedule = scheduleSnapshot.exists ? { scheduleId: scheduleSnapshot.id, ...scheduleSnapshot.data() } : null;
+          const claim = claimSnapshot.exists ? claimSnapshot.data() : null;
+          const member = memberSnapshot.exists ? { memberId: memberSnapshot.id, ...memberSnapshot.data() } : null;
+          const team = teamSnapshot.exists ? { teamId: teamSnapshot.id, ...teamSnapshot.data() } : null;
+          const position = positionSnapshot.exists ? { positionId: positionSnapshot.id, ...positionSnapshot.data() } : null;
+          const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const response = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
+              !claim || claim.churchId !== churchId || claim.scheduleId !== intent.sourceId ||
+              claim.occurrenceId !== intent.occurrenceId || claim.cellKey !== intent.cellKey ||
+              claim.intentId !== intentId || claim.memberId !== intent.memberId ||
+              (claim.vacancyGeneration && claim.vacancyGeneration !== intent.vacancyGeneration) ||
+              claim.status !== "active" || claim.releasedAt ||
+              !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
+              replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue }) !== intent.vacancyGeneration ||
+              !member || member.churchId !== churchId || member.archivedAt || !team || team.churchId !== churchId ||
+              team.archivedAt || !team.memberIds?.includes(intent.memberId) || !position || position.churchId !== churchId ||
+              position.archivedAt || position.teamId !== team.teamId || !(member.positionIds || []).includes(position.positionId) ||
+              !Number.isFinite(Date.parse(occurrence.startsAt || "")) ||
+              Date.parse(occurrence.startsAt || "") <= dispatchAuthorizedAt.getTime()) return false;
+          const savedExpiry = Date.parse(intent.expiresAt || "");
+          if (Number.isFinite(savedExpiry) && savedExpiry !== expiresAtMs) return false;
+          const assignment = await buildValidatedScheduleAssignments({
+            churchId, schedule, team, position, member, serviceId: intent.occurrenceId,
+            positionSlotKey: intent.cellKey, memberId: intent.memberId,
+            serviceDate: occurrence.serviceDate || String(occurrence.startsAt || "").slice(0, 10),
+            allowBlockout: false, allowRecurringAvailability: false, allowOccurrenceConflict: false,
+          });
+          const overlappingSchedules = await listScheduleConflictCandidates({
+            transaction, db, churchId, schedule, occurrenceId: intent.occurrenceId,
+          });
+          assertNoCrossTeamScheduleAssignmentConflicts({
+            schedule, assignments: assignment, schedules: overlappingSchedules,
+            memberIds: new Set([intent.memberId]), confirmedFingerprint: "",
+            targetCellKey: intent.cellKey, targetOccurrenceId: intent.occurrenceId,
+          });
+          return true;
+        };
+        const authorized = await confirmScheduleAssignmentEmailDispatch({
+          db, ref, coverageRows: claimed.toSendRows, claimToken, validateDispatch,
+          dispatchAuthorizationPatch: { idempotencyKey: deliveryIdentity.idempotencyKey,
+            providerIdempotencyKey: deliveryIdentity.providerIdempotencyKey, coverageHash: deliveryIdentity.coverageHash,
+            recipientEmail: context.email,
+            deliveryAuthorization, expiresAt,
+            dispatchAuthorizationAt: context.intent.dispatchAuthorizationAt || dispatchAuthorizedAt.toISOString(),
+            messageFingerprint },
+          now: () => dispatchAuthorizedAt,
+        });
+        if (!authorized) {
+          if (attemptedPayloadChanged) {
+            await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+              status: "review_required", failureClassification: "replacement_payload_changed",
+              reviewReason: "The attempted email content changed. Close this invitation and prepare a new one before sending.",
+              lastError: "The attempted email content changed.", timestamp: nowIso });
+            return res.json({ success: true, intentId, deliveryStatus: "review_required",
+              replacementState: context.intent.replacementState || "preparation" });
+          }
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "failed", failureClassification: "vacancy_changed_before_dispatch",
+            lastError: "The invitation was no longer eligible before dispatch.", timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+              ? {} : { replacementState: "obsolete", replacementStateReason: "vacancy_changed_before_dispatch", replacementResolvedAt: nowIso() },
+          });
+          await closeResolvedReplacementInvitations({ churchId, scheduleId: context.intent.sourceId,
+            occurrenceId: context.intent.occurrenceId, cellKey: context.intent.cellKey });
+          throw httpError(409, "This invitation changed before it could be sent. Refresh the schedule.");
+        }
+        let providerResponse;
+        try {
+          providerResponse = await sendEmail({
+            to: context.email, subject: deliveryMessage.subject, textBody: deliveryMessage.rendered.text,
+            htmlBody: deliveryMessage.rendered.html,
+            tags: { type: "schedule_replacement_invited", source: "manual_schedule_replacement", churchId,
+              intentId, invitationAttempt: context.intent.invitationAttempt || 1 },
+            idempotencyKey: deliveryIdentity.providerIdempotencyKey,
+            requireProviderAcceptance: true, timeoutMs: 25_000,
+          });
+        } catch (error) {
+          const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
+          const definite = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
+          const retryable = statusCode === 429;
+          const retryAt = retryable ? new Date(Date.now() + 60_000).toISOString() : null;
+          const safeToRetryUntil = retryable
+            ? new Date(dispatchAuthorizedAt.getTime() + SCHEDULE_EMAIL_SAFE_RETRY_WINDOW_MS).toISOString() : null;
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: retryable ? "retryable_failure" : definite ? "failed" : "unknown",
+            nextAttemptAt: retryAt, safeToRetryUntil,
+            failureClassification: retryable ? "provider_rejected_retryable" : definite ? "provider_rejected" : "provider_outcome_uncertain",
+            reviewReason: definite || retryable ? null : "The provider outcome could not be confirmed; another send is held for review.",
+            lastError: definite || retryable ? "The email provider did not accept the message." : "Email outcome could not be confirmed.",
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent, status: nextStatus }) => nextStatus === "unknown"
+              ? (["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState) ? {} : { replacementState: "delivery_review_required", replacementStateReason: "email_provider_outcome_uncertain" })
+              : {},
+          });
+          return res.status(200).json({ success: true, intentId, deliveryStatus: retryable ? "retryable_failure" : definite ? "failed" : "review_required",
+            replacementState: retryable || definite ? "preparation" : "delivery_review_required" });
+        }
+        const providerMessageId = String(providerResponse?.id || "").trim();
+        if (!providerMessageId) {
+          await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
+            status: "unknown", failureClassification: "missing_provider_receipt",
+            reviewReason: "The provider response did not include an acceptance receipt.",
+            timestamp: nowIso,
+            resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+              ? {} : { replacementState: "delivery_review_required", replacementStateReason: "missing_provider_receipt" },
+          });
+          return res.json({ success: true, intentId, deliveryStatus: "review_required", replacementState: "delivery_review_required" });
+        }
+        const accepted = await acceptScheduleAssignmentEmail({
+          db, ref, coverageRows: claimed.toSendRows, recipientId: context.intent.memberId, claimToken,
+          providerMessageId, timestamp: nowIso,
+          resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+            ? {} : { replacementState: "awaiting_response", replacementStateReason: "email_provider_accepted" },
+        });
+        if (!accepted) {
+          return res.json({ success: true, intentId, deliveryStatus: "review_required", replacementState: "delivery_review_required" });
+        }
+        return res.json({ success: true, intentId, deliveryStatus: "sent", replacementState: "awaiting_response", expiresAt });
+      } catch (error) {
+        if (ref && claimToken && coverageRows.length) {
+          try {
+            await finishScheduleAssignmentEmail({
+              db: requireFirestore(), ref, coverageRows, claimToken, status: "unknown",
+              failureClassification: "replacement_dispatch_interrupted",
+              reviewReason: "The send was interrupted after its dispatch claim; review delivery before retrying.",
+              timestamp: nowIso,
+              resolveIntentPatch: ({ intent }) => ["accepted", "declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)
+                ? {} : { replacementState: "delivery_review_required", replacementStateReason: "replacement_dispatch_interrupted" },
+            });
+          } catch { /* Keep the durable send lease for recovery if the store is unavailable. */ }
+        }
+        return sendTeamsJsonError(res, error, "Could not send this replacement invitation.");
+      }
+    },
+
+    async getReplacementInvitationResponseContext(req, res) {
+      try {
+        const token = String(req.query?.token || "").trim();
+        await enforcePublicTokenRateLimit({ req, scope: "replacement_invitation_response_read", token,
+          limit: 40, windowMs: 10 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+        const verified = readReplacementInvitationToken(replacementInvitationTokenSecret, token, 0);
+        if (!verified.valid) throw httpError(404, "That invitation link is not valid.");
+        const { invitationId, churchId, memberId } = verified.payload;
+        const intent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
+        if (!intent || intent.churchId !== churchId || intent.memberId !== memberId ||
+            intent.intentType !== "replacement_request" || !["email", "sms"].includes(intent.channel)) {
+          throw httpError(404, "That invitation is no longer available.");
+        }
+        const [schedule, member] = await Promise.all([
+          getDoc(COLLECTIONS.teamSchedules, intent.sourceId),
+          getDoc(COLLECTIONS.teamRosterMembers, memberId),
+        ]);
+        const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+        const positionId = String(intent.cellKey || "").split("::")[0];
+        const [team, position, church] = await Promise.all([
+          schedule?.teamId ? getDoc(COLLECTIONS.teams, schedule.teamId) : null,
+          positionId ? getDoc(COLLECTIONS.teamPositions, positionId) : null,
+          getChurchById(churchId),
+        ]);
+        const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
+          churchId, scheduleId: intent.sourceId, occurrenceId: intent.occurrenceId, cellKey: intent.cellKey, hashValue,
+        });
+        const claim = await getDoc(COLLECTIONS.notificationBatches, claimId);
+        let state = intent.replacementState || "preparation";
+        const storedExpiry = Date.parse(intent.expiresAt || "");
+        if (["accepted", "declined", "expired", "canceled", "obsolete", "delivery_review_required"].includes(state)) {
+          // Keep the durable outcome even when the assignment later moves on.
+        } else if (verified.expiresAt <= Date.now() || !Number.isFinite(storedExpiry) || storedExpiry <= Date.now() ||
+            Date.parse(occurrence?.startsAt || "") <= Date.now()) {
+          state = "expired";
+        } else {
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const response = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          const generation = replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId,
+            cellKey: intent.cellKey, hashValue });
+          if (!schedule || schedule.churchId !== churchId || schedule.archivedAt || schedule.published === false ||
+              !occurrence || holderId !== intent.originalMemberId || response.response !== "declined" ||
+              generation !== intent.vacancyGeneration ||
+              !replacementInvitationClaimMatchesIntent({ claim, intent, churchId, invitationId }) ||
+              !member || member.churchId !== churchId || member.archivedAt) {
+            state = "obsolete";
+          } else if (state !== "awaiting_response" || intent.status !== "sent") {
+            state = "not_sent";
+          }
+        }
+        return res.json({ success: true, state, response: intent.replacementResponse || "",
+          expiresAt: Number.isFinite(storedExpiry) ? intent.expiresAt : "",
+          churchName: String(church?.name || "").trim(), teamName: String(team?.name || "").trim(),
+          serviceName: String(occurrence?.name || "Service").trim(), startsAt: occurrence?.startsAt || "",
+          positionName: String(position?.name || position?.label || "").trim(),
+          serviceTimeZone: isValidPortableTimeZone(church?.serviceTimeZone) ? church.serviceTimeZone : "UTC",
+          firstName: String(member?.firstName || "").trim().split(/\s+/)[0] || "" });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not open this invitation. Ask your team lead for a current link.");
+      }
+    },
+
+    async respondToReplacementInvitationByToken(req, res) {
+      try {
+        const token = String(req.body?.token || "").trim();
+        await enforcePublicTokenRateLimit({ req, scope: "replacement_invitation_response", token,
+          limit: 20, windowMs: 10 * 60 * 1000, blockMs: 10 * 60 * 1000 });
+        const response = req.body?.response === "accepted" || req.body?.response === "declined" ? req.body.response : "";
+        if (!response) throw httpError(400, "Choose Accept or Decline to continue.");
+        const verified = readReplacementInvitationToken(replacementInvitationTokenSecret, token, 0);
+        if (!verified.valid) throw httpError(404, "That invitation link is not valid.");
+        const { invitationId, churchId, memberId } = verified.payload;
+        const initialIntent = await getDoc(COLLECTIONS.notificationIntents, invitationId);
+        if (!initialIntent || initialIntent.churchId !== churchId || initialIntent.memberId !== memberId ||
+            initialIntent.intentType !== "replacement_request" || !["email", "sms"].includes(initialIntent.channel)) {
+          throw httpError(404, "That invitation is no longer available.");
+        }
+        const db = requireFirestore();
+        const intentRef = db?.collection(COLLECTIONS.notificationIntents).doc(invitationId);
+        const claimId = initialIntent.vacancyClaimId || replacementVacancyClaimId({
+          churchId, scheduleId: initialIntent.sourceId, occurrenceId: initialIntent.occurrenceId,
+          cellKey: initialIntent.cellKey, hashValue,
+        });
+        const claimRef = db?.collection(COLLECTIONS.notificationBatches).doc(claimId);
+        let updatedSchedule = null;
+        let outcome = "";
+        const apply = async (transaction = null) => {
+          const read = async (collection, id) => {
+            if (!transaction) return getDoc(collection, id);
+            const snapshot = await transaction.get(db.collection(collection).doc(id));
+            return snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null;
+          };
+          const intent = await read(COLLECTIONS.notificationIntents, invitationId);
+          if (!intent || intent.churchId !== churchId || intent.memberId !== memberId ||
+              intent.intentType !== "replacement_request" || !["email", "sms"].includes(intent.channel)) {
+            throw httpError(404, "That invitation is no longer available.");
+          }
+          const [schedule, claim, member, position, church] = await Promise.all([
+            read(COLLECTIONS.teamSchedules, intent.sourceId),
+            read(COLLECTIONS.notificationBatches, claimId),
+            read(COLLECTIONS.teamRosterMembers, memberId),
+            read(COLLECTIONS.teamPositions, String(intent.cellKey || "").split("::")[0]),
+            read(COLLECTIONS.churches, churchId),
+          ]);
+          const team = schedule?.teamId ? await read(COLLECTIONS.teams, schedule.teamId) : null;
+          if (intent.replacementState === "accepted" && intent.replacementResponse === "accepted") {
+            outcome = "accepted";
+            return;
+          }
+          if (["declined", "expired", "canceled", "obsolete"].includes(intent.replacementState)) {
+            outcome = intent.replacementState;
+            return;
+          }
+          const nowMs = Date.now();
+          const occurrence = (schedule?.occurrences || []).find((row) => row?.occurrenceId === intent.occurrenceId);
+          const holderId = readAssignmentCellHolderId(schedule?.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+          const originalResponse = readAssignmentResponse(schedule?.responses?.[intent.occurrenceId]?.[intent.cellKey], holderId);
+          const currentGeneration = replacementVacancyGeneration({ schedule, occurrenceId: intent.occurrenceId,
+            cellKey: intent.cellKey, hashValue });
+          const storedExpiry = Date.parse(intent.expiresAt || "");
+          const tokenOrInvitationExpired = verified.expiresAt <= nowMs || !Number.isFinite(storedExpiry) || storedExpiry <= nowMs ||
+            Date.parse(occurrence?.startsAt || "") <= nowMs;
+          const active = Boolean(schedule && schedule.churchId === churchId && !schedule.archivedAt && schedule.published !== false &&
+            occurrence && replacementInvitationClaimMatchesIntent({ claim, intent, churchId, invitationId }) &&
+            holderId === intent.originalMemberId && originalResponse.response === "declined" &&
+            currentGeneration === intent.vacancyGeneration);
+          const terminalAt = nowIso();
+          if (tokenOrInvitationExpired || !active) {
+            outcome = tokenOrInvitationExpired ? "expired" : "obsolete";
+            if (transaction) {
+              transaction.set(intentRef, { replacementState: outcome,
+                replacementStateReason: tokenOrInvitationExpired ? "invitation_expired" : "vacancy_no_longer_current",
+                replacementResolvedAt: terminalAt, updatedAt: terminalAt }, { merge: true });
+              if (claim?.intentId === invitationId) transaction.set(claimRef, { status: "released", releasedAt: terminalAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, { replacementState: outcome,
+                replacementStateReason: tokenOrInvitationExpired ? "invitation_expired" : "vacancy_no_longer_current",
+                replacementResolvedAt: terminalAt, updatedAt: terminalAt }, { merge: true });
+              if (claim?.intentId === invitationId) await setDoc(COLLECTIONS.notificationBatches, claimId,
+                { status: "released", releasedAt: terminalAt }, { merge: true });
+            }
+            return;
+          }
+          if (intent.replacementState !== "awaiting_response" || intent.status !== "sent") {
+            throw httpError(409, intent.replacementState === "delivery_review_required"
+              ? "Your team lead is checking the message delivery. Please contact them before responding."
+              : "This invitation is not ready for a response.");
+          }
+          const obsoleteInvitation = async (reason) => {
+            const invalidatedAt = nowIso();
+            const patch = { replacementState: "obsolete", replacementStateReason: reason,
+              replacementResolvedAt: invalidatedAt, updatedAt: invalidatedAt };
+            if (transaction) {
+              transaction.set(intentRef, patch, { merge: true });
+              if (claim?.intentId === invitationId) transaction.set(claimRef,
+                { status: "released", releasedAt: invalidatedAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, patch, { merge: true });
+              if (claim?.intentId === invitationId) await setDoc(COLLECTIONS.notificationBatches, claimId,
+                { status: "released", releasedAt: invalidatedAt }, { merge: true });
+            }
+            outcome = "obsolete";
+          };
+          if (response === "declined") {
+            outcome = "declined";
+            const update = { replacementState: "declined", replacementResponse: "declined",
+              replacementRespondedAt: terminalAt, replacementStateReason: "volunteer_declined",
+              replacementResolvedAt: terminalAt, updatedAt: terminalAt };
+            if (transaction) {
+              transaction.set(intentRef, update, { merge: true });
+              transaction.set(claimRef, { status: "released", releasedAt: terminalAt }, { merge: true });
+            } else {
+              await setDoc(COLLECTIONS.notificationIntents, invitationId, update, { merge: true });
+              await setDoc(COLLECTIONS.notificationBatches, claimId, { status: "released", releasedAt: terminalAt }, { merge: true });
+            }
+            return;
+          }
+          if (!member || member.churchId !== churchId || member.archivedAt || !team || team.churchId !== churchId || team.archivedAt ||
+              !team.memberIds?.includes(memberId) || !position || position.churchId !== churchId || position.archivedAt ||
+              position.teamId !== team.teamId || !(member.positionIds || []).includes(position.positionId) ||
+              !isValidPortableTimeZone(church?.serviceTimeZone)) {
+            await obsoleteInvitation("candidate_no_longer_eligible");
+            return;
+          }
+          if (hasUnavailableAvailabilityAnswer(member, occurrence, church.serviceTimeZone)) {
+            await obsoleteInvitation("candidate_unavailable");
+            return;
+          }
+          let assignmentResult;
+          try {
+            assignmentResult = await buildValidatedScheduleAssignments({
+              churchId, schedule, team, position, member,
+              serviceId: intent.occurrenceId, positionSlotKey: intent.cellKey, memberId,
+              serviceDate: occurrence.serviceDate || String(occurrence.startsAt || "").slice(0, 10),
+              allowBlockout: false, allowRecurringAvailability: false, allowOccurrenceConflict: false,
+            });
+            const conflictSchedules = await listScheduleConflictCandidates({
+              transaction, db, churchId, schedule, occurrenceId: intent.occurrenceId,
+            });
+            assertNoCrossTeamScheduleAssignmentConflicts({
+              schedule, assignments: assignmentResult, schedules: conflictSchedules,
+              memberIds: new Set([memberId]), confirmedFingerprint: "",
+              targetCellKey: intent.cellKey, targetOccurrenceId: intent.occurrenceId,
+            });
+          } catch (error) {
+            if ([400, 409].includes(Number(error?.statusCode || 0))) {
+              await obsoleteInvitation("candidate_no_longer_eligible");
+              return;
+            }
+            throw error;
+          }
+          const updatedAt = nowIso();
+          const previousDecline = schedule.responses?.[intent.occurrenceId]?.[intent.cellKey] || null;
+          const responses = {
+            ...(schedule.responses || {}),
+            [intent.occurrenceId]: {
+              ...(schedule.responses?.[intent.occurrenceId] || {}),
+              [intent.cellKey]: { memberId, response: "accepted", respondedAt: updatedAt },
+            },
+          };
+          const update = {
+            assignments: assignmentResult,
+            primaryAssignmentCreatedAt: primaryAssignmentCreatedAtForChange({
+              previousAssignments: schedule.assignments || {}, assignments: assignmentResult,
+              previousCreatedAt: schedule.primaryAssignmentCreatedAt || {}, changedAt: updatedAt,
+            }),
+            responses, updatedAt, updatedByUid: "replacement-invitation",
+          };
+          const nextSchedule = { ...schedule, ...update };
+          const audit = {
+            originalMemberId: holderId,
+            originalResponse: previousDecline,
+            originalDeclineRespondedAt: originalResponse.respondedAt,
+            originalAssignmentCreatedAt: schedule.primaryAssignmentCreatedAt?.[intent.occurrenceId]?.[intent.cellKey] || "",
+            acceptedByMemberId: memberId,
+            acceptedAt: updatedAt,
+          };
+          if (transaction) {
+            transaction.set(db.collection(COLLECTIONS.teamSchedules).doc(intent.sourceId), update, { merge: true });
+            transaction.set(intentRef, { replacementState: "accepted", replacementResponse: "accepted",
+              replacementRespondedAt: updatedAt, replacementStateReason: "volunteer_accepted",
+              replacementResolvedAt: updatedAt, originalDeclineAudit: audit, updatedAt }, { merge: true });
+            transaction.set(claimRef, { status: "released", releasedAt: updatedAt }, { merge: true });
+          } else {
+            await setDoc(COLLECTIONS.teamSchedules, intent.sourceId, update, { merge: true });
+            await setDoc(COLLECTIONS.notificationIntents, invitationId, { replacementState: "accepted",
+              replacementResponse: "accepted", replacementRespondedAt: updatedAt,
+              replacementStateReason: "volunteer_accepted", replacementResolvedAt: updatedAt,
+              originalDeclineAudit: audit, updatedAt }, { merge: true });
+            await setDoc(COLLECTIONS.notificationBatches, claimId, { status: "released", releasedAt: updatedAt }, { merge: true });
+          }
+          updatedSchedule = nextSchedule;
+          outcome = "accepted";
+        };
+        if (db) await db.runTransaction((transaction) => apply(transaction));
+        else await enqueueInMemoryScheduleSave("replacement:" + invitationId, () => apply());
+        if (outcome === "obsolete" && initialIntent.replacementState !== "obsolete") {
+          return res.status(409).json({ success: false, state: "obsolete",
+            errorMessage: "This invitation is no longer available. Ask your team lead for another invitation." });
+        }
+        if (outcome === "accepted" && updatedSchedule) {
+          await notifyAssignmentResponse(updatedSchedule);
+          await emitPublicPlansForScheduleOccurrence({ churchId, occurrence: (updatedSchedule.occurrences || []).find(
+            (row) => row?.occurrenceId === initialIntent.occurrenceId,
+          ), revision: updatedSchedule.updatedAt });
+        }
+        const savedResponse = ["accepted", "declined"].includes(outcome) ? outcome : initialIntent.replacementResponse || "";
+        return res.json({ success: true, state: outcome || "obsolete", response: savedResponse });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not save this invitation response.");
       }
     },
 
@@ -18701,7 +21706,7 @@ export const createTeamsAuthHandlers = ({
         const rosterMember = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
         if (rosterMember?.archivedAt) throw httpError(404, "That schedule is no longer available.");
 
-        const { schedule, applied } = await writeAssignmentResponses({
+        const { schedule, applied, changed, changedTargets } = await writeAssignmentResponses({
           churchId,
           scheduleId,
           memberId,
@@ -18711,7 +21716,7 @@ export const createTeamsAuthHandlers = ({
         // A response updates the schedule response record only. Declines expose
         // a vacancy to the scheduler; they never address a replacement message
         // to the volunteer who declined, and accepts do not send confirmations.
-        if (response === "accepted") {
+        if (changed && response === "accepted") {
           try {
             await saveNotificationEventIntents({
               churchId,
@@ -18729,8 +21734,25 @@ export const createTeamsAuthHandlers = ({
               error,
             );
           }
+          for (const target of changedTargets) {
+            try {
+              await closeResolvedReplacementInvitations({
+                churchId,
+                scheduleId,
+                ...target,
+              });
+            } catch (error) {
+              logAuthEvent("warn", "schedule.replacement.close-after-accept-error", {
+                churchId,
+                scheduleId,
+                occurrenceId: target.occurrenceId,
+                cellKey: target.cellKey,
+                errorMessage: error?.message || "close failed",
+              });
+            }
+          }
         }
-        await notifyAssignmentResponse(schedule);
+        if (changed) await notifyAssignmentResponse(schedule);
 
         return res.json({
           success: true,
@@ -18838,10 +21860,30 @@ export const createTeamsAuthHandlers = ({
      * dispatch work; both write through here so the two can never disagree.
      */
     async getMyVolunteerAvailability(req, res) {
+      const endpointStartedAt = performance.now();
       try {
+        const identityStartedAt = performance.now();
         const identity = await resolveHumanVolunteer(req);
-        if (!identity.memberId) return res.json({ success: true, requests: [] });
-        return res.json(await getVolunteerAvailability(identity));
+        const identityResolutionMs = performance.now() - identityStartedAt;
+        const options = {
+          summaryOnly: req.query?.summary === "1",
+          historyOnly: req.query?.history === "1",
+          includeMemberSnapshot: req.query?.includeMemberSnapshot === "1",
+          recipientId: typeof req.query?.recipientId === "string"
+            ? req.query.recipientId.trim()
+            : "",
+          endpointStartedAt,
+          identityResolutionMs,
+        };
+        if (!identity.memberId) {
+          return res.json({
+            success: true,
+            requests: [],
+            schedulingPreferences: null,
+            ...(options.summaryOnly ? { requestSummaries: [] } : {}),
+          });
+        }
+        return res.json(await getVolunteerAvailability(identity, options));
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not load your availability requests.");
       }
@@ -18855,6 +21897,20 @@ export const createTeamsAuthHandlers = ({
         return res.json(await submitVolunteerAvailability(identity, req.body));
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not save your availability.");
+      }
+    },
+
+    async updateMySchedulingPreferences(req, res) {
+      try {
+        await assertCsrf(req);
+        const identity = await resolveHumanVolunteer(req);
+        if (!identity.memberId) {
+          if (identity.hasArchivedLinkedMember) throw httpError(403, "Your member record is archived. Ask an admin to restore it.");
+          throw httpError(404, "Your account is not linked to a team member yet.");
+        }
+        return res.json(await saveVolunteerSchedulingPreferences(identity, req.body));
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not save your scheduling preferences.");
       }
     },
 
@@ -19109,6 +22165,58 @@ export const createTeamsAuthHandlers = ({
       }
     },
 
+    async getIntakeFormDefaults(req, res) {
+      try {
+        const churchId = req.params.churchId;
+        // Same broad/scoped edit access as the availability workspace. Never
+        // return the church document itself to a scoped editor.
+        const { scoped } = await requireMessagingHistoryAccess(req, churchId);
+        const church = await getDoc(COLLECTIONS.churches, churchId);
+        if (!church) throw httpError(404, "Church settings were not found.");
+        return res.json({ success: true, ...readIntakeFormDefaults(church), canEdit: !scoped });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load form defaults.");
+      }
+    },
+
+    async saveIntakeFormDefaults(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        await requireTeamsEdit(req, churchId);
+        const { purpose, revision, settings } = req.body || {};
+        if (!["general_intake", "team_availability"].includes(purpose) || typeof revision !== "string") {
+          throw httpError(400, "Choose a form purpose and load its current defaults.");
+        }
+        const normalized = validateIntakeFormDefaults(settings, purpose);
+        const db = requireFirestore();
+        const commit = async (church, transaction = null) => {
+          await requireTeamsEdit(req, churchId);
+          if (!church) throw httpError(404, "Church settings were not found.");
+          const current = readIntakeFormDefaults(church);
+          if (current.revisions[purpose] !== revision) {
+            throw httpError(409, "Form defaults changed in another session. Reload defaults before saving again. Your form draft has been kept.");
+          }
+          const update = {
+            intakeFormDefaults: { ...current.defaults, [purpose]: normalized },
+            intakeFormDefaultsRevisions: { ...current.revisions, [purpose]: crypto.randomUUID() },
+          };
+          if (transaction) transaction.update(db.collection(COLLECTIONS.churches).doc(churchId), update);
+          else await updateDocFields(COLLECTIONS.churches, churchId, update);
+          return readIntakeFormDefaults(update);
+        };
+        const saved = db
+          ? await db.runTransaction(async (transaction) => {
+              const snap = await transaction.get(db.collection(COLLECTIONS.churches).doc(churchId));
+              return commit(snap.exists ? snap.data() : null, transaction);
+            })
+          : await withChurchSettingsWriteLock(churchId, async () => commit(await getDoc(COLLECTIONS.churches, churchId)));
+        return res.json({ success: true, ...saved, canEdit: true });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not save form defaults.");
+      }
+    },
+
     async createTeamIntakeForm(req, res) {
       try {
         await assertCsrf(req);
@@ -19133,9 +22241,57 @@ export const createTeamsAuthHandlers = ({
           updatedAt: now,
           updatedByUid: admin.user.uid,
         };
-        await setDoc(COLLECTIONS.teamIntakeForms, formId, form, {
-          merge: false,
-        });
+        if (payload.purpose === "team_availability") {
+          const teamIds = normalizeIdArray(payload.teamIds).sort();
+          if (!teamIds.length || teamIds.length > 25) {
+            throw httpError(400, "Choose between one and 25 teams for an availability form.");
+          }
+          const church = await getChurchById(req.params.churchId);
+          const timeZone = church?.serviceTimeZone || "UTC";
+          const db = requireFirestore();
+          if (db) {
+            await db.runTransaction(async (transaction) => {
+              const guardRefs = teamIds.map((teamId) => db.collection(COLLECTIONS.teamAvailabilityFormCreationGuards)
+                .doc(availabilityFormGuardId(req.params.churchId, teamId)));
+              const guardSnapshots = await Promise.all(guardRefs.map((ref) => transaction.get(ref)));
+              const formQueries = teamIds.map((teamId) => db.collection(COLLECTIONS.teamIntakeForms)
+                .where("churchId", "==", req.params.churchId)
+                .where("purpose", "==", "team_availability")
+                .where("active", "==", true)
+                .where("teamIds", "array-contains", teamId)
+                .where("endDate", ">=", payload.startDate)
+                .limit(501));
+              const formSnapshots = await Promise.all(formQueries.map((query) => transaction.get(query)));
+              if (formSnapshots.some((snapshot) => snapshot.size > 500)) {
+                throw httpError(409, "The active availability form scope exceeded its safe review limit.");
+              }
+              const existingForms = [...new Map(formSnapshots.flatMap((snapshot) => snapshot.docs)
+                .map((snapshot) => [snapshot.id, { formId: snapshot.id, ...snapshot.data() }])).values()];
+              assertAvailabilityFormCreationIsUnambiguous({ requested: form, existingForms, timeZone });
+              transaction.create(db.collection(COLLECTIONS.teamIntakeForms).doc(formId), form);
+              guardRefs.forEach((ref, index) => transaction.set(ref, {
+                churchId: req.params.churchId,
+                teamId: teamIds[index],
+                revision: Number(guardSnapshots[index].exists ? guardSnapshots[index].data().revision || 0 : 0) + 1,
+                lastFormId: formId,
+                updatedAt: now,
+              }, { merge: false }));
+            });
+          } else {
+            await withMemoryAvailabilityFormCreationLock(async () => {
+              const existingForms = await queryDocs(COLLECTIONS.teamIntakeForms, [
+                { field: "churchId", value: req.params.churchId },
+                { field: "purpose", value: "team_availability" },
+                { field: "active", value: true },
+              ], { limit: 501 });
+              if (existingForms.length > 500) throw httpError(409, "The active availability form scope exceeded its safe review limit.");
+              assertAvailabilityFormCreationIsUnambiguous({ requested: form, existingForms, timeZone });
+              await setDoc(COLLECTIONS.teamIntakeForms, formId, form, { merge: false });
+            });
+          }
+        } else {
+          await setDoc(COLLECTIONS.teamIntakeForms, formId, form, { merge: false });
+        }
         await addSecurityEvent({
           type: "team_intake_form_created",
           churchId: req.params.churchId,
@@ -19567,6 +22723,7 @@ export const createTeamsAuthHandlers = ({
               churchId: req.params.churchId,
               members: selectedMembers,
               teams,
+              positions,
             },
           );
           responseRecipients = committedRecipients.map((recipient) =>
@@ -19615,16 +22772,13 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           form,
         );
-        const teams = form.purpose === "team_availability"
-          ? await listTeamCollectionForChurch(
-              COLLECTIONS.teams,
-              "teamId",
-              req.params.churchId,
-            )
-          : [];
+        const scopeRecords = form.purpose === "team_availability"
+          ? await getTeamAvailabilityScopeRecords({ form, members: [member] })
+          : { teams: [], positions: [] };
+        const { teams, positions } = scopeRecords;
         if (
           form.purpose === "team_availability" &&
-          !assertMemberWithinIntakeFormScope({ form, member, positions: [], teams })
+          !assertMemberWithinIntakeFormScope({ form, member, positions, teams })
         ) {
           throw httpError(404, "Individual request not found.");
         }
@@ -19633,7 +22787,7 @@ export const createTeamsAuthHandlers = ({
         const ensured = await ensureTeamIntakeRecipientToken(
           recipient,
           admin.user.uid,
-          { form, member, teams },
+          { form, member, teams, positions },
         );
         const update = {
           ...(markCopied
@@ -19769,20 +22923,21 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           form,
         );
-        if (
-          form.purpose === "team_availability" &&
-          !assertMemberWithinIntakeFormScope({
+        if (form.purpose === "team_availability") {
+          const member = await getDoc(
+            COLLECTIONS.teamRosterMembers,
+            recipient.memberId,
+          );
+          if (!member || member.churchId !== req.params.churchId || member.archivedAt) {
+            throw httpError(404, "Individual request not found.");
+          }
+          const { teams, positions } = await getTeamAvailabilityScopeRecords({
             form,
-            member: { memberId: recipient.memberId },
-            positions: [],
-            teams: await listTeamCollectionForChurch(
-              COLLECTIONS.teams,
-              "teamId",
-              req.params.churchId,
-            ),
-          })
-        ) {
-          throw httpError(404, "Individual request not found.");
+            members: [member],
+          });
+          if (!assertMemberWithinIntakeFormScope({ form, member, positions, teams })) {
+            throw httpError(404, "Individual request not found.");
+          }
         }
         const revokedAt = nowIso();
         await setDoc(
@@ -19906,6 +23061,12 @@ export const createTeamsAuthHandlers = ({
                 recipient: {
                   firstName: member.firstName || "there",
                   missingFields: getMissingTeamIntakeMemberDetailFields(member),
+                  ...(normalizeTeamIntakeFields(undefined, form.enabledFields).includes("availability")
+                    ? { availabilityRevision: getServiceAvailabilityRevisionSnapshot(
+                        member,
+                        getFormAvailabilityOccurrenceIds(form),
+                      ) }
+                    : {}),
                 },
               }
             : {}),
@@ -20171,6 +23332,14 @@ export const createTeamsAuthHandlers = ({
           id: req.params.positionId,
           adminUserId: admin.user.uid,
         });
+        for (const [occurrenceId, row] of Object.entries(existing.assignments || {})) {
+          for (const [cellKey, cell] of Object.entries(row || {})) {
+            const holderId = readAssignmentCellHolderId(cell);
+            if (!holderId || readAssignmentResponse(existing.responses?.[occurrenceId]?.[cellKey], holderId).response !== "declined") continue;
+            await closeResolvedReplacementInvitations({ churchId: req.params.churchId,
+              scheduleId: existing.scheduleId, occurrenceId, cellKey });
+          }
+        }
         await addSecurityEvent({
           type: "team_position_archived",
           churchId: req.params.churchId,
@@ -21394,6 +24563,7 @@ export const createTeamsAuthHandlers = ({
         const schedule = await syncScheduleResponsesToAssignments(saved);
         const removedEntries = [];
         const addedEntries = [];
+        const changedCells = [];
         for (const occurrenceId of new Set([
           ...Object.keys(existing.assignments || {}),
           ...Object.keys(schedule.assignments || {}),
@@ -21415,6 +24585,7 @@ export const createTeamsAuthHandlers = ({
                 ? afterCell
                 : afterCell?.primaryMemberId || "";
             if (beforeId === afterId) continue;
+            changedCells.push({ occurrenceId, cellKey });
             if (beforeId)
               removedEntries.push({
                 memberId: beforeId,
@@ -21450,21 +24621,19 @@ export const createTeamsAuthHandlers = ({
             error,
           );
         }
-        if (schedule.sentAt) {
-          for (const entry of addedEntries) {
-            try {
-              await closeResolvedReplacementInvitations({
-                churchId: req.params.churchId,
-                scheduleId: schedule.scheduleId,
-                occurrenceId: entry.occurrenceId,
-                cellKey: entry.cellKey,
-              });
-            } catch (error) {
-              console.error(
-                "Could not close resolved replacement invitation",
-                error,
-              );
-            }
+        for (const entry of changedCells) {
+          try {
+            await closeResolvedReplacementInvitations({
+              churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId,
+              occurrenceId: entry.occurrenceId,
+              cellKey: entry.cellKey,
+            });
+          } catch (error) {
+            console.error(
+              "Could not close resolved replacement invitation",
+              error,
+            );
           }
         }
         await addSecurityEvent({
@@ -21823,7 +24992,7 @@ export const createTeamsAuthHandlers = ({
         if (!isValidPortableTimeZone(serviceTimeZone)) {
           throw httpError(400, "Choose a valid IANA timezone.");
         }
-        const serviceTimeZoneRevision = await withChurchServiceTimeZoneWriteLock(
+        const serviceTimeZoneRevision = await withChurchSettingsWriteLock(
           churchId,
           async () => {
             // A second check keeps a permission or device revocation that
@@ -21841,6 +25010,7 @@ export const createTeamsAuthHandlers = ({
               await updateDocFields(COLLECTIONS.churches, churchId, {
                 serviceTimeZone,
                 serviceTimeZoneRevision: revision,
+                serviceTimeZoneUpdatedAt: nowIso(),
               });
               invalidateChurchServiceTimeZone(churchId);
               emitChurchServiceTimeZoneInvalidation(churchId, revision);
@@ -23307,12 +26477,44 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           existing.teamId,
         );
+        const expectedDeclinedAssignment = req.body?.expectedDeclinedAssignment
+          ? {
+              occurrenceId: normalizeShortText(req.body.expectedDeclinedAssignment.occurrenceId, { max: 260 }),
+              cellKey: normalizeShortText(req.body.expectedDeclinedAssignment.cellKey, { max: 260 }),
+              originalMemberId: normalizeShortText(req.body.expectedDeclinedAssignment.originalMemberId, { max: 160 }),
+            }
+          : null;
+        const serviceId = String(req.body?.serviceId || "").trim();
+        const positionSlotKey = String(req.body?.positionSlotKey || "").trim();
+        const requestedMemberId = req.body?.memberId == null ? "" : String(req.body.memberId);
+        if (expectedDeclinedAssignment) {
+          if (
+            !expectedDeclinedAssignment.occurrenceId ||
+            !expectedDeclinedAssignment.cellKey ||
+            !expectedDeclinedAssignment.originalMemberId ||
+            expectedDeclinedAssignment.occurrenceId !== serviceId ||
+            expectedDeclinedAssignment.cellKey !== positionSlotKey ||
+            !requestedMemberId ||
+            req.body?.guest ||
+            req.body?.shadowAction
+          ) {
+            throw httpError(400, "The declined assignment review is invalid. Reopen the recommendation and try again.");
+          }
+          await validateReplacementCandidate({
+            churchId: req.params.churchId,
+            scheduleId: req.params.scheduleId,
+            occurrenceId: serviceId,
+            cellKey: positionSlotKey,
+            memberId: requestedMemberId,
+            originalMemberId: expectedDeclinedAssignment.originalMemberId,
+          });
+        }
         const schedule = await updateTeamScheduleAssignmentInStore({
           churchId: req.params.churchId,
           scheduleId: req.params.scheduleId,
-          serviceId: String(req.body?.serviceId || "").trim(),
-          positionSlotKey: String(req.body?.positionSlotKey || "").trim(),
-          memberId: req.body?.memberId == null ? "" : String(req.body.memberId),
+          serviceId,
+          positionSlotKey,
+          memberId: requestedMemberId,
           guest: req.body?.guest,
           serviceDate: normalizeOptionalPlainDate(
             req.body?.serviceDate,
@@ -23327,6 +26529,7 @@ export const createTeamsAuthHandlers = ({
             req.body?.allowRecurringAvailability,
           ),
           allowCrossTeamConflict: normalizeAllowOccurrenceConflict(req.body),
+          expectedDeclinedAssignment,
           adminUserId: admin.user.uid,
         });
         const changedOccurrenceId = String(req.body?.serviceId || "").trim();
@@ -23343,22 +26546,22 @@ export const createTeamsAuthHandlers = ({
           typeof currentCell === "string"
             ? currentCell
             : currentCell?.primaryMemberId || "";
-        if (schedule.sentAt && currentMemberId !== previousMemberId) {
-          if (currentMemberId) {
-            try {
-              await closeResolvedReplacementInvitations({
-                churchId: req.params.churchId,
-                scheduleId: schedule.scheduleId,
-                occurrenceId: changedOccurrenceId,
-                cellKey: changedCellKey,
-              });
-            } catch (error) {
-              console.error(
-                "Could not close resolved replacement invitation",
-                error,
-              );
-            }
+        if (currentMemberId !== previousMemberId) {
+          try {
+            await closeResolvedReplacementInvitations({
+              churchId: req.params.churchId,
+              scheduleId: schedule.scheduleId,
+              occurrenceId: changedOccurrenceId,
+              cellKey: changedCellKey,
+            });
+          } catch (error) {
+            console.error(
+              "Could not close resolved replacement invitation",
+              error,
+            );
           }
+        }
+        if (schedule.sentAt && currentMemberId !== previousMemberId) {
           try {
             if (previousMemberId) {
               await saveNotificationEventIntents({

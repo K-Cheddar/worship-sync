@@ -1,9 +1,10 @@
-import type { NotificationIntent, TeamRosterMember } from "../../../api/authTypes";
+import type { NotificationIntent, PublishedScheduleNotificationStatus, TeamRosterMember } from "../../../api/authTypes";
 import Button from "../../../components/Button/Button";
 import Drawer from "../../../components/Drawer/Drawer";
 import { scheduleMemberName } from "../teamsUtils";
 import ScheduleReplacementInvitationForm, { type ScheduleReplacementVacancy } from "./ScheduleReplacementInvitationForm";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
+import { isReplacementInvitationResolved } from "./scheduleDeclines";
 
 type ScheduleMessageCounts = {
   requested: number;
@@ -14,12 +15,23 @@ type ScheduleMessageCounts = {
   responded: number;
   waiting: number;
   optedOut: number;
+  emailAccepted: number;
+  emailPending: number;
+  emailNeedsReview: number;
+  smsAccepted?: number;
+  smsPending?: number;
+  smsNeedsReview?: number;
+  smsFailed?: number;
+  smsUncertain?: number;
+  smsReviewRequired?: number;
+  smsSegments?: number;
 };
 
 type ScheduleMessagesPanelProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   intents: NotificationIntent[];
+  publishedScheduleNotification: PublishedScheduleNotificationStatus | null;
   members: TeamRosterMember[];
   duplicateFirstNames: Set<string>;
   counts: ScheduleMessageCounts;
@@ -29,12 +41,25 @@ type ScheduleMessagesPanelProps = {
   getVolunteerResponse: (intent: NotificationIntent) => string;
   onSend: (intent: NotificationIntent) => void;
   onCloseInvitation: (intent: NotificationIntent) => void;
+  onReviewReplacementEmail?: (intent: NotificationIntent) => void;
   onLoadOlder: () => void;
   replacementVacancies?: ScheduleReplacementVacancy[];
-  onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string) => Promise<void>;
+  onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string, channel: "sms" | "email") => Promise<void>;
+  replacementPrefill?: { occurrenceId: string; cellKey: string; memberId: string };
 };
 
 const deliveryStatusLabel = (intent: NotificationIntent) => {
+  if (intent.channel === "email") {
+    if (intent.status === "sent") return "Accepted by provider";
+    if (["unknown", "review_required"].includes(intent.status)) return "Needs review";
+    if (intent.status === "retryable_failure") return "Retry pending";
+    if (intent.status === "failed") return "Failed";
+    if (intent.status === "suppressed") return "Not sent";
+    if (intent.status === "sending") return "Sending";
+    if (intent.status === "ready" && intent.preparationEligibility) return "Eligibility check pending";
+    if (intent.status === "ready") return "Queued";
+    return intent.status;
+  }
   const status = intent.attemptStatus || intent.status;
   const wasSent = intent.status === "sent" || ["accepted", "sent", "delivered", "undelivered"].includes(status);
   if (!wasSent && (intent.status === "unknown" || intent.attemptOutcome === "unknown")) {
@@ -52,10 +77,19 @@ const deliveryStatusLabel = (intent: NotificationIntent) => {
   return status;
 };
 
+const preparationEligibilityLabel = (reason: string) => ({
+  email_contact_unavailable: "No email address was available at preparation.",
+  email_preference_disabled: "Schedule email was turned off for this account at preparation.",
+  account_not_active: "The linked account was inactive at preparation.",
+  assignment_not_current: "The assignment was not on the active roster at preparation.",
+  guest_assignment_unsupported: "Guest assignments are not included in automatic schedule email.",
+}[reason] || "This recipient was not eligible at preparation.");
+
 const ScheduleMessagesPanel = ({
   open,
   onOpenChange,
   intents,
+  publishedScheduleNotification,
   members,
   duplicateFirstNames,
   counts,
@@ -65,9 +99,11 @@ const ScheduleMessagesPanel = ({
   getVolunteerResponse,
   onSend,
   onCloseInvitation,
+  onReviewReplacementEmail,
   onLoadOlder,
   replacementVacancies = [],
   onPrepareReplacement,
+  replacementPrefill,
 }: ScheduleMessagesPanelProps) => (
   <Drawer
     isOpen={open}
@@ -82,14 +118,35 @@ const ScheduleMessagesPanel = ({
   >
     <div className="mb-4 space-y-1">
       <p className="text-sm text-gray-300">
-        Assignment text messages stay in draft until you review and send each one.
+        Manual schedule texts stay in draft until you review and send them. Published schedule email and SMS follow the church and team settings.
       </p>
+      {publishedScheduleNotification ? (
+        <>
+          <p role="status" className="text-sm text-gray-300">
+            {publishedScheduleStatusText(publishedScheduleNotification)}
+          </p>
+          {publishedScheduleNotification.confirmationFollowUps ? (
+            <p role="status" className="text-sm text-gray-300">
+              {confirmationFollowUpStatusText(publishedScheduleNotification.confirmationFollowUps)}
+            </p>
+          ) : null}
+        </>
+      ) : null}
       <div
         className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-400"
         aria-label="Schedule message and response counts"
       >
         <span>Loaded {counts.requested}</span>
         <span>Sent {counts.accepted}</span>
+        <span>Schedule email accepted by provider {counts.emailAccepted}</span>
+        <span>Schedule email pending {counts.emailPending}</span>
+        <span>Schedule email needs review {counts.emailNeedsReview}</span>
+        <span>Schedule SMS accepted by provider {counts.smsAccepted || 0}</span>
+        <span>Schedule SMS queued {counts.smsPending || 0}</span>
+        <span>Schedule SMS failed {counts.smsFailed || 0}</span>
+        <span>Schedule SMS uncertain {counts.smsUncertain || 0}</span>
+        <span>Schedule SMS needs review {counts.smsReviewRequired || 0}</span>
+        <span>Schedule SMS estimated segments {counts.smsSegments || 0}</span>
         <span>Delivered {counts.delivered}</span>
         <span>Failed {counts.failed}</span>
         <span>Needs a status check {counts.uncertain}</span>
@@ -99,7 +156,7 @@ const ScheduleMessagesPanel = ({
       </div>
     </div>
 
-    {onPrepareReplacement ? <ScheduleReplacementInvitationForm vacancies={replacementVacancies} members={members} duplicateFirstNames={duplicateFirstNames} onPrepare={onPrepareReplacement} /> : null}
+    {onPrepareReplacement ? <ScheduleReplacementInvitationForm vacancies={replacementVacancies} members={members} duplicateFirstNames={duplicateFirstNames} onPrepare={onPrepareReplacement} prefill={replacementPrefill} /> : null}
     {loading && intents.length === 0 ? (
       <p className="text-sm text-gray-400" role="status">Loading schedule messages…</p>
     ) : intents.length === 0 ? (
@@ -110,23 +167,31 @@ const ScheduleMessagesPanel = ({
       <div className="space-y-2">
         {intents.map((intent) => {
           const member = members.find((item) => item.memberId === intent.memberId);
-          const assignmentResponse = intent.intentType === "schedule_initial_notification"
+          const assignmentResponse = ["schedule_initial_notification", "assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(intent.intentType)
             ? "per assignment"
             : intent.intentType === "replacement_request"
-            ? intent.replacementResolvedAt
+            ? isReplacementInvitationResolved(intent)
               ? "invitation closed"
-              : "needs a follow-up"
+              : intent.replacementResponse || (intent.replacementState === "awaiting_response" ? "awaiting response" : "needs a follow-up")
             : getVolunteerResponse(intent);
-          const label = intent.intentType === "schedule_initial_notification"
+          const label = intent.intentType === "schedule_assignment_email_notification"
+            ? "Published schedule email"
+            : intent.intentType === "schedule_initial_notification"
             ? "Schedule text message"
             : intent.intentType === "assignment_notification"
             ? "Assignment text message"
             : intent.intentType === "assignment_confirmation"
               ? "Assignment response message"
+              : intent.intentType === "assignment_confirmation_follow_up"
+                ? "Assignment confirmation follow-up email"
+                : intent.intentType === "upcoming_service_reminder"
+                  ? "Upcoming service reminder email"
               : intent.intentType === "schedule_change"
                 ? "Schedule change"
                 : "Replacement invitation";
-          const actionable = intent.intentType !== "schedule_initial_notification" && ["preview", "ready"].includes(intent.status) && intent.previewEligible !== false;
+          const actionable = intent.channel !== "email" && intent.intentType !== "schedule_initial_notification" && ["preview", "ready"].includes(intent.status) && intent.previewEligible !== false;
+          const replacementEmailReviewable = intent.channel === "email" && intent.intentType === "replacement_request" &&
+            intent.replacementState === "preparation" && ["ready", "failed", "retryable_failure"].includes(intent.status);
 
           return (
             <article key={intent.intentId} className="rounded border border-gray-700 px-3 py-2">
@@ -135,7 +200,7 @@ const ScheduleMessagesPanel = ({
                   <p className="text-sm text-gray-100">
                     {label} ·{" "}
                     <MemberNameWithIndicator
-                      name={member ? scheduleMemberName(member, duplicateFirstNames) : "Roster member"}
+                      name={member ? scheduleMemberName(member, duplicateFirstNames) : intent.recipientType === "guest" ? "Guest volunteer" : "Roster member"}
                       memberId={intent.memberId}
                       nameClassName="text-sm text-gray-100"
                     />
@@ -154,7 +219,17 @@ const ScheduleMessagesPanel = ({
                     Send text message
                   </Button>
                 ) : null}
-                {intent.intentType === "replacement_request" && !intent.replacementResolvedAt && !["sending", "unknown"].includes(intent.status) ? (
+                {replacementEmailReviewable && onReviewReplacementEmail ? (
+                  <Button
+                    variant="secondary"
+                    disabled={Boolean(sendingIntentId)}
+                    isLoading={sendingIntentId === intent.intentId}
+                    onClick={() => onReviewReplacementEmail(intent)}
+                  >
+                    Review email
+                  </Button>
+                ) : null}
+                {intent.intentType === "replacement_request" && !isReplacementInvitationResolved(intent) && !["sending", "unknown"].includes(intent.status) ? (
                   <Button
                     variant="textLink"
                     disabled={Boolean(sendingIntentId)}
@@ -165,14 +240,33 @@ const ScheduleMessagesPanel = ({
                   </Button>
                 ) : null}
               </div>
-              {intent.replacementResolvedAt ? (
-                <p className="mt-1 text-xs text-gray-400">Invitation closed · delivery history retained</p>
+              {intent.intentType === "replacement_request" ? (
+                <p className="mt-1 text-xs text-gray-300">
+                  {intent.replacementState === "awaiting_response" ? "Awaiting volunteer response" :
+                    intent.replacementState === "accepted" ? "Volunteer accepted; schedule updated" :
+                    intent.replacementState === "declined" ? "Volunteer declined" :
+                    intent.replacementState === "expired" ? "Invitation expired" :
+                    intent.replacementState === "canceled" ? "Invitation canceled" :
+                    intent.replacementState === "obsolete" ? "Vacancy changed; invitation closed" :
+                    intent.replacementState === "delivery_review_required" ? "Delivery needs review" :
+                    intent.replacementResolvedAt ? "Invitation closed" : "Invitation prepared"}
+                  {intent.replacementExpiresAt ? ` · Expires ${new Date(intent.replacementExpiresAt).toLocaleString()}` : ""}
+                  {intent.replacementResolvedAt ? " · delivery history retained" : ""}
+                </p>
               ) : null}
               {intent.messagePreview ? (
                 <p className="mt-2 break-words text-xs text-gray-300">{intent.messagePreview}</p>
               ) : null}
               {intent.previewError ? (
                 <p className="mt-1 text-xs text-amber-200">{intent.previewError}</p>
+              ) : null}
+              {intent.channel === "email" && (intent.reviewReason || intent.suppressionReason) ? (
+                <p className="mt-1 text-xs text-amber-200">{intent.reviewReason || intent.suppressionReason}</p>
+              ) : null}
+              {intent.channel === "email" && intent.status === "ready" && intent.preparationEligibility ? (
+                <p className="mt-1 text-xs text-amber-200">
+                  {preparationEligibilityLabel(intent.preparationEligibility)} Delivery checks current eligibility again before sending.
+                </p>
               ) : null}
               {intent.attemptOutcome === "unknown" ? (
                 <p className="mt-1 text-xs text-amber-200">
@@ -201,3 +295,100 @@ const ScheduleMessagesPanel = ({
 );
 
 export default ScheduleMessagesPanel;
+
+const publishedScheduleStatusText = (status: PublishedScheduleNotificationStatus) => {
+  const result = status.result || {};
+  const accepted = Number(result.acceptedCount || 0);
+  const pending = Number(result.pendingCount || result.retryableFailureCount || 0);
+  const eligible = Number(result.emailEligibleCount || 0);
+  const needsReview = Number(result.uncertainCount || 0) + Number(result.failedCount || 0);
+  const noContact = Number(result.noEmailContactCount || 0);
+  const preferenceSkipped = Number(result.preferenceSkippedCount || 0);
+  const otherSkipped = Number(result.suppressedCount || 0);
+  const skippedCount = noContact + preferenceSkipped + otherSkipped;
+  const skippedReasons = [
+    noContact ? `${noContact} missing email` : "",
+    preferenceSkipped ? `${preferenceSkipped} account or preference` : "",
+    otherSkipped ? `${otherSkipped} other` : "",
+  ].filter(Boolean).join(", ");
+  const skippedSummary = skippedCount ? `${skippedCount} skipped (${skippedReasons})` : "";
+  const skippedSuffix = skippedSummary ? `; ${skippedSummary}` : "";
+  if (status.channels?.sms) {
+    const smsAccepted = Number(result.smsAcceptedCount || 0);
+    const smsDelivered = Number(result.smsDeliveredCount || 0);
+    const smsPending = Number(result.smsPendingCount ?? result.smsQueuedCount ?? 0);
+    const smsPendingSegments = Number(result.smsSegmentCount || 0);
+    const smsAcceptedSegments = Number(result.smsAcceptedSegmentCount || 0);
+    const smsRecipientCount = Number(result.smsRecipientCount || result.smsEligibleCount || 0);
+    const smsEligible = Number(result.smsEligibleCount || 0);
+    const smsFailed = Number(result.smsFailedCount || 0);
+    const smsRetryableFailures = Number(result.smsRetryableFailureCount || 0);
+    const smsUncertain = Number(result.smsUncertainCount || 0);
+    const smsReview = Number(result.smsReviewRequiredCount || 0);
+    const smsExcluded = Number(result.smsExcludedCount || 0);
+    const smsFailureReasons = (result.smsFailureReasons || []).filter(Boolean).slice(0, 3);
+    const smsDetails = "SMS: " + smsEligible + " eligible of " + smsRecipientCount + " recipients; " + smsPending + " pending (" + smsPendingSegments + " estimated segments); " +
+      smsAccepted + " accepted by provider (" + smsAcceptedSegments + " estimated segments); provider reports " + smsDelivered + " delivered; " +
+      smsFailed + " failed (" + smsRetryableFailures + " retryable); " + smsUncertain + " uncertain (" + Number(result.smsUncertainSegmentCount || 0) + " segments); " + smsReview + " require review; " + smsExcluded + " excluded; " +
+      Number(result.smsMissingConsentCount || 0) + " missing consent; " +
+      Number(result.smsOptedOutCount || 0) + " opted out; " +
+      Number(result.smsNoMobileCount || 0) + " without a mobile; " +
+      Number(result.smsSharedNumberCount || 0) + " shared numbers excluded;" +
+      (smsFailureReasons.length ? " Reasons: " + smsFailureReasons.join("; ") + "." : "");
+    const readiness = !status.smsMessagingReady ? " " + (status.smsMessagingReadinessMessage || "Church SMS messaging is not ready.") :
+      !status.smsServerGateEnabled ? " The automatic SMS server gate is off." : "";
+    if (status.actionState === "completed") {
+      return (status.channels.email
+        ? accepted + " email" + (accepted === 1 ? "" : "s") + " accepted by provider; "
+        : "Email not selected; ") + smsDetails + readiness +
+        " Provider acceptance does not confirm handset delivery.";
+    }
+    if (status.actionState === "claimed" || status.actionState === "pending" ||
+        status.actionState === "retryable_failure") {
+      return "Published schedule notification is queued. " + smsDetails + readiness;
+    }
+    if (status.actionState === "review_required") {
+      return smsDetails + " " + (status.lastError || result.reason || "Review delivery history.") + readiness;
+    }
+    if (status.actionState === "skipped") {
+      return "No published schedule notification remains queued. " +
+        (status.lastError || result.reason || "The notification was skipped.") + readiness;
+    }
+    return status.published === false
+      ? "SMS will be considered when a leader publishes this schedule. " + smsDetails + readiness
+      : "No SMS was queued for this publication. Enabling channels does not catch up earlier publications. " + readiness;
+  }
+  if (status.actionState === "completed") {
+    return `${accepted} schedule email${accepted === 1 ? "" : "s"} accepted by the provider${skippedSuffix}. Provider acceptance does not confirm inbox delivery.`;
+  }
+  if (status.actionState === "claimed" || status.actionState === "pending") {
+    return `Initial schedule email is queued${eligible ? ` for ${eligible} eligible volunteer${eligible === 1 ? "" : "s"}` : ""}${accepted ? `; ${accepted} accepted by provider` : ""}${pending ? `; ${pending} pending` : ""}${skippedSuffix}.`;
+  }
+  if (status.actionState === "retryable_failure") {
+    return `${accepted} schedule email${accepted === 1 ? "" : "s"} accepted by the provider; ${pending || 1} will retry${skippedSuffix}.`;
+  }
+  if (status.actionState === "review_required") {
+    return `${needsReview || 1} schedule email${needsReview === 1 ? "" : "s"} need review${skippedSuffix}. ${status.lastError || result.reason || "Check the message status below."}`;
+  }
+  if (status.actionState === "skipped") {
+    return `No unsent schedule email remains. ${status.lastError || result.reason || "The notification was skipped."}`;
+  }
+  if (!status.enabled) {
+    return status.published === false
+      ? "Automatic schedule email is off. Publishing will not send email."
+      : "Automatic schedule email was off when this schedule was published. Older publications are not sent later.";
+  }
+  return status.published === false
+    ? "Eligible volunteers will be queued for email when this schedule is published."
+    : "No automatic email was queued when this schedule was published. Enabling notifications does not catch up earlier publications.";
+};
+
+const confirmationFollowUpStatusText = (summary: NonNullable<PublishedScheduleNotificationStatus["confirmationFollowUps"]>) => {
+  const countLabel = (count: number, singular: string, plural = `${singular}s`) => `${count} ${count === 1 ? singular : plural}`;
+  const due = summary.nextEligibleAt
+    ? ` Next follow-up eligible ${new Date(summary.nextEligibleAt).toLocaleString()}.`
+    : "";
+  const unansweredVerb = summary.unansweredRecipientCount === 1 ? "has" : "have";
+  const overflow = summary.reviewRequired ? " Some follow-up history needs review because the status limit was reached." : "";
+  return `Confirmation follow-ups are ${summary.enabled ? "enabled" : "disabled"}: ${countLabel(summary.unansweredRecipientCount, "volunteer")} ${unansweredVerb} ${countLabel(summary.unansweredAssignmentCount, "unanswered assignment")}; ${countLabel(summary.queuedRecipientCount, "volunteer")} queued (${countLabel(summary.queuedAssignmentCount, "assignment")}); ${countLabel(summary.acceptedRecipientCount, "email")} accepted by provider (${countLabel(summary.acceptedAssignmentCount, "assignment")}); ${countLabel(summary.suppressedRecipientCount, "volunteer")} suppressed (${countLabel(summary.suppressedAssignmentCount, "assignment")}); ${countLabel(summary.reviewRecipientCount, "volunteer")} need review (${countLabel(summary.reviewAssignmentCount, "assignment")}).${due}${overflow}`;
+};

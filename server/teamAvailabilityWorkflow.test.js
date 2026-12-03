@@ -3,9 +3,14 @@ process.env.FIREBASE_PROJECT_ID = "";
 process.env.FIREBASE_CLIENT_EMAIL = "";
 process.env.FIREBASE_PRIVATE_KEY = "";
 process.env.RESEND_API_KEY = "";
+process.env.SCHEDULING_AUTOMATION_SMS_ENABLED = "false";
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { configureTwilioTestEnvironment, createReadyChurchMessagingConfig } from "./testSmsConfiguration.js";
+import { schedulingSettingsIdFor } from "./schedulingCycles.js";
+
+configureTwilioTestEnvironment();
 
 const {
   authHandlers,
@@ -121,6 +126,43 @@ const dateFromToday = (days) => {
   return date.toISOString().slice(0, 10);
 };
 
+test("church messaging status is church-admin-only and separates manual availability from automatic authorization", async () => {
+  const admin = await createHumanContext("messaging_status_admin");
+  const config = createReadyChurchMessagingConfig({
+    churchId: admin.churchId,
+    senderPhoneNumber: "+19545550991",
+    manualSmsEnabled: false,
+  });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, admin.churchId, {
+    ...config,
+    authToken: "never-return-this",
+  }, { merge: false });
+  const settingsId = schedulingSettingsIdFor({ churchId: admin.churchId });
+  await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, settingsId, {
+    settingsId, churchId: admin.churchId, teamId: null, scopeType: "church_defaults",
+    automaticSmsDeliveryEnabled: true,
+  }, { merge: false });
+
+  const response = await callHandler(authHandlers.getChurchSmsMessagingStatus, { context: admin });
+  assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
+  assert.equal(response.payload.messaging.providerReady, true);
+  assert.equal(response.payload.messaging.manualSmsEnabled, false);
+  assert.equal(response.payload.messaging.manualSmsAvailable, false);
+  assert.equal(response.payload.messaging.automaticSmsAuthorized, true);
+  assert.equal(response.payload.messaging.automaticSmsServerGateEnabled, false);
+  assert.equal(response.payload.messaging.automaticSmsAvailable, false);
+  assert.match(response.payload.messaging.automaticSmsReadinessMessage, /server gate is off/i);
+  assert.doesNotMatch(JSON.stringify(response.payload), /never-return-this|TWILIO_WEBHOOK|AC[a-f0-9]{32}|MG[a-f0-9]{32}/i);
+
+  const member = await createHumanContext("messaging_status_member", {
+    churchId: admin.churchId,
+    role: "member",
+    permissions: { teams: "view" },
+  });
+  const denied = await callHandler(authHandlers.getChurchSmsMessagingStatus, { context: member });
+  assert.equal(denied.statusCode, 403);
+});
+
 const makeAvailabilityForm = (teamIds, name = "Team availability") => {
   const startDate = dateFromToday(0);
   const serviceDate = dateFromToday(14);
@@ -179,14 +221,9 @@ test("selected-Team availability creation, read, SMS, and response application s
     notes: "another Team's note",
   }, { merge: true });
   await seedSmsConsentForServerTests({ churchId: owner.churchId, phoneNumber, status: "opted_in" });
-  await setDoc(COLLECTIONS.churchMessagingConfigs, owner.churchId, {
-    churchId: owner.churchId,
-    provider: "twilio",
-    providerAccountId: "AC_test",
-    messagingServiceId: "MG_test",
-    registrationStatus: "approved",
-    enabled: true,
-  }, { merge: false });
+  await setDoc(COLLECTIONS.churchMessagingConfigs, owner.churchId,
+    createReadyChurchMessagingConfig({ churchId: owner.churchId, senderPhoneNumber: "+19545550991" }),
+  { merge: false });
 
   const managerUserId = "phase3a_worship_manager";
   const worshipManager = await createHumanContext("phase3a_worship_manager", {
@@ -303,7 +340,6 @@ test("selected-Team availability creation, read, SMS, and response application s
     firstName: "Outside",
     lastName: "Member",
     positionIds: [],
-    teamMemberships: { [worship.teamId]: { teamId: worship.teamId } },
   }, { merge: false });
   assert.equal((await callHandler(authHandlers.createTeamIntakeRecipients, {
     context: worshipManager,
@@ -347,6 +383,7 @@ test("selected-Team availability creation, read, SMS, and response application s
   assert.equal(detailsOnlyUpdate.payload.form.name, "Updated availability name");
   assert.equal(detailsOnlyUpdate.payload.form.responseDeadline, dateFromToday(10));
   assert.equal(detailsOnlyUpdate.payload.form.hasIssuedRecipientRequests, true);
+  await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: false }, { merge: true });
 
   const reorderForm = await callHandler(authHandlers.createTeamIntakeForm, {
     context: owner,
@@ -394,6 +431,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     body: makeAvailabilityForm([worship.teamId]),
   });
   assert.equal(revokedRequestStillLocks.statusCode, 409);
+  await setDoc(COLLECTIONS.teamIntakeForms, reorderFormId, { active: false }, { merge: true });
 
   const generalFormPayload = {
     ...makeAvailabilityForm([worship.teamId], "General intake scope"),
@@ -458,6 +496,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     params: { teamId: av.teamId },
     body: { name: "AV", memberIds: [avMemberId] },
   })).statusCode, 200);
+  await setDoc(COLLECTIONS.teamRosterMembers, worshipMemberId, { teamMemberships: {} }, { merge: true });
   const multiTeamMemberBefore = await getDoc(COLLECTIONS.teamRosterMembers, worshipMemberId);
   const outsideAllTeamsPreview = createRes();
   await authHandlers.getTeamIntakePreview(createReq({
@@ -482,6 +521,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     params: { teamId: worship.teamId },
     body: { name: "Worship", memberIds: [worshipMemberId] },
   })).statusCode, 200);
+  await setDoc(COLLECTIONS.teamIntakeForms, multiTeamFormId, { active: false }, { merge: true });
 
   const avForm = await callHandler(authHandlers.createTeamIntakeForm, {
     context: owner,
@@ -530,6 +570,7 @@ test("selected-Team availability creation, read, SMS, and response application s
   assert.equal(JSON.stringify(scopedRead.payload).includes("another Team's note"), false);
   assert.equal(JSON.stringify(scopedRead.payload).includes(recipientToken), false);
 
+  await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: true }, { merge: true });
   const provider = createFakeSmsProvider();
   setSmsProviderForServerTests(provider);
   try {
@@ -572,6 +613,7 @@ test("selected-Team availability creation, read, SMS, and response application s
     const duplicate = await dispatch(prepared.payload.batch);
     assert.equal(duplicate.statusCode, 409);
     assert.equal(provider.calls.length, 1);
+    await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: false }, { merge: true });
 
     const scopeForm = await callHandler(authHandlers.createTeamIntakeForm, {
       context: worshipManager,
@@ -603,6 +645,7 @@ test("selected-Team availability creation, read, SMS, and response application s
       params: { teamId: worship.teamId },
       body: { name: "Worship", memberIds: [worshipMemberId] },
     })).statusCode, 200);
+    await setDoc(COLLECTIONS.teamIntakeForms, scopeForm.payload.form.formId, { active: false }, { merge: true });
 
     const permissionForm = await callHandler(authHandlers.createTeamIntakeForm, {
       context: worshipManager,
@@ -622,6 +665,8 @@ test("selected-Team availability creation, read, SMS, and response application s
     }, { merge: true });
     assert.equal((await dispatch(stalePermissionBatch.payload.batch)).statusCode, 403);
     assert.equal(provider.calls.length, 1);
+    await setDoc(COLLECTIONS.teamIntakeForms, permissionForm.payload.form.formId, { active: false }, { merge: true });
+    await setDoc(COLLECTIONS.teamIntakeForms, formId, { active: true }, { merge: true });
   } finally {
     setSmsProviderForServerTests(null);
   }

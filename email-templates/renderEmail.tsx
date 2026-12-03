@@ -2,11 +2,16 @@ import { render } from "@react-email/render";
 import React, { type ReactElement } from "react";
 import {
   AccountRestoredEmail,
+  AvailabilityRequestEmail,
+  AvailabilityReminderEmail,
+  AvailabilitySummaryEmail,
+  DraftReadyNotificationEmail,
   AdminRecoveryRequestEmail,
   InviteAcceptedAdminEmail,
   InviteEmail,
   IntakeSubmissionsDigestEmail,
   ScheduleAssignmentEmail,
+  ReplacementInvitationEmail,
   ScheduleResponsesDigestEmail,
   ServicePlanShareEmail,
   PairingSetupCodeEmail,
@@ -89,12 +94,29 @@ export async function renderScheduleAssignmentEmail(props: {
     when: string;
     positionName: string;
     teamName: string;
+    responseStatus?: "accepted" | "pending";
   }[];
   acceptUrl: string;
   declineUrl: string;
+  reviewUrl?: string;
+  confirmationFollowUp?: boolean;
+  serviceReminder?: boolean;
   scheduleUrl: string;
 }) {
   return renderEmailHtmlAndText(<ScheduleAssignmentEmail {...props} />);
+}
+
+export async function renderReplacementInvitationEmail(props: {
+  churchName: string;
+  teamName: string;
+  memberFirstName: string;
+  serviceName: string;
+  when: string;
+  positionName: string;
+  acceptUrl: string;
+  declineUrl: string;
+}) {
+  return renderEmailHtmlAndText(<ReplacementInvitationEmail {...props} />);
 }
 
 export async function renderScheduleResponsesDigestEmail(props: {
@@ -110,6 +132,54 @@ export async function renderScheduleResponsesDigestEmail(props: {
   }[];
 }) {
   return renderEmailHtmlAndText(<ScheduleResponsesDigestEmail {...props} />);
+}
+
+export async function renderAvailabilityRequestEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+}) {
+  return renderEmailHtmlAndText(<AvailabilityRequestEmail {...props} />);
+}
+
+export async function renderAvailabilityReminderEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  responseDeadline: string;
+  memberFirstName: string;
+  availabilityUrl: string;
+}) {
+  return renderEmailHtmlAndText(<AvailabilityReminderEmail {...props} />);
+}
+
+export async function renderAvailabilitySummaryEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  volunteersRequested: number;
+  responsesReceived: number;
+  responsesOutstanding: number;
+  responseDeadline: string;
+  preparationDeadline: string;
+  reviewUrl: string;
+}) {
+  return renderEmailHtmlAndText(<AvailabilitySummaryEmail {...props} />);
+}
+
+export async function renderDraftReadyNotificationEmail(props: {
+  churchName: string;
+  teamName: string;
+  periodLabel: string;
+  filledPositions: number;
+  requiredPositions: number;
+  unfilledPositions: number;
+  reviewUrl: string;
+}) {
+  return renderEmailHtmlAndText(<DraftReadyNotificationEmail {...props} />);
 }
 
 export async function renderServicePlanShareEmail(props: {
