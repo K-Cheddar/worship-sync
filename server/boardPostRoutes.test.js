@@ -20,6 +20,15 @@ import {
 import { createBoardPostRouter } from "./boardPostRoutes.js";
 import { createAppSessionGuards } from "./appSessionGuards.js";
 
+const boardFetch = (url, options = {}) => {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("origin")) headers.set("origin", "https://www.worshipsync.net");
+  if (options.method && options.method !== "GET" && !headers.has("x-board-csrf")) {
+    headers.set("x-board-csrf", "valid");
+  }
+  return fetch(url, { ...options, headers });
+};
+
 const serializeBoardPost = (post) => ({
   _id: post._id,
   _rev: post._rev,
@@ -140,6 +149,20 @@ const createFixture = () => {
       };
       return next();
     },
+    requireBoardModeration: (req, res, next) =>
+      req.appSession?.role === "admin" ||
+      req.appSession?.full ||
+      req.get("x-board-moderate") === "true"
+        ? next()
+        : res.status(403).json({ error: "Board moderation access is required." }),
+    requireMutationCsrf: (req, res, next) =>
+      req.get("x-board-csrf") === "valid"
+        ? next()
+        : res.status(403).json({ error: "Invalid CSRF token." }),
+    requirePublicBoardMutationOrigin: (req, res, next) =>
+      req.get("origin") === "https://www.worshipsync.net"
+        ? next()
+        : res.status(403).json({ error: "Unapproved origin." }),
     requireFullAppAccess: (req, res, next) =>
       req.appSession?.full
         ? next()
@@ -200,7 +223,7 @@ test("public lists ignore includeHidden and omit private Couch fields", async (t
     ownerCredentialHash: "another-private-hash",
   }));
 
-  const response = await fetch(`${fixture.baseUrl}/sunday/posts?includeHidden=true&viewerAuthorId=participant-1`);
+  const response = await boardFetch(`${fixture.baseUrl}/sunday/posts?includeHidden=true&viewerAuthorId=participant-1`);
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.posts.length, 1);
@@ -224,7 +247,7 @@ test("participant IDs cannot mutate posts; owner credentials are scoped and supp
     expiresAt: Date.now() + 90 * 24 * 60 * 60 * 1000,
   });
 
-  const participantIdOnly = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const participantIdOnly = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ authorId: "participant-1", text: "Forged edit." }),
@@ -243,14 +266,14 @@ test("participant IDs cannot mutate posts; owner credentials are scoped and supp
     "board:board-two",
     createBoardDoc({ aliasId: "sunday-two", database: "church-a", boardId: "board-two" }),
   );
-  const crossAlias = await fetch(`${fixture.baseUrl}/sunday-two/posts/${encodeURIComponent(post._id)}`, {
+  const crossAlias = await boardFetch(`${fixture.baseUrl}/sunday-two/posts/${encodeURIComponent(post._id)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ownerCredential: credential, text: "Cross board edit." }),
   });
   assert.equal(crossAlias.status, 403);
 
-  const validEdit = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const validEdit = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ownerCredential: credential, text: "Updated safely." }),
@@ -263,20 +286,20 @@ test("participant IDs cannot mutate posts; owner credentials are scoped and supp
   assert.equal(fixture.events.some((event) => JSON.stringify(event).includes(credential)), false);
   assert.ok(fixture.rateLimitCalls.some((call) => call.scope === "public-board-owner-credential-failure"));
 
-  const deleteByIdentity = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const deleteByIdentity = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "DELETE",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ authorId: "participant-1" }),
   });
   assert.equal(deleteByIdentity.status, 403);
-  const validDelete = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const validDelete = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "DELETE",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ownerCredential: credential }),
   });
   assert.equal(validDelete.status, 200);
   assert.equal(fixture.docs.get(post._id).deleted, true);
-  const repeatedDelete = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const repeatedDelete = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "DELETE",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ownerCredential: credential }),
@@ -301,7 +324,7 @@ test("owner credentials expire with the board session, and delete is owner-only"
   const alias = fixture.docs.get("alias:sunday");
   fixture.docs.set("alias:sunday", { ...alias, currentBoardId: "board-b" });
 
-  const staleSessionDelete = await fetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
+  const staleSessionDelete = await boardFetch(`${fixture.baseUrl}/sunday/posts/${encodeURIComponent(post._id)}`, {
     method: "DELETE",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ownerCredential: credential }),
@@ -310,7 +333,7 @@ test("owner credentials expire with the board session, and delete is owner-only"
   assert.equal(fixture.docs.get(post._id).deleted, false);
 });
 
-test("church admins can read and manage hidden posts only in their authorized church database", async (t) => {
+test("effective moderators can read and manage hidden posts only in their church database", async (t) => {
   const fixture = createFixture();
   t.after(fixture.close);
   const hidden = postFixture({ hidden: true, highlighted: false });
@@ -323,13 +346,13 @@ test("church admins can read and manage hidden posts only in their authorized ch
   });
   fixture.docs.set(highlighted._id, highlighted);
 
-  const anonymous = await fetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`);
+  const anonymous = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`);
   assert.equal(anonymous.status, 401);
-  const wrongChurch = await fetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
+  const wrongChurch = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
     headers: { "x-board-actor": "moderator", "x-board-database": "church-b" },
   });
   assert.equal(wrongChurch.status, 403);
-  const fullAccessMember = await fetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
+  const fullAccessMember = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
     headers: {
       "x-board-actor": "full-access-member",
       "x-board-database": "church-a",
@@ -337,8 +360,8 @@ test("church admins can read and manage hidden posts only in their authorized ch
       "x-board-role": "member",
     },
   });
-  assert.equal(fullAccessMember.status, 403);
-  const workstation = await fetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
+  assert.equal(fullAccessMember.status, 200);
+  const workstation = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
     headers: {
       "x-board-actor": "device-admin-claim",
       "x-board-database": "church-a",
@@ -347,16 +370,27 @@ test("church admins can read and manage hidden posts only in their authorized ch
       "x-board-session-kind": "workstation",
     },
   });
-  assert.equal(workstation.status, 403);
+  assert.equal(workstation.status, 200);
 
-  const authorized = await fetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
+  const boardOnlyModerator = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
+    headers: {
+      "x-board-actor": "board-only",
+      "x-board-database": "church-a",
+      "x-board-full": "false",
+      "x-board-role": "member",
+      "x-board-moderate": "true",
+    },
+  });
+  assert.equal(boardOnlyModerator.status, 200);
+
+  const authorized = await boardFetch(`${fixture.baseUrl}/admin/aliases/sunday/posts`, {
     headers: { "x-board-actor": "moderator", "x-board-database": "church-a" },
   });
   assert.equal(authorized.status, 200);
   assert.equal((await authorized.json()).posts.some((post) => post.hidden), true);
 
   const aliasBefore = structuredClone(fixture.docs.get(getAliasDocId("sunday")));
-  const aliasModeration = await fetch(
+  const aliasModeration = await boardFetch(
     `${fixture.baseUrl}/admin/posts/${encodeURIComponent(getAliasDocId("sunday"))}/hidden`,
     {
       method: "POST",
@@ -371,7 +405,40 @@ test("church admins can read and manage hidden posts only in their authorized ch
   assert.equal(aliasModeration.status, 404);
   assert.deepEqual(fixture.docs.get(getAliasDocId("sunday")), aliasBefore);
 
-  const unhide = await fetch(`${fixture.baseUrl}/admin/posts/${encodeURIComponent(hidden._id)}/hidden`, {
+  const hiddenUrl = `${fixture.baseUrl}/admin/posts/${encodeURIComponent(hidden._id)}/hidden`;
+  const missingCsrf = await fetch(hiddenUrl, {
+    method: "POST",
+    headers: {
+      origin: "https://www.worshipsync.net",
+      "content-type": "application/json",
+      "x-board-actor": "moderator",
+      "x-board-database": "church-a",
+    },
+    body: JSON.stringify({ value: false }),
+  });
+  assert.equal(missingCsrf.status, 403);
+  const invalidCsrf = await boardFetch(hiddenUrl, {
+    method: "POST",
+    headers: {
+      "x-board-actor": "moderator",
+      "x-board-database": "church-a",
+      "x-board-csrf": "invalid",
+    },
+    body: JSON.stringify({ value: false }),
+  });
+  assert.equal(invalidCsrf.status, 403);
+  const invalidOrigin = await boardFetch(hiddenUrl, {
+    method: "POST",
+    headers: {
+      "x-board-actor": "moderator",
+      "x-board-database": "church-a",
+      origin: "https://attacker.example",
+    },
+    body: JSON.stringify({ value: false }),
+  });
+  assert.equal(invalidOrigin.status, 403);
+
+  const unhide = await boardFetch(`${fixture.baseUrl}/admin/posts/${encodeURIComponent(hidden._id)}/hidden`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -383,7 +450,7 @@ test("church admins can read and manage hidden posts only in their authorized ch
   assert.equal(unhide.status, 200);
   assert.equal(fixture.docs.get(hidden._id).hidden, false);
 
-  const hiddenAgain = await fetch(`${fixture.baseUrl}/admin/posts/${encodeURIComponent(hidden._id)}/hidden`, {
+  const hiddenAgain = await boardFetch(`${fixture.baseUrl}/admin/posts/${encodeURIComponent(hidden._id)}/hidden`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -393,7 +460,7 @@ test("church admins can read and manage hidden posts only in their authorized ch
     body: JSON.stringify({ value: true }),
   });
   assert.equal(hiddenAgain.status, 403);
-  const publicDisplay = await fetch(`${fixture.baseUrl}/sunday/display-items`);
+  const publicDisplay = await boardFetch(`${fixture.baseUrl}/sunday/display-items`);
   const publicDisplayBody = await publicDisplay.json();
   assert.equal(publicDisplayBody.items.length, 1);
   assert.equal(publicDisplayBody.items[0]?.ownerCredentialHash, undefined);
@@ -402,7 +469,13 @@ test("church admins can read and manage hidden posts only in their authorized ch
 test("new public submissions return a raw owner credential once and store only its hash", async (t) => {
   const fixture = createFixture();
   t.after(fixture.close);
-  const response = await fetch(`${fixture.baseUrl}/sunday/posts`, {
+  const missingOrigin = await fetch(`${fixture.baseUrl}/sunday/posts`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ author: "Taylor", authorId: "participant-1", text: "No browser origin." }),
+  });
+  assert.equal(missingOrigin.status, 403);
+  const response = await boardFetch(`${fixture.baseUrl}/sunday/posts`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -423,7 +496,7 @@ test("new public submissions return a raw owner credential once and store only i
   assert.notEqual(record.credentialHash, body.ownerCredential);
   assert.equal(record.participantId, "participant-1");
 
-  const listed = await fetch(`${fixture.baseUrl}/sunday/posts?includeHidden=true`);
+  const listed = await boardFetch(`${fixture.baseUrl}/sunday/posts?includeHidden=true`);
   const listBody = await listed.json();
   assert.equal(listBody.posts[0].ownerCredential, undefined);
   assert.equal(listBody.posts[0].ownerCredentialHash, undefined);

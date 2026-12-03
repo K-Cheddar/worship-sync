@@ -90,6 +90,8 @@ describe("BoardPage", () => {
     });
     mockCreateBoardPost.mockResolvedValue({
       post: {} as any,
+      ownerCredential: `bpo_${"a".repeat(43)}`,
+      ownerCredentialExpiresAt: Date.now() + 60_000,
     });
 
     const user = userEvent.setup();

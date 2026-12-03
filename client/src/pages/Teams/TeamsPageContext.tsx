@@ -3,6 +3,7 @@ import { useTeamsPageState } from "./hooks/useTeamsPageState";
 import { useTeamsDomainResources } from "./hooks/useTeamsDomainResources";
 import type {
   ServicePlanTemplateRemovedEvent,
+  ServicePlanTemplatesInvalidatedEvent,
   ServicePlanTemplateUpdatedEvent,
 } from "./hooks/useTeamsLiveSync";
 import { useChurchServiceTimeZone } from "../../context/churchServiceTimeZone";
@@ -24,9 +25,12 @@ export const TeamsPageProvider = ({ children }: { children: ReactNode }) => {
   const refreshTemplates = domainResources.templates.refresh;
   const { remove: removeTemplate } = domainResources.templates;
   const onTemplateEvent = useCallback((
-    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent,
+    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent | ServicePlanTemplatesInvalidatedEvent,
   ) => {
-    if (event.type === "service-plan-template-updated") {
+    if (
+      event.type === "service-plan-template-updated" ||
+      event.type === "service-plan-templates-invalidated"
+    ) {
       if (templatesLoaded || domainResources.templates.loading) {
         void refreshTemplates().catch((error: unknown) => {
           console.error("Could not refresh service plan templates.", error);

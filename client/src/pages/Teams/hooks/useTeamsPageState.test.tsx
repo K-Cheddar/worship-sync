@@ -42,7 +42,7 @@ const emptyBootstrap = {
   success: true,
   members: [],
   positions: [],
-  teams: [],
+  teams: [] as Array<{ teamId: string; name: string; [field: string]: unknown }>,
   schedules: [],
 };
 
@@ -160,6 +160,57 @@ describe("useTeamsPageState bootstrap recovery", () => {
     await flushMicrotasks();
 
     expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1);
+    unmount();
+  });
+
+  it("does not let an older bootstrap overwrite a newer Teams invalidation refresh", async () => {
+    const older = deferred<typeof emptyBootstrap>();
+    const newer = deferred<typeof emptyBootstrap>();
+    mockGetTeamsBootstrap
+      .mockReturnValueOnce(older.promise as never)
+      .mockReturnValueOnce(newer.promise as never);
+    const { result, unmount } = renderPageState();
+    await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1));
+
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "teams-data-changed",
+      scope: "teams",
+    })));
+    act(() => jest.advanceTimersByTime(300));
+    await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      newer.resolve({ ...emptyBootstrap, teams: [{ teamId: "new", name: "New" }] });
+      await newer.promise;
+    });
+    await act(async () => {
+      older.resolve({ ...emptyBootstrap, teams: [{ teamId: "old", name: "Old" }] });
+      await older.promise;
+    });
+
+    expect(result.current.pageData.teams.map(({ teamId }) => teamId)).toEqual(["new"]);
+    unmount();
+  });
+
+  it("does not let a stale bootstrap restore Teams data after access is revoked", async () => {
+    const pendingBootstrap = deferred<typeof emptyBootstrap>();
+    mockGetTeamsBootstrap.mockReturnValueOnce(pendingBootstrap.promise as never);
+    const { result, unmount } = renderPageState();
+    await waitFor(() => expect(mockGetTeamsBootstrap).toHaveBeenCalledTimes(1));
+
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "access-revoked",
+    })));
+    await act(async () => {
+      pendingBootstrap.resolve({
+        ...emptyBootstrap,
+        teams: [{ teamId: "revoked", name: "Must stay cleared" }],
+      });
+      await pendingBootstrap.promise;
+    });
+
+    expect(result.current.accessDenied).toBe(true);
+    expect(result.current.pageData.teams).toEqual([]);
     unmount();
   });
 
@@ -847,6 +898,9 @@ describe("useTeamsPageState bootstrap recovery", () => {
         }),
       ),
     );
+    act(() =>
+      handlers.onMessage(JSON.stringify({ type: "teams-data-changed", scope: "templates" })),
+    );
 
     expect(onTemplateEvent).toHaveBeenNthCalledWith(1, {
       type: "service-plan-template-updated",
@@ -855,6 +909,9 @@ describe("useTeamsPageState bootstrap recovery", () => {
     expect(onTemplateEvent).toHaveBeenNthCalledWith(2, {
       type: "service-plan-template-removed",
       templateId: "template-1",
+    });
+    expect(onTemplateEvent).toHaveBeenNthCalledWith(3, {
+      type: "service-plan-templates-invalidated",
     });
     unmount();
   });

@@ -1,57 +1,55 @@
 # Phase 0 Security Remediation and Readiness Status
 
-**Date:** 2026-12-03 (America/New_York)
+**Updated:** 2026-12-03 (America/New_York)
 **Checkout:** `worship-sync-4`, branch `in-progress-4`
-**Scope:** Source changes and local tests only. No deployment, production settings, secrets, customer data, or live service was accessed.
+**Base HEAD:** `633b3a30624a9cf8182233bdd63eee1ced8da396`
+**Scope:** Local source and synthetic/local test fixtures only. No deployment, production data, production configuration, or live service was accessed.
 
-## Status by workstream
+## Current status
 
 | Workstream | Status | Evidence and remaining gate |
 |---|---|---|
-| 0A CouchDB containment | **Partially remediated** | The unrestricted `/db` proxy now returns 410. `/api/getDbSession` now requires an app session. It still issues a shared CouchDB identity to any eligible signed-in app session, and current PouchDB replication still connects directly to CouchDB. Tenant isolation, database grants, validators, and production configuration remain unverified. See [CouchDB branch compatibility](couchdb-branch-compatibility.md) and the [deployment evidence checklist](deployment-evidence-checklist.md). |
-| 0B Public boards | **Partially remediated** | Public list/display APIs omit hidden posts; attendee edits/deletes require a scoped random owner credential; hidden moderation routes require an active human church-admin session, full access, and board database ownership. Tests exercise the mounted Express router. Direct PouchDB replication and coordinated deployment compatibility remain open. |
-| 0C Invitations/admins | **Implemented in source; runtime and distributed verification pending** | Invite role must be explicit, member access defaults to none, admin access defaults to full only when admin is explicitly selected. Firestore last-admin demotion checks and its audit event are in the transaction. Local fallback locking is process-local, not cross-instance. Node 24 and Firestore-emulator transaction/race checks remain required. |
-| 0D Database evidence | **Source inventory prepared; deployed evidence pending** | This checkout contains deny-all Firestore client rules and no production RTDB rule declaration. RTDB is used directly by the client; production rules and claims are unknown. Provider-specific source findings are in [database authorization evidence](database-authorization-evidence.md). |
-| 0E Active streams | **Assessment prepared; finding remains open** | Teams SSE authenticates on connect, then sends full schedule documents without revalidation or revocation-driven closure. See [active-stream assessment](active-stream-containment.md). |
-| Authorization contract and schedule prototype | **Updated for owner review** | Accepted decisions and a Phase 2C mutation prototype are recorded in the [authorization contract](authorization-contract.md) and [schedule mutation prototype](schedule-mutation-prototype.md). No granular permissions or schedule redesign was implemented. |
+| 0A / SEC-001 CouchDB containment | **Partially remediated; Critical blocker remains** | Arbitrary `/db` proxy access is retired and `/api/getDbSession` requires an app session. A broad shared Couch identity and direct PouchDB replication remain, so application REST projections do not provide complete tenant or board confidentiality. No CouchDB emulator/live deployment test was run. |
+| 0B.1 / SEC-002 board visibility and ownership | **HTTP boundary implemented; direct-database gap remains** | Public routes filter hidden content; moderation routes return private posts only to an authorized same-church moderator; attendee edits require per-post random credentials stored hashed server-side and retained in tab `sessionStorage`. The existing design is retained; tab closure can end edit access, and the UI gives a moderator-help path. Direct PouchDB access remains outside this boundary. |
+| 0B.1 / SEC-003 independent Board Moderation | **Implemented in source** | Additive `permissions.boards.moderate`, shared effective policy, account/invite controls, board-only route/navigation/startup, and separate destructive administration checks. Full Controller/admin/workstation inherited behavior remains. Browser/Electron acceptance is not complete. |
+| 0B.1 / SEC-004 board CSRF | **Implemented in source** | Cookie-authenticated board mutations use CSRF and approved Origin validation; public attendee mutations require an approved Origin. Explicit bearer/workstation-token flows remain available. Browser, Electron and deployed proxy header verification remains. |
+| 0C / SEC-005 invitations | **Implemented in source; focused verification passed** | Explicit invitation roles and safe member defaults remain; board permission is preserved through invite edits and acceptance. Supported-client inventory and full server regression remain. |
+| 0C / SEC-006 last administrator | **Transaction tests prepared; emulator gate blocked** | Firestore transaction tests cover races, final-admin rejection, audit write/rollback and church boundaries. They could not run because Java is unavailable; Firebase CLI remote metadata also could not be reached. The in-memory tests are not a substitute. |
+| 0D / SEC-008 database evidence | **Source inventory only** | No deployed Firestore, RTDB, CouchDB, object-storage, session-topology or provider policy was accessed. |
+| 0E / SEC-009 active streams | **Implemented in source; operational verification pending** | Teams SSE now sends generic invalidations, refreshes current authorization before delivery and on heartbeat, bounds connections, bridges cross-process changes through opaque Firestore revision documents, and clients use debounced/coalesced authorized REST refreshes. Protected bootstrap and schedule-detail responses send `Cache-Control: private, no-store`. Emulator propagation, measured cost/latency, browser reconnect and deployed topology remain unverified. |
+| AUTH-001 / AUTH-003 / category migration | **Not started by design** | The general evaluator, scoped schedule mutation prototype, and category migration remain outside this increment. |
 
 ## Implemented changes
 
-- Retired arbitrary-method/path `/db` proxy requests with HTTP 410 and no-store headers.
-- Placed the legacy shared CouchDB session route behind application-session authentication. This is containment only; it does not create tenant-scoped CouchDB authorization.
-- Added a mounted public board API router with safe attendee/display projections, authenticated moderator operations, per-post owner credentials, expiry checks, and abuse limits.
-- Stored only SHA-256 owner-credential hashes in server-side Firestore records. The raw credential is returned on successful creation and retained by the submitting tab in `sessionStorage`.
-- Required explicit invite role and made role-specific omitted-access defaults safe.
-- Put Firestore last-admin demotion checks and the `admin_removed` audit event inside the demotion transaction. Added a per-church in-process lock for the non-Firestore fallback.
+- Added an additive Board Moderation membership grant. Admins and Full Controller humans retain inherited moderation; eligible paired Full workstations retain their existing grant; an explicit human grant alone does not authorize board administration or unrelated church areas.
+- Added the grant to account and invite UI, bootstrap normalization, invitation persistence, and permission summaries. Board-only users can open the board controller without initializing unrelated Controller resources.
+- Separated routine moderation from board creation, rename, reset, deletion and persistent configuration changes.
+- Applied CSRF and Origin checks to board mutations, including public attendee create/update/delete.
+- Kept the existing per-post owner capability design after evaluating persistent storage, board-scoped credentials and HttpOnly cookies. Raw credentials are unguessable, returned once, hashed server-side, scoped to board/session/post, expire after 90 days, and stay in tab `sessionStorage` on the client.
+- Changed Teams SSE to payload-free scoped invalidations with fresh authorization checks and bounded connections. Added cross-instance revision propagation and a client REST refresh path with debounce, coalescing and stale-response protection.
+- Marked authorized Teams bootstrap and schedule-detail JSON responses `private, no-store` so shared HTTP caches cannot retain restricted projections.
+- Added a read-only pending administrator-invite audit script and synthetic fixtures. No real invitation data was read or changed.
+- Added Firestore emulator tests for administrator reduction transactions and existing admin recovery promotion; they are not counted as passing until run against an emulator.
 
 ## Verification evidence
 
-The active runtime is Node `v22.23.1`; this repository declares Node `24.x`. No usable Node 24 runtime was available. `fnm list` could not inspect its user version directory because access was denied, `nvm list` returned no version data, and the local Docker engine was inaccessible. No runtime was installed. Results below are useful source-level evidence only and are **not supported-runtime verification**.
+The supported runtime is Node 24. The executable was `C:\Program Files\nodejs\node.exe`, version `v24.12.0`, with npm `11.15.0`; the repository CI workflows also pin Node 24. The focused server authorization/route/stream/audit/invitation batch passed: **51 passed, 0 failed, 5 Firestore-emulator cases skipped**. The complete `server/teamsApi.test.js` suite passed: **320 passed, 0 failed, 2 skipped**. A targeted Teams API test for the protected bootstrap/detail cache headers passed: **1 passed, 0 failed**. Focused client route, Home, Account, BoardPage and Teams state tests passed: **160 passed, 0 failed**; Controller plan source and Service Plan editor suites passed **187/187**; Teams/Services stream hooks plus Teams state passed **53/53**. Client `lint:check` and `type-check` passed after the final consumer changes. `node --check` passed for `authService.js`, `server.js`, `server/boardMutationOrigin.js`, `server/teamsSse.js`, `server/teamsAuthHandlers.js`, `server/teamsApi.test.js`, and the Firestore test file. The full client Jest suite was started but stopped after it produced no suite output or progress; only the focused client results are claimed.
 
-| Command / boundary | Result under Node 22 |
-|---|---|
-| `node --import tsx --test server/legacyCouchRoutes.test.js server/boardPostRoutes.test.js server/boardPostOwnerCredentialStore.test.js server/boardService.test.js server/appSessionGuards.test.js` | 28 passed, 0 failed. Includes actual Express route enforcement, admin/device denial, credential redaction, and credential-store helper coverage. |
-| `node --import tsx --test server/accountTeamLeads.test.js server/authInviteLifecycle.test.js server/authLifecycleGuards.test.js server/authLifecycleHappyPath.test.js` | 157 passed, 0 failed, 17 skipped by existing test guards. |
-| Original Phase 1 server group A (`teamAccess`, `teamsBootstrapProjection`, `sharedDataAuthClaims`, `volunteerProjection`, `volunteerOperations`, `couchContentDatabase`, `servicePlanPublic`) | 91 passed, 0 failed. |
-| Original Phase 1 server group B (`authLifecycleGuards`, `authInviteLifecycle`, `authInviteRevoke`, `teamScheduleOccurrenceOwnershipTransaction`, `scheduleResponses`, `assignmentResponseToken`) | 168 passed, 0 failed, 17 skipped by existing guards. |
-| `node --import tsx --test server/destructiveRouteGuards.test.js server/teamsApi.test.js` | 326 passed, 0 failed, 2 skipped. |
-| Client targeted Jest suites: board credential helper, board utilities, and `BoardPage` | 42 passed, 0 failed. |
-| Client `lint:check` | Passed. |
-| Client `type-check` | Passed. |
-| `git diff --check` | Passed at the time of the recorded run; rerun after final documentation edits. |
+The repository-wide `npm run checks` did not complete. Its sequential server run reached an existing desktop broker test that attempted a Firebase network request and failed with `EACCES` because outbound access is blocked in this environment; the run was stopped after its 600-second test timeout. This is an environment-blocked run, not a passing full suite.
 
-The existing Phase 1 record of 276 passing tests under Node 22 remains historical evidence, not a rerun in this task. CouchDB integration, Firebase emulator rules, full server/client regression, browser/Electron behavior, Node 24, and deployment configuration were not verified.
+The Firestore emulator command could not start: `firebase-tools` reported `spawn java ENOENT` because Java is not installed. Firebase CLI remote MOTD/config access also failed under restricted network access. No Firestore emulator transaction result is claimed.
+
+No authenticated browser or Electron end-to-end session was available for board-only acceptance. No real Firestore read/write counts, SSE refresh volume, latency or production behavior were measured. The synthetic stream test coalesces 100 local changes in the 100 ms window into one Firestore revision transaction; this is a test result, not a production cost estimate.
 
 ## Required remaining work
 
-1. Run targeted and full relevant suites under Node 24, including the original Phase 1 authorization suites.
-2. Validate the candidate scoped CouchDB chain in an isolated supported CouchDB container; review exact client/server compatibility and stage/rollback procedure before considering integration.
-3. Resolve the direct PouchDB board replication path through the tenant-scoped Couch authorization design; the current public router does not protect a separate database connection.
-4. Obtain authorized, redacted production evidence for CouchDB grants, RTDB rules and claims, storage provider policies, session topology, and live deployment versions.
-5. Implement and test active-stream invalidation/revalidation and cross-instance delivery in its planned phase; F-10 remains open.
-6. Run Firestore transaction/race tests against an emulator or equivalent isolated environment and decide whether unsupported in-memory fallback paths need distributed locking or should fail closed.
-7. Complete the independent review and deployment runbook without deploying from this workstream.
+1. Run the Firestore transaction suite under Node 24 with Java and an isolated Firestore emulator available.
+2. Run repository-wide server/client checks in an environment with the Firebase network dependency available, plus relevant browser/Electron workflows.
+3. Measure Firestore reads/writes, REST refresh traffic and latency under representative multi-instance load.
+4. Resolve SEC-001's shared Couch identity and direct PouchDB path; test hostile cross-tenant and board reads/writes against isolated CouchDB before calling board visibility complete.
+5. Obtain authorized, redacted deployment evidence for database rules/grants, storage providers, session topology, live versions and incident history.
+6. Keep SEC-001 Critical and SEC-002 partial until the database bypass is removed and deployment evidence is reviewed. No production release is approved by this source change.
 
 ## Phase boundary
 
-Phase 2 implementation has not begun. The evaluator, permission schema, schedule mutation, category migration, RTDB rules changes, active-stream changes, and deployment changes remain future work. No finding is marked resolved solely because code changed locally or another branch contains a candidate design.
+The centralized evaluator, category migration, scoped schedule mutations, deployment changes, and production data/configuration work remain out of scope. The active increment has no commit yet and is not deployed.

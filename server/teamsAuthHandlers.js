@@ -17300,6 +17300,7 @@ export const createTeamsAuthHandlers = ({
       }
     },
     async getTeamsBootstrap(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
         const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
@@ -17763,6 +17764,7 @@ export const createTeamsAuthHandlers = ({
      * bounded by team count, not by how many months of history exist.
      */
     async getTeamScheduleDetail(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
         const { access } = await resolveTeamsReadAccess(
           req,

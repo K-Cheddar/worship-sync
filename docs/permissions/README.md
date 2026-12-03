@@ -5,9 +5,11 @@
 **Branch:** `in-progress-4`  
 **Audited commit:** `95455795c33008b940f21a064c1dbda8366815e2` (`fix: fence monitor publication across replication`)
 
-## Current Phase 0 follow-up (2026-12-03)
+## Current Phase 0B.1 / 0E follow-up (2026-12-03)
 
-The historical Phase 1 audit below describes the baseline commit above. A separate Phase 0 implementation has since been made in this checkout. The `/db` proxy is retired, shared Couch session issuance requires an app session, board attendee ownership now uses a private expiring capability, invitation roles are explicit, and Firestore last-admin demotion/audit checks are transactional. These changes are source-level and are not production verified. F-01 and F-11 remain partial because direct CouchDB replication is not yet tenant-scoped; F-10 remains open; deployed RTDB/storage policies are unknown; Node 24 verification is pending. See [Phase 0 status](phase-0-status.md).
+The audit below describes historical findings and a future evaluator contract. The current uncommitted increment adds independent `boards.moderate`, separates moderation from destructive board administration, adds board-only navigation and route access, hardens board mutation CSRF/Origin checks, prepares a synthetic read-only pending-admin audit, and replaces Teams schedule SSE documents with fresh-authorized invalidations and REST refreshes. See the [stable implementation tracker](implementation-tracker.md), [Phase 0 status](phase-0-status.md), [board security design](board-security-design.md), and [active-stream containment](active-stream-containment.md).
+
+These are source changes only. CouchDB tenant isolation remains Critical because direct board/content replication still bypasses the HTTP policy. Node 24 is available and used for local checks; Firestore emulator verification, full browser/Electron acceptance, performance measurements, and deployment evidence remain explicit gates until completed and recorded in the tracker.
 
 ## Executive summary (historical baseline)
 
@@ -54,7 +56,7 @@ Complete supported Node 24 and isolated integration verification, obtain the aut
 4. [Board security design](board-security-design.md) — owner credential, projections, compatibility, and remaining direct-sync gap.
 5. [Invitation/admin protection](invitation-and-administrator-protection.md) — explicit role defaults, transaction invariant, and audit boundary.
 6. [Database authorization evidence](database-authorization-evidence.md) — source inventory for Firestore, RTDB, CouchDB, and media providers.
-7. [Active-stream assessment](active-stream-containment.md) — current SSE behavior and containment plan.
+7. [Active-stream containment](active-stream-containment.md) — invalidation architecture, current guarantees, measurements, and remaining verification.
 8. [Session architecture recommendation](session-architecture-recommendation.md) — MemoryStore impact and Phase 2 options.
 9. [Schedule mutation prototype](schedule-mutation-prototype.md) — Phase 2C scenarios, transaction contract, and measurements.
 

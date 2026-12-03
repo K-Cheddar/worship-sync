@@ -40,6 +40,8 @@ import {
   setDoc,
 } from "./authService.js";
 import { createAppSessionGuards } from "./server/appSessionGuards.js";
+import { createBoardMutationOriginGuard } from "./server/boardMutationOrigin.js";
+import { createTeamsStreamRouteHandler } from "./server/teamsStreamRoute.js";
 import { createLyricsImportService } from "./lyricsImport.js";
 import {
   BOARD_DB_NAME,
@@ -79,7 +81,11 @@ import {
   createCanvaService,
 } from "./server/canvaService.js";
 import { createPlanningCenterService } from "./server/planningCenterService.js";
-import { addTeamsSseClient, removeTeamsSseClient } from "./server/teamsSse.js";
+import {
+  addTeamsSseClient,
+  configureTeamsSseTransport,
+  removeTeamsSseClient,
+} from "./server/teamsSse.js";
 import {
   SongAudioInputError,
   SongAudioStorageNotConfiguredError,
@@ -322,6 +328,8 @@ const {
   requireMutationCsrf,
   requireFullAppAccess,
   requireChurchAdmin,
+  requireBoardModeration,
+  requireBoardAdministration,
   requireSongAudioEditAccess,
   assertSongAudioChurchAccess,
   requireChurchResourceBrowseAccess,
@@ -329,6 +337,13 @@ const {
   requireChurchResourceEditAccess,
 } = createAppSessionGuards({
   resolveRequestBootstrap,
+  assertRequestCsrf: assertServerCsrf,
+});
+
+configureTeamsSseTransport({ getFirestore: getServerFirestore });
+
+const requirePublicBoardMutationOrigin = createBoardMutationOriginGuard({
+  allowedOrigins: corsAllowedOrigins,
   assertRequestCsrf: assertServerCsrf,
 });
 
@@ -2910,7 +2925,7 @@ app.get(
   },
 );
 
-app.use("/api/boards/admin", requireAppSession, requireFullAppAccess);
+app.use("/api/boards/admin", requireAppSession, requireBoardModeration);
 
 app.use("/api/boards", createBoardPostRouter(express, {
   getBoardDoc,
@@ -2941,6 +2956,9 @@ app.use("/api/boards", createBoardPostRouter(express, {
   requireAppSession,
   requireFullAppAccess,
   requireChurchAdmin,
+  requireBoardModeration,
+  requireMutationCsrf,
+  requirePublicBoardMutationOrigin,
   requireBoardDatabaseAccess,
 }));
 
@@ -2971,45 +2989,16 @@ app.get("/api/boards/stream/:aliasId", (req, res) => {
   });
 });
 
-// Live channel for the Teams scheduling grid. Schedule mutation handlers push
-// the updated schedule doc to every other client viewing this church so the
-// grid collaborates in real time (see server/teamsSse.js).
+// Live channel for the Teams scheduling grid. The stream carries only generic
+// invalidations; each client obtains its current authorized projection via REST.
 app.get(
   "/api/churches/:churchId/teams/stream",
   requireAppSession,
-  async (req, res) => {
-    const churchId = req.params.churchId;
-    if (!churchId || req.appSession.churchId !== churchId) {
-      res.status(403).json({ error: "That church is not available." });
-      return;
-    }
-
-    // Full church-wide documents require broad access; scoped readers use REST.
-    try {
-      await requireBroadTeamsViewSession(req, churchId);
-    } catch {
-      res.status(403).json({ error: "Teams access required" });
-      return;
-    }
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.flushHeaders?.();
-    res.write(`data: ${JSON.stringify({ type: "connected", churchId })}\n\n`);
-
-    addTeamsSseClient(churchId, res);
-
-    const heartbeat = setInterval(() => {
-      res.write(": keep-alive\n\n");
-    }, 25000);
-
-    req.on("close", () => {
-      clearInterval(heartbeat);
-      removeTeamsSseClient(churchId, res);
-      res.end();
-    });
-  },
+  createTeamsStreamRouteHandler({
+    requireBroadTeamsViewSession,
+    addTeamsSseClient,
+    removeTeamsSseClient,
+  }),
 );
 
 app.get("/api/boards/admin/bootstrap", async (req, res) => {
@@ -3042,7 +3031,7 @@ app.get("/api/boards/admin/aliases", async (req, res) => {
   }
 });
 
-app.post("/api/boards/admin/aliases", async (req, res) => {
+app.post("/api/boards/admin/aliases", requireBoardAdministration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
   try {
     const validation = validateAliasInput(req.body || {});
     if (!validation.ok) {
@@ -3082,7 +3071,7 @@ app.post("/api/boards/admin/aliases", async (req, res) => {
   }
 });
 
-app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
+app.post("/api/boards/admin/aliases/:aliasId/soft-reset", requireBoardAdministration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
@@ -3117,7 +3106,7 @@ app.post("/api/boards/admin/aliases/:aliasId/soft-reset", async (req, res) => {
   }
 });
 
-app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
+app.post("/api/boards/admin/aliases/:aliasId/hard-reset", requireBoardAdministration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
@@ -3167,7 +3156,7 @@ app.post("/api/boards/admin/aliases/:aliasId/hard-reset", async (req, res) => {
   }
 });
 
-app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
+app.post("/api/boards/admin/aliases/:aliasId/title", requireBoardAdministration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
@@ -3199,7 +3188,7 @@ app.post("/api/boards/admin/aliases/:aliasId/title", async (req, res) => {
   }
 });
 
-app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
+app.delete("/api/boards/admin/aliases/:aliasId", requireBoardAdministration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
   try {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
@@ -3250,6 +3239,9 @@ app.delete("/api/boards/admin/aliases/:aliasId", async (req, res) => {
 
 app.post(
   "/api/boards/admin/aliases/:aliasId/presentation-font-scale",
+  requireBoardAdministration,
+  requireMutationCsrf,
+  requirePublicBoardMutationOrigin,
   async (req, res) => {
     try {
       const aliasId = normalizeAliasId(req.params.aliasId || "");

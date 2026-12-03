@@ -28,8 +28,8 @@ For each item record: owner, date, environment, application/source revision, con
 - [ ] Record production instance/dyno topology, session affinity, restart/release behavior and session store. Do not assume source defaults match deployment overrides.
 - [ ] Verify session loss/recovery, persistent credential revocation, OAuth, trusted-device, workstation/display, logout, CSRF, account switching and Controller recovery.
 - [ ] Test admin invite role required, member safe defaults, final-admin demotion/removal, concurrent transaction race, and durable audit on Firestore emulator/staging fixtures.
-- [ ] Capture Teams SSE behavior before/after revoke, session expiry, device revoke and multi-instance mutation. Current code is expected to fail immediate stream revocation tests until remediation.
-- [ ] Verify full schedule data is not emitted to a stale stream after planned invalidation-only change.
+- [ ] Capture Teams SSE behavior before/after revoke, session expiry, device revoke and multi-instance mutation. Source now revalidates on event delivery and heartbeat and bridges cross-instance revisions; verify those behaviors in the Firestore emulator and deployed topology.
+- [ ] Verify the stream emits only generic scoped invalidations and that each REST refresh uses current authorization; source route/transport tests cover payload omission and revocation, while live deployment evidence remains outstanding.
 
 ## Release and incident evidence
 

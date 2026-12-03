@@ -207,6 +207,7 @@ const createRes = () => {
   const res = {
     statusCode: 200,
     payload: null,
+    headers: {},
     status(code) {
       this.statusCode = code;
       return this;
@@ -220,6 +221,10 @@ const createRes = () => {
       return this;
     },
     set() {
+      return this;
+    },
+    setHeader(name, value) {
+      this.headers[name] = value;
       return this;
     },
     clearCookie() {
@@ -2179,7 +2184,7 @@ test("church service timezone returns a stable revision and emits only on a chan
   });
   const teamsClient = createSseClient();
   const timeZoneClient = createSseClient();
-  addTeamsSseClient(context.churchId, teamsClient);
+  addTeamsSseClient(context.churchId, teamsClient, { authorize: async () => true });
   addChurchServiceTimeZoneSseClient(context.churchId, timeZoneClient);
 
   try {
@@ -2312,6 +2317,7 @@ test("service timezone read grants only the requested permission axis", async (t
         teams: "none",
         services: "none",
         teamScopes: {},
+        boards: { moderate: false },
       });
     }
     if (name === "controller" || name === "membership_only") {
@@ -6681,7 +6687,7 @@ test("native overlay projection resolves assigned people without opt-in or roste
   assert.equal(projectionJson.includes("Lead"), false);
 });
 
-test("schedule assignment updates broadcast the new schedule over SSE", async (t) => {
+test("schedule assignment broadcasts a payload-free invalidation over SSE", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const context = await createAdminContext("sse_broadcast");
   const { teamId, positionIds, memberIds } = await seedTeam(context, {
@@ -6736,7 +6742,7 @@ test("schedule assignment updates broadcast the new schedule over SSE", async (t
   // assignment broadcast, not the create one.
   const sseClient = createSseClient();
   const publicSseClient = createSseClient();
-  addTeamsSseClient(context.churchId, sseClient);
+  addTeamsSseClient(context.churchId, sseClient, { authorize: async () => true });
   addServiceFlowSseClient(publicToken, publicSseClient);
   t.after(() => removeTeamsSseClient(context.churchId, sseClient));
   t.after(() => removeServiceFlowSseClient(publicToken, publicSseClient));
@@ -6753,17 +6759,11 @@ test("schedule assignment updates broadcast the new schedule over SSE", async (t
     },
   });
   assert.equal(assign.statusCode, 200);
-
-  const updates = sseClient
-    .events()
-    .filter((event) => event.type === "schedule-updated");
-  assert.equal(updates.length, 1);
-  assert.equal(updates[0].churchId, context.churchId);
-  assert.equal(updates[0].schedule.scheduleId, scheduleId);
-  assert.equal(
-    getMemberId(updates[0].schedule.assignments?.[occurrenceId]?.[slotKey]),
-    memberIds.Avery,
-  );
+  await flushAsyncWork();
+  const updates = sseClient.events();
+  assert.deepEqual(updates, [{ type: "teams-data-changed", scope: "teams" }]);
+  assert.equal(JSON.stringify(updates).includes(scheduleId), false);
+  assert.equal(JSON.stringify(updates).includes(memberIds.Avery), false);
   assert.equal(publicSseClient.events().at(-1)?.type, "service-updated");
 });
 
@@ -6773,7 +6773,7 @@ test("schedule mutations do not broadcast to other churches", async (t) => {
   const { teamId } = await seedTeam(context, { teamName: "Solo Team" });
 
   const otherChurchClient = createSseClient();
-  addTeamsSseClient("some_other_church", otherChurchClient);
+  addTeamsSseClient("some_other_church", otherChurchClient, { authorize: async () => true });
   t.after(() => removeTeamsSseClient("some_other_church", otherChurchClient));
 
   await callHandler(authHandlers.createTeamSchedule, {
@@ -8938,7 +8938,7 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
 
   const sseClient = createSseClient();
   const servicePlanSseClient = createSseClient();
-  addTeamsSseClient(context.churchId, sseClient);
+  addTeamsSseClient(context.churchId, sseClient, { authorize: async () => true });
   addServicePlanSseClient(context.churchId, servicePlanSseClient);
 
   // Relative to now: the church "current service" link only resolves to a
@@ -9139,12 +9139,11 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   );
 
   await flushAsyncWork();
-  const createEvent = sseClient
-    .events()
-    .find((event) => event.type === "service-plan-updated");
-  assert.ok(createEvent, "expected a service-plan-updated SSE event");
-  assert.equal(createEvent.planKey, planKey);
-  assert.equal(createEvent.servicePlan, undefined);
+  const createEvent = sseClient.events().find(
+    (event) => event.type === "teams-data-changed" && event.scope === "service-plans",
+  );
+  assert.ok(createEvent, "expected a service-plans invalidation");
+  assert.equal("planKey" in createEvent, false);
   assert.deepEqual(servicePlanSseClient.events().at(-1), {
     type: "service-plan-updated",
     planKey,
@@ -9235,13 +9234,13 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   assert.equal(updated.statusCode, 200);
   assert.equal(updated.payload.servicePlan.revision, 2);
   assert.equal(updated.payload.servicePlan.saveOperationId, undefined);
+  await flushAsyncWork();
   const updateEvent = sseClient
     .events()
-    .filter((event) => event.type === "service-plan-updated")
+    .filter((event) => event.type === "teams-data-changed" && event.scope === "service-plans")
     .at(-1);
-  assert.equal(updateEvent.saveOperationId, "autosave-operation-0001");
-  assert.equal(updateEvent.planKey, planKey);
-  assert.equal(updateEvent.servicePlan, undefined);
+  assert.ok(updateEvent, "expected a service-plans invalidation after update");
+  assert.equal("planKey" in updateEvent, false);
   assert.deepEqual(servicePlanSseClient.events().at(-1), {
     type: "service-plan-updated",
     planKey,
@@ -10144,9 +10143,9 @@ test("service plan endpoints: create, read, update, delete, permission gating, a
   await flushAsyncWork();
   const removeEvent = sseClient
     .events()
-    .find((event) => event.type === "service-plan-removed");
-  assert.ok(removeEvent, "expected a service-plan-removed SSE event");
-  assert.equal(removeEvent.planKey, planKey);
+    .find((event) => event.type === "teams-data-changed" && event.scope === "service-plans");
+  assert.ok(removeEvent, "expected a service-plans invalidation after removal");
+  assert.equal("planKey" in removeEvent, false);
   assert.deepEqual(servicePlanSseClient.events().at(-1), {
     type: "service-plan-removed",
     planKey,
@@ -13574,7 +13573,7 @@ test("accept pending applies only upcoming primary slots across published schedu
   ]);
 
   const stream = createSseClient();
-  addTeamsSseClient(context.churchId, stream);
+  addTeamsSseClient(context.churchId, stream, { authorize: async () => true });
   const digestSchedules = [];
   setScheduleAssignmentResponseDigestForServerTests(async (changedScheduleId) => {
     digestSchedules.push(changedScheduleId);
@@ -13621,12 +13620,13 @@ test("accept pending applies only upcoming primary slots across published schedu
     assert.equal((await getDoc(COLLECTIONS.teamSchedules, foreignScheduleId)).responses.future, undefined);
     assert.notEqual(savedA.updatedAt, "before-a");
     assert.notEqual(savedB.updatedAt, "before-b");
-    const changedEvents = stream.events().filter((event) => event.type === "schedule-updated");
-    assert.deepEqual(
-      changedEvents
-        .map((event) => event.schedule.scheduleId).sort(),
-      [scheduleId, secondScheduleId].sort(),
-    );
+    await flushAsyncWork();
+    const changedEvents = stream.events();
+    assert.ok(changedEvents.length > 0);
+    assert.ok(changedEvents.every((event) =>
+      event.type === "teams-data-changed" && event.scope === "teams" &&
+      !("schedule" in event) && !("scheduleId" in event),
+    ));
     assert.deepEqual(digestSchedules.slice().sort(), [scheduleId, secondScheduleId].sort());
 
     const retry = await callHandler(authHandlers.acceptPendingMyAssignments, { context });
@@ -13634,7 +13634,8 @@ test("accept pending applies only upcoming primary slots across published schedu
     assert.equal(retry.payload.newlyAccepted, 0);
     assert.equal(retry.payload.schedules.length, 0);
     assert.equal((await getDoc(COLLECTIONS.teamSchedules, scheduleId)).updatedAt, savedA.updatedAt);
-    assert.equal(stream.events().filter((event) => event.type === "schedule-updated").length, changedEvents.length);
+    await flushAsyncWork();
+    assert.equal(stream.events().length, changedEvents.length);
     assert.deepEqual(digestSchedules.slice().sort(), [scheduleId, secondScheduleId].sort());
   } finally {
     setScheduleAssignmentResponseDigestForServerTests(null);
@@ -13977,6 +13978,7 @@ test("asking for an account invites the roster address, not a supplied one", asy
     teams: "none",
     services: "none",
     teamScopes: {},
+    boards: { moderate: false },
   });
 
   // Shown on the roster so an owner is not surprised by an account appearing.
@@ -20042,6 +20044,7 @@ test("effective Teams reads admit member appAccess through current roster links 
     params: { scheduleId: `${fixture.ids.worship}_schedule` },
   });
   assert.equal(detail.statusCode, 200);
+  assert.equal(detail.headers["Cache-Control"], "private, no-store");
   assertSafeReadSchedule(detail.payload.schedule);
   assert.equal(
     getMemberId(detail.payload.schedule.assignments.occurrence.slot),
@@ -20183,6 +20186,7 @@ test("effective Teams schedule detail enforces mixed access and shared guest san
   const bootstrap = await callHandler(authHandlers.getTeamsBootstrap, {
     context,
   });
+  assert.equal(bootstrap.headers["Cache-Control"], "private, no-store");
   assert.deepEqual(
     av.payload.schedule,
     bootstrap.payload.schedules.find(

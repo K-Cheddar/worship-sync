@@ -176,10 +176,7 @@ import {
   isServicePlanManualLive,
   isServicePlanTimelineAdjusted,
 } from "./servicePlanLive";
-import {
-  isServicePlanUpdatedEvent,
-  useTeamsLiveSync,
-} from "../Teams/hooks/useTeamsLiveSync";
+import { useServicePlanLiveSync, isServicePlanInvalidationEvent } from "./useServicePlanLiveSync";
 import {
   isMatchingServicePlanWrite,
   useServicePlanAutosave,
@@ -570,7 +567,7 @@ const ServicePlanEditor = ({
   templateResource,
 }: ServicePlanEditorProps) => {
   const dispatch = useDispatch();
-  const { churchId, userId, access, churchBranding, churchIntegrations, canUseTeamsLiveSync } =
+  const { churchId, userId, access, churchBranding, churchIntegrations, canViewServices } =
     useContext(GlobalInfoContext) || {};
   const churchTimeZoneValue = useChurchServiceTimeZone().timeZone;
   const churchTimeZone = isValidServiceTimeZone(churchTimeZoneValue)
@@ -1401,17 +1398,9 @@ const ServicePlanEditor = ({
 
   // Clean editors follow remote plan changes. Local edits are never silently
   // replaced; the server's revision check turns that situation into a conflict.
-  const liveSync = useTeamsLiveSync(churchId, (event) => {
-    if (!isServicePlanUpdatedEvent(event)) return;
+  const liveSync = useServicePlanLiveSync(churchId, (event) => {
+    if (!isServicePlanInvalidationEvent(event)) return;
     if (event.planKey !== planKeyRef.current) return;
-    if (event.saveOperationId && event.saveOperationId === autosaveRef.current.getActiveOperationId()) {
-      logAuthDiagnostic("debug", "service_plan_self_notification", {
-        editorInstanceId: editorInstanceIdRef.current, operationId: event.saveOperationId,
-        churchId: churchIdRef.current, planKey: event.planKey,
-        eventAt: Date.now(), classification: "self_save",
-      });
-      return;
-    }
     const churchIdAtStart = churchIdRef.current;
     if (!churchIdAtStart) return;
     const planKeyAtStart = event.planKey;
@@ -1429,7 +1418,7 @@ const ServicePlanEditor = ({
       .catch((error: unknown) => {
         console.error("Could not refresh the service plan after a live update:", error);
       });
-  }, Boolean(canUseTeamsLiveSync));
+  }, Boolean(canViewServices));
   liveSyncStateRef.current = liveSync.connectionState;
 
   useEffect(() => {

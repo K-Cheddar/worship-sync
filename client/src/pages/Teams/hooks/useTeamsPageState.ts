@@ -51,6 +51,7 @@ import {
   isServicePlanTemplateUpdatedEvent,
   useTeamsLiveSync,
   type ServicePlanTemplateRemovedEvent,
+  type ServicePlanTemplatesInvalidatedEvent,
   type ServicePlanTemplateUpdatedEvent,
   type TeamsStreamEvent,
 } from "./useTeamsLiveSync";
@@ -115,7 +116,7 @@ const teamsDataKeyEquals = (a: unknown, b: unknown) => deepEqual(a, b);
 
 export const useTeamsPageState = (
   onTemplateEvent?: (
-    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent,
+    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent | ServicePlanTemplatesInvalidatedEvent,
   ) => void,
   onRecovery?: () => void,
 ) => {
@@ -234,6 +235,9 @@ export const useTeamsPageState = (
   const deferredRefreshTimeoutRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
+  const teamsStreamRefreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const teamsStreamRefreshInFlightRef = useRef(false);
+  const teamsStreamRefreshPendingRef = useRef(false);
   // Drives the global "Synced ⇄ Syncing…" toolbar chip for teams edits. Counts
   // real saves in flight (not cache writes — there is no cache); a single
   // begin/end pair is dispatched per active burst, with a short linger so a fast
@@ -492,8 +496,12 @@ export const useTeamsPageState = (
   // Schedules hydrated on demand this session, kept so a bootstrap refetch (which
   // returns out-of-window schedules as summaries) doesn't blank the open grid.
   const hydratedSchedulesRef = useRef(new Map<string, TeamSchedule>());
+  // All bootstrap projections share one generation so an older response cannot
+  // overwrite a newer invalidation or restore data after access is revoked.
+  const teamsProjectionVersionRef = useRef(0);
 
   const denyTeamsAccess = useCallback(() => {
+    teamsProjectionVersionRef.current += 1;
     accessDeniedRef.current = true;
     setAccessDenied(true);
     setMembershipAccessGranted(false);
@@ -580,8 +588,10 @@ export const useTeamsPageState = (
       // re-run is waiting on it. Stale writes after a real church switch are
       // guarded by comparing against the latest churchId instead.
       const load = (async () => {
+        const projectionVersion = ++teamsProjectionVersionRef.current;
         const response = await getTeamsBootstrap(churchId);
         if (
+          projectionVersion !== teamsProjectionVersionRef.current ||
           churchIdRef.current !== churchId ||
           identityScopeRef.current !== identityScopeKey
         ) return;
@@ -870,8 +880,10 @@ export const useTeamsPageState = (
   }, [churchId, updateSelfMemberIdentity, withRetainedHydration]);
 
   const loadTeamsProjection = useCallback(async (ignoreLocalEditCooldown: boolean) => {
+    const projectionVersion = ++teamsProjectionVersionRef.current;
     const response = await getTeamsBootstrap(churchId);
     if (
+      projectionVersion !== teamsProjectionVersionRef.current ||
       !isMountedRef.current ||
       churchIdRef.current !== churchId ||
       identityScopeRef.current !== identityScopeKey
@@ -1223,11 +1235,97 @@ export const useTeamsPageState = (
     }, LOCAL_EDIT_COOLDOWN_MS);
   }, [backgroundRefresh, isLocalEditCoolingDown]);
 
+  const refreshTeamsFromStream = useCallback(async () => {
+    if (!churchId || accessDeniedRef.current) return;
+    if (teamsStreamRefreshInFlightRef.current) {
+      teamsStreamRefreshPendingRef.current = true;
+      return;
+    }
+    teamsStreamRefreshInFlightRef.current = true;
+    try {
+      do {
+        teamsStreamRefreshPendingRef.current = false;
+        if (isLocalEditCoolingDown()) {
+          teamsStreamRefreshPendingRef.current = true;
+          scheduleDeferredBackgroundRefresh();
+          break;
+        }
+        const requestChurchId = churchId;
+        const requestIdentity = identityScopeKey;
+        const projectionVersion = ++teamsProjectionVersionRef.current;
+        const requestedScheduleId = selectedScheduleIdRef.current;
+        hydratedSchedulesRef.current.clear();
+        hydratedScheduleIdsRef.current.clear();
+        try {
+          const projection = await getTeamsBootstrap(requestChurchId);
+          if (projectionVersion !== teamsProjectionVersionRef.current || !isMountedRef.current || churchIdRef.current !== requestChurchId || identityScopeRef.current !== requestIdentity) return;
+          if (isLocalEditCoolingDown()) {
+            teamsStreamRefreshPendingRef.current = true;
+            scheduleDeferredBackgroundRefresh();
+            break;
+          }
+          applyTeamsProjection(projection);
+          if (requestedScheduleId && selectedScheduleIdRef.current === requestedScheduleId) {
+            try {
+              const detail = await getTeamScheduleDetail(requestChurchId, requestedScheduleId);
+              if (projectionVersion === teamsProjectionVersionRef.current && isMountedRef.current && churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity && selectedScheduleIdRef.current === requestedScheduleId) {
+                mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])]);
+              }
+            } catch (error) {
+              if (getApiErrorStatus(error) !== 404 && getApiErrorStatus(error) !== 403) {
+                console.error("Could not refresh the selected team schedule.", error);
+              }
+            }
+          }
+        } catch (error) {
+          if (getApiErrorStatus(error) === 403 && churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity) {
+            denyTeamsAccess();
+            return;
+          }
+          console.error("Could not refresh Teams after a live change.", error);
+          return;
+        }
+      } while (teamsStreamRefreshPendingRef.current);
+    } finally {
+      teamsStreamRefreshInFlightRef.current = false;
+      if (teamsStreamRefreshPendingRef.current && isMountedRef.current) {
+        teamsStreamRefreshPendingRef.current = false;
+        teamsStreamRefreshTimeoutRef.current = setTimeout(() => {
+          teamsStreamRefreshTimeoutRef.current = null;
+          void refreshTeamsFromStream();
+        }, 300);
+      }
+    }
+  }, [applyTeamsProjection, churchId, denyTeamsAccess, identityScopeKey, isLocalEditCoolingDown, mergeHydratedSchedules, scheduleDeferredBackgroundRefresh]);
+
+  const scheduleTeamsStreamRefresh = useCallback(() => {
+    if (teamsStreamRefreshTimeoutRef.current) return;
+    teamsStreamRefreshTimeoutRef.current = setTimeout(() => {
+      teamsStreamRefreshTimeoutRef.current = null;
+      void refreshTeamsFromStream();
+    }, 300);
+  }, [refreshTeamsFromStream]);
+
   // Apply a pushed scheduling-grid change from another admin. The event carries
   // the full schedule doc, so we merge it straight into state via the same
   // upsert/remove paths a local save uses — no refetch needed.
   const applyTeamsStreamEvent = useCallback(
     (event: TeamsStreamEvent) => {
+      if (event.type === "access-revoked") {
+        denyTeamsAccess();
+        return;
+      }
+      if (event.type === "teams-data-changed") {
+        const scope = event.scope || "all";
+        if (scope === "teams" || scope === "all") scheduleTeamsStreamRefresh();
+        if (scope === "service-plans" || scope === "all") {
+          setServicePlansRevision((current) => current + 1);
+        }
+        if (scope === "templates" || scope === "all") {
+          onTemplateEvent?.({ type: "service-plan-templates-invalidated" });
+        }
+        return;
+      }
       if (
         event.type === "schedule-updated" &&
         "schedule" in event &&
@@ -1303,9 +1401,11 @@ export const useTeamsPageState = (
     },
     [
       backgroundRefresh,
+      denyTeamsAccess,
       isLocalEditCoolingDown,
       removeData,
       scheduleDeferredBackgroundRefresh,
+      scheduleTeamsStreamRefresh,
       upsertData,
       onTemplateEvent,
     ],
@@ -1405,6 +1505,9 @@ export const useTeamsPageState = (
       isMountedRef.current = false;
       if (deferredRefreshTimeoutRef.current) {
         clearTimeout(deferredRefreshTimeoutRef.current);
+      }
+      if (teamsStreamRefreshTimeoutRef.current) {
+        clearTimeout(teamsStreamRefreshTimeoutRef.current);
       }
     };
   }, []);

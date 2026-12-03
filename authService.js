@@ -103,6 +103,7 @@ import {
   normalizeCurrentServiceWorkspacePatch,
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
+import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
 import { createSmsStatusWebhookHandler } from "./server/smsStatusWebhook.js";
 import { createNotificationIntentHandlers } from "./server/notificationIntents.js";
 import {
@@ -259,16 +260,33 @@ const hashValue = (value) =>
 const randomSecret = (bytes = 32) => crypto.randomBytes(bytes).toString("hex");
 const isInviteExpired = (invite, now = Date.now()) =>
   Boolean(invite?.expiresAt) && new Date(invite.expiresAt).getTime() <= now;
+const sanitizeInviteWithBoardAccess = (invite) => {
+  const controllerAccess = normalizeControllerAccess(
+    invite.controllerAccess ?? invite.appAccess,
+    "view",
+  );
+  const permissions = normalizeMembershipPermissions(
+    invite.permissions,
+    invite.role || "member",
+  );
+  return sanitizeInviteForClient({
+    ...invite,
+    controllerAccess,
+    appAccess: legacyAppAccessForController(
+      controllerAccess,
+    ),
+    permissions,
+    boardAccess: effectiveBoardAccess({
+      sessionKind: SESSION_KIND_HUMAN,
+      role: invite.role,
+      controllerAccess,
+      permissions,
+    }),
+  });
+};
 const sanitizeInviteWithEffectiveStatus = (invite, now = Date.now()) =>
   sanitizeInviteForClient({
-    ...invite,
-    controllerAccess: normalizeControllerAccess(
-      invite.controllerAccess ?? invite.appAccess,
-      "view",
-    ),
-    appAccess: legacyAppAccessForController(
-      normalizeControllerAccess(invite.controllerAccess ?? invite.appAccess, "view"),
-    ),
+    ...sanitizeInviteWithBoardAccess(invite),
     ...(invite.status === "pending" && isInviteExpired(invite, now)
       ? { status: "expired" }
       : {}),
@@ -341,14 +359,28 @@ const normalizeMembershipPermissions = (
   role = "member",
 ) => {
   if (role === "admin") {
-    return { teams: "edit", services: "edit", teamScopes: normalizeTeamScopes(permissions?.teamScopes) };
+    return {
+      teams: "edit",
+      services: "edit",
+      teamScopes: normalizeTeamScopes(permissions?.teamScopes),
+      boards: { moderate: permissions?.boards?.moderate === true },
+    };
   }
   return {
     teams: normalizeTeamPermission(permissions?.teams, "none"),
     services: normalizeServicesPermission(permissions?.services, "none"),
     teamScopes: normalizeTeamScopes(permissions?.teamScopes),
+    boards: { moderate: permissions?.boards?.moderate === true },
   };
 };
+const mergeMembershipPermissions = (current = {}, incoming = {}) => ({
+  ...current,
+  ...incoming,
+  boards: {
+    ...(current?.boards || {}),
+    ...(incoming?.boards || {}),
+  },
+});
 // A compare-and-swap token for access only. Preference/profile changes must not
 // invalidate an access draft, and map insertion order must not cause conflicts.
 const membershipAccessRevision = (membership) => {
@@ -357,6 +389,7 @@ const membershipAccessRevision = (membership) => {
     membership.churchId, membership.userId, membership.role,
     normalizeControllerAccess(membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess),
     permissions.teams, permissions.services, Object.entries(permissions.teamScopes).sort(),
+    permissions.boards.moderate,
   ]));
 };
 const memberAccessConflict = () => httpError(409,
@@ -3979,6 +4012,15 @@ const buildHumanBootstrap = async ({
       ),
     ),
     permissions,
+    boardAccess: effectiveBoardAccess({
+      sessionKind: SESSION_KIND_HUMAN,
+      role: membership.role,
+      controllerAccess: normalizeControllerAccess(
+        membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+        "view",
+      ),
+      permissions,
+    }),
     notifications: normalizeMembershipNotifications(membership.notifications),
     // Which switches to render. Sent rather than derived client-side so the
     // catalog has one owner; a client that hardcoded it would drift the first
@@ -4056,6 +4098,10 @@ const buildWorkstationBootstrap = ({ req, church, workstation }) => ({
   uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
   role: null,
   appAccess: workstation.appAccess,
+  boardAccess: effectiveBoardAccess({
+    sessionKind: SESSION_KIND_WORKSTATION,
+    appAccess: workstation.appAccess,
+  }),
   // appAccess still controls presentation surfaces. Service/Teams permissions
   // come from serviceWorkspaceAccess on the device (see pairing).
   permissions: buildWorkstationPermissions(workstation),
@@ -4081,6 +4127,7 @@ const buildDisplayBootstrap = ({ church, display }) => ({
   uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
   role: null,
   appAccess: "view",
+  boardAccess: { moderate: false, administer: false },
   user: null,
   device: {
     deviceId: display.deviceId,
@@ -4151,6 +4198,10 @@ export const resolveRequestBootstrap = (req) =>
   memoizeRequestResolution(req, "request", () =>
     resolveRequestBootstrapUncached(req),
   );
+
+/** Re-resolves current credentials and membership state without request caching. */
+export const resolveRequestBootstrapFresh = (req) =>
+  resolveRequestBootstrapUncached(req);
 
 const getHumanContext = async ({ uid, churchId }) => {
   const user = await getUserByUid(uid);
@@ -5357,7 +5408,7 @@ const updateMemberAccessSettings = async ({
     }
     if (membership.role === "admin" && controllerAccess !== "full") throw httpError(400, "Admins must keep full access.");
     return { controllerAccess, appAccess, permissions: await normalizeMembershipPermissionsForChurch({
-      permissions: { ...membership.permissions, ...permissions },
+      permissions: mergeMembershipPermissions(membership.permissions, permissions),
       role: membership.role, churchId, transaction,
     }) };
   };
@@ -5465,12 +5516,23 @@ const approveRecoveryRequest = async (recoveryRequest) => {
         approvedAt: nowIso(),
         approvedBy: "recovery-link",
       });
-      return { expired: false };
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_recovery_approved",
+        churchId: recoveryRequest.churchId,
+        userId: recoveryRequest.requesterUid,
+        requestId: recoveryRequest.requestId,
+      });
+      transaction.set(
+        db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
+        auditEvent,
+      );
+      return { expired: false, auditEvents: [auditEvent] };
     });
 
     if (transactionResult?.expired) {
       throw httpError(400, "This recovery request has expired");
     }
+    logCommittedSecurityEvents(transactionResult.auditEvents);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
     await setDoc(
@@ -5514,6 +5576,29 @@ const approveRecoveryRequest = async (recoveryRequest) => {
       },
       { merge: true },
     );
+    const auditEvent = createSecurityEventRecord({
+      type: "admin_recovery_approved",
+      churchId: recoveryRequest.churchId,
+      userId: recoveryRequest.requesterUid,
+      requestId: recoveryRequest.requestId,
+    });
+    try {
+      await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    } catch (error) {
+      // The process-local fallback cannot make recovery and audit atomic. Do
+      // not report a committed promotion as failed because its secondary
+      // durable audit write failed.
+      try {
+        logAuthEvent("error", "admin_recovery.audit_write_failed", {
+          churchId: recoveryRequest.churchId,
+          requestId: recoveryRequest.requestId,
+          errorName: error?.name || "Error",
+        });
+      } catch {
+        // Logging is best-effort after the fallback mutation has committed.
+      }
+    }
+    logCommittedSecurityEvents([auditEvent]);
   }
 };
 
@@ -9490,6 +9575,15 @@ export const authHandlers = {
               role: membership.role,
               churchId: req.params.churchId,
             }),
+            boardAccess: effectiveBoardAccess({
+              sessionKind: SESSION_KIND_HUMAN,
+              role: membership.role,
+              controllerAccess: normalizeControllerAccess(
+                membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+                "view",
+              ),
+              permissions: normalizeMembershipPermissions(membership.permissions, membership.role),
+            }),
             user: user
               ? {
                   ...user,
@@ -9846,7 +9940,7 @@ export const authHandlers = {
       });
       return res.json({
         success: true,
-        invite: sanitizeInviteForClient({
+        invite: sanitizeInviteWithBoardAccess({
           ...invite,
           inviteLink,
         }),
@@ -9885,22 +9979,26 @@ export const authHandlers = {
       }
       const { role, controllerAccess, permissions } =
         validateUpdateInviteAccessPayload(req.body);
-      const buildAccessUpdate = async (currentInvite, transaction) => ({
-        role,
-        controllerAccess,
-        appAccess: legacyAppAccessForController(controllerAccess),
-        permissions: await normalizeMembershipPermissionsForChurch({
-          permissions: {
-            ...(currentInvite.role === "admin" && role !== "admin"
-              ? { teamScopes: currentInvite.permissions?.teamScopes }
-              : currentInvite.permissions),
-            ...permissions,
-          },
+      const buildAccessUpdate = async (currentInvite, transaction) => {
+        const basePermissions =
+          currentInvite.role === "admin" && role !== "admin"
+            ? {
+                teamScopes: currentInvite.permissions?.teamScopes,
+                boards: currentInvite.permissions?.boards,
+              }
+            : currentInvite.permissions;
+        return {
           role,
-          churchId: req.params.churchId,
-          transaction,
-        }),
-      });
+          controllerAccess,
+          appAccess: legacyAppAccessForController(controllerAccess),
+          permissions: await normalizeMembershipPermissionsForChurch({
+            permissions: mergeMembershipPermissions(basePermissions, permissions),
+            role,
+            churchId: req.params.churchId,
+            transaction,
+          }),
+        };
+      };
       const db = requireFirestore();
       let updatedInvite;
       if (db) {
@@ -9947,7 +10045,7 @@ export const authHandlers = {
       });
       return res.json({
         success: true,
-        invite: sanitizeInviteForClient(updatedInvite),
+        invite: sanitizeInviteWithBoardAccess(updatedInvite),
       });
     } catch (error) {
       return respondInviteAccessError(res, error);
@@ -10819,12 +10917,6 @@ export const authHandlers = {
         throw httpError(400, "This recovery request has expired.");
       }
       await approveRecoveryRequest(request);
-      await addSecurityEvent({
-        type: "admin_recovery_approved",
-        churchId: request.churchId,
-        userId: request.requesterUid,
-        requestId: request.requestId,
-      });
       return res.json({ success: true, churchId: request.churchId });
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {

@@ -449,6 +449,10 @@ type GlobalInfoContextType = {
   access: AccessType;
   controllerAccess: ControllerAccess;
   permissions: MemberPermissions;
+  /** Effective board grants returned by the server bootstrap. */
+  boardAccess: NonNullable<AuthBootstrap["boardAccess"]>;
+  canModerateBoards: boolean;
+  canAdministerBoards: boolean;
   canViewTeams: boolean;
   /** Broad Teams read boundary for sections that include church-wide data. */
   hasBroadTeamsReadAccess: boolean;
@@ -650,6 +654,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [permissions, setPermissions] = useState<MemberPermissions>({
     teams: "none",
     services: "none",
+  });
+  const [boardAccess, setBoardAccess] = useState<NonNullable<AuthBootstrap["boardAccess"]>>({
+    moderate: false,
+    administer: false,
   });
   const [churchId, setChurchId] = useState("");
   const [churchName, setChurchName] = useState("");
@@ -984,6 +992,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setUploadPreset("bpqu4ma5");
       setAccess("full");
       setPermissions({ teams: "none" });
+      setBoardAccess({ moderate: false, administer: false });
       setChurchId("");
       setChurchName("");
       setChurchStatus("active");
@@ -1044,6 +1053,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     );
     setAccess(normalizedControllerAccess);
     setPermissions(bootstrap.permissions || { teams: "none" });
+    setBoardAccess(bootstrap.boardAccess || { moderate: false, administer: false });
     setChurchId(bootstrap.churchId || "");
     setChurchName(bootstrap.churchName?.trim() || "");
     setChurchStatus(bootstrap.churchStatus || "active");
@@ -3642,6 +3652,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       access,
       controllerAccess: access,
       permissions,
+      boardAccess,
+      canModerateBoards: boardAccess.moderate,
+      canAdministerBoards: boardAccess.administer,
       canViewTeams,
       hasBroadTeamsReadAccess,
       canUseTeamsLiveSync,
@@ -3716,6 +3729,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       activeInstances,
       access,
       permissions,
+      boardAccess,
       canViewTeams,
       hasBroadTeamsReadAccess,
       canUseTeamsLiveSync,

@@ -7,6 +7,8 @@ import {
 import type { TeamSchedule } from "../../../api/authTypes";
 export type TeamsStreamEvent =
   | { type: "connected"; churchId?: string }
+  | { type: "teams-data-changed"; scope?: "teams" | "service-plans" | "templates" | "all" }
+  | { type: "access-revoked" }
   | { type: "schedule-updated"; schedule: TeamSchedule }
   | { type: "schedule-removed"; scheduleId: string }
   | { type: "team-positions-reordered" }
@@ -30,6 +32,10 @@ export type ServicePlanTemplateUpdatedEvent = {
 export type ServicePlanTemplateRemovedEvent = {
   type: "service-plan-template-removed";
   templateId: string;
+};
+
+export type ServicePlanTemplatesInvalidatedEvent = {
+  type: "service-plan-templates-invalidated";
 };
 
 export type TeamsLiveConnectionState =
@@ -71,7 +77,7 @@ export const isServicePlanTemplateRemovedEvent = (
 /**
  * Requires the broad session capability: scoped readers use projected REST.
  * Subscribes to the church's Teams live channel (SSE). The server pushes
- * schedule documents and Services change notifications. Mirrors
+ * minimal invalidations that trigger authorized refreshes. Mirrors
  * `useBoardEventStream` — see server/teamsSse.js for the
  * emitter and server.js for the `/api/churches/:churchId/teams/stream` route.
  */
@@ -96,6 +102,8 @@ export const useTeamsLiveSync = (
     let hasOpened = false;
     let interrupted = false;
     let disposed = false;
+    let accessRevoked = false;
+    let closeStream = () => {};
     setConnectionState("connecting");
     setReconnectVersion(0);
     setConnectionFailure(null);
@@ -104,11 +112,11 @@ export const useTeamsLiveSync = (
       setConnectionState("unavailable");
       return undefined;
     }
-    const close = connectAuthenticatedSse(
+    closeStream = connectAuthenticatedSse(
       `api/churches/${encodeURIComponent(churchId)}/teams/stream`,
       {
         onOpen: () => {
-          if (disposed) return;
+          if (disposed || accessRevoked) return;
           if (hasOpened && interrupted) {
             interrupted = false;
             setReconnectVersion((version) => version + 1);
@@ -118,7 +126,7 @@ export const useTeamsLiveSync = (
           setConnectionFailure(null);
         },
         onError: (failure) => {
-          if (disposed) return;
+          if (disposed || accessRevoked) return;
           setConnectionFailure(failure.kind);
           if (
             failure.kind === "authentication" ||
@@ -133,9 +141,15 @@ export const useTeamsLiveSync = (
           setConnectionState("disconnected");
         },
         onMessage: (rawData) => {
-          if (disposed) return;
+          if (disposed || accessRevoked) return;
           try {
             const data = JSON.parse(rawData) as TeamsStreamEvent;
+            if (data.type === "access-revoked") {
+              accessRevoked = true;
+              setConnectionState("unavailable");
+              setConnectionFailure("permission");
+              closeStream();
+            }
             onMessageRef.current(data);
           } catch {
             onMessageRef.current({ type: "unknown" });
@@ -146,7 +160,7 @@ export const useTeamsLiveSync = (
 
     return () => {
       disposed = true;
-      close();
+      closeStream();
     };
   }, [
     authContext?.access,

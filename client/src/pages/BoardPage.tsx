@@ -81,6 +81,7 @@ const BoardPage = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [displayNameError, setDisplayNameError] = useState("");
   const [postSubmitError, setPostSubmitError] = useState("");
+  const [postOwnerNotice, setPostOwnerNotice] = useState("");
   const [displayNameModalOpen, setDisplayNameModalOpen] = useState(false);
   const [displayNameDraft, setDisplayNameDraft] = useState("");
   const [editPost, setEditPost] = useState<DBBoardPost | null>(null);
@@ -272,7 +273,7 @@ const BoardPage = () => {
         ...(alias?.currentBoardId ? { expectedBoardId: alias.currentBoardId } : {}),
       });
       if (result.ownerCredential && result.post?._id && result.post.boardId) {
-        storeBoardPostOwnerCredential({
+        const stored = storeBoardPostOwnerCredential({
           aliasId,
           postDocId: result.post._id,
           boardId: result.post.boardId,
@@ -280,6 +281,9 @@ const BoardPage = () => {
           expiresAt: result.ownerCredentialExpiresAt,
         });
         setOwnerCredentialRevision((revision) => revision + 1);
+        setPostOwnerNotice(stored
+          ? "Edit access stays in this tab. Keep it open to edit or delete your post."
+          : "This browser could not save edit access. Ask a moderator for help if your post needs a change.");
       }
       setText("");
     } catch (nextError) {
@@ -808,6 +812,11 @@ const BoardPage = () => {
                   </p>
                 )}
               </div>
+              {postOwnerNotice ? (
+                <p className="text-xs text-stone-400" role="status">
+                  {postOwnerNotice}
+                </p>
+              ) : null}
               <TextArea
                 value={text}
                 onChange={(value) => setText(value)}

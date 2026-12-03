@@ -37,7 +37,7 @@ import {
   selectDisplayOutputsChurchId,
   selectDisplayOutputsLoaded,
 } from "../store/displayOutputsSlice";
-import { hasControllerAccess, isViewOnlyAccess } from "../utils/accessTiers";
+import { hasControllerAccess } from "../utils/accessTiers";
 import {
   getControllerIconColorClass,
   getControllerIconComponent,
@@ -336,6 +336,7 @@ const Welcome = () => {
     access,
     canViewTeams,
     canViewServices,
+    canModerateBoards,
     sessionKind,
     churchId,
   } = useContext(GlobalInfoContext) || {};
@@ -469,17 +470,13 @@ const Welcome = () => {
           getControllerProfileTypeForId(profile.id),
         ),
     }));
-  const visibleSecondaryControllers = !hasOperatorControllerAccess
-    ? []
-    : isMusicAccess
-      ? []
-      : isLoggedIn
-        ? secondaryControllers.filter((link) =>
-            isViewOnlyAccess(access) ? link.to !== "/boards/controller" : true,
-          )
-        : secondaryControllers.filter(
-            (link) => link.to !== "/boards/controller",
-          );
+  const boardModerationLink = secondaryControllers[0];
+  const visibleSecondaryControllers = [
+    ...(isLoggedIn && canModerateBoards ? [boardModerationLink] : []),
+    ...(hasOperatorControllerAccess && !isMusicAccess && isLoggedIn
+      ? secondaryControllers.filter((link) => link.to !== "/boards/controller")
+      : []),
+  ];
 
   const showServiceWorkspace = Boolean(canViewTeams);
   const showCurrentServiceViewer = Boolean(canViewServices);
@@ -685,8 +682,10 @@ const Welcome = () => {
         visibleSecondaryControllers.length > 0 ||
         showPendingControllers ? (
           <HomeNavigationSection
-            title="Controllers"
-            description="Run presentations, stream graphics, and displays."
+            title={!hasOperatorControllerAccess && canModerateBoards ? "Boards" : "Controllers"}
+            description={!hasOperatorControllerAccess && canModerateBoards
+              ? "Review and present audience posts."
+              : "Run presentations, stream graphics, and displays."}
             showDescriptions={showDescriptions}
             icon={LayoutDashboard}
             iconColorClass="text-orange-300"

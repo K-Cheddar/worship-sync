@@ -69,6 +69,7 @@ export type InviteAccessDraft = {
   controllerAccess: ControllerAccess;
   teamsAccess: TeamsPermission;
   servicesAccess: ServicesPermission;
+  boardModeration: boolean;
   teamScopeIds: string[];
   basePermissions?: MemberPermissions;
 };

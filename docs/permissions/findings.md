@@ -8,19 +8,19 @@ Original finding descriptions below preserve the baseline source inspection of `
 |---|---|---|---|---|
 | F-01 | **Critical** | **Partially remediated; tenant isolation and deployment unverified** | `/db` retired and shared session route app-authenticated; signed-in users still receive shared Couch identity and direct replication remains | Phase 0 |
 | F-02 | **High** | Production configuration unverified | Client directly accesses RTDB; no production RTDB rules are in checkout; custom claims are snapshots | Phase 0/2 security foundation |
-| F-03 | **Medium** | **Implemented in source; Node 24/client compatibility verification pending** | Invite API now requires explicit role and applies safe role-specific defaults | Phase 0C |
+| F-03 | **Medium** | **Implemented in source; Node 24 focused verification passed; full suite pending** | Invite API now requires explicit role and applies safe role-specific defaults | Phase 0C |
 | F-04 | **Medium** | **Firestore path implemented; emulator and distributed fallback verification pending** | Last-admin check and audit event are in transaction; fallback lock is process-local | Phase 0C |
 | F-05 | **High design blocker** | Confirmed data-model gap | `position.groupId` is a free-text grouping label, not an owned category scope | Phase 3 prerequisite |
 | F-06 | **Medium integrity / authorization race** | Confirmed behavior; exploitability depends on request timing | Single-cell writes lack expected-cell compare; current authorization is checked before schedule transaction | Phase 2/3 |
 | F-07 | **Medium** | Confirmed audit gap on some operations | Sensitive mutation and durable audit event are not always atomic | Phase 2 |
 | F-08 | **Medium operational** | Confirmed implementation choice | Express session uses default process-local MemoryStore | Phase 2/platform decision |
 | F-09 | **Missing functionality** | Confirmed | Service planning and visibility are global Services/team-plan predicates, not service-type grants | Phase 4 |
-| F-10 | **High** | **Open; assessment prepared** | Broad Teams SSE authenticates once, then broadcasts full schedule documents until the client disconnects | Phase 0E/2B |
+| F-10 | **High** | **Source remediation implemented; emulator, performance and deployment verification pending** | Teams SSE now sends generic invalidations and revalidates subscribers; refresh uses authorized REST | Phase 0E/2B |
 | F-11 | **High** | **Partially remediated; direct Couch sync and deployment unverified** | HTTP board APIs filter hidden content and require owner credential; independent Pouch replication remains outside that route | Phase 0B |
 
 ## Current Phase 0 implementation status
 
-F-01 and F-11 are not resolved: the public Express boundary is narrower, but the CouchDB session still represents a shared identity and PouchDB connects outside the route authorization. F-03 now rejects missing/invalid invitation roles. F-04 has a Firestore transaction guard with an in-transaction security event; its in-memory fallback is only process-local. F-10 has not been changed. F-02 deployed RTDB rules/claims remain unknown. See [Phase 0 status](phase-0-status.md), [CouchDB compatibility](couchdb-branch-compatibility.md), and the [deployment evidence checklist](deployment-evidence-checklist.md).
+F-01 remains Critical and F-11 remains partial: the public Express boundary is narrower, but the CouchDB session still represents a shared identity and PouchDB connects outside the route authorization. F-03 rejects missing/invalid invitation roles, and board moderation is now an additive grant independent of Controller, Teams and Services access. F-04 has a Firestore transaction guard with an in-transaction security event; its in-memory fallback is only process-local, and emulator verification is still blocked. F-10 source remediation now uses fresh-authorized generic invalidations and REST refresh, but emulator propagation, performance and deployment evidence remain open. F-02 deployed RTDB rules/claims remain unknown. See [Phase 0 status](phase-0-status.md), [CouchDB compatibility](couchdb-branch-compatibility.md), and the [deployment evidence checklist](deployment-evidence-checklist.md).
 
 ## F-01 — Unauthenticated shared CouchDB proxy and session
 

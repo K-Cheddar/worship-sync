@@ -18,6 +18,25 @@ The following decisions are approved for the future authorization design. They a
 
 See [schedule mutation prototype](schedule-mutation-prototype.md) for the transaction-level verification plan and [migration roadmap](migration-roadmap-and-acceptance.md) for sequencing.
 
+## Current Phase 0B.1 board authorization decision (2026-12-03)
+
+This small compatibility policy is implemented in `server/boardAccessPolicy.js`; it is not the centralized evaluator described below.
+
+| Principal | Effective moderation | Destructive board administration |
+|---|---:|---:|
+| Active human church administrator | Yes | Yes |
+| Active human with Full Controller access | Yes | Yes |
+| Eligible paired Full workstation in its authorized church | Yes | Yes |
+| Active human with `permissions.boards.moderate === true` | Yes | No |
+| Music/View Controller, Services-only, Teams-only, or ordinary volunteer without explicit grant | No | No |
+| Display, public attendee, revoked principal, malformed grant, or cross-church principal | No | No |
+
+Grants are additive. Turning off the explicit `boards.moderate` bit does not remove moderation inherited from admin/Full access. `permissions.boards.moderate` is the future `boards.moderate` capability and is normalized to an exact boolean; truthy strings or numbers do not grant access. Workstation access remains determined by its own Full paired-device authority.
+
+Moderation covers viewing hidden posts and hide/unhide/highlight operations. Board creation, alias rename/delete, session reset, and persistent presentation configuration require effective board administration. The UI presents the Board Moderation toggle to church admins, explains inherited admin/Full access, and allows a Board-only human with no Controller, Teams, or Services access to open Boards, Account, and sign-out flows. Server route guards remain authoritative and check the active church/database before touching board documents.
+
+The independent grant does not authorize presentation operation, song/media administration, schedules, service planning, volunteer data, or church account administration. Direct PouchDB replication remains outside these HTTP route checks, so SEC-001/SEC-002 are not closed by this policy. Migration to AUTH-001 must preserve admin, Full Controller, and eligible workstation inheritance unless a separately reviewed product change narrows it.
+
 ## 1. Decision inputs and default
 
 Every protected decision evaluates a tuple:

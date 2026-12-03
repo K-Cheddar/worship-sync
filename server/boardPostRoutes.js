@@ -51,8 +51,9 @@ export const createBoardPostRouter = (express, dependencies) => {
     verifyBoardPostOwnerCredential,
     enforcePublicBoardRateLimit,
     requireAppSession,
-    requireFullAppAccess,
-    requireChurchAdmin,
+    requireBoardModeration,
+    requireMutationCsrf,
+    requirePublicBoardMutationOrigin,
     requireBoardDatabaseAccess,
   } = dependencies;
 
@@ -95,7 +96,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     return false;
   };
 
-  router.get("/admin/aliases/:aliasId/posts", requireAppSession, requireFullAppAccess, requireChurchAdmin, async (req, res) => {
+  router.get("/admin/aliases/:aliasId/posts", requireAppSession, requireBoardModeration, async (req, res) => {
     try {
       const aliasId = normalizeAliasId(req.params.aliasId || "");
       const aliasDoc = await getBoardDoc(getAliasDocId(aliasId));
@@ -119,7 +120,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     }
   });
 
-  router.post("/admin/posts/:postId/hidden", requireAppSession, requireFullAppAccess, requireChurchAdmin, async (req, res) => {
+  router.post("/admin/posts/:postId/hidden", requireAppSession, requireBoardModeration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
     try {
       const postDoc = await getBoardDoc(req.params.postId);
       if (!postDoc) return res.status(404).json({ error: "Post not found." });
@@ -143,7 +144,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     }
   });
 
-  router.post("/admin/posts/:postId/highlighted", requireAppSession, requireFullAppAccess, requireChurchAdmin, async (req, res) => {
+  router.post("/admin/posts/:postId/highlighted", requireAppSession, requireBoardModeration, requireMutationCsrf, requirePublicBoardMutationOrigin, async (req, res) => {
     try {
       const postDoc = await getBoardDoc(req.params.postId);
       if (!postDoc) return res.status(404).json({ error: "Post not found." });
@@ -227,7 +228,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     }
   });
 
-  router.post("/:aliasId/posts", async (req, res) => {
+  router.post("/:aliasId/posts", requirePublicBoardMutationOrigin, async (req, res) => {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     try {
       enforceMutationLimit(req, aliasId);
@@ -303,7 +304,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     }
   });
 
-  router.put("/:aliasId/posts/:postDocId", async (req, res) => {
+  router.put("/:aliasId/posts/:postDocId", requirePublicBoardMutationOrigin, async (req, res) => {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const postDocId = req.params.postDocId || "";
     try {
@@ -350,7 +351,7 @@ export const createBoardPostRouter = (express, dependencies) => {
     }
   });
 
-  router.delete("/:aliasId/posts/:postDocId", async (req, res) => {
+  router.delete("/:aliasId/posts/:postDocId", requirePublicBoardMutationOrigin, async (req, res) => {
     const aliasId = normalizeAliasId(req.params.aliasId || "");
     const postDocId = req.params.postDocId || "";
     try {
