@@ -2,9 +2,9 @@
 
 **Target branch:** `in-progress-3`
 
-## Implementation status: INCOMPLETE
+## Implementation status: COMPLETE
 
-The Phase 7A.3B implementation and its focused retained regressions pass. The requested four-file aggregate had previously reported 103 passed, 39 failed, and 34 cancelled. Several failures are now confirmed against the pre-change baseline, but the full failure and cancellation set is not reconciled, so the regression exit gate remains open. Production activation readiness has not been established.
+The final `server/notificationIntents.test.js` run passed all 131 cases with no failures, cancellations, or skips. Together with the previously passing confirmation follow-up, upcoming reminder, and scheduling processor suites documented below, this establishes the Phase 7A.3B development regression baseline. The historical four-file aggregate was not rerun, as requested, and is superseded by the final individual suite results. Production activation readiness has not been established.
 
 ## Before behavior
 
@@ -49,47 +49,51 @@ Firestore tests used `scripts/run-firestore-emulator-tests.ps1` with the `demo-w
 | Shared notification ledger | `server/notificationLedger.test.js` | 9 passed |
 | Scheduling SMS recipient preparation and settings scope | `server/teamsAuthHandlers.scheduleSmsRecipients.firestore.test.js`; targeted `server/teamsApi.test.js` | 1 + 1 passed |
 
-Additional focused emulator scenarios passed: SMS callback acceptance persisted after a lost provider response for follow-up and reminder (1 test); shared-budget behavior across published schedule and availability (2 tests); mixed-purpose shared budget (1 test); generation-specific reminder checks (2 tests); legacy action reuse (1 test); transactional dispatch recovery (1 test); and duplicate/delayed callback evidence preservation (1 test). The selected automatic-availability consent recheck reproduced a pre-change failure described below.
+Additional focused emulator scenarios passed: SMS callback acceptance persisted after a lost provider response for follow-up and reminder (1 test); shared-budget behavior across published schedule and availability (2 tests); mixed-purpose shared budget (1 test); generation-specific reminder checks (2 tests); legacy action reuse (1 test); transactional dispatch recovery (1 test); and duplicate/delayed callback evidence preservation (1 test). The final notification-intent file run includes the automatic-availability consent recheck and the schedule confirmation and recipient-consent races.
 
 The reminder read-count case measured 24 direct document reads + 24 transaction document reads + 0 query-result document reads = 48 counted document reads for one live reminder recipient.
 
 Static verification passed: `node --check` on all changed JavaScript files, JSON parsing for `firestore.indexes.json` and the Phase 7A.3B release note, and `git diff --check`. No client files changed; the full client suite was not run.
 
-## Earlier aggregate and failure classification
+## Final notification-intent closeout and historical aggregate
 
-The earlier exploratory run reported **176 tests: 103 passed, 39 failed, 34 cancelled, 0 skipped** across:
+### Final current-source result
 
-- `server/schedulingAssignmentConfirmationFollowUp.firestore.test.js`
-- `server/schedulingUpcomingServiceReminder.firestore.test.js`
-- `server/schedulingAutomationProcessor.firestore.test.js`
-- `server/notificationIntents.test.js`
+The complete notification-intent file was run independently through the repository Firestore emulator runner, using only the `demo-worshipsync` project and controlled test providers:
 
-The first three suites now pass individually (3/3, 36/36, and 11/11). The historical aggregate totals have not been replaced with a final aggregate result. A later attempt was launched sequentially through the emulator runner, but its detached output could not be recovered. After more than 13 minutes without an accessible final result, the test and emulator processes were stopped. A second launch during that run was correctly refused because the emulator owned port 8080. No conclusion is drawn from that incomplete attempt.
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/run-firestore-emulator-tests.ps1 "node --import tsx --test --test-reporter=tap --test-timeout=60000 --test-concurrency=1 server/notificationIntents.test.js"
+```
 
-The following notification-intent failures were reproduced on an untouched pre-change snapshot and are therefore **confirmed pre-existing**, not Phase 7A.3B regressions:
+Final TAP result: **131 passed, 0 failed, 0 cancelled, 0 skipped**. The test names and per-case results are retained in the ignored durable log `artifacts/phase7a3b-notification-intents/notification-intents-final-rerun.log`; the process exit code is in `artifacts/phase7a3b-notification-intents/notification-intents-final-rerun-exit-code.txt` (0). The isolated final schedule confirmation race also passed in `artifacts/phase7a3b-notification-intents/schedule-confirmation-corrected-fixture.log`.
+
+The following cases had failed or timed out in the earlier exploratory run and all pass in the final complete run:
 
 - `schedule confirmation commits promptly and concurrent browser approval dispatches one approved intent`
 - `approved schedule execution may outlive preview expiry while preserving the reviewed message`
 - `worker startup resumes a persisted approved schedule batch and ignores unapproved drafts`
 - `revocation during an in-flight schedule send preserves acceptance and requires a new review before resuming`
-- `Firestore emulator rechecks consent between schedule recipients after an in-flight acceptance` (also reproduced with the pre-change snapshot under the emulator)
-- `compact personal SMS binds the reviewed URL/body to provider and requires fresh review after replacement` (reproduced on the untouched snapshot in the prior baseline replay; its exact mapping to the aggregate's failure or cancellation count is uncertain)
+- `Firestore automatic availability dispatch rechecks consent immediately before provider call`
+- `Firestore emulator commits repeated schedule confirmation before one approved batch starts`
+- `Firestore emulator rechecks consent between schedule recipients after an in-flight acceptance`
+- `compact personal SMS binds the reviewed URL/body to the provider and requires fresh review after replacement`
 
-Classification of the remaining historical outcomes:
+The targeted investigations identified and corrected test-fixture defects without changing production code or weakening assignment, consent, authorization, duplicate-prevention, or provider-uncertainty checks:
 
-- **Confirmed pre-existing:** the six failures listed above.
-- **Stale test expectation corrected:** a follow-up test expected a later accepted receipt to overwrite the first ledger provider ID. The assertion now checks immutable first-receipt identity and accumulation of later receipts. This is a fixture expectation correction; production evidence is not weakened.
-- **Test isolation/environment:** the attempted aggregate retry could not start a second emulator because port 8080 was occupied by the still-running prior emulator process. This attempt produced no test result.
-- **Unresolved:** the remaining aggregate failures and all 34 cancellations have not been individually tied to baseline behavior, stale expectations, or isolation effects. The exact aggregate membership of the compact personal SMS failure is also uncertain. The full `notificationIntents.test.js` run was interrupted after a prolonged stall and has no final aggregate summary.
+- The shared schedule harness used an expired fixed 2026 occurrence and omitted its canonical `serviceId`. The new assignment-coverage validation correctly rejected it. The fixture now uses a future occurrence with a service identity.
+- The compact personal-SMS case fixed its schedule range to November 2026. It now selects the next November and aligns the occurrence start time with that future schedule.
+- The automatic availability consent-recheck fixture attempted an external Firestore update from inside a transaction callback that held the consent record. It now stages the opt-out with the active transaction, exercising the dispatch-time recheck without deadlocking on an external write.
 
-The previous handoff also cited a separate tracked baseline of 10 server and 13 client failures. Those counts were not rerun as part of this task and are not used to classify the 39/34 aggregate outcomes above.
+The initial invocation without `--import tsx` failed during module loading and executed no named tests. A later isolated schedule run after correcting only the date still timed out; the saved trace exposed the missing `serviceId`. After the identity fix, that isolated case passed, and the full file completed green. The earlier pre-change failure labels are superseded by these final-source results; no unresolved Phase 7A.3B failure remains in this file.
 
-Because the remaining failures and cancellations are unexplained, this handoff does not claim the four-file aggregate or the regression exit gate passed.
+The historical four-file aggregate reported **176 tests: 103 passed, 39 failed, 34 cancelled, 0 skipped**. It was deliberately not repeated because the task specified that the new complete notification-intent result and the already passing three suites supersede it. Those historical totals are not represented as a final-source aggregate result.
+
+Before the final emulator runs, port 8080 had no listener. The emulator was shut down by the runner after each invocation, and no listener remained after the completed run. Process command-line inspection through `Get-CimInstance Win32_Process` was denied by the environment; unrelated Node, Java, and PowerShell processes were not stopped because their ownership could not be established.
 
 ## Phase 7B readiness and production activation
 
-**Phase 7A.3B completion verdict:** INCOMPLETE pending classification of the unresolved aggregate failures and cancellations.
+**Phase 7A.3B completion verdict:** COMPLETE for development. All required focused regressions pass on final source, and no unresolved Phase 7A.3B regression remains.
 
-**Phase 7B development readiness:** implementation work can be prepared, but Phase 7A.3B is not a verified regression baseline until the open aggregate cases are classified. Do not treat this status as release approval.
+**Phase 7B development readiness:** ready to proceed with development. The historical aggregate is superseded by the passing individual suite results and does not block Phase 7B development.
 
 **Production activation readiness:** not established. Index deployment, production configuration, staged provider verification, operational approval, and rollout remain separate work.

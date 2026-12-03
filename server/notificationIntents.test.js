@@ -78,7 +78,12 @@ const createHarness = ({
   const schedule = {
     scheduleId: "schedule_a", churchId, teamId: "team_a", name: "October rota",
     updatedAt: "2026-09-25T10:00:00.000Z", sentAt: null,
-    occurrences: [{ occurrenceId: "occ_1", name: "Sunday service", startsAt: "2026-10-04T10:00:00.000Z" }],
+    occurrences: [{
+      occurrenceId: "occ_1",
+      serviceId: "service_1",
+      name: "Sunday service",
+      startsAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    }],
     assignments: {},
   };
   const member = { memberId: "member_a", churchId, firstName: "Rae", lastName: "Rivera", phoneNumber };
@@ -906,10 +911,11 @@ test("Firestore automatic availability dispatch rechecks consent immediately bef
     const consentId = smsConsentIdForChurchPhone("church_a", "+14155550123");
     let uniquenessChecks = 0;
     const seed = seedAutomaticAvailabilitySmsHarness({ firestoreDb: db,
-      isUniqueSmsMemberPhone: async () => {
+      isUniqueSmsMemberPhone: async ({ transaction } = {}) => {
         uniquenessChecks += 1;
         if (uniquenessChecks === 4) {
-          await db.collection("smsConsents").doc(consentId).update({ status: "opted_out" });
+          assert.ok(transaction, "the dispatch-time consent change must use its active Firestore transaction");
+          transaction.update(db.collection("smsConsents").doc(consentId), { status: "opted_out" });
         }
         return true;
       },
@@ -4493,7 +4499,13 @@ test("compact personal SMS binds the reviewed URL/body to the provider and requi
       },
     });
     h.schedule.published = true;
-    h.schedule.startDate = "2026-11-01"; h.schedule.endDate = "2026-11-30";
+    const upcomingNovember = new Date();
+    upcomingNovember.setUTCMonth(10, 1);
+    upcomingNovember.setUTCHours(10, 0, 0, 0);
+    if (upcomingNovember.getTime() <= Date.now()) upcomingNovember.setUTCFullYear(upcomingNovember.getUTCFullYear() + 1);
+    const novemberYear = upcomingNovember.getUTCFullYear();
+    h.schedule.startDate = `${novemberYear}-11-01`; h.schedule.endDate = `${novemberYear}-11-30`;
+    h.schedule.occurrences = h.schedule.occurrences.map((occurrence) => ({ ...occurrence, startsAt: upcomingNovember.toISOString() }));
     h.schedule.assignments = { occ_1: { "position::0": h.member.memberId } };
     const preparedResponse = h.makeResponse();
     await h.handler.prepareScheduleInitialSmsBatch({ params: { churchId: h.churchId, scheduleId: h.schedule.scheduleId },
