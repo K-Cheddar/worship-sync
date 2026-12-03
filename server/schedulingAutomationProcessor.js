@@ -75,6 +75,30 @@ const defaultLogger = {
   error: (event) => console.error(JSON.stringify(event)),
 };
 
+const smsDeliveryResultFields = (delivery) => ({
+  smsRecipientCount: Number(delivery?.smsRecipientCount || 0),
+  smsEligibleCount: Number(delivery?.smsEligibleCount || 0),
+  smsPreparedCount: Number(delivery?.smsPreparedCount || 0),
+  smsPendingCount: Number(delivery?.smsPendingCount ?? delivery?.smsQueuedCount ?? 0),
+  smsQueuedCount: Number(delivery?.smsQueuedCount || 0),
+  smsAcceptedCount: Number(delivery?.smsAcceptedCount || 0),
+  smsAcceptedSegmentCount: Number(delivery?.smsAcceptedSegmentCount || 0),
+  smsDeliveredCount: Number(delivery?.smsDeliveredCount || 0),
+  smsFailedCount: Number(delivery?.smsFailedCount || 0),
+  smsRetryableFailureCount: Number(delivery?.smsRetryableFailureCount || 0),
+  smsUncertainCount: Number(delivery?.smsUncertainCount || 0),
+  smsUncertainSegmentCount: Number(delivery?.smsUncertainSegmentCount || 0),
+  smsExcludedCount: Number(delivery?.smsExcludedCount || 0),
+  smsMissingConsentCount: Number(delivery?.smsMissingConsentCount || 0),
+  smsOptedOutCount: Number(delivery?.smsOptedOutCount || 0),
+  smsNoMobileCount: Number(delivery?.smsNoMobileCount || 0),
+  smsSharedNumberCount: Number(delivery?.smsSharedNumberCount || 0),
+  smsSegmentCount: Number(delivery?.smsSegmentCount || 0),
+  smsReviewRequiredCount: Number(delivery?.smsReviewRequiredCount || 0),
+  smsFailureReasons: Array.isArray(delivery?.smsFailureReasons)
+    ? delivery.smsFailureReasons.slice(0, 5).map((reason) => String(reason || "").slice(0, 240)) : [],
+});
+
 /** Firestore backed, short-lived scheduling processor. It has no provider API. */
 export const createSchedulingAutomationProcessor = ({
   firestore,
@@ -1486,12 +1510,18 @@ const hasPreparationAuthorization = (action, activationAt) =>
                   existingAction.reminderLocalExecutionTime || localExecutionTime,
                 defaultsRevision: Number(defaults.revision || 0),
                 teamOverrideRevision: Number(override?.revision || 0),
+                selectedChannels: existingAction ? (existingAction.selectedChannels || { email: true, sms: false }) :
+                  { ...groupAuthorization.selectedChannels },
+                channelSettingsRevision: Number(existingAction?.channelSettingsRevision ?? groupAuthorization.channelSettingsRevision ?? 0),
+                teamChannelSettingsRevision: Number(existingAction?.teamChannelSettingsRevision ?? groupAuthorization.teamChannelSettingsRevision ?? 0),
+                automaticSmsAuthorizationRevision: Number(existingAction?.automaticSmsAuthorizationRevision ?? defaults.automaticSmsDeliveryAuthorizationRevision ?? 0),
                 deliveryDeadlineAt: upcomingServiceReminderDeliveryDeadlineAt({ dueAt: effectiveDueAt,
                   serviceStartAt: new Date(serviceStart).toISOString() }),
                 publicationAt: schedule.publishedAt,
                 reminderActivationBoundaryAt: defaults.automaticUpcomingServiceRemindersActivatedAt,
                 automationActivationBoundaryAt: defaults.availabilityAutomationActivatedAt,
-                emailActivationBoundaryAt: defaults.availabilityEmailDeliveryActivatedAt,
+                emailActivationBoundaryAt: existingAction?.emailActivationBoundaryAt ?? groupAuthorization.emailBoundary ?? "",
+                automaticSmsActivationBoundaryAt: existingAction?.automaticSmsActivationBoundaryAt ?? groupAuthorization.smsBoundary ?? "",
                 teamReminderMode: override?.automaticUpcomingServiceRemindersMode || "inherit",
                 teamActivationBoundaryAt: override?.automaticUpcomingServiceRemindersActivatedAt || defaults.automaticUpcomingServiceRemindersActivatedAt,
                 activationBoundaryAt: groupAuthorization.activationBoundaryAt,
@@ -1532,7 +1562,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
                     (latestChurch.serviceTimeZoneUpdatedAt || latestChurch.createdAt || "") !== action.timeZoneUpdatedAt ||
                     latestDefaults?.automaticUpcomingServiceRemindersActivatedAt !== action.reminderActivationBoundaryAt ||
                     latestDefaults?.availabilityAutomationActivatedAt !== action.automationActivationBoundaryAt ||
-                    latestDefaults?.availabilityEmailDeliveryActivatedAt !== action.emailActivationBoundaryAt ||
+                    (action.selectedChannels?.email && latestDefaults?.availabilityEmailDeliveryActivatedAt !== action.emailActivationBoundaryAt) ||
+                    (action.selectedChannels?.sms && latestDefaults?.automaticSmsDeliveryActivatedAt !== action.automaticSmsActivationBoundaryAt) ||
                     (latestOverride?.automaticUpcomingServiceRemindersMode || "inherit") !== action.teamReminderMode ||
                     (latestOverride?.automaticUpcomingServiceRemindersActivatedAt || latestDefaults?.automaticUpcomingServiceRemindersActivatedAt) !== action.teamActivationBoundaryAt) return "obsolete";
                 const latestAuthorization = resolveUpcomingServiceReminderAuthorization({ defaults: latestDefaults,
@@ -1587,6 +1618,12 @@ const hasPreparationAuthorization = (action, activationAt) =>
                     defaultsRevision: Number(latestDefaults.revision || 0),
                     teamOverrideRevision: Number(latestOverride?.revision || 0),
                     deliveryDeadlineAt: refreshedDeadline,
+                    selectedChannels: action.selectedChannels,
+                    channelSettingsRevision: action.channelSettingsRevision,
+                    teamChannelSettingsRevision: action.teamChannelSettingsRevision,
+                    automaticSmsActivationBoundaryAt: action.automaticSmsActivationBoundaryAt,
+                    automaticSmsAuthorizationRevision: action.automaticSmsAuthorizationRevision,
+                    emailActivationBoundaryAt: action.emailActivationBoundaryAt,
                   } : {};
                   transaction.set(actionRef, { ...schedulingMetadata, ...(refreshSavedTiming ? {
                     authorizedCellKeys: action.authorizedCellKeys,
@@ -1605,6 +1642,12 @@ const hasPreparationAuthorization = (action, activationAt) =>
                     activationBoundaryAt: action.activationBoundaryAt,
                   } : {}),
                     serviceTimeZone: church.serviceTimeZone || "UTC",
+                  selectedChannels: action.selectedChannels,
+                  channelSettingsRevision: action.channelSettingsRevision,
+                  teamChannelSettingsRevision: action.teamChannelSettingsRevision,
+                  automaticSmsActivationBoundaryAt: action.automaticSmsActivationBoundaryAt,
+                  automaticSmsAuthorizationRevision: action.automaticSmsAuthorizationRevision,
+                  emailActivationBoundaryAt: action.emailActivationBoundaryAt,
                     ...(refreshSavedTiming ? { currentAuthorizedDueAt: action.currentAuthorizedDueAt,
                       scheduleUpdatedAt: action.scheduleUpdatedAt,
                       settingsTimingUpdatedAt: action.settingsTimingUpdatedAt,
@@ -1901,6 +1944,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
               mode,
               runId,
               now,
+              smsRunContext,
             });
             if (heartbeatLost) {
               counts.staleClaims += 1;
@@ -1926,6 +1970,13 @@ const hasPreparationAuthorization = (action, activationAt) =>
               failedCount: Number(delivery?.failedCount || 0),
               uncertainCount: Number(delivery?.uncertainCount || 0),
               retryableFailureCount: Number(delivery?.retryableFailureCount || 0),
+              emailAcceptedCount: Number(delivery?.emailAcceptedCount || 0),
+              emailPendingCount: Number(delivery?.emailPendingCount || 0),
+              emailFailedCount: Number(delivery?.emailFailedCount || 0),
+              emailRetryableFailureCount: Number(delivery?.emailRetryableFailureCount || 0),
+              emailUncertainCount: Number(delivery?.emailUncertainCount || 0),
+              emailReviewRequiredCount: Number(delivery?.emailReviewRequiredCount || 0),
+              ...smsDeliveryResultFields(delivery),
               ...(delivery?.reason ? { reason: delivery.reason } : {}),
             };
             const finalized = await finalizeAction({ action, claimToken: runClaimToken, state,
@@ -1957,6 +2008,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
               mode,
               runId,
               now,
+              smsRunContext,
             });
             if (heartbeatLost) {
               counts.staleClaims += 1;
@@ -1980,6 +2032,13 @@ const hasPreparationAuthorization = (action, activationAt) =>
               failedCount: Number(delivery?.failedCount || 0),
               uncertainCount: Number(delivery?.uncertainCount || 0),
               retryableFailureCount: Number(delivery?.retryableFailureCount || 0),
+              emailAcceptedCount: Number(delivery?.emailAcceptedCount || 0),
+              emailPendingCount: Number(delivery?.emailPendingCount || 0),
+              emailFailedCount: Number(delivery?.emailFailedCount || 0),
+              emailRetryableFailureCount: Number(delivery?.emailRetryableFailureCount || 0),
+              emailUncertainCount: Number(delivery?.emailUncertainCount || 0),
+              emailReviewRequiredCount: Number(delivery?.emailReviewRequiredCount || 0),
+              ...smsDeliveryResultFields(delivery),
               ...(delivery?.reason ? { reason: delivery.reason } : {}),
             };
             const finalized = await finalizeAction({ action, claimToken: runClaimToken, state,

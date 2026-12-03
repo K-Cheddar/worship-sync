@@ -18,6 +18,7 @@ import { evaluateUpcomingServiceReminderSpacing, resolveUpcomingServiceReminderA
 
 const PURPOSE = "upcoming_service_reminder";
 const COVERAGE_EVENT = "schedule.upcoming_service_reminder";
+const SMS_COVERAGE_EVENT = `${COVERAGE_EVENT}.sms`;
 const MAX_SLOTS = 80;
 const SEND_LEASE_MS = 5 * 60_000;
 const SAFE_RETRY_WINDOW_MS = 23 * 60 * 60_000;
@@ -67,16 +68,17 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
   normalizeEmail, resolveMemberAddress, normalizeNotificationPreferences,
   isNotificationEnabled, hashValue, isValidPortableTimeZone, sendEmail,
   emailDeliveryConfigured, automaticEmailDeliveryEnabled, renderScheduleAssignmentEmail,
-  buildAssignmentResponseUrl, appBaseUrl,
+  buildAssignmentResponseUrl, dispatchSchedulingSms = async () => ({ blocked: true,
+    reason: "Automatic assignment SMS delivery is unavailable." }), appBaseUrl,
 }) => {
   const stamp = (now) => now().toISOString();
   const actionRefFor = (db, action) => db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
   const get = async (collection, id) => id ? getDoc(collection, id) : null;
-  const reminderRows = ({ db, action, email, slots }) => scheduleAssignmentCoverageRows({
+  const reminderRows = ({ db, action, email, slots, event = COVERAGE_EVENT }) => scheduleAssignmentCoverageRows({
     churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: email,
     memberId: action.recipientId, slots: slots.map((slot) => ({ ...slot,
       coverageOccurrenceId: action.logicalOccurrenceId })), hashValue, collections: COLLECTIONS,
-    db, event: COVERAGE_EVENT, coverageRecipient: action.recipientId,
+    db, event, coverageRecipient: action.recipientId,
   });
   const identityFor = ({ action, email, slots }) => scheduleAssignmentEmailIdentity({
     churchId: action.churchId, scheduleId: action.scheduleId, memberId: action.recipientId, email,
@@ -129,12 +131,29 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       .where("intentType", "==", "schedule_assignment_email_notification")
       .where("channel", "==", "email")
       .limit(MAX_RELATED_INITIAL_INTENTS + 1);
-    const initialIntentSnapshot = transaction
-      ? await transaction.get(initialIntentQuery)
-      : await initialIntentQuery.get();
-    if (initialIntentSnapshot.size > MAX_RELATED_INITIAL_INTENTS) return {
+    const initialSmsIntentQuery = db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", action.churchId)
+      .where("sourceId", "==", action.scheduleId)
+      .where("sourceType", "==", "team_schedule")
+      .where("memberId", "==", memberId)
+      .where("intentType", "==", "schedule_initial_notification")
+      .where("channel", "==", "sms")
+      .limit(MAX_RELATED_INITIAL_INTENTS + 1);
+    const confirmationSmsIntentQuery = db.collection(COLLECTIONS.notificationIntents)
+      .where("churchId", "==", action.churchId)
+      .where("sourceId", "==", action.scheduleId)
+      .where("sourceType", "==", "team_schedule")
+      .where("memberId", "==", memberId)
+      .where("intentType", "==", "assignment_confirmation_follow_up")
+      .where("channel", "==", "sms")
+      .limit(MAX_RELATED_INITIAL_INTENTS + 1);
+    const [initialIntentSnapshot, initialSmsIntentSnapshot, confirmationSmsIntentSnapshot] = await Promise.all([
+      initialIntentQuery, initialSmsIntentQuery, confirmationSmsIntentQuery,
+    ]
+      .map((query) => transaction ? transaction.get(query) : query.get()));
+    if (initialIntentSnapshot.size + initialSmsIntentSnapshot.size + confirmationSmsIntentSnapshot.size > MAX_RELATED_INITIAL_INTENTS) return {
       overflow: true,
-      reason: "This volunteer has more than 100 initial schedule email records for this schedule; review notification history before preparing a reminder.",
+      reason: "This volunteer has more than 100 accepted initial schedule records for this schedule; review notification history before preparing a reminder.",
     };
     for (const document of initialIntentSnapshot.docs) {
       const intent = document.data();
@@ -149,6 +168,33 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
           intent.status === "sent" ? intent.providerAcceptedAt || intent.sentAt || "" : "");
       }
     }
+    for (const document of initialSmsIntentSnapshot.docs) {
+      const intent = document.data();
+      if (intent.churchId !== action.churchId || intent.sourceId !== action.scheduleId ||
+          intent.sourceType !== "team_schedule" || intent.memberId !== memberId ||
+          intent.intentType !== "schedule_initial_notification" || intent.channel !== "sms") continue;
+      for (const coverage of intent.assignmentCoverage || []) {
+        const cellKey = String(coverage?.cellKey || "");
+        const occurrenceId = String(coverage?.occurrenceId || "");
+        if (intent.status !== "sent" || !activeCellKeys.has(cellKey)) continue;
+        addCandidate(coverage?.id, INITIAL_ASSIGNMENT_EVENT, cellKey, occurrenceId,
+          intent.providerAcceptedAt || intent.sentAt || "");
+      }
+    }
+    for (const document of confirmationSmsIntentSnapshot.docs) {
+      const intent = document.data();
+      if (intent.churchId !== action.churchId || intent.sourceId !== action.scheduleId ||
+          intent.sourceType !== "team_schedule" || intent.memberId !== memberId ||
+          intent.intentType !== "assignment_confirmation_follow_up" || intent.channel !== "sms") continue;
+      const event = intent.automaticAuthorization?.coverageEvent || `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`;
+      if (intent.status !== "sent" || event !== `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`) continue;
+      for (const coverage of intent.assignmentCoverage || []) {
+        const cellKey = String(coverage?.cellKey || "");
+        const occurrenceId = String(coverage?.occurrenceId || "");
+        addCandidate(coverage?.id, event, cellKey, occurrenceId,
+          intent.providerAcceptedAt || intent.sentAt || "");
+      }
+    }
     const followUpRows = [];
     for (const [cellKey, occurrenceIds] of allowedOccurrencesByCell) {
       for (const occurrenceId of occurrenceIds) followUpRows.push({ occurrenceId, cellKey, coverageOccurrenceId: occurrenceId });
@@ -157,6 +203,11 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: email, memberId,
       slots: followUpRows, hashValue, event: CONFIRMATION_FOLLOW_UP_EVENT, coverageRecipient: memberId });
     for (const row of derivedFollowUpRows) addCandidate(row.id, CONFIRMATION_FOLLOW_UP_EVENT, row.cellKey, row.coverageOccurrenceId);
+    const derivedFollowUpSmsRows = scheduleAssignmentCoverageRows({ db, collections: COLLECTIONS,
+      churchId: action.churchId, scheduleId: action.scheduleId, recipientEmail: memberId, memberId,
+      slots: followUpRows, hashValue, event: `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`, coverageRecipient: memberId });
+    for (const row of derivedFollowUpSmsRows) addCandidate(row.id, `${CONFIRMATION_FOLLOW_UP_EVENT}.sms`,
+      row.cellKey, row.coverageOccurrenceId);
     if (candidateById.size > MAX_RELATED_COVERAGE_READS) return {
       overflow: true,
       reason: "Related delivery history for this volunteer exceeds the 200-record safe reminder check; review the schedule email history.",
@@ -183,7 +234,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     return { byCell, overflow: false };
   };
 
-  const readAuthorization = async ({ db, action, claimToken, now, knownIntent = null }) => {
+  const readAuthorization = async ({ db, action, claimToken, now, knownIntent = null, channel = "email" }) => {
     const [church, defaults, team, override, savedAction, schedule, member] = await Promise.all([
       get(COLLECTIONS.churches, action.churchId),
       get(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId: action.churchId })),
@@ -201,10 +252,19 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         schedule.archivedAt || schedule.published !== true || !schedule.publishedAt ||
         schedule.publishedAt !== action.publicationAt) return { eligible: false, obsolete: true,
       reason: "The schedule is no longer actively published for this team." };
-    if (!defaults || !resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: action.dueAt }).eligible ||
+    const effectiveAuthorization = resolveUpcomingServiceReminderAuthorization({ defaults, override, dueAt: action.dueAt });
+    const requestedChannels = action.selectedChannels || { email: true, sms: false };
+    const selectedChannels = {
+      email: requestedChannels.email === true && effectiveAuthorization.selectedChannels?.email === true,
+      sms: requestedChannels.sms === true && effectiveAuthorization.selectedChannels?.sms === true,
+    };
+    if (!defaults || (!selectedChannels.email && !selectedChannels.sms) ||
         defaults.automaticUpcomingServiceRemindersActivatedAt !== action.reminderActivationBoundaryAt ||
         defaults.availabilityAutomationActivatedAt !== action.automationActivationBoundaryAt ||
-        defaults.availabilityEmailDeliveryActivatedAt !== action.emailActivationBoundaryAt ||
+        (selectedChannels.email && defaults.availabilityEmailDeliveryActivatedAt !== action.emailActivationBoundaryAt) ||
+        (selectedChannels.sms && defaults.automaticSmsDeliveryActivatedAt !== action.automaticSmsActivationBoundaryAt) ||
+        Number(defaults.upcomingServiceReminderNotificationChannelRevision || 0) !== Number(action.channelSettingsRevision || 0) ||
+        Number(override?.upcomingServiceReminderNotificationChannelRevision || 0) !== Number(action.teamChannelSettingsRevision || 0) ||
         (override?.automaticUpcomingServiceRemindersMode || "inherit") !== action.teamReminderMode ||
         (override?.automaticUpcomingServiceRemindersActivatedAt || defaults.automaticUpcomingServiceRemindersActivatedAt) !== action.teamActivationBoundaryAt) {
       return { eligible: false, obsolete: true, reason: "Upcoming service reminder authorization changed." };
@@ -243,8 +303,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     }
     const address = resolveMemberAddress(member, () => ({ email: user?.primaryEmail || user?.email || "" }));
     const email = validEmail(normalizeEmail(address?.email || ""));
-    if (!address?.reachable || !email) return { eligible: false, obsolete: true,
-      reason: "The volunteer has no current email address." };
+    const emailEligible = Boolean(address?.reachable && email);
 
     const requestedCellKeys = new Set((action.authorizedCellKeys || []).map(String));
     if (!requestedCellKeys.size || requestedCellKeys.size > MAX_SLOTS) return { eligible: false, reviewRequired: true,
@@ -303,7 +362,8 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     if (uniqueSlots.length > MAX_SLOTS) return { eligible: false, reviewRequired: true,
       reason: "The service reminder contains too many assignment positions." };
 
-    const rows = reminderRows({ db, action, email, slots: uniqueSlots });
+    const rows = reminderRows({ db, action, email, slots: uniqueSlots,
+      event: channel === "sms" ? SMS_COVERAGE_EVENT : COVERAGE_EVENT });
     const [reminderSnapshots, relatedCoverage] = await Promise.all([
       Promise.all(rows.map((row) => row.ref.get())),
       readRelatedCoverage({ db, action, schedule, memberId, slots: uniqueSlots, email }),
@@ -324,7 +384,8 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         const hasInitialEvidence = relatedRows.some((row) => row.event === INITIAL_ASSIGNMENT_EVENT);
         if (!hasInitialEvidence) continue;
       }
-      const latestRelated = relatedRows.filter((row) => Number.isFinite(Date.parse(row.acceptedAt || "")))
+      const latestRelated = relatedRows.filter((row) => ![COVERAGE_EVENT, SMS_COVERAGE_EVENT].includes(row.event) &&
+        Number.isFinite(Date.parse(row.acceptedAt || "")))
         .sort((left, right) => Date.parse(right.acceptedAt) - Date.parse(left.acceptedAt))[0];
       const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.acceptedAt,
         now: now(), serviceStartAt: slot.occurrence.startsAt, minimumSpacingMs: SPACING_MS });
@@ -344,7 +405,9 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         "No assignment remains eligible for a reminder." };
     const firstName = clean(member.firstName || "").split(/\s+/)[0];
     return { eligible: true, action: savedAction, church, defaults, override, team, schedule, member, email,
-      firstName, slots: covered, allSlots: uniqueSlots, messageSourceFingerprint: hashValue(JSON.stringify(stableValue({
+      firstName, slots: covered, allSlots: uniqueSlots, emailEligible,
+      selectedChannels: { email: selectedChannels.email && emailEligible, sms: selectedChannels.sms },
+      messageSourceFingerprint: hashValue(JSON.stringify(stableValue({
         churchName: church.name || "", teamName: team.name || "", firstName, email,
         slots: covered.map((slot) => [slot.occurrenceId, slot.cellKey, slot.occurrence.startsAt,
           slot.occurrence.name, slot.position.name || slot.position.label, slot.response]),
@@ -443,7 +506,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
 
   const validateDispatch = async ({ db, transaction, action, claimToken, current, email, intentCreatedAt, expectedSlotKeys,
     expectedMessageFingerprint, now, coverageRows, providerAttempted = false,
-    onReviewRequired = () => {}, onTimingChange = () => {} }) => {
+    onReviewRequired = () => {}, onTimingChange = () => {}, onSpacing = () => {} }) => {
     const actionRef = actionRefFor(db, action);
     const refs = [
       actionRef,
@@ -555,6 +618,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         .sort((left, right) => Date.parse(right.acceptedAt) - Date.parse(left.acceptedAt))[0];
       const spacing = evaluateUpcomingServiceReminderSpacing({ acceptedAt: latestRelated?.acceptedAt,
         now: now(), serviceStartAt: slot.occurrence.startsAt, minimumSpacingMs: SPACING_MS });
+      if (!spacing.eligible && (spacing.retryAt || spacing.suppressed)) onSpacing?.(spacing);
       return spacing.eligible;
     });
     const currentKeys = currentSlots.map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort();
@@ -571,7 +635,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       sourceFingerprint === current.messageSourceFingerprint);
   };
 
-  const deliver = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
+  const deliverEmail = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
     const db = requireFirestore?.();
     if (!db) return { blocked: true, reason: "Durable service reminder delivery is unavailable." };
     const actionRef = actionRefFor(db, action);
@@ -736,6 +800,7 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
     const slotKeys = dispatchSlots.map((slot) => `${slot.occurrenceId}#${slot.cellKey}`).sort();
     let dispatchReviewReason = "";
     let dispatchTimingChange = null;
+    let dispatchSpacing = null;
     const dispatchConfirmed = await confirmScheduleAssignmentEmailDispatch({ db, ref: prepared.ref,
       coverageRows: claimed.toSendRows, actionRef, actionClaimToken: claimToken,
       claimToken: sendClaimToken, now,
@@ -743,14 +808,18 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         email: fresh.email, intentCreatedAt: intent.createdAt, expectedSlotKeys: slotKeys, expectedMessageFingerprint: refreshed.value,
         now, coverageRows: claimed.toSendRows, providerAttempted: Boolean(dispatchIntent?.providerDispatchClaimedAt),
         onReviewRequired: (reason) => { dispatchReviewReason = reason; },
-        onTimingChange: (resolution) => { dispatchTimingChange = resolution; } }) });
+        onTimingChange: (resolution) => { dispatchTimingChange = resolution; },
+        onSpacing: (spacing) => {
+          if (!dispatchSpacing || Date.parse(spacing.retryAt || 0) > Date.parse(dispatchSpacing.retryAt || 0)) dispatchSpacing = spacing;
+        } }) });
     if (!dispatchConfirmed) {
       await finishScheduleAssignmentEmail({ db, ref: prepared.ref, coverageRows: claimed.toSendRows,
         claimToken: sendClaimToken, actionRef, actionClaimToken: claimToken, now,
-        status: dispatchReviewReason ? "review_required" : dispatchTimingChange?.retryAt ? "ready" : "suppressed",
+        status: dispatchReviewReason ? "review_required" : dispatchTimingChange?.retryAt || dispatchSpacing?.retryAt ? "ready" : "suppressed",
         failureClassification: dispatchReviewReason ? "related_delivery_history_overflow" : dispatchTimingChange
-          ? "reminder_timing_changed_before_dispatch" : "eligibility_changed_before_dispatch",
-        reviewReason: dispatchReviewReason || dispatchTimingChange?.reason ||
+          ? "reminder_timing_changed_before_dispatch" : dispatchSpacing
+            ? "reminder_spacing_changed_before_dispatch" : "eligibility_changed_before_dispatch",
+        reviewReason: dispatchReviewReason || dispatchTimingChange?.reason || dispatchSpacing?.reason ||
           "The volunteer, schedule, assignment, or authorization changed before dispatch.", timestamp: () => stamp(now) });
       if (dispatchReviewReason) return { reviewRequired: true, recipientCount: 1,
         assignmentCount: current.slots.length, reason: dispatchReviewReason };
@@ -759,6 +828,11 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
       if (dispatchTimingChange?.movedIntoPast) return { skipped: true,
         suppressedAssignmentCount: current.slots.length, recipientCount: 1,
         assignmentCount: current.slots.length, reason: dispatchTimingChange.reason };
+      if (dispatchSpacing?.retryAt) return { retryAt: dispatchSpacing.retryAt, recipientCount: 1,
+        assignmentCount: current.slots.length, reason: "A related automatic assignment notification was accepted within the last 24 hours." };
+      if (dispatchSpacing?.suppressed) return { skipped: true, suppressedAssignmentCount: current.slots.length,
+        recipientCount: 1, assignmentCount: current.slots.length,
+        reason: "The service is within 24 hours and a related automatic assignment notification was sent recently." };
       return { skipped: true, suppressedAssignmentCount: current.slots.length, recipientCount: 1, assignmentCount: current.slots.length };
     }
     const dispatchServiceStartAt = fresh.serviceStartAt;
@@ -812,6 +886,104 @@ export const createSchedulingUpcomingServiceReminderOperation = ({
         assignmentCount: current.slots.length } : { reviewRequired: true, uncertainCount: 1,
         reason: "The provider outcome could not be confirmed." };
     }
+  };
+
+  const deliver = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date(), smsRunContext = null }) => {
+    const selected = action.selectedChannels || { email: true, sms: false };
+    if (!selected.email && !selected.sms) return { completed: true, skipped: true,
+      reason: "No upcoming service reminder channel is selected." };
+    const db = requireFirestore?.();
+    if (!db) return { blocked: true, reason: "Durable service reminder delivery is unavailable." };
+    const outcomes = [];
+    if (selected.email) {
+      try {
+        outcomes.push(await deliverEmail({ churchId, teamId, action, claimToken, mode, runId, now }));
+      } catch (error) {
+        outcomes.push({ blocked: true, retryAt: new Date(now().getTime() + 30_000).toISOString(),
+          reason: error?.message || "Upcoming service reminder email delivery could not be completed." });
+      }
+    }
+    if (selected.sms) {
+      const smsIntent = action.smsReminderIntentId
+        ? await get(COLLECTIONS.notificationIntents, action.smsReminderIntentId) : null;
+      if (smsIntent?.status === "sent") {
+        outcomes.push({ completed: true, acceptedCount: 1,
+          acceptedAssignmentCount: smsIntent.assignmentCoverage?.length || 0 });
+      } else {
+        const smsAuthorization = await readAuthorization({ db, action, claimToken, now, channel: "sms" });
+        if (smsAuthorization.waitingForSpacing) {
+          outcomes.push({ completed: false, blocked: true, workDeferred: true, retryAt: smsAuthorization.retryAt,
+            reason: smsAuthorization.reason || "A related automatic assignment notification was accepted within the last 24 hours." });
+        } else if (smsAuthorization.eligible && smsAuthorization.selectedChannels?.sms) {
+          const slots = smsAuthorization.slots.map((slot) => {
+            const assignmentCreatedAt = String(smsAuthorization.schedule.primaryAssignmentCreatedAt?.[slot.occurrenceId]?.[slot.cellKey] || "");
+            return { ...slot, logicalOccurrenceId: action.logicalOccurrenceId,
+              positionId: slot.positionId || String(slot.cellKey).split("::")[0],
+              ...(assignmentCreatedAt ? { assignmentCreatedAt,
+                assignmentGeneration: hashValue(JSON.stringify([action.recipientId, assignmentCreatedAt])) } : {}),
+            };
+          });
+          const first = [...slots].sort((left, right) => Date.parse(left.occurrence.startsAt) - Date.parse(right.occurrence.startsAt))[0];
+          const date = first?.occurrence?.startsAt ? new Date(first.occurrence.startsAt).toLocaleDateString("en-US", {
+            timeZone: smsAuthorization.church.serviceTimeZone, weekday: "short", month: "short", day: "numeric",
+          }) : action.serviceDate || "an upcoming date";
+          const confirmedCount = slots.filter((slot) => slot.response === "accepted").length;
+          const pendingCount = slots.filter((slot) => slot.response === "pending").length;
+          const statusText = pendingCount && confirmedCount
+            ? `Your assignments include ${confirmedCount} confirmed and ${pendingCount} awaiting your response.`
+            : pendingCount ? "Please review and respond to your upcoming assignments."
+              : `Reminder of your ${confirmedCount || slots.length} confirmed upcoming assignment${(confirmedCount || slots.length) === 1 ? "" : "s"}.`;
+          const body = `${clean(smsAuthorization.church.name) || "Your church"}: ${clean(first?.occurrence?.name) || "Upcoming service"} on ${date}. ${statusText}`;
+          try {
+            outcomes.push(await dispatchSchedulingSms({ churchId, teamId, action, claimToken,
+              purpose: PURPOSE, slots, messageBody: body, mode, runId, now, smsRunContext }));
+          } catch (error) {
+            outcomes.push({ blocked: true, retryAt: new Date(now().getTime() + 30_000).toISOString(),
+              reason: error?.message || "Upcoming service reminder SMS delivery could not be completed." });
+          }
+        } else if (smsAuthorization.claimLost) outcomes.push({ blocked: true, reason: smsAuthorization.reason });
+        else if (smsAuthorization.reviewRequired) outcomes.push({ reviewRequired: true, reason: smsAuthorization.reason });
+        else outcomes.push({ completed: true, skipped: true, reason: smsAuthorization.reason ||
+          "Automatic SMS is no longer authorized for this reminder." });
+      }
+    }
+    const isTerminal = (result) => result.completed === true || result.skipped === true || result.reviewRequired === true;
+    const retryTimes = outcomes.map((result) => Date.parse(result.retryAt || "")).filter(Number.isFinite);
+    const complete = outcomes.every(isTerminal);
+    const merged = Object.assign({}, ...outcomes);
+    const emailOutcome = selected.email ? outcomes[0] : null;
+    const smsOutcome = selected.sms ? outcomes[selected.email ? 1 : 0] : null;
+    return { ...merged, completed: complete && !outcomes.some((result) => result.reviewRequired),
+      reviewRequired: outcomes.some((result) => result.reviewRequired),
+      skipped: outcomes.every((result) => result.skipped === true),
+      preparedOnly: outcomes.some((result) => result.preparedOnly === true),
+      blocked: outcomes.some((result) => result.blocked === true),
+      retryableFailure: outcomes.some((result) => result.retryableFailure === true),
+      ...(retryTimes.length ? { retryAt: new Date(Math.min(...retryTimes)).toISOString() } : {}),
+      reason: outcomes.map((result) => result.reason).filter(Boolean).join(" ").slice(0, 300) || "",
+      assignmentCount: Math.max(...outcomes.map((result) => Number(result.assignmentCount || result.acceptedAssignmentCount || 0)), 0),
+      recipientCount: outcomes.some((result) => Number(result.recipientCount || result.smsRecipientCount || 0) > 0) ? 1 : 0,
+      acceptedCount: outcomes.reduce((sum, result) => sum + Number(result.acceptedCount || result.smsAcceptedCount || 0), 0),
+      acceptedAssignmentCount: outcomes.reduce((sum, result) => sum + Number(result.acceptedAssignmentCount || 0), 0),
+      suppressedAssignmentCount: outcomes.reduce((sum, result) => sum + Number(result.suppressedAssignmentCount || 0), 0),
+      emailAcceptedCount: Number(emailOutcome?.acceptedCount || 0),
+      emailPendingCount: Number(emailOutcome?.pendingCount || (emailOutcome && !isTerminal(emailOutcome) ? 1 : 0)),
+      emailFailedCount: Number(emailOutcome?.failedCount || 0),
+      emailRetryableFailureCount: Number(emailOutcome?.retryableFailureCount || 0),
+      emailUncertainCount: Number(emailOutcome?.uncertainCount || 0),
+      emailReviewRequiredCount: emailOutcome?.reviewRequired ? 1 : 0,
+      smsAcceptedCount: Number(smsOutcome?.smsAcceptedCount || smsOutcome?.acceptedCount || 0),
+      smsPendingCount: Number(smsOutcome?.smsPendingCount ?? (smsOutcome && !isTerminal(smsOutcome) ? 1 : 0)),
+      smsFailedCount: Number(smsOutcome?.smsFailedCount || smsOutcome?.failedCount || 0),
+      smsRetryableFailureCount: Number(smsOutcome?.smsRetryableFailureCount || smsOutcome?.retryableFailureCount || 0),
+      smsUncertainCount: Number(smsOutcome?.smsUncertainCount || smsOutcome?.uncertainCount || 0),
+      smsReviewRequiredCount: Number(smsOutcome?.smsReviewRequiredCount || (smsOutcome?.reviewRequired ? 1 : 0)),
+      smsSegmentCount: Number(smsOutcome?.smsSegmentCount || 0),
+      smsAcceptedSegmentCount: Number(smsOutcome?.smsAcceptedSegmentCount || 0),
+      failedCount: outcomes.reduce((sum, result) => sum + Number(result.failedCount || result.smsFailedCount || 0), 0),
+      uncertainCount: outcomes.reduce((sum, result) => sum + Number(result.uncertainCount || result.smsUncertainCount || 0), 0),
+      retryableFailureCount: outcomes.reduce((sum, result) => sum + Number(result.retryableFailureCount || result.smsRetryableFailureCount || 0), 0),
+    };
   };
 
   return { deliver };

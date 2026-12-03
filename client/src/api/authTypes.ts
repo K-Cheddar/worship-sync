@@ -440,11 +440,19 @@ export type SchedulingSettingsRecord = {
   automaticAssignmentConfirmationFollowUpsDisabledAt?: string | null;
   automaticAssignmentConfirmationFollowUpsMode?: "inherit" | "customize" | "disabled";
   automaticAssignmentConfirmationFollowUpAfterDays?: number | null;
+  assignmentConfirmationFollowUpNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  assignmentConfirmationFollowUpNotificationChannelMode?: "inherit" | "override";
+  assignmentConfirmationFollowUpNotificationChannelRevision?: number;
+  assignmentConfirmationFollowUpNotificationChannelUpdatedAt?: string | null;
   automaticUpcomingServiceRemindersEnabled?: boolean;
   automaticUpcomingServiceRemindersActivatedAt?: string | null;
   automaticUpcomingServiceRemindersDisabledAt?: string | null;
   automaticUpcomingServiceRemindersMode?: "inherit" | "customize" | "disabled";
   automaticUpcomingServiceReminderAfterDays?: number | null;
+  upcomingServiceReminderNotificationChannel?: "off" | "email" | "sms" | "both" | null;
+  upcomingServiceReminderNotificationChannelMode?: "inherit" | "override";
+  upcomingServiceReminderNotificationChannelRevision?: number;
+  upcomingServiceReminderNotificationChannelUpdatedAt?: string | null;
   automaticDraftPreparationEnabled?: boolean;
   automaticDraftPreparationActivatedAt?: string | null;
   automaticDraftPreparationDisabledAt?: string | null;
@@ -492,6 +500,7 @@ export type SchedulingCycleAction = {
   nextAttemptAt?: string | null;
   requiresCatchUpAuthorization?: boolean;
   requiresPreparationAuthorization?: boolean;
+  selectedChannels?: { email: boolean; sms: boolean };
   preparationAuthorization?: {
     kind: "manual";
     authorizedAt: string;

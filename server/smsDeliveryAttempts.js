@@ -64,10 +64,11 @@ export const createSmsDeliveryReconciler = ({
     notificationDeliveryFences: "notificationDeliveryFences",
   },
   getDoc, setDoc, requireFirestore = () => null, nowIso,
+  onAccepted = async () => undefined,
   hashValue = (value) => createHash("sha256").update(String(value)).digest("hex"),
 }) => async ({ attemptId, churchId, intentId, expectedIntent, update = {}, recovery = false, isStaleSending, callbackToken, callbackPhone, callbackAccount, requireProviderMessageId = false }) => {
   const db = requireFirestore();
-  const apply = async (read, write) => {
+  const apply = async (read, write, transaction = null) => {
     const attempt = attemptId ? await read(COLLECTIONS.smsDeliveryAttempts, attemptId) : null;
     const relatedId = intentId || attempt?.notificationIntentId;
     const intent = relatedId ? await read(COLLECTIONS.notificationIntents, relatedId) : null;
@@ -139,6 +140,8 @@ export const createSmsDeliveryReconciler = ({
       failureMessage: "Delivery status could not be confirmed because durable evidence that sending had not started is unavailable.",
     } : update;
     let nextAttempt = attempt;
+    let attemptPatchToWrite = null;
+    let intentPatchToWrite = null;
     if (attempt) {
       const confirmed = hasConfirmedSmsEvidence(attempt) || intentEvidence || Boolean(effectiveUpdate.providerMessageId) || effectiveUpdate.outcome === "confirmed";
       // Definitive rejection also survives a later generic interrupted handler.
@@ -149,6 +152,8 @@ export const createSmsDeliveryReconciler = ({
           hasConfirmedSmsEvidence(attempt) ? attempt.status : "pending",
           (effectiveUpdate.outcome === "confirmed" || effectiveUpdate.providerMessageId) ? effectiveUpdate.status || "accepted" : attempt.status || "accepted"),
         acceptedAt: attempt.acceptedAt || (intentEvidence && intent.sentAt) || now,
+        ...(intent?.intentType === "schedule_initial_notification" && Array.isArray(attempt.assignmentCoverage)
+          ? { assignmentCoverage: attempt.assignmentCoverage } : {}),
       } : definitive ? {} : effectiveUpdate;
       if (confirmed && (effectiveUpdate.outcome === "confirmed" || effectiveUpdate.providerMessageId) && effectiveUpdate.status === patch.status) {
         for (const key of ["failureCode", "failureMessage"]) if (effectiveUpdate[key]) patch[key] = effectiveUpdate[key];
@@ -161,7 +166,7 @@ export const createSmsDeliveryReconciler = ({
       nextAttempt = changed ? { ...attempt, ...patch, updatedAt: now } : attempt;
       // In memory this checkpoint precedes intent adoption so a failed second
       // write remains repairable. Firestore commits both documents atomically.
-      if (changed) await write(COLLECTIONS.smsDeliveryAttempts, attemptId, { ...patch, updatedAt: now });
+      if (changed) attemptPatchToWrite = { ...patch, updatedAt: now };
     }
     let nextIntent = intent;
     if (intent && (!attempt || intent.attemptId === attemptId)) {
@@ -172,6 +177,9 @@ export const createSmsDeliveryReconciler = ({
         ...(hasConfirmedSmsEvidence(nextAttempt) ? { providerAcceptedAttemptId: intent.providerAcceptedAttemptId || attemptId } : {}),
         ...(nextAttempt?.providerMessageId ? { providerMessageId: nextAttempt.providerMessageId } : {}),
         sentAt: intent.sentAt || nextAttempt?.acceptedAt || now,
+        providerAcceptedAt: intent.providerAcceptedAt || nextAttempt?.acceptedAt || now,
+        ...(intent.intentType === "schedule_initial_notification" && Array.isArray(nextAttempt?.assignmentCoverage)
+          ? { assignmentCoverage: nextAttempt.assignmentCoverage } : {}),
       } : ["failed", "not_sent"].includes(outcome) ? {
         status: effectiveUpdate.reviewRequired === true ? "review_required"
           : effectiveUpdate.retryableFailure === true ? "retryable_failure"
@@ -202,7 +210,7 @@ export const createSmsDeliveryReconciler = ({
       }
       if (Object.entries(patch).some(([key, value]) => intent[key] !== value)) {
         nextIntent = { ...intent, ...patch, updatedAt: now };
-        await write(COLLECTIONS.notificationIntents, relatedId, { ...patch, updatedAt: now });
+        intentPatchToWrite = { ...patch, updatedAt: now };
       }
       if (intent.intentType === "replacement_request" && nextIntent.replacementState === "expired" &&
           replacementClaim?.intentId === relatedId) {
@@ -217,6 +225,17 @@ export const createSmsDeliveryReconciler = ({
       nextIntent = { ...intent, providerAcceptedAttemptId: attemptId, updatedAt: now };
       await write(COLLECTIONS.notificationIntents, relatedId, { providerAcceptedAttemptId: attemptId, updatedAt: now });
     }
+    if (nextIntent?.intentType === "schedule_initial_notification" && nextIntent?.channel === "sms" &&
+        nextIntent?.churchId && nextAttempt?.assignmentCoverage?.length && hasConfirmedSmsEvidence(nextAttempt)) {
+      await onAccepted({ intent: { ...nextIntent, status: "sent",
+        assignmentCoverage: nextAttempt.assignmentCoverage,
+        providerAcceptedAt: nextIntent.providerAcceptedAt || nextAttempt.acceptedAt || now,
+        providerMessageId: nextAttempt.providerMessageId || nextIntent.providerMessageId || "" },
+      attempt: nextAttempt, acceptedAt: nextAttempt.acceptedAt || nextIntent.providerAcceptedAt || nextIntent.sentAt || now,
+      read, write, transaction });
+    }
+    if (attemptPatchToWrite) await write(COLLECTIONS.smsDeliveryAttempts, attemptId, attemptPatchToWrite);
+    if (intentPatchToWrite) await write(COLLECTIONS.notificationIntents, relatedId, intentPatchToWrite);
     if (isAvailabilitySms && nextIntent && attempt) {
       const accepted = Boolean(nextIntent.providerAcceptedAttemptId || nextIntent.status === "sent" ||
         hasConfirmedSmsEvidence(nextAttempt));
@@ -243,6 +262,7 @@ export const createSmsDeliveryReconciler = ({
       return snapshot.exists ? snapshot.data() : null;
     },
     (collection, id, patch) => transaction.set(db.collection(collection).doc(id), patch, { merge: true }),
+    transaction,
   ));
   // SID lookup is attribution only; actual state is reread under the intent lock.
   const discovered = !intentId && attemptId ? await getDoc(COLLECTIONS.smsDeliveryAttempts, attemptId) : null;

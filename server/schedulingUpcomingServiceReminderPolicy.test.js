@@ -61,6 +61,20 @@ test("reminder authorization requires each explicit church gate and honors team 
     override: { automaticUpcomingServiceRemindersMode: "disabled" }, dueAt }).eligible, false);
 });
 
+test("SMS-only reminder authorization is independent of email activation", () => {
+  const defaults = enabledDefaults({ availabilityEmailDeliveryEnabled: false,
+    upcomingServiceReminderNotificationChannel: "sms", automaticSmsDeliveryEnabled: true,
+    automaticSmsDeliveryAuthorizedBy: "church-admin",
+    automaticSmsDeliveryActivatedAt: "2026-11-18T14:00:00.000Z",
+    upcomingServiceReminderNotificationChannelRevision: 3 });
+  const authorization = resolveUpcomingServiceReminderAuthorization({ defaults, override: null,
+    dueAt: "2026-12-05T14:00:00.000Z" });
+  assert.equal(authorization.eligible, true);
+  assert.deepEqual(authorization.selectedChannels, { email: false, sms: true });
+  assert.equal(authorization.emailBoundary, "");
+  assert.equal(authorization.smsBoundary, "2026-11-18T14:00:00.000Z");
+});
+
 test("activation boundaries hold historical reminder due times", () => {
   const defaults = enabledDefaults({ automaticUpcomingServiceRemindersActivatedAt: "2026-12-06T14:00:00.000Z" });
   const result = resolveUpcomingServiceReminderAuthorization({ defaults, override: null, dueAt: "2026-12-05T14:00:00.000Z" });

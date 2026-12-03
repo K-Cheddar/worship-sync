@@ -10,6 +10,7 @@ import {
   publishedScheduleNotificationChannelIncludes,
   planSchedulingCycle,
   resolveAvailabilityNotificationChannel,
+  resolveAssignmentNotificationChannel,
   resolveEffectiveSchedulingSettings,
   resolvePublishedScheduleNotificationChannel,
   schedulingActionIdFor,
@@ -46,6 +47,39 @@ test("availability notification channels inherit legacy email defaults and allow
     override: { availabilityRequestNotificationChannelMode: "inherit", availabilityRequestNotificationChannel: "both" },
     purpose: "availability_request",
   }), "sms");
+});
+
+test("assignment follow-up and upcoming reminder channels preserve legacy email and resolve independently", () => {
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { automaticAssignmentConfirmationFollowUpsEnabled: true },
+    purpose: "assignment_confirmation_follow_up",
+  }), "email");
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { automaticUpcomingServiceRemindersEnabled: false },
+    purpose: "upcoming_service_reminder",
+  }), "off");
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { assignmentConfirmationFollowUpNotificationChannel: "sms",
+      upcomingServiceReminderNotificationChannel: "both" },
+    purpose: "assignment_confirmation_follow_up",
+  }), "sms");
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { assignmentConfirmationFollowUpNotificationChannel: "sms",
+      upcomingServiceReminderNotificationChannel: "both" },
+    purpose: "upcoming_service_reminder",
+  }), "both");
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { upcomingServiceReminderNotificationChannel: "sms" },
+    override: { upcomingServiceReminderNotificationChannelMode: "override",
+      upcomingServiceReminderNotificationChannel: "off" },
+    purpose: "upcoming_service_reminder",
+  }), "off");
+  assert.equal(resolveAssignmentNotificationChannel({
+    defaults: { upcomingServiceReminderNotificationChannel: "sms" },
+    override: { upcomingServiceReminderNotificationChannelMode: "override",
+      automaticUpcomingServiceRemindersMode: "disabled", upcomingServiceReminderNotificationChannel: "both" },
+    purpose: "upcoming_service_reminder",
+  }), "off", "a team opt-out cannot be bypassed by its channel override");
 });
 
 const effective = (settings = DEFAULT_SCHEDULING_AUTOMATION_SETTINGS, configurationRevision = "church:1") => ({

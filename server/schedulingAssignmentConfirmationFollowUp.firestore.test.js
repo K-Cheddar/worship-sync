@@ -105,6 +105,7 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     await intentRef.set({ intentId, churchId, teamId, scheduleId, sourceType: "team_schedule", sourceId: scheduleId,
       intentType: "schedule_assignment_email_notification", channel: "email", recipientType: "roster_member",
       recipientId: memberId, memberId, recipientEmail, status: "sending", claimToken,
+      assignmentCoverage: coverageRows.map(({ ref, ...row }) => row),
       sendLeaseExpiresAt: new Date(now.getTime() + 300_000).toISOString(), createdAt: receiptAt,
       updatedAt: receiptAt });
     await Promise.all(coverageRows.map((row) => row.ref.set({ churchId, deliveryKey: row.deliveryKey,
@@ -192,23 +193,24 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       .where("churchId", "==", churchId).get();
     const onlyFollowUpActions = followUpActions.docs
       .filter((doc) => doc.data().actionType === "assignment_confirmation_follow_up");
-    assert.equal(onlyFollowUpActions.length, 4,
-      "overlapping initial notifications create separate durable work for their accepted assignment coverage");
-    const actionsByInitialIntent = new Map(onlyFollowUpActions.map((doc) => [doc.data().initialIntentId,
+    assert.equal(onlyFollowUpActions.length, 2,
+      "overlapping initial notifications merge into one durable follow-up sequence per schedule member");
+    const actionsByMember = new Map(onlyFollowUpActions.map((doc) => [doc.data().recipientId,
       { actionId: doc.id, ...doc.data() }]));
-    const actionA = actionsByInitialIntent.get(acceptedA.intentId);
-    const actionAOverlap = actionsByInitialIntent.get(acceptedAOverlap.intentId);
-    const actionB = actionsByInitialIntent.get(acceptedB.intentId);
-    const actionBOverlap = actionsByInitialIntent.get(acceptedBOverlap.intentId);
+    const actionA = actionsByMember.get(memberA);
+    const actionB = actionsByMember.get(memberB);
     assert.equal(actionA.dueAt, "2026-03-08T05:00:00.000Z",
       "the one-day delay lands at the start of the church-local DST transition date");
     assert.equal(actionA.periodId, "2026-03");
-    assert.equal(actionA.initialAssignmentCoverage.length, 5);
-    assert.equal(actionA.initialIntentId, acceptedA.intentId);
-    assert.equal(actionAOverlap.initialAssignmentCoverage.length, 2);
-    assert.equal(actionBOverlap.initialAssignmentCoverage.length, 1);
+    assert.equal(actionA.initialAssignmentCoverage.length, 7,
+      "the merged receipt retains each immutable source coverage row, including the email-address change");
+    assert.equal(actionA.initialReceipts.length, 2);
+    assert.deepEqual(new Set(actionA.initialReceipts.map((receipt) => receipt.intentId)),
+      new Set([acceptedA.intentId, acceptedAOverlap.intentId]));
+    assert.equal(actionB.initialAssignmentCoverage.length, 2);
+    assert.equal(actionB.initialReceipts.length, 2);
 
-    for (const action of [actionA, actionAOverlap, actionB, actionBOverlap]) {
+    for (const action of [actionA, actionB]) {
       await db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).update({ state: "pending",
         enabled: true, nextAttemptAt: action.dueAt });
     }
@@ -221,32 +223,28 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     const execute = await runSchedulingAutomationProcessor({ mode: "execute", churchId, teamId,
       periodId: "2026-03", limit: 10, processorStateNamespace: `follow-up-${suffix}`, now: () => now });
     assert.equal(providerCalls.length, 0, "execute prepares work without sending email");
-    assert.ok(execute.summary.claimed >= 3);
+    assert.ok(execute.summary.claimed >= 2);
     const refreshedActions = await db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).get();
     const refreshedFollowUps = refreshedActions.docs.filter((doc) =>
       doc.data().actionType === "assignment_confirmation_follow_up");
-    const refreshedByInitialIntent = new Map(refreshedFollowUps.map((doc) => [doc.data().initialIntentId, doc]));
-    const preparedActionA = refreshedByInitialIntent.get(acceptedA.intentId);
-    const preparedActionAOverlap = refreshedByInitialIntent.get(acceptedAOverlap.intentId);
-    const preparedActionB = refreshedByInitialIntent.get(acceptedB.intentId);
-    const preparedActionBOverlap = refreshedByInitialIntent.get(acceptedBOverlap.intentId);
-    assert.ok(preparedActionA.data().followUpIntentId);
-    assert.ok(preparedActionAOverlap.data().followUpIntentId);
-    assert.ok(preparedActionB.data().followUpIntentId);
+    const refreshedByMember = new Map(refreshedFollowUps.map((doc) => [doc.data().recipientId, doc]));
+    const preparedActionA = refreshedByMember.get(memberA);
+    const preparedActionB = refreshedByMember.get(memberB);
+    assert.ok(preparedActionA.data().followUpIntentId, JSON.stringify(preparedActionA.data()));
+    assert.ok(preparedActionB.data().followUpIntentId, JSON.stringify(preparedActionB.data()));
     assert.notEqual(preparedActionA.data().followUpIntentId, preparedActionB.data().followUpIntentId,
       "same-address recipients retain separate follow-up identities");
     const intentARef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionA.data().followUpIntentId);
-    const intentAOverlapRef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionAOverlap.data().followUpIntentId);
     const intentBRef = db.collection(COLLECTIONS.notificationIntents).doc(preparedActionB.data().followUpIntentId);
     const intentA = (await intentARef.get()).data();
     assert.equal(intentA.intentType, "assignment_confirmation_follow_up");
     assert.equal(intentA.channel, "email");
     assert.deepEqual(intentA.assignmentCoverage.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort(),
-      [`upcoming-1#${keys.audioA}`, `upcoming-1#${keys.cameraA}`].sort(),
+      [`upcoming-1#${keys.audioA}`, `upcoming-1#${keys.cameraA}`, `upcoming-1#${keys.lightingA}`].sort(),
       "only current pending upcoming assignments are grouped into the recipient's email");
-    assert.deepEqual((await intentAOverlapRef.get()).data().assignmentCoverage.map(({ occurrenceId, cellKey }) =>
-      `${occurrenceId}#${cellKey}`).sort(), [`upcoming-1#${keys.cameraA}`, `upcoming-1#${keys.lightingA}`].sort());
+    assert.equal(intentA.assignmentCoverage.length, 3,
+      "the one follow-up intent covers the merged current pending assignments");
     assert.notEqual(intentA.idempotencyKey, (await intentBRef.get()).data().idempotencyKey,
       "different recipients sharing an email must not share a delivery identity");
 
@@ -257,8 +255,8 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     const live = await runSchedulingAutomationProcessor({ mode: "live", churchId, teamId,
       periodId: "2026-03", limit: 10, processorStateNamespace: `follow-up-${suffix}`, now: () => now });
     assert.equal(live.summary.completed >= 1, true);
-    assert.equal(providerCalls.length, 2,
-      "overlapping accepted work sends only the coverage not already accepted by another follow-up");
+    assert.equal(providerCalls.length, 1,
+      "merged accepted work sends one grouped follow-up per schedule member");
     assert.ok(providerCalls.every((payload) => payload.to === "shared@example.com"));
     assert.ok(providerCalls.every((payload) => payload.tags.type === "assignment_confirmation_follow_up"));
     const combinedBodies = providerCalls.map((payload) => payload.textBody).join("\n");
@@ -277,18 +275,14 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
       "follow-up delivery never changes assignment response state");
     const finalFollowUps = await db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).get();
-    const finalByInitialIntent = new Map(finalFollowUps.docs
+    const finalByMember = new Map(finalFollowUps.docs
       .filter((doc) => doc.data().actionType === "assignment_confirmation_follow_up")
-      .map((doc) => [doc.data().initialIntentId, doc]));
-    const finalActionA = finalByInitialIntent.get(acceptedA.intentId);
-    const finalActionAOverlap = finalByInitialIntent.get(acceptedAOverlap.intentId);
-    const finalActionB = finalByInitialIntent.get(acceptedB.intentId);
-    const finalActionBOverlap = finalByInitialIntent.get(acceptedBOverlap.intentId);
+      .map((doc) => [doc.data().recipientId, doc]));
+    const finalActionA = finalByMember.get(memberA);
+    const finalActionB = finalByMember.get(memberB);
     assert.equal((await intentBRef.get()).data().status, "suppressed");
     assert.equal(finalActionA.data().state, "completed");
-    assert.equal(finalActionAOverlap.data().state, "completed");
     assert.equal(finalActionB.data().state, "skipped");
-    assert.equal(finalActionBOverlap.data().state, "skipped");
     const allCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
       .where("churchId", "==", churchId).get();
     const followUpCoverage = allCoverage.docs.filter((doc) =>
@@ -296,8 +290,8 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     assert.equal(followUpCoverage.length, 3);
     assert.ok(followUpCoverage.every((doc) => doc.data().recipientId === memberA && doc.data().status === "sent"));
 
-    const sentFollowUpIntents = await Promise.all([finalActionA, finalActionAOverlap].map(async (actionDoc) =>
-      (await db.collection(COLLECTIONS.notificationIntents).doc(actionDoc.data().followUpIntentId).get()).data()));
+    const sentFollowUpIntents = [(await db.collection(COLLECTIONS.notificationIntents)
+      .doc(finalActionA.data().followUpIntentId).get()).data()];
     assert.ok(sentFollowUpIntents.every((intent) => intent.status === "sent"));
     const actualCoverageKeys = new Set(sentFollowUpIntents.flatMap((intent) =>
       intent.assignmentCoverage.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`)));
@@ -318,6 +312,24 @@ test("Firestore follow-up work uses accepted assignment evidence and revalidates
     await runSchedulingAutomationProcessor({ mode: "live", churchId, teamId, periodId: "2026-03", limit: 10,
       processorStateNamespace: `follow-up-${suffix}`, now: () => now });
     assert.equal(providerCalls.length, providerCallCount, "repeated runs do not resend accepted work");
+
+    await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).set({
+      assignmentConfirmationFollowUpNotificationChannel: "both",
+      assignmentConfirmationFollowUpNotificationChannelRevision: 1,
+      assignmentConfirmationFollowUpNotificationChannelUpdatedAt: activationAt,
+      automaticSmsDeliveryEnabled: true, automaticSmsDeliveryActivatedAt: activationAt,
+      automaticSmsDeliveryAuthorizedAt: activationAt, automaticSmsDeliveryAuthorizedBy: "controlled-test-admin",
+      automaticSmsDeliveryAuthorizationRevision: 1,
+    }, { merge: true });
+    const acceptedEmailIntent = (await db.collection(COLLECTIONS.notificationIntents).doc(acceptedA.intentId).get()).data();
+    const smsEligibleWork = await db.runTransaction((transaction) => buildAcceptedAssignmentConfirmationFollowUpWork({
+      transaction, db, intent: { intentId: acceptedA.intentId, ...acceptedEmailIntent },
+      coverageRows: acceptedA.coverageRows, recipientId: memberA, acceptedAt: acceptedEmailIntent.providerAcceptedAt,
+      providerMessageId: acceptedEmailIntent.providerMessageId, collections: COLLECTIONS, hashValue,
+    }));
+    assert.deepEqual(smsEligibleWork.data.selectedChannels, { email: true, sms: true },
+      "an accepted initial email can authorize a later SMS follow-up when both channels are selected");
+    assert.equal(smsEligibleWork.data.initialReceipts[0].channel, "email");
   } finally {
     setSendEmailForServerTests(null);
     await Promise.all(collectionNames.map((collection) => db.collection(collection)

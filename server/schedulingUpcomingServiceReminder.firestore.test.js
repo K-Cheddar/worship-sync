@@ -138,6 +138,46 @@ const createReminderAction = async (fixture, { cellKeys = ["sound::saturday"], i
   return action;
 };
 
+const authorizeReminderSms = async (fixture, action, channel = "sms") => {
+  const settingsRef = fixture.db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(fixture.settingsId);
+  await settingsRef.set({ automaticSmsDeliveryEnabled: true,
+    automaticSmsDeliveryActivatedAt: activatedAt, automaticSmsDeliveryAuthorizedAt: activatedAt,
+    automaticSmsDeliveryAuthorizedBy: "sms-admin", automaticSmsDeliveryAuthorizationRevision: 1,
+    upcomingServiceReminderNotificationChannel: channel, upcomingServiceReminderNotificationChannelRevision: 1,
+  }, { merge: true });
+  const nextAction = { ...action, selectedChannels: { email: channel === "both", sms: true },
+    automaticSmsActivationBoundaryAt: activatedAt, channelSettingsRevision: 1, teamChannelSettingsRevision: 0 };
+  await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).set({
+    selectedChannels: nextAction.selectedChannels, automaticSmsActivationBoundaryAt: activatedAt,
+    channelSettingsRevision: 1, teamChannelSettingsRevision: 0,
+  }, { merge: true });
+  return nextAction;
+};
+
+const seedRelatedSmsAcceptance = async (fixture, { purpose, acceptedAt }) => {
+  const initial = purpose === "initial";
+  const intentType = initial ? "schedule_initial_notification" : "assignment_confirmation_follow_up";
+  const event = initial ? "schedule.assigned" : "schedule.assignment_confirmation_follow_up.sms";
+  const cellKey = "sound::saturday";
+  const row = scheduleAssignmentCoverageRows({ churchId: fixture.churchId, scheduleId: fixture.scheduleId,
+    recipientEmail: fixture.memberId, memberId: fixture.memberId,
+    slots: [{ occurrenceId: fixture.event.occurrenceId, cellKey }], hashValue, collections: COLLECTIONS,
+    db: fixture.db, event, coverageRecipient: fixture.memberId })[0];
+  await row.ref.set({ churchId: fixture.churchId, teamId: fixture.teamId, deliveryKey: row.deliveryKey,
+    recipientId: fixture.memberId, memberId: fixture.memberId, event, subject: fixture.scheduleId,
+    occurrence: `${fixture.event.occurrenceId}#${cellKey}`, occurrenceId: fixture.event.occurrenceId,
+    cellKey, status: "sent", channel: "sms", acceptedMembers: [fixture.memberId], providerAcceptedAt: acceptedAt });
+  const intentId = `${purpose}-sms-accepted-${randomUUID()}`;
+  await fixture.db.collection(COLLECTIONS.notificationIntents).doc(intentId).set({
+    intentId, churchId: fixture.churchId, teamId: fixture.teamId, scheduleId: fixture.scheduleId,
+    sourceId: fixture.scheduleId, sourceType: "team_schedule", recipientId: fixture.memberId,
+    memberId: fixture.memberId, intentType, channel: "sms", status: "sent",
+    providerMessageId: `${purpose}-sms-provider`, providerAcceptedAt: acceptedAt,
+    automaticAuthorization: { coverageEvent: event },
+    assignmentCoverage: [{ id: row.id, occurrenceId: fixture.event.occurrenceId, cellKey }],
+  });
+};
+
 const instrumentFirestoreReads = (db, metrics, onTransactionGet = null) => {
   const wrapDocument = (reference) => new Proxy(reference, { get(target, property) {
     if (property === "get") return async (...args) => {
@@ -191,7 +231,9 @@ const instrumentFirestoreReads = (db, metrics, onTransactionGet = null) => {
 
 const operationFor = (fixture, { sendEmail = async () => ({ id: "provider-accepted" }), readMetrics = null,
   onTransactionGet = null, getUserByUid = async () => null, getMembershipForUser = async () => null,
-  isNotificationEnabled = () => true } = {}) => {
+  isNotificationEnabled = () => true, dispatchSchedulingSms = async () => ({ completed: true,
+    smsAcceptedCount: 1, smsAcceptedSegmentCount: 1 }), emailDeliveryConfigured = true,
+  automaticEmailDeliveryEnabled = true } = {}) => {
   const db = readMetrics || onTransactionGet ? instrumentFirestoreReads(fixture.db, readMetrics, onTransactionGet) : fixture.db;
   return createSchedulingUpcomingServiceReminderOperation({
     COLLECTIONS,
@@ -210,10 +252,11 @@ const operationFor = (fixture, { sendEmail = async () => ({ id: "provider-accept
     hashValue,
     isValidPortableTimeZone: () => true,
     sendEmail,
-    emailDeliveryConfigured: true,
-    automaticEmailDeliveryEnabled: true,
+    emailDeliveryConfigured,
+    automaticEmailDeliveryEnabled,
     renderScheduleAssignmentEmail,
     buildAssignmentResponseUrl: () => "https://example.test/respond/signed-token",
+    dispatchSchedulingSms,
     appBaseUrl: "https://example.test",
   });
 };
@@ -547,7 +590,7 @@ test("a genuinely excessive current-holder initial-email history returns an acti
     const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
       action, claimToken: action.claimToken, mode: "live", runId: "history-overflow", now: dueNow });
     assert.equal(result.reviewRequired, true, JSON.stringify(result));
-    assert.match(result.reason, /more than 100 initial schedule email records/);
+    assert.match(result.reason, /more than 100 accepted initial schedule records/);
     assert.equal(calls, 0);
   } finally {
     await fixture.cleanup();
@@ -753,6 +796,140 @@ test("live reminder sends one grouped email for accepted and evidenced pending p
       action: { ...action, ...(await fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId).get()).data() },
       claimToken: action.claimToken, mode: "live", runId: "run-2", now: dueNow });
     assert.equal(sent.length, 1, "An accepted reminder must not replay.");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("SMS-only service reminders do not require email eligibility or provider configuration", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const occurrenceId = `service-${suffix}`;
+  const memberId = `reminder-member-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    responses: { [occurrenceId]: { "sound::saturday": { memberId, response: "accepted" } } },
+    occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+  });
+  try {
+    await fixture.db.collection(COLLECTIONS.teamRosterMembers).doc(fixture.memberId).update({ email: "" });
+    const savedAction = await createReminderAction(fixture);
+    const action = await authorizeReminderSms(fixture, savedAction);
+    let smsCalls = 0;
+    let emailCalls = 0;
+    const operation = operationFor(fixture, {
+      emailDeliveryConfigured: false,
+      automaticEmailDeliveryEnabled: false,
+      sendEmail: async () => { emailCalls += 1; throw new Error("Email must not be needed for SMS-only work."); },
+      dispatchSchedulingSms: async ({ messageBody, slots }) => {
+        smsCalls += 1;
+        assert.match(messageBody, /Sunday Worship/);
+        assert.match(messageBody, /confirmed upcoming assignment/i);
+        assert.equal(slots.length, 1);
+        return { completed: true, smsAcceptedCount: 1, smsAcceptedSegmentCount: 1 };
+      },
+    });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "sms-only-reminder", now: dueNow });
+    assert.equal(result.completed, true, JSON.stringify(result));
+    assert.equal(result.smsAcceptedCount, 1);
+    assert.equal(smsCalls, 1);
+    assert.equal(emailCalls, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("a reminder email failure does not prevent its selected SMS channel", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const occurrenceId = `service-${suffix}`;
+  const memberId = `reminder-member-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    responses: { [occurrenceId]: { "sound::saturday": { memberId, response: "accepted" } } },
+    occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+  });
+  try {
+    const savedAction = await createReminderAction(fixture);
+    const action = await authorizeReminderSms(fixture, savedAction, "both");
+    let smsCalls = 0;
+    let emailCalls = 0;
+    const operation = operationFor(fixture, {
+      sendEmail: async () => { emailCalls += 1; throw new Error("Email provider unavailable."); },
+      dispatchSchedulingSms: async () => {
+        smsCalls += 1;
+        return { completed: true, smsAcceptedCount: 1, smsAcceptedSegmentCount: 1 };
+      },
+    });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action, claimToken: action.claimToken, mode: "live", runId: "both-channel-reminder", now: dueNow });
+    assert.equal(smsCalls, 1, JSON.stringify(result));
+    assert.equal(emailCalls, 1);
+    assert.equal(result.smsAcceptedCount, 1);
+    assert.ok(result.emailUncertainCount || result.emailReviewRequiredCount || result.reviewRequired,
+      "the email outcome remains independently visible for review");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("SMS reminders honor accepted initial and confirmation SMS spacing evidence", { skip: !enabled }, async () => {
+  for (const purpose of ["initial", "confirmation"]) {
+    const suffix = `${purpose}-${randomUUID()}`;
+    const occurrenceId = `service-${suffix}`;
+    const memberId = `reminder-member-${suffix}`;
+    const fixture = await createFixture(suffix, {
+      responses: { [occurrenceId]: { "sound::saturday": { memberId, response: "accepted" } } },
+      occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+        serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+    });
+    try {
+      const action = await createReminderAction(fixture);
+      const authorizedAction = await authorizeReminderSms(fixture, action);
+      await seedRelatedSmsAcceptance(fixture, { purpose, acceptedAt: "2026-12-05T09:00:00.000Z" });
+      let smsCalls = 0;
+      const operation = operationFor(fixture, { dispatchSchedulingSms: async () => {
+        smsCalls += 1;
+        return { completed: true, smsAcceptedCount: 1 };
+      } });
+      const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+        action: authorizedAction, claimToken: authorizedAction.claimToken, mode: "live",
+        runId: `sms-spacing-${purpose}`, now: dueNow });
+      assert.equal(result.retryAt, "2026-12-06T09:00:00.000Z", JSON.stringify(result));
+      assert.equal(smsCalls, 0, `${purpose} acceptance must defer the reminder before dispatch`);
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+});
+
+test("a reminder's accepted email does not suppress its selected SMS channel", { skip: !enabled }, async () => {
+  const suffix = randomUUID();
+  const occurrenceId = `service-${suffix}`;
+  const memberId = `reminder-member-${suffix}`;
+  const fixture = await createFixture(suffix, {
+    responses: { [occurrenceId]: { "sound::saturday": { memberId, response: "accepted" } } },
+    occurrence: { occurrenceId, serviceId: "worship-service", serviceIds: ["worship-service"],
+      serviceDate: "2026-12-12", startsAt: "2026-12-12T14:00:00.000Z", name: "Sunday Worship" },
+  });
+  try {
+    const action = await createReminderAction(fixture);
+    const authorizedAction = await authorizeReminderSms(fixture, action, "both");
+    let smsCalls = 0;
+    let emailCalls = 0;
+    const operation = operationFor(fixture, {
+      sendEmail: async () => { emailCalls += 1; return { id: "accepted-reminder-email" }; },
+      dispatchSchedulingSms: async () => {
+        smsCalls += 1;
+        return { completed: true, smsAcceptedCount: 1, smsAcceptedSegmentCount: 1 };
+      },
+    });
+    const result = await operation.deliver({ churchId: fixture.churchId, teamId: fixture.teamId,
+      action: authorizedAction, claimToken: authorizedAction.claimToken, mode: "live",
+      runId: "same-purpose-channel-independent", now: dueNow });
+    assert.equal(emailCalls, 1);
+    assert.equal(smsCalls, 1, JSON.stringify(result));
+    assert.equal(result.emailAcceptedCount, 1);
+    assert.equal(result.smsAcceptedCount, 1);
   } finally {
     await fixture.cleanup();
   }

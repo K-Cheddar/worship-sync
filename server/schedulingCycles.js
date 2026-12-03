@@ -43,6 +43,27 @@ export const resolveAvailabilityNotificationChannel = ({ defaults, override, pur
   return churchChannel;
 };
 
+/** Resolve the independent post-publication notification purposes. */
+export const resolveAssignmentNotificationChannel = ({ defaults, override, purpose } = {}) => {
+  const confirmation = purpose === "assignment_confirmation_follow_up";
+  const field = confirmation
+    ? "assignmentConfirmationFollowUpNotificationChannel"
+    : "upcomingServiceReminderNotificationChannel";
+  const modeField = `${field}Mode`;
+  const legacyEnabled = confirmation
+    ? defaults?.automaticAssignmentConfirmationFollowUpsEnabled === true
+    : defaults?.automaticUpcomingServiceRemindersEnabled === true;
+  const channel = normalizePublishedScheduleNotificationChannel(defaults?.[field], legacyEnabled ? "email" : "off");
+  const workflowMode = confirmation
+    ? override?.automaticAssignmentConfirmationFollowUpsMode
+    : override?.automaticUpcomingServiceRemindersMode;
+  if (workflowMode === "disabled") return "off";
+  if (override?.[modeField] === "override") {
+    return normalizePublishedScheduleNotificationChannel(override[field], "off");
+  }
+  return channel;
+};
+
 export const DEFAULT_SCHEDULING_AUTOMATION_SETTINGS = Object.freeze({
   frequency: "monthly",
   preparationDay: 24,

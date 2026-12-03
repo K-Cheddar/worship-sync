@@ -340,6 +340,7 @@ export const createTeamsAuthHandlers = ({
   requireFirestore,
   saveNotificationEventIntents = async () => [],
   dispatchAutomaticScheduleSms = async () => ({ blocked: true, completed: false, reason: "Automatic schedule SMS delivery is unavailable." }),
+  dispatchSchedulingAssignmentSms = async () => ({ blocked: true, completed: false, reason: "Automatic assignment SMS delivery is unavailable." }),
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
   setDoc,
@@ -16218,6 +16219,7 @@ export const createTeamsAuthHandlers = ({
     renderScheduleAssignmentEmail,
     buildAssignmentResponseUrl,
     appBaseUrl: APP_BASE_URL,
+    dispatchSchedulingSms: dispatchSchedulingAssignmentSms,
   });
 
   const automatedUpcomingServiceReminder = createSchedulingUpcomingServiceReminderOperation({
@@ -16238,6 +16240,7 @@ export const createTeamsAuthHandlers = ({
     renderScheduleAssignmentEmail,
     buildAssignmentResponseUrl,
     appBaseUrl: APP_BASE_URL,
+    dispatchSchedulingSms: dispatchSchedulingAssignmentSms,
   });
 
   const loadReplacementInvitationEmailContext = async (req, churchId, intentId) => {

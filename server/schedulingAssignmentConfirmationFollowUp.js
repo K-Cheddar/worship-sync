@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { calendarDateInTimeZone } from "../shared/teamScheduleOccurrences.ts";
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
-import { firstInstantOfLocalDate, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { firstInstantOfLocalDate, publishedScheduleNotificationChannelIncludes,
+  resolveAssignmentNotificationChannel, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import {
   acceptScheduleAssignmentEmail,
   claimScheduleAssignmentEmail,
@@ -62,14 +63,19 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
   collections,
   hashValue,
 }) => {
-  if (intent?.intentType !== "schedule_assignment_email_notification" || intent.channel !== "email" ||
-      intent.recipientType !== "roster_member" || !intent.churchId || !intent.teamId || !intent.scheduleId || !recipientId ||
+  const initialSms = intent?.intentType === "schedule_initial_notification" && intent.channel === "sms" &&
+    intent.sourceType === "team_schedule";
+  const initialEmail = intent?.intentType === "schedule_assignment_email_notification" && intent.channel === "email";
+  const memberId = recipientId || intent?.recipientId || intent?.memberId;
+  if ((!initialEmail && !initialSms) || (!initialSms && intent.recipientType !== "roster_member") ||
+      !intent.churchId || !intent.teamId || !intent.scheduleId && !intent.sourceId || !memberId ||
       !String(providerMessageId || "").trim() || !Number.isFinite(timestampValue(acceptedAt))) return null;
+  const scheduleId = intent.scheduleId || intent.sourceId;
 
   const refs = {
     church: db.collection(collections.churches).doc(intent.churchId),
     team: db.collection(collections.teams).doc(intent.teamId),
-    schedule: db.collection(collections.teamSchedules).doc(intent.scheduleId),
+    schedule: db.collection(collections.teamSchedules).doc(scheduleId),
     defaults: db.collection(collections.teamSchedulingAutomationSettings)
       .doc(schedulingSettingsIdFor({ churchId: intent.churchId })),
     override: db.collection(collections.teamSchedulingAutomationSettings)
@@ -78,10 +84,17 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
   const defaultsSnapshot = await transaction.get(refs.defaults);
   if (!defaultsSnapshot.exists) return null;
   const defaults = defaultsSnapshot.data();
-  if (defaults.availabilityAutomationEnabled !== true || defaults.availabilityEmailDeliveryEnabled !== true ||
-      defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true) return null;
   const overrideSnapshot = await transaction.get(refs.override);
   const override = overrideSnapshot.exists ? overrideSnapshot.data() : {};
+  if (defaults.availabilityAutomationEnabled !== true ||
+      defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true) return null;
+  const channel = resolveAssignmentNotificationChannel({ defaults, override, purpose: "assignment_confirmation_follow_up" });
+  const selectedChannels = {
+    email: publishedScheduleNotificationChannelIncludes(channel, "email") && defaults.availabilityEmailDeliveryEnabled === true,
+    sms: publishedScheduleNotificationChannelIncludes(channel, "sms") && defaults.automaticSmsDeliveryEnabled === true &&
+      Boolean(defaults.automaticSmsDeliveryAuthorizedBy),
+  };
+  if (!selectedChannels.email && !selectedChannels.sms) return null;
   const teamMode = override.automaticAssignmentConfirmationFollowUpsMode || "inherit";
   if (teamMode === "disabled") return null;
   const [churchSnapshot, teamSnapshot, scheduleSnapshot] = await Promise.all([
@@ -95,16 +108,30 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
   if (church.archivedAt || team.churchId !== intent.churchId || team.archivedAt ||
       schedule.churchId !== intent.churchId || schedule.teamId !== intent.teamId || schedule.archivedAt ||
       schedule.published !== true || !schedule.publishedAt ||
-      defaults.availabilityAutomationEnabled !== true || defaults.availabilityEmailDeliveryEnabled !== true ||
+      defaults.availabilityAutomationEnabled !== true ||
       defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true) return null;
 
   const churchActivation = defaults.automaticAssignmentConfirmationFollowUpsActivatedAt || "";
   const masterActivation = defaults.availabilityAutomationActivatedAt || "";
-  const emailActivation = defaults.availabilityEmailDeliveryActivatedAt || "";
+  const emailActivation = selectedChannels.email ? defaults.availabilityEmailDeliveryActivatedAt || "" : "";
+  const smsActivation = selectedChannels.sms ? defaults.automaticSmsDeliveryActivatedAt || "" : "";
   const teamActivation = override.automaticAssignmentConfirmationFollowUpsActivatedAt || churchActivation;
-  if (![churchActivation, masterActivation, emailActivation, teamActivation]
+  const channelUpdatedAt = laterBoundary([
+    selectedChannels.email ? defaults.assignmentConfirmationFollowUpNotificationChannelUpdatedAt : "",
+    override.assignmentConfirmationFollowUpNotificationChannelMode === "override" && selectedChannels.email
+      ? override.assignmentConfirmationFollowUpNotificationChannelUpdatedAt : "",
+    selectedChannels.sms ? defaults.assignmentConfirmationFollowUpNotificationChannelUpdatedAt : "",
+    override.assignmentConfirmationFollowUpNotificationChannelMode === "override" && selectedChannels.sms
+      ? override.assignmentConfirmationFollowUpNotificationChannelUpdatedAt : "",
+  ].filter(Boolean));
+  if (![churchActivation, masterActivation, teamActivation,
+    ...(selectedChannels.email ? [emailActivation] : []),
+    ...(selectedChannels.sms ? [smsActivation] : []),
+    ...(channelUpdatedAt ? [channelUpdatedAt] : [])]
     .every((value) => Number.isFinite(timestampValue(value)))) return null;
-  const activationBoundaryAt = laterBoundary([churchActivation, masterActivation, emailActivation, teamActivation]);
+  const activationBoundaryAt = laterBoundary([churchActivation, masterActivation, teamActivation,
+    ...(selectedChannels.email ? [emailActivation] : []),
+    ...(selectedChannels.sms ? [smsActivation] : []), ...(channelUpdatedAt ? [channelUpdatedAt] : [])]);
   const publicationAt = timestampValue(schedule.publishedAt);
   if (!activationBoundaryAt || !Number.isFinite(publicationAt) ||
       timestampValue(acceptedAt) < timestampValue(activationBoundaryAt) || publicationAt < timestampValue(activationBoundaryAt)) return null;
@@ -118,11 +145,15 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
   const dueAt = assignmentConfirmationFollowUpDueAt({ acceptedAt, days: delayDays, timeZone });
   if (!dueAt) return null;
 
-  const acceptedCoverage = coverageRows.map((row) => ({ occurrenceId: row.occurrenceId, cellKey: row.cellKey, id: row.id }));
+  const acceptedCoverage = coverageRows.map((row) => ({ ...Object.fromEntries(Object.entries(row)
+    .filter(([key, value]) => key !== "ref" && key !== "deliveryRecipient" && value !== undefined)),
+    occurrenceId: row.occurrenceId, cellKey: row.cellKey, id: row.id }));
   if (!acceptedCoverage.length || acceptedCoverage.length > 400) return null;
   const firstDate = (schedule.occurrences || []).map((occurrence) => String(occurrence?.serviceDate || ""))
     .filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort()[0] || "";
-  const actionId = hashValue(`${intent.churchId}|assignment_confirmation_follow_up|${intent.intentId}`);
+  const actionId = hashValue(`${intent.churchId}|assignment_confirmation_follow_up|${scheduleId}|${memberId}`);
+  const receipt = { intentId: intent.intentId, channel: intent.channel, providerMessageId,
+    acceptedAt, assignmentCoverage: acceptedCoverage };
   const ref = db.collection(collections.teamSchedulingActions).doc(actionId);
   return {
     ref,
@@ -130,10 +161,15 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
       actionId,
       churchId: intent.churchId,
       teamId: intent.teamId,
-      scheduleId: intent.scheduleId,
+      scheduleId,
       cycleId: "",
       periodId: firstDate.slice(0, 7),
       actionType: "assignment_confirmation_follow_up",
+      selectedChannels,
+      defaultsRevision: Number(defaults.revision || 0),
+      teamOverrideRevision: Number(override.revision || 0),
+      channelSettingsRevision: Number(defaults.assignmentConfirmationFollowUpNotificationChannelRevision || 0),
+      teamChannelSettingsRevision: Number(override.assignmentConfirmationFollowUpNotificationChannelRevision || 0),
       enabled: true,
       state: "pending",
       dueAt,
@@ -141,7 +177,9 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
       initialAcceptedAt: acceptedAt,
       initialIntentId: intent.intentId,
       initialProviderMessageId: providerMessageId || "",
-      recipientId,
+      initialAcceptedChannels: [intent.channel],
+      initialReceipts: [receipt],
+      recipientId: memberId,
       recipientEmailAtInitialDelivery: String(intent.recipientEmail || ""),
       initialAssignmentCoverage: acceptedCoverage,
       publicationAt: schedule.publishedAt,
@@ -150,7 +188,10 @@ export const buildAcceptedAssignmentConfirmationFollowUpWork = async ({
       followUpActivationBoundaryAt: churchActivation,
       teamActivationBoundaryAt: teamActivation || churchActivation,
       availabilityAutomationActivationBoundaryAt: masterActivation,
-      availabilityEmailActivationBoundaryAt: emailActivation,
+      availabilityEmailActivationBoundaryAt: emailActivation || null,
+      automaticSmsActivationBoundaryAt: smsActivation || null,
+      automaticSmsAuthorizationRevision: Number(defaults.automaticSmsDeliveryAuthorizationRevision || 0),
+      channelActivationBoundaryAt: channelUpdatedAt || null,
       attemptCount: 0,
       createdAt: acceptedAt,
       updatedAt: acceptedAt,
@@ -190,6 +231,7 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
   automaticEmailDeliveryEnabled,
   renderScheduleAssignmentEmail,
   buildAssignmentResponseUrl,
+  dispatchSchedulingSms = async () => ({ blocked: true, reason: "Automatic assignment SMS delivery is unavailable." }),
   appBaseUrl,
 }) => {
   const stamp = (now) => now().toISOString();
@@ -203,10 +245,10 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     purpose: PURPOSE,
     hashValue,
   });
-  const followUpCoverageRows = ({ db, action, recipient, slots }) =>
+  const followUpCoverageRows = ({ db, action, recipient, slots, event = COVERAGE_EVENT }) =>
     scheduleAssignmentCoverageRows({ churchId: action.churchId, scheduleId: action.scheduleId,
       recipientEmail: recipient.email, memberId: action.recipientId, slots, hashValue,
-      collections: COLLECTIONS, db, event: COVERAGE_EVENT, coverageRecipient: action.recipientId });
+      collections: COLLECTIONS, db, event, coverageRecipient: action.recipientId });
 
   const messageSourceFingerprint = ({ church, team, member, email, slots }) => hashValue(JSON.stringify(stableValue({
     churchName: clean(church?.name) || "WorshipSync",
@@ -229,15 +271,14 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     })),
   })));
 
-  const readAuthorization = async ({ db, action, claimToken, now }) => {
-    const [savedAction, church, team, schedule, defaults, override, initialIntent] = await Promise.all([
+  const readAuthorization = async ({ db, action, claimToken, now, deliveryChannel = "email" }) => {
+    const [savedAction, church, team, schedule, defaults, override] = await Promise.all([
       getDoc(COLLECTIONS.teamSchedulingActions, action.actionId),
       getDoc(COLLECTIONS.churches, action.churchId),
       getDoc(COLLECTIONS.teams, action.teamId),
       getDoc(COLLECTIONS.teamSchedules, action.scheduleId),
       getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId: action.churchId })),
       getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId: action.churchId, teamId: action.teamId })),
-      getDoc(COLLECTIONS.notificationIntents, action.initialIntentId),
     ]);
     if (savedAction?.state !== "claimed" || !claimToken || savedAction.claimToken !== claimToken ||
         !(Date.parse(savedAction.claimExpiresAt || "") > now().getTime())) {
@@ -252,25 +293,48 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const teamMode = override?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
     const teamBoundary = override?.automaticAssignmentConfirmationFollowUpsActivatedAt ||
       defaults?.automaticAssignmentConfirmationFollowUpsActivatedAt || "";
+    const channel = resolveAssignmentNotificationChannel({ defaults, override, purpose: "assignment_confirmation_follow_up" });
+    const requestedChannels = action.selectedChannels || { email: true, sms: false };
+    const emailSelected = requestedChannels.email === true && publishedScheduleNotificationChannelIncludes(channel, "email") &&
+      defaults?.availabilityEmailDeliveryEnabled === true;
+    const smsSelected = requestedChannels.sms === true && publishedScheduleNotificationChannelIncludes(channel, "sms") &&
+      defaults?.automaticSmsDeliveryEnabled === true && Boolean(defaults?.automaticSmsDeliveryAuthorizedBy);
     if (!defaults || defaults.availabilityAutomationEnabled !== true ||
         defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true ||
-        defaults.availabilityEmailDeliveryEnabled !== true || teamMode === "disabled" ||
+        (!emailSelected && !smsSelected) || teamMode === "disabled" ||
+        Number(defaults.assignmentConfirmationFollowUpNotificationChannelRevision || 0) !== Number(action.channelSettingsRevision || 0) ||
+        Number(override?.assignmentConfirmationFollowUpNotificationChannelRevision || 0) !== Number(action.teamChannelSettingsRevision || 0) ||
         defaults.automaticAssignmentConfirmationFollowUpsActivatedAt !== action.followUpActivationBoundaryAt ||
         defaults.availabilityAutomationActivatedAt !== action.availabilityAutomationActivationBoundaryAt ||
-        defaults.availabilityEmailDeliveryActivatedAt !== action.availabilityEmailActivationBoundaryAt ||
+        (emailSelected && defaults.availabilityEmailDeliveryActivatedAt !== action.availabilityEmailActivationBoundaryAt) ||
+        (smsSelected && defaults.automaticSmsDeliveryActivatedAt !== action.automaticSmsActivationBoundaryAt) ||
         teamBoundary !== action.teamActivationBoundaryAt ||
         Date.parse(schedule.publishedAt || "") < Date.parse(action.followUpActivationBoundaryAt || "") ||
         Date.parse(schedule.publishedAt || "") < Date.parse(action.teamActivationBoundaryAt || "")) {
       return { eligible: false, obsolete: true, reason: "Assignment confirmation follow-ups are no longer authorized for this delivery." };
     }
-    if (!initialIntent || initialIntent.status !== "sent" || initialIntent.channel !== "email" ||
-        initialIntent.intentType !== "schedule_assignment_email_notification" ||
-        initialIntent.churchId !== action.churchId || initialIntent.teamId !== action.teamId ||
-        initialIntent.scheduleId !== action.scheduleId || initialIntent.recipientId !== action.recipientId ||
-        initialIntent.providerMessageId !== action.initialProviderMessageId ||
-        Date.parse(initialIntent.providerAcceptedAt || "") !== Date.parse(action.initialAcceptedAt || "")) {
+    const receipts = Array.isArray(action.initialReceipts) && action.initialReceipts.length
+      ? action.initialReceipts
+      : [{ intentId: action.initialIntentId, channel: "email", providerMessageId: action.initialProviderMessageId,
+        acceptedAt: action.initialAcceptedAt }];
+    const receiptIntents = await Promise.all(receipts.slice(0, 4).map((receipt) =>
+      getDoc(COLLECTIONS.notificationIntents, receipt.intentId)));
+    const acceptedReceipts = [];
+    for (let index = 0; index < receipts.length && index < 4; index += 1) {
+      const receipt = receipts[index];
+      const intent = receiptIntents[index];
+      const expectedType = receipt.channel === "sms" ? "schedule_initial_notification" : "schedule_assignment_email_notification";
+      if (!intent || intent.status !== "sent" || intent.channel !== receipt.channel || intent.intentType !== expectedType ||
+          intent.churchId !== action.churchId || intent.teamId !== action.teamId ||
+          (intent.scheduleId || intent.sourceId) !== action.scheduleId ||
+          (intent.recipientId || intent.memberId) !== action.recipientId ||
+          intent.providerMessageId !== receipt.providerMessageId ||
+          Date.parse(intent.providerAcceptedAt || intent.sentAt || "") !== Date.parse(receipt.acceptedAt || "")) continue;
+      acceptedReceipts.push({ receipt, intent });
+    }
+    if (!acceptedReceipts.length) {
       return { eligible: false, obsolete: true, reviewRequired: true,
-        reason: "The initial schedule email has no current provider-accepted evidence." };
+        reason: "No current provider-accepted initial assignment notification evidence remains." };
     }
     if (!isValidPortableTimeZone(church.serviceTimeZone) || church.serviceTimeZone !== action.serviceTimeZone) {
       return { eligible: false, obsolete: true, reviewRequired: true,
@@ -296,14 +360,12 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       user = currentUser;
       if (!isNotificationEnabled("scheduleAssignments",
         normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) {
-        return { eligible: false, obsolete: true, reason: "Schedule email notifications are turned off for this account." };
+        return { eligible: false, obsolete: true, reason: "Schedule notifications are turned off for this account." };
       }
     }
     const address = resolveMemberAddress(member, () => ({ email: user?.primaryEmail || user?.email || "" }));
     const email = validEmail(normalizeEmail(address?.email || ""));
-    if (!address?.reachable || !email) {
-      return { eligible: false, obsolete: true, reason: "The volunteer has no current email address." };
-    }
+    const emailEligible = Boolean(address?.reachable && email);
 
     const sourceRows = Array.isArray(action.initialAssignmentCoverage) ? action.initialAssignmentCoverage : [];
     if (!sourceRows.length || sourceRows.length > MAX_FOLLOW_UP_SLOTS) {
@@ -312,15 +374,19 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     }
     const sourceSnapshots = await Promise.all(sourceRows.map(({ id }) => db.collection(COLLECTIONS.notificationDeliveries).doc(id).get()));
     const occurrenceById = new Map((schedule.occurrences || []).map((row) => [row?.occurrenceId, row]));
-    const pending = [];
+    const pendingBySlot = new Map();
     for (let index = 0; index < sourceRows.length; index += 1) {
       const source = sourceRows[index];
       const evidence = sourceSnapshots[index].exists ? sourceSnapshots[index].data() : null;
-      const intentCoverage = Array.isArray(initialIntent.assignmentCoverage)
-        ? initialIntent.assignmentCoverage.some((row) => row?.id === source.id &&
-          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey)
-        : true;
-      if (!intentCoverage || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+      const acceptedSource = acceptedReceipts.find(({ intent }) => Array.isArray(intent.assignmentCoverage) &&
+        intent.assignmentCoverage.some((row) => row?.id === source.id &&
+          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey));
+      const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[source.occurrenceId]?.[source.cellKey] || "");
+      const generationMatches = !source.assignmentGeneration || (currentCreatedAt &&
+        currentCreatedAt === source.assignmentCreatedAt &&
+        hashValue(JSON.stringify([memberId, currentCreatedAt])) === source.assignmentGeneration);
+      if (!acceptedSource || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+          (evidence.channel && evidence.channel !== acceptedSource.receipt.channel) || !generationMatches ||
           !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       if (readAssignmentCellHolderId(cell) !== memberId) continue;
@@ -329,9 +395,11 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       const occurrence = occurrenceById.get(source.occurrenceId);
       const startsAt = Date.parse(occurrence?.startsAt || "");
       if (!Number.isFinite(startsAt) || startsAt <= now().getTime()) continue;
-      pending.push({ occurrenceId: source.occurrenceId, cellKey: source.cellKey, occurrence,
-        responseRecord, memberId, positionId: String(source.cellKey || "").split("::")[0] });
+      pendingBySlot.set(`${source.occurrenceId}#${source.cellKey}`, { occurrenceId: source.occurrenceId,
+        cellKey: source.cellKey, occurrence, responseRecord, memberId,
+        positionId: String(source.cellKey || "").split("::")[0] });
     }
+    const pending = [...pendingBySlot.values()];
     if (!pending.length) return { eligible: false, obsolete: true,
       reason: "No upcoming assignments remain unanswered." };
     const positionIds = [...new Set(pending.map((row) => row.positionId))];
@@ -344,7 +412,8 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     }).map((slot) => ({ ...slot, position: positionById.get(slot.positionId) }));
     if (!eligibleSlots.length) return { eligible: false, obsolete: true,
       reason: "No current assignment positions remain eligible." };
-    const priorFollowUpCoverage = followUpCoverageRows({ db, action, recipient: { email }, slots: eligibleSlots });
+    const priorFollowUpCoverage = followUpCoverageRows({ db, action, recipient: { email: email || "" }, slots: eligibleSlots,
+      event: deliveryChannel === "sms" ? `${COVERAGE_EVENT}.sms` : COVERAGE_EVENT });
     const priorFollowUpSnapshots = await Promise.all(priorFollowUpCoverage.map((row) => row.ref.get()));
     const slots = eligibleSlots.filter((_slot, index) => !isScheduleAssignmentCoverageAccepted(
       priorFollowUpSnapshots[index].exists ? priorFollowUpSnapshots[index].data() : null,
@@ -354,6 +423,7 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       reason: "No unanswered assignments remain outside accepted follow-up coverage." };
     const firstName = clean(member.firstName || "").split(/\s+/)[0];
     return { eligible: true, action: savedAction, church, team, schedule, defaults, override, member, email,
+      emailEligible, selectedChannels: { email: emailSelected && emailEligible, sms: smsSelected },
       firstName, slots,
       messageSourceFingerprint: messageSourceFingerprint({ church, team, member, email, slots }) };
   };
@@ -366,6 +436,10 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     const sourceRows = Array.isArray(action.initialAssignmentCoverage) ? action.initialAssignmentCoverage : [];
     if (!sourceRows.length || sourceRows.length > MAX_FOLLOW_UP_SLOTS) return false;
     const memberId = action.recipientId;
+    const receipts = Array.isArray(action.initialReceipts) && action.initialReceipts.length
+      ? action.initialReceipts.slice(0, 4)
+      : [{ intentId: action.initialIntentId, channel: "email", providerMessageId: action.initialProviderMessageId,
+        acceptedAt: action.initialAcceptedAt }];
     const memberRef = db.collection(COLLECTIONS.teamRosterMembers).doc(memberId);
     const refs = [
       db.collection(COLLECTIONS.churches).doc(action.churchId),
@@ -375,8 +449,8 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
         schedulingSettingsIdFor({ churchId: action.churchId })),
       db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(
         schedulingSettingsIdFor({ churchId: action.churchId, teamId: action.teamId })),
-      db.collection(COLLECTIONS.notificationIntents).doc(action.initialIntentId),
       memberRef,
+      ...receipts.filter((row) => row.intentId).map((row) => db.collection(COLLECTIONS.notificationIntents).doc(row.intentId)),
       ...sourceRows.map(({ id }) => db.collection(COLLECTIONS.notificationDeliveries).doc(id)),
     ];
     const followUpRows = followUpCoverageRows({ db, action, recipient: { email: recipientEmail },
@@ -404,31 +478,44 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       schedulingSettingsIdFor({ churchId: action.churchId }));
     const override = read(COLLECTIONS.teamSchedulingAutomationSettings,
       schedulingSettingsIdFor({ churchId: action.churchId, teamId: action.teamId }));
-    const initialIntent = read(COLLECTIONS.notificationIntents, action.initialIntentId);
+    const acceptedReceipts = receipts.map((receipt) => ({ receipt,
+      intent: read(COLLECTIONS.notificationIntents, receipt.intentId) })).filter(({ receipt, intent }) => {
+      const expectedType = receipt.channel === "sms" ? "schedule_initial_notification" : "schedule_assignment_email_notification";
+      return intent && intent.status === "sent" && intent.channel === receipt.channel && intent.intentType === expectedType &&
+        intent.churchId === action.churchId && intent.teamId === action.teamId &&
+        (intent.scheduleId || intent.sourceId) === action.scheduleId &&
+        (intent.recipientId || intent.memberId) === memberId && intent.providerMessageId === receipt.providerMessageId &&
+        Date.parse(intent.providerAcceptedAt || intent.sentAt || "") === Date.parse(receipt.acceptedAt || "");
+    });
     const followUpCoverageBySlot = new Map(followUpRows.map((row) =>
       [`${row.occurrenceId}#${row.cellKey}`, read(COLLECTIONS.notificationDeliveries, row.id)]));
     const teamMode = override?.automaticAssignmentConfirmationFollowUpsMode || "inherit";
     const teamBoundary = override?.automaticAssignmentConfirmationFollowUpsActivatedAt ||
       defaults?.automaticAssignmentConfirmationFollowUpsActivatedAt || "";
+    const channel = resolveAssignmentNotificationChannel({ defaults, override, purpose: "assignment_confirmation_follow_up" });
+    const selectedChannels = {
+      email: publishedScheduleNotificationChannelIncludes(channel, "email") && defaults?.availabilityEmailDeliveryEnabled === true,
+      sms: publishedScheduleNotificationChannelIncludes(channel, "sms") && defaults?.automaticSmsDeliveryEnabled === true &&
+        Boolean(defaults?.automaticSmsDeliveryAuthorizedBy),
+    };
     if (!church || church.archivedAt || !team || team.churchId !== action.churchId || team.archivedAt ||
         !schedule || schedule.churchId !== action.churchId || schedule.teamId !== action.teamId ||
         schedule.archivedAt || schedule.published !== true || schedule.publishedAt !== action.publicationAt ||
         !defaults || defaults.availabilityAutomationEnabled !== true ||
         defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true ||
-        defaults.availabilityEmailDeliveryEnabled !== true || teamMode === "disabled" ||
+        (!selectedChannels.email && !selectedChannels.sms) || teamMode === "disabled" ||
+        (action.selectedChannels?.email === true) !== selectedChannels.email ||
+        Number(defaults.assignmentConfirmationFollowUpNotificationChannelRevision || 0) !== Number(action.channelSettingsRevision || 0) ||
+        Number(override?.assignmentConfirmationFollowUpNotificationChannelRevision || 0) !== Number(action.teamChannelSettingsRevision || 0) ||
         defaults.automaticAssignmentConfirmationFollowUpsActivatedAt !== action.followUpActivationBoundaryAt ||
         defaults.availabilityAutomationActivatedAt !== action.availabilityAutomationActivationBoundaryAt ||
-        defaults.availabilityEmailDeliveryActivatedAt !== action.availabilityEmailActivationBoundaryAt ||
+        (selectedChannels.email && defaults.availabilityEmailDeliveryActivatedAt !== action.availabilityEmailActivationBoundaryAt) ||
+        (selectedChannels.sms && defaults.automaticSmsDeliveryActivatedAt !== action.automaticSmsActivationBoundaryAt) ||
         teamBoundary !== action.teamActivationBoundaryAt ||
         Date.parse(schedule.publishedAt || "") < Date.parse(action.followUpActivationBoundaryAt || "") ||
         Date.parse(schedule.publishedAt || "") < Date.parse(action.teamActivationBoundaryAt || "") ||
         !isValidPortableTimeZone(church.serviceTimeZone) || church.serviceTimeZone !== action.serviceTimeZone ||
-        !initialIntent || initialIntent.status !== "sent" || initialIntent.channel !== "email" ||
-        initialIntent.intentType !== "schedule_assignment_email_notification" ||
-        initialIntent.churchId !== action.churchId || initialIntent.teamId !== action.teamId ||
-        initialIntent.scheduleId !== action.scheduleId || initialIntent.recipientId !== memberId ||
-        initialIntent.providerMessageId !== action.initialProviderMessageId ||
-        Date.parse(initialIntent.providerAcceptedAt || "") !== Date.parse(action.initialAcceptedAt || "")) return false;
+        !acceptedReceipts.length) return false;
 
     if (!member || member.churchId !== action.churchId || member.archivedAt ||
         ["inactive", "archived"].includes(member.status) || !Array.isArray(team.memberIds) ||
@@ -447,13 +534,18 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
 
     const occurrenceById = new Map((schedule.occurrences || []).map((row) => [row?.occurrenceId, row]));
     const currentSlots = [];
+    const currentSlotKeys = new Set();
     for (const source of sourceRows) {
       const evidence = read(COLLECTIONS.notificationDeliveries, source.id);
-      const intentCoverage = Array.isArray(initialIntent?.assignmentCoverage)
-        ? initialIntent.assignmentCoverage.some((row) => row?.id === source.id &&
-          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey)
-        : true;
-      if (!intentCoverage || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+      const acceptedSource = acceptedReceipts.find(({ intent }) => Array.isArray(intent.assignmentCoverage) &&
+        intent.assignmentCoverage.some((row) => row?.id === source.id &&
+          row.occurrenceId === source.occurrenceId && row.cellKey === source.cellKey));
+      const currentCreatedAt = String(schedule.primaryAssignmentCreatedAt?.[source.occurrenceId]?.[source.cellKey] || "");
+      const generationMatches = !source.assignmentGeneration || (currentCreatedAt &&
+        currentCreatedAt === source.assignmentCreatedAt &&
+        hashValue(JSON.stringify([memberId, currentCreatedAt])) === source.assignmentGeneration);
+      if (!acceptedSource || !evidence || evidence.status !== "sent" || evidence.event !== "schedule.assigned" ||
+          (evidence.channel && evidence.channel !== acceptedSource.receipt.channel) || !generationMatches ||
           !isScheduleAssignmentCoverageAccepted(evidence, memberId)) continue;
       const cell = schedule.assignments?.[source.occurrenceId]?.[source.cellKey];
       const occurrence = occurrenceById.get(source.occurrenceId);
@@ -465,14 +557,19 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
       if (!position || position.churchId !== action.churchId || position.teamId !== action.teamId || position.archivedAt) continue;
       const followUpCoverage = followUpCoverageBySlot.get(`${source.occurrenceId}#${source.cellKey}`);
       if (isScheduleAssignmentCoverageAccepted(followUpCoverage, memberId)) continue;
+      const slotKey = `${source.occurrenceId}#${source.cellKey}`;
+      if (currentSlotKeys.has(slotKey)) continue;
+      currentSlotKeys.add(slotKey);
       currentSlots.push({ occurrenceId: source.occurrenceId, cellKey: source.cellKey,
-        occurrence, position, responseRecord: schedule.responses?.[source.occurrenceId]?.[source.cellKey], memberId });
+        occurrence, position, response: "pending", assignmentGeneration: source.assignmentGeneration || "",
+        assignmentCreatedAt: source.assignmentCreatedAt || "",
+        responseRecord: schedule.responses?.[source.occurrenceId]?.[source.cellKey], memberId });
     }
-    const currentSlotKeys = currentSlots.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort();
+    const currentSlotIds = currentSlots.map(({ occurrenceId, cellKey }) => `${occurrenceId}#${cellKey}`).sort();
     const savedSlotKeys = [...expectedSlotKeys].sort();
     const currentMessageSourceFingerprint = messageSourceFingerprint({ church, team, member,
       email: recipientEmail, slots: currentSlots });
-    return JSON.stringify(currentSlotKeys) === JSON.stringify(savedSlotKeys) &&
+    return JSON.stringify(currentSlotIds) === JSON.stringify(savedSlotKeys) &&
       currentMessageSourceFingerprint === expectedMessageSourceFingerprint;
   };
 
@@ -604,7 +701,7 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
     });
   };
 
-  const deliver = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
+  const deliverEmail = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date() }) => {
     const db = requireFirestore?.();
     if (!db) return { blocked: true, reason: "Durable assignment follow-up delivery is unavailable." };
     const actionRef = actionRefFor(db, action);
@@ -846,6 +943,93 @@ export const createSchedulingAssignmentConfirmationFollowUpOperation = ({
         recipientCount: 1, assignmentCount: current.slots.length }
         : { reviewRequired: true, reason: "The provider outcome could not be confirmed.", uncertainCount: 1 };
     }
+  };
+
+  const deliver = async ({ churchId, teamId, action, claimToken, mode, runId, now = () => new Date(), smsRunContext = null }) => {
+    const selected = action.selectedChannels || { email: true, sms: false };
+    if (!selected.email && !selected.sms) return { completed: true, skipped: true,
+      reason: "No assignment follow-up delivery channel is selected." };
+    const outcomes = [];
+    const db = requireFirestore?.();
+    if (selected.email) {
+      try {
+        outcomes.push(await deliverEmail({ churchId, teamId, action, claimToken, mode, runId, now }));
+      } catch (error) {
+        outcomes.push({ blocked: true, retryAt: new Date(now().getTime() + 30_000).toISOString(),
+          reason: error?.message || "Assignment follow-up email delivery could not be completed." });
+      }
+    }
+    if (selected.sms) {
+      const smsIntent = action.smsFollowUpIntentId
+        ? await getDoc(COLLECTIONS.notificationIntents, action.smsFollowUpIntentId) : null;
+      if (smsIntent?.status === "sent") {
+        outcomes.push({ completed: true, acceptedCount: 1,
+          acceptedAssignmentCount: smsIntent.assignmentCoverage?.length || 0 });
+      } else {
+        const smsAuthorization = await readAuthorization({ db, action, claimToken, now, deliveryChannel: "sms" });
+        if (smsAuthorization.eligible && smsAuthorization.selectedChannels?.sms) {
+          const slots = smsAuthorization.slots;
+          const first = [...slots].sort((left, right) => Date.parse(left.occurrence.startsAt) - Date.parse(right.occurrence.startsAt))[0];
+          const date = first?.occurrence?.startsAt ? new Date(first.occurrence.startsAt).toLocaleDateString("en-US", {
+            timeZone: smsAuthorization.church.serviceTimeZone, weekday: "short", month: "short", day: "numeric",
+          }) : "an upcoming service";
+          const positions = [...new Set(slots.map((slot) => clean(slot.position?.name || slot.position?.label)).filter(Boolean))];
+          const body = `${clean(smsAuthorization.church.name) || "Your church"}: Please confirm ${slots.length} upcoming assignment${slots.length === 1 ? "" : "s"}, including ${clean(first?.occurrence?.name) || "Service"} on ${date}${positions.length ? ` (${positions.slice(0, 2).join(" and ")})` : ""}.`;
+          try {
+            outcomes.push(await dispatchSchedulingSms({ churchId, teamId, action, claimToken,
+              purpose: PURPOSE, slots, messageBody: body, mode, runId, now, smsRunContext }));
+          } catch (error) {
+            outcomes.push({ blocked: true, retryAt: new Date(now().getTime() + 30_000).toISOString(),
+              reason: error?.message || "Assignment follow-up SMS delivery could not be completed." });
+          }
+        } else if (smsAuthorization.claimLost) {
+          outcomes.push({ blocked: true, reason: smsAuthorization.reason });
+        } else if (smsAuthorization.reviewRequired) {
+          outcomes.push({ reviewRequired: true, reason: smsAuthorization.reason });
+        } else {
+          outcomes.push({ completed: true, skipped: true, reason: smsAuthorization.reason ||
+            "Automatic SMS is no longer authorized for this follow-up." });
+        }
+      }
+    }
+    const isTerminal = (result) => result.completed === true || result.skipped === true || result.reviewRequired === true;
+    const retryTimes = outcomes.map((result) => Date.parse(result.retryAt || "")).filter(Number.isFinite);
+    const complete = outcomes.every(isTerminal);
+    const merged = Object.assign({}, ...outcomes);
+    const emailOutcome = selected.email ? outcomes[0] : null;
+    const smsOutcome = selected.sms ? outcomes[selected.email ? 1 : 0] : null;
+    return { ...merged, completed: complete && !outcomes.some((result) => result.reviewRequired),
+      reviewRequired: outcomes.some((result) => result.reviewRequired),
+      skipped: outcomes.every((result) => result.skipped === true),
+      preparedOnly: outcomes.some((result) => result.preparedOnly === true),
+      blocked: outcomes.some((result) => result.blocked === true),
+      retryableFailure: outcomes.some((result) => result.retryableFailure === true),
+      ...(retryTimes.length ? { retryAt: new Date(Math.min(...retryTimes)).toISOString() } : {}),
+      reason: outcomes.map((result) => result.reason).filter(Boolean).join(" ").slice(0, 300) || "",
+      assignmentCount: Math.max(...outcomes.map((result) => Number(result.assignmentCount || result.acceptedAssignmentCount || 0)), 0),
+      recipientCount: outcomes.some((result) => Number(result.recipientCount || result.smsRecipientCount || 0) > 0) ? 1 : 0,
+      acceptedCount: outcomes.reduce((sum, result) => sum + Number(result.acceptedCount || result.smsAcceptedCount || 0), 0),
+      acceptedAssignmentCount: outcomes.reduce((sum, result) => sum + Number(result.acceptedAssignmentCount || 0), 0),
+      emailAcceptedCount: Number(emailOutcome?.acceptedCount || 0),
+      emailPendingCount: Number(emailOutcome?.pendingCount || (emailOutcome && !isTerminal(emailOutcome) ? 1 : 0)),
+      emailFailedCount: Number(emailOutcome?.failedCount || 0),
+      emailRetryableFailureCount: Number(emailOutcome?.retryableFailureCount || 0),
+      emailUncertainCount: Number(emailOutcome?.uncertainCount || 0),
+      emailReviewRequiredCount: emailOutcome?.reviewRequired ? 1 : 0,
+      smsAcceptedCount: Number(smsOutcome?.smsAcceptedCount || smsOutcome?.acceptedCount || 0),
+      smsPendingCount: Number(smsOutcome?.smsPendingCount ?? (smsOutcome && !isTerminal(smsOutcome) ? 1 : 0)),
+      smsFailedCount: Number(smsOutcome?.smsFailedCount || smsOutcome?.failedCount || 0),
+      smsRetryableFailureCount: Number(smsOutcome?.smsRetryableFailureCount || smsOutcome?.retryableFailureCount || 0),
+      smsUncertainCount: Number(smsOutcome?.smsUncertainCount || smsOutcome?.uncertainCount || 0),
+      smsReviewRequiredCount: Number(smsOutcome?.smsReviewRequiredCount || (smsOutcome?.reviewRequired ? 1 : 0)),
+      smsSegmentCount: Number(smsOutcome?.smsSegmentCount || 0),
+      smsAcceptedSegmentCount: Number(smsOutcome?.smsAcceptedSegmentCount || 0),
+      failedCount: outcomes.reduce((sum, result) => sum + Number(result.failedCount || result.smsFailedCount || 0), 0),
+      uncertainCount: outcomes.reduce((sum, result) => sum + Number(result.uncertainCount || result.smsUncertainCount || 0), 0),
+      retryableFailureCount: outcomes.reduce((sum, result) => sum + Number(result.retryableFailureCount || result.smsRetryableFailureCount || 0), 0),
+      unansweredRecipientCount: selected.email || selected.sms ? 1 : 0,
+      unansweredAssignmentCount: Math.max(...outcomes.map((result) => Number(result.assignmentCount || 0)), 0),
+    };
   };
 
   return { deliver };

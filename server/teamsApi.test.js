@@ -155,13 +155,20 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
 
   const savedDefaults = await callHandler(authHandlers.saveChurchSchedulingDefaults, {
     context: admin,
-    body: { settings, revision: 0 },
+    body: {
+      settings,
+      assignmentConfirmationFollowUpNotificationChannel: "sms",
+      upcomingServiceReminderNotificationChannel: "both",
+      revision: 0,
+    },
   });
   assert.equal(savedDefaults.statusCode, 200, JSON.stringify(savedDefaults.payload));
   assert.equal(savedDefaults.payload.defaults.revision, 1);
   assert.equal(savedDefaults.payload.defaults.availabilityAutomationEnabled, false);
   assert.equal(savedDefaults.payload.defaults.availabilityFormCreationEnabled, false);
   assert.equal(savedDefaults.payload.defaults.settings.availabilityResponseLeadDays, 3);
+  assert.equal(savedDefaults.payload.defaults.assignmentConfirmationFollowUpNotificationChannel, "sms");
+  assert.equal(savedDefaults.payload.defaults.upcomingServiceReminderNotificationChannel, "both");
   const defaultsRow = (await queryDocs(COLLECTIONS.teamSchedulingAutomationSettings,
     [{ field: "churchId", value: admin.churchId }, { field: "scopeType", value: "church_defaults" }], { limit: 1 }))[0];
   await setDoc(COLLECTIONS.teamSchedulingAutomationSettings, defaultsRow.settingsId, {
@@ -243,10 +250,16 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
     body: {
       mode: "customize",
       settings: { ...settings, preparationDay: 20, availabilityResponseLeadDays: 5 },
+      assignmentConfirmationFollowUpNotificationChannelMode: "override",
+      assignmentConfirmationFollowUpNotificationChannel: "both",
+      upcomingServiceReminderNotificationChannelMode: "override",
+      upcomingServiceReminderNotificationChannel: "sms",
       revision: 0,
     },
   });
   assert.equal(custom.statusCode, 200, JSON.stringify(custom.payload));
+  assert.equal(custom.payload.override.assignmentConfirmationFollowUpNotificationChannel, "both");
+  assert.equal(custom.payload.override.upcomingServiceReminderNotificationChannel, "sms");
   const teamSettings = await callHandler(authHandlers.getSchedulingAutomation, {
     context: manager,
     query: { teamId, period: "2099-12" },

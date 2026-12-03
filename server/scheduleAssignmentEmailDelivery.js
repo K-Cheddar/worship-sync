@@ -205,12 +205,28 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
     const acceptedMembers = [...new Set([...(current.acceptedMembers || []),
       ...((current.recipientId || current.memberId) ? [current.recipientId || current.memberId] : []), recipientId])];
     transaction.set(coverageRows[index].ref, { status: "sent", acceptedMembers, recipientId,
+      channel: intent.channel || "email", intentId: ref.id,
       event: coverageRows[index].event || "schedule.assigned",
       providerMessageId, providerAcceptedAt: acceptedAt, claimToken: null, sendLeaseExpiresAt: null,
       updatedAt: acceptedAt }, { merge: true });
   }
-  if (followUpWork?.ref && followUpWork.data && !existingFollowUp?.exists) {
-    transaction.create(followUpWork.ref, followUpWork.data);
+  if (followUpWork?.ref && followUpWork.data) {
+    if (!existingFollowUp?.exists) transaction.create(followUpWork.ref, followUpWork.data);
+    else {
+      const current = existingFollowUp.data();
+      if (["pending", "retryable_failure"].includes(current.state) && !current.followUpIntentId) {
+        const coverageById = new Map([...(current.initialAssignmentCoverage || []), ...followUpWork.data.initialAssignmentCoverage]
+          .map((row) => [row.id, row]));
+        const receiptByIntent = new Map([...(current.initialReceipts || []), ...(followUpWork.data.initialReceipts || [])]
+          .map((row) => [row.intentId, row]));
+        const acceptedChannels = [...new Set([...(current.initialAcceptedChannels || []),
+          ...(followUpWork.data.initialAcceptedChannels || [])])];
+        transaction.set(followUpWork.ref, { initialAssignmentCoverage: [...coverageById.values()].slice(0, 400),
+          initialReceipts: [...receiptByIntent.values()].slice(0, 4), initialAcceptedChannels: acceptedChannels,
+          updatedAt: acceptedAt,
+          result: { ...current.result, assignmentCount: Math.min(400, coverageById.size) } }, { merge: true });
+      }
+    }
   }
   return true;
 });

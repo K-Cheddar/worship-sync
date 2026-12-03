@@ -14,6 +14,7 @@ import {
 import { createSmsStatusWebhookHandler } from "./smsStatusWebhook.js";
 import { smsConsentIdForChurchPhone } from "./smsConsent.js";
 import { measureSmsMessage } from "./smsMessage.js";
+import { acceptScheduleAssignmentEmail, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
 import {
   getScheduleAssignedMemberIds,
   getScheduleMemberAssignments,
@@ -370,7 +371,7 @@ const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, log
     }));
     return {
       ...baseSchedule, scheduleId, published: true, updatedAt: fixedNow.toISOString(),
-      occurrences: [{ occurrenceId: "occ_1", serviceDate, name: serviceName, startsAt: serviceStartsAt }],
+      occurrences: [{ occurrenceId: "occ_1", serviceId: "service_1", serviceDate, name: serviceName, startsAt: serviceStartsAt }],
       assignments: { occ_1: assignments },
     };
   });
@@ -2471,6 +2472,179 @@ test("Firestore emulator persists automatic schedule SMS authorization and accep
       scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
     assert.equal(repeated.smsAcceptedCount, 1);
     assert.equal(h.providerCalls, 1, "durable accepted schedule/member identity is not sent again");
+  } finally {
+    await deleteApp(app);
+  }
+});
+
+test("Firestore accepted initial schedule SMS creates one SMS-authorized assignment follow-up action", { skip: !firestoreEmulatorAvailable }, async () => {
+  await clearFirestoreEmulator();
+  const app = initializeApp({ projectId: firestoreEmulatorProjectId }, `assignment-follow-up-initial-sms-${randomUUID()}`);
+  const db = getFirestore(app);
+  const emailProviderCalls = [];
+  try {
+    const fixture = seedAutomaticScheduleSmsHarness({ serverGate: true, firestoreDb: db });
+    const { h, fixedNow, teamId, schedule, action, claimToken } = fixture;
+    const settingsId = schedulingSettingsIdFor({ churchId: h.churchId });
+    const activationBoundaryAt = "2026-01-01T00:00:00.000Z";
+    h.storeFor("churches").set(h.churchId, { ...h.storeFor("churches").get(h.churchId),
+      serviceTimeZone: "UTC" });
+    h.storeFor("teamRosterMembers").set("member_a", { ...h.storeFor("teamRosterMembers").get("member_a"),
+      email: "rae@example.com" });
+    h.storeFor("teamSchedules").set(schedule.scheduleId, { ...schedule, published: true,
+      publishedAt: activationBoundaryAt, teamId, churchId: h.churchId });
+    h.storeFor("teamSchedulingAutomationSettings").set(settingsId, {
+      ...h.storeFor("teamSchedulingAutomationSettings").get(settingsId),
+      availabilityEmailDeliveryEnabled: true,
+      availabilityEmailDeliveryActivatedAt: activationBoundaryAt,
+      automaticAssignmentConfirmationFollowUpsEnabled: true,
+      automaticAssignmentConfirmationFollowUpsActivatedAt: activationBoundaryAt,
+      assignmentConfirmationFollowUpNotificationChannel: "both",
+      assignmentConfirmationFollowUpNotificationChannelRevision: 1,
+      assignmentConfirmationFollowUpNotificationChannelUpdatedAt: activationBoundaryAt,
+      settings: { assignmentConfirmationFollowUpAfterDays: 3 },
+    });
+    await h.seedFirestore();
+
+    const result = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
+      scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
+    assert.equal(result.smsAcceptedCount, 1, JSON.stringify(result));
+    const actions = await db.collection("teamSchedulingActions").where("churchId", "==", h.churchId).get();
+    const followUps = actions.docs.map((doc) => ({ actionId: doc.id, ...doc.data() }))
+      .filter((row) => row.actionType === "assignment_confirmation_follow_up");
+    assert.equal(followUps.length, 1);
+    assert.deepEqual(followUps[0].selectedChannels, { email: true, sms: true });
+    assert.deepEqual(followUps[0].initialAcceptedChannels, ["sms"]);
+    assert.equal(followUps[0].initialReceipts.length, 1);
+    assert.equal(followUps[0].initialReceipts[0].channel, "sms");
+    assert.equal(followUps[0].initialReceipts[0].providerMessageId, "SM1");
+    assert.equal(followUps[0].initialAssignmentCoverage.length, 1);
+    assert.equal(h.providerCalls, 1, "only the controlled initial SMS provider call runs");
+
+    const { buildAcceptedAssignmentConfirmationFollowUpWork } =
+      await import("./schedulingAssignmentConfirmationFollowUp.js");
+    const hashValue = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
+    const initialSmsCoverage = followUps[0].initialAssignmentCoverage[0];
+    const emailCoverageRows = scheduleAssignmentCoverageRows({ churchId: h.churchId,
+      scheduleId: schedule.scheduleId, recipientEmail: "rae@example.com", memberId: "member_a",
+      slots: [{ ...initialSmsCoverage, occurrenceId: "occ_1", cellKey: "position::0" }], hashValue,
+      collections: { notificationDeliveries: "notificationDeliveries" }, db,
+    }).map((row) => ({ ...row, logicalOccurrenceId: initialSmsCoverage.logicalOccurrenceId,
+      positionId: initialSmsCoverage.positionId,
+      ...(initialSmsCoverage.assignmentGeneration ? { assignmentGeneration: initialSmsCoverage.assignmentGeneration,
+        assignmentCreatedAt: initialSmsCoverage.assignmentCreatedAt || "" } : {}) }));
+    const initialEmailIntentId = `initial-email-${randomUUID()}`;
+    const initialEmailClaim = `initial-email-claim-${randomUUID()}`;
+    const initialEmailRef = db.collection("notificationIntents").doc(initialEmailIntentId);
+    await initialEmailRef.set({ intentId: initialEmailIntentId, churchId: h.churchId, teamId,
+      scheduleId: schedule.scheduleId, sourceType: "team_schedule", sourceId: schedule.scheduleId,
+      intentType: "schedule_assignment_email_notification", channel: "email", recipientType: "roster_member",
+      recipientId: "member_a", memberId: "member_a", recipientEmail: "rae@example.com", status: "sending",
+      claimToken: initialEmailClaim, assignmentCoverage: emailCoverageRows.map(({ ref, ...row }) => row),
+      createdAt: fixedNow.toISOString(), updatedAt: fixedNow.toISOString() });
+    await Promise.all(emailCoverageRows.map((row) => row.ref.set({ churchId: h.churchId,
+      recipientId: "member_a", recipient: "rae@example.com", event: "schedule.assigned",
+      subject: schedule.scheduleId, occurrence: `${row.occurrenceId}#${row.cellKey}`,
+      status: "sending", claimToken: initialEmailClaim, createdAt: fixedNow.toISOString(),
+      updatedAt: fixedNow.toISOString() }, { merge: true })));
+    const acceptedEmail = await acceptScheduleAssignmentEmail({ db, ref: initialEmailRef,
+      coverageRows: emailCoverageRows, recipientId: "member_a", claimToken: initialEmailClaim,
+      providerMessageId: "EMAIL_INITIAL_1", timestamp: () => fixedNow.toISOString(),
+      buildConfirmationFollowUpWork: (options) => buildAcceptedAssignmentConfirmationFollowUpWork({
+        ...options, collections: { churches: "churches", teams: "teams", teamSchedules: "teamSchedules",
+          teamSchedulingAutomationSettings: "teamSchedulingAutomationSettings", teamSchedulingActions: "teamSchedulingActions" },
+        hashValue,
+      }) });
+    assert.equal(acceptedEmail, true);
+    const mergedActions = await db.collection("teamSchedulingActions").where("churchId", "==", h.churchId).get();
+    const mergedFollowUps = mergedActions.docs.map((doc) => doc.data())
+      .filter((row) => row.actionType === "assignment_confirmation_follow_up");
+    assert.equal(mergedFollowUps.length, 1,
+      "accepted SMS and email receipts merge into the same logical follow-up action");
+    assert.deepEqual(new Set(mergedFollowUps[0].initialAcceptedChannels), new Set(["email", "sms"]));
+    assert.equal(mergedFollowUps[0].initialReceipts.length, 2);
+    assert.equal(mergedFollowUps[0].initialAssignmentCoverage.length, 2,
+      "channel-specific immutable coverage is retained for both accepted initial receipts");
+
+    const mergedFollowUp = { actionId: (await db.collection("teamSchedulingActions")
+      .where("churchId", "==", h.churchId).get()).docs
+      .map((doc) => ({ actionId: doc.id, ...doc.data() }))
+      .find((row) => row.actionType === "assignment_confirmation_follow_up").actionId,
+      ...mergedFollowUps[0] };
+    const claimedAction = { ...mergedFollowUp, state: "claimed", claimToken: "follow-up-claim",
+      claimExpiresAt: new Date(fixedNow.getTime() + 5 * 60_000).toISOString(),
+      dueAt: new Date(fixedNow.getTime() - 60_000).toISOString() };
+    await db.collection("teamSchedulingActions").doc(claimedAction.actionId).set({
+      state: claimedAction.state, claimToken: claimedAction.claimToken, claimExpiresAt: claimedAction.claimExpiresAt,
+      dueAt: claimedAction.dueAt,
+    }, { merge: true });
+    const followUpSlots = [...new Map(claimedAction.initialAssignmentCoverage.map((row) => [`${row.occurrenceId}#${row.cellKey}`, {
+      occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
+      cellKey: row.cellKey, positionId: row.positionId, response: "pending",
+    }])).values()];
+    const smsResult = await h.handler.dispatchSchedulingAssignmentSms({ churchId: h.churchId, teamId,
+      action: claimedAction, claimToken: claimedAction.claimToken,
+      purpose: "assignment_confirmation_follow_up", slots: followUpSlots,
+      messageBody: "Please confirm your current Worship assignment. Reply STOP to opt out.",
+      mode: "live", now: () => fixedNow });
+    assert.equal(smsResult.smsAcceptedCount, 1, JSON.stringify(smsResult));
+    assert.equal(h.providerCalls, 2, "the initial SMS and its follow-up each reach the controlled provider once");
+    const acceptedAction = (await db.collection("teamSchedulingActions").doc(claimedAction.actionId).get()).data();
+    const sentFollowUp = await h.getDoc("notificationIntents", acceptedAction.smsFollowUpIntentId);
+    assert.equal(sentFollowUp.status, "sent");
+    assert.equal(sentFollowUp.channel, "sms");
+    assert.equal(sentFollowUp.coverageEvent, "schedule.assignment_confirmation_follow_up.sms");
+    assert.equal(sentFollowUp.automaticAuthorization.coverageEvent, sentFollowUp.coverageEvent);
+    const followUpAttempt = await h.getDoc("smsDeliveryAttempts", sentFollowUp.attemptId);
+    assert.equal(followUpAttempt.status, "accepted");
+
+    const { createSchedulingAssignmentConfirmationFollowUpOperation } =
+      await import("./schedulingAssignmentConfirmationFollowUp.js");
+    const readDoc = async (collection, id) => {
+      const snapshot = await db.collection(collection).doc(id).get();
+      return snapshot.exists ? snapshot.data() : null;
+    };
+    const actionWithSmsIntent = (await db.collection("teamSchedulingActions").doc(claimedAction.actionId).get()).data();
+    const operation = createSchedulingAssignmentConfirmationFollowUpOperation({
+      COLLECTIONS: {
+        churches: "churches", teams: "teams", teamSchedules: "teamSchedules",
+        teamSchedulingAutomationSettings: "teamSchedulingAutomationSettings",
+        teamSchedulingActions: "teamSchedulingActions", notificationIntents: "notificationIntents",
+        notificationDeliveries: "notificationDeliveries", teamPositions: "teamPositions",
+        teamRosterMembers: "teamRosterMembers", memberships: "memberships", users: "users",
+      },
+      requireFirestore: () => db, getDoc: readDoc, getUserByUid: async () => null,
+      getMembershipForUser: async () => null,
+      normalizeEmail: (value) => String(value || "").trim().toLowerCase(),
+      resolveMemberAddress: (member) => ({ email: member.email, reachable: Boolean(member.email) }),
+      normalizeNotificationPreferences: () => ({ scheduleAssignments: true }),
+      isNotificationEnabled: () => true,
+      hashValue: (value) => `h_${Buffer.from(String(value)).toString("hex")}`,
+      isValidPortableTimeZone: (timeZone) => {
+        try { new Intl.DateTimeFormat("en-US", { timeZone }).format(0); return true; } catch { return false; }
+      },
+      sendEmail: async (payload) => {
+        emailProviderCalls.push(payload);
+        return { id: `initial-sms-email-follow-up-${emailProviderCalls.length}` };
+      },
+      emailDeliveryConfigured: true, automaticEmailDeliveryEnabled: true,
+      renderScheduleAssignmentEmail: async (message) => ({ subject: `Please confirm your ${message.assignments.length} assignment`,
+        text: `${message.churchName} ${message.assignments.map((row) => row.serviceName).join(", ")} ${message.reviewUrl}`,
+        html: `<p>${message.churchName} ${message.assignments.map((row) => row.serviceName).join(", ")}</p>` }),
+      buildAssignmentResponseUrl: () => "https://example.test/schedule-response/controlled-signed-token",
+      dispatchSchedulingSms: (args) => h.handler.dispatchSchedulingAssignmentSms(args),
+      appBaseUrl: "https://example.test",
+    });
+    const combinedResult = await operation.deliver({ churchId: h.churchId, teamId, action: actionWithSmsIntent,
+      claimToken: claimedAction.claimToken, mode: "live", runId: "cross-channel-follow-up-test",
+      now: () => fixedNow });
+    assert.equal(combinedResult.completed, true, JSON.stringify(combinedResult));
+    assert.equal(emailProviderCalls.length, 1,
+      "the accepted SMS receipt supports a later authorized email follow-up on the same logical action");
+    const actionAfterEmail = (await db.collection("teamSchedulingActions").doc(claimedAction.actionId).get()).data();
+    const sentEmailFollowUp = await h.getDoc("notificationIntents", actionAfterEmail.followUpIntentId);
+    assert.equal(sentEmailFollowUp.status, "sent");
+    assert.equal(sentEmailFollowUp.channel, "email");
   } finally {
     await deleteApp(app);
   }

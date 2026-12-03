@@ -230,7 +230,7 @@ it("requires explicit church confirmation to select email for newly published sc
   };
   renderPanel({ ...current, defaults: enabledDefaults });
   await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
-  await interaction.click(screen.getByRole("combobox", { name: /Church default channel/ }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church published schedule channel/ }));
   await interaction.click(await screen.findByRole("option", { name: "Email" }));
 
   expect(confirm).toHaveBeenCalledWith(expect.stringContaining("new publications only"));
@@ -265,7 +265,7 @@ it("shows SMS readiness and keeps channel selection separate from church SMS aut
     success: true, defaults: { ...smsDefaults, automaticSmsDeliveryEnabled: true, revision: 3 },
   });
   await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
-  await interaction.click(screen.getByRole("combobox", { name: /Church default channel/ }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church published schedule channel/ }));
   await interaction.click(await screen.findByRole("option", { name: "SMS" }));
 
   await waitFor(() => expect(setAutomaticPublishedScheduleNotifications).toHaveBeenCalledWith("church-1", {
@@ -293,7 +293,7 @@ it("saves independent availability SMS channel choices without granting SMS auth
 
   await interaction.click(screen.getByRole("combobox", { name: /initial request/ }));
   await interaction.click(await screen.findByRole("option", { name: "SMS" }));
-  await interaction.click(screen.getByRole("combobox", { name: /follow-up/ }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church availability follow-up channel/ }));
   await interaction.click(await screen.findByRole("option", { name: "Both" }));
   await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
 
@@ -308,6 +308,58 @@ it("saves independent availability SMS channel choices without granting SMS auth
   confirm.mockRestore();
 });
 
+it("saves church follow-up and reminder SMS channels without activation or authorization", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  renderPanel();
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+
+  await interaction.click(screen.getByRole("combobox", { name: /Church assignment confirmation follow-up channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "SMS" }));
+  await interaction.click(screen.getByRole("combobox", { name: /Church upcoming service reminder channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "Both" }));
+  await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("does not authorize SMS"));
+  await waitFor(() => expect(saveChurchSchedulingDefaults).toHaveBeenCalledWith("church-1", expect.objectContaining({
+    assignmentConfirmationFollowUpNotificationChannel: "sms",
+    upcomingServiceReminderNotificationChannel: "both",
+  })));
+  expect(setAssignmentConfirmationFollowUps).not.toHaveBeenCalled();
+  expect(setUpcomingServiceReminders).not.toHaveBeenCalled();
+  expect(setAutomaticSmsDeliveryAuthorization).not.toHaveBeenCalled();
+  expect(setAvailabilityEmailDelivery).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
+it("saves team follow-up and reminder channel overrides independently", async () => {
+  const interaction = userEvent.setup();
+  const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
+  renderPanel();
+  await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
+  await interaction.click(screen.getByRole("combobox", { name: /^Settings/ }));
+  await interaction.click(await screen.findByRole("option", { name: "This team" }));
+
+  await interaction.click(screen.getByRole("combobox", { name: /Assignment follow-up channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "SMS" }));
+  await interaction.click(screen.getByRole("combobox", { name: /Upcoming reminder channel/ }));
+  await interaction.click(await screen.findByRole("option", { name: "Both" }));
+  await interaction.click(screen.getByRole("button", { name: "Save team settings" }));
+
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining("does not authorize SMS"));
+  await waitFor(() => expect(saveTeamSchedulingOverride).toHaveBeenCalledWith("church-1", "team-1",
+    expect.objectContaining({
+      assignmentConfirmationFollowUpNotificationChannelMode: "override",
+      assignmentConfirmationFollowUpNotificationChannel: "sms",
+      upcomingServiceReminderNotificationChannelMode: "override",
+      upcomingServiceReminderNotificationChannel: "both",
+    })));
+  expect(setAssignmentConfirmationFollowUps).not.toHaveBeenCalled();
+  expect(setUpcomingServiceReminders).not.toHaveBeenCalled();
+  expect(setAutomaticSmsDeliveryAuthorization).not.toHaveBeenCalled();
+  confirm.mockRestore();
+});
+
 it("requires church confirmation and saves customized team follow-up timing", async () => {
   const interaction = userEvent.setup();
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
@@ -316,6 +368,7 @@ it("requires church confirmation and saves customized team follow-up timing", as
     ...current.defaults,
     availabilityAutomationEnabled: true,
     availabilityEmailDeliveryEnabled: true,
+    assignmentConfirmationFollowUpNotificationChannel: "email" as const,
   };
   renderPanel({ ...current, defaults: enabledDefaults });
   await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
@@ -325,11 +378,9 @@ it("requires church confirmation and saves customized team follow-up timing", as
     enabled: true, revision: 1, confirmed: true,
   }));
 
-  const scopeSelectors = await screen.findAllByRole("combobox");
-  await interaction.click(scopeSelectors[0]);
+  await interaction.click(screen.getByRole("combobox", { name: /^Settings/ }));
   await interaction.click(await screen.findByRole("option", { name: "This team" }));
-  const teamSelectors = await screen.findAllByRole("combobox");
-  await interaction.click(teamSelectors[4]);
+  await interaction.click(screen.getByRole("combobox", { name: /Assignment confirmation follow-ups/ }));
   await interaction.click(await screen.findByRole("option", { name: "Customize timing" }));
   const days = await screen.findByRole("spinbutton", { name: "Team assignment confirmation follow-up days" });
   await interaction.clear(days);
@@ -348,7 +399,8 @@ it("requires church confirmation and enables only upcoming service reminders", a
   const confirm = jest.spyOn(window, "confirm").mockReturnValue(true);
   const current = response();
   const enabledDefaults = { ...current.defaults, availabilityAutomationEnabled: true,
-    availabilityEmailDeliveryEnabled: true, settings: { ...settings, upcomingServiceReminderAfterDays: 7 } };
+    availabilityEmailDeliveryEnabled: true, upcomingServiceReminderNotificationChannel: "email" as const,
+    settings: { ...settings, upcomingServiceReminderAfterDays: 7 } };
   const updatedDefaults = { ...enabledDefaults, settings: { ...settings, upcomingServiceReminderAfterDays: 5 } };
   renderPanel({ ...current, defaults: enabledDefaults });
   jest.mocked(getSchedulingAutomation).mockResolvedValueOnce({ ...current, defaults: enabledDefaults })
@@ -360,9 +412,11 @@ it("requires church confirmation and enables only upcoming service reminders", a
   await interaction.type(leadDays, "5");
   await interaction.click(screen.getByRole("button", { name: "Save church defaults" }));
   await waitFor(() => expect(saveChurchSchedulingDefaults).toHaveBeenCalledWith("church-1", {
+    assignmentConfirmationFollowUpNotificationChannel: "off",
     availabilityRequestNotificationChannel: "email",
     availabilityFollowUpNotificationChannel: "email",
     settings: updatedDefaults.settings, revision: 1,
+    upcomingServiceReminderNotificationChannel: "email",
   }));
   await interaction.click(await screen.findByRole("button", { name: "Enable reminders" }));
 
@@ -387,11 +441,9 @@ it("saves team reminder timing independently and shows reminder delivery counts"
     commonReasons: [{ reason: "The volunteer responded before dispatch.", count: 1 }],
   } });
   await interaction.click(await screen.findByRole("button", { name: "Configure and preview" }));
-  const scopes = await screen.findAllByRole("combobox");
-  await interaction.click(scopes[0]);
+  await interaction.click(screen.getByRole("combobox", { name: /^Settings/ }));
   await interaction.click(await screen.findByRole("option", { name: "This team" }));
-  const teamSelectors = await screen.findAllByRole("combobox");
-  await interaction.click(teamSelectors[5]);
+  await interaction.click(screen.getByRole("combobox", { name: /Upcoming service reminders/ }));
   await interaction.click(await screen.findByRole("option", { name: "Customize timing" }));
   const leadDays = await screen.findByRole("spinbutton", { name: "Team upcoming service reminder days" });
   await interaction.clear(leadDays);

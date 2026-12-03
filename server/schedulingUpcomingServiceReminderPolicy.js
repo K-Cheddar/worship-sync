@@ -1,4 +1,5 @@
 import { serviceDateTimeInTimeZone } from "../shared/teamScheduleOccurrences.ts";
+import { publishedScheduleNotificationChannelIncludes, resolveAssignmentNotificationChannel } from "./schedulingCycles.js";
 
 export const UPCOMING_SERVICE_REMINDER_RECOVERY_WINDOW_MS = 72 * 60 * 60 * 1000;
 
@@ -58,11 +59,19 @@ export const resolveUpcomingServiceReminderAuthorization = ({ defaults, override
     ? (override?.automaticUpcomingServiceRemindersActivatedAt || reminderBoundary)
     : "";
   const masterBoundary = defaults?.availabilityAutomationActivatedAt || "";
-  const emailBoundary = defaults?.availabilityEmailDeliveryActivatedAt || "";
-  const activationBoundaryAt = laterBoundary([reminderBoundary, masterBoundary, emailBoundary, teamBoundary]);
+  const selectedChannel = resolveAssignmentNotificationChannel({ defaults, override, purpose: "upcoming_service_reminder" });
+  const selectedChannels = {
+    email: publishedScheduleNotificationChannelIncludes(selectedChannel, "email") && defaults?.availabilityEmailDeliveryEnabled === true,
+    sms: publishedScheduleNotificationChannelIncludes(selectedChannel, "sms") && defaults?.automaticSmsDeliveryEnabled === true &&
+      Boolean(defaults?.automaticSmsDeliveryAuthorizedBy),
+  };
+  const emailBoundary = selectedChannels.email ? defaults?.availabilityEmailDeliveryActivatedAt || "" : "";
+  const smsBoundary = selectedChannels.sms ? defaults?.automaticSmsDeliveryActivatedAt || "" : "";
+  const activationBoundaryAt = laterBoundary([reminderBoundary, masterBoundary, teamBoundary,
+    ...(emailBoundary ? [emailBoundary] : []), ...(smsBoundary ? [smsBoundary] : [])]);
   const validLead = Number.isInteger(leadDays) && leadDays >= 1 && leadDays <= 14;
   const gatesEnabled = defaults?.automaticUpcomingServiceRemindersEnabled === true &&
-    defaults?.availabilityAutomationEnabled === true && defaults?.availabilityEmailDeliveryEnabled === true && enabled;
+    defaults?.availabilityAutomationEnabled === true && enabled && (selectedChannels.email || selectedChannels.sms);
   const due = Date.parse(dueAt || "");
   const boundary = Date.parse(activationBoundaryAt || "");
   return {
@@ -74,8 +83,12 @@ export const resolveUpcomingServiceReminderAuthorization = ({ defaults, override
     reminderBoundary,
     masterBoundary,
     emailBoundary,
+    smsBoundary,
+    selectedChannels,
+    channelSettingsRevision: Number(defaults?.upcomingServiceReminderNotificationChannelRevision || 0),
+    teamChannelSettingsRevision: Number(override?.upcomingServiceReminderNotificationChannelRevision || 0),
     teamBoundary,
-    reason: !gatesEnabled ? "Upcoming service reminders are disabled for this church or team, or email delivery is unavailable." :
+    reason: !gatesEnabled ? "Upcoming service reminders are disabled for this church or team, or no authorized delivery channel is selected." :
       !validLead ? "Upcoming service reminder timing is invalid." :
         !activationBoundaryAt || !Number.isFinite(due) || due < boundary
           ? "The reminder due time predates its current activation boundary." : null,
