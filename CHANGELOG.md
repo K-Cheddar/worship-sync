@@ -1,3 +1,26 @@
+# [2.54.0](https://github.com/K-Cheddar/worship-sync/compare/v2.53.3...v2.54.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* address PR review findings ([f99253e](https://github.com/K-Cheddar/worship-sync/commit/f99253e737c76b1d3f6a908b6c366a2728e3762c))
+* architectural improvements ([ddcdf45](https://github.com/K-Cheddar/worship-sync/commit/ddcdf455b3e25fce583fa4bff090a6917448c77c))
+* **auth:** improve verification email detection ([b15f32f](https://github.com/K-Cheddar/worship-sync/commit/b15f32f26d0d3dc538ac670de7d8fd0f3fefc759))
+* bug fixes and search clear ability ([bfaca9f](https://github.com/K-Cheddar/worship-sync/commit/bfaca9ff17393d8a43d5199712cc4b695e93a4a6))
+* **build:** constrain production client inputs ([32a1714](https://github.com/K-Cheddar/worship-sync/commit/32a171418709c83aa8d06405784217cfad281aad))
+* Correct multiple issues ([f12ab8e](https://github.com/K-Cheddar/worship-sync/commit/f12ab8e73ea5420d8679bfecaa83044eb657a607))
+* Default toolbar option ([502ab65](https://github.com/K-Cheddar/worship-sync/commit/502ab659438461d505056b785af4d7420f025a9f))
+* fence monitor publication across replication ([9545579](https://github.com/K-Cheddar/worship-sync/commit/95455795c33008b940f21a064c1dbda8366815e2))
+* recover Firebase preference publications ([5008ea2](https://github.com/K-Cheddar/worship-sync/commit/5008ea24bfcfac864c8d12709d1e0e002f191e7c))
+* recover monitor preference persistence and publication ([d87e7aa](https://github.com/K-Cheddar/worship-sync/commit/d87e7aabd311ff55f6189f39587041a95e071f30))
+* simplify preference and overlay sync ([79b90e0](https://github.com/K-Cheddar/worship-sync/commit/79b90e015d372090d16ff1fecf335e9986828fb3))
+* **sync:** stabilize credits and item persistence ([bbb9aa1](https://github.com/K-Cheddar/worship-sync/commit/bbb9aa10852a5441bc11a07667efc36b86e51e9e))
+
+
+### Features
+
+* **sync:** implement Phase 5 outline sync improvements ([99b9a62](https://github.com/K-Cheddar/worship-sync/commit/99b9a621812be8820f624b8a0be74e70786cfd96))
+
 ## [2.53.3](https://github.com/K-Cheddar/worship-sync/compare/v2.53.2...v2.53.3) (2026-11-27)
 
 
