@@ -348,6 +348,7 @@ export const createTeamsAuthHandlers = ({
   getUserByUid,
   getChurchById,
   getSmsConsentForChurchPhone = async () => null,
+  isUniqueSmsMemberPhone = async () => false,
   sendEmail,
   servicePlanFromEmail,
   emailDeliveryConfigured = false,
@@ -13977,14 +13978,7 @@ export const createTeamsAuthHandlers = ({
     }
     const member = await getDoc(COLLECTIONS.teamRosterMembers, intent.memberId);
     if (intent.intentType === "schedule_initial_notification") {
-      const [positions, church] = await Promise.all([
-        listTeamCollectionForChurch(
-          COLLECTIONS.teamPositions,
-          "positionId",
-          intent.churchId,
-        ),
-        getChurchById(intent.churchId),
-      ]);
+      const church = await getChurchById(intent.churchId);
       if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
         throw httpError(
           409,
@@ -14018,6 +14012,11 @@ export const createTeamsAuthHandlers = ({
             };
           })()
         : schedule;
+      const positionIds = [...new Set(Object.entries(assignmentSchedule.assignments || {}).flatMap(([, cells]) =>
+        Object.entries(cells || {}).filter(([, cell]) => scheduleSlotMemberId(cell) === intent.memberId)
+          .map(([cellKey]) => String(cellKey).split("::")[0]).filter(Boolean)))];
+      const positions = (await Promise.all(positionIds.map((positionId) =>
+        getDoc(COLLECTIONS.teamPositions, positionId)))).filter(Boolean);
       return {
         schedule,
         member,
@@ -14053,12 +14052,8 @@ export const createTeamsAuthHandlers = ({
     };
   };
 
-  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule, automatic = false, now = () => new Date() }) => {
-    const [members, positions, team] = await Promise.all([
-      listTeamCollectionForChurch(COLLECTIONS.teamRosterMembers, "memberId", churchId),
-      listTeamCollectionForChurch(COLLECTIONS.teamPositions, "positionId", churchId),
-      getDoc(COLLECTIONS.teams, schedule.teamId),
-    ]);
+  const prepareScheduleInitialSmsRecipients = async ({ churchId, schedule, automatic = false,
+    now = () => new Date(), runCache = null }) => {
     const upcomingIds = automatic ? new Set((schedule.occurrences || []).filter((occurrence) => {
       const startsAt = Date.parse(occurrence?.startsAt || "");
       return Number.isFinite(startsAt) && startsAt > now().getTime();
@@ -14067,18 +14062,30 @@ export const createTeamsAuthHandlers = ({
       occurrences: (schedule.occurrences || []).filter((occurrence) => upcomingIds.has(occurrence.occurrenceId)),
       assignments: Object.fromEntries(Object.entries(schedule.assignments || {}).filter(([occurrenceId]) => upcomingIds.has(occurrenceId))),
     } : schedule;
-    const memberById = new Map(members.map((member) => [member.memberId, member]));
+    const assignedMemberIds = getScheduleAssignedMemberIds(audienceSchedule);
+    const assignedPositionIds = [...new Set(Object.values(audienceSchedule.assignments || {}).flatMap((cells) =>
+      Object.entries(cells || {}).filter(([, cell]) => Boolean(scheduleSlotMemberId(cell)))
+        .map(([cellKey]) => String(cellKey).split("::")[0]).filter(Boolean)))];
+    const readCached = async (collection, id) => {
+      const cacheKey = `doc:${churchId}:${collection}:${id}`;
+      if (!runCache) return getDoc(collection, id);
+      if (runCache.has(cacheKey)) return runCache.get(cacheKey);
+      const pending = Promise.resolve().then(() => getDoc(collection, id));
+      runCache.set(cacheKey, pending);
+      try { return await pending; } catch (error) { runCache.delete(cacheKey); throw error; }
+    };
+    const [members, positions, team] = await Promise.all([
+      mapWithConcurrency(assignedMemberIds, 16, (memberId) => readCached(COLLECTIONS.teamRosterMembers, memberId)),
+      mapWithConcurrency(assignedPositionIds, 16, (positionId) => readCached(COLLECTIONS.teamPositions, positionId)),
+      readCached(COLLECTIONS.teams, schedule.teamId),
+    ]);
+    const memberById = new Map(members.filter(Boolean).map((member) => [member.memberId || member.id, member]));
+    const currentPositions = positions.filter(Boolean);
     const guests = new Map((schedule.guests || []).filter((guest) => guest?.guestId).map((guest) => [guest.guestId, guest]));
-    const phoneOwnerCount = new Map();
-    if (automatic) for (const member of members) {
-      if (member.archivedAt || member.status && ["inactive", "archived"].includes(member.status)) continue;
-      const phone = resolveSmsMemberEligibility({ member, churchId, consent: { churchId, status: "opted_in" } }).phoneNumber;
-      if (phone) phoneOwnerCount.set(phone, (phoneOwnerCount.get(phone) || 0) + 1);
-    }
-    return mapWithConcurrency(getScheduleAssignedMemberIds(audienceSchedule), 8, async (memberId) => {
+    return mapWithConcurrency(assignedMemberIds, 8, async (memberId) => {
       const member = memberById.get(memberId) || null;
       const guest = guests.get(memberId) || null;
-      const assignments = getScheduleMemberAssignments({ schedule: audienceSchedule, memberId, positions });
+      const assignments = getScheduleMemberAssignments({ schedule: audienceSchedule, memberId, positions: currentPositions });
       let eligibility = { status: "no_mobile", eligible: false, phoneNumber: "" };
       let exclusionReason = "";
       let exclusionKind = "";
@@ -14119,10 +14126,25 @@ export const createTeamsAuthHandlers = ({
           ? await getSmsConsentForChurchPhone(churchId, preliminary.phoneNumber)
           : null;
         eligibility = resolveSmsMemberEligibility({ member, churchId, consent });
-        if (automatic && eligibility.eligible && (phoneOwnerCount.get(eligibility.phoneNumber) || 0) > 1) {
-          exclusionKind = "shared_mobile_number";
-          exclusionReason = "This mobile number is shared by more than one active church volunteer.";
-          eligibility = { ...eligibility, status: "shared_number", eligible: false };
+        if (automatic && eligibility.eligible) {
+          const uniqueCacheKey = `unique:${churchId}:${memberId}:${eligibility.phoneNumber}`;
+          let isUniqueOwner;
+          if (runCache?.has(uniqueCacheKey)) isUniqueOwner = await runCache.get(uniqueCacheKey);
+          else {
+            const pending = Promise.resolve().then(() => isUniqueSmsMemberPhone({
+              churchId, memberId, phoneNumber: eligibility.phoneNumber,
+            }));
+            if (runCache) runCache.set(uniqueCacheKey, pending);
+            try { isUniqueOwner = await pending; } catch (error) {
+              runCache?.delete(uniqueCacheKey);
+              throw error;
+            }
+          }
+          if (!isUniqueOwner) {
+            exclusionKind = "shared_mobile_number";
+            exclusionReason = "This mobile number is shared by more than one active church volunteer.";
+            eligibility = { ...eligibility, status: "shared_number", eligible: false };
+          }
         }
         if (automatic && exclusionReason) eligibility = { ...eligibility, eligible: false };
         exclusionReason = eligibility.eligible ? "" : exclusionReason || ({

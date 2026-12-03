@@ -247,7 +247,9 @@ describe("ScheduleMessagesPanel", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent("5 eligible of 6 recipients");
-    expect(screen.getByRole("status")).toHaveTextContent("1 failed; 1 uncertain; 1 require review; 1 excluded");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "1 failed (0 retryable); 1 uncertain (0 segments); 1 require review; 1 excluded",
+    );
     expect(screen.getByRole("status")).toHaveTextContent("2 delivered");
     expect(screen.getByRole("status")).toHaveTextContent("Provider temporarily unavailable.");
   });

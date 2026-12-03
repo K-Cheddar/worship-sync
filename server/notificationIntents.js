@@ -10,6 +10,7 @@ import {
   ownsScheduleBatchLease,
 } from "./notificationBatches.js";
 import { resolveScheduleSmsDispatchConfig } from "./scheduleSmsDispatchConfig.js";
+import { createScheduleSmsProviderGovernor, createScheduleSmsRunBudget } from "./scheduleSmsDispatchBudget.js";
 import { isChurchMessagingReady, normalizeChurchMessagingConfig } from "./churchMessagingConfig.js";
 import { resolveSmsMemberEligibility } from "./smsEligibility.js";
 import { smsConsentIdForChurchPhone } from "./smsConsent.js";
@@ -62,6 +63,8 @@ export const NOTIFICATION_INTENT_STATUSES = Object.freeze([
 ]);
 export const NOTIFICATION_SEND_STALE_AFTER_MS = 2 * 60 * 1000;
 export const NOTIFICATION_PREVIEW_TTL_MS = 10 * 60 * 1000;
+const AUTOMATIC_SCHEDULE_SMS_MAX_ATTEMPTS = 3;
+const AUTOMATIC_SCHEDULE_SMS_RETRY_WINDOW_MS = 6 * 60 * 60 * 1000;
 // The explicit environment switch stays off by default. Segment pacing is
 // mandatory so a future activation cannot inherit an unverified send rate.
 export const SCHEDULE_BULK_DISPATCH_READY = resolveScheduleSmsDispatchConfig().enabled;
@@ -241,6 +244,22 @@ export const createNotificationIntentHandlers = ({
 }) => {
   const reconcileDelivery = createSmsDeliveryReconciler({ COLLECTIONS, getDoc, setDoc, requireFirestore, nowIso });
   const isScheduleBulkDispatchReady = () => Boolean(scheduleBulkDispatchReady && requireFirestore());
+  const maxAutomaticSmsRecipientsPerRun = Math.min(10, Number(scheduleSmsDispatchConfig.maxRecipientsPerRun || 10));
+  const scheduleSmsProviderGovernor = createScheduleSmsProviderGovernor({
+    maxConcurrentProviderRequests: Math.min(2, Number(scheduleSmsDispatchConfig.maxConcurrentProviderRequests || 1)),
+    segmentsPerSecond: Number(scheduleSmsDispatchConfig.segmentsPerSecond || 0),
+  });
+  const createAutomaticScheduleSmsRunContext = () => ({
+    smsBudget: createScheduleSmsRunBudget({
+      maxRecipients: maxAutomaticSmsRecipientsPerRun,
+      maxSegments: maxAutomaticSmsRecipientsPerRun * 3,
+    }),
+    audienceReadCache: new Map(),
+  });
+  const automaticSmsRetryAt = (attemptCount, now = new Date()) => {
+    const delay = Math.min(15 * 60 * 1000, 30_000 * (2 ** Math.max(0, Number(attemptCount || 1) - 1)));
+    return new Date(now.getTime() + delay).toISOString();
+  };
   const memoryClaims = new Map();
   let scheduleBatchDispatcher = null;
   const runMemoryClaim = (id, task) => {
@@ -862,20 +881,20 @@ export const createNotificationIntentHandlers = ({
       authorization?.memberId ? read(COLLECTIONS.teamRosterMembers, authorization.memberId) : Promise.resolve(null),
       read(COLLECTIONS.churchMessagingConfigs, churchId),
     ]);
-    const stale = (reason) => ({ eligible: false, reason });
+    const stale = (reason, reasonCode = "obsolete_authorization") => ({ eligible: false, reason, reasonCode });
     if (!action || action.churchId !== churchId || action.teamId !== teamId || action.scheduleId !== scheduleId ||
         action.actionType !== "published_schedule_assignment_notification" || action.state !== "claimed" ||
         !claimToken || action.claimToken !== claimToken || Date.parse(action.claimExpiresAt || "") <= now().getTime()) {
-      return stale("The published schedule notification claim is no longer current.");
+      return stale("The published schedule notification claim is no longer current.", "stale_claim");
     }
     if (!action.publicationEventId || !action.publicationTransitionAt || action.cancelRequestedAt) {
-      return stale("This publication is no longer eligible for automatic SMS.");
+      return stale("This publication is no longer eligible for automatic SMS.", "obsolete_publication");
     }
     if (!church || church.archivedAt || church.status && church.status !== "active" ||
         !team || team.churchId !== churchId || team.archivedAt ||
         !schedule || schedule.churchId !== churchId || schedule.teamId !== teamId || schedule.archivedAt || schedule.published === false ||
         publishedScheduleAssignmentSnapshotHash(schedule, hashValue) !== action.assignmentSnapshotHash) {
-      return stale("The published schedule or assignment coverage changed before SMS dispatch.");
+      return stale("The published schedule or assignment coverage changed before SMS dispatch.", "obsolete_schedule");
     }
     if (!defaults || defaults.availabilityAutomationEnabled !== true ||
         defaults.availabilityAutomationActivatedAt !== action.availabilityAutomationActivationBoundaryAt ||
@@ -895,7 +914,7 @@ export const createNotificationIntentHandlers = ({
         Number(action.smsAuthorization?.authorizationRevision || 0) !== Number(authorization?.authorizationRevision ?? -1) ||
         action.smsAuthorization?.publicationEventId !== authorization?.publicationEventId ||
         Number(action.notificationSettingsRevision?.channel || 0) !== Number(authorization?.channelSettingsRevision ?? -1)) {
-      return stale("Automatic SMS authorization or the selected schedule notification channel changed.");
+      return stale("Automatic SMS authorization or the selected schedule notification channel changed.", "obsolete_authorization");
     }
     const preliminary = resolveSmsMemberEligibility({ member, churchId, consent: null });
     const consent = authorization?.memberId && preliminary.phoneNumber
@@ -921,16 +940,17 @@ export const createNotificationIntentHandlers = ({
         destinationFingerprintFor(preliminary.phoneNumber) !== authorization?.destinationFingerprint ||
         !uniquePhone ||
         !resolveSmsMemberEligibility({ member, churchId, consent }).eligible))) {
-      return stale("The current volunteer contact, SMS consent, or church messaging configuration is no longer eligible.");
+      return stale("The current volunteer contact, SMS consent, or church messaging configuration is no longer eligible.", "recipient_ineligible");
     }
     if (requireServerGate && (!normalizeChurchMessagingConfig(config, churchId) ||
         !isChurchMessagingReady(normalizeChurchMessagingConfig(config, churchId)))) {
-      return stale("The current church messaging configuration is not ready for automatic schedule SMS.");
+      return stale("The current church messaging configuration is not ready for automatic schedule SMS.", "configuration_unavailable");
     }
     if (requireServerGate && (!automaticSmsDeliveryEnabled || !isScheduleBulkDispatchReady())) {
       return stale(!automaticSmsDeliveryEnabled
         ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
-        : scheduleSmsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server.");
+        : scheduleSmsDispatchConfig.readinessMessage || "Background SMS dispatch is not ready on this server.",
+      "configuration_unavailable");
     }
     return { eligible: true, action, defaults, override, schedule, team, church };
   };
@@ -1568,6 +1588,11 @@ export const createNotificationIntentHandlers = ({
       };
       const next = {
         ...current, status: "sending", outcome: "", attemptId,
+        ...(automaticContext ? {
+          automaticRetryCount: Number(current.automaticRetryCount || 0) + 1,
+          automaticRetryWindowStartedAt: current.automaticRetryWindowStartedAt || sendStartedAt,
+          automaticRetryAt: null,
+        } : {}),
         ...(automaticContext ? {} : { approvedByUid: actorUid, approvedAt: sendStartedAt }),
         sendStartedAt, deliveryAuthorization, updatedAt: sendStartedAt,
       };
@@ -1790,7 +1815,12 @@ export const createNotificationIntentHandlers = ({
           },
         });
         if (!automatic.eligible || intent?.automaticAuthorization?.payloadFingerprint !== approvalVersion) {
-          throw httpError(409, automatic.reason || "The automatic schedule SMS authorization changed before dispatch.");
+          const disposition = automatic.reasonCode === "configuration_unavailable" ? "configuration_unavailable"
+            : automatic.reasonCode === "stale_claim" ? "deferred" : "review_required";
+          const error = httpError(disposition === "configuration_unavailable" ? 503 : 409,
+            automatic.reason || "The automatic schedule SMS authorization changed before dispatch.");
+          error.automaticSmsDisposition = disposition;
+          throw error;
         }
       }
       if (intent?.intentType === "replacement_request") {
@@ -1819,7 +1849,12 @@ export const createNotificationIntentHandlers = ({
           authorization: intent?.automaticAuthorization, requireServerGate: true,
         });
         if (!automatic.eligible || intent?.automaticAuthorization?.payloadFingerprint !== approvalVersion) {
-          throw httpError(409, automatic.reason || "The automatic schedule SMS authorization changed before dispatch.");
+          const disposition = automatic.reasonCode === "configuration_unavailable" ? "configuration_unavailable"
+            : automatic.reasonCode === "stale_claim" ? "deferred" : "review_required";
+          const error = httpError(disposition === "configuration_unavailable" ? 503 : 409,
+            automatic.reason || "The automatic schedule SMS authorization changed before dispatch.");
+          error.automaticSmsDisposition = disposition;
+          throw error;
         }
       }
       await assertCurrentReplacementDispatch(intent, getDoc);
@@ -1843,6 +1878,7 @@ export const createNotificationIntentHandlers = ({
     let providerCallStarted = false;
     let scopedAccess = false;
     let confirmedResult = null;
+    let automaticContext = null;
     try {
       if (!backgroundContext && !csrfValidated) await assertCsrf(req);
       const churchId = normalize(requestedChurchId);
@@ -1869,7 +1905,7 @@ export const createNotificationIntentHandlers = ({
         });
         return { batch, recipient, access };
       };
-      const automaticContext = backgroundContext?.kind === "automatic_schedule" ? backgroundContext : null;
+      automaticContext = backgroundContext?.kind === "automatic_schedule" ? backgroundContext : null;
       let backgroundApproval = backgroundContext && !automaticContext ? await readBackgroundApproval() : null;
       const access = automaticContext ? { scoped: false } : backgroundApproval?.access || await authorizeIntent(req, churchId, currentIntent);
       scopedAccess = Boolean(access.scoped);
@@ -1902,34 +1938,19 @@ export const createNotificationIntentHandlers = ({
       const responseUrlOverride = automaticContext
         ? intent.automaticAuthorization?.responseUrl || ""
         : intent.approvalSnapshot?.responseUrl || "";
-      const finalCheck = await validateIntent(intent, { responseUrlOverride });
+      const finalCheck = automaticContext ? null : await validateIntent(intent, { responseUrlOverride });
       backgroundApproval = backgroundContext && !automaticContext ? await readBackgroundApproval() : null;
       const finalAccess = automaticContext ? { scoped: false } : backgroundApproval?.access || await authorizeIntent(req, churchId, intent);
       const finalAuthorizationFingerprint = accessFingerprintFor(finalAccess);
-      finalCheck.availabilityAccessFingerprint = finalAuthorizationFingerprint;
-      const finalAutomaticFingerprint = automaticContext ? automaticScheduleSmsPayloadFingerprintFor({
-        churchId, teamId: intent.automaticAuthorization?.teamId, scheduleId: intent.sourceId,
-        memberId: intent.memberId, message: finalCheck.message, sourceFingerprint: finalCheck.sourceFingerprint,
-        destinationFingerprint: destinationFingerprintFor(finalCheck.phoneNumber),
-        assignmentSnapshotHash: intent.automaticAuthorization?.assignmentSnapshotHash,
-      }) : "";
-      const finalAutomaticAuthorization = automaticContext ? await readAutomaticScheduleSmsAuthorization({
-        churchId, teamId: intent.automaticAuthorization?.teamId, scheduleId: intent.sourceId,
-        actionId: automaticContext.actionId, claimToken: automaticContext.claimToken,
-        authorization: intent.automaticAuthorization, requireServerGate: true,
-      }) : null;
-      if (automaticContext && !finalAutomaticAuthorization?.eligible) {
-        throw httpError(409, finalAutomaticAuthorization?.reason || "The automatic schedule SMS authorization changed before dispatch.");
+      if (!automaticContext) {
+        finalCheck.availabilityAccessFingerprint = finalAuthorizationFingerprint;
+        if (!reviewStillMatches(intent, finalCheck,
+          intent.approvalSnapshot?.approvalVersion || "", finalAuthorizationFingerprint, { allowExpired: Boolean(backgroundContext) })) {
+          throw httpError(409, "The recipient, phone number, consent, source, or message changed. Review and confirm the current preview again.");
+        }
+        phoneNumber = finalCheck.phoneNumber;
+        config = finalCheck.config;
       }
-      if (automaticContext && finalAutomaticFingerprint !== intent.automaticAuthorization?.payloadFingerprint) {
-        throw httpError(409, "The automatic schedule SMS message changed before dispatch. Review the current publication again.");
-      }
-      if (!automaticContext && !reviewStillMatches(intent, finalCheck,
-        intent.approvalSnapshot?.approvalVersion || "", finalAuthorizationFingerprint, { allowExpired: Boolean(backgroundContext) })) {
-        throw httpError(409, "The recipient, phone number, consent, source, or message changed. Review and confirm the current preview again.");
-      }
-      phoneNumber = finalCheck.phoneNumber;
-      config = finalCheck.config;
       await setDoc(COLLECTIONS.smsDeliveryAttempts, attemptId, {
         phoneNumberSnapshot: phoneNumber,
         updatedAt: nowIso(),
@@ -1960,14 +1981,6 @@ export const createNotificationIntentHandlers = ({
         destinationFingerprint: destinationFingerprintFor(dispatchCheck.phoneNumber),
         assignmentSnapshotHash: intent.automaticAuthorization?.assignmentSnapshotHash,
       }) : "";
-      const dispatchAutomaticAuthorization = automaticContext ? await readAutomaticScheduleSmsAuthorization({
-        churchId, teamId: intent.automaticAuthorization?.teamId, scheduleId: intent.sourceId,
-        actionId: automaticContext.actionId, claimToken: automaticContext.claimToken,
-        authorization: intent.automaticAuthorization, requireServerGate: true,
-      }) : null;
-      if (automaticContext && !dispatchAutomaticAuthorization?.eligible) {
-        throw httpError(409, dispatchAutomaticAuthorization?.reason || "The automatic schedule SMS authorization changed before dispatch.");
-      }
       if (automaticContext && dispatchAutomaticFingerprint !== approvalVersion) {
         throw httpError(409, "The automatic schedule SMS message changed before dispatch. Review the current publication again.");
       }
@@ -2019,10 +2032,24 @@ export const createNotificationIntentHandlers = ({
       } catch (error) {
         const definitive = error?.definitiveRejection === true;
         const outcome = definitive ? "failed" : "unknown";
+        let retryableFailure = false;
+        let reviewRequired = false;
+        let retryAt = null;
+        if (automaticContext && definitive) {
+          const attemptCount = Number(intent?.automaticRetryCount || 0);
+          const retryWindowStartedAt = Date.parse(intent?.automaticRetryWindowStartedAt || "");
+          const withinRetryWindow = Number.isFinite(retryWindowStartedAt) &&
+            Date.now() - retryWindowStartedAt <= AUTOMATIC_SCHEDULE_SMS_RETRY_WINDOW_MS;
+          retryableFailure = error?.retryable === true && attemptCount < AUTOMATIC_SCHEDULE_SMS_MAX_ATTEMPTS && withinRetryWindow;
+          reviewRequired = !retryableFailure;
+          if (retryableFailure) retryAt = automaticSmsRetryAt(attemptCount);
+        }
         const reconciled = await reconcileDelivery({ churchId, intentId, attemptId, update: {
           status: definitive ? "failed" : "pending", outcome,
           failureCode: String(error?.code || "provider_outcome_uncertain").slice(0, 80),
           failureMessage: safeProviderFailureMessage(error, "SMS provider outcome could not be confirmed."),
+          ...(retryableFailure ? { retryableFailure: true, automaticRetryAt: retryAt } : {}),
+          ...(reviewRequired ? { reviewRequired: true } : {}),
         } });
         if (reconciled.intent?.status === "sent") {
           const responseAttempt = publicAttempt(reconciled.attempt || {});
@@ -2032,7 +2059,10 @@ export const createNotificationIntentHandlers = ({
           }
           return res.json({ success: true, intent: safeIntentProjection(reconciled.intent), attempt: responseAttempt });
         }
-        return res.status(definitive ? 502 : 202).json({ success: false, outcome, errorMessage: definitive ? "The SMS provider rejected this message." : "The provider outcome is uncertain. Review delivery history before retrying." });
+        return res.status(definitive ? 502 : 202).json({ success: false, outcome,
+          ...(retryableFailure ? { retryableFailure: true, retryAt } : {}),
+          ...(reviewRequired ? { reviewRequired: true } : {}),
+          errorMessage: definitive ? "The SMS provider rejected this message." : "The provider outcome is uncertain. Review delivery history before retrying." });
       }
       const providerMessageId = normalize(result?.providerMessageId);
       if (!providerMessageId) throw Object.assign(new Error("Provider accepted an SMS without returning its ID."), { code: "provider_outcome_uncertain" });
@@ -2075,6 +2105,28 @@ export const createNotificationIntentHandlers = ({
       return res.json({ success: true, intent: safeIntentProjection(reconciled.intent || { ...intent, status: "sent", attemptId, providerMessageId, sentAt: updatedAt }), attempt: responseAttempt });
     } catch (error) {
       let failureReconciliation = null;
+      let retryableFailure = false;
+      let reviewRequired = false;
+      let workDeferred = false;
+      let retryAt = null;
+      const automaticDisposition = error?.automaticSmsDisposition || "";
+      if (automaticContext && intent && !providerCallStarted && !confirmedResult) {
+        if (automaticDisposition === "deferred") {
+          workDeferred = true;
+          retryAt = new Date(Date.now() + 30_000).toISOString();
+        } else {
+          const knownTransient = automaticDisposition === "configuration_unavailable" || error?.retryable === true ||
+            ["UNAVAILABLE", "DEADLINE_EXCEEDED", "ABORTED"].includes(String(error?.code || "")) ||
+            error?.statusCode === 503;
+          const attemptCount = Number(intent.automaticRetryCount || 0);
+          const retryWindowStartedAt = Date.parse(intent.automaticRetryWindowStartedAt || "");
+          const withinRetryWindow = Number.isFinite(retryWindowStartedAt) &&
+            Date.now() - retryWindowStartedAt <= AUTOMATIC_SCHEDULE_SMS_RETRY_WINDOW_MS;
+          retryableFailure = knownTransient && attemptCount < AUTOMATIC_SCHEDULE_SMS_MAX_ATTEMPTS && withinRetryWindow;
+          reviewRequired = !retryableFailure;
+          if (retryableFailure) retryAt = automaticSmsRetryAt(attemptCount);
+        }
+      }
       if (intent && attemptId) {
         failureReconciliation = await reconcileDelivery({ churchId: intent.churchId, intentId: intent.intentId, attemptId,
           update: confirmedResult || {
@@ -2082,6 +2134,8 @@ export const createNotificationIntentHandlers = ({
             outcome: providerCallStarted ? "unknown" : "not_sent",
             failureCode: String(error?.code || "dispatch_interrupted").slice(0, 80),
             failureMessage: safeIntentSendFailureMessage(error, "Could not send this message."),
+            ...(retryableFailure ? { retryableFailure: true, automaticRetryAt: retryAt } : {}),
+            ...(reviewRequired ? { reviewRequired: true } : {}),
           },
         }).catch(() => null);
       }
@@ -2093,13 +2147,16 @@ export const createNotificationIntentHandlers = ({
         failureReconciliation.attempt?.attemptId === attemptId &&
         failureReconciliation.attempt.providerCallStarted === false &&
         failureReconciliation.attempt.outcome === "not_sent" &&
-        failureReconciliation.intent?.status === "preview" &&
+        ["preview", "retryable_failure", "review_required"].includes(failureReconciliation.intent?.status) &&
         failureReconciliation.intent?.outcome === "not_sent");
-      const deliveryIsUncertain = providerCallStarted ||
-        ["sending", "unknown"].includes(initialIntentState?.status) ||
+      const deliveryIsUncertain = providerCallStarted || ["sending", "unknown"].includes(initialIntentState?.status) ||
         Boolean(initialIntentState?.providerAcceptedAttemptId) || (intent && !durableNotStarted);
       const outcome = confirmedResult ? "confirmed" : deliveryIsUncertain ? "unknown" : "not_sent";
-      return res.status(error.statusCode || 500).json({ success: false, outcome, errorMessage: scopedErrorMessage, ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}) });
+      return res.status(error.statusCode || 500).json({ success: false, outcome,
+        ...(retryableFailure ? { retryableFailure: true, retryAt } : {}),
+        ...(reviewRequired ? { reviewRequired: true } : {}),
+        ...(workDeferred ? { workDeferred: true, retryAt } : {}),
+        errorMessage: scopedErrorMessage, ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}) });
     }
   };
 
@@ -2913,11 +2970,38 @@ export const createNotificationIntentHandlers = ({
   const scheduleInitialIntentIdFor = (churchId, scheduleId, memberId) =>
     intentIdFor(hashValue, churchId, scheduleInitialSmsIdempotencyKey(scheduleId, memberId));
 
-  const scheduleInitialDeliveryState = (intent, attempt, acceptedAttempt) => {
+  const scheduleInitialDeliveryState = (intent, attempt, acceptedAttempt, now = new Date()) => {
     if (!intent) return "first_send";
     if (intent.providerAcceptedAttemptId || intent.status === "sent" || hasConfirmedSmsEvidence(attempt) || hasConfirmedSmsEvidence(acceptedAttempt)) return "accepted";
+    if (intent.status === "review_required") return "review_required";
+    const automaticRetryCount = Number(intent.automaticRetryCount || 0);
+    const retryWindowStartedAt = Date.parse(intent.automaticRetryWindowStartedAt || intent.createdAt || attempt?.createdAt || "");
+    const retryWindowExpired = Number.isFinite(retryWindowStartedAt) &&
+      now.getTime() - retryWindowStartedAt > AUTOMATIC_SCHEDULE_SMS_RETRY_WINDOW_MS;
+    if (intent.status === "retryable_failure" || attempt?.retryableFailure === true) {
+      if (automaticRetryCount >= AUTOMATIC_SCHEDULE_SMS_MAX_ATTEMPTS || retryWindowExpired) return "review_required";
+      const retryAt = Date.parse(intent.automaticRetryAt || "");
+      return Number.isFinite(retryAt) && retryAt > now.getTime() ? "retryable_waiting" : "retryable";
+    }
     if (intent.status === "sending" || intent.status === "unknown" || intent.outcome === "unknown" ||
-        attempt?.outcome === "unknown" || acceptedAttempt?.outcome === "unknown" || attempt?.status === "pending") return "uncertain";
+        attempt?.outcome === "unknown" || acceptedAttempt?.outcome === "unknown") {
+      if (intent.status === "sending" && attempt?.providerCallStarted === false) {
+        const startedAt = Date.parse(intent.sendStartedAt || attempt.createdAt || "");
+        if (Number.isFinite(startedAt) && now.getTime() - startedAt >= NOTIFICATION_SEND_STALE_AFTER_MS) {
+          return "interrupted_before_provider";
+        }
+      }
+      return "uncertain";
+    }
+    if (attempt?.status === "pending") {
+      if (attempt.providerCallStarted === false) {
+        const startedAt = Date.parse(intent.sendStartedAt || attempt.createdAt || "");
+        if (Number.isFinite(startedAt) && now.getTime() - startedAt >= NOTIFICATION_SEND_STALE_AFTER_MS) {
+          return "interrupted_before_provider";
+        }
+      }
+      return "uncertain";
+    }
     if (intent.status === "suppressed") return "handled";
     if (intent.status === "failed" && ["failed", "not_sent"].includes(intent.outcome || attempt?.outcome)) return "failed";
     if (["preview", "ready"].includes(intent.status)) return "first_send";
@@ -3255,7 +3339,7 @@ export const createNotificationIntentHandlers = ({
           maskedPhoneNumber: row.phoneNumber ? `••• ••• ${row.phoneNumber.slice(-4)}` : "",
           ...(!access.scoped ? { phoneNumberSnapshot: row.phoneNumber || "" } : {}),
         };
-        if (!row.eligible || !["first_send", "failed"].includes(deliveryState)) {
+        if (!row.eligible || !["first_send", "interrupted_before_provider", "retryable", "retryable_waiting", "review_required", "failed"].includes(deliveryState)) {
           return batchRow;
         }
         const context = await resolveScheduleNotificationContext({ churchId, sourceType: "team_schedule", sourceId: scheduleId, memberId, intentType: "schedule_initial_notification" }, { preparePersonalAccess: true }) || {};
@@ -3267,12 +3351,17 @@ export const createNotificationIntentHandlers = ({
           }
           const adopted = await mutateIntent(churchId, intentId, (latest, latestAttempt) => {
             if (!latest || latest.churchId !== churchId || latest.sourceId !== scheduleId || latest.memberId !== memberId ||
-                !["preview", "ready", "failed"].includes(latest.status) || latest.providerAcceptedAttemptId ||
+                !["preview", "ready", "failed", "retryable_failure", "review_required"].includes(latest.status) &&
+                  !(latest.status === "sending" && latestAttempt?.providerCallStarted === false &&
+                    Date.now() - Date.parse(latest.sendStartedAt || latestAttempt.createdAt || "") >= NOTIFICATION_SEND_STALE_AFTER_MS) ||
+                latest.providerAcceptedAttemptId ||
                 hasConfirmedSmsEvidence(latestAttempt) || latestAttempt?.outcome === "unknown") return null;
             return {
               batchId,
-              status: latest.status === "failed" ? "ready" : latest.status,
+              status: ["failed", "retryable_failure", "review_required", "sending"].includes(latest.status) ? "ready" : latest.status,
               approvalSnapshot: null,
+              automaticAuthorization: null,
+              automaticRetryAt: null,
               message: preparedMessage,
               updatedAt: nowIso(),
             };
@@ -4274,17 +4363,28 @@ export const createNotificationIntentHandlers = ({
   const stopScheduleBatchDispatcher = (options) => scheduleBatchDispatcher.stop(options);
 
   const dispatchAutomatically = async ({ churchId: requestedChurchId, teamId: requestedTeamId,
-    scheduleId: requestedScheduleId, action, claimToken, mode = "execute", runId = "", now = () => new Date() } = {}) => {
+    scheduleId: requestedScheduleId, action, claimToken, mode = "execute", runId = "",
+    now = () => new Date(), smsRunContext: requestedSmsRunContext = null } = {}) => {
     const churchId = normalize(requestedChurchId || action?.churchId);
     const teamId = normalize(requestedTeamId || action?.teamId);
     const scheduleId = normalize(requestedScheduleId || action?.scheduleId);
     const smsCounts = {
-      smsRecipientCount: 0, smsEligibleCount: 0, smsQueuedCount: 0, smsAcceptedCount: 0,
-      smsDeliveredCount: 0, smsFailedCount: 0, smsUncertainCount: 0, smsExcludedCount: 0,
+      smsRecipientCount: 0, smsEligibleCount: 0, smsPreparedCount: 0, smsPendingCount: 0,
+      smsQueuedCount: 0, smsAcceptedCount: 0, smsAcceptedSegmentCount: 0,
+      smsDeliveredCount: 0, smsFailedCount: 0, smsRetryableFailureCount: 0,
+      smsUncertainCount: 0, smsUncertainSegmentCount: 0, smsExcludedCount: 0,
       smsMissingConsentCount: 0, smsOptedOutCount: 0, smsNoMobileCount: 0,
       smsSharedNumberCount: 0, smsSegmentCount: 0, smsReviewRequiredCount: 0,
       smsFailureReasons: [],
     };
+    const maxRecipients = maxAutomaticSmsRecipientsPerRun;
+    const smsRunContext = requestedSmsRunContext || {
+      smsBudget: createScheduleSmsRunBudget({ maxRecipients, maxSegments: maxRecipients * 3 }),
+      audienceReadCache: new Map(),
+    };
+    const smsBudget = smsRunContext.smsBudget || createScheduleSmsRunBudget({
+      maxRecipients, maxSegments: maxRecipients * 3,
+    });
     const db = requireFirestore();
     if (!db || !churchId || !teamId || !scheduleId || !action?.actionId || !claimToken) {
       return { blocked: true, completed: false, reason: "Durable published schedule SMS delivery is unavailable.", ...smsCounts };
@@ -4298,7 +4398,23 @@ export const createNotificationIntentHandlers = ({
       now, requireServerGate: mode === "live",
     });
     if (!initialAuthorization.eligible) {
-      return { blocked: true, completed: false, reason: initialAuthorization.reason, ...smsCounts };
+      const configurationUnavailable = initialAuthorization.reasonCode === "configuration_unavailable";
+      const obsolete = ["obsolete_publication", "obsolete_schedule", "obsolete_authorization"].includes(initialAuthorization.reasonCode);
+      const staleClaim = initialAuthorization.reasonCode === "stale_claim";
+      if (configurationUnavailable) {
+        const attemptCount = Number(action.attemptCount || 1);
+        const delay = Math.min(60 * 60 * 1000, 30_000 * (2 ** Math.max(0, attemptCount - 1)));
+        return { blocked: true, completed: false, retryableFailure: true,
+          failureClass: "configuration_unavailable",
+          retryAt: new Date(now().getTime() + delay).toISOString(),
+          reason: initialAuthorization.reason, ...smsCounts };
+      }
+      if (obsolete) return { completed: true, skipped: true,
+        lifecycle: "published_schedule_sms_obsolete", reason: initialAuthorization.reason, ...smsCounts };
+      if (staleClaim) return { blocked: true, completed: false, workDeferred: true,
+        retryAt: new Date(now().getTime() + 30_000).toISOString(),
+        reason: initialAuthorization.reason, ...smsCounts };
+      return { reviewRequired: true, completed: false, reason: initialAuthorization.reason, ...smsCounts };
     }
     const schedule = initialAuthorization.schedule;
     const occurrencesById = new Map((schedule.occurrences || []).filter((occurrence) => {
@@ -4312,7 +4428,8 @@ export const createNotificationIntentHandlers = ({
     if (assignedSlotCount > 400) return { reviewRequired: true, completed: false,
       reason: "This schedule has more than 400 upcoming assignment slots. Reduce the audience before automatic SMS can be prepared.", ...smsCounts };
     const audienceSchedule = { ...schedule, occurrences: [...occurrencesById.values()], assignments: upcomingAssignments };
-    const recipients = await prepareScheduleInitialSmsRecipients({ churchId, schedule: audienceSchedule, automatic: true, now });
+    const recipients = await prepareScheduleInitialSmsRecipients({ churchId, schedule: audienceSchedule,
+      automatic: true, now, runCache: smsRunContext.audienceReadCache });
     if (recipients.length > 200) return { reviewRequired: true, completed: false,
       reason: "This schedule has more than 200 SMS recipient identities. Reduce the audience before automatic SMS can be prepared.",
       ...smsCounts, smsRecipientCount: recipients.length };
@@ -4332,8 +4449,10 @@ export const createNotificationIntentHandlers = ({
 
     const assignmentSnapshotHash = publishedScheduleAssignmentSnapshotHash(schedule, hashValue);
     const prepared = [];
+    const segmentCountFor = (intent) => Number(intent?.automaticAuthorization?.segmentCount) ||
+      measureSmsMessage(intent?.message || "").segmentCount;
     for (const row of recipients) {
-      if (!row.memberId || !row.eligible) continue;
+      if (!row.memberId) continue;
       const intentId = scheduleInitialIntentIdFor(churchId, scheduleId, row.memberId);
       const existing = await getDoc(COLLECTIONS.notificationIntents, intentId);
       const priorAttempt = existing?.attemptId
@@ -4346,10 +4465,28 @@ export const createNotificationIntentHandlers = ({
       }
       const acceptedAttempt = existing?.providerAcceptedAttemptId
         ? await getDoc(COLLECTIONS.smsDeliveryAttempts, existing.providerAcceptedAttemptId) : null;
-      const previousState = scheduleInitialDeliveryState(existing, priorAttempt, acceptedAttempt);
-      if (previousState === "accepted") { smsCounts.smsAcceptedCount += 1; continue; }
-      if (previousState === "uncertain") { smsCounts.smsUncertainCount += 1; continue; }
+      const previousState = scheduleInitialDeliveryState(existing, priorAttempt, acceptedAttempt, now());
+      const priorSegments = segmentCountFor(existing);
+      if (previousState === "accepted") {
+        smsCounts.smsAcceptedCount += 1;
+        smsCounts.smsAcceptedSegmentCount += priorSegments;
+        if ([priorAttempt, acceptedAttempt].some((attempt) => attempt?.status === "delivered")) smsCounts.smsDeliveredCount += 1;
+        continue;
+      }
+      if (previousState === "uncertain") {
+        smsCounts.smsUncertainCount += 1;
+        smsCounts.smsUncertainSegmentCount += priorSegments;
+        continue;
+      }
+      if (previousState === "review_required") { smsCounts.smsReviewRequiredCount += 1; continue; }
+      if (!row.eligible) continue;
       if (previousState === "handled") { smsCounts.smsExcludedCount += 1; continue; }
+      if (previousState === "retryable_waiting") {
+        smsCounts.smsPreparedCount += 1;
+        smsCounts.smsPendingCount += 1;
+        smsCounts.smsSegmentCount += priorSegments;
+        continue;
+      }
 
       const context = await resolveScheduleNotificationContext({
         churchId, sourceType: "team_schedule", sourceId: scheduleId, memberId: row.memberId,
@@ -4438,8 +4575,8 @@ export const createNotificationIntentHandlers = ({
           const accepted = current.providerAcceptedAttemptId
             ? await transaction.get(db.collection(COLLECTIONS.smsDeliveryAttempts).doc(current.providerAcceptedAttemptId)) : null;
           const state = scheduleInitialDeliveryState(current,
-            currentAttempt?.exists ? currentAttempt.data() : null, accepted?.exists ? accepted.data() : null);
-          if (["accepted", "uncertain", "handled"].includes(state)) return { state };
+            currentAttempt?.exists ? currentAttempt.data() : null, accepted?.exists ? accepted.data() : null, now());
+          if (["accepted", "uncertain", "handled", "review_required", "retryable_waiting"].includes(state)) return { state };
         }
         const next = { ...draft,
           ...(current?.batchId ? { batchId: current.batchId } : {}),
@@ -4448,67 +4585,113 @@ export const createNotificationIntentHandlers = ({
         transaction.set(ref, next, { merge: false });
         return { state: "queued" };
       });
-      if (persisted.state === "stale") return { blocked: true, completed: false,
+      if (persisted.state === "stale") return { reviewRequired: true, completed: false,
         reason: "The published schedule SMS authorization changed while work was being prepared.", ...smsCounts };
       if (persisted.state === "conflict") { smsCounts.smsReviewRequiredCount += 1; continue; }
-      if (persisted.state === "accepted") { smsCounts.smsAcceptedCount += 1; continue; }
-      if (persisted.state === "uncertain") { smsCounts.smsUncertainCount += 1; continue; }
+      if (persisted.state === "accepted") {
+        smsCounts.smsAcceptedCount += 1;
+        smsCounts.smsAcceptedSegmentCount += measured.segmentCount;
+        continue;
+      }
+      if (persisted.state === "uncertain") {
+        smsCounts.smsUncertainCount += 1;
+        smsCounts.smsUncertainSegmentCount += measured.segmentCount;
+        continue;
+      }
       if (persisted.state === "handled") { smsCounts.smsExcludedCount += 1; continue; }
-      smsCounts.smsQueuedCount += 1;
+      if (persisted.state === "review_required") { smsCounts.smsReviewRequiredCount += 1; continue; }
+      if (persisted.state === "retryable_waiting") {
+        smsCounts.smsPreparedCount += 1;
+        smsCounts.smsPendingCount += 1;
+        smsCounts.smsSegmentCount += measured.segmentCount;
+        continue;
+      }
+      smsCounts.smsPreparedCount += 1;
+      smsCounts.smsPendingCount += 1;
       smsCounts.smsSegmentCount += measured.segmentCount;
       prepared.push({ intentId, memberId: row.memberId, payloadFingerprint, segmentCount: measured.segmentCount });
     }
 
-    if (mode !== "live") return { completed: false, preparedOnly: true,
+    smsCounts.smsQueuedCount = smsCounts.smsPendingCount;
+    if (mode !== "live") return { completed: false, preparedOnly: true, workDeferred: true,
       lifecycle: "published_schedule_sms_prepared", ...smsCounts };
     if (!automaticSmsDeliveryEnabled || !isScheduleBulkDispatchReady()) return {
-      blocked: true, completed: false,
+      blocked: true, completed: false, retryableFailure: true,
+      retryAt: new Date(now().getTime() + Math.min(60 * 60 * 1000,
+        30_000 * (2 ** Math.max(0, Number(action.attemptCount || 1) - 1)))).toISOString(),
       reason: !automaticSmsDeliveryEnabled ? "The SCHEDULING_AUTOMATION_SMS_ENABLED server gate is off."
         : scheduleSmsDispatchConfig.readinessMessage || SCHEDULE_SMS_NOT_READY_ERROR,
       ...smsCounts,
     };
-    const perRun = Math.min(10, Number(scheduleSmsDispatchConfig.maxRecipientsPerRun || 10));
-    const candidates = prepared.slice(0, perRun);
-    let nextProviderStartAt = 0;
+    const candidates = [];
+    let deferredCount = 0;
+    for (const candidate of prepared) {
+      if (candidates.length < maxRecipients && smsBudget.reserve(candidate.segmentCount)) candidates.push(candidate);
+      else deferredCount += 1;
+    }
     const sendResults = await mapWithConcurrency(candidates,
       Math.min(2, Number(scheduleSmsDispatchConfig.maxConcurrentProviderRequests || 1)), async (candidate) => {
-        const rate = Number(scheduleSmsDispatchConfig.segmentsPerSecond || 0);
-        if (rate > 0) {
-          const currentMs = Date.now();
-          const startAt = Math.max(currentMs, nextProviderStartAt);
-          nextProviderStartAt = startAt + (candidate.segmentCount / rate) * 1000;
-          if (startAt > currentMs) await new Promise((resolve) => setTimeout(resolve, startAt - currentMs));
-        }
         const captured = { statusCode: 200, body: null,
           json(body) { this.body = body; return body; },
           status(value) { this.statusCode = value; return this; } };
-        await sendIntentOperation({ churchId, intentId: candidate.intentId, confirmed: true,
-          approvalVersion: candidate.payloadFingerprint, backgroundContext: {
-            kind: "automatic_schedule", actionId: action.actionId,
-            publicationEventId: action.publicationEventId, payloadFingerprint: candidate.payloadFingerprint,
-            claimToken, purpose: "schedule_initial_notification",
-          }, res: captured });
-        return captured;
+        await scheduleSmsProviderGovernor.run({ segmentCount: candidate.segmentCount, operation: async () => {
+          await sendIntentOperation({ churchId, intentId: candidate.intentId, confirmed: true,
+            approvalVersion: candidate.payloadFingerprint, backgroundContext: {
+              kind: "automatic_schedule", actionId: action.actionId,
+              publicationEventId: action.publicationEventId, payloadFingerprint: candidate.payloadFingerprint,
+              claimToken, purpose: "schedule_initial_notification",
+            }, res: captured });
+        } });
+        return { candidate, result: captured };
       });
-    for (const result of sendResults) {
+    let retryAt = null;
+    let retryableFailure = false;
+    for (const { candidate, result } of sendResults) {
+      const subtractPending = () => {
+        smsCounts.smsPendingCount = Math.max(0, smsCounts.smsPendingCount - 1);
+        smsCounts.smsSegmentCount = Math.max(0, smsCounts.smsSegmentCount - candidate.segmentCount);
+      };
       if (result.body?.success === true) {
         smsCounts.smsAcceptedCount += 1;
+        smsCounts.smsAcceptedSegmentCount += candidate.segmentCount;
         if (result.body.attempt?.status === "delivered") smsCounts.smsDeliveredCount += 1;
+        subtractPending();
       }
-      else if (result.body?.outcome === "unknown" || result.statusCode === 202) smsCounts.smsUncertainCount += 1;
-      else {
+      else if (result.body?.outcome === "unknown" || result.statusCode === 202) {
+        smsCounts.smsUncertainCount += 1;
+        smsCounts.smsUncertainSegmentCount += candidate.segmentCount;
+        subtractPending();
+      } else if (result.body?.retryableFailure === true) {
         smsCounts.smsFailedCount += 1;
+        smsCounts.smsRetryableFailureCount += 1;
+        retryableFailure = true;
+        const candidateRetryAt = Date.parse(result.body.retryAt || "");
+        if (Number.isFinite(candidateRetryAt) && (!retryAt || candidateRetryAt < Date.parse(retryAt))) {
+          retryAt = new Date(candidateRetryAt).toISOString();
+        }
+      } else {
+        smsCounts.smsFailedCount += 1;
+        smsCounts.smsReviewRequiredCount += 1;
+        subtractPending();
         const reason = normalize(result.body?.errorMessage).slice(0, 240);
         if (reason) smsCounts.smsFailureReasons.push(reason);
       }
     }
     smsCounts.smsFailureReasons = [...new Set(smsCounts.smsFailureReasons)];
-    if (prepared.length > candidates.length) smsCounts.smsQueuedCount += prepared.length - candidates.length;
-    const incomplete = prepared.length > candidates.length || smsCounts.smsFailedCount > 0 ||
-      smsCounts.smsUncertainCount > 0 || smsCounts.smsReviewRequiredCount > 0;
-    return { completed: !incomplete,
-      retryAt: incomplete ? new Date(now().getTime() + 30_000).toISOString() : null,
-      lifecycle: incomplete ? "published_schedule_sms_pending" : "published_schedule_sms_complete",
+    if (deferredCount > 0) {
+      const budgetRetryAt = new Date(now().getTime() + 30_000).toISOString();
+      if (!retryAt || Date.parse(budgetRetryAt) < Date.parse(retryAt)) retryAt = budgetRetryAt;
+    }
+    smsCounts.smsQueuedCount = smsCounts.smsPendingCount;
+    const hasPending = smsCounts.smsPendingCount > 0;
+    const hasTerminalReview = smsCounts.smsReviewRequiredCount > 0 || smsCounts.smsUncertainCount > 0;
+    const completed = !hasPending && !hasTerminalReview;
+    const reviewRequired = !hasPending && hasTerminalReview;
+    return { completed, reviewRequired, retryableFailure,
+      workDeferred: deferredCount > 0,
+      ...(retryAt ? { retryAt } : {}),
+      lifecycle: completed ? "published_schedule_sms_complete"
+        : reviewRequired ? "published_schedule_sms_review_required" : "published_schedule_sms_pending",
       ...smsCounts };
   };
 
@@ -4532,6 +4715,8 @@ export const createNotificationIntentHandlers = ({
     stopScheduleBatchDispatcher,
     saveEventIntents,
     dispatchAutomatically,
+    createAutomaticScheduleSmsRunContext,
+    scheduleSmsProviderGovernor,
     automaticSendsDisabled: automaticSendsDisabled === true,
   };
 };

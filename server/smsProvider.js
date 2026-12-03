@@ -147,6 +147,10 @@ export const createTwilioSmsProvider = ({
         error.definitiveRejection = Number.isInteger(error.status) &&
           error.status >= 400 && error.status < 500 && error.status !== 408 &&
           Number.isInteger(error.code) && error.code >= 20000 && error.code < 30000;
+        // Twilio's explicit REST 429 rejection confirms the message was not
+        // accepted and is safe to retry after pacing. Other failures may have
+        // an uncertain provider outcome.
+        error.retryable = error.definitiveRejection && error.status === 429;
         throw error;
       }
       if (!message?.sid) {

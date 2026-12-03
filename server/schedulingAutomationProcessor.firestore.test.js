@@ -9,6 +9,7 @@ import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { createSchedulingAutomationProcessor } from "./schedulingAutomationProcessor.js";
 import { planSchedulingCycle, resolveEffectiveSchedulingSettings, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { combinePublishedScheduleNotificationResults } from "./schedulingPublishedScheduleNotification.js";
 
 const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 const COLLECTIONS = {
@@ -120,6 +121,81 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
       ["availability_follow_up", "leader_summary"].includes(action.actionType));
     assert.equal(waitingActions.length, 2);
     assert.ok(waitingActions.every((action) => action.state === "pending" && action.enabled === false));
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("Firestore processor preserves partial Both-channel progress and the terminal channel review state", { skip: !enabled }, async () => {
+  const fixture = await createFixture(randomUUID());
+  let currentTime = fixedNow();
+  let smsIsPending = true;
+  const action = {
+    actionId: `published-both-${fixture.namespace}`, churchId: fixture.churchId, teamId: fixture.teamId,
+    periodId: "2027-02", cycleId: "", actionType: "published_schedule_assignment_notification",
+    dueAt: "2026-12-01T15:00:00.000Z", nextAttemptAt: null, enabled: true, state: "pending",
+    attemptCount: 0, notificationChannels: { email: true, sms: true },
+  };
+  const reviewAction = { ...action, actionId: `${action.actionId}-review` };
+  const actionRef = fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
+  await actionRef.set(action);
+  const reviewActionRef = fixture.db.collection(COLLECTIONS.teamSchedulingActions).doc(reviewAction.actionId);
+  await reviewActionRef.set(reviewAction);
+  const processor = createSchedulingAutomationProcessor({
+    firestore: fixture.db, collections: COLLECTIONS,
+    createAvailabilityRequest: async () => ({ formId: "unused" }),
+    deliverPublishedScheduleNotification: async ({ action: currentAction, now }) => {
+      const needsEmailReview = currentAction.actionId === reviewAction.actionId;
+      return combinePublishedScheduleNotificationResults({
+      emailSelected: true,
+      smsSelected: true,
+      email: { completed: !needsEmailReview, reviewRequired: needsEmailReview, acceptedCount: 4,
+        lifecycle: needsEmailReview ? "published_schedule_email_review_required" : "published_schedule_email_complete" },
+      sms: smsIsPending
+        ? { completed: false, retryAt: new Date(now().getTime() + 30_000).toISOString(),
+          smsPendingCount: 1, smsAcceptedCount: 2, smsAcceptedSegmentCount: 2,
+          lifecycle: "published_schedule_sms_pending" }
+        : { completed: true, smsPendingCount: 0, smsAcceptedCount: 4, smsAcceptedSegmentCount: 4,
+          lifecycle: "published_schedule_sms_complete" },
+      });
+    },
+    now: () => new Date(currentTime), processorStateNamespace: fixture.namespace,
+    logger: { info() {}, error() {} },
+  });
+  try {
+    await processor.run({ mode: "live", churchId: fixture.churchId, teamId: fixture.teamId,
+      periodId: "2027-02", limit: 10 });
+    let saved = (await actionRef.get()).data();
+    assert.equal(saved.state, "retryable_failure");
+    assert.equal(saved.result.lifecycle, "published_schedule_notifications_pending");
+    assert.equal(saved.result.emailCompleted, true);
+    assert.equal(saved.result.emailLifecycle, "published_schedule_email_complete");
+    assert.equal(saved.result.emailAcceptedCount, 4);
+    assert.equal(saved.result.smsCompleted, false);
+    assert.equal(saved.result.smsPendingCount, 1);
+    assert.equal(saved.result.smsAcceptedCount, 2);
+    assert.deepEqual(saved.result.reviewRequiredChannels, []);
+    const reviewPending = (await reviewActionRef.get()).data();
+    assert.equal(reviewPending.state, "retryable_failure");
+    assert.equal(reviewPending.result.emailReviewRequired, true);
+    assert.deepEqual(reviewPending.result.reviewRequiredChannels, ["email"]);
+    assert.equal(reviewPending.result.smsCompleted, false);
+
+    currentTime = new Date(Date.parse(saved.nextAttemptAt) + 1000);
+    smsIsPending = false;
+    await processor.run({ mode: "live", churchId: fixture.churchId, teamId: fixture.teamId,
+      periodId: "2027-02", limit: 10 });
+    saved = (await actionRef.get()).data();
+    assert.equal(saved.state, "completed");
+    assert.equal(saved.result.emailAcceptedCount, 4, "accepted email evidence survives the later SMS completion");
+    assert.equal(saved.result.smsCompleted, true);
+    assert.equal(saved.result.smsPendingCount, 0);
+    assert.equal(saved.result.smsAcceptedCount, 4);
+    const reviewFinal = (await reviewActionRef.get()).data();
+    assert.equal(reviewFinal.state, "review_required");
+    assert.equal(reviewFinal.result.emailReviewRequired, true);
+    assert.deepEqual(reviewFinal.result.reviewRequiredChannels, ["email"]);
+    assert.equal(reviewFinal.result.smsCompleted, true);
   } finally {
     await fixture.cleanup();
   }

@@ -1061,11 +1061,16 @@ export type PublishedScheduleNotificationStatus = {
     reason?: string;
     smsRecipientCount?: number;
     smsEligibleCount?: number;
+    smsPreparedCount?: number;
+    smsPendingCount?: number;
     smsQueuedCount?: number;
     smsAcceptedCount?: number;
+    smsAcceptedSegmentCount?: number;
     smsDeliveredCount?: number;
     smsFailedCount?: number;
+    smsRetryableFailureCount?: number;
     smsUncertainCount?: number;
+    smsUncertainSegmentCount?: number;
     smsExcludedCount?: number;
     smsMissingConsentCount?: number;
     smsOptedOutCount?: number;

@@ -12,6 +12,7 @@ import {
 import { recoverExpiredSchedulingEmailLease } from "./schedulingEmailIntentLifecycle.js";
 import { addChurchCalendarDays, resolveUpcomingServiceReminderAuthorization,
   upcomingServiceReminderDeliveryDeadlineAt, upcomingServiceReminderDueAt } from "./schedulingUpcomingServiceReminderPolicy.js";
+import { createScheduleSmsRunBudget } from "./scheduleSmsDispatchBudget.js";
 
 export const SCHEDULING_PROCESSOR_LIMITS = Object.freeze({
   churches: 100,
@@ -82,6 +83,10 @@ export const createSchedulingAutomationProcessor = ({
   deliverPublishedScheduleNotification = async () => ({ blocked: true, reason: "Published schedule notification delivery is unavailable." }),
   deliverAssignmentConfirmationFollowUp = async () => ({ blocked: true, reason: "Assignment confirmation follow-up delivery is unavailable." }),
   deliverUpcomingServiceReminder = async () => ({ blocked: true, reason: "Upcoming service reminder delivery is unavailable." }),
+  createSmsRunContext = () => ({
+    smsBudget: createScheduleSmsRunBudget({ maxRecipients: 10, maxSegments: 30 }),
+    audienceReadCache: new Map(),
+  }),
   previewAvailabilityEmails = async () => ({ eligible: false, reason: "Email delivery preview is unavailable." }),
   prepareScheduleDraft = async ({ dryRun } = {}) => {
     if (dryRun) return { eligible: false, reason: "Automatic draft preparation preview is unavailable." };
@@ -1561,7 +1566,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
     return { summary, actions };
   };
 
-  const processDueActions = async ({ candidates, runId, mode, maxActions, signal, startedAt, stopAt = Number.POSITIVE_INFINITY }) => {
+  const processDueActions = async ({ candidates, runId, mode, maxActions, signal, startedAt,
+    smsRunContext = null, stopAt = Number.POSITIVE_INFINITY }) => {
     const counts = { claimed: 0, completed: 0, skipped: 0, retryableFailures: 0, reviewRequired: 0, staleClaims: 0, expiredClaimsRecovered: 0, waitingForDelivery: 0 };
     if (mode === "dry-run") return counts;
     for (const candidate of candidates) {
@@ -1702,6 +1708,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
               mode,
               runId,
               now,
+              smsRunContext,
             });
             if (heartbeatLost) {
               counts.staleClaims += 1;
@@ -1718,6 +1725,21 @@ const hasPreparationAuthorization = (action, activationAt) =>
               result: { lifecycle: delivery?.lifecycle || (preparedOnly ? "published_schedule_notifications_prepared" :
                 delivery?.reviewRequired ? "published_schedule_notification_review_required" :
                   complete ? "published_schedule_notifications_complete" : "published_schedule_notifications_pending"),
+                emailSelected: delivery?.emailSelected === true,
+                smsSelected: delivery?.smsSelected === true,
+                emailCompleted: delivery?.emailCompleted === true,
+                smsCompleted: delivery?.smsCompleted === true,
+                emailLifecycle: String(delivery?.emailLifecycle || "published_schedule_email_unavailable").slice(0, 100),
+                smsLifecycle: String(delivery?.smsLifecycle || "published_schedule_sms_unavailable").slice(0, 100),
+                emailReviewRequired: delivery?.emailReviewRequired === true,
+                smsReviewRequired: delivery?.smsReviewRequired === true,
+                reviewRequiredChannels: Array.isArray(delivery?.reviewRequiredChannels)
+                  ? delivery.reviewRequiredChannels.filter((channel) => ["email", "sms"].includes(channel)).slice(0, 2) : [],
+                emailAcceptedCount: Number(delivery?.emailAcceptedCount ?? delivery?.acceptedCount ?? 0),
+                emailPendingCount: Number(delivery?.emailPendingCount ?? delivery?.pendingCount ?? 0),
+                emailFailedCount: Number(delivery?.emailFailedCount ?? delivery?.failedCount ?? 0),
+                emailUncertainCount: Number(delivery?.emailUncertainCount ?? delivery?.uncertainCount ?? 0),
+                emailSuppressedCount: Number(delivery?.emailSuppressedCount ?? delivery?.suppressedCount ?? 0),
                 recipientCount: Number(delivery?.recipientCount || 0),
                 emailEligibleCount: Number(delivery?.emailEligibleCount || 0),
                 acceptedCount: Number(delivery?.acceptedCount || 0),
@@ -1731,11 +1753,16 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 intentCount: Number(delivery?.intentCount || 0),
                 smsRecipientCount: Number(delivery?.smsRecipientCount || 0),
                 smsEligibleCount: Number(delivery?.smsEligibleCount || 0),
+                smsPreparedCount: Number(delivery?.smsPreparedCount || 0),
+                smsPendingCount: Number(delivery?.smsPendingCount ?? delivery?.smsQueuedCount ?? 0),
                 smsQueuedCount: Number(delivery?.smsQueuedCount || 0),
                 smsAcceptedCount: Number(delivery?.smsAcceptedCount || 0),
+                smsAcceptedSegmentCount: Number(delivery?.smsAcceptedSegmentCount || 0),
                 smsDeliveredCount: Number(delivery?.smsDeliveredCount || 0),
                 smsFailedCount: Number(delivery?.smsFailedCount || 0),
+                smsRetryableFailureCount: Number(delivery?.smsRetryableFailureCount || 0),
                 smsUncertainCount: Number(delivery?.smsUncertainCount || 0),
+                smsUncertainSegmentCount: Number(delivery?.smsUncertainSegmentCount || 0),
                 smsExcludedCount: Number(delivery?.smsExcludedCount || 0),
                 smsMissingConsentCount: Number(delivery?.smsMissingConsentCount || 0),
                 smsOptedOutCount: Number(delivery?.smsOptedOutCount || 0),
@@ -1747,7 +1774,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
                   ? delivery.smsFailureReasons.slice(0, 5).map((reason) => String(reason || "").slice(0, 240)) : [],
                 ...(delivery?.reason ? { reason: delivery.reason } : {}) },
               retryAt: delivery?.retryAt || (pending ? now().toISOString() : null),
-              releaseAttempt: pending,
+              releaseAttempt: delivery?.workDeferred === true,
             });
             if (!finalized) counts.staleClaims += 1;
             else if (delivery?.reviewRequired) counts.reviewRequired += 1;
@@ -2164,6 +2191,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
     const startedAt = now().getTime();
     const startIso = now().toISOString();
     const safeLimit = Number(limit ?? limits.actionsPerRun);
+    const smsRunContext = mode === "live" ? createSmsRunContext() : null;
     let selectedCycle = null;
     const selectedCycleLookupId = requestedCycleId || (churchId && teamId && periodId
       ? cycleId(churchId, teamId, periodId) : "");
@@ -2200,7 +2228,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
       // created due actions with any time and action capacity still available.
       const earlyCandidates = await discoverDueActions({ scope, limit: safeLimit, selectedCycle });
       const earlyCounts = await processDueActions({ candidates: earlyCandidates, runId, mode,
-        maxActions: safeLimit, signal, startedAt, stopAt: startedAt + Math.floor(limits.budgetMs * 0.4) });
+        maxActions: safeLimit, signal, startedAt, smsRunContext,
+        stopAt: startedAt + Math.floor(limits.budgetMs * 0.4) });
       executionCounts = addCounts(executionCounts, earlyCounts);
       discovery = await discoverAndEnsure({ dryRun: false, churchId, teamId, periodId,
         requestedCycleId, deadlineAt: startedAt + Math.floor(limits.budgetMs * 0.82), signal, mode });
@@ -2214,7 +2243,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
       const remainingActions = Math.max(0, safeLimit - executionCounts.claimed);
       if (remainingActions > 0) {
         const lateCounts = await processDueActions({ candidates: newlyDue, runId, mode,
-          maxActions: remainingActions, signal, startedAt, stopAt: startedAt + limits.budgetMs });
+          maxActions: remainingActions, signal, startedAt, smsRunContext, stopAt: startedAt + limits.budgetMs });
         executionCounts = addCounts(executionCounts, lateCounts);
       }
       // Form creation can durably add the separate email action while due
@@ -2226,7 +2255,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
         dueCandidates = [...new Map([...dueCandidates, ...postCreationDue].map((action) => [action.actionId, action])).values()];
         const postCreationCounts = await processDueActions({ candidates: postCreationDue, runId, mode,
           maxActions: Math.max(0, safeLimit - executionCounts.claimed), signal,
-          startedAt, stopAt: startedAt + limits.budgetMs });
+          startedAt, smsRunContext, stopAt: startedAt + limits.budgetMs });
         executionCounts = addCounts(executionCounts, postCreationCounts);
       }
     }

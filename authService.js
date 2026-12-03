@@ -7433,6 +7433,15 @@ export const startScheduleResponseDigestRecovery = () => {
 
 let scheduleAssignmentResponseDigestForHandlers = scheduleAssignmentResponseDigest;
 
+const isUniqueSmsMemberPhone = async ({ churchId, memberId, phoneNumber, transaction } = {}) => {
+  const db = requireFirestore();
+  const secret = process.env.AUTH_VOLUNTEER_PORTAL_SECRET;
+  if (!db || !secret || !churchId || !memberId || !phoneNumber) return false;
+  return createVolunteerContactIndex({
+    db, memberCollection: COLLECTIONS.teamRosterMembers, secret,
+  }).hasUniqueOwner({ churchId, memberId }, "sms", normalizeUsPhoneNumber(phoneNumber), transaction);
+};
+
 export const setScheduleAssignmentResponseDigestForServerTests = (handler = null) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error(
@@ -7518,6 +7527,7 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
       COLLECTIONS.smsConsents,
       smsConsentIdForChurchPhone(churchId, String(phoneNumber || "").trim()),
     ),
+  isUniqueSmsMemberPhone,
   smsProviderFactory: getSmsProviderForConfig,
   sendEmail,
   servicePlanFromEmail: resendServicePlanFromEmail,
@@ -7553,6 +7563,7 @@ export const runSchedulingAutomationProcessor = (options = {}) => {
     deliverAvailabilityEmails: teamsAuthHandlers.deliverAutomatedAvailabilityEmails,
     deliverDraftReadyNotification: teamsAuthHandlers.deliverAutomatedDraftReadyNotification,
     deliverPublishedScheduleNotification: teamsAuthHandlers.deliverAutomatedPublishedScheduleNotification,
+    createSmsRunContext: notificationIntentHandlers.createAutomaticScheduleSmsRunContext,
     deliverAssignmentConfirmationFollowUp: teamsAuthHandlers.deliverAutomatedAssignmentConfirmationFollowUp,
     previewAvailabilityEmails: teamsAuthHandlers.previewAutomatedAvailabilityEmails,
     automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
@@ -7625,14 +7636,7 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
     teamsAuthHandlers.resolveScheduleNotificationContext(...args),
   prepareScheduleInitialSmsRecipients: (...args) =>
     teamsAuthHandlers.prepareScheduleInitialSmsRecipients(...args),
-  isUniqueSmsMemberPhone: async ({ churchId, memberId, phoneNumber, transaction } = {}) => {
-    const db = requireFirestore();
-    const secret = process.env.AUTH_VOLUNTEER_PORTAL_SECRET;
-    if (!db || !secret || !churchId || !memberId || !phoneNumber) return false;
-    return createVolunteerContactIndex({
-      db, memberCollection: COLLECTIONS.teamRosterMembers, secret,
-    }).hasUniqueOwner({ churchId, memberId }, "sms", normalizeUsPhoneNumber(phoneNumber), transaction);
-  },
+  isUniqueSmsMemberPhone,
   isNotificationEnabled,
   normalizeNotificationPreferences,
   validateReplacementCandidate: (...args) =>

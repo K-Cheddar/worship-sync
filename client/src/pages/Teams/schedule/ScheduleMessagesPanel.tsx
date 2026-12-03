@@ -316,21 +316,24 @@ const publishedScheduleStatusText = (status: PublishedScheduleNotificationStatus
   if (status.channels?.sms) {
     const smsAccepted = Number(result.smsAcceptedCount || 0);
     const smsDelivered = Number(result.smsDeliveredCount || 0);
-    const smsQueued = Number(result.smsQueuedCount || 0);
+    const smsPending = Number(result.smsPendingCount ?? result.smsQueuedCount ?? 0);
+    const smsPendingSegments = Number(result.smsSegmentCount || 0);
+    const smsAcceptedSegments = Number(result.smsAcceptedSegmentCount || 0);
     const smsRecipientCount = Number(result.smsRecipientCount || result.smsEligibleCount || 0);
     const smsEligible = Number(result.smsEligibleCount || 0);
     const smsFailed = Number(result.smsFailedCount || 0);
+    const smsRetryableFailures = Number(result.smsRetryableFailureCount || 0);
     const smsUncertain = Number(result.smsUncertainCount || 0);
     const smsReview = Number(result.smsReviewRequiredCount || 0);
     const smsExcluded = Number(result.smsExcludedCount || 0);
     const smsFailureReasons = (result.smsFailureReasons || []).filter(Boolean).slice(0, 3);
-    const smsDetails = "SMS: " + smsEligible + " eligible of " + smsRecipientCount + " recipients; " + smsAccepted + " accepted by provider; provider reports " + smsDelivered + " delivered; " + smsQueued + " queued; " +
-      smsFailed + " failed; " + smsUncertain + " uncertain; " + smsReview + " require review; " + smsExcluded + " excluded; " +
+    const smsDetails = "SMS: " + smsEligible + " eligible of " + smsRecipientCount + " recipients; " + smsPending + " pending (" + smsPendingSegments + " estimated segments); " +
+      smsAccepted + " accepted by provider (" + smsAcceptedSegments + " estimated segments); provider reports " + smsDelivered + " delivered; " +
+      smsFailed + " failed (" + smsRetryableFailures + " retryable); " + smsUncertain + " uncertain (" + Number(result.smsUncertainSegmentCount || 0) + " segments); " + smsReview + " require review; " + smsExcluded + " excluded; " +
       Number(result.smsMissingConsentCount || 0) + " missing consent; " +
       Number(result.smsOptedOutCount || 0) + " opted out; " +
       Number(result.smsNoMobileCount || 0) + " without a mobile; " +
-      Number(result.smsSharedNumberCount || 0) + " shared numbers excluded; " +
-      Number(result.smsSegmentCount || 0) + " estimated segments." +
+      Number(result.smsSharedNumberCount || 0) + " shared numbers excluded;" +
       (smsFailureReasons.length ? " Reasons: " + smsFailureReasons.join("; ") + "." : "");
     const readiness = !status.smsMessagingReady ? " " + (status.smsMessagingReadinessMessage || "Church SMS messaging is not ready.") :
       !status.smsServerGateEnabled ? " The automatic SMS server gate is off." : "";

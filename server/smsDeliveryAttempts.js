@@ -121,6 +121,9 @@ export const createSmsDeliveryReconciler = ({
       status: "failed", outcome: "not_sent",
       failureCode: "dispatch_interrupted_before_provider",
       failureMessage: "The message was not sent because sending stopped before contacting the provider.",
+      ...(update.retryableFailure === true ? { retryableFailure: true } : {}),
+      ...(update.reviewRequired === true ? { reviewRequired: true } : {}),
+      ...(update.automaticRetryAt ? { automaticRetryAt: update.automaticRetryAt } : {}),
     } : notSentWithoutDurableStartEvidence ? {
       status: "pending", outcome: "unknown",
       failureCode: "provider_start_unconfirmed",
@@ -161,7 +164,11 @@ export const createSmsDeliveryReconciler = ({
         ...(nextAttempt?.providerMessageId ? { providerMessageId: nextAttempt.providerMessageId } : {}),
         sentAt: intent.sentAt || nextAttempt?.acceptedAt || now,
       } : ["failed", "not_sent"].includes(outcome) ? {
-        status: neverStarted ? "preview" : "failed", outcome,
+        status: effectiveUpdate.reviewRequired === true ? "review_required"
+          : effectiveUpdate.retryableFailure === true ? "retryable_failure"
+            : neverStarted ? "preview" : "failed",
+        outcome,
+        ...(effectiveUpdate.retryableFailure === true ? { automaticRetryAt: effectiveUpdate.automaticRetryAt || null } : {}),
         ...(!neverStarted ? { approvalSnapshot: null } : {}),
       } : { status: "unknown", outcome: "unknown" };
       if (intent.intentType === "replacement_request") {

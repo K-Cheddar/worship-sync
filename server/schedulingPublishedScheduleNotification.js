@@ -53,6 +53,82 @@ const validEmail = (value) => {
   return email && email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : "";
 };
 
+export const combinePublishedScheduleNotificationResults = ({
+  emailSelected,
+  smsSelected,
+  email = { completed: true, skipped: true },
+  sms = { completed: true, skipped: true },
+} = {}) => {
+  const selectedResults = [
+    ...(emailSelected ? [{ channel: "email", result: email }] : []),
+    ...(smsSelected ? [{ channel: "sms", result: sms }] : []),
+  ];
+  const isTerminal = (result) => result?.completed === true || result?.skipped === true || result?.reviewRequired === true;
+  const pendingChannels = selectedResults.filter(({ result }) => !isTerminal(result));
+  const reviewRequiredChannels = selectedResults
+    .filter(({ result }) => result?.reviewRequired === true)
+    .map(({ channel }) => channel);
+  const retryTimes = selectedResults.map(({ result }) => result?.retryAt).filter(Boolean)
+    .map((value) => Date.parse(value)).filter(Number.isFinite);
+  const retryAt = retryTimes.length ? new Date(Math.min(...retryTimes)).toISOString() : null;
+  const smsFailureReasons = [...new Set((Array.isArray(sms?.smsFailureReasons) ? sms.smsFailureReasons : [])
+    .map((value) => String(value || "").slice(0, 240)).filter(Boolean))].slice(0, 5);
+  const reasons = [email?.reason, sms?.reason, ...smsFailureReasons].filter(Boolean);
+  const blocked = selectedResults.some(({ result }) => result?.blocked === true);
+  const reviewRequired = pendingChannels.length === 0 && reviewRequiredChannels.length > 0;
+  const preparedOnly = selectedResults.some(({ result }) => result?.preparedOnly === true);
+  const skipped = selectedResults.length === 0 || selectedResults.every(({ result }) => result?.skipped === true);
+  const completed = pendingChannels.length === 0 && reviewRequiredChannels.length === 0;
+  return {
+    ...email,
+    skipped,
+    completed,
+    ...(retryAt ? { retryAt } : {}),
+    ...(blocked ? { blocked: true } : {}),
+    reviewRequired,
+    reviewRequiredChannels,
+    emailSelected: Boolean(emailSelected),
+    smsSelected: Boolean(smsSelected),
+    emailCompleted: Boolean(emailSelected && (email?.completed === true || email?.skipped === true)),
+    smsCompleted: Boolean(smsSelected && (sms?.completed === true || sms?.skipped === true)),
+    emailLifecycle: String(email?.lifecycle || (emailSelected ? "published_schedule_email_pending" : "published_schedule_email_not_selected")).slice(0, 100),
+    smsLifecycle: String(sms?.lifecycle || (smsSelected ? "published_schedule_sms_pending" : "published_schedule_sms_not_selected")).slice(0, 100),
+    ...(emailSelected && email?.reviewRequired ? { emailReviewRequired: true } : {}),
+    ...(smsSelected && sms?.reviewRequired ? { smsReviewRequired: true } : {}),
+    ...(preparedOnly ? { preparedOnly: true } : {}),
+    ...(sms?.workDeferred === true ? { workDeferred: true } : {}),
+    ...(sms?.retryableFailure === true ? { retryableFailure: true } : {}),
+    ...(reasons.length ? { reason: reasons.join(" ") } : {}),
+    lifecycle: completed ? "published_schedule_notifications_complete"
+      : retryAt ? "published_schedule_notifications_pending"
+        : preparedOnly ? "published_schedule_notifications_prepared"
+          : reviewRequired ? "published_schedule_notification_review_required"
+            : "published_schedule_notifications_pending",
+    emailResult: email,
+    smsResult: sms,
+    smsRecipientCount: Number(sms?.smsRecipientCount || 0),
+    smsEligibleCount: Number(sms?.smsEligibleCount || 0),
+    smsPreparedCount: Number(sms?.smsPreparedCount || 0),
+    smsPendingCount: Number(sms?.smsPendingCount ?? sms?.smsQueuedCount ?? 0),
+    smsQueuedCount: Number(sms?.smsQueuedCount || 0),
+    smsAcceptedCount: Number(sms?.smsAcceptedCount || 0),
+    smsAcceptedSegmentCount: Number(sms?.smsAcceptedSegmentCount || 0),
+    smsDeliveredCount: Number(sms?.smsDeliveredCount || 0),
+    smsFailedCount: Number(sms?.smsFailedCount || 0),
+    smsRetryableFailureCount: Number(sms?.smsRetryableFailureCount || 0),
+    smsUncertainCount: Number(sms?.smsUncertainCount || 0),
+    smsUncertainSegmentCount: Number(sms?.smsUncertainSegmentCount || 0),
+    smsExcludedCount: Number(sms?.smsExcludedCount || 0),
+    smsMissingConsentCount: Number(sms?.smsMissingConsentCount || 0),
+    smsOptedOutCount: Number(sms?.smsOptedOutCount || 0),
+    smsNoMobileCount: Number(sms?.smsNoMobileCount || 0),
+    smsSharedNumberCount: Number(sms?.smsSharedNumberCount || 0),
+    smsSegmentCount: Number(sms?.smsSegmentCount || 0),
+    smsReviewRequiredCount: Number(sms?.smsReviewRequiredCount || 0),
+    smsFailureReasons,
+  };
+};
+
 export const createSchedulingPublishedScheduleNotificationOperation = ({
   COLLECTIONS,
   requireFirestore,
@@ -733,7 +809,8 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
   };
 
   const deliver = async (options = {}) => {
-    const { action, churchId, teamId, claimToken, mode, runId, now = () => new Date() } = options;
+    const { action, churchId, teamId, claimToken, mode, runId, now = () => new Date(),
+      smsRunContext = null } = options;
     const emailSelected = action?.notificationChannels?.email !== false;
     const smsSelected = action?.notificationChannels?.sms === true;
     let email = { completed: true, skipped: true, lifecycle: "published_schedule_email_not_selected" };
@@ -750,54 +827,12 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     if (smsSelected) {
       try {
         sms = await dispatchAutomaticScheduleSms({ churchId, teamId, scheduleId: action.scheduleId,
-          action, claimToken, mode, runId, now });
+          action, claimToken, mode, runId, now, smsRunContext });
       } catch {
         sms = { blocked: true, completed: false, reason: "Published schedule SMS delivery could not complete." };
       }
     }
-    const emailTerminal = email?.completed === true || email?.reviewRequired === true || email?.skipped === true;
-    const smsTerminal = sms?.completed === true || sms?.reviewRequired === true || sms?.skipped === true;
-    const emailDone = email?.completed === true || email?.skipped === true;
-    const smsDone = sms?.completed === true || sms?.skipped === true;
-    const retryTimes = [email?.retryAt, sms?.retryAt].filter(Boolean).map((value) => Date.parse(value)).filter(Number.isFinite);
-    const retryAt = retryTimes.length ? new Date(Math.min(...retryTimes)).toISOString() : null;
-    const smsFailureReasons = [...new Set((Array.isArray(sms?.smsFailureReasons) ? sms.smsFailureReasons : [])
-      .map((value) => String(value || "").slice(0, 240)).filter(Boolean))].slice(0, 5);
-    const reasons = [email?.reason, sms?.reason, ...smsFailureReasons].filter(Boolean);
-    const blocked = Boolean(email?.blocked || sms?.blocked);
-    const reviewRequired = Boolean((email?.reviewRequired && smsTerminal) || (sms?.reviewRequired && emailTerminal));
-    const preparedOnly = Boolean(email?.preparedOnly || sms?.preparedOnly);
-    return {
-      ...email,
-      completed: emailDone && smsDone,
-      ...(retryAt ? { retryAt } : {}),
-      ...(blocked ? { blocked: true } : {}),
-      ...(reviewRequired ? { reviewRequired: true } : {}),
-      ...(preparedOnly ? { preparedOnly: true } : {}),
-      ...(reasons.length ? { reason: reasons.join(" ") } : {}),
-      lifecycle: emailDone && smsDone ? "published_schedule_notifications_complete"
-        : retryAt ? "published_schedule_notifications_pending"
-          : preparedOnly ? "published_schedule_notifications_prepared"
-            : reviewRequired ? "published_schedule_notification_review_required"
-              : "published_schedule_notifications_pending",
-      emailResult: email,
-      smsResult: sms,
-      smsRecipientCount: Number(sms?.smsRecipientCount || 0),
-      smsEligibleCount: Number(sms?.smsEligibleCount || 0),
-      smsQueuedCount: Number(sms?.smsQueuedCount || 0),
-      smsAcceptedCount: Number(sms?.smsAcceptedCount || 0),
-      smsDeliveredCount: Number(sms?.smsDeliveredCount || 0),
-      smsFailedCount: Number(sms?.smsFailedCount || 0),
-      smsUncertainCount: Number(sms?.smsUncertainCount || 0),
-      smsExcludedCount: Number(sms?.smsExcludedCount || 0),
-      smsMissingConsentCount: Number(sms?.smsMissingConsentCount || 0),
-      smsOptedOutCount: Number(sms?.smsOptedOutCount || 0),
-      smsNoMobileCount: Number(sms?.smsNoMobileCount || 0),
-      smsSharedNumberCount: Number(sms?.smsSharedNumberCount || 0),
-      smsSegmentCount: Number(sms?.smsSegmentCount || 0),
-      smsReviewRequiredCount: Number(sms?.smsReviewRequiredCount || 0),
-      smsFailureReasons,
-    };
+    return combinePublishedScheduleNotificationResults({ emailSelected, smsSelected, email, sms });
   };
 
   return { deliver, suppressOperationIntents };

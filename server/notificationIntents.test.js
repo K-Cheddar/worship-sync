@@ -21,6 +21,7 @@ import {
 import { approveReviewedScheduleBatch, executeReviewedNotificationBatch } from "./notificationBatches.js";
 import { schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
+import { createSchedulingAutomationProcessor } from "./schedulingAutomationProcessor.js";
 
 const firestoreEmulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
 const firestoreEmulatorProjectId = "demo-worshipsync";
@@ -204,9 +205,8 @@ const createHarness = ({
     }),
     isAvailabilityRecipientInFormScope: isAvailabilityRecipientInFormScope || (async () => true),
     isUniqueSmsMemberPhone: isUniqueSmsMemberPhone || (async () => false),
-    getSmsConsentForChurchPhone: async (id, phone) => id === churchId && phone === phoneNumber
-      ? getDoc("smsConsents", smsConsentIdForChurchPhone(id, phone))
-      : null,
+    getSmsConsentForChurchPhone: async (id, phone) => id === churchId
+      ? getDoc("smsConsents", smsConsentIdForChurchPhone(id, phone)) : null,
     prepareAvailabilityNotificationRecipients: async ({ memberIds, purpose, audienceType }) => {
       const currentForm = storeFor("teamIntakeForms").get(form.formId);
       return {
@@ -345,18 +345,36 @@ const createHarness = ({
   return { collections, storeFor, getDoc, db, handler, makeResponse, preview, send, dispatch, abandon, seedFirestore, schedule, form, recipient, member, phoneNumber, churchId, get providerCalls() { return providerCalls; } };
 };
 
-const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, logger, firestoreDb } = {}) => {
+const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, logger, firestoreDb,
+  recipientCount = 1, scheduleCount = 1, recipientsPerSchedule = recipientCount,
+  recipientEligible = true } = {}) => {
   const fixedNow = new Date();
   const serviceStartsAt = new Date(fixedNow.getTime() + 18 * 24 * 60 * 60 * 1000).toISOString();
   const serviceDate = serviceStartsAt.slice(0, 10);
   const teamId = "team_a";
-  const schedule = {
-    ...createHarness().schedule,
-    published: true,
-    updatedAt: fixedNow.toISOString(),
-    occurrences: [{ occurrenceId: "occ_1", serviceDate, name: "Sunday service", startsAt: serviceStartsAt }],
-    assignments: { occ_1: { "position::0": "member_a" } },
-  };
+  const baseSchedule = createHarness().schedule;
+  const schedules = Array.from({ length: scheduleCount }, (_, scheduleIndex) => {
+    const scheduleId = scheduleIndex === 0 ? baseSchedule.scheduleId : `${baseSchedule.scheduleId}_${scheduleIndex + 1}`;
+    const serviceName = scheduleIndex === 0 ? "Sunday service" : `Sunday service ${scheduleIndex + 1}`;
+    const firstMemberIndex = scheduleIndex * recipientsPerSchedule;
+    const assignedCount = Math.max(0, Math.min(recipientsPerSchedule, recipientCount - firstMemberIndex));
+    const assignments = Object.fromEntries(Array.from({ length: assignedCount }, (_, slotIndex) => {
+      const memberIndex = firstMemberIndex + slotIndex;
+      return [`position::${slotIndex}`, memberIndex === 0 ? "member_a" : `member_${memberIndex + 1}`];
+    }));
+    return {
+      ...baseSchedule, scheduleId, published: true, updatedAt: fixedNow.toISOString(),
+      occurrences: [{ occurrenceId: "occ_1", serviceDate, name: serviceName, startsAt: serviceStartsAt }],
+      assignments: { occ_1: assignments },
+    };
+  });
+  const schedule = schedules[0];
+  const members = Array.from({ length: recipientCount }, (_, memberIndex) => {
+    const memberId = memberIndex === 0 ? "member_a" : `member_${memberIndex + 1}`;
+    const phoneNumber = memberIndex === 0 ? "+14155550123" : `+1415555${String(1000 + memberIndex).padStart(4, "0")}`;
+    return { memberId, phoneNumber, firstName: memberIndex === 0 ? "Rae" : `Volunteer${memberIndex + 1}`,
+      lastName: `Member${memberIndex + 1}` };
+  });
   let h;
   h = createHarness({
     firestore: true,
@@ -370,23 +388,31 @@ const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, log
       maxConcurrentProviderRequests: 1, segmentsPerSecond: 100,
       readinessMessage: "SMS dispatch is unavailable in this test.",
     },
-    resolveScheduleNotificationContext: async ({ memberId }) => ({
-      schedule,
+    resolveScheduleNotificationContext: async ({ memberId, sourceId }) => {
+      const currentSchedule = h.storeFor("teamSchedules").get(sourceId) || schedule;
+      return {
+      schedule: currentSchedule,
       member: h.storeFor("teamRosterMembers").get(memberId),
       church: h.storeFor("churches").get(h.churchId),
-      assignments: [{ occurrenceId: "occ_1", serviceDate, serviceName: "Sunday service",
+      assignments: [{ occurrenceId: "occ_1", serviceDate, serviceName: currentSchedule.occurrences[0].name,
         positions: [{ positionId: "position", positionName: "Worship" }],
         startsAt: serviceStartsAt, response: "unanswered" }],
       serviceTimeZone: "UTC",
-      responseUrl: `https://www.worshipsync.net/s#v_${"a".repeat(32)}`,
+      responseUrl: `https://www.worshipsync.net/s#v_${String(members.findIndex((member) => member.memberId === memberId) + 1).padStart(32, "a")}`,
+    }; },
+    prepareScheduleInitialSmsRecipients: async ({ schedule: currentSchedule }) => Object.entries(currentSchedule.assignments?.occ_1 || {}).map(([cellKey, memberId]) => {
+      const member = h.storeFor("teamRosterMembers").get(memberId);
+      return {
+        memberId, member, memberName: `${member?.firstName || "Volunteer"} ${member?.lastName || "Member"}`,
+        phoneNumber: member?.phoneNumber,
+        assignments: [{ occurrenceId: "occ_1", serviceDate, serviceName: currentSchedule.occurrences[0].name,
+          positions: [{ positionId: String(cellKey).split("::")[0], positionName: "Worship" }],
+          startsAt: serviceStartsAt }],
+        eligibilityStatus: recipientEligible ? "enabled" : "opted_out",
+        exclusionKind: recipientEligible ? "" : "opted_out",
+        eligible: recipientEligible,
+      };
     }),
-    prepareScheduleInitialSmsRecipients: async () => [{
-      memberId: "member_a", member: null, memberName: "Rae Rivera", phoneNumber: "+14155550123",
-      assignments: [{ occurrenceId: "occ_1", serviceDate, serviceName: "Sunday service",
-        positions: [{ positionId: "position", positionName: "Worship" }],
-        startsAt: serviceStartsAt }],
-      eligibilityStatus: "enabled", eligible: true,
-    }],
     isUniqueSmsMemberPhone: async () => true,
   });
   const channelRevision = 3;
@@ -402,9 +428,14 @@ const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, log
   };
   const hashValue = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
   const defaultsId = schedulingSettingsIdFor({ churchId: h.churchId });
-  h.storeFor("teamSchedules").set(schedule.scheduleId, schedule);
-  h.storeFor("teams").set(teamId, { teamId, churchId: h.churchId, memberIds: ["member_a"] });
-  h.storeFor("teamRosterMembers").set("member_a", { ...h.member, phoneNumber: h.phoneNumber });
+  for (const item of schedules) h.storeFor("teamSchedules").set(item.scheduleId, item);
+  h.storeFor("teams").set(teamId, { teamId, churchId: h.churchId, memberIds: members.map((member) => member.memberId) });
+  for (const member of members) {
+    h.storeFor("teamRosterMembers").set(member.memberId, { ...member, churchId: h.churchId });
+    const consentId = smsConsentIdForChurchPhone(h.churchId, member.phoneNumber);
+    h.storeFor("smsConsents").set(consentId, { consentId, churchId: h.churchId, phoneNumber: member.phoneNumber,
+      status: "opted_in", verifiedAt: fixedNow.toISOString(), consentedAt: fixedNow.toISOString() });
+  }
   h.storeFor("teamSchedulingAutomationSettings").set(defaultsId, {
     churchId: h.churchId, revision: 8, availabilityAutomationEnabled: true,
     availabilityAutomationActivatedAt: activationBoundaryAt,
@@ -413,20 +444,27 @@ const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, log
     automaticSmsDeliveryAuthorizedAt: authorizedAt, automaticSmsDeliveryAuthorizedBy: "admin_a",
     automaticSmsDeliveryAuthorizationRevision: authorization.authorizationRevision,
   });
-  const action = {
-    actionId, churchId: h.churchId, teamId, scheduleId: schedule.scheduleId,
-    actionType: "published_schedule_assignment_notification", state: "claimed", claimToken,
-    claimExpiresAt: new Date(fixedNow.getTime() + 5 * 60_000).toISOString(),
-    assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(schedule, hashValue),
-    availabilityAutomationActivationBoundaryAt: activationBoundaryAt,
-    notificationChannels: { email: false, sms: true },
-    notificationSettingsRevision: { church: 8, team: 0, channel: channelRevision },
-    publicationEventId: authorization.publicationEventId,
-    publicationTransitionAt: fixedNow.toISOString(),
-    smsAuthorization: { ...authorization },
-  };
-  h.storeFor("teamSchedulingActions").set(actionId, action);
-  return { h, fixedNow, teamId, schedule, action, claimToken, authorization };
+  const actions = schedules.map((currentSchedule, scheduleIndex) => {
+    const currentActionId = scheduleIndex === 0 ? actionId : `${actionId}_${scheduleIndex + 1}`;
+    const currentAuthorization = { ...authorization,
+      publicationEventId: scheduleIndex === 0 ? authorization.publicationEventId
+        : `${authorization.publicationEventId}_${scheduleIndex + 1}` };
+    const action = {
+      actionId: currentActionId, churchId: h.churchId, teamId, scheduleId: currentSchedule.scheduleId,
+      actionType: "published_schedule_assignment_notification", state: "claimed", claimToken,
+      claimExpiresAt: new Date(fixedNow.getTime() + 5 * 60_000).toISOString(),
+      assignmentSnapshotHash: publishedScheduleAssignmentSnapshotHash(currentSchedule, hashValue),
+      availabilityAutomationActivationBoundaryAt: activationBoundaryAt,
+      notificationChannels: { email: false, sms: true },
+      notificationSettingsRevision: { church: 8, team: 0, channel: channelRevision },
+      publicationEventId: currentAuthorization.publicationEventId,
+      publicationTransitionAt: fixedNow.toISOString(),
+      smsAuthorization: currentAuthorization,
+    };
+    h.storeFor("teamSchedulingActions").set(currentActionId, action);
+    return action;
+  });
+  return { h, fixedNow, teamId, schedule, schedules, members, action: actions[0], actions, claimToken, authorization };
 };
 
 const seedReplacementVacancy = (h, holderId = "member_c") => {
@@ -1866,6 +1904,27 @@ test("automatic published schedule SMS dry-run is read-only and execute prepares
   assert.equal(h.storeFor("notificationIntents").size, 1, "retries reuse the stable schedule/member intent identity");
 });
 
+test("automatic SMS review-required evidence remains counted after the recipient becomes ineligible", async () => {
+  const { h, fixedNow, teamId, schedule, action, claimToken } =
+    seedAutomaticScheduleSmsHarness({ serverGate: true, recipientEligible: false });
+  const intentId = `h_${Buffer.from(`${h.churchId}|notification-intent|schedule_initial_notification|${schedule.scheduleId}|member_a|initial`).toString("hex")}`;
+  h.storeFor("notificationIntents").set(intentId, {
+    intentId, churchId: h.churchId, intentType: "schedule_initial_notification",
+    sourceType: "team_schedule", sourceId: schedule.scheduleId, memberId: "member_a",
+    idempotencyKey: `schedule_initial_notification|${schedule.scheduleId}|member_a|initial`,
+    status: "review_required", message: "Previous SMS needs review.",
+    automaticAuthorization: { segmentCount: 1 },
+  });
+  const result = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
+    scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
+  assert.equal(result.smsEligibleCount, 0);
+  assert.equal(result.smsExcludedCount, 1);
+  assert.equal(result.smsReviewRequiredCount, 1);
+  assert.equal(result.reviewRequired, true);
+  assert.equal(result.completed, false);
+  assert.equal(h.providerCalls, 0);
+});
+
 test("live automatic schedule SMS uses the durable provider attempt and does not replay accepted delivery", async () => {
   const logs = [];
   const { h, fixedNow, teamId, schedule, action, claimToken } = seedAutomaticScheduleSmsHarness({
@@ -1877,7 +1936,8 @@ test("live automatic schedule SMS uses the durable provider attempt and does not
     intents: [...h.storeFor("notificationIntents").values()],
     attempts: [...h.storeFor("smsDeliveryAttempts").values()] }));
   assert.equal(first.smsAcceptedCount, 1);
-  assert.equal(first.smsSegmentCount, 1);
+  assert.equal(first.smsSegmentCount, 0, "pending estimated segments are cleared after provider acceptance");
+  assert.equal(first.smsAcceptedSegmentCount, 1);
   assert.equal(h.providerCalls, 1);
   const intent = [...h.storeFor("notificationIntents").values()][0];
   assert.equal(intent.status, "sent");
@@ -1889,6 +1949,38 @@ test("live automatic schedule SMS uses the durable provider attempt and does not
     scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
   assert.equal(repeated.smsAcceptedCount, 1);
   assert.equal(h.providerCalls, 1, "accepted schedule/member identity is not sent again");
+});
+
+test("an explicit manual schedule SMS review adopts a safe intent and clears stale automatic authorization", async () => {
+  const { h, fixedNow, teamId, schedule, action, claimToken } = seedAutomaticScheduleSmsHarness({ serverGate: true });
+  const preparedAutomatically = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
+    scheduleId: schedule.scheduleId, action, claimToken, mode: "execute", now: () => fixedNow });
+  assert.equal(preparedAutomatically.preparedOnly, true);
+  const intentId = [...h.storeFor("notificationIntents").keys()][0];
+  assert.ok(h.storeFor("notificationIntents").get(intentId).automaticAuthorization);
+  const preparedManual = h.makeResponse();
+  await h.handler.prepareScheduleInitialSmsBatch({
+    params: { churchId: h.churchId, scheduleId: schedule.scheduleId },
+    body: { memberIds: ["member_a"] },
+  }, preparedManual);
+  assert.equal(preparedManual.statusCode, 200, JSON.stringify(preparedManual.payload));
+  assert.equal(preparedManual.payload.batch.summary.eligible, 1);
+  const reviewedIntent = h.storeFor("notificationIntents").get(intentId);
+  assert.equal(reviewedIntent.automaticAuthorization, null);
+  assert.ok(reviewedIntent.approvalSnapshot?.approvalVersion,
+    "the manual path records its own explicit approval after clearing automatic authorization");
+
+  const dispatched = await h.dispatch(preparedManual.payload.batch.batchId);
+  assert.equal(dispatched.statusCode, 200, JSON.stringify(dispatched.payload));
+  for (let attempt = 0; attempt < 100 && h.providerCalls === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(h.providerCalls, 1);
+  for (let attempt = 0; attempt < 100 && h.storeFor("notificationIntents").get(intentId).status !== "sent"; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(h.storeFor("notificationIntents").get(intentId).status, "sent");
+  await h.handler.stopScheduleBatchDispatcher();
 });
 
 test("Firestore emulator persists automatic schedule SMS authorization and accepted attempt without replay", { skip: !firestoreEmulatorAvailable }, async () => {
@@ -1924,6 +2016,103 @@ test("Firestore emulator persists automatic schedule SMS authorization and accep
       scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
     assert.equal(repeated.smsAcceptedCount, 1);
     assert.equal(h.providerCalls, 1, "durable accepted schedule/member identity is not sent again");
+  } finally {
+    await deleteApp(app);
+  }
+});
+
+test("Firestore processor shares one ten-recipient SMS budget across schedules and resumes all 26 recipients exactly once", { skip: !firestoreEmulatorAvailable }, async () => {
+  await clearFirestoreEmulator();
+  const app = initializeApp({ projectId: firestoreEmulatorProjectId }, `published-schedule-sms-budget-${randomUUID()}`);
+  const db = getFirestore(app);
+  const providerCalls = [];
+  let currentTime;
+  const runContexts = [];
+  try {
+    const fixture = seedAutomaticScheduleSmsHarness({ serverGate: true, firestoreDb: db,
+      recipientCount: 26, scheduleCount: 2, recipientsPerSchedule: 13,
+      providerSend: async (input) => {
+        providerCalls.push({ to: input.to, body: input.body, segmentCount: measureSmsMessage(input.body).segmentCount });
+        return { providerMessageId: `SM_budget_${providerCalls.length}`, status: "accepted" };
+      },
+    });
+    const { h, fixedNow, teamId, schedules, actions } = fixture;
+    currentTime = fixedNow;
+    await h.seedFirestore();
+    for (const [index, action] of actions.entries()) {
+      await db.collection("teamSchedulingActions").doc(action.actionId).set({
+        ...action, state: "pending", enabled: true, claimToken: null, claimOwner: null,
+        claimExpiresAt: null, attemptCount: 0, dueAt: new Date(fixedNow.getTime() - 60_000).toISOString(),
+        nextAttemptAt: null, periodId: "2027-01", cycleId: "", result: null,
+        actionOrder: index,
+      });
+    }
+    const processor = createSchedulingAutomationProcessor({
+      firestore: db,
+      collections: {
+        churches: "churches", teams: "teams", teamSchedules: "teamSchedules",
+        teamSchedulingAutomationSettings: "teamSchedulingAutomationSettings",
+        teamSchedulingCycles: "teamSchedulingCycles", teamSchedulingActions: "teamSchedulingActions",
+        teamSchedulingProcessorState: "teamSchedulingProcessorState",
+        notificationIntents: "notificationIntents", notificationDeliveries: "notificationDeliveries",
+      },
+      createAvailabilityRequest: async () => ({ formId: "unused" }),
+      deliverPublishedScheduleNotification: ({ action, now, smsRunContext }) => h.handler.dispatchAutomatically({
+        churchId: action.churchId, teamId: action.teamId, scheduleId: action.scheduleId,
+        action, claimToken: action.claimToken, mode: "live", now, smsRunContext,
+      }),
+      createSmsRunContext: () => {
+        const context = h.handler.createAutomaticScheduleSmsRunContext();
+        runContexts.push(context);
+        return context;
+      },
+      now: () => new Date(currentTime),
+      processorStateNamespace: `published-sms-budget-${randomUUID()}`,
+      logger: { info() {}, error() {} },
+    });
+
+    const invocationSendCounts = [];
+    const invocationSegmentCounts = [];
+    for (let invocation = 0; invocation < 3; invocation += 1) {
+      const before = providerCalls.length;
+      await processor.run({ mode: "live", churchId: h.churchId, teamId, periodId: "2027-01", limit: 10 });
+      const sent = providerCalls.slice(before);
+      invocationSendCounts.push(sent.length);
+      invocationSegmentCounts.push(sent.reduce((total, item) => total + item.segmentCount, 0));
+      const budget = runContexts.at(-1).smsBudget.snapshot();
+      assert.ok(budget.reservedRecipients <= 10, JSON.stringify(budget));
+      assert.ok(budget.reservedSegments <= 30, JSON.stringify(budget));
+      assert.equal(sent.length, budget.reservedRecipients);
+      assert.equal(invocationSegmentCounts.at(-1), budget.reservedSegments);
+      const savedActions = await Promise.all(actions.map((action) =>
+        db.collection("teamSchedulingActions").doc(action.actionId).get()));
+      const states = savedActions.map((snapshot) => snapshot.data().state);
+      if (invocation < 2) assert.ok(states.includes("retryable_failure"), JSON.stringify(states));
+      if (invocation === 0) assert.ok(states.every((state) => state !== "skipped" && state !== "completed"));
+      if (invocation === 1) assert.deepEqual(states.sort(), ["completed", "retryable_failure"]);
+      if (invocation === 2) assert.deepEqual(states, ["completed", "completed"]);
+      if (invocation < 2) currentTime = new Date(fixedNow.getTime() + (invocation + 1) * 31_000);
+    }
+
+    assert.deepEqual(invocationSendCounts, [10, 10, 6]);
+    assert.deepEqual(invocationSegmentCounts, [10, 10, 6]);
+    assert.equal(providerCalls.length, 26);
+    const uniqueDeliveries = new Set(providerCalls.map((call) => `${call.to}|${call.body}`));
+    assert.equal(uniqueDeliveries.size, 26, "each schedule/member message reached the provider once");
+    assert.equal(new Set(providerCalls.map((call) => call.to)).size, 26,
+      "the two schedules cover 26 distinct SMS recipients");
+    const savedIntents = await db.collection("notificationIntents").get();
+    const savedAttempts = await db.collection("smsDeliveryAttempts").get();
+    assert.equal(savedIntents.size, 26);
+    assert.equal(savedAttempts.size, 26);
+    assert.ok(savedIntents.docs.every((doc) => doc.data().status === "sent"));
+    assert.ok(savedAttempts.docs.every((doc) => doc.data().status === "accepted"));
+    const finalActions = await Promise.all(actions.map((action) =>
+      db.collection("teamSchedulingActions").doc(action.actionId).get()));
+    assert.deepEqual(finalActions.map((snapshot) => snapshot.data().result.smsAcceptedCount), [13, 13]);
+    assert.deepEqual(finalActions.map((snapshot) => snapshot.data().result.smsAcceptedSegmentCount), [13, 13]);
+    assert.ok(finalActions.every((snapshot) => snapshot.data().result.smsPendingCount === 0));
+    assert.equal(schedules.length, 2);
   } finally {
     await deleteApp(app);
   }
