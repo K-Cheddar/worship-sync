@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { serializeAuthError } from "./server/authErrorResponse.js";
+import { markAuthorizationEstablished } from "./server/authorizationResult.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
 import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
@@ -5937,6 +5938,7 @@ export const requireTeamsViewSession = async (req, churchId) => {
   ) {
     throw httpError(403, "Teams access required");
   }
+  markAuthorizationEstablished(req, "teams", churchId);
   return bootstrap;
 };
 
@@ -5972,6 +5974,7 @@ export const requireServicesViewSession = async (req, churchId) => {
   ) {
     throw httpError(403, "Services access required");
   }
+  markAuthorizationEstablished(req, "services", churchId);
   return bootstrap;
 };
 

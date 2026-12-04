@@ -4,6 +4,7 @@ import { GlobalInfoContext } from "../../context/globalInfo";
 import { createMockGlobalContext } from "../../test/mocks";
 import type { AuthenticatedSseHandlers } from "../../utils/authenticatedSse";
 import { useServicePlanLiveSync } from "./useServicePlanLiveSync";
+import { isRestrictedAuthorizationLeaseFresh } from "../../utils/restrictedAuthorizationLease";
 
 const mockConnections: Array<{
   path: string;
@@ -38,8 +39,27 @@ const createWrapper = (
 
 describe("useServicePlanLiveSync", () => {
   beforeEach(() => {
+    window.localStorage.clear();
     mockConnections.length = 0;
     mockConnectAuthenticatedSse.mockClear();
+  });
+
+  it("renews the Services cache lease after a successful server authorization check", () => {
+    renderHook(() => useServicePlanLiveSync("church-1", jest.fn(), true), {
+      wrapper: createWrapper(() => createMockGlobalContext({ userId: "user-1" })),
+    });
+    const serverNow = Date.now();
+    act(() => mockConnections[0].handlers.onMessage(JSON.stringify({
+      type: "authorization-verified",
+      churchId: "church-1",
+      serverNow,
+      leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000,
+    })));
+    expect(isRestrictedAuthorizationLeaseFresh({
+      capability: "services",
+      churchId: "church-1",
+      subjectId: "human:user-1",
+    })).toBe(true);
   });
 
   it("opens the Services stream and forwards plan invalidations", async () => {

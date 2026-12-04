@@ -167,6 +167,7 @@ test("two server instances preserve cross-family invalidations, reconnect snapsh
   // The coalescer should turn a rapid family burst into fewer successful writes
   // while retaining every family in the final document.
   const beforeWrites = firestoreWrites[0].length;
+  const burstStartedAt = performance.now();
   for (let index = 0; index < 40; index += 1) {
     transportA.emitTeamsEvent(churchId, index % 3 === 0
       ? "service-plan-template-updated"
@@ -178,7 +179,8 @@ test("two server instances preserve cross-family invalidations, reconnect snapsh
     const document = await first.db.collection("teamsStreamInvalidations").doc(docIdFor(churchId)).get();
     return document.get("teamsRevision") >= 5 && document.get("servicePlansRevision") >= 2 && document.get("templatesRevision") >= 2;
   }, "coalesced family updates");
-  assert.ok(firestoreWrites[0].length - beforeWrites < 40);
+  const burstWrites = firestoreWrites[0].length - beforeWrites;
+  assert.ok(burstWrites < 40);
   assert.deepEqual(
     Object.keys((await first.db.collection("teamsStreamInvalidations").doc(docIdFor(churchId)).get()).data())
       .filter((key) => key.endsWith("Revision")).sort(),
@@ -186,6 +188,14 @@ test("two server instances preserve cross-family invalidations, reconnect snapsh
   );
   assert.ok(transportA.getActiveListenerCount() <= 1);
   assert.ok(transportB.getActiveListenerCount() <= 1);
+  t.diagnostic(JSON.stringify({
+    syncFixture: "2 emulator-backed server instances, 4 concurrent streams, 40 mixed-family events",
+    coalesceWindowMs: 8,
+    successfulFirestoreSetWrites: burstWrites,
+    burstToCheckpointMs: Number((performance.now() - burstStartedAt).toFixed(2)),
+    listenersPerInstanceMaximum: 1,
+    missedChangeRecoveredOnReconnect: true,
+  }));
 });
 
 test("Firestore emulator honors atomic FieldValue increment transforms when counters are absent", {

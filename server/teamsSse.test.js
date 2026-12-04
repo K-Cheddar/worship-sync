@@ -220,17 +220,17 @@ test("authorization is checked at delivery and revoked subscribers are closed", 
   }
 });
 
-test("authorization lookup failure fails closed", async () => {
+test("authorization lookup failure closes without reporting confirmed revocation", async () => {
   const churchId = "sse-authorization-error-test";
   const client = clientFor();
   configureTeamsSseTransport({ onError: () => {} });
   addTeamsSseClient(churchId, client, {
-    authorize: async () => { throw new Error("Firestore unavailable"); },
+    authorize: async () => { throw Object.assign(new Error("temporary"), { code: "unavailable" }); },
   });
   try {
     emitTeamsEvent(churchId, "schedule-updated");
     await waitForPending();
-    assert.deepEqual(parseEvents(client), [{ type: "access-revoked" }]);
+    assert.deepEqual(parseEvents(client), []);
     assert.equal(client.writableEnded, true);
   } finally {
     removeTeamsSseClient(churchId, client);
@@ -314,7 +314,7 @@ test("snapshot jumps preserve every changed family after intermediate updates ar
   }
 });
 
-test("coalescing writes each affected family once with atomic increment transforms", async () => {
+test("coalescing writes each affected family once with atomic increment transforms", async (t) => {
   const churchId = "sse-firestore-burst-test";
   const writes = [];
   const firestoreWrites = [];
@@ -332,6 +332,7 @@ test("coalescing writes each affected family once with atomic increment transfor
     coalesceMs: 10,
     onFirestoreWrite: (write) => firestoreWrites.push(write),
   });
+  const burstStartedAt = performance.now();
   for (let index = 0; index < 100; index += 1) {
     transport.emitTeamsEvent(churchId, index % 3 === 0
       ? "service-plan-template-updated"
@@ -350,6 +351,13 @@ test("coalescing writes each affected family once with atomic increment transfor
   ]);
   assert.equal(Object.hasOwn(writes[0].value, "scope"), false);
   assert.equal(Object.hasOwn(writes[0].value, "planKey"), false);
+  t.diagnostic(JSON.stringify({
+    syncFixture: "100 rapid mixed-family invalidations",
+    coalesceWindowMs: 10,
+    FirestoreSetWrites: writes.length,
+    flushObservedAfterMs: Number((performance.now() - burstStartedAt).toFixed(2)),
+    familiesPreserved: firestoreWrites[0].families,
+  }));
 });
 
 test("a failed Firestore listener recovers without duplicating registrations and cleans up", async () => {

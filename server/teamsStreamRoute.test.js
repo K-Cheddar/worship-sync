@@ -10,6 +10,7 @@ import { createTeamsStreamRouteHandler } from "./teamsStreamRoute.js";
 
 const startStreamServer = async ({
   allowed = { value: true },
+  authorizationFailure = { value: null },
   churchId = "church-a",
   heartbeatIntervalMs = 60_000,
   maxConnectionLifetimeMs = 60_000,
@@ -27,12 +28,14 @@ const startStreamServer = async ({
   const requireBroadTeamsViewSession = async (req, churchId) => {
     authorizationChecks += 1;
     assert.notEqual(req, initialRequest);
-    if (!allowed.value) throw new Error("Teams access required");
+    if (authorizationFailure.value) throw authorizationFailure.value;
+    if (!allowed.value) return null;
     assert.equal(churchId, req.appSession.churchId);
     return {
       authenticated: true,
       sessionKind: "human",
       churchId,
+      permissions: { teams: "edit" },
     };
   };
   app.get(
@@ -43,6 +46,7 @@ const startStreamServer = async ({
       removeTeamsSseClient: (...args) => { removed += 1; return removeTeamsSseClient(...args); },
       heartbeatIntervalMs,
       maxConnectionLifetimeMs,
+      onError: () => {},
     }),
   );
   const server = await new Promise((resolve) => {
@@ -53,6 +57,7 @@ const startStreamServer = async ({
     url: `http://127.0.0.1:${address.port}/api/churches/${churchId}/teams/stream`,
     server,
     allowed,
+    authorizationFailure,
     get authorizationChecks() { return authorizationChecks; },
     get added() { return added; },
     get removed() { return removed; },
@@ -81,14 +86,30 @@ const readUntil = async (reader, expected) => {
   return text;
 };
 
+const readToEnd = async (reader) => {
+  const decoder = new TextDecoder();
+  let text = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) return text;
+    text += decoder.decode(value, { stream: true });
+  }
+};
+
 test("Teams stream rechecks fresh access on invalidation and sends no data payload", async (t) => {
   const churchId = "route-live-check";
   const running = await startStreamServer({ churchId });
   t.after(() => running.close());
   const response = await fetch(running.url);
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get("x-worshipsync-authorization-capability"), "teams");
+  const serverNow = Number(response.headers.get("x-worshipsync-authorization-server-time"));
+  const leaseExpiresAt = Number(response.headers.get("x-worshipsync-authorization-expires-at"));
+  assert.equal(leaseExpiresAt - serverNow, 24 * 60 * 60 * 1000);
   assert.equal(running.authorizationChecks, 1, `before event checks=${running.authorizationChecks}`);
   const reader = response.body.getReader();
+  const leaseEvent = await readUntil(reader, "authorization-verified");
+  assert.match(leaseEvent, /"churchId":"route-live-check"/);
   emitTeamsEvent(churchId, "schedule-updated", {
     schedule: { assignments: { private: "member" } },
   });
@@ -123,6 +144,78 @@ test("Teams stream closes and emits access-revoked after heartbeat reauthorizati
   assert.equal(end.done, true);
 });
 
+test("Teams stream closes without access-revoked when Firestore authorization lookup times out", async (t) => {
+  const failure = { value: null };
+  const running = await startStreamServer({
+    authorizationFailure: failure,
+    churchId: "route-firestore-timeout",
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => running.close());
+  const response = await fetch(running.url);
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  failure.value = Object.assign(new Error("temporary lookup failure"), { code: "deadline-exceeded" });
+  emitTeamsEvent("route-firestore-timeout", "schedule-updated");
+  const eventText = await readToEnd(reader);
+  assert.doesNotMatch(eventText, /access-revoked/);
+  assert.equal(running.authorizationChecks, 2);
+  assert.equal(running.removed, 1);
+});
+
+test("Teams stream closes without access-revoked for a temporary authorization service failure", async (t) => {
+  const failure = { value: null };
+  const running = await startStreamServer({
+    authorizationFailure: failure,
+    churchId: "route-auth-service-unavailable",
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => running.close());
+  const response = await fetch(running.url);
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  failure.value = Object.assign(new Error("temporary service failure"), { statusCode: 503 });
+  emitTeamsEvent("route-auth-service-unavailable", "schedule-updated");
+  const eventText = await readToEnd(reader);
+  assert.doesNotMatch(eventText, /access-revoked/);
+  assert.equal(running.authorizationChecks, 2);
+  assert.equal(running.removed, 1);
+});
+
+test("revocation while disconnected is rejected on reconnect", async (t) => {
+  const access = { value: true };
+  const running = await startStreamServer({
+    allowed: access,
+    churchId: "route-disconnected-revoke",
+    heartbeatIntervalMs: 60_000,
+  });
+  t.after(() => running.close());
+  const firstResponse = await fetch(running.url);
+  assert.equal(firstResponse.status, 200);
+  await firstResponse.body.cancel();
+  access.value = false;
+
+  const reconnectResponse = await fetch(running.url);
+  assert.equal(reconnectResponse.status, 403);
+  assert.deepEqual(await reconnectResponse.json(), { error: "Teams access required" });
+  assert.equal(running.added, 1);
+  assert.equal(running.removed, 1);
+});
+
+test("unauthenticated admission remains a recoverable 401 response", async (t) => {
+  const failure = { value: null };
+  const running = await startStreamServer({
+    authorizationFailure: failure,
+    churchId: "route-auth-required",
+  });
+  t.after(() => running.close());
+  failure.value = Object.assign(new Error("expired session"), { statusCode: 401 });
+  const response = await fetch(running.url);
+  assert.equal(response.status, 401);
+  assert.deepEqual(await response.json(), { error: "Authentication required" });
+  assert.equal(running.added, 0);
+});
+
 test("Teams stream rejects a church mismatch before opening SSE", async (t) => {
   const running = await startStreamServer({ churchId: "route-church-mismatch" });
   t.after(() => running.close());
@@ -151,8 +244,8 @@ test("Teams stream rejects unauthorized admission and enforces a bounded lifetim
   const response = await fetch(bounded.url);
   assert.equal(response.status, 200);
   const reader = response.body.getReader();
-  const { done } = await reader.read();
-  assert.equal(done, true);
+  const eventText = await readToEnd(reader);
+  assert.match(eventText, /authorization-verified/);
   assert.equal(bounded.added, 1);
   assert.equal(bounded.removed, 1);
 });

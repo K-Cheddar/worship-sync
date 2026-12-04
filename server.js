@@ -42,6 +42,7 @@ import {
 import { createAppSessionGuards } from "./server/appSessionGuards.js";
 import { createBoardMutationOriginGuard } from "./server/boardMutationOrigin.js";
 import { createTeamsStreamRouteHandler } from "./server/teamsStreamRoute.js";
+import { writeAuthorizationLeaseHeaders } from "./server/authorizationResult.js";
 import { createLyricsImportService } from "./lyricsImport.js";
 import {
   BOARD_DB_NAME,
@@ -1019,9 +1020,28 @@ app.use(
       "x-song-audio-key",
       "Authorization",
     ],
+    exposedHeaders: [
+      "X-WorshipSync-Authorization-Capability",
+      "X-WorshipSync-Authorization-Church",
+      "X-WorshipSync-Authorization-Server-Time",
+      "X-WorshipSync-Authorization-Expires-At",
+    ],
     credentials: true,
   }),
 );
+
+// Successful Teams and Services authorization guards mark the request. Add
+// their server-issued cache lease only to successful JSON responses.
+app.use((req, res, next) => {
+  const sendJson = res.json;
+  res.json = function sendJsonWithAuthorizationLease(body) {
+    if (res.statusCode >= 200 && res.statusCode < 400) {
+      writeAuthorizationLeaseHeaders(res, req.authorizationLease);
+    }
+    return sendJson.call(this, body);
+  };
+  next();
+});
 
 // API calls
 app.get("/api/auth/me", authHandlers.getAuthMe);

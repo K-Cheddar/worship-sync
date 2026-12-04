@@ -9,6 +9,7 @@ import {
   getWorkstationToken,
   getDisplayToken,
 } from "../utils/authStorage";
+import { publishAuthorizationLeaseFromResponse } from "../utils/restrictedAuthorizationLease";
 import {
   isAuthenticatedSessionExpected,
   notifyAuthError,
@@ -181,7 +182,7 @@ const readJsonResponse = async <T>(response: Response) => {
 };
 
 /** Adds the credentials shared by authenticated WorshipSync API requests. */
-export const authenticatedApiFetch = (
+export const authenticatedApiFetch = async (
   path: string,
   options: RequestInit = {},
   extraHeaders?: Record<string, string>,
@@ -214,11 +215,13 @@ export const authenticatedApiFetch = (
     setHeader("x-csrf-token", csrfToken);
   }
 
-  return fetch(`${getApiBasePath()}${path}`, {
+  const response = await fetch(`${getApiBasePath()}${path}`, {
     credentials: "include",
     ...options,
     headers,
   });
+  publishAuthorizationLeaseFromResponse(response);
+  return response;
 };
 
 /**

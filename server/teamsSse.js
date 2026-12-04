@@ -77,7 +77,7 @@ export const createTeamsSseTransport = ({
       if (client.streamKind === streamKind && !client.isClosed?.()) {
         Promise.resolve(client.deliverProtectedEvent(event)).catch((error) => {
           log(`${streamKind} SSE event delivery failed.`, error);
-          client.revoke?.();
+          client.close?.();
         });
       }
     }
@@ -91,7 +91,7 @@ export const createTeamsSseTransport = ({
       initial,
     })).catch((error) => {
       log("Could not deliver SSE revision checkpoint.", error);
-      client.revoke?.();
+      client.close?.();
     });
   };
 
@@ -299,12 +299,19 @@ export const createTeamsSseTransport = ({
       isClosed: () => closed || response.writableEnded || response.destroyed,
       async deliverProtectedEvent(event) {
         if (subscriber.isClosed()) return;
-        let allowed = false;
-        try { allowed = await (authorize ? authorize() : true); } catch (error) {
+        let authorization = true;
+        try { authorization = await (authorize ? authorize() : true); } catch (error) {
           log(`${streamKind} SSE authorization failed.`, error);
+          closed = true;
+          response.end?.();
+          detachSubscriber(churchId, subscriber);
+          return;
         }
+        const allowed = authorization === true || authorization?.status === "allow";
         if (!allowed) {
-          write({ type: "access-revoked" });
+          if (authorization === false || authorization?.status === "deny") {
+            write({ type: "access-revoked" });
+          }
           closed = true;
           response.end?.();
           detachSubscriber(churchId, subscriber);

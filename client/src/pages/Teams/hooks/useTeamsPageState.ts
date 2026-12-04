@@ -509,9 +509,25 @@ export const useTeamsPageState = (
   // All bootstrap projections share one generation so an older response cannot
   // overwrite a newer invalidation or restore data after access is revoked.
   const teamsProjectionVersionRef = useRef(0);
+  const teamsCacheExpiredRef = useRef(false);
+
+  const expireTeamsAuthorization = useCallback(() => {
+    teamsProjectionVersionRef.current += 1;
+    teamsCacheExpiredRef.current = true;
+    updateSelfMemberIdentity(null);
+    setEditableMemberIds(new Set());
+    setTeamProfileReadyMemberIds(new Set());
+    dataRef.current = emptyData;
+    setData(emptyData);
+    hydratedSchedulesRef.current.clear();
+    setSelectedScheduleId("");
+    selectedScheduleIdRef.current = "";
+    setScheduleHydrationRequestId("");
+  }, [updateSelfMemberIdentity]);
 
   const denyTeamsAccess = useCallback(() => {
     teamsProjectionVersionRef.current += 1;
+    teamsCacheExpiredRef.current = false;
     accessDeniedRef.current = true;
     setAccessDenied(true);
     setMembershipAccessGranted(false);
@@ -1417,6 +1433,10 @@ export const useTeamsPageState = (
         denyTeamsAccess();
         return true;
       }
+      if (event.type === "authorization-expired") {
+        expireTeamsAuthorization();
+        return true;
+      }
       if (event.type === "teams-data-changed") {
         const scope = event.scope || "all";
         if (scope === "teams" || scope === "all") {
@@ -1516,6 +1536,7 @@ export const useTeamsPageState = (
     [
       backgroundRefresh,
       denyTeamsAccess,
+      expireTeamsAuthorization,
       isLocalEditCoolingDown,
       removeData,
       scheduleDeferredBackgroundRefresh,
@@ -1527,11 +1548,18 @@ export const useTeamsPageState = (
     ],
   );
 
-  const { connectionState, reconnectVersion } = useTeamsLiveSync(
+  const teamsLiveSync = useTeamsLiveSync(
     churchId,
     applyTeamsStreamEvent,
     Boolean(context?.canUseTeamsLiveSync),
   );
+  const { connectionState, reconnectVersion } = teamsLiveSync;
+
+  useEffect(() => {
+    if (!teamsLiveSync.authorizationFresh || !teamsCacheExpiredRef.current) return;
+    teamsCacheExpiredRef.current = false;
+    void backgroundRefresh();
+  }, [backgroundRefresh, teamsLiveSync.authorizationFresh]);
 
   const handledReconnectVersionRef = useRef(0);
   const handledReconnectChurchIdRef = useRef("");
@@ -1652,6 +1680,9 @@ export const useTeamsPageState = (
   const servicePlanSummariesLoaded = canViewServices &&
     servicePlanSummariesState?.churchId === churchId &&
     servicePlanSummariesState.identityScopeKey === identityScopeKey;
+  const clearServicePlanSummariesForAuthorization = useCallback(() => {
+    setServicePlanSummariesState(null);
+  }, []);
   const canManageTeamAvailability =
     canEditTeams || pageData.teams.some((team) => canEditTeam(team.teamId));
   const availableNavSections = useMemo(
@@ -1686,6 +1717,9 @@ export const useTeamsPageState = (
     normalizedPageData,
     servicePlanSummaries,
     servicePlanSummariesLoaded,
+    clearServicePlanSummariesForAuthorization,
+    teamsAuthorizationFresh: teamsLiveSync.authorizationFresh,
+    teamsAuthorizationLeaseKnown: teamsLiveSync.authorizationLeaseKnown,
     refreshServicePlanSummaries,
     selectedScheduleId,
     /** Non-empty while the open schedule's assignments are being fetched. */
@@ -1728,6 +1762,9 @@ export const useTeamsPageState = (
     normalizedPageData,
     servicePlanSummaries,
     servicePlanSummariesLoaded,
+    clearServicePlanSummariesForAuthorization,
+    teamsLiveSync.authorizationFresh,
+    teamsLiveSync.authorizationLeaseKnown,
     refreshServicePlanSummaries,
     selectedScheduleId,
     hydratingScheduleId,

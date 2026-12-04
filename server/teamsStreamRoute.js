@@ -1,4 +1,8 @@
 import {
+  evaluatePrincipalAuthorization,
+  resolveAuthorizationResult,
+} from "./authorizationResult.js";
+import {
   createAuthenticatedSseRouteHandler,
   createTeamsSseEventPolicy,
 } from "./authenticatedSseRoute.js";
@@ -9,16 +13,13 @@ export const createTeamsStreamAuthorizer = ({
   const freshReq = Object.assign(Object.create(Object.getPrototypeOf(req)), req);
   delete freshReq.teamsBootstrap;
   delete freshReq._requestBootstrap;
-  try {
-    const bootstrap = await requireBroadTeamsViewSession(freshReq, churchId);
-    return Boolean(
-      bootstrap?.authenticated === true &&
-      ["human", "workstation"].includes(bootstrap?.sessionKind) &&
-      bootstrap.churchId === churchId,
-    );
-  } catch {
-    return false;
-  }
+  return resolveAuthorizationResult({
+    resolvePrincipal: requireBroadTeamsViewSession,
+    evaluate: evaluatePrincipalAuthorization,
+    req: freshReq,
+    churchId,
+    capability: "teams:view:broad",
+  });
 };
 
 export const createTeamsStreamRouteHandler = ({
@@ -27,6 +28,7 @@ export const createTeamsStreamRouteHandler = ({
   removeTeamsSseClient,
   heartbeatIntervalMs = 25_000,
   maxConnectionLifetimeMs = 15 * 60 * 1000,
+  onError,
 }) => {
   const resolvePrincipal = async (req, churchId) => {
     const bootstrap = await requireBroadTeamsViewSession(req, churchId);
@@ -45,5 +47,6 @@ export const createTeamsStreamRouteHandler = ({
     removeClient: removeTeamsSseClient,
     heartbeatIntervalMs,
     maxConnectionLifetimeMs,
+    ...(onError ? { onError } : {}),
   });
 };

@@ -1,15 +1,22 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { GlobalInfoContext } from "../../../context/globalInfo";
+import { useRestrictedAuthorizationLease } from "../../../hooks/useRestrictedAuthorizationLease";
 import {
   connectAuthenticatedSse,
   type AuthenticatedSseFailure,
 } from "../../../utils/authenticatedSse";
+import {
+  clearRestrictedAuthorizationLease,
+  publishRestrictedAuthorizationLease,
+} from "../../../utils/restrictedAuthorizationLease";
 import type { TeamSchedule } from "../../../api/authTypes";
 export type TeamsStreamEvent =
   | { type: "connected"; churchId?: string }
   | { type: "teams-data-changed"; scope?: "teams" | "service-plans" | "templates" | "all"; revision?: number; scheduleIds?: string[] }
   | { type: "stream-revisions"; revisions: Partial<Record<"teams" | "service-plans" | "templates", number>>; trusted: boolean; initial: boolean }
   | { type: "access-revoked" }
+  | { type: "authorization-verified"; churchId: string; serverNow: number; leaseExpiresAt: number }
+  | { type: "authorization-expired" }
   | { type: "schedule-updated"; schedule: TeamSchedule }
   | { type: "schedule-removed"; scheduleId: string }
   | { type: "team-positions-reordered" }
@@ -90,6 +97,23 @@ export const useTeamsLiveSync = (
 ) => {
   const authContext = useContext(GlobalInfoContext);
   const onMessageRef = useRef(onMessage);
+  const leaseSubjectId = authContext?.sessionKind === "workstation"
+    ? `workstation:${authContext?.device?.deviceId || ""}`
+    : authContext?.userId
+      ? `human:${authContext.userId}`
+      : "";
+  const authorizationLeaseScope = useMemo(
+    () => churchId && leaseSubjectId
+      ? { capability: "teams" as const, churchId, subjectId: leaseSubjectId }
+      : null,
+    [churchId, leaseSubjectId],
+  );
+  const authorizationLease = useRestrictedAuthorizationLease(
+    authorizationLeaseScope,
+    () => {
+      Promise.resolve(onMessageRef.current({ type: "authorization-expired" })).catch(() => {});
+    },
+  );
   const [connectionState, setConnectionState] =
     useState<TeamsLiveConnectionState>("connecting");
   const [reconnectVersion, setReconnectVersion] = useState(0);
@@ -112,9 +136,18 @@ export const useTeamsLiveSync = (
     };
     let messageQueue = Promise.resolve();
     let closeStream = () => {};
+    const handleConfirmedRevocation = () => {
+      if (accessRevoked || disposed) return;
+      accessRevoked = true;
+      if (authorizationLeaseScope) clearRestrictedAuthorizationLease(authorizationLeaseScope);
+      setConnectionState("unavailable");
+      setConnectionFailure("permission");
+      closeStream();
+      Promise.resolve(onMessageRef.current({ type: "access-revoked" })).catch(() => {});
+    };
     const queueMessage = (event: TeamsStreamEvent) => {
       messageQueue = messageQueue.then(async () => {
-        if (disposed) return;
+        if (disposed || accessRevoked) return;
         if (event.type === "stream-revisions") {
           const revisions = (event as {
             revisions?: Partial<Record<"teams" | "service-plans" | "templates", number>>;
@@ -134,13 +167,13 @@ export const useTeamsLiveSync = (
               scope: family,
               revision,
             });
-            if (result === true) lastReconciledRevisions[family] = revision;
+            if (!accessRevoked && result === true) lastReconciledRevisions[family] = revision;
           }
           return;
         }
 
         const result = await onMessageRef.current(event);
-        if (
+        if (!accessRevoked &&
           result === true &&
           event.type === "teams-data-changed" &&
           Number.isSafeInteger(event.revision)
@@ -186,9 +219,7 @@ export const useTeamsLiveSync = (
           ) {
             setConnectionState("unavailable");
             if (failure.kind === "permission") {
-              accessRevoked = true;
-              closeStream();
-              onMessageRef.current({ type: "access-revoked" });
+              handleConfirmedRevocation();
             }
             return;
           }
@@ -199,11 +230,24 @@ export const useTeamsLiveSync = (
           if (disposed || accessRevoked) return;
           try {
             const data = JSON.parse(rawData) as TeamsStreamEvent;
+            if (data.type === "authorization-verified") {
+              if (
+                typeof data.churchId === "string" &&
+                Number.isSafeInteger(data.serverNow) &&
+                Number.isSafeInteger(data.leaseExpiresAt)
+              ) {
+                publishRestrictedAuthorizationLease({
+                  capability: "teams",
+                  churchId: data.churchId,
+                  serverNow: data.serverNow as number,
+                  leaseExpiresAt: data.leaseExpiresAt as number,
+                });
+              }
+              return;
+            }
             if (data.type === "access-revoked") {
-              accessRevoked = true;
-              setConnectionState("unavailable");
-              setConnectionFailure("permission");
-              closeStream();
+              handleConfirmedRevocation();
+              return;
             }
             queueMessage(data);
           } catch {
@@ -228,7 +272,13 @@ export const useTeamsLiveSync = (
     authContext?.userId,
     canUseTeamsLiveSync,
     churchId,
+    authorizationLeaseScope,
   ]);
 
-  return { connectionState, connectionFailure, reconnectVersion };
+  return {
+    connectionState,
+    connectionFailure,
+    reconnectVersion,
+    ...authorizationLease,
+  };
 };

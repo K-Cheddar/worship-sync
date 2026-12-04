@@ -2631,12 +2631,13 @@ test("Services plan stream authorizes Services viewers without granting Teams SS
     });
     assert.equal(stream.res.statusCode, 200);
     assert.equal(stream.headers["Content-Type"], "text/event-stream");
-    assert.deepEqual(
-      stream.writes
-        .filter((write) => write.startsWith("data: "))
-        .map((write) => JSON.parse(write.slice("data: ".length).trim())),
-      [{ type: "connected" }],
-    );
+    const initialEvents = stream.writes
+      .filter((write) => write.startsWith("data: "))
+      .map((write) => JSON.parse(write.slice("data: ".length).trim()));
+    assert.equal(initialEvents[0].type, "connected");
+    assert.equal(initialEvents[1].type, "authorization-verified");
+    assert.equal(initialEvents[1].churchId, owner.churchId);
+    assert.equal(initialEvents[1].leaseExpiresAt - initialEvents[1].serverNow, 24 * 60 * 60 * 1000);
 
     const request = createReq({
       headers: context.headers,
@@ -2660,7 +2661,7 @@ test("Services plan stream authorizes Services viewers without granting Teams SS
     const events = stream.writes
       .filter((write) => write.startsWith("data: "))
       .map((write) => JSON.parse(write.slice("data: ".length).trim()));
-    assert.deepEqual(events.at(-1), { type: "service-plans-invalidated" });
+    assert.ok(events.some((event) => event.type === "service-plans-invalidated"));
     assert.equal(JSON.stringify(events).includes("private"), false);
     stream.close();
   }
@@ -4606,17 +4607,28 @@ test("assignment batch skips a genuine concurrent cell and applies only matching
       },
     ],
   };
+  const batchStartedAt = performance.now();
   const result = await callHandler(authHandlers.updateTeamScheduleAssignmentsBatch, {
     context,
     params: { scheduleId },
     body: requestBody,
   });
+  const batchElapsedMs = performance.now() - batchStartedAt;
 
   assert.equal(result.statusCode, 200);
   assert.deepEqual(result.payload.accepted, [{ serviceId: occurrenceId, positionSlotKey: vocalKey }]);
   assert.deepEqual(result.payload.skipped, [{ serviceId: occurrenceId, positionSlotKey: keysKey }]);
   assert.equal(result.payload.schedule.assignments[occurrenceId][vocalKey], undefined);
   assert.deepEqual(result.payload.schedule.assignments[occurrenceId][keysKey], concurrentCell);
+  t.diagnostic(JSON.stringify({
+    syncFixture: "2-cell assignment batch with 1 concurrent edit",
+    request: "batch schedule assignment",
+    requestBytes: Buffer.byteLength(JSON.stringify(requestBody)),
+    responseBytes: Buffer.byteLength(JSON.stringify(result.payload)),
+    handlerMs: Number(batchElapsedMs.toFixed(2)),
+    acceptedCells: result.payload.accepted.length,
+    skippedCells: result.payload.skipped.length,
+  }));
 
   // Another editor can independently set a skipped cell to the Undo target.
   // A retry must replay the original decision rather than treating that value
@@ -11057,7 +11069,9 @@ test("teams bootstrap summarizes schedules outside the hydration window", async 
   });
 
   // Default (older clients): every schedule still arrives fully hydrated.
+  const fullBootstrapStartedAt = performance.now();
   const full = await callHandler(authHandlers.getTeamsBootstrap, { context });
+  const fullBootstrapElapsedMs = performance.now() - fullBootstrapStartedAt;
   const fullDistant = full.payload.schedules.find(
     (schedule) => schedule.scheduleId === distant.scheduleId,
   );
@@ -11070,10 +11084,12 @@ test("teams bootstrap summarizes schedules outside the hydration window", async 
   );
 
   // Opt-in: in-window schedules keep assignments, out-of-window are summarized.
+  const summaryBootstrapStartedAt = performance.now();
   const summary = await callHandler(authHandlers.getTeamsBootstrap, {
     context,
     query: { schedules: "summary" },
   });
+  const summaryBootstrapElapsedMs = performance.now() - summaryBootstrapStartedAt;
   const summaryCurrent = summary.payload.schedules.find(
     (schedule) => schedule.scheduleId === current.scheduleId,
   );
@@ -11105,6 +11121,14 @@ test("teams bootstrap summarizes schedules outside the hydration window", async 
   assert.equal(summaryDistant.occurrences.length, 1);
   assert.ok(summary.payload.scheduleHydrationWindow.startDate);
   assert.ok(summary.payload.scheduleHydrationWindow.endDate);
+  t.diagnostic(JSON.stringify({
+    syncFixture: "2 schedules, 1 team, 1 assigned member",
+    request: "REST bootstrap",
+    fullPayloadBytes: Buffer.byteLength(JSON.stringify(full.payload)),
+    fullHandlerMs: Number(fullBootstrapElapsedMs.toFixed(2)),
+    summarizedPayloadBytes: Buffer.byteLength(JSON.stringify(summary.payload)),
+    summarizedHandlerMs: Number(summaryBootstrapElapsedMs.toFixed(2)),
+  }));
 });
 
 test("schedule hydration window clamps month-end dates instead of rolling over", async (t) => {
@@ -11180,10 +11204,12 @@ test("schedule detail hydrates one schedule plus overlapping other-team schedule
     monthsFromNow: 18,
   });
 
+  const detailStartedAt = performance.now();
   const detail = await callHandler(authHandlers.getTeamScheduleDetail, {
     context,
     params: { scheduleId: target.scheduleId },
   });
+  const detailElapsedMs = performance.now() - detailStartedAt;
   assert.equal(detail.statusCode, 200);
   assert.equal(detail.payload.schedule.scheduleId, target.scheduleId);
   assert.equal(
@@ -11214,6 +11240,13 @@ test("schedule detail hydrates one schedule plus overlapping other-team schedule
     ),
     media.memberIds.Grace,
   );
+  t.diagnostic(JSON.stringify({
+    syncFixture: "3 schedules across 2 teams, including 1 overlap",
+    request: "targeted schedule detail",
+    responseBytes: Buffer.byteLength(JSON.stringify(detail.payload)),
+    handlerMs: Number(detailElapsedMs.toFixed(2)),
+    hydratedSchedules: 2,
+  }));
 });
 
 test("schedule detail rejects a schedule from another church", async (t) => {

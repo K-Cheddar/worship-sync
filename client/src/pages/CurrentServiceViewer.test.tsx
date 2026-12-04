@@ -230,6 +230,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "connected",
       connectionFailure: null,
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
   });
 
@@ -289,6 +291,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "disconnected",
       connectionFailure: "network",
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
     jest.mocked(getServicePlanViewer).mockResolvedValue({
       success: true,
@@ -967,6 +971,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "disconnected",
       connectionFailure: "network",
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
     jest.mocked(getServicePlanViewer).mockResolvedValue({
       success: true,

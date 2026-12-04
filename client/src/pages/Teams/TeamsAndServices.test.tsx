@@ -67,6 +67,10 @@ import { serviceDateTimeInTimeZone } from "../../utils/teamScheduleOccurrences";
 import type { AuthenticatedSseHandlers } from "../../utils/authenticatedSse";
 import { PAGE_APPEARANCES } from "../pageAppearances";
 import { getLucideIconInnerMarkup } from "../../test/lucideIconTestUtils";
+import {
+  clearRestrictedAuthorizationLease,
+  storeRestrictedAuthorizationLease,
+} from "../../utils/restrictedAuthorizationLease";
 
 const mockTeamsSseConnections: Array<{
   path: string;
@@ -566,16 +570,38 @@ const renderTeams = (
   initialEntry: string | { pathname: string; state?: unknown } = "/teams-and-services",
   contextOverrides: Record<string, unknown> = {},
   captureShadowRetry = false,
+  seedAuthorizationLeases = true,
 ) => {
   const ToastObserver = captureShadowRetry ? CaptureShadowRetry : Fragment;
+  let context = createMockGlobalContext(contextOverrides);
+  const refreshAuthorizationLeaseFixtures = () => {
+    context = createMockGlobalContext(contextOverrides);
+    const churchId = String(context.churchId || "");
+    const subjectId = String(context.sessionKind) === "workstation"
+      ? `workstation:${(context.device as { deviceId?: string } | null)?.deviceId || ""}`
+      : context.userId
+        ? `human:${String(context.userId)}`
+        : "";
+    if (!churchId || !subjectId) return;
+    if (!seedAuthorizationLeases) {
+      for (const capability of ["teams", "services"] as const) {
+        clearRestrictedAuthorizationLease({ capability, churchId, subjectId });
+      }
+      return;
+    }
+    const serverNow = Date.now();
+    for (const capability of ["teams", "services"] as const) {
+      storeRestrictedAuthorizationLease(
+        { capability, churchId, subjectId },
+        { capability, churchId, serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+      );
+    }
+  };
+  refreshAuthorizationLeaseFixtures();
   const tree = () => (
     <MemoryRouter initialEntries={[initialEntry]}>
       <GlobalInfoContext.Provider
-        value={
-          createMockGlobalContext(contextOverrides) as ContextType<
-            typeof GlobalInfoContext
-          >
-        }
+        value={context as ContextType<typeof GlobalInfoContext>}
       >
         <ToastProvider>
           <ToastObserver>
@@ -591,16 +617,27 @@ const renderTeams = (
   const view = render(tree());
   return {
     ...view,
-    rerenderWithCurrentTestState: () => view.rerender(tree()),
+    rerenderWithCurrentTestState: () => {
+      refreshAuthorizationLeaseFixtures();
+      return view.rerender(tree());
+    },
   };
 };
 
 const renderTeamsWithHashRouter = (initialPath: string) => {
   window.history.replaceState({}, "", `/#${initialPath}`);
+  const context = createMockGlobalContext();
+  const serverNow = Date.now();
+  for (const capability of ["teams", "services"] as const) {
+    storeRestrictedAuthorizationLease(
+      { capability, churchId: "church-1", subjectId: "human:test-user-id" },
+      { capability, churchId: "church-1", serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+    );
+  }
   return render(
     <HashRouter>
       <GlobalInfoContext.Provider
-        value={createMockGlobalContext() as ContextType<typeof GlobalInfoContext>}
+        value={context as ContextType<typeof GlobalInfoContext>}
       >
         <ToastProvider>
           <Routes>
@@ -738,6 +775,7 @@ describe("Teams", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    window.localStorage.clear();
     originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     mockTeamsSseConnections.length = 0;
     mockConnectAuthenticatedSse.mockClear();
@@ -752,6 +790,13 @@ describe("Teams", () => {
     // stay stable; production defaults to the card ("board") layout.
     window.matchMedia = makeMatchMedia(false);
     writeTeamScheduleAdminLayout("grid");
+    const serverNow = Date.now();
+    for (const capability of ["teams", "services"] as const) {
+      storeRestrictedAuthorizationLease(
+        { capability, churchId: "church-1", subjectId: "human:test-user-id" },
+        { capability, churchId: "church-1", serverNow, leaseExpiresAt: serverNow + 24 * 60 * 60 * 1000 },
+      );
+    }
     mockState = makeMockState();
     mockGetTeamsBootstrap.mockResolvedValue(
       asTeamsBootstrapResponse(baseBootstrap),
@@ -818,6 +863,28 @@ describe("Teams", () => {
       "h-[48px]",
       "min-h-[48px]",
     );
+  });
+
+  it("hides restricted Teams data when no fresh authorization lease exists", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      members: [{
+        memberId: "member-secret",
+        churchId: "church-1",
+        firstName: "Secret",
+        lastName: "Volunteer",
+        email: "private@example.test",
+        phoneNumber: "+15555550123",
+        notes: "Restricted note",
+        positionIds: [],
+        blockoutDates: [],
+      }],
+    }));
+    renderTeams("/teams-and-services", {}, false, false);
+
+    expect(await screen.findByRole("heading", { name: "Access check needed" })).toBeInTheDocument();
+    expect(screen.queryByText("Secret Volunteer")).not.toBeInTheDocument();
+    expect(screen.queryByText("Restricted note")).not.toBeInTheDocument();
   });
 
   it("confirms guest removal in-app, preserves cancel and blocks duplicate activation", async () => {
@@ -5672,12 +5739,22 @@ describe("Teams", () => {
       ...schedule,
       assignments: { [sundayOccurrenceId]: { "position-vocal::0": { primaryMemberId: "member-morgan" } } },
     };
+    mockGetTeamScheduleDetail.mockResolvedValue({
+      success: true,
+      schedule: incomingSchedule,
+      relatedSchedules: [],
+    } as never);
     act(() => {
-      scheduleStream?.handlers.onMessage(JSON.stringify({ type: "schedule-updated", schedule: incomingSchedule }));
+      scheduleStream?.handlers.onMessage(JSON.stringify({
+        type: "teams-data-changed",
+        scope: "teams",
+        scheduleIds: [schedule.scheduleId],
+      }));
     });
 
-    expect(staffingSummary).toHaveTextContent("1 / 2");
+    await waitFor(() => expect(staffingSummary).toHaveTextContent("1 / 2"));
     expect(staffingSummary).toHaveTextContent("1Position open");
+    expect(mockGetTeamScheduleDetail).toHaveBeenCalledWith("church-1", schedule.scheduleId);
   });
 
   it("publishes a Draft before opening send choices and keeps sending explicit", async () => {

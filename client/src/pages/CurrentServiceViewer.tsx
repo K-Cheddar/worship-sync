@@ -249,6 +249,7 @@ type ViewerData = {
   isLoadingPlan: boolean;
   planError: string | null;
   liveConnectionState: ServicePlanLiveConnectionState;
+  authorizationFresh: boolean;
   refresh: () => Promise<boolean>;
 };
 
@@ -485,6 +486,24 @@ const useCurrentServiceViewerData = (
         }
         return;
       }
+      if (event.type === "authorization-expired") {
+        detailRequestIdRef.current += 1;
+        planCacheRef.current.clear();
+        refreshInFlightRef.current = null;
+        if (activePlanKey) {
+          setPlanState({
+            kind: "error",
+            scopeKey,
+            planKey: activePlanKey,
+            plan: null,
+            publicSnapshot: null,
+            message: "Reconnect to check your access before viewing this service.",
+          });
+        } else {
+          setPlanState({ kind: "idle" });
+        }
+        return;
+      }
       if (event.type === "service-plan-templates-invalidated") return true;
       if (isServicePlanInvalidationEvent(event)) {
         if (event.type === "service-plan-removed") {
@@ -500,7 +519,7 @@ const useCurrentServiceViewerData = (
     [activePlanKey, refresh, scopeKey],
   );
 
-  const { connectionState: liveConnectionState } = useServicePlanLiveSync(
+  const { connectionState: liveConnectionState, authorizationFresh } = useServicePlanLiveSync(
     churchId,
     handleStreamEvent,
     canViewServices,
@@ -539,6 +558,7 @@ const useCurrentServiceViewerData = (
         : null,
     isLoadingPlan: currentPlanState.kind === "loading",
     liveConnectionState,
+    authorizationFresh,
     planError:
       currentPlanState.kind === "error" ? currentPlanState.message : null,
     refresh: () => refresh({ force: true }),
@@ -759,6 +779,26 @@ const CurrentServiceViewer = () => {
             This account does not have access to saved service plans. Ask a church
             administrator for service-plan viewing access.
           </p>
+        </section>
+      </CurrentServiceViewerFrame>
+    );
+  }
+
+  if (!data.authorizationFresh) {
+    return (
+      <CurrentServiceViewerFrame topBar={topBar}>
+        <section role="alert" className="rounded-xl border border-neutral-700 bg-neutral-900/95 p-6 text-neutral-200 shadow-lg">
+          <h1 className="text-xl font-semibold">Access check needed</h1>
+          <p className="mt-2 text-sm text-neutral-300">
+            This information is hidden until WorshipSync can confirm your access.
+          </p>
+          <Button
+            variant="secondary"
+            onClick={() => window.location.reload()}
+            className="mt-4 cursor-pointer"
+          >
+            Try again
+          </Button>
         </section>
       </CurrentServiceViewerFrame>
     );

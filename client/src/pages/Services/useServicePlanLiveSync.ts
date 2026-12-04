@@ -1,13 +1,20 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { GlobalInfoContext } from "../../context/globalInfo";
+import { useRestrictedAuthorizationLease } from "../../hooks/useRestrictedAuthorizationLease";
 import {
   connectAuthenticatedSse,
   type AuthenticatedSseFailure,
 } from "../../utils/authenticatedSse";
+import {
+  clearRestrictedAuthorizationLease,
+  publishRestrictedAuthorizationLease,
+} from "../../utils/restrictedAuthorizationLease";
 
 export type ServicePlanStreamEvent =
   | { type: "connected"; churchId?: string }
   | { type: "access-revoked" }
+  | { type: "authorization-verified"; churchId: string; serverNow: number; leaseExpiresAt: number }
+  | { type: "authorization-expired" }
   | { type: "service-plans-invalidated"; revision?: number }
   | { type: "service-plan-templates-invalidated"; revision?: number }
   | { type: "stream-revisions"; revisions: Partial<Record<"teams" | "service-plans" | "templates", number>>; trusted: boolean; initial: boolean }
@@ -43,6 +50,23 @@ export const useServicePlanLiveSync = (
 ) => {
   const authContext = useContext(GlobalInfoContext);
   const onMessageRef = useRef(onMessage);
+  const leaseSubjectId = authContext?.sessionKind === "workstation"
+    ? `workstation:${authContext?.device?.deviceId || ""}`
+    : authContext?.userId
+      ? `human:${authContext.userId}`
+      : "";
+  const authorizationLeaseScope = useMemo(
+    () => churchId && leaseSubjectId
+      ? { capability: "services" as const, churchId, subjectId: leaseSubjectId }
+      : null,
+    [churchId, leaseSubjectId],
+  );
+  const authorizationLease = useRestrictedAuthorizationLease(
+    authorizationLeaseScope,
+    () => {
+      Promise.resolve(onMessageRef.current({ type: "authorization-expired" })).catch(() => {});
+    },
+  );
   const [connectionState, setConnectionState] =
     useState<ServicePlanLiveConnectionState>("connecting");
   const [connectionFailure, setConnectionFailure] =
@@ -60,9 +84,19 @@ export const useServicePlanLiveSync = (
       templates: null,
     };
     let messageQueue = Promise.resolve();
+    let closeStream = () => {};
+    const handleConfirmedRevocation = () => {
+      if (accessRevoked || disposed) return;
+      accessRevoked = true;
+      if (authorizationLeaseScope) clearRestrictedAuthorizationLease(authorizationLeaseScope);
+      setConnectionState("unavailable");
+      setConnectionFailure("permission");
+      closeStream();
+      Promise.resolve(onMessageRef.current({ type: "access-revoked" })).catch(() => {});
+    };
     const queueMessage = (event: ServicePlanStreamEvent) => {
       messageQueue = messageQueue.then(async () => {
-        if (disposed) return;
+        if (disposed || accessRevoked) return;
         let deliveredEvent = event;
         let revisionToReconcile: { family: "service-plans" | "templates"; revision: number } | null = null;
         if (event.type === "stream-revisions") {
@@ -83,7 +117,7 @@ export const useServicePlanLiveSync = (
               ? { type: "service-plans-invalidated", revision }
               : { type: "service-plan-templates-invalidated", revision };
             const reconciled = await onMessageRef.current(familyEvent);
-            if (reconciled === true) lastReconciledRevisions[family] = revision;
+            if (!accessRevoked && reconciled === true) lastReconciledRevisions[family] = revision;
           }
           return;
         } else if (
@@ -99,7 +133,7 @@ export const useServicePlanLiveSync = (
         }
         try {
           const reconciled = await onMessageRef.current(deliveredEvent);
-          if (reconciled === true && revisionToReconcile !== null) {
+          if (!accessRevoked && reconciled === true && revisionToReconcile !== null) {
             lastReconciledRevisions[revisionToReconcile.family] = revisionToReconcile.revision;
           }
         } catch {
@@ -116,7 +150,7 @@ export const useServicePlanLiveSync = (
       return undefined;
     }
 
-    const close = connectAuthenticatedSse(
+    closeStream = connectAuthenticatedSse(
       `api/churches/${encodeURIComponent(churchId)}/services/stream`,
       {
         onOpen: () => {
@@ -135,9 +169,7 @@ export const useServicePlanLiveSync = (
           ) {
             setConnectionState("unavailable");
             if (failure.kind === "permission") {
-              accessRevoked = true;
-              close();
-              onMessageRef.current({ type: "access-revoked" });
+              handleConfirmedRevocation();
             }
             return;
           }
@@ -147,11 +179,24 @@ export const useServicePlanLiveSync = (
           if (disposed || accessRevoked) return;
           try {
             const event = JSON.parse(rawData) as ServicePlanStreamEvent;
+            if (event.type === "authorization-verified") {
+              if (
+                typeof event.churchId === "string" &&
+                Number.isSafeInteger(event.serverNow) &&
+                Number.isSafeInteger(event.leaseExpiresAt)
+              ) {
+                publishRestrictedAuthorizationLease({
+                  capability: "services",
+                  churchId: event.churchId,
+                  serverNow: event.serverNow as number,
+                  leaseExpiresAt: event.leaseExpiresAt as number,
+                });
+              }
+              return;
+            }
             if (event.type === "access-revoked") {
-              accessRevoked = true;
-              setConnectionState("unavailable");
-              setConnectionFailure("permission");
-              close();
+              handleConfirmedRevocation();
+              return;
             }
             queueMessage(event);
           } catch {
@@ -163,7 +208,7 @@ export const useServicePlanLiveSync = (
 
     return () => {
       disposed = true;
-      close();
+      closeStream();
     };
   }, [
     authContext?.access,
@@ -176,7 +221,8 @@ export const useServicePlanLiveSync = (
     authContext?.userId,
     canViewServices,
     churchId,
+    authorizationLeaseScope,
   ]);
 
-  return { connectionState, connectionFailure };
+  return { connectionState, connectionFailure, ...authorizationLease };
 };
