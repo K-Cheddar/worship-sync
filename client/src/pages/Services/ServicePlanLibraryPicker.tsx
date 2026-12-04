@@ -154,8 +154,10 @@ const ServicePlanLibraryPicker = ({
               allDocs={allSongDocs}
               searchValue={songQuery}
               setSearchValue={setSongQuery}
+              usageContext="selection"
               onAddItem={handleAttachSong}
               addButtonLabel="Attach"
+              createButtonLabel="Create a new song"
               showDelete={false}
               showCreateAndExternal
               onCreateNew={openCreateSong}

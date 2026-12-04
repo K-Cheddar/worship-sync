@@ -20,6 +20,7 @@ import { GlobalInfoContext } from "../context/globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
 import { usePwaInstallPrompt } from "../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../utils/platform";
+import { isCapacitorNative } from "../utils/environment";
 
 jest.mock("../utils/devFeatures", () => ({
   isCreateChurchUiEnabled: () => true,
@@ -27,6 +28,7 @@ jest.mock("../utils/devFeatures", () => ({
 
 jest.mock("../utils/environment", () => ({
   isElectron: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() => false),
 }));
 
 jest.mock("../utils/platform", () => ({
@@ -49,6 +51,7 @@ jest.mock("../hooks/usePwaInstallPrompt", () => ({
 
 const mockUsePwaInstallPrompt = jest.mocked(usePwaInstallPrompt);
 const mockGetAppOs = jest.mocked(getAppOs);
+const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
 
 const LoginReturnPathProbe = () => {
   const location = useLocation();
@@ -101,6 +104,34 @@ describe("AppEntry", () => {
       isStandalone: false,
     });
     mockGetAppOs.mockReturnValue("windows");
+    mockIsCapacitorNative.mockReturnValue(false);
+  });
+
+  it("uses native preparation messaging and hides code pairing", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    render(
+      <GlobalInfoContext.Provider
+        value={
+          createMockGlobalContext({
+            loginState: "idle",
+            sessionKind: null,
+            authServerStatus: "online",
+          }) as any
+        }
+      >
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<AppEntry />} />
+          </Routes>
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Prepare every part of worship" })).toBeInTheDocument();
+    expect(screen.getByText("Song library")).toBeInTheDocument();
+    expect(screen.getByText("Service plans")).toBeInTheDocument();
+    expect(screen.queryByText("Live presentation")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Link with code/i })).not.toBeInTheDocument();
   });
 
   it("shows the product landing with a header Sign in action", async () => {

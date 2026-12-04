@@ -16,6 +16,7 @@ import {
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { createMockGlobalContext } from "../../test/mocks";
 import * as firebaseApps from "../../firebase/apps";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 const navigateMock = jest.fn();
 const createUserWithEmailAndPasswordMock = jest.fn<any, any[]>();
@@ -164,6 +165,10 @@ describe("InviteAccept", () => {
     cancelInviteSmsConsentMock.mockResolvedValue({ success: true, cancelled: true });
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it("keeps Home available in the shared menu while accepting an invite", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -191,6 +196,21 @@ describe("InviteAccept", () => {
         { timeout: 5000 },
       ),
     ).toBeInTheDocument();
+  });
+
+  it("keeps email and password invite acceptance while hiding unsupported native providers", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+
+    renderPage();
+
+    expect(await screen.findByLabelText(/Email/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Password/i, { selector: "input" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept invite" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue with Google" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue with Microsoft" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Google and Microsoft sign-in aren’t available in this app yet/)).toBeInTheDocument();
   });
 
   it("redirects provider collisions to login so the existing method can link", async () => {

@@ -31,6 +31,21 @@ import {
   setWorkstationToken,
   setWorkstationSessionOperatorName,
 } from "./authStorage";
+const mockCapacitorNative = { value: false };
+const mockNativeSecureValues = new Map<string, string>();
+jest.mock("./environment", () => ({
+  isCapacitorNative: () => mockCapacitorNative.value,
+}));
+jest.mock("./secureNativeStorage", () => ({
+  initializeNativeSecureStorage: jest.fn(async () => undefined),
+  getNativeSecureString: jest.fn(async (key: string) => mockNativeSecureValues.get(key) ?? null),
+  setNativeSecureString: jest.fn(async (key: string, value: string) => {
+    mockNativeSecureValues.set(key, value);
+  }),
+  removeNativeSecureValue: jest.fn(async (key: string) => {
+    mockNativeSecureValues.delete(key);
+  }),
+}));
 
 const RUNTIME_SESSION_ID_KEY = "worshipsync_runtime_session_id";
 const WORKSTATION_OPERATOR_BINDING_KEY =
@@ -210,6 +225,8 @@ describe("authStorage human API token", () => {
   let localMock: ReturnType<typeof memoryStorage>;
 
   beforeEach(() => {
+    mockCapacitorNative.value = false;
+    mockNativeSecureValues.clear();
     localMock = memoryStorage();
     Object.defineProperty(window, "localStorage", {
       value: localMock,
@@ -225,6 +242,19 @@ describe("authStorage human API token", () => {
     clearHumanApiToken();
     expect(getHumanApiToken()).toBe("");
     expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();
+  });
+
+  it("keeps the Capacitor bearer token in secure storage only", async () => {
+    mockCapacitorNative.value = true;
+    await setHumanApiToken("wsh_native_token");
+    expect(getHumanApiToken()).toBe("wsh_native_token");
+    expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();
+    expect(mockNativeSecureValues.get(HUMAN_API_TOKEN_KEY)).toBe("wsh_native_token");
+
+    await clearHumanApiToken();
+    expect(getHumanApiToken()).toBeNull();
+    expect(mockNativeSecureValues.has(HUMAN_API_TOKEN_KEY)).toBe(false);
+    mockCapacitorNative.value = false;
   });
 });
 

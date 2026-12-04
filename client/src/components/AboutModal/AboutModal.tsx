@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
+import { App } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
 import Modal from "../Modal/Modal";
 import Button from "../Button/Button";
 import { getAppVersion } from "../../utils/environment";
@@ -7,10 +9,16 @@ import {
   getServerVersion,
   isNewerVersion,
 } from "../../utils/versionUtils";
-import { isElectron } from "../../utils/environment";
 import * as serviceWorkerRegistration from "../../serviceWorkerRegistration";
 import { Download, RefreshCw, RotateCw } from "lucide-react";
 import { humanizeUpdateError } from "./updateMessages";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  fetchLatestAndroidRelease,
+  isAndroidUpdateAvailable,
+  type AndroidReleaseInfo,
+} from "../../utils/githubRelease";
+import { openAndroidReleaseDownload } from "../../utils/androidExternalBrowser";
 
 type UpdateStatus =
   | "idle"
@@ -25,6 +33,14 @@ type DesktopUpdateCaps = {
   manualReleaseDownload: boolean;
 };
 
+type AndroidReleaseStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "current"
+  | "notPublished"
+  | "unavailable";
+
 interface AboutModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -36,7 +52,10 @@ const AboutModal = ({
   onClose,
   updateReadyVersion = "",
 }: AboutModalProps) => {
+  const capabilities = getPlatformCapabilities();
   const [version, setVersion] = useState<string>("");
+  const [nativeBuildNumber, setNativeBuildNumber] = useState("");
+  const [backendVersion, setBackendVersion] = useState<string | null>(null);
   const [latestVersion, setLatestVersion] = useState<string | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateError, setUpdateError] = useState<string>("");
@@ -50,6 +69,13 @@ const AboutModal = ({
   const [isRestartingInstall, setIsRestartingInstall] = useState(false);
   const [isOpeningReleaseDownload, setIsOpeningReleaseDownload] =
     useState(false);
+  const [androidReleaseStatus, setAndroidReleaseStatus] =
+    useState<AndroidReleaseStatus>("idle");
+  const [latestAndroidRelease, setLatestAndroidRelease] =
+    useState<AndroidReleaseInfo | null>(null);
+  const [isOpeningAndroidDownload, setIsOpeningAndroidDownload] =
+    useState(false);
+  const [androidDownloadError, setAndroidDownloadError] = useState("");
 
   useEffect(() => {
     if (!isOpen) {
@@ -57,52 +83,127 @@ const AboutModal = ({
       setUpdateError("");
       setUpdateMessage("");
       setLatestVersion(null);
+      setNativeBuildNumber("");
+      setBackendVersion(null);
       setReloadMessage("");
       setIsGettingLatestVersion(false);
       setUpdateCaps(null);
       setIsRestartingInstall(false);
       setIsOpeningReleaseDownload(false);
+      setAndroidReleaseStatus("idle");
+      setLatestAndroidRelease(null);
+      setIsOpeningAndroidDownload(false);
+      setAndroidDownloadError("");
     }
   }, [isOpen]);
 
   useEffect(() => {
-    if (isOpen) {
-      const fetchVersion = async () => {
-        if (isElectron()) {
-          const electronVersion = await getAppVersion();
-          setVersion(electronVersion || "");
-        } else {
-          const buildVersion = getBuildTimeVersion();
-          setVersion(buildVersion);
-          const serverVersion = await getServerVersion();
-          if (serverVersion) {
-            setLatestVersion(serverVersion);
-            if (serverVersion !== buildVersion) {
-              setVersion(buildVersion);
+    if (!isOpen) return undefined;
+    let cancelled = false;
+
+    const fetchVersion = async () => {
+      if (capabilities.nativeAppInfo) {
+        try {
+          const info = await App.getInfo();
+          if (!cancelled) {
+            setVersion(info.version || "");
+            setNativeBuildNumber(info.build || "");
+          }
+          if (Capacitor.getPlatform() === "android") {
+            const installedVersionCode = Number(info.build);
+            if (
+              !Number.isSafeInteger(installedVersionCode) ||
+              installedVersionCode < 1
+            ) {
+              if (!cancelled) setAndroidReleaseStatus("unavailable");
             } else {
-              setVersion(serverVersion);
+              if (!cancelled) setAndroidReleaseStatus("checking");
+              const result = await fetchLatestAndroidRelease();
+              if (!cancelled) {
+                if (result.status === "unavailable") {
+                  setAndroidReleaseStatus("unavailable");
+                } else if (result.status === "none") {
+                  setAndroidReleaseStatus("notPublished");
+                } else {
+                  setLatestAndroidRelease(result.release);
+                  setAndroidReleaseStatus(
+                    isAndroidUpdateAvailable(
+                      installedVersionCode,
+                      result.release,
+                    )
+                      ? "available"
+                      : "current",
+                  );
+                }
+              }
+            }
+          }
+        } catch {
+          if (!cancelled) {
+            setVersion("");
+            setNativeBuildNumber("");
+            if (Capacitor.getPlatform() === "android") {
+              setAndroidReleaseStatus("unavailable");
             }
           }
         }
-      };
-      fetchVersion();
+        const serverVersion = await getServerVersion();
+        if (!cancelled) setBackendVersion(serverVersion);
+        return;
+      }
+
+      if (capabilities.desktopUpdates) {
+        const electronVersion = await getAppVersion();
+        if (!cancelled) setVersion(electronVersion || "");
+        return;
+      }
+
+      const buildVersion = getBuildTimeVersion();
+      setVersion(buildVersion);
+      const serverVersion = await getServerVersion();
+      if (cancelled || !serverVersion) return;
+      setLatestVersion(serverVersion);
+      if (serverVersion === buildVersion) setVersion(serverVersion);
+    };
+
+    void fetchVersion();
+    return () => {
+      cancelled = true;
+    };
+  }, [capabilities.desktopUpdates, capabilities.nativeAppInfo, isOpen]);
+
+  const handleOpenAndroidReleaseDownload = useCallback(async () => {
+    if (
+      !capabilities.nativeAppInfo ||
+      Capacitor.getPlatform() !== "android" ||
+      androidReleaseStatus !== "available" ||
+      !latestAndroidRelease
+    ) return;
+    setIsOpeningAndroidDownload(true);
+    setAndroidDownloadError("");
+    try {
+      await openAndroidReleaseDownload(latestAndroidRelease.apkUrl);
+    } catch {
+      setAndroidDownloadError("Could not open the Android download. Try again.");
+    } finally {
+      setIsOpeningAndroidDownload(false);
     }
-  }, [isOpen]);
+  }, [androidReleaseStatus, capabilities.nativeAppInfo, latestAndroidRelease]);
 
   useEffect(() => {
-    if (!isOpen || !updateReadyVersion) {
+    if (!isOpen || !updateReadyVersion || capabilities.nativeAppInfo) {
       return;
     }
 
     setUpdateVersion(updateReadyVersion);
     setUpdateStatus("updateDownloaded");
     setDownloadPercent(100);
-  }, [isOpen, updateReadyVersion]);
+  }, [capabilities.nativeAppInfo, isOpen, updateReadyVersion]);
 
   useEffect(() => {
     if (
       !isOpen ||
-      !isElectron() ||
+      !capabilities.desktopUpdates ||
       !window.electronAPI?.getDesktopUpdateCapabilities
     ) {
       return;
@@ -123,10 +224,10 @@ const AboutModal = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen]);
+  }, [capabilities.desktopUpdates, isOpen]);
 
   const handleCheckForUpdates = useCallback(async () => {
-    if (!isElectron() || !window.electronAPI?.checkForUpdates) return;
+    if (!capabilities.desktopUpdates || !window.electronAPI?.checkForUpdates) return;
     setUpdateStatus("checking");
     setUpdateError("");
     try {
@@ -164,10 +265,10 @@ const AboutModal = ({
         ),
       );
     }
-  }, [version]);
+  }, [capabilities.desktopUpdates, version]);
 
   const handleRestartToInstall = useCallback(async () => {
-    if (!isElectron() || !window.electronAPI?.installUpdate) return;
+    if (!capabilities.desktopUpdates || !window.electronAPI?.installUpdate) return;
     setIsRestartingInstall(true);
     setUpdateError("");
     try {
@@ -185,10 +286,10 @@ const AboutModal = ({
     } finally {
       setIsRestartingInstall(false);
     }
-  }, []);
+  }, [capabilities.desktopUpdates]);
 
   const handleOpenDesktopReleaseDownload = useCallback(async () => {
-    if (!isElectron() || !window.electronAPI?.openDesktopReleaseDownload) {
+    if (!capabilities.desktopUpdates || !window.electronAPI?.openDesktopReleaseDownload) {
       return;
     }
     setIsOpeningReleaseDownload(true);
@@ -209,10 +310,10 @@ const AboutModal = ({
     } finally {
       setIsOpeningReleaseDownload(false);
     }
-  }, []);
+  }, [capabilities.desktopUpdates]);
 
   const handleGetLatestVersion = useCallback(async () => {
-    if (isElectron()) return;
+    if (!capabilities.webUpdates) return;
     setIsGettingLatestVersion(true);
     setReloadMessage("");
     try {
@@ -236,12 +337,12 @@ const AboutModal = ({
     } finally {
       setIsGettingLatestVersion(false);
     }
-  }, []);
+  }, [capabilities.webUpdates]);
 
   useEffect(() => {
     if (
       !isOpen ||
-      !isElectron() ||
+      !capabilities.desktopUpdates ||
       !window.electronAPI ||
       !updateCaps?.autoUpdate
     ) {
@@ -286,10 +387,10 @@ const AboutModal = ({
       unsubProgress?.();
       unsubError?.();
     };
-  }, [isOpen, updateCaps?.autoUpdate]);
+  }, [capabilities.desktopUpdates, isOpen, updateCaps?.autoUpdate]);
 
   const showDesktopUpdateSection =
-    isElectron() &&
+    capabilities.desktopUpdates &&
     updateCaps != null &&
     (updateCaps.autoUpdate || updateCaps.manualReleaseDownload);
 
@@ -297,8 +398,53 @@ const AboutModal = ({
     <Modal isOpen={isOpen} onClose={onClose} title="About WorshipSync" size="sm">
       <div className="text-center py-4">
         <h3 className="text-2xl font-bold text-white mb-2">WorshipSync</h3>
-        <p className="text-gray-300 mb-4">Version {version}</p>
-        {!isElectron() &&
+        <p className="text-gray-300 mb-2">
+          Version {version || "information unavailable"}
+        </p>
+        {capabilities.nativeAppInfo && nativeBuildNumber ? (
+          <p className="text-gray-400 mb-2 text-sm">Build {nativeBuildNumber}</p>
+        ) : null}
+        {capabilities.nativeAppInfo && backendVersion ? (
+          <p className="text-gray-400 mb-4 text-sm">Backend version {backendVersion}</p>
+        ) : null}
+        {capabilities.nativeAppInfo && Capacitor.getPlatform() === "android" ? (
+          <section className="border-t border-gray-700 pt-4 mt-4 w-full space-y-3" aria-live="polite">
+            <h4 className="text-sm font-semibold text-white">Android app</h4>
+            {androidReleaseStatus === "checking" ? (
+              <p className="text-sm text-gray-400">Checking for an Android update…</p>
+            ) : null}
+            {androidReleaseStatus === "available" && latestAndroidRelease ? (
+              <>
+                <p className="text-sm text-gray-300">
+                  Android version {latestAndroidRelease.versionName} is available. Opening the download will not install it; open the downloaded APK to apply the update.
+                </p>
+                {androidDownloadError ? <p className="text-sm text-red-400">{androidDownloadError}</p> : null}
+                <Button
+                  variant="cta"
+                  onClick={() => void handleOpenAndroidReleaseDownload()}
+                  svg={Download}
+                  className="w-full justify-center gap-2"
+                  isLoading={isOpeningAndroidDownload}
+                  disabled={isOpeningAndroidDownload}
+                >
+                  Download update
+                </Button>
+              </>
+            ) : null}
+            {androidReleaseStatus === "current" && latestAndroidRelease ? (
+              <p className="text-sm text-gray-400">
+                Latest official Android version: {latestAndroidRelease.versionName}. No newer APK is available for this installation.
+              </p>
+            ) : null}
+            {androidReleaseStatus === "notPublished" ? (
+              <p className="text-sm text-gray-400">No Android APK is available in an official release yet.</p>
+            ) : null}
+            {androidReleaseStatus === "unavailable" ? (
+              <p className="text-sm text-gray-400">Could not check Android releases. Check your connection and open About again to retry.</p>
+            ) : null}
+          </section>
+        ) : null}
+        {capabilities.webUpdates &&
           latestVersion &&
           latestVersion !== version &&
           isNewerVersion(latestVersion, version) && (
@@ -309,7 +455,7 @@ const AboutModal = ({
         <p className="text-gray-400 text-sm mb-4">
           From planning to presentation - worship in sync
         </p>
-        {!isElectron() &&
+        {capabilities.webUpdates &&
           latestVersion &&
           isNewerVersion(latestVersion, version) && (
             <div className="border-t border-gray-700 pt-4 mt-4 w-full flex flex-col gap-2 items-center">

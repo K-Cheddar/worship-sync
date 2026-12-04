@@ -377,6 +377,7 @@ describe("FilteredItems", () => {
   });
 
   it("keeps a sorted row's lyrics expansion action attached to its source result", async () => {
+    const user = userEvent.setup();
     const sourceItems = [
       { _id: "z-song", name: "Zulu Chorus Song", type: "song", listId: "z-song", matchedWords: "red chorus passage" },
       { _id: "a-song", name: "Alpha Song", type: "song", listId: "a-song", matchedWords: "blue chorus passage" },
@@ -405,7 +406,8 @@ describe("FilteredItems", () => {
     expect(sortedRows[0]).toHaveTextContent(/blue chorus passage/i);
     expect(sortedRows[1]).not.toHaveTextContent(/red chorus passage/i);
 
-    fireEvent.click(within(sortedRows[0]).getAllByRole("button")[0]);
+    await user.click(within(sortedRows[0]).getByRole("button", { name: "Actions for Alpha Song" }));
+    await user.click(screen.getByRole("menuitem", { name: /Hide lyrics/ }));
 
     const updatedRows = within(results).getAllByRole("listitem");
     expect(updatedRows[0]).not.toHaveTextContent(/blue chorus passage/i);
@@ -450,7 +452,9 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    const selectAll = await screen.findByRole("checkbox", { name: "Select all results" });
+    expect(screen.queryByRole("checkbox", { name: /^Select Custom/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select" }));
+    const selectAll = await screen.findByRole("button", { name: "Select all" });
     await waitFor(() => expect(selectAll).toBeEnabled());
     await user.click(selectAll);
     expect(screen.getByText("Delete selected (35)")).toBeInTheDocument();
@@ -459,8 +463,8 @@ describe("FilteredItems", () => {
     fireEvent.change(screen.getByLabelText(/Search/), { target: { value: "Custom" } });
     expect(screen.getByText("Delete selected (0)")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-search-query", "Custom"));
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select all results" })).toBeEnabled());
-    await user.click(screen.getByRole("checkbox", { name: "Select all results" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Select all" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Select all" }));
     expect(screen.getByText("Delete selected (10)")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Songs" }));
@@ -507,12 +511,13 @@ describe("FilteredItems", () => {
 
     expect(await screen.findByTitle("Amazing Grace")).toBeInTheDocument();
     expect(screen.getByText("Upcoming service")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Select" }));
     await waitFor(() => expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-search-query", "Amazing Grace"));
     await user.click(screen.getByRole("button", { name: "Search external lyrics" }));
     expect(await screen.findByText("External lyrics")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Create song" })).toBeInTheDocument();
 
-    const selectAll = await screen.findByRole("checkbox", { name: "Select all results" });
+    const selectAll = await screen.findByRole("button", { name: "Select all" });
     await waitFor(() => expect(selectAll).toBeEnabled());
     await user.click(selectAll);
     expect(screen.getByText("Delete selected (1)")).toBeInTheDocument();
@@ -580,14 +585,14 @@ describe("FilteredItems", () => {
       "border-cyan-300/50",
     );
     expect(await screen.findByTitle("The Harbor Choir")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Create a new item" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "New item" })).toHaveAttribute(
       "href",
       "/controller/create",
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Timers" }));
     await waitFor(() =>
-      expect(screen.getByRole("link", { name: "Create a new timer" })).toHaveAttribute(
+      expect(screen.getByRole("link", { name: "New timer" })).toHaveAttribute(
         "href",
         "/controller/create?type=timer&name=",
       ),
@@ -720,6 +725,7 @@ describe("FilteredItems", () => {
   });
 
   it("removes an attached MP3 from storage after deleting its song document", async () => {
+    const user = userEvent.setup();
     const audio = {
       id: "audio-1",
       key: "churches/church-1/songs/song-1/audio-1.mp3",
@@ -768,8 +774,9 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete Reference Song" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "Delete Forever" }));
+    await user.click(screen.getByRole("button", { name: "Actions for Reference Song" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete Forever" }));
 
     await waitFor(() => expect(remove).toHaveBeenCalledWith(song));
     expect(mockedDeleteSongAudio).toHaveBeenCalledWith({
@@ -780,6 +787,7 @@ describe("FilteredItems", () => {
   });
 
   it("keeps partial deletion cleanup in Activity after navigation and retries without deleting the document again", async () => {
+    const user = userEvent.setup();
     const audio = {
       id: "audio-retry",
       key: "churches/church-1/songs/song-retry/audio-retry.mp3",
@@ -827,8 +835,9 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete Retry Song" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "Delete Forever" }));
+    await user.click(screen.getByRole("button", { name: "Actions for Retry Song" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete Forever" }));
     const retry = await screen.findByRole("button", { name: "Retry unfinished deletion" });
     await waitFor(() => expect(mockedDeleteSongAudio).toHaveBeenCalledTimes(1));
 
@@ -849,6 +858,7 @@ describe("FilteredItems", () => {
   });
 
   it("pauses a late deletion completion after identity changes and never redirects it to the new database", async () => {
+    const user = userEvent.setup();
     let resolveRemove!: (value: { ok: true }) => void;
     const removePending = new Promise<{ ok: true }>((resolve) => { resolveRemove = resolve; });
     const item = { _id: "late-item", name: "Late Item", type: "free", listId: "late-item" } as any;
@@ -889,8 +899,9 @@ describe("FilteredItems", () => {
     );
     const view = render(tree(originalDb, contextValue));
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Delete Late Item" })[0]);
-    fireEvent.click(screen.getByRole("button", { name: "Delete Forever" }));
+    await user.click(screen.getByRole("button", { name: "Actions for Late Item" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete Forever" }));
     await waitFor(() => expect(originalDb.remove).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: "Navigate away" }));
     view.rerender(tree(nextDb, createMockGlobalContext({ userId: "different-user", database: "next-db" })));
@@ -902,6 +913,103 @@ describe("FilteredItems", () => {
     expect(nextDb.get).not.toHaveBeenCalled();
     expect(nextDb.remove).not.toHaveBeenCalled();
     expect(originalDb.remove).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the standalone library song-only and enables editing outside controller edit mode", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("worshipsync_presentation_controller_mode", "present");
+    const song = {
+      _id: "standalone-song",
+      name: "A Long Song Title That Can Wrap Across The Narrow Library Row",
+      type: "song",
+      selectedArrangement: 0,
+      arrangements: [{ id: "arrangement-1", name: "Default", formattedLyrics: [], songOrder: [], slides: [] }],
+      slides: [],
+      songMetadata: { artistName: "Traditional" },
+    } as any;
+    const custom = { _id: "standalone-custom", name: "Custom card", type: "free", listId: "standalone-custom" } as any;
+    const timer = { _id: "standalone-timer", name: "Ten minute timer", type: "timer", listId: "standalone-timer" } as any;
+    const db = { name: "standalone-db", get: jest.fn().mockResolvedValue(song), put: jest.fn().mockResolvedValue({ ok: true, rev: "2-saved" }) } as any;
+
+    render(
+      <Provider store={createTestStore()}>
+        <ControllerInfoContext.Provider value={createMockControllerContext({ db }) as any}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext({ access: "music" }) as any}>
+            <PresentationControllerModeProvider>
+              <MemoryRouter initialEntries={["/song-library"]}>
+                <FilteredItems
+                  list={[song, custom, timer]}
+                  type="all"
+                  heading="Songs"
+                  label="song"
+                  isLoading={false}
+                  allDocs={[song, custom, timer] as never}
+                  searchValue=""
+                  setSearchValue={jest.fn()}
+                  usageContext="standalone-song-library"
+                  libraryFilter="timer"
+                  hideHeading
+                />
+              </MemoryRouter>
+            </PresentationControllerModeProvider>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("button", { name: /View song details for A Long Song Title/ })).toBeInTheDocument();
+    expect(screen.queryByTitle("Custom card")).not.toBeInTheDocument();
+    expect(screen.queryByTitle("Ten minute timer")).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Item type filters" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Songs", level: 2 })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "New song" })).toHaveAttribute("href", "/song-library/create");
+    expect(screen.queryByRole("checkbox", { name: /^Select / })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Select" }));
+    expect(screen.getByText("0 selected")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select A Long Song Title That Can Wrap Across The Narrow Library Row" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Done" }));
+
+    await user.click(screen.getByRole("button", { name: "Actions for A Long Song Title That Can Wrap Across The Narrow Library Row" }));
+    expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Edit song" }));
+    const songDetails = await screen.findByRole("dialog", {
+      name: `Song details — ${song.name}`,
+    });
+    expect(within(songDetails).queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
+  });
+
+  it("keeps standalone details available but hides song mutations without edit permission", async () => {
+    const song = { _id: "view-only-standalone-song", name: "View-only Song", type: "song", arrangements: [], slides: [] } as any;
+    render(
+      <Provider store={createTestStore()}>
+        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext({ access: "view" }) as any}>
+            <MemoryRouter>
+              <FilteredItems
+                list={[song]}
+                type="all"
+                heading="Songs"
+                label="song"
+                isLoading={false}
+                allDocs={[song] as never}
+                searchValue=""
+                setSearchValue={jest.fn()}
+                usageContext="standalone-song-library"
+              />
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    expect(await screen.findByRole("button", { name: "View song details for View-only Song" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "New song" })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Actions for View-only Song" }));
+    expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
   });
 
   it("hides library delete controls in controller present mode", async () => {
@@ -1052,6 +1160,7 @@ describe("FilteredItems", () => {
 
   it("supports attach mode without outline add, delete, or external lyrics chrome", async () => {
     const onAddItem = jest.fn();
+    const user = userEvent.setup();
     const store = createTestStore();
     const controllerContext = createMockControllerContext();
     const globalContext = createMockGlobalContext();
@@ -1092,6 +1201,7 @@ describe("FilteredItems", () => {
                 ]}
                 searchValue=""
                 setSearchValue={jest.fn()}
+                usageContext="selection"
                 onAddItem={onAddItem}
                 addButtonLabel="Attach"
                 showDelete={false}
@@ -1112,8 +1222,12 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("button", { name: /Search external lyrics/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Create a new song/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /View song details/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Actions for Living Hope" }));
+    expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
 
-    fireEvent.click(screen.getByRole("button", { name: /^Attach$/i }));
+    await user.click(screen.getByRole("button", { name: /^Attach$/i }));
 
     expect(onAddItem).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1122,6 +1236,13 @@ describe("FilteredItems", () => {
         type: "song",
       }),
     );
+
+    await user.click(screen.getByRole("button", { name: /View song details/i }));
+    expect(
+      await screen.findByRole("heading", { name: "Song details — Living Hope" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
   });
   it("ranks a strong lyric phrase above a weak title and keeps highlights tied to the result query", async () => {
     const items = [

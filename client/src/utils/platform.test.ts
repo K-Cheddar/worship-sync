@@ -1,6 +1,7 @@
 import { isElectron, isMacBrowser, isWindowsBrowser } from "./environment";
 import {
   getAppOs,
+  getAppRuntime,
   getAppSurface,
   isAndroidBrowser,
   isIosBrowser,
@@ -13,6 +14,10 @@ import {
 // here. `jest.mock` is hoisted above the imports above.
 jest.mock("./environment", () => ({
   isElectron: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() =>
+    typeof window !== "undefined" &&
+    window.Capacitor?.isNativePlatform?.() === true,
+  ),
   isWindowsBrowser: jest.fn(() => false),
   isMacBrowser: jest.fn(() => false),
   isLinuxBrowser: jest.fn(() => false),
@@ -136,8 +141,11 @@ describe("platform", () => {
     it("reports capacitor when a native shell is present", () => {
       (window as { Capacitor?: unknown }).Capacitor = {
         isNativePlatform: () => true,
+        getPlatform: () => "android",
       };
       expect(getAppSurface()).toBe("capacitor");
+      expect(getAppRuntime()).toBe("capacitor-android");
+      expect(getAppOs()).toBe("android");
     });
 
     it("reports pwa when launched from an installed icon", () => {
@@ -155,8 +163,11 @@ describe("platform", () => {
       expect(getAppSurface()).toBe("pwa");
     });
 
-    it("reports browser for a plain tab", () => {
-      expect(getAppSurface()).toBe("browser");
+    it("distinguishes mobile and desktop browser tabs", () => {
+      setUserAgent(ANDROID_UA);
+      expect(getAppSurface()).toBe("mobile-browser");
+      setUserAgent(MAC_UA, 0);
+      expect(getAppSurface()).toBe("desktop-browser");
     });
   });
 

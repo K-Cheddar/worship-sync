@@ -47,7 +47,7 @@ import {
   verifySmsConsentCode,
 } from "./server/smsConsent.js";
 import {
-  ensureWorshipSyncContentDatabase,
+  ensureWorshipSyncContentDatabaseForAuthMode,
   provisionInitialOutlineDocuments,
 } from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
@@ -120,7 +120,7 @@ import {
 let churchContentDatabaseProvisionersForServerTests = null;
 const ensureChurchContentDatabase = (...args) =>
   (churchContentDatabaseProvisionersForServerTests?.ensureDatabase ||
-    ensureWorshipSyncContentDatabase)(...args);
+    ensureWorshipSyncContentDatabaseForAuthMode)(...args);
 const provisionChurchInitialOutline = (...args) =>
   (churchContentDatabaseProvisionersForServerTests?.provisionInitialOutline ||
     provisionInitialOutlineDocuments)(...args);
@@ -234,6 +234,7 @@ export const COLLECTIONS = {
   churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardAliases: "boardAliasRegistry",
 };
 
 const normalizeEmail = (email = "") => email.trim().toLowerCase();
@@ -1052,6 +1053,21 @@ const sendEmail = async (payload = {}) => {
   const controller = timeoutMs ? new AbortController() : null;
   let timeoutHandle;
   const send = async () => {
+    if (process.env.WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY === "true") {
+      if (requireProviderAcceptance) {
+        const error = new Error("External email delivery is disabled for this development server.");
+        error.name = "ExternalDeliveryDisabledError";
+        throw error;
+      }
+      logAuthEvent("log", "email.debug", {
+        to: emailPayload.to,
+        subject: emailPayload.subject,
+        tags: emailPayload.tags || {},
+        replyTo: emailPayload.replyTo,
+        deliveryDisabled: true,
+      });
+      return null;
+    }
     if (
       process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
       typeof sendEmailForServerTests === "function"

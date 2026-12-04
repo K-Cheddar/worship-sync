@@ -1,4 +1,6 @@
 import type { Dispatch } from "@reduxjs/toolkit";
+import { isClosedNativeSqliteDatabaseError } from "../utils/localPouchDatabase";
+import { isCapacitorNative } from "../utils/environment";
 import isEqual from "lodash/isEqual";
 import type { DBItem, DBHeading, SongV2RootDocument } from "../types";
 import {
@@ -27,6 +29,7 @@ type ItemCacheSyncOptions = {
   onHydrated?: () => void;
   onDocumentChanges?: (changes: readonly IncomingChange[]) => void;
   getCachedDocuments?: () => readonly (DBItem | DBHeading)[];
+  onClosedDatabase?: (error: unknown) => void;
 };
 export { isItemDocument } from "./allDocsSlice";
 
@@ -46,6 +49,40 @@ export type ContentDocumentInvalidation = Pick<IncomingChange, "id" | "seq" | "d
 type ContentDocumentListener = (changes: readonly ContentDocumentInvalidation[]) => void;
 
 type CacheChange = { id: string; doc?: DBItem | DBHeading; deleted?: boolean };
+
+const ITEM_CACHE_SNAPSHOT_PAGE_SIZE = 16;
+
+const readItemCacheSnapshot = async (
+  db: PouchDB.Database,
+  isActive: () => boolean,
+) => {
+  if (!isCapacitorNative()) {
+    const snapshot = await db.allDocs<DBItem | DBHeading>({ include_docs: true, update_seq: true });
+    return { documents: snapshot.rows.map((row) => row.doc), updateSequence: snapshot.update_seq ?? 0, rowCount: snapshot.rows.length };
+  }
+  const documents: unknown[] = [];
+  let updateSequence: string | number = 0;
+  let startkey: string | undefined;
+  let rowCount = 0;
+  while (isActive()) {
+    const pageStartkey = startkey;
+    const limit = pageStartkey === undefined ? ITEM_CACHE_SNAPSHOT_PAGE_SIZE : ITEM_CACHE_SNAPSHOT_PAGE_SIZE + 1;
+    const page = await db.allDocs<DBItem | DBHeading>({
+      include_docs: true,
+      update_seq: true,
+      limit,
+      ...(pageStartkey === undefined ? {} : { startkey: pageStartkey }),
+    });
+    if (pageStartkey === undefined) updateSequence = page.update_seq ?? 0;
+    rowCount += page.rows.length;
+    const rows = pageStartkey === undefined ? page.rows : page.rows.filter((row) => row.id !== pageStartkey);
+    documents.push(...rows.map((row) => row.doc));
+    if (page.rows.length < limit || rows.length === 0) break;
+    startkey = page.rows[page.rows.length - 1]?.id;
+    if (startkey === undefined) break;
+  }
+  return { documents, updateSequence, rowCount };
+};
 
 const itemCacheDrainers = new WeakMap<object, () => Promise<void>>();
 const contentDocumentListeners = new WeakMap<object, Set<ContentDocumentListener>>();
@@ -460,6 +497,10 @@ export const startItemCacheSync = (
 
   const recover = (error: unknown) => {
     if (!active) return;
+    if (isClosedNativeSqliteDatabaseError(error) && options.onClosedDatabase) {
+      options.onClosedDatabase(error);
+      return;
+    }
     console.error("Item cache synchronization failed:", error);
     dispatch(setItemCacheError("The item library could not be loaded. Try again."));
     const failedFeed = feed;
@@ -475,11 +516,10 @@ export const startItemCacheSync = (
     try {
       if (sequence === undefined) {
         const hydrationStartedAt = performance.now();
-        const snapshot = await db.allDocs<DBItem | DBHeading>({ include_docs: true, update_seq: true });
+        const snapshot = await readItemCacheSnapshot(db, () => active);
         if (!active) return;
-        // An empty IndexedDB database can omit the sequence; replay from zero.
-        sequence = snapshot.update_seq ?? 0;
-        const snapshotDocs: unknown[] = snapshot.rows.map((row) => row.doc);
+        sequence = snapshot.updateSequence;
+        const snapshotDocs = snapshot.documents;
         const songLibrary = discoverSongLibrary(snapshotDocs);
         songLibrary.activatedSongIds.forEach(songId => activatedSongIds.add(songId));
         const otherItems = snapshotDocs.filter((doc): doc is DBItem | DBHeading =>
@@ -501,7 +541,7 @@ export const startItemCacheSync = (
           songLibraryDiagnostics: songLibrary.diagnostics,
         }));
         recordStartupDiagnostic("redux", "item-cache.hydrated", {
-          databaseDocuments: snapshot.rows.length,
+          databaseDocuments: snapshot.rowCount,
           cachedDocuments: documents.length,
           songDocuments: songLibrary.songs.length,
           activatedSongs: songLibrary.activatedSongIds.length,

@@ -30,7 +30,6 @@ import { useMediaQuery } from "../hooks/useMediaQuery";
 import type { RootState } from "../store/store";
 import { useStickToBottomScroll } from "../hooks/useStickToBottomScroll";
 import BoardSyncProvider, { useBoardSync } from "../boards/BoardSyncContext";
-import { ControllerInfoContext } from "../context/controllerInfo";
 import { BoardRenameModal } from "../boards/BoardRenameModal";
 import { PAGE_APPEARANCES } from "./pageAppearances";
 import { BoardPostMessage } from "../boards/BoardPostMessage";
@@ -90,6 +89,10 @@ import {
 import { useYouTubeConnectionStatus } from "../boards/useYouTubeConnectionStatus";
 import { classifyBoardControllerChange } from "../boards/boardControllerChangeHandling";
 import { getLocalBoardPosts } from "../boards/boardSyncData";
+import {
+  allDocsByKeysBatched,
+  allDocsByRangeBatched,
+} from "../utils/nativeDatabaseQueries";
 
 type AllDocsResult<T> = {
   rows: Array<{ doc?: T }>;
@@ -142,7 +145,7 @@ const getSafeAliasDocs = async (
   db: PouchDB.Database,
   database: string,
 ): Promise<DBBoardAlias[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardAlias>(db, {
     include_docs: true,
     startkey: "alias:",
     endkey: getAliasRangeEndKey(),
@@ -159,7 +162,7 @@ const getAliasDocs = async (
   db: PouchDB.Database,
   database: string,
 ): Promise<DBBoardAlias[]> => {
-  const result = (await db.allDocs({
+  const result = (await allDocsByRangeBatched<DBBoardAlias>(db, {
     include_docs: true,
     startkey: "alias:",
     endkey: "alias:￿",
@@ -176,10 +179,11 @@ const getBoardDocsById = async (
   boardIds: string[],
 ): Promise<Record<string, DBBoard>> => {
   if (boardIds.length === 0) return {};
-  const result = (await db.allDocs({
-    include_docs: true,
-    keys: boardIds.map((boardId) => getBoardDocId(boardId)),
-  })) as AllDocsResult<DBBoard>;
+  const result = (await allDocsByKeysBatched<DBBoard>(
+    db,
+    boardIds.map((boardId) => getBoardDocId(boardId)),
+    { include_docs: true },
+  )) as AllDocsResult<DBBoard>;
 
   return result.rows.reduce<Record<string, DBBoard>>((acc, row) => {
     if (row.doc) acc[row.doc.id] = row.doc;
@@ -238,7 +242,7 @@ const getSelectedAliasViewData = async (
 };
 
 export const BoardControllerContent = () => {
-  const { db, status, pullFromRemote, retryNow, subscribeToChanges } =
+  const { db, status, connectionStatus, pullFromRemote, retryNow, subscribeToChanges } =
     useBoardSync() || {};
   const { database, loginState, churchId, userId, logout, churchIntegrations } =
     useContext(GlobalInfoContext) || {};
@@ -332,13 +336,6 @@ export const BoardControllerContent = () => {
 
   const isXlUp = useMediaQuery("(min-width: 1280px)");
   const isMobileStack = !isXlUp;
-  const isLgUp = useMediaQuery("(min-width: 1024px)");
-  const { setIsMobile } = useContext(ControllerInfoContext) || {};
-  useEffect(() => {
-    setIsMobile?.(!isLgUp);
-    return () => setIsMobile?.(false);
-  }, [isLgUp, setIsMobile]);
-
   const [controllerViewportHeight, setControllerViewportHeight] = useState<number>();
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -1330,7 +1327,7 @@ export const BoardControllerContent = () => {
   let boardSyncEmptyDescription = "Loading the latest posts from the server.";
   if (status === "failed") {
     boardSyncEmptyTitle = "Could not connect discussion board data.";
-    boardSyncEmptyDescription = "Check the server connection, then try again.";
+    boardSyncEmptyDescription = connectionStatus?.message || "Check the server connection, then try again.";
   } else if (status === "paused") {
     boardSyncEmptyTitle = "Sign-in required.";
     boardSyncEmptyDescription = "Sign in again to load and moderate posts.";

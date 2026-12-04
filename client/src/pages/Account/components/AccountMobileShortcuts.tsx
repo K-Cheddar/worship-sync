@@ -3,7 +3,11 @@ import { Link, useLocation } from "react-router-dom";
 import Icon from "../../../components/Icon/Icon";
 import { Tabs, TabsList, TabsTrigger } from "../../../components/ui/tabs";
 import { cn } from "../../../utils/cnHelper";
-import { ACCOUNT_NAV_GROUPS, getActiveAccountNavGroup, getActiveAccountSection } from "../accountConstants";
+import {
+  getActiveAccountNavGroup,
+  getActiveAccountSection,
+  getVisibleAccountNavGroups,
+} from "../accountConstants";
 import {
   isUnmodifiedLeftClick,
   usePendingRouteNavigation,
@@ -17,9 +21,10 @@ type AccountMobileShortcutsProps = {
 const AccountMobileShortcuts = ({ children }: AccountMobileShortcutsProps) => {
   const { pathname } = useLocation();
   const { pathname: pendingPathname, request } = usePendingRouteNavigation();
+  const groups = getVisibleAccountNavGroups();
   const activePath = pendingPathname || pathname;
-  const activeGroup = getActiveAccountNavGroup(activePath);
-  const activeSection = getActiveAccountSection(activePath);
+  const activeGroup = getActiveAccountNavGroup(activePath, groups);
+  const activeSection = getActiveAccountSection(activePath, groups);
   const tabsRef = useRef<HTMLElement>(null);
 
   useLayoutEffect(() => {
@@ -76,7 +81,7 @@ const AccountMobileShortcuts = ({ children }: AccountMobileShortcutsProps) => {
         aria-label="Primary navigation"
         className="fixed inset-x-0 bottom-0 z-30 flex h-[var(--account-bottom-navigation-height)] items-center border-t border-gray-800/80 bg-gray-950 pl-[max(0.25rem,env(safe-area-inset-left))] pr-[max(0.25rem,env(safe-area-inset-right))] pb-[env(safe-area-inset-bottom)] lg:hidden"
       >
-        {ACCOUNT_NAV_GROUPS.map((group) => {
+        {groups.map((group) => {
           const selected = activeGroup.id === group.id;
           const defaultSection = group.sections.find(
             (section) => section.id === group.defaultSectionId,

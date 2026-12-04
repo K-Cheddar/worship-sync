@@ -61,7 +61,7 @@ import {
   markDesktopBrokerAuthCompleted,
   setDesktopSsoCompleteFlash,
 } from "../utils/desktopSsoBrowserSession";
-import { isElectron } from "../utils/environment";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import { passwordMeetsPolicy } from "../utils/passwordRequirements";
 import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
@@ -152,6 +152,7 @@ const getEmailCodeAttemptKey = (pendingAuthId: string, digits: string) =>
   JSON.stringify([pendingAuthId, digits]);
 
 const Login = () => {
+  const capabilities = getPlatformCapabilities();
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -212,7 +213,8 @@ const Login = () => {
   const [pendingProviderRedirect] = useState(() =>
     getPendingProviderRedirectState(),
   );
-  const isElectronRuntime = isElectron();
+  const isElectronRuntime = capabilities.desktopUpdates;
+  const supportsProviderAuthentication = capabilities.externalProviderAuthentication;
   const [hostedDesktopHandoff, setHostedDesktopHandoff] =
     useState<HostedDesktopHandoff | null>(() =>
       isElectronRuntime ? null : readHostedDesktopHandoff(searchParams),
@@ -1104,6 +1106,7 @@ const Login = () => {
   const handleCreateChurchWithProvider = async (
     method: "google" | "microsoft",
   ) => {
+    if (!supportsProviderAuthentication) return;
     setInfoBanner("");
     setLocalAuthError("");
     if (!validateCreateChurchIdentityFields()) {
@@ -1129,6 +1132,7 @@ const Login = () => {
       finishingProviderSignInRef.current === method);
 
   const handleProviderSignIn = async (method: "google" | "microsoft") => {
+    if (!supportsProviderAuthentication) return;
     hasExplicitAuthFlowRef.current = true;
     setActiveProviderSignIn(method);
     finishingProviderSignInRef.current = method;
@@ -1692,7 +1696,7 @@ const Login = () => {
                   </div>
                 ) : null}
 
-                {!hasPendingDesktopAuth ? (
+                {supportsProviderAuthentication && !hasPendingDesktopAuth ? (
                   <div className="mt-4 grid grid-cols-1 gap-2">
                     <div className="relative w-full">
                       <Button
@@ -1742,10 +1746,15 @@ const Login = () => {
                     </div>
                   </div>
                 ) : null}
+                {!supportsProviderAuthentication && !hasPendingDesktopAuth ? (
+                  <p className="mt-4 text-center text-sm text-gray-400">
+                    Google and Microsoft sign-in aren’t available in this app yet.
+                  </p>
+                ) : null}
                 {!hasPendingDesktopAuth ? (
                   <>
                     <div className="relative mt-3 min-h-6 text-center text-sm leading-6 text-gray-400">
-                      <span>Or use email and password</span>
+                      <span>{supportsProviderAuthentication ? "Or use email and password" : "Sign in with email and password"}</span>
                       <div
                         className="pointer-events-none absolute inset-y-0 right-0 flex items-center"
                         aria-hidden={lastSignInMethod !== "password"}
@@ -1899,7 +1908,8 @@ const Login = () => {
                   autoComplete="name"
                   disabled={isSignInFormFieldsLocked}
                 />
-                <div className="mt-4 grid grid-cols-1 gap-2">
+                {supportsProviderAuthentication ? (
+                  <div className="mt-4 grid grid-cols-1 gap-2">
                   <Button
                     type="button"
                     variant="primary"
@@ -1932,9 +1942,16 @@ const Login = () => {
                   >
                     Create with Microsoft
                   </Button>
-                </div>
+                  </div>
+                ) : (
+                  <p className="mt-4 text-center text-sm text-gray-400">
+                    Google and Microsoft sign-in aren’t available in this app yet.
+                  </p>
+                )}
                 <p className="mt-3 text-center text-sm text-gray-400">
-                  Or create with email and password
+                  {supportsProviderAuthentication
+                    ? "Or create with email and password"
+                    : "Create your account with email and password"}
                 </p>
                 <Input
                   className="mt-4"

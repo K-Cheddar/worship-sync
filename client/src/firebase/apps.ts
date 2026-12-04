@@ -4,8 +4,16 @@ import {
   getAuth,
   inMemoryPersistence,
   initializeAuth,
+  Persistence,
 } from "firebase/auth";
 import { Database, getDatabase } from "firebase/database";
+import { isCapacitorNative } from "../utils/environment";
+import {
+  getNativeSecureString,
+  initializeNativeSecureStorage,
+  removeNativeSecureValue,
+  setNativeSecureString,
+} from "../utils/secureNativeStorage";
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -26,7 +34,54 @@ const getNamedApp = (name: string): FirebaseApp => {
 };
 
 export const getHumanAuthApp = () => getNamedApp("worshipsync-human-auth");
-export const getHumanAuth = (): Auth => getAuth(getHumanAuthApp());
+class NativeFirebaseAuthPersistence implements Persistence {
+  readonly type = "LOCAL" as const;
+  readonly _shouldAllowMigration = false;
+
+  async _isAvailable(): Promise<boolean> {
+    await initializeNativeSecureStorage();
+    return isCapacitorNative();
+  }
+
+  async _set(key: string, value: unknown): Promise<void> {
+    await setNativeSecureString(`firebase:${key}`, JSON.stringify(value));
+  }
+
+  async _get<T,>(key: string): Promise<T | null> {
+    const value = await getNativeSecureString(`firebase:${key}`);
+    if (value === null) return null;
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  async _remove(key: string): Promise<void> {
+    await removeNativeSecureValue(`firebase:${key}`);
+  }
+
+  // Native apps have one app auth instance. There is no cross-tab storage
+  // event to subscribe to, and migrations from browser storage are disabled.
+  _addListener(_key: string, _listener: unknown): void {}
+  _removeListener(_key: string, _listener: unknown): void {}
+}
+
+// Firebase's runtime accepts Persistence constructors, although its public
+// TypeScript API describes persistence instances. Keep this class at module
+// scope so repeated initializeAuth calls receive the same constructor identity.
+const nativeFirebaseAuthPersistence =
+  NativeFirebaseAuthPersistence as unknown as Persistence;
+
+export const getHumanAuth = (): Auth => {
+  const app = getHumanAuthApp();
+  if (isCapacitorNative()) {
+    return initializeAuth(app, {
+      persistence: nativeFirebaseAuthPersistence,
+    });
+  }
+  return getAuth(app);
+};
 
 export const getSharedDataApp = () => getNamedApp("worshipsync-shared-data");
 /**

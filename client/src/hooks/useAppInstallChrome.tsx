@@ -12,14 +12,16 @@ import Modal from "../components/Modal/Modal";
 import { usePwaInstallPrompt } from "./usePwaInstallPrompt";
 import type { MenuItemType } from "../types";
 import { getBrowserFamily } from "../utils/browserFamily";
-import { isElectron } from "../utils/environment";
 import {
+  fetchLatestAndroidRelease,
   fetchLatestLinuxInstallerUrl,
   fetchLatestMacInstallerUrl,
   fetchLatestWindowsInstallerUrl,
   getLatestReleaseUrl,
+  type AndroidReleaseInfo,
 } from "../utils/githubRelease";
-import { getAppOs, isMobileBrowser } from "../utils/platform";
+import { getAppOs } from "../utils/platform";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import { getPwaInstallGuidance } from "../utils/pwaInstallGuidance";
 
 type DesktopOs = "windows" | "mac" | "linux";
@@ -110,6 +112,23 @@ const DesktopDownloadHelp = ({
   );
 };
 
+const AndroidDownloadHelp = ({ onTryAgain }: { onTryAgain: () => void }) => (
+  <>
+    <p className="text-sm text-gray-200">
+      Download the APK, then open it to install WorshipSync. Android may ask you
+      to allow your browser to install apps from this source.
+    </p>
+    <Button
+      component="button"
+      variant="tertiary"
+      className="mt-3 w-full"
+      onClick={onTryAgain}
+    >
+      Download again
+    </Button>
+  </>
+);
+
 export type AppInstallChrome = {
   installMenuItems: MenuItemType[];
   installHelpDialogs: ReactNode;
@@ -120,26 +139,31 @@ export type AppInstallChrome = {
  * other surface that should offer desktop download / PWA install).
  */
 export const useAppInstallChrome = (): AppInstallChrome => {
-  const { canShowInstall, installPwa, isStandalone } = usePwaInstallPrompt();
-  const isWeb = !isElectron();
+  const capabilities = getPlatformCapabilities();
+  const { canShowInstall, installPwa, isStandalone } = usePwaInstallPrompt(
+    capabilities.pwaInstallationPrompt,
+  );
   const desktopOs = useMemo((): DesktopOs | null => {
-    if (!isWeb) return null;
+    if (!capabilities.desktopInstallerDownloads) return null;
     // `getAppOs` resolves ios/android first, so an iPad — which reports a
     // desktop "Macintosh" user agent — no longer falls through to "mac" and
     // gets offered a Mac installer it cannot run.
     const os = getAppOs();
     if (os === "windows" || os === "mac" || os === "linux") return os;
     return null;
-  }, [isWeb]);
+  }, [capabilities.desktopInstallerDownloads]);
 
   const [installerHref, setInstallerHref] = useState(() =>
-    isElectron() ? "" : getLatestReleaseUrl(),
+    capabilities.desktopInstallerDownloads ? getLatestReleaseUrl() : "",
   );
   const [desktopInstallHelpDialogOpen, setDesktopInstallHelpDialogOpen] =
     useState(false);
   const [mobileInstallHelpDialogOpen, setMobileInstallHelpDialogOpen] =
     useState(false);
-  const isMobileWeb = useMemo(() => isWeb && isMobileBrowser(), [isWeb]);
+  const isMobileWeb = capabilities.surface === "mobile-browser";
+  const isAndroidMobileWeb = isMobileWeb && getAppOs() === "android";
+  const [androidRelease, setAndroidRelease] = useState<AndroidReleaseInfo | null>(null);
+  const [androidInstallHelpDialogOpen, setAndroidInstallHelpDialogOpen] = useState(false);
   const mobileInstallGuidance = useMemo(
     () =>
       getPwaInstallGuidance({
@@ -150,7 +174,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
   );
 
   useEffect(() => {
-    if (isElectron() || !desktopOs) return;
+    if (!capabilities.desktopInstallerDownloads || !desktopOs) return;
     let cancelled = false;
     let fetcher: () => Promise<string | null>;
     if (desktopOs === "windows") {
@@ -168,7 +192,20 @@ export const useAppInstallChrome = (): AppInstallChrome => {
     return () => {
       cancelled = true;
     };
-  }, [desktopOs]);
+  }, [capabilities.desktopInstallerDownloads, desktopOs]);
+
+  useEffect(() => {
+    if (!isAndroidMobileWeb) return;
+    let cancelled = false;
+    void fetchLatestAndroidRelease().then((result) => {
+      if (!cancelled) {
+        setAndroidRelease(result.status === "available" ? result.release : null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAndroidMobileWeb]);
 
   const openInstallerDownload = useCallback(() => {
     window.open(installerHref, "_blank", "noopener,noreferrer");
@@ -179,8 +216,10 @@ export const useAppInstallChrome = (): AppInstallChrome => {
   };
 
   /** One desktop web entry point avoids a toolbar flash when `beforeinstallprompt` arrives after first paint. */
-  const showDesktopAppMenu = desktopOs !== null && !isStandalone;
-  const showMobileInstallButton = isMobileWeb && !desktopOs && !isStandalone;
+  const showDesktopAppMenu = capabilities.browserInstallation &&
+    capabilities.desktopInstallerDownloads && desktopOs !== null && !isStandalone;
+  const showMobileInstallButton = capabilities.browserInstallation &&
+    isMobileWeb && !desktopOs && !isStandalone;
 
   const installMenuItems = useMemo((): MenuItemType[] => {
     const items: MenuItemType[] = [];
@@ -213,25 +252,41 @@ export const useAppInstallChrome = (): AppInstallChrome => {
         ],
       });
     } else if (showMobileInstallButton) {
-      items.push({
+      const installWebApp = () => {
+        if (canShowInstall) void installPwa();
+        else setMobileInstallHelpDialogOpen(true);
+      };
+      items.push(androidRelease ? {
         element: (
           <div className="flex items-center gap-2 max-md:min-h-12">
             <Icon svg={Smartphone} color="#d1d5dc" />
             Install
           </div>
         ),
-        onClick: () => {
-          if (canShowInstall) {
-            void installPwa();
-          } else {
-            setMobileInstallHelpDialogOpen(true);
-          }
-        },
+        subItems: [
+          { text: "Install web app", onClick: installWebApp },
+          {
+            text: "Download Android app",
+            onClick: () => {
+              window.open(androidRelease.apkUrl, "_blank", "noopener,noreferrer");
+              setAndroidInstallHelpDialogOpen(true);
+            },
+          },
+        ],
+      } : {
+        element: (
+          <div className="flex items-center gap-2 max-md:min-h-12">
+            <Icon svg={Smartphone} color="#d1d5dc" />
+            Install
+          </div>
+        ),
+        onClick: installWebApp,
       });
     }
     return items;
   }, [
     canShowInstall,
+    androidRelease,
     desktopOs,
     installPwa,
     openInstallerDownload,
@@ -239,7 +294,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
     showMobileInstallButton,
   ]);
 
-  const installHelpDialogs = (
+  const installHelpDialogs = capabilities.browserInstallation ? (
     <>
       {desktopOs ? (
         <Modal
@@ -255,6 +310,20 @@ export const useAppInstallChrome = (): AppInstallChrome => {
               onTryAgain={handleDownloadInstallerClick}
               showHeading={false}
             />
+        </Modal>
+      ) : null}
+
+      {isAndroidMobileWeb && androidRelease ? (
+        <Modal
+          isOpen={androidInstallHelpDialogOpen}
+          onClose={() => setAndroidInstallHelpDialogOpen(false)}
+          title="Download Android app"
+          description="Install the WorshipSync Android app from the downloaded APK."
+          size="sm"
+        >
+          <AndroidDownloadHelp
+            onTryAgain={() => window.open(androidRelease.apkUrl, "_blank", "noopener,noreferrer")}
+          />
         </Modal>
       ) : null}
 
@@ -278,7 +347,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
           </p>
       </Modal>
     </>
-  );
+  ) : null;
 
   return { installMenuItems, installHelpDialogs };
 };

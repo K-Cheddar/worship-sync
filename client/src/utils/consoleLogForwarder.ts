@@ -1,4 +1,4 @@
-import { getApiBasePath } from "./environment";
+import { getApiUrl, isCapacitorNative } from "./environment";
 
 const serializeArg = (arg: unknown): string => {
   if (arg === null) return "null";
@@ -14,7 +14,7 @@ const serializeArg = (arg: unknown): string => {
 };
 
 const sendToServer = (level: string, messages: string[]) => {
-  const url = `${getApiBasePath()}api/log`;
+  const url = getApiUrl("api/log");
   const body = JSON.stringify({ level, messages });
   fetch(url, {
     method: "POST",
@@ -35,10 +35,14 @@ export const initConsoleLogForwarder = () => {
   // };
   console.warn = (...args: unknown[]) => {
     originalWarn.apply(console, args);
+    // Native bridge and plugin failures can include serialized call payloads.
+    // Capacitor logging is disabled there; never send them to the server.
+    if (isCapacitorNative()) return;
     sendToServer("warn", args.map(serializeArg));
   };
   console.error = (...args: unknown[]) => {
     originalError.apply(console, args);
+    if (isCapacitorNative()) return;
     sendToServer("error", args.map(serializeArg));
   };
 };

@@ -14,6 +14,7 @@ import { useSelector } from "../hooks";
 import type { RootState } from "../store/store";
 import Icon from "../components/Icon/Icon";
 import ErrorBoundary from "../components/ErrorBoundary/ErrorBoundary";
+import PlatformCapabilityRouteGuard from "../components/PlatformCapabilityRouteGuard/PlatformCapabilityRouteGuard";
 import { cn } from "../utils/cnHelper";
 import {
   getAccountSection,
@@ -245,9 +246,11 @@ const AccountRoutes = () => (
           <Route
             path={getAccountSection("controllers").routePath}
             element={
-              <AccountSectionRoute sectionId="controllers">
-                <AccountControllersPage />
-              </AccountSectionRoute>
+              <PlatformCapabilityRouteGuard>
+                <AccountSectionRoute sectionId="controllers">
+                  <AccountControllersPage />
+                </AccountSectionRoute>
+              </PlatformCapabilityRouteGuard>
             }
           />
           <Route

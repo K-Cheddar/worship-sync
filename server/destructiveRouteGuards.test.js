@@ -28,6 +28,20 @@ test("song-audio API stays behind app session middleware", () => {
   assert.match(serverSource, /guardSongAudioUpload/);
 });
 
+test("CouchDB session cookies are not issued to anonymous callers", () => {
+  assert.match(
+    serverSource,
+    /app\.get\(\s*["']\/api\/getDbSession["']\s*,\s*requireAppSession\s*,/,
+  );
+});
+
+test("legacy CouchDB proxy is authenticated and restricted to the active church DB", () => {
+  assert.match(
+    serverSource,
+    /app\.use\(\s*["']\/db["']\s*,\s*requireAppSession\s*,\s*createCouchDatabasePathGuard\(toWorshipSyncContentDbName\)/,
+  );
+});
+
 test("oauth callbacks stay registered for Restream, YouTube, Canva, and Planning Center", () => {
   assert.match(serverSource, /\/api\/restream\/oauth\/callback/);
   assert.match(serverSource, /\/api\/youtube\/oauth\/callback/);

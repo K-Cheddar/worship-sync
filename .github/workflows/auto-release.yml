@@ -4,6 +4,10 @@ permissions:
   contents: write
   id-token: write
 
+env:
+  VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+  VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+
 on:
   push:
     branches: [master]
@@ -191,9 +195,9 @@ jobs:
           retention-days: 3
 
   publish-electron-release:
-    name: Publish Electron release assets
-    needs: [release, build-electron]
-    if: ${{ !cancelled() && needs.release.outputs.published == 'true' }}
+    name: Publish desktop and Android release assets
+    needs: [release, build-electron, build-android-release]
+    if: ${{ !cancelled() && needs.release.outputs.published == 'true' && needs.build-electron.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -204,6 +208,26 @@ jobs:
           pattern: electron-*
           path: release-assets
           merge-multiple: true
+
+      - name: Download verified Android release assets
+        if: needs.build-android-release.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release
+          path: android-release
+
+      - name: Recheck Android APK checksum before publication
+        if: needs.build-android-release.result == 'success'
+        working-directory: android-release
+        run: |
+          shopt -s nullglob
+          apks=(WorshipSync-Android-*.apk)
+          checksums=(WorshipSync-Android-*.apk.sha256)
+          metadata=(WorshipSync-Android-*.json)
+          test "${#apks[@]}" -eq 1
+          test "${#checksums[@]}" -eq 1
+          test "${#metadata[@]}" -eq 1
+          sha256sum --check "${checksums[0]}"
 
       - name: Attach assets to GitHub Release
         uses: softprops/action-gh-release@v3
@@ -220,8 +244,133 @@ jobs:
             release-assets/*.dmg.blockmap
             release-assets/*.zip
             release-assets/latest-mac.yml
+            android-release/WorshipSync-Android-*.apk
+            android-release/WorshipSync-Android-*.json
+            android-release/WorshipSync-Android-*.apk.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GH_RELEASE_PAT }}
+
+  build-android-release:
+    name: Build signed Android APK
+    needs: release
+    if: ${{ needs.release.outputs.published == 'true' && vars.ANDROID_RELEASE_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout semantic-release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Verify maintained native PouchDB patches
+        run: npm run android:patches:check
+        working-directory: client
+
+      - name: Verify production client configuration
+        run: node scripts/verify-android-build-config.mjs
+        working-directory: client
+        env:
+          VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
+          VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.VITE_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+
+      - name: Build production Capacitor assets
+        run: npm run build:capacitor
+        working-directory: client
+        env:
+          VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
+          VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.VITE_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Audit production web assets
+        run: |
+          node scripts/audit-android-production-assets.mjs dist-capacitor
+          node scripts/security/scan-build-artifacts.mjs --artifact dist-capacitor
+        working-directory: client
+
+      - name: Synchronize Capacitor Android project
+        run: npx cap sync android
+        working-directory: client
+
+      - name: Configure temporary signing file
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$ANDROID_RELEASE_KEYSTORE_BASE64" ]]; then
+            echo "::error::ANDROID_RELEASE_KEYSTORE_BASE64 is required when ANDROID_RELEASE_ENABLED is true."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/worshipsync-signing"
+          umask 077
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/worshipsync-signing/release.jks"
+          test -s "$RUNNER_TEMP/worshipsync-signing/release.jks"
+
+      - name: Assemble and verify signed APK
+        run: node scripts/build-android-release.mjs
+        working-directory: client
+        env:
+          ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+          WORSHIPSYNC_ANDROID_KEYSTORE: ${{ runner.temp }}/worshipsync-signing/release.jks
+          WORSHIPSYNC_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          WORSHIPSYNC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          WORSHIPSYNC_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          WORSHIPSYNC_ANDROID_VERSION: ${{ needs.release.outputs.version }}
+
+      - name: Upload verified Android release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: client/dist-android/*
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Remove temporary signing file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/worshipsync-signing/release.jks"
 
   deploy-heroku:
     name: Deploy Heroku

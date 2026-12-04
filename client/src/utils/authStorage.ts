@@ -1,3 +1,15 @@
+import { Capacitor } from "@capacitor/core";
+import { isCapacitorNative } from "./environment";
+import {
+  getNativeSecureString,
+  initializeNativeSecureStorage,
+  removeNativeSecureValue,
+  setNativeSecureString,
+} from "./secureNativeStorage";
+
+const isNativeStorageDiagnosticsEnabled =
+  import.meta.env.DEV || import.meta.env.MODE === "capacitor-development";
+
 const DEVICE_ID_KEY = "worshipsync_device_id";
 const WORKSTATION_TOKEN_KEY = "worshipsync_workstation_token";
 const DISPLAY_TOKEN_KEY = "worshipsync_display_token";
@@ -26,6 +38,32 @@ const PENDING_DESKTOP_AUTH_KEY = "worshipsync_pending_desktop_auth";
 const PENDING_DESKTOP_EMAIL_RESEND_KEY = "worshipsync_desktop_email_resend";
 const PENDING_PROVIDER_REDIRECT_KEY = "worshipsync_pending_provider_redirect";
 let csrfToken = "";
+let nativeHumanApiToken: string | null = null;
+let nativeAuthStorageInitialization: Promise<void> | null = null;
+
+/** Load native bearer credentials before Firebase or API bootstrap starts. */
+export const initializeAuthStorage = async (): Promise<void> => {
+  if (!isCapacitorNative()) return;
+  if (!nativeAuthStorageInitialization) {
+    let initializationStage = "initialize secure storage";
+    nativeAuthStorageInitialization = (async () => {
+      await initializeNativeSecureStorage();
+      initializationStage = "restore native authentication credential";
+      nativeHumanApiToken = await getNativeSecureString(HUMAN_API_TOKEN_KEY);
+    })().catch((error: unknown) => {
+      if (isNativeStorageDiagnosticsEnabled) {
+        console.warn("[auth-storage] Native storage initialization failed", {
+          platform: Capacitor.getPlatform(),
+          stage: initializationStage,
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+      }
+      nativeAuthStorageInitialization = null;
+      throw error;
+    });
+  }
+  await nativeAuthStorageInitialization;
+};
 
 export type StoredServerSessionHint =
   | "human"
@@ -251,10 +289,27 @@ export const setDisplayToken = (value: string) =>
   writeStorage(DISPLAY_TOKEN_KEY, value);
 export const clearDisplayToken = () => writeStorage(DISPLAY_TOKEN_KEY, "");
 
-export const getHumanApiToken = () => readStorage(HUMAN_API_TOKEN_KEY);
-export const setHumanApiToken = (value: string) =>
-  writeStorage(HUMAN_API_TOKEN_KEY, value);
-export const clearHumanApiToken = () => writeStorage(HUMAN_API_TOKEN_KEY, "");
+export const getHumanApiToken = () =>
+  isCapacitorNative() ? nativeHumanApiToken : readStorage(HUMAN_API_TOKEN_KEY);
+export const setHumanApiToken = async (value: string): Promise<void> => {
+  if (!isCapacitorNative()) {
+    writeStorage(HUMAN_API_TOKEN_KEY, value);
+    return;
+  }
+  await initializeAuthStorage();
+  await setNativeSecureString(HUMAN_API_TOKEN_KEY, value);
+  nativeHumanApiToken = value;
+};
+export const clearHumanApiToken = async (): Promise<void> => {
+  if (!isCapacitorNative()) {
+    writeStorage(HUMAN_API_TOKEN_KEY, "");
+    return;
+  }
+  nativeHumanApiToken = null;
+  await initializeAuthStorage();
+  nativeHumanApiToken = null;
+  await removeNativeSecureValue(HUMAN_API_TOKEN_KEY);
+};
 
 export const getStoredServerSessionHint = (): StoredServerSessionHint => {
   if (getWorkstationToken()) return "workstation";

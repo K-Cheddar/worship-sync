@@ -1,7 +1,8 @@
 /**
  * Environment detection utilities
- * Determines if the app is running in Electron or web browser
+ * Determines the application shell and its API origin.
  */
+import { resolveCapacitorShareableWebBase } from "./shareableWebBase";
 
 /**
  * Check if the app is running in Electron
@@ -14,6 +15,19 @@ export const isElectron = (): boolean => {
         window.electronAPI.isElectron !== undefined))
   );
 };
+
+/** True only inside Capacitor's installed native runtime. */
+export const isCapacitorNative = (): boolean => {
+  if (typeof window === "undefined") return false;
+  return (
+    window.Capacitor?.isNativePlatform?.() === true &&
+    window.Capacitor?.getPlatform?.() !== "web"
+  );
+};
+
+/** Electron and Capacitor use explicit cross-origin API endpoints. */
+export const usesHumanBearerAuthentication = (): boolean =>
+  isPackagedElectronRenderer() || isCapacitorNative();
 
 /** Packaged app loads the renderer from `file://`; dev loads from HTTPS. */
 export const isPackagedElectronRenderer = (): boolean =>
@@ -106,28 +120,35 @@ export const isLinuxBrowser = (): boolean => {
  * In web, we'll use the environment variable
  */
 export const getApiBasePath = (): string => {
-  if (isElectron()) {
-    // In Electron, check if we're in production
-    // file:// protocol means we're in a packaged app (production)
-    // https:// protocol means we're loading from dev server (development)
-    const isDev = window.location.protocol === "https:";
-
-    if (isDev) {
-      // Development: use local HTTPS server
-      return (
-        import.meta.env.VITE_ELECTRON_API_URL ||
-        "https://local.worshipsync.net:5000/"
-      );
-    } else {
-      // Production: use production API server (packaged app loads from file://)
-      return (
-        import.meta.env.VITE_ELECTRON_API_URL || "https://www.worshipsync.net/"
-      );
+  if (isCapacitorNative()) {
+    const configuredBase = import.meta.env.VITE_CAPACITOR_API_URL;
+    if (configuredBase) {
+      return configuredBase.endsWith("/") ? configuredBase : `${configuredBase}/`;
     }
+    return import.meta.env.MODE === "capacitor-development"
+      ? "https://local.worshipsync.net:5000/"
+      : "https://www.worshipsync.net/";
+  }
+
+  if (isElectron()) {
+    // Electron's HTTPS dev server uses the local API. Packaged and release
+    // builds always use production, regardless of their window protocol.
+    const isDevelopmentBuild = import.meta.env.DEV ||
+      import.meta.env.MODE === "capacitor-development";
+    if (isDevelopmentBuild && window.location.protocol === "https:") {
+      return import.meta.env.VITE_ELECTRON_API_URL || "https://local.worshipsync.net:5000/";
+    }
+    return import.meta.env.VITE_ELECTRON_API_URL || "https://www.worshipsync.net/";
   }
 
   // In web, use the configured base path or default to relative path
   return import.meta.env.VITE_API_BASE_PATH || "/";
+};
+
+/** Resolve an API path without ever treating the bundled WebView asset origin as the API. */
+export const getApiUrl = (path: string): string => {
+  const base = getApiBasePath();
+  return `${base.endsWith("/") ? base : `${base}/`}${path.replace(/^\/+/, "")}`;
 };
 
 const shareablePrefixFromHttpApiBase = (apiBase: string): string => {
@@ -137,15 +158,14 @@ const shareablePrefixFromHttpApiBase = (apiBase: string): string => {
   return `${parsed.origin}${normalizedPath}${parsed.search}`;
 };
 
-/**
- * Origin + path + query for the **web** app, used before the `#` in hash routes.
- * Packaged Electron uses `file://` here; share/copy must use the public HTTPS origin instead
- * (same host as {@link getApiBasePath} in production builds).
- */
-export const getShareableHashRouterUrlPrefix = (): string => {
-  if (typeof window === "undefined") {
-    return "";
-  }
+const getCapacitorShareableWebBase = (): string => {
+  return resolveCapacitorShareableWebBase(
+    import.meta.env.VITE_CAPACITOR_WEB_URL,
+  );
+};
+
+const getShareableWebBase = (): string => {
+  if (isCapacitorNative()) return getCapacitorShareableWebBase();
   if (isPackagedElectronRenderer()) {
     try {
       return shareablePrefixFromHttpApiBase(getApiBasePath());
@@ -154,6 +174,18 @@ export const getShareableHashRouterUrlPrefix = (): string => {
     }
   }
   return `${window.location.origin}${window.location.pathname}${window.location.search}`;
+};
+
+/**
+ * Origin + path + query for the **web** app, used before the `#` in hash routes.
+ * Packaged Electron and Capacitor use their configured public web origin instead
+ * of the renderer's internal asset origin.
+ */
+export const getShareableHashRouterUrlPrefix = (): string => {
+  if (typeof window === "undefined") {
+    return "";
+  }
+  return getShareableWebBase();
 };
 
 /** Full URL for a hash-router path (e.g. `/boards/x`), safe to copy from Electron. */
@@ -172,17 +204,13 @@ export const getShareablePublicOrigin = (): string => {
   if (typeof window === "undefined") {
     return "";
   }
-  if (isPackagedElectronRenderer()) {
-    try {
-      return shareablePrefixFromHttpApiBase(getApiBasePath()).replace(
-        /\/$/,
-        "",
-      );
-    } catch {
-      return "https://www.worshipsync.net";
-    }
+  const publicBase = getShareableWebBase();
+  try {
+    const parsed = new URL(publicBase);
+    return `${parsed.origin}${parsed.pathname.replace(/\/$/, "")}`;
+  } catch {
+    return "https://www.worshipsync.net";
   }
-  return window.location.origin;
 };
 
 /** Full URL for a public path route (e.g. `/boards/x`), safe to copy from Electron. */

@@ -31,6 +31,14 @@ Let operators find library items by title, remembered lyrics, artist, or custom 
 
 Search remains local and offline compatible. Typing does not read the database, call a server, persist a search index, or change presentation or synchronization state. Preserve debounce, virtualization/incremental loading, filters, external search, create actions, permissions, selection, and attach behavior.
 
+## Phase 5B: application shell and standalone Song Library
+
+The December 3, 2026 request confirms two explicit library contexts. The standalone Song Library is available on desktop and mobile browsers, installed PWAs, Electron, and native Capacitor apps when the existing route and library-access checks allow it. It always shows songs, ignores the controller's shared type filter, and does not offer Add to outline. Existing song view, create, edit, delete, external-lyrics import, and selection behavior remains governed by the current access tier and church/session identity safeguards; controller edit mode does not grant or remove standalone library access.
+
+The controller Item Library keeps its All Items, Songs, Custom, and Timers filters and its immediate Add to outline action. Service-plan and other attachment pickers keep their caller-defined selection and attachment actions; selection context does not inherit standalone editing or deletion affordances. Usage context is explicit in the shared components rather than inferred from device type.
+
+The shared result list switches between a dense table and a compact list from its measured available width, including when a desktop controller panel is narrow. Compact rows wrap titles, show secondary audit metadata and overflow actions, and omit checkboxes until authorized users enter selection mode. The wide table reserves the most space for names. Both layouts retain search relevance, sortable audit fields, stable item IDs, virtualized rendering, and variable-height measurement for wrapping and expanded lyrics. These layout changes do not alter search scoring, document hydration, deletion recovery, or saved service-plan attachments.
+
 Automatic identification and imported-plan Closest matches remain on conservative title similarity, confidence, and ambiguity rules. Manual lyric/fuzzy evidence must never authorize an automatic link. The popover's Search library action uses the improved manual search. See [service-plan import](service-plan-import.md) and [controller content viewing](controller-content-viewing.md).
 
 ## Product decisions
@@ -52,6 +60,9 @@ Automatic identification and imported-plan Closest matches remain on conservativ
 | Rapid typing / library replacement / drawer close | Results and highlights share their query; latest document content; existing reset behavior | FilteredItems; SongReferencePicker; AddSongSectionsDrawer |
 | Sorted library row action / large result set | Row actions use the original source index by item identity; constructing rows does not scan the result array once per item | itemLibraryPresentation; FilteredItems |
 | Deletion cleanup fails / route change / identity change | Activity retains retry metadata through navigation, retries only unfinished steps, and pauses writes when the captured owner changes | itemLibraryDeletion; FilteredItems; TransferProvider |
+| Standalone library on any surface | Songs only, no outline action, permission-aware details/edit/delete, and controller-independent library entry | Home; App; ItemLibrary; FilteredItems |
+| Narrow or wide library container | Wrapped compact rows at narrow widths; sortable dense table at wide widths; selection checkboxes only after Select | FilteredItems; FilteredItem; filteredItemsVirtualRowHeight |
+| Standalone external-lyrics creation | Selected candidate opens the standalone song creator with its imported draft intact | FilteredItems; SongLibrary; CreateItem |
 | Manual lyric hit during import | Manual result does not become automatic identity evidence | findServicePlanningSongMatch |
 
 ## Implementation references and audit observations

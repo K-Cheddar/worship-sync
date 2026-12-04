@@ -41,6 +41,8 @@ import {
 import { isViewOnlyAccess } from "../../../utils/accessTiers";
 import { toolbarTabClassName } from "./ToolbarButton";
 import cn from "classnames";
+import { getPlatformCapabilities } from "../../../utils/platformCapabilities";
+import { shouldExposeDisplayLaunchActions } from "./displayMenuCapabilities";
 
 const ToolbarMenu = ({
   variant = "default",
@@ -100,11 +102,15 @@ const ToolbarMenu = ({
     "board",
   );
 
-  // Whether the operator can open presentation surfaces at all (mirrors the gate
-  // on the monitor/projector/board menu items below). Used to avoid fetching
-  // board data for viewers/guests who can't open a board anyway.
+  // Native controllers can publish remote state while local display launch
+  // remains disabled. Keep the toolbar's projector/monitor/stream and board
+  // launch actions behind the display-output capability.
+  const canExposeDisplayLaunchActions = shouldExposeDisplayLaunchActions(
+    getPlatformCapabilities(),
+    variant,
+  );
   const canManageDisplays =
-    variant !== "overlay" &&
+    canExposeDisplayLaunchActions &&
     !isViewOnlyAccess(access) &&
     access !== "music" &&
     !isGuest;
@@ -299,7 +305,7 @@ const ToolbarMenu = ({
         },
       ]
       : []),
-    ...(variant === "overlay" || isViewOnlyAccess(access) || access === "music" || isGuest
+    ...(!canManageDisplays
       ? []
       : [
         ...openableOutputs.map((output) => buildDisplayMenuItem(output)),

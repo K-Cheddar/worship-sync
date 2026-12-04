@@ -4,14 +4,39 @@ import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { VitePWA } from "vite-plugin-pwa";
 import { resolve } from "path";
 import fs from "fs";
+import { fileURLToPath } from "url";
+
+const configDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig(({ mode }) => {
+  const isProductionCapacitorBuild = mode === "capacitor";
   const isDev = mode === "development";
   const isHerokuBuild = mode === "heroku";
+  const isCapacitorBuild = mode === "capacitor" || mode === "capacitor-development";
+  const isCapacitorDevelopmentBuild = mode === "capacitor-development";
+  if (isProductionCapacitorBuild) {
+    // A local .env.local may set NODE_ENV for web development. Do not let that
+    // turn a release APK build into a development bundle or leak its web API URL.
+    process.env.NODE_ENV = "production";
+    process.env.VITE_API_BASE_PATH = "/";
+    process.env.VITE_ELECTRON_API_URL = "";
+  }
   const enableSentryUpload =
     !isHerokuBuild && Boolean(process.env.SENTRY_AUTH_TOKEN);
 
-  const plugins: PluginOption[] = [react()];
+  const plugins: PluginOption[] = [
+    react(),
+    {
+      name: "worshipsync-development-media-origin",
+      transformIndexHtml(html) {
+        if (!isDev && !isCapacitorDevelopmentBuild) return html;
+        return html.replace(
+          "media-src 'self' blob: media-cache: worshipsync-media:",
+          "media-src 'self' blob: media-cache: worshipsync-media: https://local.worshipsync.net:5000",
+        );
+      },
+    },
+  ];
 
   if (enableSentryUpload) {
     plugins.push(
@@ -23,26 +48,31 @@ export default defineConfig(({ mode }) => {
     );
   }
 
-  plugins.push(
-    VitePWA({
-      strategies: "injectManifest",
-      srcDir: "src",
-      filename: "service-worker.ts",
-      injectManifest: {
-        maximumFileSizeToCacheInBytes: 7 * 1024 * 1024, // 7 MiB (main bundle is over 5 MiB)
-      },
-    }),
-  );
+  if (!isCapacitorBuild) {
+    plugins.push(
+      VitePWA({
+        strategies: "injectManifest",
+        srcDir: "src",
+        filename: "service-worker.ts",
+        injectManifest: {
+          maximumFileSizeToCacheInBytes: 7 * 1024 * 1024, // 7 MiB (main bundle is over 5 MiB)
+        },
+      }),
+    );
+  }
 
   return {
     root: ".",
     base: "/",
     build: {
-      sourcemap: !isHerokuBuild,
-      outDir: "dist",
+      // Production APKs must not package source maps that can retain local
+      // development hostnames and diagnostic source. Capacitor development
+      // builds keep maps available for local debugging.
+      sourcemap: !isHerokuBuild && mode !== "capacitor",
+      outDir: isCapacitorBuild ? "dist-capacitor" : "dist",
       rollupOptions: {
         input: {
-          index: resolve(__dirname, "index.html"),
+          index: resolve(configDir, "index.html"),
         },
       },
       commonjsOptions: {
@@ -56,11 +86,10 @@ export default defineConfig(({ mode }) => {
       // constructor (see apache/pouchdb#9078, #9118).
       include: ["pouchdb-browser", "events"],
       esbuildOptions: {
-        define: {
-          global: "globalThis",
-        },
+        define: isCapacitorBuild ? { global: "globalThis" } : {},
       },
     },
+    define: isCapacitorBuild ? { global: "globalThis" } : {},
     plugins,
     server: isDev
       ? {
@@ -75,13 +104,13 @@ export default defineConfig(({ mode }) => {
     resolve: {
       dedupe: ["events"],
       alias: {
-        "@/": resolve(__dirname, "./src"),
-        "@/utils": resolve(__dirname, "./src/utils"),
-        "@/components": resolve(__dirname, "./src/components"),
-        "@/containers": resolve(__dirname, "./src/containers"),
-        "@/pages": resolve(__dirname, "./src/pages"),
-        "@/context": resolve(__dirname, "./src/context"),
-        "@/hooks": resolve(__dirname, "./src/hooks"),
+        "@/": resolve(configDir, "./src"),
+        "@/utils": resolve(configDir, "./src/utils"),
+        "@/components": resolve(configDir, "./src/components"),
+        "@/containers": resolve(configDir, "./src/containers"),
+        "@/pages": resolve(configDir, "./src/pages"),
+        "@/context": resolve(configDir, "./src/context"),
+        "@/hooks": resolve(configDir, "./src/hooks"),
       },
     },
   };

@@ -2,6 +2,7 @@ import { configureStore } from "@reduxjs/toolkit";
 import { waitFor } from "@testing-library/react";
 import allDocs, { hydrateItemCache } from "./allDocsSlice";
 import { flushItemCacheChanges, startItemCacheSync } from "./itemCacheSync";
+import * as runtimeEnvironment from "../utils/environment";
 import { serializeSongToV2Documents } from "../utils/songPersistence";
 
 const song = (name = "Original", rev = "1-a") => ({ _id: "song", type: "song", name, _rev: rev, background: name });
@@ -94,6 +95,47 @@ describe("item cache lifecycle", () => {
     stop();
     expect(handles[0].cancel).toHaveBeenCalledTimes(1);
     expect(store.getState().allDocs.allSongDocs).toEqual([]);
+  });
+
+  it("hydrates bounded snapshot pages and does not skip a row when the continuation key is deleted", async () => {
+    const nativeRuntime = jest.spyOn(runtimeEnvironment, "isCapacitorNative").mockReturnValue(true);
+    const sourceRows = Array.from({ length: 69 }, (_, index) => {
+      const id = `doc-${String(index).padStart(3, "0")}`;
+      return { id, doc: { _id: id, type: "free", name: id } };
+    });
+    sourceRows.push({ id: "z-song", doc: { ...song("Paged song"), _id: "z-song" } });
+    const { db, calls, handles } = createDatabase(Promise.resolve({ rows: [] }));
+    calls.allDocs.mockImplementation(async (options: { startkey?: string; limit: number }) => {
+      const startIndex = options.startkey === undefined
+        ? 0
+        : sourceRows.findIndex((row) => row.id >= options.startkey!);
+      const rows = sourceRows.slice(Math.max(0, startIndex), Math.max(0, startIndex) + options.limit);
+      if (calls.allDocs.mock.calls.length === 1) {
+        const continuationRowIndex = sourceRows.findIndex((row) => row.id === "doc-015");
+        sourceRows.splice(continuationRowIndex, 1);
+      }
+      return {
+        update_seq: calls.allDocs.mock.calls.length === 1 ? 7 : 9,
+        rows,
+      };
+    });
+    const store = configureStore({ reducer: { allDocs } });
+    const stop = startItemCacheSync(db, store.dispatch);
+
+    await waitFor(() => expect(store.getState().allDocs.allFreeFormDocs).toHaveLength(69));
+    expect(calls.allDocs).toHaveBeenCalledTimes(5);
+    expect(calls.allDocs.mock.calls[0][0]).toMatchObject({ limit: 16, include_docs: true, update_seq: true });
+    expect(calls.allDocs.mock.calls[1][0]).toMatchObject({ startkey: "doc-015", limit: 17 });
+    expect(calls.changes).toHaveBeenCalledWith({ since: 7, live: true, include_docs: true });
+    expect(store.getState().allDocs.allSongDocs).toEqual([expect.objectContaining({ _id: "z-song", name: "Paged song" })]);
+
+    handles[0].emit("change", { seq: 8, id: "doc-063", deleted: true });
+    handles[0].emit("change", { seq: 9, id: "after-snapshot", doc: { _id: "after-snapshot", type: "free", name: "Live write" } });
+    expect(store.getState().allDocs.allFreeFormDocs).toHaveLength(69);
+    expect(store.getState().allDocs.allFreeFormDocs.some((doc) => doc._id === "doc-064")).toBe(true);
+    expect(store.getState().allDocs.allFreeFormDocs.some((doc) => doc._id === "after-snapshot")).toBe(true);
+    stop();
+    nativeRuntime.mockRestore();
   });
 
   it("ignores an old church snapshot and old live callbacks even when IDs and sequences repeat", async () => {
@@ -277,6 +319,35 @@ describe("item cache lifecycle", () => {
     handles[0].emit("change", { seq: 1, id: "song", doc: song("Obsolete feed") });
     expect(store.getState().allDocs.allSongDocs).toEqual([]);
     expect(store.getState().allDocs.error).toBeNull();
+    stop();
+    errorLog.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it("hands a permanently closed SQLite connection to its database owner without looping", async () => {
+    jest.useFakeTimers();
+    const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+    const { db, calls, handles } = createDatabase(Promise.resolve({ update_seq: 1, rows: [{ doc: song() }] }));
+    const store = configureStore({ reducer: { allDocs } });
+    const onClosedDatabase = jest.fn();
+    const stop = startItemCacheSync(db, store.dispatch, { onClosedDatabase });
+    await settle();
+
+    const closedError = {
+      status: 500,
+      name: "web_sql_went_bad",
+      message: "unknown",
+      error: true,
+      reason: "database not open",
+    };
+    handles[0].emit("error", closedError);
+    expect(handles[0].cancel).toHaveBeenCalledTimes(1);
+    expect(onClosedDatabase).toHaveBeenCalledWith(closedError);
+    expect(store.getState().allDocs.error).toBeTruthy();
+
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(calls.allDocs).toHaveBeenCalledTimes(1);
+    expect(calls.changes).toHaveBeenCalledTimes(1);
     stop();
     errorLog.mockRestore();
     jest.useRealTimers();
