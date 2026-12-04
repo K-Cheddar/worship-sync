@@ -3,9 +3,11 @@ import { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { replaceSection } from "./pouchdb-patch-utils.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const clientDirectory = dirname(scriptDirectory);
+const checkOnly = process.argv.includes("--check");
 const requireFromClient = createRequire(join(clientDirectory, "package.json"));
 const adapterPackagePath = requireFromClient.resolve("pouchdb-adapter-websql-core/package.json");
 const adapterDirectory = dirname(adapterPackagePath);
@@ -19,20 +21,6 @@ const utilsDirectory = dirname(utilsPackagePath);
 assert.equal(adapterPackage.version, "7.0.0", "Update the maintained SQLite adapter patch for this dependency version.");
 assert.equal(utilsPackage.version, "7.0.0", "Update the maintained changes-listener patch for this dependency version.");
 
-const replaceSection = (source, startMarker, endMarker, replacement, patchedMarker) => {
-  const existingPatchStart = source.indexOf(patchedMarker);
-  if (existingPatchStart !== -1) {
-    const existingPatchEnd = source.indexOf(endMarker, existingPatchStart);
-    assert.notEqual(existingPatchEnd, -1, `Could not find patch end marker: ${endMarker}`);
-    return `${source.slice(0, existingPatchStart)}${replacement.trimEnd()}\n\n${source.slice(existingPatchEnd)}`;
-  }
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker, start);
-  assert.notEqual(start, -1, `Could not find patch start marker: ${startMarker}`);
-  assert.notEqual(end, -1, `Could not find patch end marker: ${endMarker}`);
-  return `${source.slice(0, start)}${replacement.trimEnd()}\n\n${source.slice(end)}`;
-};
-
 const patchSection = (sourcePath, patchPath, startMarker, endMarker, patchedMarker) => {
   const source = readFileSync(sourcePath, "utf8");
   const patched = replaceSection(
@@ -42,7 +30,12 @@ const patchSection = (sourcePath, patchPath, startMarker, endMarker, patchedMark
     readFileSync(join(clientDirectory, "patches", patchPath), "utf8"),
     patchedMarker,
   );
-  if (patched !== source) writeFileSync(sourcePath, patched);
+  if (patched !== source) {
+    if (checkOnly) {
+      throw new Error(`Maintained PouchDB patch is missing from ${sourcePath}. Run npm ci to apply it.`);
+    }
+    writeFileSync(sourcePath, patched);
+  }
 };
 
 const adapterPatchMarker = "Maintained compatibility patch for pouchdb-adapter-websql-core@7.0.0";
@@ -75,4 +68,6 @@ for (const [sourceName, patchName] of [
   );
 }
 
-console.info("Applied the maintained native SQLite changes pagination patch.");
+console.info(checkOnly
+  ? "Verified all maintained native SQLite PouchDB patches are applied."
+  : "Applied the maintained native SQLite changes pagination patch.");

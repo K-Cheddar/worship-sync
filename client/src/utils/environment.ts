@@ -131,23 +131,14 @@ export const getApiBasePath = (): string => {
   }
 
   if (isElectron()) {
-    // In Electron, check if we're in production
-    // file:// protocol means we're in a packaged app (production)
-    // https:// protocol means we're loading from dev server (development)
-    const isDev = window.location.protocol === "https:";
-
-    if (isDev) {
-      // Development: use local HTTPS server
-      return (
-        import.meta.env.VITE_ELECTRON_API_URL ||
-        "https://local.worshipsync.net:5000/"
-      );
-    } else {
-      // Production: use production API server (packaged app loads from file://)
-      return (
-        import.meta.env.VITE_ELECTRON_API_URL || "https://www.worshipsync.net/"
-      );
+    // Electron's HTTPS dev server uses the local API. Packaged and release
+    // builds always use production, regardless of their window protocol.
+    const isDevelopmentBuild = import.meta.env.DEV ||
+      import.meta.env.MODE === "capacitor-development";
+    if (isDevelopmentBuild && window.location.protocol === "https:") {
+      return import.meta.env.VITE_ELECTRON_API_URL || "https://local.worshipsync.net:5000/";
     }
+    return import.meta.env.VITE_ELECTRON_API_URL || "https://www.worshipsync.net/";
   }
 
   // In web, use the configured base path or default to relative path

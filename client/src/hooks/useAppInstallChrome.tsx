@@ -13,10 +13,12 @@ import { usePwaInstallPrompt } from "./usePwaInstallPrompt";
 import type { MenuItemType } from "../types";
 import { getBrowserFamily } from "../utils/browserFamily";
 import {
+  fetchLatestAndroidRelease,
   fetchLatestLinuxInstallerUrl,
   fetchLatestMacInstallerUrl,
   fetchLatestWindowsInstallerUrl,
   getLatestReleaseUrl,
+  type AndroidReleaseInfo,
 } from "../utils/githubRelease";
 import { getAppOs } from "../utils/platform";
 import { getPlatformCapabilities } from "../utils/platformCapabilities";
@@ -110,6 +112,23 @@ const DesktopDownloadHelp = ({
   );
 };
 
+const AndroidDownloadHelp = ({ onTryAgain }: { onTryAgain: () => void }) => (
+  <>
+    <p className="text-sm text-gray-200">
+      Download the APK, then open it to install WorshipSync. Android may ask you
+      to allow your browser to install apps from this source.
+    </p>
+    <Button
+      component="button"
+      variant="tertiary"
+      className="mt-3 w-full"
+      onClick={onTryAgain}
+    >
+      Download again
+    </Button>
+  </>
+);
+
 export type AppInstallChrome = {
   installMenuItems: MenuItemType[];
   installHelpDialogs: ReactNode;
@@ -142,6 +161,9 @@ export const useAppInstallChrome = (): AppInstallChrome => {
   const [mobileInstallHelpDialogOpen, setMobileInstallHelpDialogOpen] =
     useState(false);
   const isMobileWeb = capabilities.surface === "mobile-browser";
+  const isAndroidMobileWeb = isMobileWeb && getAppOs() === "android";
+  const [androidRelease, setAndroidRelease] = useState<AndroidReleaseInfo | null>(null);
+  const [androidInstallHelpDialogOpen, setAndroidInstallHelpDialogOpen] = useState(false);
   const mobileInstallGuidance = useMemo(
     () =>
       getPwaInstallGuidance({
@@ -171,6 +193,19 @@ export const useAppInstallChrome = (): AppInstallChrome => {
       cancelled = true;
     };
   }, [capabilities.desktopInstallerDownloads, desktopOs]);
+
+  useEffect(() => {
+    if (!isAndroidMobileWeb) return;
+    let cancelled = false;
+    void fetchLatestAndroidRelease().then((result) => {
+      if (!cancelled) {
+        setAndroidRelease(result.status === "available" ? result.release : null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAndroidMobileWeb]);
 
   const openInstallerDownload = useCallback(() => {
     window.open(installerHref, "_blank", "noopener,noreferrer");
@@ -217,25 +252,41 @@ export const useAppInstallChrome = (): AppInstallChrome => {
         ],
       });
     } else if (showMobileInstallButton) {
-      items.push({
+      const installWebApp = () => {
+        if (canShowInstall) void installPwa();
+        else setMobileInstallHelpDialogOpen(true);
+      };
+      items.push(androidRelease ? {
         element: (
           <div className="flex items-center gap-2 max-md:min-h-12">
             <Icon svg={Smartphone} color="#d1d5dc" />
             Install
           </div>
         ),
-        onClick: () => {
-          if (canShowInstall) {
-            void installPwa();
-          } else {
-            setMobileInstallHelpDialogOpen(true);
-          }
-        },
+        subItems: [
+          { text: "Install web app", onClick: installWebApp },
+          {
+            text: "Download Android app",
+            onClick: () => {
+              window.open(androidRelease.apkUrl, "_blank", "noopener,noreferrer");
+              setAndroidInstallHelpDialogOpen(true);
+            },
+          },
+        ],
+      } : {
+        element: (
+          <div className="flex items-center gap-2 max-md:min-h-12">
+            <Icon svg={Smartphone} color="#d1d5dc" />
+            Install
+          </div>
+        ),
+        onClick: installWebApp,
       });
     }
     return items;
   }, [
     canShowInstall,
+    androidRelease,
     desktopOs,
     installPwa,
     openInstallerDownload,
@@ -259,6 +310,20 @@ export const useAppInstallChrome = (): AppInstallChrome => {
               onTryAgain={handleDownloadInstallerClick}
               showHeading={false}
             />
+        </Modal>
+      ) : null}
+
+      {isAndroidMobileWeb && androidRelease ? (
+        <Modal
+          isOpen={androidInstallHelpDialogOpen}
+          onClose={() => setAndroidInstallHelpDialogOpen(false)}
+          title="Download Android app"
+          description="Install the WorshipSync Android app from the downloaded APK."
+          size="sm"
+        >
+          <AndroidDownloadHelp
+            onTryAgain={() => window.open(androidRelease.apkUrl, "_blank", "noopener,noreferrer")}
+          />
         </Modal>
       ) : null}
 

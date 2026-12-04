@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { App } from "@capacitor/app";
+import { Capacitor } from "@capacitor/core";
 import Modal from "../Modal/Modal";
 import Button from "../Button/Button";
 import { getAppVersion } from "../../utils/environment";
@@ -12,6 +13,12 @@ import * as serviceWorkerRegistration from "../../serviceWorkerRegistration";
 import { Download, RefreshCw, RotateCw } from "lucide-react";
 import { humanizeUpdateError } from "./updateMessages";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  fetchLatestAndroidRelease,
+  isAndroidUpdateAvailable,
+  type AndroidReleaseInfo,
+} from "../../utils/githubRelease";
+import { openAndroidReleaseDownload } from "../../utils/androidExternalBrowser";
 
 type UpdateStatus =
   | "idle"
@@ -25,6 +32,14 @@ type DesktopUpdateCaps = {
   autoUpdate: boolean;
   manualReleaseDownload: boolean;
 };
+
+type AndroidReleaseStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "current"
+  | "notPublished"
+  | "unavailable";
 
 interface AboutModalProps {
   isOpen: boolean;
@@ -54,6 +69,13 @@ const AboutModal = ({
   const [isRestartingInstall, setIsRestartingInstall] = useState(false);
   const [isOpeningReleaseDownload, setIsOpeningReleaseDownload] =
     useState(false);
+  const [androidReleaseStatus, setAndroidReleaseStatus] =
+    useState<AndroidReleaseStatus>("idle");
+  const [latestAndroidRelease, setLatestAndroidRelease] =
+    useState<AndroidReleaseInfo | null>(null);
+  const [isOpeningAndroidDownload, setIsOpeningAndroidDownload] =
+    useState(false);
+  const [androidDownloadError, setAndroidDownloadError] = useState("");
 
   useEffect(() => {
     if (!isOpen) {
@@ -68,6 +90,10 @@ const AboutModal = ({
       setUpdateCaps(null);
       setIsRestartingInstall(false);
       setIsOpeningReleaseDownload(false);
+      setAndroidReleaseStatus("idle");
+      setLatestAndroidRelease(null);
+      setIsOpeningAndroidDownload(false);
+      setAndroidDownloadError("");
     }
   }, [isOpen]);
 
@@ -83,10 +109,42 @@ const AboutModal = ({
             setVersion(info.version || "");
             setNativeBuildNumber(info.build || "");
           }
+          if (Capacitor.getPlatform() === "android") {
+            const installedVersionCode = Number(info.build);
+            if (
+              !Number.isSafeInteger(installedVersionCode) ||
+              installedVersionCode < 1
+            ) {
+              if (!cancelled) setAndroidReleaseStatus("unavailable");
+            } else {
+              if (!cancelled) setAndroidReleaseStatus("checking");
+              const result = await fetchLatestAndroidRelease();
+              if (!cancelled) {
+                if (result.status === "unavailable") {
+                  setAndroidReleaseStatus("unavailable");
+                } else if (result.status === "none") {
+                  setAndroidReleaseStatus("notPublished");
+                } else {
+                  setLatestAndroidRelease(result.release);
+                  setAndroidReleaseStatus(
+                    isAndroidUpdateAvailable(
+                      installedVersionCode,
+                      result.release,
+                    )
+                      ? "available"
+                      : "current",
+                  );
+                }
+              }
+            }
+          }
         } catch {
           if (!cancelled) {
             setVersion("");
             setNativeBuildNumber("");
+            if (Capacitor.getPlatform() === "android") {
+              setAndroidReleaseStatus("unavailable");
+            }
           }
         }
         const serverVersion = await getServerVersion();
@@ -113,6 +171,24 @@ const AboutModal = ({
       cancelled = true;
     };
   }, [capabilities.desktopUpdates, capabilities.nativeAppInfo, isOpen]);
+
+  const handleOpenAndroidReleaseDownload = useCallback(async () => {
+    if (
+      !capabilities.nativeAppInfo ||
+      Capacitor.getPlatform() !== "android" ||
+      androidReleaseStatus !== "available" ||
+      !latestAndroidRelease
+    ) return;
+    setIsOpeningAndroidDownload(true);
+    setAndroidDownloadError("");
+    try {
+      await openAndroidReleaseDownload(latestAndroidRelease.apkUrl);
+    } catch {
+      setAndroidDownloadError("Could not open the Android download. Try again.");
+    } finally {
+      setIsOpeningAndroidDownload(false);
+    }
+  }, [androidReleaseStatus, capabilities.nativeAppInfo, latestAndroidRelease]);
 
   useEffect(() => {
     if (!isOpen || !updateReadyVersion || capabilities.nativeAppInfo) {
@@ -330,6 +406,43 @@ const AboutModal = ({
         ) : null}
         {capabilities.nativeAppInfo && backendVersion ? (
           <p className="text-gray-400 mb-4 text-sm">Backend version {backendVersion}</p>
+        ) : null}
+        {capabilities.nativeAppInfo && Capacitor.getPlatform() === "android" ? (
+          <section className="border-t border-gray-700 pt-4 mt-4 w-full space-y-3" aria-live="polite">
+            <h4 className="text-sm font-semibold text-white">Android app</h4>
+            {androidReleaseStatus === "checking" ? (
+              <p className="text-sm text-gray-400">Checking for an Android update…</p>
+            ) : null}
+            {androidReleaseStatus === "available" && latestAndroidRelease ? (
+              <>
+                <p className="text-sm text-gray-300">
+                  Android version {latestAndroidRelease.versionName} is available. Opening the download will not install it; open the downloaded APK to apply the update.
+                </p>
+                {androidDownloadError ? <p className="text-sm text-red-400">{androidDownloadError}</p> : null}
+                <Button
+                  variant="cta"
+                  onClick={() => void handleOpenAndroidReleaseDownload()}
+                  svg={Download}
+                  className="w-full justify-center gap-2"
+                  isLoading={isOpeningAndroidDownload}
+                  disabled={isOpeningAndroidDownload}
+                >
+                  Download update
+                </Button>
+              </>
+            ) : null}
+            {androidReleaseStatus === "current" && latestAndroidRelease ? (
+              <p className="text-sm text-gray-400">
+                Latest official Android version: {latestAndroidRelease.versionName}. No newer APK is available for this installation.
+              </p>
+            ) : null}
+            {androidReleaseStatus === "notPublished" ? (
+              <p className="text-sm text-gray-400">No Android APK is available in an official release yet.</p>
+            ) : null}
+            {androidReleaseStatus === "unavailable" ? (
+              <p className="text-sm text-gray-400">Could not check Android releases. Check your connection and open About again to retry.</p>
+            ) : null}
+          </section>
         ) : null}
         {capabilities.webUpdates &&
           latestVersion &&

@@ -9,14 +9,34 @@ import { fileURLToPath } from "url";
 const configDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig(({ mode }) => {
+  const isProductionCapacitorBuild = mode === "capacitor";
   const isDev = mode === "development";
   const isHerokuBuild = mode === "heroku";
   const isCapacitorBuild = mode === "capacitor" || mode === "capacitor-development";
   const isCapacitorDevelopmentBuild = mode === "capacitor-development";
+  if (isProductionCapacitorBuild) {
+    // A local .env.local may set NODE_ENV for web development. Do not let that
+    // turn a release APK build into a development bundle or leak its web API URL.
+    process.env.NODE_ENV = "production";
+    process.env.VITE_API_BASE_PATH = "/";
+    process.env.VITE_ELECTRON_API_URL = "";
+  }
   const enableSentryUpload =
     !isHerokuBuild && Boolean(process.env.SENTRY_AUTH_TOKEN);
 
-  const plugins: PluginOption[] = [react()];
+  const plugins: PluginOption[] = [
+    react(),
+    {
+      name: "worshipsync-development-media-origin",
+      transformIndexHtml(html) {
+        if (!isDev && !isCapacitorDevelopmentBuild) return html;
+        return html.replace(
+          "media-src 'self' blob: media-cache: worshipsync-media:",
+          "media-src 'self' blob: media-cache: worshipsync-media: https://local.worshipsync.net:5000",
+        );
+      },
+    },
+  ];
 
   if (enableSentryUpload) {
     plugins.push(
@@ -45,7 +65,10 @@ export default defineConfig(({ mode }) => {
     root: ".",
     base: "/",
     build: {
-      sourcemap: !isHerokuBuild,
+      // Production APKs must not package source maps that can retain local
+      // development hostnames and diagnostic source. Capacitor development
+      // builds keep maps available for local debugging.
+      sourcemap: !isHerokuBuild && mode !== "capacitor",
       outDir: isCapacitorBuild ? "dist-capacitor" : "dist",
       rollupOptions: {
         input: {

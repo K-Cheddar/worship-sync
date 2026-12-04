@@ -680,8 +680,10 @@ export const AppRoutes = () => {
               path="/local-video-capture-host"
               element={<LocalVideoCaptureHost />}
             />
-            <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
-            {import.meta.env.DEV && getPlatformCapabilities().nativeAppInfo ? (
+            {import.meta.env.DEV || import.meta.env.MODE === "capacitor-development" ? (
+              <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
+            ) : null}
+            {(import.meta.env.DEV || import.meta.env.MODE === "capacitor-development") && getPlatformCapabilities().nativeAppInfo ? (
               <Route
                 path="/dev/native-storage"
                 element={<NativeStorageDiagnostics />}

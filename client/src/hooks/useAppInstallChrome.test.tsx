@@ -4,9 +4,24 @@ import * as githubRelease from "../utils/githubRelease";
 import * as platform from "../utils/platform";
 import * as platformCapabilities from "../utils/platformCapabilities";
 
+const mockUsePwaInstallPrompt = jest.fn();
+
+jest.mock("./usePwaInstallPrompt", () => ({
+  usePwaInstallPrompt: (...args: unknown[]) => mockUsePwaInstallPrompt(...args),
+}));
+
 describe("useAppInstallChrome", () => {
+  beforeEach(() => {
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: false,
+      installPwa: jest.fn(),
+      isStandalone: false,
+    });
+  });
+
   afterEach(() => {
     jest.restoreAllMocks();
+    mockUsePwaInstallPrompt.mockReset();
   });
 
   it("does not initialize installation prompts, dialogs, or desktop release lookups on native", () => {
@@ -18,6 +33,7 @@ describe("useAppInstallChrome", () => {
     const fetchWindowsInstaller = jest.spyOn(githubRelease, "fetchLatestWindowsInstallerUrl");
     const fetchMacInstaller = jest.spyOn(githubRelease, "fetchLatestMacInstallerUrl");
     const fetchLinuxInstaller = jest.spyOn(githubRelease, "fetchLatestLinuxInstallerUrl");
+    const fetchAndroidRelease = jest.spyOn(githubRelease, "fetchLatestAndroidRelease");
 
     const { result } = renderHook(() => useAppInstallChrome());
 
@@ -28,6 +44,7 @@ describe("useAppInstallChrome", () => {
     expect(fetchWindowsInstaller).not.toHaveBeenCalled();
     expect(fetchMacInstaller).not.toHaveBeenCalled();
     expect(fetchLinuxInstaller).not.toHaveBeenCalled();
+    expect(fetchAndroidRelease).not.toHaveBeenCalled();
   });
 
   it("keeps desktop browser installer options and release lookup available", async () => {
@@ -52,5 +69,64 @@ describe("useAppInstallChrome", () => {
       ]),
     );
     expect(result.current.installHelpDialogs).not.toBeNull();
+  });
+
+  it("offers the published Android APK separately from the web app install", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
+    jest.spyOn(platform, "getAppOs").mockReturnValue("android");
+    const installPwa = jest.fn().mockResolvedValue(undefined);
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: true,
+      installPwa,
+      isStandalone: false,
+    });
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({
+      status: "available",
+      release: {
+        versionName: "2.55.0",
+        versionCode: 2_055_000,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
+      },
+    });
+    const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);
+
+    const { result } = renderHook(() => useAppInstallChrome());
+    await waitFor(() => expect(result.current.installMenuItems[0]?.subItems).toHaveLength(2));
+    const actions = result.current.installMenuItems[0].subItems ?? [];
+    expect(actions.map((action) => action.text)).toEqual([
+      "Install web app",
+      "Download Android app",
+    ]);
+    actions[0].onClick?.();
+    expect(installPwa).toHaveBeenCalledTimes(1);
+    actions[1].onClick?.();
+    expect(openSpy).toHaveBeenCalledWith(
+      "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    openSpy.mockRestore();
+  });
+
+  it("keeps the web install available and hides Android download when no APK is published", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
+    jest.spyOn(platform, "getAppOs").mockReturnValue("android");
+    const installPwa = jest.fn().mockResolvedValue(undefined);
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: true,
+      installPwa,
+      isStandalone: false,
+    });
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({ status: "none" });
+
+    const { result } = renderHook(() => useAppInstallChrome());
+    await waitFor(() => expect(githubRelease.fetchLatestAndroidRelease).toHaveBeenCalledTimes(1));
+    expect(result.current.installMenuItems[0].subItems).toBeUndefined();
+    result.current.installMenuItems[0].onClick?.();
+    expect(installPwa).toHaveBeenCalledTimes(1);
   });
 });
