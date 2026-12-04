@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createRequire } from "node:module";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -8,134 +10,49 @@ const sha256 = (value) => createHash("sha256").update(String(value)).digest("hex
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const safeLoopback = (req) => ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress);
 
-const makeCouchFixture = () => {
-  const databases = new Map();
-  const database = (name) => {
-    if (!databases.has(name)) databases.set(name, { docs: new Map(), seq: 0, waiters: new Set() });
-    return databases.get(name);
-  };
-  const wake = (db) => {
-    for (const waiter of [...db.waiters]) waiter();
-  };
-  const sendError = (res, status, error, reason) => res.status(status).json({ error, reason });
+const makeCouchProxy = ({ url, username, password }) => async (req, res) => {
+  if (!safeLoopback(req)) return res.status(403).json({ error: "forbidden", reason: "Loopback fixture only" });
+  const prefix = "/__e2e/couch";
+  const suffix = req.originalUrl.slice(prefix.length) || "/";
+  const headers = new Headers({
+    accept: req.get("accept") || "application/json",
+    authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}`,
+  });
+  const contentType = req.get("content-type");
+  if (contentType) headers.set("content-type", contentType);
+  const methodHasBody = !["GET", "HEAD"].includes(req.method);
+  const body = methodHasBody && req.body !== undefined ? JSON.stringify(req.body) : undefined;
+  if (body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json");
+  const abortController = new AbortController();
+  req.once("aborted", () => abortController.abort());
+  res.once("close", () => { if (!res.writableEnded) abortController.abort(); });
 
-  return async (req, res) => {
-    if (!safeLoopback(req)) return sendError(res, 403, "forbidden", "Loopback fixture only");
-    const requestUrl = new URL(req.originalUrl, "http://127.0.0.1");
-    const parts = requestUrl.pathname.slice("/__e2e/couch".length).split("/").filter(Boolean);
-    const name = decodeURIComponent(parts.shift() || "");
-    if (!name || !/^[a-z0-9_$()+/-]{1,180}$/i.test(name)) return sendError(res, 400, "bad_request", "Invalid fixture database name");
-    const db = database(name);
-    const endpoint = parts.join("/");
-
-    if (endpoint === "" && req.method === "GET") {
-      return res.json({ db_name: name, doc_count: db.docs.size, update_seq: db.seq, instance_start_time: "critical-e2e" });
+  try {
+    const upstream = await fetch(`${url}${suffix}`, {
+      method: req.method,
+      headers,
+      body,
+      signal: abortController.signal,
+    });
+    res.status(upstream.status);
+    for (const header of ["content-type", "content-length", "etag", "cache-control", "last-modified", "x-couch-request-id"]) {
+      const value = upstream.headers.get(header);
+      if (value) res.setHeader(header, value);
     }
-    if (endpoint === "" && req.method === "PUT") return res.status(201).json({ ok: true });
-    if (endpoint === "_ensure_full_commit" && req.method === "POST") return res.json({ ok: true, instance_start_time: "critical-e2e" });
-    if (endpoint === "_security" && ["GET", "PUT"].includes(req.method)) return req.method === "GET" ? res.json({}) : res.json({ ok: true });
-
-    if (endpoint === "_changes" && req.method === "GET") {
-      const sinceText = requestUrl.searchParams.get("since") || "0";
-      const since = sinceText === "now" ? db.seq : Number(sinceText) || 0;
-      const changes = () => [...db.docs.values()]
-        .filter((entry) => entry.seq > since)
-        .sort((left, right) => left.seq - right.seq)
-        .map((entry) => ({
-          seq: entry.seq,
-          id: entry.doc._id,
-          changes: entry.doc._deleted ? [] : [{ rev: entry.doc._rev }],
-          ...(entry.doc._deleted ? { deleted: true } : {}),
-          ...(requestUrl.searchParams.get("include_docs") === "true" ? { doc: entry.doc } : {}),
-        }));
-      let rows = changes();
-      if (rows.length === 0 && requestUrl.searchParams.get("feed") === "longpoll") {
-        await new Promise((resolveWait) => {
-          let finished = false;
-          const finish = () => {
-            if (finished) return;
-            finished = true;
-            clearTimeout(timeout);
-            db.waiters.delete(check);
-            req.off("aborted", finish);
-            res.off("close", finish);
-            resolveWait();
-          };
-          const check = () => { if (db.seq > since) finish(); };
-          const timeoutMs = Math.min(30_000, Math.max(100, Number(requestUrl.searchParams.get("timeout")) || 25_000));
-          const timeout = setTimeout(finish, timeoutMs);
-          db.waiters.add(check);
-          req.once("aborted", finish);
-          res.once("close", finish);
-          check();
-        });
-        if (res.destroyed) return;
-        rows = changes();
-      }
-      return res.json({ results: rows, last_seq: db.seq, pending: 0 });
-    }
-
-    if (endpoint === "_revs_diff" && req.method === "POST") {
-      const missing = {};
-      for (const [id, revisions] of Object.entries(req.body || {})) {
-        const stored = db.docs.get(id)?.doc;
-        const known = new Set(stored?._rev ? [stored._rev] : []);
-        const absent = (Array.isArray(revisions) ? revisions : []).filter((rev) => !known.has(rev));
-        if (absent.length) missing[id] = { missing: absent };
-      }
-      return res.json(missing);
-    }
-
-    if (endpoint === "_bulk_docs" && req.method === "POST") {
-      const results = [];
-      for (const input of Array.isArray(req.body?.docs) ? req.body.docs : []) {
-        if (!input?._id) continue;
-        const doc = { ...input, _rev: input._rev || `1-${sha256(`${input._id}:${db.seq + 1}`).slice(0, 12)}` };
-        db.seq += 1;
-        db.docs.set(doc._id, { doc, seq: db.seq });
-        results.push({ ok: true, id: doc._id, rev: doc._rev });
-      }
-      wake(db);
-      return res.json(results);
-    }
-
-    if (endpoint === "_bulk_get" && req.method === "POST") {
-      const results = (Array.isArray(req.body?.docs) ? req.body.docs : []).map(({ id, rev }) => {
-        const stored = db.docs.get(id)?.doc;
-        return {
-          id,
-          docs: stored && (!rev || stored._rev === rev) ? [{ ok: stored }] : [{ error: { id, rev, error: "not_found", reason: "missing" } }],
-        };
-      });
-      return res.json({ results });
-    }
-
-    if (endpoint === "_all_docs" && req.method === "GET") {
-      const rows = [...db.docs.values()].filter(({ doc }) => !doc._deleted).map(({ doc }) => ({ id: doc._id, key: doc._id, value: { rev: doc._rev } }));
-      return res.json({ total_rows: rows.length, offset: 0, rows });
-    }
-
-    if (endpoint.startsWith("_local/") && req.method === "GET") {
-      const stored = db.docs.get(endpoint);
-      return stored ? res.json(stored.doc) : sendError(res, 404, "not_found", "missing");
-    }
-    if (endpoint.startsWith("_local/") && ["PUT", "DELETE"].includes(req.method)) {
-      const doc = req.method === "DELETE" ? { _id: endpoint, _deleted: true } : { ...(req.body || {}), _id: endpoint };
-      doc._rev = `${Number((db.docs.get(endpoint)?.doc?._rev || "0-0").split("-")[0]) + 1}-${sha256(`${endpoint}:${db.seq + 1}`).slice(0, 12)}`;
-      db.seq += 1;
-      db.docs.set(endpoint, { doc, seq: db.seq });
-      return res.json({ ok: true, id: endpoint, rev: doc._rev });
-    }
-
-    if (endpoint && req.method === "GET") {
-      const stored = db.docs.get(endpoint)?.doc;
-      return stored ? res.json(stored) : sendError(res, 404, "not_found", "missing");
-    }
-    return sendError(res, 501, "not_implemented", `Unsupported Couch fixture operation: ${req.method} ${endpoint}`);
-  };
+    if (!upstream.body) return res.end();
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  } catch (error) {
+    if (abortController.signal.aborted || res.destroyed) return;
+    console.warn(`[critical-e2e-couch] Local CouchDB proxy failed (${error?.name || "request error"}).`);
+    if (!res.headersSent) res.status(502).json({ error: "bad_gateway", reason: "Disposable CouchDB is unavailable" });
+    else res.destroy();
+  }
 };
 
-export async function startCriticalE2EServer({ repoRoot, clientRoot, port, envDir, fixtureSecret, churchId, userId, email, displayToken }) {
+export async function startCriticalE2EServer({ repoRoot, clientRoot, port, envDir, fixtureSecret, churchId, userId, email, displayTokens, couchDb }) {
+  if (!couchDb?.url || !couchDb?.username || !couchDb?.password) {
+    throw new Error("Critical E2E requires the disposable local CouchDB connection.");
+  }
   const requireClient = createRequire(resolve(clientRoot, "package.json"));
   const express = createRequire(resolve(repoRoot, "package.json"))("express");
   const app = express();
@@ -190,15 +107,28 @@ export async function startCriticalE2EServer({ repoRoot, clientRoot, port, envDi
     appAccess: "full",
   });
   if (seeded.churchId !== churchId) throw new Error("Server fixture seeded an unexpected church.");
-  await setDoc(COLLECTIONS.displayDevices, "critical-e2e-projector", {
-    churchId,
-    deviceId: "critical-e2e-projector",
-    label: "Critical E2E projector",
-    surfaceType: "projector",
-    outputId: null,
-    credentialHash: sha256(displayToken),
-    revokedAt: null,
-  });
+  const displayDevices = [
+    { id: "projector", surfaceType: "projector", outputId: "projector" },
+    { id: "monitor", surfaceType: "monitor", outputId: "monitor" },
+    { id: "lateProjector", surfaceType: "projector", outputId: "projector", deviceId: "critical-e2e-late-projector" },
+  ];
+  for (const display of displayDevices) {
+    const deviceId = display.deviceId || `critical-e2e-${display.id.toLowerCase()}`;
+    const token = displayTokens?.[display.id];
+    if (typeof token !== "string" || !token) throw new Error(`Synthetic ${display.id} credential is missing.`);
+    await setDoc(COLLECTIONS.displayDevices, deviceId, {
+      churchId,
+      deviceId,
+      label: `Critical E2E ${display.id}`,
+      surfaceType: display.surfaceType,
+      outputId: display.outputId,
+      credentialHash: sha256(token),
+      status: "active",
+      createdAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+      revokedAt: null,
+    });
+  }
 
   const sessions = new Map();
   app.use((req, res, next) => {
@@ -236,7 +166,7 @@ export async function startCriticalE2EServer({ repoRoot, clientRoot, port, envDi
     });
     return res.status(204).end();
   });
-  app.use("/__e2e/couch", makeCouchFixture());
+  app.use("/__e2e/couch", makeCouchProxy(couchDb));
   app.use("/api", (_req, res) => res.status(404).json({ errorMessage: "This API is unavailable in the isolated E2E server." }));
 
   // vite.config.ts defines its root relative to cwd; dotenv was already pinned

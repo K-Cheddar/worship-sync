@@ -1,0 +1,64 @@
+name: Optional Critical E2E
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: critical-e2e-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  critical_e2e:
+    name: Critical E2E (optional)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java for Firebase emulators
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            client/package-lock.json
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Install client dependencies
+        run: npm ci --prefix client
+
+      - name: Install pinned Firebase CLI and Realtime Database emulator
+        run: |
+          npm install --global firebase-tools@15.13.0
+          firebase setup:emulators:database
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Check critical E2E types
+        run: npm run type-check:e2e:critical
+
+      - name: Run isolated critical E2E suite
+        run: npm run test:e2e:critical
+
+      - name: Upload sanitized critical E2E reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: critical-e2e-reports-${{ github.run_id }}
+          path: artifacts/test-critical/
+          if-no-files-found: ignore
+          retention-days: 14

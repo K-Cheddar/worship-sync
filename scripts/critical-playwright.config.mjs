@@ -8,7 +8,12 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   retries: 0,
-  reporter: "list",
+  reporter: [
+    ["list"],
+    ...(process.env.CRITICAL_E2E_JSON_REPORT
+      ? [["json", { outputFile: process.env.CRITICAL_E2E_JSON_REPORT }]]
+      : []),
+  ],
   outputDir: process.env.CRITICAL_E2E_OUTPUT_DIR,
   use: {
     baseURL: process.env.CRITICAL_E2E_BASE_URL,

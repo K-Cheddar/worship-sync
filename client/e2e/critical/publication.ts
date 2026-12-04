@@ -10,6 +10,7 @@ import {
   allocateMonitorSettingsPublicationSequence,
   publishMonitorSettingsIfCurrent,
   readFreshSavedMonitorSettings,
+  readSavedMonitorSettings as readSavedMonitorSettingsDocument,
   type SavedMonitorSettings,
 } from "../../src/utils/monitorSettingsPublication";
 import {
@@ -18,6 +19,8 @@ import {
   persistPreferenceDocMutation,
 } from "../../src/utils/persistPreferenceMutation";
 import { getChurchDataPath } from "../../src/utils/firebasePaths";
+import { getDefaultControllerProfiles } from "../../src/utils/controllerProfiles";
+import { getDefaultDisplayOutputs } from "../../src/utils/displayOutputs";
 
 type CriticalPublicationConfig = { churchId: string; databaseName: string };
 type CriticalPublication = {
@@ -28,8 +31,11 @@ type CriticalPublication = {
   change: (value: number) => Promise<SavedMonitorSettings | undefined>;
   publish: (sequence: number, saved: SavedMonitorSettings, value: number) => Promise<string>;
   readRTDB: () => Promise<Record<string, unknown> | null>;
+  readSavedSettings: () => Promise<Record<string, unknown>>;
+  readDisplayOutputs: () => Promise<Record<string, Record<string, unknown>> | null>;
   readPresentation: () => Promise<Record<string, unknown> | null>;
   clearRTDB: () => Promise<void>;
+  resetBaseline: () => Promise<void>;
 };
 
 declare global {
@@ -106,11 +112,36 @@ async function initialize() {
     async readRTDB() {
       return (await get(ref(firebase, path))).val() as Record<string, unknown> | null;
     },
+    async readSavedSettings() {
+      return (await readSavedMonitorSettingsDocument(remote)).settings as Record<string, unknown>;
+    },
+    async readDisplayOutputs() {
+      return (await get(ref(firebase, getChurchDataPath(config.churchId, "displayOutputs")))).val() as Record<string, Record<string, unknown>> | null;
+    },
     async readPresentation() {
       return (await get(ref(firebase, getChurchDataPath(config.churchId, "presentation")))).val() as Record<string, unknown> | null;
     },
     async clearRTDB() {
       await remove(ref(firebase, path));
+    },
+    async resetBaseline() {
+      const outputs = getDefaultDisplayOutputs().map((output) => output.id === "monitor"
+        ? { ...output, settings: { showClock: false, showTimer: false, timerFontSize: 72 } }
+        : output);
+      await set(ref(firebase, getChurchDataPath(config.churchId, "displayOutputs")),
+        Object.fromEntries(outputs.map((output) => [output.id, output])));
+      await set(ref(firebase, getChurchDataPath(config.churchId, "controllerProfiles")),
+        Object.fromEntries(getDefaultControllerProfiles().map((profile) => [profile.id, profile])));
+      await set(ref(firebase, path), {
+        showClock: false,
+        showTimer: false,
+        timerFontSize: 72,
+        unrelatedDisplayField: { keep: true },
+        __worshipSyncPublicationSequence: 0,
+        __worshipSyncPublishedSequence: 0,
+      });
+      await remove(ref(firebase, getChurchDataPath(config.churchId, "presentation")));
+      await remove(ref(firebase, getChurchDataPath(config.churchId, "activeInstances")));
     },
   };
   mark("ready", "Isolated publication fixture ready.");
