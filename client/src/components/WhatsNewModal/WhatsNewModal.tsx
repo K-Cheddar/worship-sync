@@ -4,6 +4,7 @@ import { ChevronDown } from "lucide-react";
 import Modal from "../Modal/Modal";
 import Button from "../Button/Button";
 import { getApiUrl } from "../../utils/environment";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 
 type ReleaseNote = {
   id: string;
@@ -41,6 +42,7 @@ const formatReleaseDate = (date: string) =>
   }).format(new Date(`${date}T00:00:00.000Z`));
 
 const WhatsNewModal = ({ isOpen, onClose }: WhatsNewModalProps) => {
+  const isNativeApp = getPlatformCapabilities().nativeAppInfo;
   const contentId = useId();
   const [notes, setNotes] = useState<ReleaseNote[]>([]);
   const [expandedDates, setExpandedDates] = useState<string[]>([]);
@@ -94,6 +96,11 @@ const WhatsNewModal = ({ isOpen, onClose }: WhatsNewModalProps) => {
 
   return (
     <Modal isOpen={isOpen} onClose={onClose} title="What's New" size="md">
+      {isNativeApp ? (
+        <p className="mb-4 text-sm text-gray-400">
+          Release notes cover all WorshipSync platforms. Availability can differ in this app.
+        </p>
+      ) : null}
       {isLoading ? (
         <div role="status" className="py-8 text-center">
           <Spinner size="md" width="32px" borderWidth="2px" className="mx-auto" />

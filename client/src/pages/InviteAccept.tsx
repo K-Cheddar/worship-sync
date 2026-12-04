@@ -65,6 +65,7 @@ import {
 import { createSmsConsentCapabilities } from "../utils/smsConsentCapabilities";
 import { formatUsPhoneInput } from "../utils/phoneNumber";
 import Checkbox from "../components/Checkbox/Checkbox";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 
 const INVITE_TOKEN_STORAGE_KEY = "worshipsync_pending_invite_token";
 const INVITE_RECOVERY_STORAGE_KEY = "worshipsync_invite_recovery";
@@ -160,6 +161,7 @@ const getInviteFlowErrorMessage = (
 };
 
 const InviteAccept = () => {
+  const capabilities = getPlatformCapabilities();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const context = useContext(GlobalInfoContext);
@@ -1033,6 +1035,7 @@ const InviteAccept = () => {
   };
 
   const handleProviderSignInAndAccept = async (method: "google" | "microsoft") => {
+    if (!capabilities.externalProviderAuthentication) return;
     if (!token) {
       setErrorMessage("This invite link is missing its token.");
       return;
@@ -1314,7 +1317,8 @@ const InviteAccept = () => {
           </div>
         ) : (
           <form onSubmit={handleFormSubmit} noValidate>
-            <div className="mt-4 grid grid-cols-1 gap-2">
+            {capabilities.externalProviderAuthentication ? (
+              <div className="mt-4 grid grid-cols-1 gap-2">
               <Button
                 type="button"
                 variant="primary"
@@ -1339,9 +1343,16 @@ const InviteAccept = () => {
               >
                 Continue with Microsoft
               </Button>
-            </div>
+              </div>
+            ) : (
+              <p className="mt-4 text-center text-sm text-gray-400">
+                Google and Microsoft sign-in aren’t available in this app yet.
+              </p>
+            )}
             <p className="mt-3 text-center text-xs text-gray-400">
-              Or create an email/password account
+              {capabilities.externalProviderAuthentication
+                ? "Or create an email/password account"
+                : "Create your account with email and password"}
             </p>
             <div className="mt-4 flex flex-col gap-3">
               <Input

@@ -12,14 +12,14 @@ const mockGetPlatformCapabilities = jest.spyOn(
 
 afterEach(() => {
   mockGetPlatformCapabilities.mockReturnValue(
-    platformCapabilities.resolvePlatformCapabilities(false),
+    platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
   );
 });
 
 describe("sessionRouteAccess", () => {
   it("recovers deferred native routes and still applies session permissions to supported paths", () => {
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     const human = {
       sessionKind: "human" as const,

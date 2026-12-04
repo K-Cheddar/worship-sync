@@ -35,6 +35,7 @@ const SongLibrary = () => {
           />
         ) : (
           <Songs
+            usageContext="standalone-song-library"
             onCreateNew={() => navigate("/song-library/create")}
             onCreateFromExternal={() => navigate("/song-library/create")}
           />

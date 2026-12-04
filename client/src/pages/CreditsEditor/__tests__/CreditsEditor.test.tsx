@@ -184,7 +184,7 @@ describe("CreditsEditor", () => {
     jest.clearAllMocks();
     jest.mocked(isCapacitorNative).mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(false),
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
     );
     mockDispatch = jest.fn();
     require("../../../hooks/reduxHooks").__setMockDispatch(mockDispatch);
@@ -372,7 +372,7 @@ describe("CreditsEditor", () => {
   it("keeps Credits Editor available while hiding deferred controller shortcuts on native", async () => {
     jest.mocked(isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     const user = userEvent.setup();
     renderWithProviders(<CreditsEditor />);

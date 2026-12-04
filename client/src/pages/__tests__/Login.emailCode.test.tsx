@@ -21,6 +21,7 @@ import { GlobalInfoContext } from "../../context/globalInfo";
 import { createMockGlobalContext } from "../../test/mocks";
 import { getHumanPostAuthPath } from "../../utils/authRedirectPath";
 import { AUTH_EMAIL_CODE_EXPIRED_MESSAGE } from "../../utils/authUserMessages";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 
 type VerifyEmailCodeArgs = { pendingAuthId: string; code: string };
 type TestContext = Record<string, unknown>;
@@ -615,6 +616,20 @@ describe("Login email-code sign-in", () => {
       await screen.findByRole("heading", { name: "Check your email" }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Digit 1 of 6")).toBeInTheDocument();
+  });
+
+  it("hides unsupported provider actions on native and keeps email/password sign-in", () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+
+    renderLogin();
+
+    expect(screen.queryByRole("button", { name: "Continue with Google" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue with Microsoft" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Google and Microsoft sign-in aren’t available in this app yet/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Email/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Password/i, { selector: "input" })).toBeInTheDocument();
   });
 
   it("resends a code after the cooldown", async () => {

@@ -619,7 +619,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
   beforeEach(() => {
     jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilityUtils.resolvePlatformCapabilities(false),
+      platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
     );
     localStorage.clear();
     sessionStorage.clear();
@@ -1583,7 +1583,7 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
   it("skips native presentation listeners while retaining shared service-time synchronization", async () => {
     jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilityUtils.resolvePlatformCapabilities(true),
+      platformCapabilityUtils.resolvePlatformCapabilities("capacitor"),
     );
     localStorage.setItem("loggedIn", "true");
     localStorage.setItem("user", "Test User");

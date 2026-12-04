@@ -343,7 +343,7 @@ describe("BoardControllerContent", () => {
     jest.clearAllMocks();
     jest.mocked(isCapacitorNative).mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(false),
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
     );
     mockUseMediaQuery.mockImplementation(() => true);
     localStorage.clear();
@@ -633,7 +633,7 @@ describe("BoardControllerContent", () => {
   it("keeps board moderation available but hides display launching on native", async () => {
     jest.mocked(isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     const user = userEvent.setup();
     renderPage();

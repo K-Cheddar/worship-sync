@@ -1,16 +1,18 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import WebUpdateCoordinator from "./WebUpdateCoordinator";
-import { isElectron } from "../../utils/environment";
 import {
   getBuildTimeVersion,
   getServerVersionInfo,
 } from "../../utils/versionUtils";
+import * as platformCapabilities from "../../utils/platformCapabilities";
 import {
   checkForUpdate,
+  reloadPage,
 } from "../../serviceWorkerRegistration";
 
-jest.mock("../../utils/environment", () => ({
-  isElectron: jest.fn(),
+jest.mock("../../utils/platformCapabilities", () => ({
+  ...jest.requireActual("../../utils/platformCapabilities"),
+  getPlatformCapabilities: jest.fn(),
 }));
 
 jest.mock("../../utils/versionUtils", () => ({
@@ -24,15 +26,18 @@ jest.mock("../../serviceWorkerRegistration", () => ({
   reloadPage: jest.fn(),
 }));
 
-const mockIsElectron = jest.mocked(isElectron);
 const mockGetBuildTimeVersion = jest.mocked(getBuildTimeVersion);
 const mockGetServerVersionInfo = jest.mocked(getServerVersionInfo);
+const mockGetPlatformCapabilities = jest.mocked(platformCapabilities.getPlatformCapabilities);
 const mockCheckForUpdate = jest.mocked(checkForUpdate);
+const mockReloadPage = jest.mocked(reloadPage);
 
 describe("WebUpdateCoordinator", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockIsElectron.mockReturnValue(false);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
+    );
     mockGetBuildTimeVersion.mockReturnValue("2.23.0");
     mockGetServerVersionInfo.mockResolvedValue({
       version: "2.23.0",
@@ -91,4 +96,28 @@ describe("WebUpdateCoordinator", () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
+
+  it.each(["capacitor", "electron"] as const)(
+    "does not poll or enforce web updates in the %s shell",
+    async (surface) => {
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilities.resolvePlatformCapabilities(surface),
+      );
+      mockGetServerVersionInfo.mockResolvedValue({
+        version: "99.0.0",
+        minSupportedWebVersion: "99.0.0",
+        couchDbAuthMode: "legacy",
+      });
+
+      const intervalSpy = jest.spyOn(window, "setInterval");
+      const { container } = render(<WebUpdateCoordinator isTransparentRoute={false} />);
+
+      expect(container).toBeEmptyDOMElement();
+      expect(mockGetServerVersionInfo).not.toHaveBeenCalled();
+      expect(mockCheckForUpdate).not.toHaveBeenCalled();
+      expect(mockReloadPage).not.toHaveBeenCalled();
+      expect(intervalSpy).not.toHaveBeenCalled();
+      intervalSpy.mockRestore();
+    },
+  );
 });

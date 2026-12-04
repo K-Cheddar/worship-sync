@@ -1,3 +1,5 @@
+import { resolveCapacitorShareableWebBase } from "../../utils/shareableWebBase";
+
 const shareablePrefixFromHttpApiBase = (apiBase: string): string => {
   let parsed: URL;
   try {
@@ -34,6 +36,11 @@ export const getShareableHashRouterUrlPrefix = (): string => {
   if (typeof window === "undefined") {
     return "";
   }
+  if (isCapacitorNative()) {
+    return resolveCapacitorShareableWebBase(
+      import.meta.env.VITE_CAPACITOR_WEB_URL,
+    );
+  }
   if (isPackagedElectronRenderer()) {
     try {
       return shareablePrefixFromHttpApiBase(getApiBasePath());
@@ -54,6 +61,11 @@ export const buildShareableHashRouterUrl = (hashRoute: string): string => {
 export const getShareablePublicOrigin = (): string => {
   if (typeof window === "undefined") {
     return "";
+  }
+  if (isCapacitorNative()) {
+    return resolveCapacitorShareableWebBase(
+      import.meta.env.VITE_CAPACITOR_WEB_URL,
+    );
   }
   return window.location.origin;
 };

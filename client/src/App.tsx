@@ -53,7 +53,6 @@ import {
   shouldShowStartupDiagnosticsPanel,
 } from "./utils/startupDiagnostics";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
-import { isCapacitorNative } from "./utils/environment";
 import {
   canInitializePresentationRuntime,
   getPlatformCapabilities,
@@ -682,7 +681,7 @@ export const AppRoutes = () => {
               element={<LocalVideoCaptureHost />}
             />
             <Route path="/dev/prepared-video-surfaces" element={<PreparedVideoSurfaces />} />
-            {import.meta.env.DEV && isCapacitorNative() ? (
+            {import.meta.env.DEV && getPlatformCapabilities().nativeAppInfo ? (
               <Route
                 path="/dev/native-storage"
                 element={<NativeStorageDiagnostics />}
@@ -738,7 +737,7 @@ const App: React.FC = () => {
       window.history.replaceState({}, document.title, url.toString());
     }
   }, []);
-  const isNativeMobile = isCapacitorNative();
+  const isNativeMobile = capabilities.nativeAppInfo;
   if (skipGlobalManagers) {
     return (
       <Provider store={store}>

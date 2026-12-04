@@ -167,7 +167,7 @@ afterEach(() => {
   jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("normal");
   mockIsCapacitorNative.mockReturnValue(false);
   mockGetPlatformCapabilities.mockReturnValue(
-    platformCapabilities.resolvePlatformCapabilities(false),
+    platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
   );
   Object.values(mockGlobalManagerMounts).forEach((mount) => mount.mockClear());
 });
@@ -329,7 +329,7 @@ describe("App Component", () => {
   it("recovers native presentation deep links to Home with an explanation", async () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     render(
       <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
@@ -349,7 +349,7 @@ describe("App Component", () => {
   it("keeps the shared Song Library route available on native", async () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     render(
       <GlobalInfoContext.Provider value={createMockGlobalContext({ bootstrapStatus: "ready" })}>
@@ -630,7 +630,7 @@ describe("App Component", () => {
   test("skips native presentation managers while retaining shared service playback context", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     renderApp();
 

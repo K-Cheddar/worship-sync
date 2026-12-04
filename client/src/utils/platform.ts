@@ -5,9 +5,8 @@
  * This module adds the mobile axis it lacks (iOS/Android, installed vs tab) and
  * names the shell hosting the renderer.
  *
- * Adding a native mobile shell (Capacitor) later means {@link getAppSurface}
- * starts reporting `"capacitor"`; {@link isCapacitorNative} is the single seam
- * that has to light up.
+ * The surface detector reports Capacitor when the installed native shell hosts
+ * the renderer. `isCapacitorNative` is the shared runtime detection seam.
  */
 
 import {
@@ -18,8 +17,13 @@ import {
   isWindowsBrowser,
 } from "./environment";
 
-/** The shell hosting the renderer. `pwa` is the web app installed to a home screen / dock. */
-export type AppSurface = "electron" | "capacitor" | "pwa" | "browser";
+/** The shell hosting the renderer, including browser form factor and install state. */
+export type AppSurface =
+  | "electron"
+  | "capacitor"
+  | "pwa"
+  | "mobile-browser"
+  | "desktop-browser";
 
 export type AppOs = "windows" | "mac" | "linux" | "ios" | "android" | "unknown";
 
@@ -71,14 +75,13 @@ export const isStandaloneDisplayMode = (): boolean => {
 };
 
 /**
- * True when a Capacitor native shell is hosting the renderer. Always false
- * today; this is the single seam a native mobile build needs to light up.
+ * True when a Capacitor native shell is hosting the renderer.
  */
 export const getAppSurface = (): AppSurface => {
   if (isElectron()) return "electron";
   if (isCapacitorNative()) return "capacitor";
   if (isStandaloneDisplayMode()) return "pwa";
-  return "browser";
+  return isMobileBrowser() ? "mobile-browser" : "desktop-browser";
 };
 
 /** Checked before `mac` so iPadOS's "Macintosh" user agent resolves to `ios`. */
@@ -104,16 +107,6 @@ export type AppRuntime =
   | "pwa"
   | "web";
 
-export type AppCapabilities = {
-  nativeDatabaseStorage: boolean;
-  secureCredentialStorage: boolean;
-  nativeFileAccess: boolean;
-  desktopPresentation: boolean;
-  nativeCamera: boolean;
-  serviceWorker: boolean;
-  nativeLifecycle: boolean;
-};
-
 export const getAppRuntime = (): AppRuntime => {
   if (isElectron()) return "electron";
   if (isCapacitorNative()) {
@@ -123,18 +116,4 @@ export const getAppRuntime = (): AppRuntime => {
     return "capacitor-unknown";
   }
   return isStandaloneDisplayMode() ? "pwa" : "web";
-};
-
-export const getAppCapabilities = (): AppCapabilities => {
-  const capacitor = isCapacitorNative();
-  return {
-    nativeDatabaseStorage: capacitor,
-    secureCredentialStorage: capacitor,
-    nativeFileAccess: false,
-    desktopPresentation: isElectron(),
-    nativeCamera: false,
-    serviceWorker:
-      !capacitor && typeof navigator !== "undefined" && "serviceWorker" in navigator,
-    nativeLifecycle: capacitor,
-  };
 };

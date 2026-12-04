@@ -1,4 +1,4 @@
-import { isCapacitorNative } from "./environment";
+import { getAppSurface, type AppSurface } from "./platform";
 
 export type PlatformCapability =
   | "presentationController"
@@ -16,9 +16,18 @@ export type PlatformCapability =
   | "teamManagement"
   | "resourceManagement";
 
-export type PlatformCapabilities = Readonly<Record<PlatformCapability, boolean>>;
+export type PlatformCapabilities = Readonly<Record<PlatformCapability, boolean>> & {
+  surface: AppSurface;
+  browserInstallation: boolean;
+  pwaInstallationPrompt: boolean;
+  desktopInstallerDownloads: boolean;
+  webUpdates: boolean;
+  desktopUpdates: boolean;
+  nativeAppInfo: boolean;
+  externalProviderAuthentication: boolean;
+};
 
-const WEB_CAPABILITIES: PlatformCapabilities = {
+const WEB_FEATURE_CAPABILITIES: Readonly<Record<PlatformCapability, boolean>> = {
   presentationController: true,
   overlayController: true,
   auxiliaryControllers: true,
@@ -35,27 +44,42 @@ const WEB_CAPABILITIES: PlatformCapabilities = {
   resourceManagement: true,
 };
 
-/**
- * Native restrictions are explicit, per-feature switches. Re-enable an
- * individual feature here when its Capacitor workflow is ready.
- */
-const CAPACITOR_CAPABILITIES: PlatformCapabilities = {
-  ...WEB_CAPABILITIES,
-  presentationController: false,
-  overlayController: false,
-  auxiliaryControllers: false,
-  displayOutputs: false,
-  livePresentation: false,
-  outputControl: false,
+/** Native restrictions and shell-specific services are centralized here. */
+export const resolvePlatformCapabilities = (
+  surface: AppSurface,
+): PlatformCapabilities => {
+  const isNativeCapacitor = surface === "capacitor";
+  const isDesktopBrowser = surface === "desktop-browser";
+  const supportsBrowserInstall =
+    surface === "desktop-browser" || surface === "mobile-browser";
+  const webUpdates =
+    surface === "desktop-browser" || surface === "mobile-browser" || surface === "pwa";
+
+  return {
+    ...WEB_FEATURE_CAPABILITIES,
+    ...(isNativeCapacitor
+      ? {
+          presentationController: false,
+          overlayController: false,
+          auxiliaryControllers: false,
+          displayOutputs: false,
+          livePresentation: false,
+          outputControl: false,
+        }
+      : {}),
+    surface,
+    browserInstallation: supportsBrowserInstall,
+    pwaInstallationPrompt: supportsBrowserInstall,
+    desktopInstallerDownloads: isDesktopBrowser,
+    webUpdates,
+    desktopUpdates: surface === "electron",
+    nativeAppInfo: isNativeCapacitor,
+    externalProviderAuthentication: !isNativeCapacitor,
+  };
 };
 
-export const resolvePlatformCapabilities = (
-  isNativeCapacitor: boolean,
-): PlatformCapabilities =>
-  isNativeCapacitor ? CAPACITOR_CAPABILITIES : WEB_CAPABILITIES;
-
 export const getPlatformCapabilities = (): PlatformCapabilities =>
-  resolvePlatformCapabilities(isCapacitorNative());
+  resolvePlatformCapabilities(getAppSurface());
 
 const DISPLAY_OUTPUT_PATHS = new Set([
   "/projector",

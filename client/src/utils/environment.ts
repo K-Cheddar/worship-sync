@@ -2,6 +2,7 @@
  * Environment detection utilities
  * Determines the application shell and its API origin.
  */
+import { resolveCapacitorShareableWebBase } from "./shareableWebBase";
 
 /**
  * Check if the app is running in Electron
@@ -166,15 +167,14 @@ const shareablePrefixFromHttpApiBase = (apiBase: string): string => {
   return `${parsed.origin}${normalizedPath}${parsed.search}`;
 };
 
-/**
- * Origin + path + query for the **web** app, used before the `#` in hash routes.
- * Packaged Electron uses `file://` here; share/copy must use the public HTTPS origin instead
- * (same host as {@link getApiBasePath} in production builds).
- */
-export const getShareableHashRouterUrlPrefix = (): string => {
-  if (typeof window === "undefined") {
-    return "";
-  }
+const getCapacitorShareableWebBase = (): string => {
+  return resolveCapacitorShareableWebBase(
+    import.meta.env.VITE_CAPACITOR_WEB_URL,
+  );
+};
+
+const getShareableWebBase = (): string => {
+  if (isCapacitorNative()) return getCapacitorShareableWebBase();
   if (isPackagedElectronRenderer()) {
     try {
       return shareablePrefixFromHttpApiBase(getApiBasePath());
@@ -183,6 +183,18 @@ export const getShareableHashRouterUrlPrefix = (): string => {
     }
   }
   return `${window.location.origin}${window.location.pathname}${window.location.search}`;
+};
+
+/**
+ * Origin + path + query for the **web** app, used before the `#` in hash routes.
+ * Packaged Electron and Capacitor use their configured public web origin instead
+ * of the renderer's internal asset origin.
+ */
+export const getShareableHashRouterUrlPrefix = (): string => {
+  if (typeof window === "undefined") {
+    return "";
+  }
+  return getShareableWebBase();
 };
 
 /** Full URL for a hash-router path (e.g. `/boards/x`), safe to copy from Electron. */
@@ -201,17 +213,13 @@ export const getShareablePublicOrigin = (): string => {
   if (typeof window === "undefined") {
     return "";
   }
-  if (isPackagedElectronRenderer()) {
-    try {
-      return shareablePrefixFromHttpApiBase(getApiBasePath()).replace(
-        /\/$/,
-        "",
-      );
-    } catch {
-      return "https://www.worshipsync.net";
-    }
+  const publicBase = getShareableWebBase();
+  try {
+    const parsed = new URL(publicBase);
+    return `${parsed.origin}${parsed.pathname.replace(/\/$/, "")}`;
+  } catch {
+    return "https://www.worshipsync.net";
   }
-  return window.location.origin;
 };
 
 /** Full URL for a public path route (e.g. `/boards/x`), safe to copy from Electron. */

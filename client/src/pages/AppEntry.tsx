@@ -23,7 +23,7 @@ import { getAuthRedirectToFromState } from "../utils/authRedirectPath";
 import { getStoredServerSessionHint } from "../utils/authStorage";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
 import { getAllowedRouteOrDefault } from "../utils/sessionRouteAccess";
-import { isCapacitorNative } from "../utils/environment";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 
 type EntryStep = "landing" | "link";
 
@@ -91,7 +91,7 @@ const nativeProductHighlights: ProductHighlight[] = [
 const AppEntry = () => {
   const location = useLocation();
   const context = useContext(GlobalInfoContext);
-  const isNativeMobile = isCapacitorNative();
+  const isNativeMobile = getPlatformCapabilities().nativeAppInfo;
   const [entryStep, setEntryStep] = useState<EntryStep>("landing");
   const [isRetryingAuthConnection, setIsRetryingAuthConnection] =
     useState(false);

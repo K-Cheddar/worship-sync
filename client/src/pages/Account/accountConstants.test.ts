@@ -37,17 +37,17 @@ describe("Account data transfer navigation", () => {
   });
 
   it("hides native controller administration and chooses a supported group default", () => {
-    const groups = getVisibleAccountNavGroups(resolvePlatformCapabilities(true));
+    const groups = getVisibleAccountNavGroups(resolvePlatformCapabilities("capacitor"));
     const serviceTools = groups.find((group) => group.id === "service-tools");
 
     expect(serviceTools?.sections.map((section) => section.id)).toEqual([
       "workspace",
     ]);
     expect(serviceTools?.defaultSectionId).toBe("workspace");
-    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities(true)).flatMap(
+    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities("capacitor")).flatMap(
       (group) => group.sections,
     ).some((section) => section.path === "/account/controllers")).toBe(false);
-    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities(false))).toHaveLength(3);
+    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities("desktop-browser"))).toHaveLength(3);
   });
 
   it.each([

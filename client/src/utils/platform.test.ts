@@ -2,7 +2,6 @@ import { isElectron, isMacBrowser, isWindowsBrowser } from "./environment";
 import {
   getAppOs,
   getAppRuntime,
-  getAppCapabilities,
   getAppSurface,
   isAndroidBrowser,
   isIosBrowser,
@@ -147,10 +146,6 @@ describe("platform", () => {
       expect(getAppSurface()).toBe("capacitor");
       expect(getAppRuntime()).toBe("capacitor-android");
       expect(getAppOs()).toBe("android");
-      expect(getAppCapabilities().nativeDatabaseStorage).toBe(true);
-      expect(getAppCapabilities().nativeFileAccess).toBe(false);
-      expect(getAppCapabilities().nativeCamera).toBe(false);
-      expect(getAppCapabilities().serviceWorker).toBe(false);
     });
 
     it("reports pwa when launched from an installed icon", () => {
@@ -168,8 +163,11 @@ describe("platform", () => {
       expect(getAppSurface()).toBe("pwa");
     });
 
-    it("reports browser for a plain tab", () => {
-      expect(getAppSurface()).toBe("browser");
+    it("distinguishes mobile and desktop browser tabs", () => {
+      setUserAgent(ANDROID_UA);
+      expect(getAppSurface()).toBe("mobile-browser");
+      setUserAgent(MAC_UA, 0);
+      expect(getAppSurface()).toBe("desktop-browser");
     });
   });
 

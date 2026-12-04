@@ -88,7 +88,6 @@ import {
   getPlatformCapabilities,
   getRequiredCapabilityForPath,
 } from "../utils/platformCapabilities";
-import { isCapacitorNative } from "../utils/environment";
 
 type HomeLink = {
   title: string;
@@ -373,7 +372,7 @@ const Welcome = () => {
   } = useContext(GlobalInfoContext) || {};
   const { installMenuItems, installHelpDialogs } = useAppInstallChrome();
   const capabilities = getPlatformCapabilities();
-  const isNativeMobile = isCapacitorNative();
+  const isNativeMobile = capabilities.surface === "capacitor";
   const controllerProfiles = useSelector(selectControllerProfiles);
   const controllerProfilesLoaded = useSelector(selectControllerProfilesLoaded);
   const controllerProfilesChurchId = useSelector(
@@ -534,7 +533,6 @@ const Welcome = () => {
   const showCurrentServiceViewer =
     capabilities.servicePlans && Boolean(canViewServices);
   const showSongLibrary =
-    isNativeMobile &&
     capabilities.songLibrary &&
     (hasOperatorControllerAccess || isGuest);
   const showServicePlans =

@@ -12,14 +12,14 @@ import Modal from "../components/Modal/Modal";
 import { usePwaInstallPrompt } from "./usePwaInstallPrompt";
 import type { MenuItemType } from "../types";
 import { getBrowserFamily } from "../utils/browserFamily";
-import { isElectron } from "../utils/environment";
 import {
   fetchLatestLinuxInstallerUrl,
   fetchLatestMacInstallerUrl,
   fetchLatestWindowsInstallerUrl,
   getLatestReleaseUrl,
 } from "../utils/githubRelease";
-import { getAppOs, isMobileBrowser } from "../utils/platform";
+import { getAppOs } from "../utils/platform";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import { getPwaInstallGuidance } from "../utils/pwaInstallGuidance";
 
 type DesktopOs = "windows" | "mac" | "linux";
@@ -120,26 +120,28 @@ export type AppInstallChrome = {
  * other surface that should offer desktop download / PWA install).
  */
 export const useAppInstallChrome = (): AppInstallChrome => {
-  const { canShowInstall, installPwa, isStandalone } = usePwaInstallPrompt();
-  const isWeb = !isElectron();
+  const capabilities = getPlatformCapabilities();
+  const { canShowInstall, installPwa, isStandalone } = usePwaInstallPrompt(
+    capabilities.pwaInstallationPrompt,
+  );
   const desktopOs = useMemo((): DesktopOs | null => {
-    if (!isWeb) return null;
+    if (!capabilities.desktopInstallerDownloads) return null;
     // `getAppOs` resolves ios/android first, so an iPad — which reports a
     // desktop "Macintosh" user agent — no longer falls through to "mac" and
     // gets offered a Mac installer it cannot run.
     const os = getAppOs();
     if (os === "windows" || os === "mac" || os === "linux") return os;
     return null;
-  }, [isWeb]);
+  }, [capabilities.desktopInstallerDownloads]);
 
   const [installerHref, setInstallerHref] = useState(() =>
-    isElectron() ? "" : getLatestReleaseUrl(),
+    capabilities.desktopInstallerDownloads ? getLatestReleaseUrl() : "",
   );
   const [desktopInstallHelpDialogOpen, setDesktopInstallHelpDialogOpen] =
     useState(false);
   const [mobileInstallHelpDialogOpen, setMobileInstallHelpDialogOpen] =
     useState(false);
-  const isMobileWeb = useMemo(() => isWeb && isMobileBrowser(), [isWeb]);
+  const isMobileWeb = capabilities.surface === "mobile-browser";
   const mobileInstallGuidance = useMemo(
     () =>
       getPwaInstallGuidance({
@@ -150,7 +152,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
   );
 
   useEffect(() => {
-    if (isElectron() || !desktopOs) return;
+    if (!capabilities.desktopInstallerDownloads || !desktopOs) return;
     let cancelled = false;
     let fetcher: () => Promise<string | null>;
     if (desktopOs === "windows") {
@@ -168,7 +170,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
     return () => {
       cancelled = true;
     };
-  }, [desktopOs]);
+  }, [capabilities.desktopInstallerDownloads, desktopOs]);
 
   const openInstallerDownload = useCallback(() => {
     window.open(installerHref, "_blank", "noopener,noreferrer");
@@ -179,8 +181,10 @@ export const useAppInstallChrome = (): AppInstallChrome => {
   };
 
   /** One desktop web entry point avoids a toolbar flash when `beforeinstallprompt` arrives after first paint. */
-  const showDesktopAppMenu = desktopOs !== null && !isStandalone;
-  const showMobileInstallButton = isMobileWeb && !desktopOs && !isStandalone;
+  const showDesktopAppMenu = capabilities.browserInstallation &&
+    capabilities.desktopInstallerDownloads && desktopOs !== null && !isStandalone;
+  const showMobileInstallButton = capabilities.browserInstallation &&
+    isMobileWeb && !desktopOs && !isStandalone;
 
   const installMenuItems = useMemo((): MenuItemType[] => {
     const items: MenuItemType[] = [];
@@ -239,7 +243,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
     showMobileInstallButton,
   ]);
 
-  const installHelpDialogs = (
+  const installHelpDialogs = capabilities.browserInstallation ? (
     <>
       {desktopOs ? (
         <Modal
@@ -278,7 +282,7 @@ export const useAppInstallChrome = (): AppInstallChrome => {
           </p>
       </Modal>
     </>
-  );
+  ) : null;
 
   return { installMenuItems, installHelpDialogs };
 };

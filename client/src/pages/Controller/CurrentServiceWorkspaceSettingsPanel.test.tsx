@@ -47,14 +47,14 @@ describe("CurrentServiceWorkspaceSettingsPanel", () => {
     jest.clearAllMocks();
     jest.mocked(isCapacitorNative).mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(false),
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
     );
   });
 
   it("hides display controls on native while keeping shared workspace settings", () => {
     jest.mocked(isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
 
     render(

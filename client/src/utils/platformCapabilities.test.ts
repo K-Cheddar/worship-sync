@@ -14,8 +14,11 @@ describe("platform capabilities", () => {
   });
 
   it("keeps browser, PWA, and Electron capabilities enabled and restricts native presentation individually", () => {
-    const webCapabilities = resolvePlatformCapabilities(false);
-    const nativeCapabilities = resolvePlatformCapabilities(true);
+    const webCapabilities = resolvePlatformCapabilities("desktop-browser");
+    const mobileWebCapabilities = resolvePlatformCapabilities("mobile-browser");
+    const pwaCapabilities = resolvePlatformCapabilities("pwa");
+    const electronCapabilities = resolvePlatformCapabilities("electron");
+    const nativeCapabilities = resolvePlatformCapabilities("capacitor");
 
     expect(webCapabilities).toEqual(
       expect.objectContaining({
@@ -49,6 +52,33 @@ describe("platform capabilities", () => {
         creditsEditor: true,
       }),
     );
+    expect(mobileWebCapabilities).toEqual(expect.objectContaining({
+      browserInstallation: true,
+      pwaInstallationPrompt: true,
+      desktopInstallerDownloads: false,
+      webUpdates: true,
+      desktopUpdates: false,
+      nativeAppInfo: false,
+    }));
+    expect(pwaCapabilities).toEqual(expect.objectContaining({
+      browserInstallation: false,
+      pwaInstallationPrompt: false,
+      webUpdates: true,
+    }));
+    expect(electronCapabilities).toEqual(expect.objectContaining({
+      browserInstallation: false,
+      webUpdates: false,
+      desktopUpdates: true,
+    }));
+    expect(nativeCapabilities).toEqual(expect.objectContaining({
+      browserInstallation: false,
+      pwaInstallationPrompt: false,
+      desktopInstallerDownloads: false,
+      webUpdates: false,
+      desktopUpdates: false,
+      nativeAppInfo: true,
+      externalProviderAuthentication: false,
+    }));
     expect(canInitializePresentationRuntime(nativeCapabilities)).toBe(false);
     expect(canInitializePresentationRuntime(webCapabilities)).toBe(true);
   });
@@ -56,6 +86,7 @@ describe("platform capabilities", () => {
   it("resolves from Capacitor native state rather than browser dimensions", () => {
     jest.spyOn(environment, "isCapacitorNative").mockReturnValue(true);
     expect(getPlatformCapabilities().displayOutputs).toBe(false);
+    expect(getPlatformCapabilities().webUpdates).toBe(false);
 
     jest.spyOn(environment, "isCapacitorNative").mockReturnValue(false);
     expect(getPlatformCapabilities().displayOutputs).toBe(true);
@@ -87,7 +118,7 @@ describe("platform capabilities", () => {
       "servicePlans",
     );
 
-    const nativeCapabilities = resolvePlatformCapabilities(true);
+    const nativeCapabilities = resolvePlatformCapabilities("capacitor");
     expect(isPlatformPathAvailable("/song-library", nativeCapabilities)).toBe(
       true,
     );

@@ -174,14 +174,14 @@ describe("Home", () => {
     mockGetAppOs.mockReturnValue("windows");
     mockIsCapacitorNative.mockReturnValue(false);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(false),
+      platformCapabilities.resolvePlatformCapabilities("desktop-browser"),
     );
   });
 
   it("removes controller and display navigation on native while keeping supported preparation tools", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     writeHomeNavigationMetadata({
       churchId: "church-1",
@@ -221,10 +221,47 @@ describe("Home", () => {
     expect(readHomeNavigationMetadata("church-1")?.controllers[0]?.name).toBe("Cached Presentation");
   });
 
+  it.each([
+    "desktop-browser",
+    "mobile-browser",
+    "pwa",
+    "electron",
+    "capacitor",
+  ] as const)("keeps Song Library discoverable on %s", (surface) => {
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities(surface),
+    );
+
+    renderHomeWithGlobalOverrides({ access: "music" });
+
+    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute(
+      "href",
+      "/song-library",
+    );
+  });
+
+  it("removes the native Install action and offers Preferences", async () => {
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    mockUsePwaInstallPrompt.mockReturnValue({
+      canShowInstall: true,
+      installPwa: jest.fn(),
+      isStandalone: false,
+    });
+    const user = userEvent.setup();
+    renderHomeWithGlobalOverrides();
+
+    await openHomeHubMenu(user);
+
+    expect(screen.queryByRole("menuitem", { name: /^Install$/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Preferences/ })).toBeInTheDocument();
+  });
+
   it("keeps native supported cards behind the existing permissions and hides empty service tools", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
-      platformCapabilities.resolvePlatformCapabilities(true),
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     render(
       <MemoryRouter initialEntries={["/home"]}>
@@ -1489,6 +1526,9 @@ describe("Home", () => {
   it("shows iOS Safari install instructions when prompt event is unavailable on mobile", async () => {
     setUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile Safari/604.1");
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1519,6 +1559,9 @@ describe("Home", () => {
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/123.0.6312.52 Mobile/15E148 Safari/604.1",
     );
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1558,6 +1601,9 @@ describe("Home", () => {
       value: 5,
     });
     mockGetAppOs.mockReturnValue("ios");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     const user = userEvent.setup();
 
     render(
@@ -1586,6 +1632,9 @@ describe("Home", () => {
   it("uses beforeinstallprompt install flow on mobile when available", async () => {
     setUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36");
     mockGetAppOs.mockReturnValue("android");
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("mobile-browser"),
+    );
     let canShowInstall = true;
     const installPwa = jest.fn().mockImplementation(async () => {
       canShowInstall = false;

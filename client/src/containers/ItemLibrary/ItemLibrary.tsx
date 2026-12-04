@@ -10,7 +10,7 @@ import { selectUnifiedItemLibrary } from "../../store/itemLibrarySelectors";
 import { RootState } from "../../store/store";
 import { NEXT_SERVICE_UPCOMING_REFRESH_GRACE_MS, SERVICE_TIME_COUNTDOWN_ID } from "../../constants/nextServiceTimer";
 import useDisplayedUpcomingService from "../../hooks/useDisplayedUpcomingService";
-import type { DBItem } from "../../types";
+import type { DBItem, LibraryUsageContext } from "../../types";
 import type { NormalizedLrclibTrack } from "../../utils/lrclib";
 
 const routeFilterBySegment: Record<string, LibraryFilter> = {
@@ -32,6 +32,7 @@ const filterLabel: Record<LibraryFilter, string> = {
 };
 
 type ItemLibraryProps = {
+  usageContext?: Exclude<LibraryUsageContext, "selection">;
   /** Keeps directly rendered legacy containers aligned with their route. */
   routeFilter?: LibraryFilter;
   onCreateNew?: () => void;
@@ -39,6 +40,7 @@ type ItemLibraryProps = {
 };
 
 const ItemLibrary = ({
+  usageContext = "controller-item-library",
   routeFilter,
   onCreateNew,
   onCreateFromExternal,
@@ -63,10 +65,14 @@ const ItemLibrary = ({
   const routeFilterFromLocation =
     routeFilterBySegment[pathSegments[pathSegments.length - 1] ?? ""];
   const routeFilterForPage = routeFilterFromLocation ?? routeFilter;
+  const isStandaloneSongLibrary = usageContext === "standalone-song-library";
+  const effectiveLibraryFilter = isStandaloneSongLibrary ? "song" : libraryFilter;
 
   useEffect(() => {
-    if (routeFilterForPage) dispatch(setLibraryFilter(routeFilterForPage));
-  }, [dispatch, location.pathname, routeFilterForPage]);
+    if (!isStandaloneSongLibrary && routeFilterForPage) {
+      dispatch(setLibraryFilter(routeFilterForPage));
+    }
+  }, [dispatch, isStandaloneSongLibrary, location.pathname, routeFilterForPage]);
 
   const services = useSelector(
     (state: RootState) => state.undoable.present.serviceTimes.list,
@@ -102,17 +108,21 @@ const ItemLibrary = ({
       <FilteredItems
         list={library}
         type="all"
-        heading={filterHeading[libraryFilter]}
-        label={filterLabel[libraryFilter]}
+        heading={filterHeading[effectiveLibraryFilter]}
+        label={filterLabel[effectiveLibraryFilter]}
         isLoading={isItemCacheLoading && library.length === 0}
         allDocs={allDocs}
         searchValue={librarySearchValue}
         setSearchValue={(value) => dispatch(setLibrarySearchValue(value))}
-        libraryFilter={libraryFilter}
-        onLibraryFilterChange={(filter) => dispatch(setLibraryFilter(filter))}
+        libraryFilter={effectiveLibraryFilter}
+        onLibraryFilterChange={isStandaloneSongLibrary
+          ? undefined
+          : (filter) => dispatch(setLibraryFilter(filter))}
+        usageContext={usageContext}
+        hideHeading={isStandaloneSongLibrary}
         onCreateNew={onCreateNew}
         onCreateFromExternal={onCreateFromExternal}
-        pinnedTopContent={libraryFilter === "timer" ? pinnedTopContent : undefined}
+        pinnedTopContent={effectiveLibraryFilter === "timer" ? pinnedTopContent : undefined}
       />
     </ErrorBoundary>
   );
