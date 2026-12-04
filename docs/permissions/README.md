@@ -9,7 +9,7 @@
 
 The audit below describes historical findings and a future evaluator contract. The current uncommitted increment adds independent `boards.moderate`, separates moderation from destructive board administration, adds board-only navigation and route access, hardens board mutation CSRF/Origin checks, prepares a synthetic read-only pending-admin audit, and replaces Teams schedule SSE documents with fresh-authorized invalidations and REST refreshes. See the [stable implementation tracker](implementation-tracker.md), [Phase 0 status](phase-0-status.md), [board security design](board-security-design.md), and [active-stream containment](active-stream-containment.md).
 
-These are source changes only. CouchDB tenant isolation remains Critical because direct board/content replication still bypasses the HTTP policy. Node 24 is available and used for local checks; Firestore emulator verification, full browser/Electron acceptance, performance measurements, and deployment evidence remain explicit gates until completed and recorded in the tracker.
+These are source changes only. CouchDB tenant isolation remains Critical because direct board/content replication still bypasses the HTTP policy. Node 24, Java 21, and the repository-pinned Firebase CLI were used for the local checks. Focused Firestore emulator and isolated performance fixtures are recorded in the tracker; GitHub Checks, browser/Electron account acceptance, and deployment evidence remain open.
 
 ## Executive summary (historical baseline)
 
@@ -46,7 +46,7 @@ The audit cannot attest to production deployment state, secret grants, RTDB rule
 
 ## Current next step
 
-Complete supported Node 24 and isolated integration verification, obtain the authorized deployment evidence, and close the remaining CouchDB, RTDB, and active-stream gaps before starting Phase 2. The invitation/admin and board HTTP API source changes are present locally, but F-01 and F-11 remain partial and production verification has not been performed. See [Phase 0 status](phase-0-status.md).
+Complete draft-PR CI and the repository-owner browser/Electron account acceptance. Proceed directly to isolated AUTH-001 development while SEC-001 CouchDB isolation and SEC-008 deployment evidence remain separate production release gates. No production verification was performed. See the [implementation tracker](implementation-tracker.md), [Phase 0 status](phase-0-status.md), and [board-only manual acceptance](board-only-manual-acceptance.md).
 
 ## Additional Phase 0 documents
 
@@ -59,6 +59,8 @@ Complete supported Node 24 and isolated integration verification, obtain the aut
 7. [Active-stream containment](active-stream-containment.md) — invalidation architecture, current guarantees, measurements, and remaining verification.
 8. [Session architecture recommendation](session-architecture-recommendation.md) — MemoryStore impact and Phase 2 options.
 9. [Schedule mutation prototype](schedule-mutation-prototype.md) — Phase 2C scenarios, transaction contract, and measurements.
+10. [Board-only manual acceptance](board-only-manual-acceptance.md) — required isolated-browser and Electron account checks, including the local Electron build command.
+11. [Repository owner operations checklist](owner-operations-checklist.md) — SEC-001 CouchDB remediation and SEC-008 deployment evidence handoff.
 
 ## Documents
 

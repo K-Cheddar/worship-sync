@@ -14,7 +14,20 @@ The following decisions are approved for the future authorization design. They a
 - A preset assignment snapshots grants. Editing a preset later does not silently mutate existing grants; any bulk review/apply must be explicit, authorized, previewed, and audited.
 - Before migrating free-text position groups, produce a dry-run report for case/whitespace variants, duplicates, ambiguous/empty/orphaned values, ordering, and layout. Same-named categories in different teams remain distinct. Do not infer leadership from labels or qualifications; use stable server-validated IDs and a bounded legacy-client window.
 - Proposed visibility: category leads may see the overall published team schedule through a privacy-safe projection and their authorized draft assignment details; other categories' draft data is limited to necessary context; private availability reasons and unrelated volunteer data stay restricted. Whole-team publication remains a separate team-level capability.
-- Do not add a blanket service-day revocation exemption. Evaluate a bounded offline presentation lease with eight hours as a proposed maximum requiring validation. Minimize volunteer PII on presentation devices and document that disconnected devices cannot be remotely wiped or immediately revoked.
+- Do not add a blanket service-day revocation exemption. Paired booth presentation leases are a separate policy with an eight-hour proposed ceiling and must not carry restricted roster data. Teams and Services restricted-cache freshness is 24 hours from the last successful authorization check. A successful bootstrap, authorized REST response, or SSE authorization heartbeat renews the lease; the same expiry applies offline and when authorization is indeterminate. The server issues the expiry and server time; the client estimates server time and fails closed on expiry or local-clock rollback. Expiry hides and clears restricted in-memory projections until a fresh check succeeds. Queued offline writes may remain recoverable but must be reauthorized server-side at replay and each cell must be checked against current grants. Client leases are a stale-data usability limit, not a security boundary; especially sensitive fields must stay out of offline caches.
+
+## AUTH-001 implementation requirements
+
+The next implementation phase must preserve these decisions. They are requirements for the design and tests; AUTH-001 is not implemented by this closeout.
+
+- Return explicit `allow`, `deny`, and `indeterminate` authorization outcomes. Keep authentication failure separately identifiable. Separate a pure deterministic capability evaluator from infrastructure-dependent identity and membership resolution.
+- Evaluate capability and scope together for church, team, category, position, service type, and self scopes. Grants combine by additive union only; no capability from one grant can be paired with another grant's broader scope.
+- Keep Controller, Teams, Services, and Board Moderation permissions independent. Validate tenant and resource ownership from authoritative server state for every request and transaction.
+- Generate positive and negative policy-matrix tests from the capability/scope model. Preserve a bounded legacy-permission compatibility adapter during migration.
+- Use membership-scoped permission revisions and the shared authenticated SSE lifecycle. Propagate revisions atomically where possible; do not authorize from revisions alone until propagation reliability has been demonstrated.
+- Begin with shadow comparison against legacy authorization. Log mismatches only, with no sensitive data. Define a sunset date/condition for shadow mode.
+- Keep granular authorization feature flags disabled in production until its security boundaries, migration evidence, and release requirements are satisfied.
+- Presets are snapshots. Any bulk update requires an authorized preview, controlled application, and auditable result; changing a preset must not silently rewrite existing grants.
 
 See [schedule mutation prototype](schedule-mutation-prototype.md) for the transaction-level verification plan and [migration roadmap](migration-roadmap-and-acceptance.md) for sequencing.
 
