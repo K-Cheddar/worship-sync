@@ -91,6 +91,20 @@ const expandProjectedAnswers = (
     : [occurrence.occurrenceId]).map((occurrenceId) => [occurrenceId, answer]);
 }));
 
+const expandProjectedOccurrenceIds = (
+  request: VolunteerAvailabilityRequest,
+  occurrenceIds: string[],
+): string[] => {
+  const selected = new Set(occurrenceIds);
+  return [...new Set(request.occurrences.flatMap((occurrence) =>
+    selected.has(occurrence.occurrenceId)
+      ? occurrence.responseOccurrenceIds?.length
+        ? occurrence.responseOccurrenceIds
+        : [occurrence.occurrenceId]
+      : [],
+  ))];
+};
+
 const answerLabel = (answer: AvailabilityChoice | undefined) => {
   if (answer === "available") return "Available";
   if (answer === "unavailable") return "Unavailable";
@@ -373,6 +387,7 @@ const AvailabilityRequestEditor = ({
       recipientId: requestSnapshot.recipientId,
       availability: expandProjectedAnswers(requestSnapshot, submittedAnswers),
       availabilityRevision: { ...baseline.revisions },
+      clearOccurrenceIds: expandProjectedOccurrenceIds(requestSnapshot, explicitlyClearedIds),
     };
     try {
       const result = await saveAvailability(payload);
@@ -1436,7 +1451,7 @@ const AvailabilityWorkspaceSectionsView = ({
       const detail = read.requests.find((request) => requestKey(request) === requestKey(authoritativeRequest));
       if (detail) markSummaryMutation({
         ...summaryFromRequest(detail),
-        submissionId: detail.submissionId || result.submissionId,
+        submissionId: detail.submissionId || result.submissionId || authoritativeRequest.submissionId,
         respondedAt: detail.respondedAt || result.submittedAt || authoritativeRequest.respondedAt,
       });
       else if (result.requestSummary) {
@@ -1450,7 +1465,7 @@ const AvailabilityWorkspaceSectionsView = ({
     } else {
       markSummaryMutation({
         ...summaryFromRequest(authoritativeRequest),
-        submissionId: result.submissionId,
+        submissionId: result.submissionId || authoritativeRequest.submissionId,
         respondedAt: result.submittedAt || authoritativeRequest.respondedAt,
       });
       setSaveRecoveryMessage("Your response was saved. Open the request again to load the latest answers before editing.");
@@ -1802,6 +1817,7 @@ export const VolunteerAvailabilitySections = ({
       request.recipientId,
       request.availability,
       request.availabilityRevision,
+      request.clearOccurrenceIds,
     ),
     saveSchedulingPreferences: (request) => updateMySchedulingPreferences(churchId, request),
   }), [churchId]);

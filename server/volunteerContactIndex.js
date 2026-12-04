@@ -90,6 +90,56 @@ export const createVolunteerContactIndex = ({
     return { complete, members, incomplete, collisions };
   };
 
+  const inspectChurch = async (churchId, { pageSize = 500, maxMembers = 10_000 } = {}) => {
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 500) {
+      throw new RangeError("Contact-index inspection page size must be from 1 to 500.");
+    }
+    if (!Number.isSafeInteger(maxMembers) || maxMembers < 1 || maxMembers > 100_000) {
+      throw new RangeError("Contact-index inspection member limit must be from 1 to 100000.");
+    }
+    let members = 0;
+    let incomplete = 0;
+    let truncated = false;
+    const owners = new Map();
+    let cursor = null;
+    while (members <= maxMembers) {
+      const remaining = maxMembers - members;
+      const limit = Math.min(pageSize, remaining + 1);
+      let query = roster.where("churchId", "==", churchId).limit(limit);
+      if (cursor) query = query.startAfter(cursor);
+      const page = await query.get();
+      const rows = page.docs.slice(0, remaining);
+      for (const row of rows) {
+        members += 1;
+        const member = row.data();
+        const expected = volunteerContactIndexFields(member, secret);
+        if (member.volunteerContactKeyId !== expected.volunteerContactKeyId ||
+            !isDeepStrictEqual(member.volunteerContactKeys, expected.volunteerContactKeys)) incomplete += 1;
+        for (const key of expected.volunteerContactKeys) owners.set(key, (owners.get(key) || 0) + 1);
+      }
+      if (page.size > rows.length) {
+        truncated = true;
+        break;
+      }
+      if (page.size < limit) break;
+      cursor = page.docs.at(-1);
+    }
+    const markerSnapshot = await coverage(churchId).get();
+    const marker = markerSnapshot.exists ? markerSnapshot.data() : null;
+    const collisions = [...owners.values()].filter((count) => count > 1).length;
+    const complete = !truncated && incomplete === 0;
+    const coverageMarkerReady = marker?.ready === true && marker.keyId === keyId(secret);
+    return {
+      complete,
+      ready: complete && coverageMarkerReady,
+      truncated,
+      members,
+      incomplete,
+      collisions,
+      coverageMarkerReady,
+    };
+  };
+
   const backfillChurch = async (churchId, { pageSize = 500 } = {}) => {
     await coverage(churchId).set({ ready: false, keyId: keyId(secret) });
     await pages(churchId, pageSize, (row) => db.runTransaction(async (transaction) => {
@@ -99,5 +149,5 @@ export const createVolunteerContactIndex = ({
     }));
     return auditChurch(churchId, { pageSize });
   };
-  return { hasUniqueOwner, backfillChurch, auditChurch };
+  return { hasUniqueOwner, backfillChurch, auditChurch, inspectChurch };
 };

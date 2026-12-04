@@ -215,6 +215,7 @@ try {
           scrollWidth: banner.scrollWidth,
         },
         summary: {
+          top: summaryBounds.top,
           left: summaryBounds.left,
           right: summaryBounds.right,
           bottom: summaryBounds.bottom,

@@ -63,9 +63,15 @@ try {
     const page = await browser.newPage({ viewport });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    page.on("requestfailed", (request) => errors.push(`${request.url()}: ${request.failure()?.errorText || "request failed"}`));
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
     });
+    await page.route("**/api/version", (route) => route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ version: "2.41.2", minSupportedWebVersion: null }),
+    }));
     await page.goto("http://127.0.0.1:3117/e2e/my-schedule-service-cards-fixture.html");
     const cardLists = page.getByRole("list", { name: "My scheduled services" });
     await cardLists.first().waitFor();
@@ -107,6 +113,7 @@ try {
     const grid = cardLists.locator(":scope > li");
     assert.equal(await grid.count(), 6, "all assigned services should render");
 
+    await page.getByRole("button", { name: "Filters and organize", exact: true }).click();
     const organize = page.getByRole("group", { name: "Organize services" });
     const byMonth = organize.getByRole("button", { name: "By month" });
     const byService = organize.getByRole("button", { name: "By service" });

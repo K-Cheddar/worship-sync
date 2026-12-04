@@ -8899,10 +8899,13 @@ for (const purpose of ["general_intake", "team_availability"]) {
     assert.equal(injectedDate.statusCode, 409, JSON.stringify(injectedDate.payload));
     assert.equal(await submit({ occurrenceAvailability: { [occurrenceId]: "available" } }), submissionId);
     member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
-    assert.deepEqual(member.serviceAvailability, { [occurrenceId]: "available", outside: "unavailable" });
+    const expectedAvailabilityAfterPartial = purpose === "general_intake"
+      ? { [occurrenceId]: "available", outside: "unavailable" }
+      : { [occurrenceId]: "available", [secondId]: "available", outside: "unavailable" };
+    assert.deepEqual(member.serviceAvailability, expectedAvailabilityAfterPartial);
     assert.equal(await submit({ notes: "Other field only" }), submissionId);
     member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
-    assert.deepEqual(member.serviceAvailability, { [occurrenceId]: "available", outside: "unavailable" });
+    assert.deepEqual(member.serviceAvailability, expectedAvailabilityAfterPartial);
     const stored = await getDoc(COLLECTIONS.teamIntakeSubmissions, submissionId);
     assert.deepEqual(stored.occurrenceAvailability, { [occurrenceId]: "available" });
     // Simulate interruption after the applied response checkpoint, before the
@@ -8917,13 +8920,21 @@ for (const purpose of ["general_intake", "team_availability"]) {
     assert.equal(member.serviceAvailability.newer, "available");
     const currentAvailabilityRevision = {
       [occurrenceId]: 1,
-      [secondId]: 1,
+      [secondId]: purpose === "general_intake" ? 1 : 0,
     };
-    await submit({ occurrenceAvailability: {}, availabilityRevision: currentAvailabilityRevision });
+    const emptyAnswer = await submitResponse({
+      occurrenceAvailability: {}, availabilityRevision: currentAvailabilityRevision,
+    });
+    assert.equal(emptyAnswer.statusCode, purpose === "general_intake" ? 200 : 400, JSON.stringify(emptyAnswer.payload));
     member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
-    assert.deepEqual(member.serviceAvailability, { outside: "unavailable", newer: "available" });
+    assert.deepEqual(member.serviceAvailability, purpose === "general_intake"
+      ? { outside: "unavailable", newer: "available" }
+      : { [occurrenceId]: "available", [secondId]: "available", outside: "unavailable", newer: "available" });
     await setDoc(COLLECTIONS.teamRosterMembers, memberId, { serviceAvailability: { ...member.serviceAvailability, [occurrenceId]: "unavailable" } }, { merge: true });
-    await submit({ occurrenceAvailability: {}, availabilityRevision: currentAvailabilityRevision });
+    const secondEmptyAnswer = await submitResponse({
+      occurrenceAvailability: {}, availabilityRevision: currentAvailabilityRevision,
+    });
+    assert.equal(secondEmptyAnswer.statusCode, purpose === "general_intake" ? 200 : 400, JSON.stringify(secondEmptyAnswer.payload));
     member = await getDoc(COLLECTIONS.teamRosterMembers, memberId);
     assert.equal(member.serviceAvailability[occurrenceId], "unavailable");
     assert.equal((await queryDocs(COLLECTIONS.teamIntakeSubmissions, [{ field: "formId", value: formId }])).length, 1);
@@ -13187,6 +13198,7 @@ test("assignment confirmation follow-ups require explicit activation and support
     availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: activatedAt,
     availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: activatedAt,
     availabilitySmsDeliveryEnabled: false,
+    assignmentConfirmationFollowUpNotificationChannel: "email",
   }, { merge: true });
 
   const missingConfirmation = await callHandler(authHandlers.setAssignmentConfirmationFollowUps, {
@@ -13259,6 +13271,7 @@ test("upcoming service reminders require explicit activation and preserve indepe
     availabilityAutomationEnabled: true, availabilityAutomationActivatedAt: "2026-01-01T00:00:00.000Z",
     availabilityEmailDeliveryEnabled: true, availabilityEmailDeliveryActivatedAt: "2026-01-02T00:00:00.000Z",
     availabilitySmsDeliveryEnabled: false,
+    upcomingServiceReminderNotificationChannel: "email",
     automaticPublishedScheduleNotificationsEnabled: false,
     automaticAssignmentConfirmationFollowUpsEnabled: false,
   }, { merge: true });
@@ -18326,7 +18339,9 @@ test("availability SMS batch fences first invitations and allows reviewed resend
       context, params: { batchId: batch.batchId }, body: { confirmed: true, approvalVersion: batch.approvalVersion },
     });
     assert.equal(sent.statusCode, 200, JSON.stringify(sent.payload));
-    assert.equal(sent.payload.batch.summary.sent, 1);
+    assert.equal(sent.payload.batch.summary.sent, 1, JSON.stringify({
+      summary: sent.payload.batch.summary, providerCalls: fake.calls.length,
+    }));
     assert.match(fake.calls[0].body, /\/a\/r_/);
     const intent = await getDoc("notificationIntents", batch.intentIds[0]);
     assert.equal((await getDoc("smsDeliveryAttempts", intent.attemptId)).status, "delivered");
@@ -18574,7 +18589,13 @@ test("individual intake SMS records one shared notification attempt and blocks d
         approvalVersion: preview.payload.preview.approvalVersion,
       },
     });
-    assert.equal(first.statusCode, 200, JSON.stringify(first.payload));
+    assert.equal(first.statusCode, 200, JSON.stringify({
+      payload: first.payload,
+      providerCalls: fake.calls.length,
+      attempts: (await queryDocs("smsDeliveryAttempts", [
+        { field: "recipientId", value: recipientId },
+      ])).map(({ status, outcome, failureCode, failureMessage }) => ({ status, outcome, failureCode, failureMessage })),
+    }));
     assert.equal(first.payload.attempt.status, "accepted");
     assert.match(fake.calls[0].body, /\/a\/r_/);
     assert.doesNotMatch(fake.calls[0].body, new RegExp(memberId));
@@ -18812,7 +18833,10 @@ test("individual intake SMS records provider failure and blocks missing consent,
         approvalVersion: preview.payload.preview.approvalVersion,
       },
     });
-    assert.equal(failed.statusCode, 502);
+    assert.equal(failed.statusCode, 502, JSON.stringify({
+      payload: failed.payload,
+      providerCalls: failingProvider.calls.length,
+    }));
     const attempts = await queryDocs("smsDeliveryAttempts", [
       { field: "recipientId", value: recipientId },
     ]);
@@ -26920,8 +26944,39 @@ test("my availability uses current recipient scope without disclosing tokens or 
   assert.equal(stale.statusCode, 409, JSON.stringify(stale.payload));
   assert.equal((await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId))
     .serviceAvailability[assigned.occurrenceId], "available");
+  const cleared = await callHandler(authHandlers.submitMyVolunteerAvailability, {
+    context, body: { recipientId, occurrenceAvailability: {},
+      clearOccurrenceIds: [assigned.occurrenceId],
+      availabilityRevision: { [assigned.occurrenceId]: 2 } },
+  });
+  assert.equal(cleared.statusCode, 200, JSON.stringify(cleared.payload));
+  let afterClear = await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId);
+  assert.equal(afterClear.serviceAvailability[assigned.occurrenceId], undefined);
+  assert.equal(afterClear.serviceAvailabilityRevisions[assigned.occurrenceId], 3);
+  const repeatedClear = await callHandler(authHandlers.submitMyVolunteerAvailability, {
+    context, body: { recipientId, occurrenceAvailability: {},
+      clearOccurrenceIds: [assigned.occurrenceId],
+      availabilityRevision: { [assigned.occurrenceId]: 2 } },
+  });
+  assert.equal(repeatedClear.statusCode, 200, JSON.stringify(repeatedClear.payload));
+  assert.equal(repeatedClear.payload.submittedAt, cleared.payload.submittedAt);
+  const reanswered = await callHandler(authHandlers.submitMyVolunteerAvailability, {
+    context, body: { recipientId,
+      occurrenceAvailability: { [assigned.occurrenceId]: "available" },
+      availabilityRevision: { [assigned.occurrenceId]: 3 } },
+  });
+  assert.equal(reanswered.statusCode, 200, JSON.stringify(reanswered.payload));
+  const staleClear = await callHandler(authHandlers.submitMyVolunteerAvailability, {
+    context, body: { recipientId, occurrenceAvailability: {},
+      clearOccurrenceIds: [assigned.occurrenceId],
+      availabilityRevision: { [assigned.occurrenceId]: 2 } },
+  });
+  assert.equal(staleClear.statusCode, 409, JSON.stringify(staleClear.payload));
+  afterClear = await getDoc(COLLECTIONS.teamRosterMembers, assigned.memberId);
+  assert.equal(afterClear.serviceAvailability[assigned.occurrenceId], "available");
+  assert.equal(afterClear.serviceAvailabilityRevisions[assigned.occurrenceId], 4);
   const latest = await callHandler(authHandlers.getMyVolunteerAvailability, { context });
-  assert.deepEqual(latest.payload.requests[0].availabilityRevision, { [assigned.occurrenceId]: 2 });
+  assert.deepEqual(latest.payload.requests[0].availabilityRevision, { [assigned.occurrenceId]: 4 });
   await setDoc(COLLECTIONS.teamIntakeForms, formId, { responseDeadline: "2000-01-01" }, { merge: true });
   const expiredRead = await callHandler(authHandlers.getMyVolunteerAvailability, { context });
   assert.deepEqual(expiredRead.payload.requests, []);
@@ -27368,13 +27423,14 @@ test("Planning Center PDF baseline save reload Update 1 preserves identity and p
   const pdfBuildOptions = { preserveSourceTitle: true };
   const parse = async (filename) => {
     const data = new Uint8Array(await readFile(new URL(`./fixtures/planning-center/${filename}.pdf`, import.meta.url)));
-    const pdf = await getDocument({ data, useSystemFonts: true }).promise;
+    const loadingTask = getDocument({ data, useSystemFonts: true });
+    const pdf = await loadingTask.promise;
     const pages = [];
     for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
       const page = await pdf.getPage(pageNumber);
       pages.push(reconstructPdfPageText((await page.getTextContent()).items));
     }
-    await pdf.destroy();
+    await loadingTask.destroy();
     return parsePlanningCenterPdfText(pages.join("\n"));
   };
   const context = await createAdminContext("pdf_reconciliation_lifecycle");

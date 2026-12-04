@@ -60,10 +60,12 @@ export type VolunteerAvailabilitySave = {
   recipientId: string;
   availability: VolunteerAvailabilityRequest["availability"];
   availabilityRevision: VolunteerAvailabilityRequest["availabilityRevision"];
+  /** Explicitly cleared form-scoped answers; omitted dates remain unchanged. */
+  clearOccurrenceIds?: string[];
 };
 export type VolunteerAvailabilitySaveResult = {
   success: boolean;
-  submissionId: string;
+  submissionId?: string;
   submittedAt?: string;
   recipientId?: string;
   /** Minimal summary committed with the response; omits occurrence projections. */

@@ -136,6 +136,7 @@ export const personalScheduleAccess = (session: VolunteerSession): PersonalSched
       recipientId: payload.recipientId,
       occurrenceAvailability: payload.availability,
       availabilityRevision: payload.availabilityRevision,
+      clearOccurrenceIds: payload.clearOccurrenceIds || [],
     }),
     saveSchedulingPreferences: (payload) => request<{
       success: boolean;
@@ -172,6 +173,7 @@ export const submitVolunteerAvailability = (
     recipientId: request.recipientId,
     occurrenceAvailability: request.availability,
     availabilityRevision: request.availabilityRevision,
+    clearOccurrenceIds: request.clearOccurrenceIds || [],
   },
   session.csrfToken,
 );

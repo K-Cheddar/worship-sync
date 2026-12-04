@@ -92,8 +92,10 @@ remained focused on assigned services and Time Off.
   submitted open requests appear under **Submitted responses**. Each date
   offers **Available**, **Unavailable**, or **Not answered**. An unanswered
   choice is neutral and does not count as unavailable.
-- Saving sends one complete answer map for that request's occurrence scope and
-  the per-occurrence revisions returned by the server. A conflict keeps the
+- Saving sends the changed answers, explicit clears, and the per-occurrence
+  revisions returned by the server. An omitted answer is preserved; **Not
+  answered** clears only the selected occurrence, and grouped historical dates
+  apply that clear to their proven raw occurrence IDs. A conflict keeps the
   volunteer's draft, displays the original and latest answers for review, and
   requires an explicit choice before another save. When a network result is
   uncertain, the client reads the server state and does not blindly repeat the
@@ -156,10 +158,12 @@ submitted, and closed requests shared the previous-responses group.
 ### Behavior intentionally unchanged
 
 Both signed-in `/my-availability` and accountless `/s?view=availability` keep
-their existing authorization and recipient scope. Saves still use the complete
-form-scoped availability map and per-occurrence revision snapshot. HTTP 409
-review, uncertain-save reconciliation, dirty-draft preservation, navigation
-protection and the existing three-state backend
+their existing authorization and recipient scope. Saves use form-scoped
+occurrence IDs and revision snapshots. The server preserves omitted answers;
+only an explicit authenticated clear removes a saved occurrence, while public
+accountless form links remain unable to clear an existing answer implicitly.
+HTTP 409 review, uncertain-save reconciliation, dirty-draft preservation,
+navigation protection and the existing three-state backend
 model and Auto-fill interpretation remain unchanged. Existing `/a/:token` links,
 public positive-selection checkboxes, submissions and response APIs remain
 compatible. No reminder automation or preference storage is introduced.

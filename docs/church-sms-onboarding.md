@@ -60,14 +60,14 @@ The CLI requires Firebase Admin credentials (`FIREBASE_PROJECT_ID`, `FIREBASE_CL
 Run from the repository root after Twilio resources, credentials, and callbacks are ready. A `--show` or command without `--apply` is read-only/dry-run. Every write requires the current `--expected-revision`.
 
 ```powershell
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --show
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --twilio-account-sid=<AC...> --messaging-service-sid=<MG...> --sender-phone-number=+1<10-digits> --registration-status=pending
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --show
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --twilio-account-sid=<AC...> --messaging-service-sid=<MG...> --sender-phone-number=+1<10-digits> --registration-status=pending
 ```
 
 Review the dry-run output, then apply with the same expected revision and fields:
 
 ```powershell
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --twilio-account-sid=<AC...> --messaging-service-sid=<MG...> --sender-phone-number=+1<10-digits> --registration-status=pending --apply
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --twilio-account-sid=<AC...> --messaging-service-sid=<MG...> --sender-phone-number=+1<10-digits> --registration-status=pending --apply
 ```
 
 The initial revision is `0` when no config exists. An identity change increments both `revision` and `configRevision` and clears the previous provider verification. Save the reported `revision` for the next operation.
@@ -77,15 +77,15 @@ The initial revision is `0` when no config exists. An identity change increments
 First run a read-only Twilio relationship check. It fetches account status, the sender's account assignment, the Messaging Service's account and sender pool, the effective inbound callback, and the public status callback configuration. It does not create, update, or purchase Twilio resources.
 
 ```powershell
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --verify
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --verify
 ```
 
 Review the output. After Twilio confirms the church's Brand/Campaign and number association are approved, apply the verification record and update registration status using the revisions reported by each previous command:
 
 ```powershell
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --verify --apply
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<new-revision> --registration-status=approved --apply
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --show
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --verify --apply
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<new-revision> --registration-status=approved --apply
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --show
 ```
 
 The `approved` value is an operator attestation based on Twilio's registration status; the CLI does not independently claim to fetch Brand/Campaign approval. The status view should show verified provider relationships and approved registration. Review callback signing credentials and the production server gate separately.
@@ -95,8 +95,8 @@ The `approved` value is an operator attestation based on Twilio's registration s
 Manual SMS is a separate per-church setting and should be enabled only after provider configuration and registration review:
 
 ```powershell
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --manual-sms-enabled=true
-node .\scripts\church-messaging-config.mjs --church-id=<church-id> --expected-revision=<current-revision> --manual-sms-enabled=true --apply
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --manual-sms-enabled=true
+node .\scripts\church-messaging-config.mjs --project-id=<project-id> --church-id=<church-id> --expected-revision=<current-revision> --manual-sms-enabled=true --apply
 ```
 
 Automatic SMS is not enabled by this CLI. A church administrator must use the existing scheduling settings to authorize automatic SMS and separately choose each automatic purpose/channel. The deployment's `SCHEDULING_AUTOMATION_SMS_ENABLED` and safe background dispatcher settings remain independent server gates. Each recipient must still pass current church-scoped consent, opt-out, contact, account, purpose, source, preference, and duplicate checks. Turning on manual SMS does not authorize automatic sends, and Twilio registration alone does not imply either one.

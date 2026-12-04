@@ -628,8 +628,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     const beforeSendRecipient = await readRecipients({ churchId: action.churchId, team: preDispatch.team,
       schedule: preDispatch.schedule, church: preDispatch.church, targetMemberId: recipient.memberId, now });
     const latest = beforeSendRecipient.recipients?.find((row) => row.memberId === recipient.memberId);
+    const latestAssignmentsHash = latest && hashValue(JSON.stringify(stableValue({ assignments: latest.assignments,
+      generations: latest.slots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]) })));
     if (!latest?.eligible || latest.email !== freshRecipient.email ||
-        hashValue(JSON.stringify(stableValue(latest.assignments))) !== intentRow.assignmentSnapshotHash) {
+        latestAssignmentsHash !== intentRow.assignmentSnapshotHash) {
       const suppressed = await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
         actionRef, actionClaimToken: action.claimToken, now, status: "suppressed",
         failureClassification: "eligibility_changed_before_dispatch",
@@ -692,10 +694,9 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       // A stale processor must not suppress intents owned by a replacement
       // claim. The current owner will revalidate and reconcile them safely.
       if (initial.claimLost) return { blocked: true, completed: false, reason: initial.reason, ...counts };
+      if (initial.reviewRequired) return { reviewRequired: true, completed: false, reason: initial.reason, ...counts };
       const suppressed = await suppressOperationIntents({ db, action, claimToken, reason: initial.reason, now });
-      return initial.reviewRequired
-        ? { ...suppressed, skipped: false, completed: false, reviewRequired: true }
-        : suppressed;
+      return suppressed;
     }
     const providerReady = automaticEmailDeliveryEnabled &&
       (typeof emailDeliveryConfigured === "function" ? emailDeliveryConfigured() : emailDeliveryConfigured) &&
@@ -774,8 +775,10 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
             !eligibilityCountedSeparately(reason)) counts.suppressedCount += 1;
         continue;
       }
-      const currentAssignmentsHash = hashValue(JSON.stringify(stableValue(current.assignments)));
-      const currentSlotsHash = hashValue(JSON.stringify(stableValue(current.slots.map((slot) => [slot.occurrenceId, slot.cellKey]))));
+      const currentAssignmentsHash = hashValue(JSON.stringify(stableValue({ assignments: current.assignments,
+        generations: current.slots.map((slot) => [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]) })));
+      const currentSlotsHash = hashValue(JSON.stringify(stableValue(current.slots.map((slot) =>
+        [slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]))));
       if (row.assignmentSnapshotHash !== currentAssignmentsHash || row.assignedSlotSnapshotHash !== currentSlotsHash) {
         await suppressUnclaimedSchedulingEmail({ db, ref: doc.ref, reason: "assignment_or_occurrence_changed",
           timestamp: () => stamp(now), actionRef, actionClaimToken: action.claimToken, now });

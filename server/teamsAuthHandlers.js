@@ -4100,16 +4100,21 @@ export const createTeamsAuthHandlers = ({
     value,
     form,
     submittedAvailability,
+    clearOccurrenceIds = [],
     mergePartial,
   }) => {
     const formOccurrenceIds = getFormAvailabilityOccurrenceIds(form);
     const allowedOccurrenceIds = new Set(formOccurrenceIds);
-    const submittedOccurrenceIds = Object.keys(submittedAvailability || {}).filter((id) =>
-      allowedOccurrenceIds.has(id),
-    );
+    const submittedOccurrenceIds = [...new Set([
+      ...Object.keys(submittedAvailability || {}),
+      ...clearOccurrenceIds,
+    ])].filter((id) => allowedOccurrenceIds.has(id));
     const revisionIds = value === undefined && mergePartial
       ? submittedOccurrenceIds
       : formOccurrenceIds;
+    if (clearOccurrenceIds.length && value === undefined) {
+      throw httpError(400, "Reload this availability request before clearing a saved answer.");
+    }
     const revisions = normalizeSubmittedServiceAvailabilityRevision(value, revisionIds);
     const checkedIds = mergePartial ? submittedOccurrenceIds : formOccurrenceIds;
     return Object.fromEntries(checkedIds.map((id) => [id, revisions[id]]));
@@ -4224,21 +4229,27 @@ export const createTeamsAuthHandlers = ({
   const mergeServiceAvailabilityForFormWithRevisions = ({
     member,
     submittedAvailability,
+    clearOccurrenceIds = [],
     form,
   }) => {
     const allowedOccurrenceIds = new Set(getFormAvailabilityOccurrenceIds(form));
+    const clearIds = new Set(clearOccurrenceIds.filter((id) => allowedOccurrenceIds.has(id)));
     const serviceAvailability = {
       ...(member?.serviceAvailability || {}),
       ...Object.fromEntries(
         Object.entries(submittedAvailability || {}).filter(([occurrenceId]) =>
-          allowedOccurrenceIds.has(occurrenceId),
+          allowedOccurrenceIds.has(occurrenceId) && !clearIds.has(occurrenceId),
         ),
       ),
     };
+    for (const occurrenceId of clearIds) delete serviceAvailability[occurrenceId];
     const revisions = normalizeServiceAvailabilityRevisions(
       member?.serviceAvailabilityRevisions,
     );
-    for (const occurrenceId of Object.keys(submittedAvailability || {})) {
+    for (const occurrenceId of new Set([
+      ...Object.keys(submittedAvailability || {}),
+      ...clearIds,
+    ])) {
       if (!allowedOccurrenceIds.has(occurrenceId)) continue;
       // Legacy partial answers only advance the dates they actually change.
       nextServiceAvailabilityRevision(revisions, member, occurrenceId);
@@ -8615,7 +8626,7 @@ export const createTeamsAuthHandlers = ({
   const validateTeamIntakeSubmissionPayload = async (
     body,
     form,
-    { member: personalizedMember = null } = {},
+    { member: personalizedMember = null, allowAvailabilityClear = false } = {},
   ) => {
     const enabledFields = new Set(
       normalizeTeamIntakeFields(undefined, form?.enabledFields),
@@ -8740,6 +8751,23 @@ export const createTeamsAuthHandlers = ({
     const collects = (field, key) => enabledFields.has(field) && Object.hasOwn(body || {}, key);
     const occurrenceAvailability = {};
     const rawAvailability = body?.occurrenceAvailability;
+    const rawClearOccurrenceIds = body?.clearOccurrenceIds;
+    if (rawClearOccurrenceIds !== undefined && !allowAvailabilityClear) {
+      throw httpError(400, "Only an authenticated volunteer can clear a saved availability answer.");
+    }
+    if (rawClearOccurrenceIds !== undefined && (
+      !enabledFields.has("availability") ||
+      form?.purpose !== "team_availability" ||
+      !Array.isArray(rawClearOccurrenceIds) ||
+      rawClearOccurrenceIds.some((id) => typeof id !== "string" || !id.trim()) ||
+      new Set(rawClearOccurrenceIds).size !== rawClearOccurrenceIds.length
+    )) {
+      throw httpError(400, "The service-date clear list is invalid. Reload this form and try again.");
+    }
+    const clearOccurrenceIds = rawClearOccurrenceIds || [];
+    if (clearOccurrenceIds.some((id) => !occurrenceIds.has(id))) {
+      throw httpError(409, "The service dates changed. Reload this form before submitting.");
+    }
     if (
       rawAvailability !== undefined &&
       (!rawAvailability || typeof rawAvailability !== "object" || Array.isArray(rawAvailability))
@@ -8763,6 +8791,9 @@ export const createTeamsAuthHandlers = ({
     if (malformedAnswer) {
       throw httpError(400, "Choose available or unavailable for each service date.");
     }
+    if (clearOccurrenceIds.some((id) => Object.hasOwn(rawAvailability || {}, id))) {
+      throw httpError(400, "A service date cannot be answered and cleared in the same save.");
+    }
     if (collects("availability", "occurrenceAvailability")) {
       availabilityEntries.forEach(([occurrenceId, availability]) => {
         occurrenceAvailability[occurrenceId] = availability;
@@ -8772,6 +8803,7 @@ export const createTeamsAuthHandlers = ({
       const rawCoverageIds = body.availabilityOccurrenceIds;
       if (
         !enabledFields.has("availability") ||
+        clearOccurrenceIds.length > 0 ||
         !Array.isArray(rawCoverageIds) ||
         rawCoverageIds.some((id) => typeof id !== "string" || !id) ||
         new Set(rawCoverageIds).size !== rawCoverageIds.length
@@ -8797,10 +8829,16 @@ export const createTeamsAuthHandlers = ({
       form?.purpose === "team_availability" &&
       enabledFields.has("availability") &&
       occurrenceIds.size &&
-      !availabilityEntries.length
+      !availabilityEntries.length &&
+      !clearOccurrenceIds.length &&
+      !(rawAvailability === undefined && personalizedMember &&
+        Object.entries(personalizedMember.serviceAvailability || {}).some(([id, answer]) =>
+          occurrenceIds.has(id) && (answer === "available" || answer === "unavailable"),
+        ))
     ) {
-      // Legacy clients may submit partial maps, but an empty map cannot
-      // distinguish an untouched form from an explicit all-unavailable answer.
+      // Legacy clients may omit availability while editing another form field
+      // after an earlier response. Preserve that response without treating an
+      // empty map as an answer or as an implicit clear.
       throw httpError(400, "Select at least one service date or indicate that none work.");
     }
     return {
@@ -8813,6 +8851,7 @@ export const createTeamsAuthHandlers = ({
       normalizedName: normalizePersonNameKey(firstName, lastName),
       ...(collects("positions", "positionIds") ? { positionIds } : {}),
       ...(collects("availability", "occurrenceAvailability") ? { occurrenceAvailability } : {}),
+      ...(rawClearOccurrenceIds !== undefined ? { clearOccurrenceIds } : {}),
       ...(collects("blockoutDates", "blockoutRanges") ? {
         blockoutRanges: normalizeIntakeBlockoutRanges(
           body.blockoutRanges,
@@ -10394,13 +10433,14 @@ export const createTeamsAuthHandlers = ({
           throw httpError(409, "This member is outside the form's current Team scope.");
         }
         let availabilityMutation = {};
-        if (collects("availability", "occurrenceAvailability")) {
+        if (collects("availability", "occurrenceAvailability") || submission.clearOccurrenceIds?.length) {
           if (expectedAvailabilityRevision) {
             assertServiceAvailabilityRevisionCurrent(member, expectedAvailabilityRevision);
           }
           availabilityMutation = mergeServiceAvailabilityForFormWithRevisions({
             member,
             submittedAvailability: normalizeServiceAvailability(submission.occurrenceAvailability),
+            clearOccurrenceIds: submission.clearOccurrenceIds || [],
             form,
           });
         }
@@ -11011,7 +11051,7 @@ export const createTeamsAuthHandlers = ({
       const currentPayload = await validateTeamIntakeSubmissionPayload(
         body,
         form,
-        { member },
+        { member, allowAvailabilityClear: Boolean(identity) },
       );
 
       const submissionId =
@@ -11127,12 +11167,15 @@ export const createTeamsAuthHandlers = ({
         };
       }
 
-      const availabilityMutation = Object.hasOwn(currentPayload, "occurrenceAvailability")
+      const hasAvailabilityMutation = Object.hasOwn(currentPayload, "occurrenceAvailability") ||
+        Boolean(currentPayload.clearOccurrenceIds?.length);
+      const availabilityMutation = hasAvailabilityMutation
         ? (() => {
             const expectedRevisions = normalizeTeamIntakeAvailabilityRevision({
               value: body?.availabilityRevision,
               form,
               submittedAvailability: currentPayload.occurrenceAvailability,
+              clearOccurrenceIds: currentPayload.clearOccurrenceIds || [],
               mergePartial: availabilityOnly,
             });
             assertServiceAvailabilityRevisionCurrent(member, expectedRevisions);
@@ -11140,6 +11183,7 @@ export const createTeamsAuthHandlers = ({
               ? mergeServiceAvailabilityForFormWithRevisions({
                   member,
                   submittedAvailability: currentPayload.occurrenceAvailability,
+                  clearOccurrenceIds: currentPayload.clearOccurrenceIds || [],
                   form,
                 })
               : replaceServiceAvailabilityForFormWithRevisions({
@@ -11328,7 +11372,7 @@ export const createTeamsAuthHandlers = ({
         let payload = await validateTeamIntakeSubmissionPayload(
           req.body,
           form,
-          { member },
+          { member, allowAvailabilityClear: Boolean(identity) },
         );
         const transactionalResult =
           await submitTeamIntakeRecipientWithFirestoreTransaction({
@@ -11355,14 +11399,17 @@ export const createTeamsAuthHandlers = ({
             payload = await validateTeamIntakeSubmissionPayload(
               req.body,
               form,
-              { member },
+              { member, allowAvailabilityClear: Boolean(identity) },
             );
           }
-          const expectedAvailabilityRevision = Object.hasOwn(payload, "occurrenceAvailability")
+          const hasAvailabilityMutation = Object.hasOwn(payload, "occurrenceAvailability") ||
+            Boolean(payload.clearOccurrenceIds?.length);
+          const expectedAvailabilityRevision = hasAvailabilityMutation
             ? normalizeTeamIntakeAvailabilityRevision({
                 value: req.body?.availabilityRevision,
                 form,
                 submittedAvailability: payload.occurrenceAvailability,
+                clearOccurrenceIds: payload.clearOccurrenceIds || [],
                 mergePartial: form.purpose === "team_availability",
               })
             : undefined;
@@ -11541,13 +11588,30 @@ export const createTeamsAuthHandlers = ({
   const submitVolunteerAvailability = async (identity, body) => {
     const recipientId = normalizeShortText(body?.recipientId, { max: 160 });
     if (!recipientId) throw httpError(404, "This availability request is no longer available.");
+    const hasAvailabilityMap = Object.hasOwn(body || {}, "occurrenceAvailability");
+    const hasClearList = Object.hasOwn(body || {}, "clearOccurrenceIds");
+    const clearOccurrenceIds = Array.isArray(body?.clearOccurrenceIds)
+      ? body.clearOccurrenceIds
+      : [];
+    if (!hasAvailabilityMap && (!hasClearList || Array.isArray(body?.clearOccurrenceIds) && clearOccurrenceIds.length === 0)) {
+      const { recipient } = await getVolunteerAvailabilityContext(identity, recipientId);
+      return {
+        success: true,
+        recipientId,
+        ...(recipient.submissionId ? { submissionId: recipient.submissionId } : {}),
+        ...(recipient.respondedAt ? { submittedAt: recipient.respondedAt } : {}),
+      };
+    }
     const result = await submitTeamIntakeRecipient({ body: {
 
-      ...(Object.hasOwn(body || {}, "occurrenceAvailability")
+      ...(hasAvailabilityMap
         ? { occurrenceAvailability: body.occurrenceAvailability }
         : {}),
       ...(Object.hasOwn(body || {}, "availabilityRevision")
         ? { availabilityRevision: body.availabilityRevision }
+        : {}),
+      ...(Object.hasOwn(body || {}, "clearOccurrenceIds")
+        ? { clearOccurrenceIds: body.clearOccurrenceIds }
         : {}),
     } }, "", identity, recipientId, { includeAvailabilitySummary: true });
     return {

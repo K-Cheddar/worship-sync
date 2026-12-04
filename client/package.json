@@ -59,7 +59,7 @@
     "jspdf-autotable": "^5.0.8",
     "jsqr": "^1.4.0",
     "lucide-react": "^1.52.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^6.2.108",
     "postcss": "^8.5.28",
     "pouchdb-browser": "^9.0.0",
     "re-resizable": "^6.11.2",
@@ -88,7 +88,10 @@
   },
   "overrides": {
     "resolve-url-loader": "5.0.0",
-    "esbuild": "^0.27.2"
+    "esbuild": "^0.27.2",
+    "@grpc/grpc-js": "1.14.5",
+    "tar": "8.1.2",
+    "dompurify": "3.5.0"
   },
   "scripts": {
     "preelectron": "node scripts/prepare-video-tools.mjs",
@@ -263,7 +266,7 @@
     "babel-plugin-transform-vite-meta-env": "^1.0.3",
     "concurrently": "^9.2.1",
     "cross-env": "^10.1.0",
-    "electron": "^41.2.0",
+    "electron": "^42.11.16",
     "electron-builder": "26.15.3",
     "encoding": "^0.1.13",
     "eslint-config-prettier": "^10.1.8",

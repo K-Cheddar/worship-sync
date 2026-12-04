@@ -1057,7 +1057,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
     await scenario("a replacement worker reclaims a lease and fences a stale schedule write", async ({ actionRef, onCheckpoint, start }) => {
       let recovery;
       onCheckpoint("planned", async () => {
-        const expired = new Date(currentTime.getTime() + 6 * 60_000);
+        const expired = new Date(currentTime.getTime() + 14 * 60_000);
         currentTime = expired;
         recovery = await start();
       });
@@ -1113,7 +1113,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
             notifications: { scheduleResponses: "off" },
           });
         }
-        currentTime = new Date(currentTime.getTime() + 6 * 60_000);
+        currentTime = new Date(currentTime.getTime() + 14 * 60_000);
         recovered = await run("live", periodId);
         duringRecovery = (await priorIntent.ref.get()).data();
         return { id: "late-provider-acceptance" };
@@ -1212,7 +1212,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
       onCheckpoint("before_assignment_batch", async ({ ref }) => {
         assignmentsBeforeRecovery = (await ref.get()).data().assignments;
         assert.equal(assignedCount({ assignments: assignmentsBeforeRecovery }), 100);
-        currentTime = new Date(currentTime.getTime() + 6 * 60_000);
+        currentTime = new Date(currentTime.getTime() + 14 * 60_000);
         recovered = await start();
       }, 100);
       const stale = await start();
@@ -1485,6 +1485,9 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.ok(manualFence?.claimToken);
     await run("live");
     assert.equal(providerCalls.length, 0, "a concurrent manual send owns the same durable action fence");
+    const fencedIntents = await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", actionId).get();
+    assert.ok(fencedIntents.docs.every((doc) => doc.data().status === "ready"),
+      "the manual-send fence holds ready intents without suppressing them");
     await releaseManualPublishedScheduleEmail({ db, claim: manualFence, now: () => new Date(now) });
     const releasedAction = await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get();
     assert.equal(releasedAction.data().state, "pending");
@@ -1501,8 +1504,18 @@ test("published schedule email prepares durably, groups private assignments, rec
       `dispatch should load one full roster plus targeted recipient reads; observed ${observedRosterReads.length} roster reads for ${team.memberIds.length} members`);
     t.diagnostic(`Phase 5A roster-read measurement: ${observedRosterReads.length} targeted roster reads for ${team.memberIds.length} assigned members (limit ${3 * team.memberIds.length}; repeated full-roster loading would scale with recipients × roster size).`);
     const actionAfterLive = await db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId).get();
+    const intentsAfterLive = await db.collection(COLLECTIONS.notificationIntents).where("operationId", "==", actionId).get();
     assert.equal(actionAfterLive.data().state, "retryable_failure",
-      "a provider 429 schedules an idempotent retry without losing other recipient results");
+      `a provider 429 schedules an idempotent retry without losing other recipient results: ${JSON.stringify({
+        state: actionAfterLive.data().state,
+        result: actionAfterLive.data().result,
+        providerCalls: providerCalls.map((call) => call.to),
+        intentStates: intentsAfterLive.docs.map((doc) => ({
+          status: doc.data().status,
+          suppressionReason: doc.data().suppressionReason || null,
+          failureClassification: doc.data().failureClassification || null,
+        })),
+      })}`);
     assert.equal(providerCalls.length, 4, "the first live pass attempts each currently eligible recipient once");
     now = new Date(now.getTime() + 60_000);
     const retryChangeIntent = await db.collection(COLLECTIONS.notificationIntents).doc(

@@ -2355,10 +2355,11 @@ export const submitMyVolunteerAvailability = (
   recipientId: string,
   occurrenceAvailability: VolunteerAvailabilityRequest["availability"],
   availabilityRevision: VolunteerAvailabilityRequest["availabilityRevision"],
+  clearOccurrenceIds: string[] = [],
 ) => apiFetch<VolunteerAvailabilitySaveResult>(
   `api/churches/${churchId}/my-availability`, {
     method: "POST",
-    body: JSON.stringify({ recipientId, occurrenceAvailability, availabilityRevision }),
+    body: JSON.stringify({ recipientId, occurrenceAvailability, availabilityRevision, clearOccurrenceIds }),
   },
 );
 export const updateMySchedulingPreferences = (

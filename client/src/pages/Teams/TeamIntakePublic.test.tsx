@@ -173,6 +173,7 @@ test("recipient availability submission carries its hidden occurrence revision",
     ...preview,
     form: {
       ...preview.form,
+      purpose: "team_availability",
       enabledFields: ["availability"],
       availabilityOccurrences: [{
         occurrenceId: "service@2026-12-06T10:00:00.000Z",
@@ -186,14 +187,16 @@ test("recipient availability submission carries its hidden occurrence revision",
   mockSubmit.mockResolvedValue({ success: true, submissionId: "s1" });
   renderPage("/a/recipient-token");
   await screen.findByText("Fall Volunteers");
+  await userEvent.click(screen.getByRole("checkbox", { name: /I'm not available for any of these dates/ }));
   await userEvent.click(screen.getByRole("button", { name: /submit availability/i }));
 
   await waitFor(() => expect(mockSubmit).toHaveBeenCalledTimes(1));
   expect(mockSubmit).toHaveBeenCalledWith(
     "recipient-token",
     expect.objectContaining({
-      occurrenceAvailability: {},
+      occurrenceAvailability: { "service@2026-12-06T10:00:00.000Z": "unavailable" },
       availabilityRevision,
+      availabilityOccurrenceIds: ["service@2026-12-06T10:00:00.000Z"],
     }),
     { personalized: true },
   );
@@ -606,8 +609,11 @@ test.each([false, true])("availability-only public wording resolves saved or bla
   } as never);
   renderPage();
   await screen.findByText("Fall Volunteers");
-  expect(screen.getByText(custom ? "Saved church welcome" : "Share the positions you can serve in, your availability, and any dates you're away.")).toBeInTheDocument();
-  expect(screen.getByText(custom ? "Saved church instructions" : "Mark each date you're available to serve.")).toBeInTheDocument();
+  expect(screen.getByText(custom ? "Saved church welcome" : "Please let us know which upcoming services you're available to serve.")).toBeInTheDocument();
+  expect(screen.getByText(custom ? "Saved church instructions" : "Check all the dates you can serve. Leave dates you cannot serve unchecked.")).toBeInTheDocument();
+  expect(screen.getByRole("group", { name: /your information/i })).toBeInTheDocument();
+  expect(screen.getByLabelText("First name:")).toBeRequired();
+  expect(screen.getByLabelText("Last name:")).toBeRequired();
+  expect(screen.getByLabelText("Email:")).not.toBeRequired();
   expect(screen.queryByText("Vocalist")).not.toBeInTheDocument();
-  expect(screen.queryByLabelText(/First name|Email/)).not.toBeInTheDocument();
 });

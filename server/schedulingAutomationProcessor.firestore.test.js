@@ -85,6 +85,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
   let calls = 0;
   const processor = processorFor({
     db: fixture.db,
+    processorStateNamespace: fixture.namespace,
     createAvailabilityRequest: async (requestOptions = {}) => {
       if (requestOptions.dryRun) return { formId: "preview-form-id", recipientCount: 4, skippedRecipientCount: 1 };
       calls += 1;
@@ -117,10 +118,22 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
     assert.equal(first.summary.completed + second.summary.completed, 1);
     assert.equal(first.summary.waitingForDelivery + second.summary.waitingForDelivery, 0);
     assert.equal(first.summary.reviewRequired + second.summary.reviewRequired, 0);
+    assert.equal([first, second].filter((result) => result.skipped).length, 1,
+      "one overlapping mutating run must skip while the distributed lease is held");
     const waitingActions = actionRows.docs.map((doc) => doc.data()).filter((action) =>
       ["availability_follow_up", "leader_summary"].includes(action.actionType));
     assert.equal(waitingActions.length, 2);
     assert.ok(waitingActions.every((action) => action.state === "pending" && action.enabled === false));
+
+    const leaseRef = fixture.db.collection(COLLECTIONS.teamSchedulingProcessorState)
+      .doc(`${fixture.namespace}-execution-lease`);
+    const releasedLease = await leaseRef.get();
+    assert.equal(releasedLease.data().state, "released");
+    await leaseRef.set({ namespace: fixture.namespace, state: "claimed", leaseToken: "expired-token",
+      runId: "expired-run", leaseUntil: "2026-11-30T00:00:00.000Z" });
+    const recovered = await scopedRun(fixture, processor);
+    assert.equal(recovered.expiredExecutionLeaseRecovered, true);
+    assert.equal((await leaseRef.get()).data().state, "released");
   } finally {
     await fixture.cleanup();
   }
@@ -222,7 +235,7 @@ test("Firestore processor reclaims an expired action lease and fences the stale 
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     assert.equal(calls, 1);
-    currentTime = new Date(currentTime.getTime() + 6 * 60 * 1000);
+    currentTime = new Date(currentTime.getTime() + 14 * 60 * 1000);
     const replacement = await scopedRun(fixture, processor);
     releaseFirst();
     const stale = await firstRun;

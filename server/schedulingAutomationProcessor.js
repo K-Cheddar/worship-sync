@@ -2396,7 +2396,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
     }
   };
 
-  const run = async ({
+  const runProcessor = async ({
     mode = "dry-run",
     churchId = "",
     teamId = "",
@@ -2525,6 +2525,94 @@ const hasPreparationAuthorization = (action, activationAt) =>
     };
     logger.info({ event: "scheduling_processor.completed", ...result });
     return result;
+  };
+
+  const executionLeaseId = `${processorStateNamespace}-execution-lease`;
+  const run = async (options = {}) => {
+    const mode = options.mode || "dry-run";
+    if (mode === "dry-run" || !new Set(["execute", "live"]).has(mode)) {
+      return runProcessor(options);
+    }
+    const runId = options.runId || randomUUID();
+    const leaseToken = randomUUID();
+    const leaseRef = firestore.collection(processorStateCollection).doc(executionLeaseId);
+    const acquiredAt = now();
+    const acquiredAtIso = acquiredAt.toISOString();
+    const leaseMs = Math.max(
+      60_000,
+      Number(limits.budgetMs || SCHEDULING_PROCESSOR_LIMITS.budgetMs) +
+        Number(limits.claimLeaseMs || SCHEDULING_PROCESSOR_LIMITS.claimLeaseMs),
+    );
+    const leaseUntil = new Date(acquiredAt.getTime() + leaseMs).toISOString();
+    const claim = await firestore.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(leaseRef);
+      const current = snapshot.exists ? snapshot.data() : null;
+      const currentLeaseUntil = Date.parse(current?.leaseUntil || "");
+      if (current?.state === "claimed" && Number.isFinite(currentLeaseUntil) &&
+          currentLeaseUntil > acquiredAt.getTime()) {
+        return { acquired: false, leaseUntil: current.leaseUntil };
+      }
+      transaction.set(leaseRef, {
+        namespace: processorStateNamespace,
+        state: "claimed",
+        leaseToken,
+        runId,
+        leaseStartedAt: acquiredAtIso,
+        leaseUntil,
+        updatedAt: acquiredAtIso,
+      });
+      return { acquired: true, recoveredExpiredLease: Boolean(current?.state === "claimed") };
+    });
+    if (!claim.acquired) {
+      const completedAt = now().toISOString();
+      const result = {
+        runId,
+        mode,
+        startedAt: acquiredAtIso,
+        completedAt,
+        durationMs: now().getTime() - acquiredAt.getTime(),
+        skipped: true,
+        reason: "another_processor_run_is_active",
+        leaseUntil: claim.leaseUntil,
+        summary: {
+          claimed: 0, completed: 0, skipped: 0, retryableFailures: 0,
+          reviewRequired: 0, staleClaims: 0, expiredClaimsRecovered: 0,
+          waitingForDelivery: 0, dueActionsDiscovered: 0,
+        },
+        actions: [],
+      };
+      logger.info({ event: "scheduling_processor.overlap_skipped", ...result });
+      return result;
+    }
+
+    try {
+      const result = await runProcessor({ ...options, mode, runId });
+      if (claim.recoveredExpiredLease) result.expiredExecutionLeaseRecovered = true;
+      return result;
+    } finally {
+      try {
+        await firestore.runTransaction(async (transaction) => {
+          const snapshot = await transaction.get(leaseRef);
+          if (!snapshot.exists || snapshot.data()?.leaseToken !== leaseToken) return;
+          const releasedAt = now().toISOString();
+          transaction.set(leaseRef, {
+            namespace: processorStateNamespace,
+            state: "released",
+            leaseToken: null,
+            runId,
+            leaseUntil: null,
+            releasedAt,
+            updatedAt: releasedAt,
+          });
+        });
+      } catch (error) {
+        logger.error({
+          event: "scheduling_processor.lease_release_failed",
+          runId,
+          errorName: error?.name || "Error",
+        });
+      }
+    }
   };
 
   return { run };

@@ -11,7 +11,7 @@ Give each church an isolated, reviewable SMS setup while keeping provider creden
 ## Operator workflow
 
 1. Create and approve a Twilio customer subaccount and its U.S. 10DLC registration, number, and Messaging Service using the [Phase 7B onboarding runbook](../church-sms-onboarding.md).
-2. Use `scripts/church-messaging-config.mjs` to preview and apply account, sender, Messaging Service, registration status, and the manual-SMS availability setting. Every write uses an expected revision and appends a bounded audit entry.
+2. Use `scripts/church-messaging-config.mjs` with an explicit `--project-id` and `--church-id` to preview and apply account, sender, Messaging Service, registration status, and the manual-SMS availability setting. The project ID must match `FIREBASE_PROJECT_ID`. Every write uses an expected revision and appends a bounded audit entry; `--show` is a read-only Firestore preflight.
 3. Run the CLI's read-only `--verify` check after Twilio resources and callbacks are configured. Any provider identity change clears the previous verification and requires a new check.
 4. A church administrator can view setup, registration, manual, and automatic readiness in Teams → Schedules. The status view does not expose Twilio account/service IDs or credentials. It links to existing automatic-purpose controls and member consent management.
 

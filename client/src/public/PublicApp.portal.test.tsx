@@ -316,6 +316,7 @@ it("submits a confirmed checkbox response through the accountless availability A
     recipientId: "personal-recipient",
     occurrenceAvailability: { [ids[0]]: "available", [ids[1]]: "unavailable" },
     availabilityRevision: { [ids[0]]: 0, [ids[1]]: 0 },
+    clearOccurrenceIds: [],
   });
   const responseAction = await screen.findByRole("button", { name: "Change response November availability" });
   expect(responseAction).toHaveAttribute("data-variant", "presentSecondary");

@@ -21,6 +21,31 @@ const fixture = async (task) => {
   }
 };
 
+test("read-only contact-index inspection reports coverage without changing records or markers", { skip: !enabled }, async () => fixture(async ({ db, memberCollection, coverageCollection, index }) => {
+  const member = { churchId: "church", memberId: "one", email: "person@example.test" };
+  const memberRef = db.collection(memberCollection).doc("one");
+  await memberRef.set({ ...member, ...volunteerContactIndexFields(member, secret) });
+  const before = (await memberRef.get()).data();
+  const inspection = await index.inspectChurch("church", { pageSize: 1, maxMembers: 1 });
+  assert.deepEqual(inspection, {
+    complete: true,
+    ready: false,
+    truncated: false,
+    members: 1,
+    incomplete: 0,
+    collisions: 0,
+    coverageMarkerReady: false,
+  });
+  assert.deepEqual((await memberRef.get()).data(), before);
+  assert.equal((await db.collection(coverageCollection).get()).size, 0);
+
+  await db.collection(memberCollection).doc("two").set({ churchId: "church", memberId: "two" });
+  const limited = await index.inspectChurch("church", { pageSize: 1, maxMembers: 1 });
+  assert.equal(limited.complete, false);
+  assert.equal(limited.truncated, true);
+  assert.equal((await db.collection(coverageCollection).get()).size, 0);
+}));
+
 test("contact index audits coverage and preserves legacy collisions and church scope", { skip: !enabled }, async () => fixture(async ({ db, memberCollection, index, coverageCollection }) => {
   const rows = [
     { memberId: "one", churchId: "church", email: " Person@Example.test ", phoneNumber: "(212) 555-0123" },

@@ -409,7 +409,7 @@ test("availability transaction preserves concurrent outside dates and does not r
   assert.equal((await queryDocs(COLLECTIONS.teamIntakeSubmissions, [{ field: "formId", value: fixture.formId }])).length, 1);
 });
 
-test("recipient availability edits advance scoped revisions, clear answers, and reject stale retries", async (t) => {
+test("accountless recipient links preserve complete answers and cannot clear saved responses", async (t) => {
   const fixture = makeAvailabilityTransactionSeed();
   setServerFirestoreForTests(createFirestoreMock(fixture.stores));
   t.after(() => setServerFirestoreForTests(null));
@@ -437,11 +437,16 @@ test("recipient availability edits advance scoped revisions, clear answers, and 
   assert.equal(member.serviceAvailability[fixture.occurrenceId], "available");
   assert.equal(member.serviceAvailabilityRevisions[fixture.occurrenceId], 2);
 
-  const cleared = await request({}, 2);
-  assert.equal(cleared.statusCode, 200, JSON.stringify(cleared.payload));
+  const cleared = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, {
+    occurrenceAvailability: {},
+    clearOccurrenceIds: [fixture.occurrenceId],
+    availabilityRevision: { [fixture.occurrenceId]: 2 },
+  });
+  assert.equal(cleared.statusCode, 400, JSON.stringify(cleared.payload));
+  assert.match(cleared.payload.errorMessage, /authenticated volunteer/i);
   member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
-  assert.equal(member.serviceAvailability[fixture.occurrenceId], undefined);
-  assert.equal(member.serviceAvailabilityRevisions[fixture.occurrenceId], 3);
+  assert.equal(member.serviceAvailability[fixture.occurrenceId], "available");
+  assert.equal(member.serviceAvailabilityRevisions[fixture.occurrenceId], 2);
   assert.equal((await queryDocs(COLLECTIONS.teamIntakeSubmissions, [
     { field: "formId", value: fixture.formId },
   ])).length, 1);
@@ -551,7 +556,7 @@ test("a transaction retry cannot move a public recipient write to a different me
 });
 
 for (const purpose of ["general_intake", "team_availability"]) {
-  test(`${purpose} transaction applies explicit selections and clearing while retaining omitted response data`, async (t) => {
+  test(`${purpose} transaction applies explicit selections and preserves omitted response data`, async (t) => {
     const fixture = makeAvailabilityTransactionSeed();
     const form = fixture.stores[COLLECTIONS.teamIntakeForms][fixture.formId];
     Object.assign(form, { purpose, enabledFields: ["positions", "availability", "blockoutDates", "notes"] });
@@ -566,12 +571,14 @@ for (const purpose of ["general_intake", "team_availability"]) {
     setServerFirestoreForTests(createFirestoreMock(fixture.stores));
     t.after(() => setServerFirestoreForTests(null));
     const first = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, {
-      positionIds: ["selected"], occurrenceAvailability: { [fixture.occurrenceId]: "unavailable", outside: "unavailable" },
+      positionIds: ["selected"], occurrenceAvailability: { [fixture.occurrenceId]: "unavailable" },
     });
     assert.equal(first.statusCode, 200, JSON.stringify(first.payload));
     let member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
     assert.deepEqual(member.desiredPositionIds, purpose === "general_intake" ? ["selected"] : ["old"]);
-    assert.deepEqual(member.serviceAvailability, { [fixture.occurrenceId]: "unavailable", outside: "available" });
+    assert.deepEqual(member.serviceAvailability, purpose === "general_intake"
+      ? { [fixture.occurrenceId]: "unavailable", outside: "available" }
+      : { [fixture.occurrenceId]: "unavailable", "second-in-scope": "unavailable", outside: "available" });
     const partial = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, { notes: "Only notes" });
     assert.equal(partial.statusCode, 200, JSON.stringify(partial.payload));
     assert.equal(partial.payload.submissionId, first.payload.submissionId);
@@ -587,10 +594,12 @@ for (const purpose of ["general_intake", "team_availability"]) {
         "second-in-scope": member.serviceAvailabilityRevisions?.["second-in-scope"] || 0,
       },
     });
-    assert.equal(cleared.statusCode, 200, JSON.stringify(cleared.payload));
+    assert.equal(cleared.statusCode, purpose === "general_intake" ? 200 : 400, JSON.stringify(cleared.payload));
     member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
     assert.deepEqual(member.desiredPositionIds, purpose === "general_intake" ? [] : ["old"]);
-    assert.deepEqual(member.serviceAvailability, { outside: "available" });
+    assert.deepEqual(member.serviceAvailability, purpose === "general_intake"
+      ? { outside: "available" }
+      : { [fixture.occurrenceId]: "unavailable", "second-in-scope": "unavailable", outside: "available" });
   });
 }
 
@@ -774,7 +783,7 @@ test("a Team membership removal during an availability response transaction prev
   ]), []);
 });
 
-test("Firestore emulator intake replaces only explicit form-scoped availability", {
+test("Firestore emulator intake merges explicit form-scoped availability and preserves omitted answers", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
@@ -806,17 +815,19 @@ test("Firestore emulator intake replaces only explicit form-scoped availability"
   });
   assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
   let member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
-  assert.deepEqual(member.serviceAvailability, { [fixture.occurrenceId]: "available", outside: "available" });
+  assert.deepEqual(member.serviceAvailability, {
+    [fixture.occurrenceId]: "available", [secondId]: "unavailable", outside: "available",
+  });
   assert.deepEqual(member.serviceAvailabilityRevisions, {
-    [fixture.occurrenceId]: 1, [secondId]: 1,
+    [fixture.occurrenceId]: 1,
   });
   response = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, { notes: "Omitted availability" });
   assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
   member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
-  assert.deepEqual(member.serviceAvailability, { [fixture.occurrenceId]: "available", outside: "available" });
-  assert.deepEqual(member.serviceAvailabilityRevisions, {
-    [fixture.occurrenceId]: 1, [secondId]: 1,
+  assert.deepEqual(member.serviceAvailability, {
+    [fixture.occurrenceId]: "available", [secondId]: "unavailable", outside: "available",
   });
+  assert.deepEqual(member.serviceAvailabilityRevisions, { [fixture.occurrenceId]: 1 });
   response = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, {
     occurrenceAvailability: { [fixture.occurrenceId]: "unavailable" },
     availabilityRevision: { [fixture.occurrenceId]: 0, [secondId]: 0 },
@@ -826,12 +837,12 @@ test("Firestore emulator intake replaces only explicit form-scoped availability"
   assert.equal(member.serviceAvailability[fixture.occurrenceId], "available");
   response = await submitAvailabilityToken(fixture.token, fixture.occurrenceId, {
     occurrenceAvailability: {},
-    availabilityRevision: { [fixture.occurrenceId]: 1, [secondId]: 1 },
+    availabilityRevision: { [fixture.occurrenceId]: 1, [secondId]: 0 },
   });
-  assert.equal(response.statusCode, 200, JSON.stringify(response.payload));
+  assert.equal(response.statusCode, 400, JSON.stringify(response.payload));
   member = await getDoc(COLLECTIONS.teamRosterMembers, fixture.memberId);
-  assert.deepEqual(member.serviceAvailability, { outside: "available" });
-  assert.deepEqual(member.serviceAvailabilityRevisions, {
-    [fixture.occurrenceId]: 2, [secondId]: 2,
+  assert.deepEqual(member.serviceAvailability, {
+    [fixture.occurrenceId]: "available", [secondId]: "unavailable", outside: "available",
   });
+  assert.deepEqual(member.serviceAvailabilityRevisions, { [fixture.occurrenceId]: 1 });
 });

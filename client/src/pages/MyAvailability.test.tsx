@@ -242,6 +242,7 @@ it("loads and saves through the signed-in church-scoped availability operations"
     "recipient-1",
     { [ids[0]]: "unavailable", [ids[2]]: "unavailable" },
     { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 },
+    [],
   ));
   expect(mockGetMyVolunteerAvailability).toHaveBeenCalledTimes(2);
   expect(mockGetMyVolunteerAvailability).toHaveBeenNthCalledWith(1, "human-church", { summary: true });
@@ -627,6 +628,7 @@ it("uses positive checkboxes for an initial response and confirms the complete s
     recipientId: "recipient-1",
     availability: { [ids[0]]: "available", [ids[1]]: "available", [ids[2]]: "unavailable" },
     availabilityRevision: { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 },
+    clearOccurrenceIds: [],
   }));
   const submittedGroup = await screen.findByRole("region", { name: "Availability requests" });
   expect(within(submittedGroup).getByRole("group", { name: "November availability" }))
@@ -698,6 +700,7 @@ it("writes one projected grouped answer through to every issued occurrence ID", 
     recipientId: "recipient-1",
     availability: { [groupId]: "unavailable", [standaloneId]: "unavailable" },
     availabilityRevision: { [groupId]: 4, [standaloneId]: 7 },
+    clearOccurrenceIds: [],
   }));
 });
 
@@ -736,6 +739,7 @@ it("requires an explicit three-state choice to reconcile conflicting grouped ans
     recipientId: "recipient-1",
     availability: {},
     availabilityRevision: { [groupId]: 4, [standaloneId]: 7 },
+    clearOccurrenceIds: [groupId, standaloneId],
   }));
 });
 
@@ -789,6 +793,7 @@ it("preserves historical grouped and individual occurrences with conflicting ans
     recipientId: "recipient-1",
     availability: { [groupedId]: "available", [individualId]: "unavailable", [unrelatedId]: "available" },
     availabilityRevision: { [groupedId]: 4, [individualId]: 2, [unrelatedId]: 7 },
+    clearOccurrenceIds: [],
   }));
 });
 
@@ -1181,6 +1186,7 @@ it("lets a legacy saved answer be cleared back to unanswered and finalized", asy
     recipientId: "recipient-1",
     availability: {},
     availabilityRevision: { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 },
+    clearOccurrenceIds: [ids[0]],
   }));
   expect(await screen.findByRole("region", { name: "Availability requests" }))
     .toHaveTextContent("Response submitted");
@@ -1259,6 +1265,7 @@ it("reopens saved answers and lets the volunteer clear one back to unanswered", 
     recipientId: "recipient-1",
     availability: { [ids[1]]: "unavailable", [ids[2]]: "available" },
     availabilityRevision: { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 },
+    clearOccurrenceIds: [ids[0]],
   }));
 });
 
@@ -1365,6 +1372,7 @@ it("shows submitted requests and saves the complete scoped map with its revision
     recipientId: "recipient-1",
     availability: { [ids[1]]: "available", [ids[2]]: "unavailable" },
     availabilityRevision: { [ids[0]]: 0, [ids[1]]: 0, [ids[2]]: 0 },
+    clearOccurrenceIds: [ids[0]],
   });
   expect(await screen.findByRole("group", { name: "November availability" }))
     .toHaveTextContent("Response submitted");
@@ -1573,6 +1581,7 @@ it("reloads a changed raw occurrence mapping before saving its new scope", async
     recipientId: "recipient-1",
     availability: { "raw-new-a": "available", "raw-new-b": "available", [ids[1]]: "unavailable" },
     availabilityRevision: { "raw-new-a": 3, "raw-new-b": 4, [ids[1]]: 1, [ids[2]]: 0 },
+    clearOccurrenceIds: [],
   });
 });
 

@@ -43,7 +43,7 @@ if (testFiles?.length) {
 
   const child = spawn(
     process.execPath,
-    ["--import", "tsx", "--test", "--test-concurrency=1", ...relativeTestFiles],
+    ["--import", "tsx", "--test", "--test-concurrency=1", "--test-timeout=60000", ...relativeTestFiles],
     { cwd: repositoryRoot, shell: false, stdio: "inherit" },
   );
 

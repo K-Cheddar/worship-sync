@@ -20,7 +20,7 @@ Old `providerAccountId` values remain readable for account-scoped webhook mappin
 
 ## Administration and tenant boundaries
 
-There is no platform-admin role or suitable platform-admin UI in this checkout. The selected restricted operator workflow is `scripts/church-messaging-config.mjs`, with Firestore access controlled by the operator environment's Firebase Admin credentials and Google Cloud IAM. `--show` is read-only; edits are previews unless `--apply` is present; writes and verification records require `--expected-revision`. Identity uniqueness is enforced transactionally across churches.
+There is no platform-admin role or suitable platform-admin UI in this checkout. The selected restricted operator workflow is `scripts/church-messaging-config.mjs`, with Firestore access controlled by the operator environment's Firebase Admin credentials and Google Cloud IAM. Every invocation requires an explicit `--project-id` that must exactly match `FIREBASE_PROJECT_ID`, plus exactly one `--church-id`. `--show` is a read-only Firestore preflight; edits are previews unless `--apply` is present; writes and verification records require `--expected-revision`. Identity uniqueness is enforced transactionally across churches.
 
 The CLI reads or writes only the selected church document. It returns safe configuration/audit fields and never writes a provider credential to Firestore. Limit its service account to designated platform operators and set `PLATFORM_OPERATOR_ID` to a non-secret operator identifier. The Google Cloud IAM policy was not independently exercised from this local checkout; confirm that policy during deployment readiness review. No unauthenticated platform configuration HTTP endpoint was added.
 

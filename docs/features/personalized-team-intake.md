@@ -126,11 +126,13 @@ availability reads do not return saved answers or an edit precondition.
   and return the current user's active and read-only availability requests,
   form/recipient identity, occurrence answers, unanswered occurrence IDs,
   response deadline, editability, response state and per-occurrence revision.
-- `POST` to either existing route accepts an explicit complete map for that
-  form's occurrence scope. `available` and `unavailable` are the only accepted
-  answers. A missing key clears that occurrence to unanswered; an omitted map
-  leaves availability unchanged. Answers outside the form scope and unrelated
-  roster fields are preserved.
+- `POST` to either existing route accepts form-scoped answers, explicit clear
+  IDs, and the relevant per-occurrence revision snapshot. `available` and
+  `unavailable` are the only accepted answers. Omitted occurrence IDs preserve
+  their saved answers; only an authenticated volunteer can explicitly clear a
+  saved answer. Public accountless intake links cannot clear saved answers, and
+  an empty `team_availability` map is not treated as an all-unavailable answer.
+  Answers outside the form scope and unrelated roster fields are preserved.
 - `teamRosterMembers.serviceAvailability` remains the canonical saved-answer
   map. `serviceAvailabilityRevisions` stores server-owned counters by occurrence
   on the same member document. Every write path that changes occurrence answers

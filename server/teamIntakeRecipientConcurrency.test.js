@@ -359,7 +359,7 @@ for (const purpose of ["general_intake", "team_availability"]) {
     const submissionId = `apply-race-${purpose}`;
     await db.collection(COLLECTIONS.teamIntakeSubmissions).doc(submissionId).set({
       submissionId, formId: fixture.formId, churchId: fixture.context.churchId,
-      occurrenceAvailability: { [occurrenceId]: "unavailable" }, email: "old@example.test",
+      status: "new", occurrenceAvailability: { [occurrenceId]: "unavailable" }, email: "old@example.test",
     });
     let interrupted = false;
     const editMember = async () => {

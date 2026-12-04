@@ -390,6 +390,7 @@ export const TeamsRolesPageSkeleton = () => (
 
 export const TeamsQualificationsPageSkeleton = () => (
   <SkeletonStatus label="Loading qualifications">
+    <h1 className="sr-only">Qualifications</h1>
     <SkeletonManagerPanel rowVariant="qualification" />
   </SkeletonStatus>
 );
@@ -613,6 +614,7 @@ export const TeamsMessagesPageSkeleton = () => {
   const { containerRef, compact } = useResponsiveTableLayout<HTMLDivElement>();
   return (
   <SkeletonStatus label="Loading messages">
+    <h1 className="sr-only">Messages</h1>
     <div ref={containerRef} className="mx-auto w-full max-w-5xl space-y-5 overflow-y-auto p-4 sm:p-6">
       <header className="flex items-start justify-between gap-3">
         <div className="space-y-2"><div className={cn(skeletonBar, "h-6 w-32")} /><div className={cn(skeletonBar, "h-4 w-64 max-w-full")} /></div>

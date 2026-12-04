@@ -1,5 +1,6 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { Check } from "lucide-react";
 import Icon from "../src/components/Icon/Icon";
 import MySchedule from "../src/pages/MySchedule";
@@ -128,8 +129,10 @@ const PlanCardPreview = () => (
 );
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
-  <>
-    <PlanCardPreview />
-    <MySchedule access={access} />
-  </>,
+  <MemoryRouter initialEntries={["/my-schedule"]}>
+    <>
+      <PlanCardPreview />
+      <MySchedule access={access} />
+    </>
+  </MemoryRouter>,
 );

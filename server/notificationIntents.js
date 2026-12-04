@@ -2926,6 +2926,13 @@ export const createNotificationIntentHandlers = ({
       }
       return res.json({ success: true, intent: safeIntentProjection(reconciled.intent || { ...intent, status: "sent", attemptId, providerMessageId, sentAt: updatedAt }), attempt: responseAttempt });
     } catch (error) {
+      console.error("notification_intent.send_failed", {
+        intentId: intent?.intentId || normalize(requestedIntentId),
+        errorName: error?.name || "Error",
+        errorCode: String(error?.code || "").slice(0, 80),
+        statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : 500,
+        providerCallStarted,
+      });
       let failureReconciliation = null;
       let retryableFailure = false;
       let reviewRequired = false;

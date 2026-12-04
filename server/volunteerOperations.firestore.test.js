@@ -166,7 +166,7 @@ test("Firestore human availability operation shares the recipient transaction an
     assert.equal(detail.payload.requests[0].recipientId, recipientId);
     const saved = response();
     await authHandlers.submitMyVolunteerAvailability(request(headers, {
-      recipientId, occurrenceAvailability: { own: "unavailable", outside: "available" },
+      recipientId, occurrenceAvailability: { own: "unavailable" },
       availabilityRevision: { own: 0 },
     }), saved);
     assert.equal(saved.statusCode, 200, JSON.stringify(saved.payload));
@@ -177,7 +177,7 @@ test("Firestore human availability operation shares the recipient transaction an
     assert.equal(saved.payload.requestSummary.respondedAt, saved.payload.submittedAt);
     assert.equal(saved.payload.requestSummary.editable, true);
     assert.equal(Object.hasOwn(saved.payload.requestSummary, "occurrences"), false);
-    const member = (await refs[1].get()).data();
+    let member = (await refs[1].get()).data();
     assert.deepEqual(member.serviceAvailability, { elsewhere: "unavailable", own: "unavailable" });
     assert.deepEqual(member.positionIds, ["position"]);
     assert.equal(member.notes, "private");
@@ -188,6 +188,37 @@ test("Firestore human availability operation shares the recipient transaction an
     }), stale);
     assert.equal(stale.statusCode, 409, JSON.stringify(stale.payload));
     assert.equal((await refs[1].get()).data().serviceAvailability.own, "unavailable");
+    const cleared = response();
+    await authHandlers.submitMyVolunteerAvailability(request(headers, {
+      recipientId, occurrenceAvailability: {}, clearOccurrenceIds: ["own"],
+      availabilityRevision: { own: 1 },
+    }), cleared);
+    assert.equal(cleared.statusCode, 200, JSON.stringify(cleared.payload));
+    member = (await refs[1].get()).data();
+    assert.deepEqual(member.serviceAvailability, { elsewhere: "unavailable" });
+    assert.equal(member.serviceAvailabilityRevisions.own, 2);
+    const repeatedClear = response();
+    await authHandlers.submitMyVolunteerAvailability(request(headers, {
+      recipientId, occurrenceAvailability: {}, clearOccurrenceIds: ["own"],
+      availabilityRevision: { own: 1 },
+    }), repeatedClear);
+    assert.equal(repeatedClear.statusCode, 200, JSON.stringify(repeatedClear.payload));
+    assert.equal(repeatedClear.payload.submittedAt, cleared.payload.submittedAt);
+    const reanswered = response();
+    await authHandlers.submitMyVolunteerAvailability(request(headers, {
+      recipientId, occurrenceAvailability: { own: "available" },
+      availabilityRevision: { own: 2 },
+    }), reanswered);
+    assert.equal(reanswered.statusCode, 200, JSON.stringify(reanswered.payload));
+    const staleClear = response();
+    await authHandlers.submitMyVolunteerAvailability(request(headers, {
+      recipientId, occurrenceAvailability: {}, clearOccurrenceIds: ["own"],
+      availabilityRevision: { own: 1 },
+    }), staleClear);
+    assert.equal(staleClear.statusCode, 409, JSON.stringify(staleClear.payload));
+    member = (await refs[1].get()).data();
+    assert.equal(member.serviceAvailability.own, "available");
+    assert.equal(member.serviceAvailabilityRevisions.own, 3);
     const duplicateRef = db.collection(COLLECTIONS.teamRosterMembers).doc(`${memberId}_duplicate`);
     refs.push(duplicateRef);
     await duplicateRef.set({ ...member, memberId: duplicateRef.id });
@@ -206,7 +237,7 @@ test("Firestore human availability operation shares the recipient transaction an
       availabilityRevision: { own: 0 },
     }), revoked);
     assert.equal(revoked.statusCode, 404);
-    assert.equal((await refs[1].get()).data().serviceAvailability.own, "unavailable");
+    assert.equal((await refs[1].get()).data().serviceAvailability.own, "available");
     await refs[4].update({ revokedAt: null });
     await refs[3].update({ active: false });
     const pastSummary = response();

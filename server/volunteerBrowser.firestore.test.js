@@ -423,7 +423,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     });
     assert.deepEqual(humanAvailabilityAfterPortalSave.requests[0].availabilityRevision, {
       [occurrenceId]: 1,
-      "service@2099-12-01": 1,
+      "service@2099-12-01": 0,
     });
     const signedInPage = await adminContext.newPage();
     await signedInPage.goto(`${base}/#/my-schedule`);
