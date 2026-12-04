@@ -1056,7 +1056,7 @@ const LyricsEditorPanel = ({
           <p className="mx-auto font-semibold text-lg">{item.name}</p>
           <Button variant="tertiary" svg={X} onClick={() => onClose()} />
         </div>
-        <div className="lg:hidden my-2 mx-4">
+        <div className={cn("my-2 mx-4", !isMobile && "hidden")}>
           <Tabs
             value={mobilePanelTab}
             onValueChange={(next) =>

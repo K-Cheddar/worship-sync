@@ -30,7 +30,6 @@ import { useMediaQuery } from "../hooks/useMediaQuery";
 import type { RootState } from "../store/store";
 import { useStickToBottomScroll } from "../hooks/useStickToBottomScroll";
 import BoardSyncProvider, { useBoardSync } from "../boards/BoardSyncContext";
-import { ControllerInfoContext } from "../context/controllerInfo";
 import { BoardRenameModal } from "../boards/BoardRenameModal";
 import { PAGE_APPEARANCES } from "./pageAppearances";
 import { BoardPostMessage } from "../boards/BoardPostMessage";
@@ -337,13 +336,6 @@ export const BoardControllerContent = () => {
 
   const isXlUp = useMediaQuery("(min-width: 1280px)");
   const isMobileStack = !isXlUp;
-  const isLgUp = useMediaQuery("(min-width: 1024px)");
-  const { setIsMobile } = useContext(ControllerInfoContext) || {};
-  useEffect(() => {
-    setIsMobile?.(!isLgUp);
-    return () => setIsMobile?.(false);
-  }, [isLgUp, setIsMobile]);
-
   const [controllerViewportHeight, setControllerViewportHeight] = useState<number>();
   useEffect(() => {
     const viewport = window.visualViewport;

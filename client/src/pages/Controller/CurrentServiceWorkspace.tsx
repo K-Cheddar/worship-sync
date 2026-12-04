@@ -29,7 +29,6 @@ import { ChurchServiceTimeZoneNotice } from "../Teams/components/ChurchServiceTi
 import CreditsPreview from "../../containers/Credits/Credits";
 import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
 import { useDispatch, useSelector, useSyncMonitorSettings } from "../../hooks";
-import { useMediaQuery } from "../../hooks/useMediaQuery";
 import type { CreditsInfo, ServiceTime } from "../../types";
 import {
   getServicePlanMicrophones,
@@ -612,7 +611,7 @@ const CurrentServiceWorkspace = () => {
     userId,
     sharedDataReady,
   } = useContext(GlobalInfoContext) || {};
-  const { setIsMobile } = useContext(ControllerInfoContext) || {};
+  const { isMobile = false } = useContext(ControllerInfoContext) || {};
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const { showToast } = useToast();
@@ -627,7 +626,7 @@ const CurrentServiceWorkspace = () => {
   const [selectedControllerId, setSelectedControllerId] = useState(
     PRESENTATION_CONTROLLER_ID,
   );
-  const isDesktop = useMediaQuery("(min-width: 1024px)");
+  const isDesktop = !isMobile;
   const [tab, setTab] = useState<WorkspaceTab>("plan");
   const [isPreviewPanelOpen, setIsPreviewPanelOpen] = useState(true);
   const [chatUnreadCount, setChatUnreadCount] = useState(0);
@@ -807,11 +806,6 @@ const CurrentServiceWorkspace = () => {
     !!sharedDataReady,
     displaysAvailable,
   );
-
-  useEffect(() => {
-    setIsMobile?.(!isDesktop);
-    return () => setIsMobile?.(false);
-  }, [isDesktop, setIsMobile]);
 
   useEffect(() => {
     setChatUnreadCount(0);

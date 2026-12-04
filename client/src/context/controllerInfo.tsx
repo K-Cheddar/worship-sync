@@ -40,6 +40,7 @@ import { subscribeToActiveControllerPresence } from "../utils/activeControllerPr
 import { useLocation } from "react-router-dom";
 import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
+import { useMediaQuery } from "../hooks/useMediaQuery";
 import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
 import { isCapacitorNative } from "../utils/environment";
@@ -184,6 +185,7 @@ type ControllerInfoContextType = {
   updater: EventTarget;
   /** True while `loginState === "guest"` (local demo DB; no remote sync). */
   isGuestSession: boolean;
+  /** True below the shared `lg` (1024px) viewport breakpoint. */
   isMobile: boolean;
   isPhone: boolean;
   dbProgress: number | null;
@@ -192,7 +194,6 @@ type ControllerInfoContextType = {
   startupInfo: ControllerStartupInfo;
   bibleStartupFailure: StartupFailure | null;
   subscribeToStartupActivity: StartupActivitySubscription;
-  setIsMobile: (val: boolean) => void;
   setIsPhone: (val: boolean) => void;
   logout: () => Promise<void>;
   login: ({
@@ -486,7 +487,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   );
   const [dbProgress, setDbProgress] = useState<number | null>(null);
   const [bibleDbProgress, setBibleDbProgress] = useState<number | null>(null);
-  const [isMobile, setIsMobile] = useState(false);
+  const isMobile = !useMediaQuery("(min-width: 1024px)");
   const [isPhone, setIsPhone] = useState(false);
   const [isDbSetup, setIsDbSetup] = useState(false);
   const [isBibleDbSetup, setIsBibleDbSetup] = useState(false);
@@ -3362,7 +3363,6 @@ const cancelInitialContentReplication = useCallback(async () => {
       bibleStartupFailure: activeBibleStartupFailure,
       logout: _logout,
       isMobile,
-      setIsMobile,
       isPhone,
       setIsPhone,
       dbProgress: currentDbProgress,
