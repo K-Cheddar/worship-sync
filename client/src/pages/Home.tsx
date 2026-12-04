@@ -412,16 +412,20 @@ const Welcome = () => {
   );
   const cachedNavigation = useMemo(
     () =>
-      capabilities.presentationController || capabilities.displayOutputs
+      capabilities.presentationController || capabilities.displayOutputMetadata
         ? readHomeNavigationMetadata(churchId)
         : null,
-    [capabilities.displayOutputs, capabilities.presentationController, churchId],
+    [
+      capabilities.displayOutputMetadata,
+      capabilities.presentationController,
+      churchId,
+    ],
   );
 
   useEffect(() => {
     const profilesAreCurrent = capabilities.presentationController &&
       controllerProfilesLoaded && controllerRegistryMatchesChurch;
-    const displaysAreCurrent = capabilities.displayOutputs &&
+    const displaysAreCurrent = capabilities.displayOutputMetadata &&
       displayOutputsLoaded && displayRegistryMatchesChurch;
     if (!churchId || isGuest || (!profilesAreCurrent && !displaysAreCurrent))
       return;
@@ -468,7 +472,7 @@ const Welcome = () => {
     displayOutputsLoaded,
     displayRegistryMatchesChurch,
     isGuest,
-    capabilities.displayOutputs,
+    capabilities.displayOutputMetadata,
     capabilities.presentationController,
   ]);
 

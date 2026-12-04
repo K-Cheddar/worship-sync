@@ -5,6 +5,7 @@ import {
   getRequiredCapabilityForPath,
   isPlatformPathAvailable,
   resolvePlatformCapabilities,
+  shouldInitializePresentationRuntime,
 } from "./platformCapabilities";
 import * as environment from "./environment";
 
@@ -13,7 +14,7 @@ describe("platform capabilities", () => {
     jest.restoreAllMocks();
   });
 
-  it("keeps browser, PWA, and Electron capabilities enabled and restricts native presentation individually", () => {
+  it("keeps browser and Electron capabilities enabled and supports native remote controllers", () => {
     const webCapabilities = resolvePlatformCapabilities("desktop-browser");
     const mobileWebCapabilities = resolvePlatformCapabilities("mobile-browser");
     const pwaCapabilities = resolvePlatformCapabilities("pwa");
@@ -25,6 +26,7 @@ describe("platform capabilities", () => {
         presentationController: true,
         overlayController: true,
         auxiliaryControllers: true,
+        displayOutputMetadata: true,
         displayOutputs: true,
         livePresentation: true,
         outputControl: true,
@@ -36,12 +38,13 @@ describe("platform capabilities", () => {
     );
     expect(nativeCapabilities).toEqual(
       expect.objectContaining({
-        presentationController: false,
-        overlayController: false,
-        auxiliaryControllers: false,
+        presentationController: true,
+        overlayController: true,
+        auxiliaryControllers: true,
+        displayOutputMetadata: true,
         displayOutputs: false,
-        livePresentation: false,
-        outputControl: false,
+        livePresentation: true,
+        outputControl: true,
         songLibrary: true,
         servicePlans: true,
         currentServiceWorkspace: true,
@@ -79,13 +82,21 @@ describe("platform capabilities", () => {
       nativeAppInfo: true,
       externalProviderAuthentication: false,
     }));
-    expect(canInitializePresentationRuntime(nativeCapabilities)).toBe(false);
+    expect(canInitializePresentationRuntime(nativeCapabilities)).toBe(true);
     expect(canInitializePresentationRuntime(webCapabilities)).toBe(true);
+    expect(shouldInitializePresentationRuntime("/home", nativeCapabilities)).toBe(false);
+    expect(shouldInitializePresentationRuntime("/controller", nativeCapabilities)).toBe(true);
+    expect(shouldInitializePresentationRuntime("/aux-controller/overlays", nativeCapabilities)).toBe(true);
+    expect(shouldInitializePresentationRuntime("/current-service", nativeCapabilities)).toBe(true);
+    expect(shouldInitializePresentationRuntime("/teams-and-services/plans", nativeCapabilities)).toBe(true);
+    expect(shouldInitializePresentationRuntime("/projector", nativeCapabilities)).toBe(false);
+    expect(shouldInitializePresentationRuntime("/home", webCapabilities)).toBe(true);
   });
 
   it("resolves from Capacitor native state rather than browser dimensions", () => {
     jest.spyOn(environment, "isCapacitorNative").mockReturnValue(true);
     expect(getPlatformCapabilities().displayOutputs).toBe(false);
+    expect(getPlatformCapabilities().displayOutputMetadata).toBe(true);
     expect(getPlatformCapabilities().webUpdates).toBe(false);
 
     jest.spyOn(environment, "isCapacitorNative").mockReturnValue(false);
@@ -124,7 +135,11 @@ describe("platform capabilities", () => {
     );
     expect(
       isPlatformPathAvailable("/controller/outline", nativeCapabilities),
-    ).toBe(false);
+    ).toBe(true);
+    expect(isPlatformPathAvailable("/overlay-controller", nativeCapabilities)).toBe(true);
+    expect(isPlatformPathAvailable("/aux-controller/lobby", nativeCapabilities)).toBe(true);
+    expect(isPlatformPathAvailable("/projector", nativeCapabilities)).toBe(false);
+    expect(isPlatformPathAvailable("/display/pair", nativeCapabilities)).toBe(false);
     expect(getPlatformRouteFallback("/controller/songs")).toBe("/song-library");
     expect(getPlatformRouteFallback("/monitor")).toBe("/home");
   });

@@ -173,7 +173,7 @@ import {
   setFirebaseDiagnosticContext,
   subscribeWithPermissionRetry,
 } from "../utils/firebaseListeners";
-import { canInitializePresentationRuntime } from "../utils/platformCapabilities";
+import { shouldInitializePresentationRuntime } from "../utils/platformCapabilities";
 import { notifyFirebaseWriteSessionChanged } from "../utils/firebaseWriteSession";
 import { getAuthErrorDetails, logAuthDiagnostic } from "../utils/authDiagnostics";
 // import { useRealtimeDatabaseHealthCheck } from "@/hooks/useRealtimeDatabaseHealthCheck";
@@ -617,7 +617,6 @@ const getStableHostId = () => {
 export const globalHostId = getStableHostId();
 
 const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
-  const startsPresentationRuntime = canInitializePresentationRuntime();
   const [firebaseDb, setFirebaseDb] = useState<Database | undefined>();
   const [isSharedDataReady, setIsSharedDataReady] = useState(false);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
@@ -764,6 +763,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const churchIntegrationsSlowRecoveryAttemptRef = useRef(0);
   const wasRealtimeConnectedRef = useRef(false);
   const location = useLocation();
+  const startsPresentationRuntime = shouldInitializePresentationRuntime(
+    location.pathname,
+  );
   const presenceSurface = useMemo(
     () => getPresenceSurface(location.pathname),
     [location.pathname]
@@ -2394,12 +2396,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     }
 
     if (onValueRef.current) {
-      const keys = Object.keys(onValueRef.current).filter(
-        (key) => key === "serviceTimes" || startsPresentationRuntime,
-      );
+      const keys = Object.keys(onValueRef.current);
       for (const key of keys) {
         const _key = key as keyof typeof onValueRef.current; // Define type
-        // unsubscribe from any previous listeners
+        const shouldListen = key === "serviceTimes" || startsPresentationRuntime;
+        if (!shouldListen) {
+          onValueRef.current[_key]?.();
+          onValueRef.current[_key] = undefined;
+          continue;
+        }
+        // Replace any previous subscription for the active runtime scope.
         onValueRef.current[_key]?.();
 
         const updatePath =

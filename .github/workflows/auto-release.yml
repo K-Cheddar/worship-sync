@@ -5,7 +5,8 @@ permissions:
   id-token: write
 
 env:
-  VITE_COUCHDB_AUTH_MODE: legacy
+  VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+  VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
 
 on:
   push:
@@ -215,6 +216,19 @@ jobs:
           name: android-release
           path: android-release
 
+      - name: Recheck Android APK checksum before publication
+        if: needs.build-android-release.result == 'success'
+        working-directory: android-release
+        run: |
+          shopt -s nullglob
+          apks=(WorshipSync-Android-*.apk)
+          checksums=(WorshipSync-Android-*.apk.sha256)
+          metadata=(WorshipSync-Android-*.json)
+          test "${#apks[@]}" -eq 1
+          test "${#checksums[@]}" -eq 1
+          test "${#metadata[@]}" -eq 1
+          sha256sum --check "${checksums[0]}"
+
       - name: Attach assets to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -283,7 +297,8 @@ jobs:
         env:
           VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
           VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
-          VITE_COUCHDB_AUTH_MODE: legacy
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
@@ -299,7 +314,8 @@ jobs:
         env:
           VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
           VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
-          VITE_COUCHDB_AUTH_MODE: legacy
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.VITE_COUCHDB_AUTH_MODE }}
+          VITE_ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
           VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
           VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
@@ -337,6 +353,7 @@ jobs:
         run: node scripts/build-android-release.mjs
         working-directory: client
         env:
+          ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
           WORSHIPSYNC_ANDROID_KEYSTORE: ${{ runner.temp }}/worshipsync-signing/release.jks
           WORSHIPSYNC_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
           WORSHIPSYNC_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}

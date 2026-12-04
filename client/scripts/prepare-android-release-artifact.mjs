@@ -39,6 +39,37 @@ export function verifyApkMetadata(actual, expectedVersion) {
   }
 }
 
+export const normalizeSha256Fingerprint = (value) => {
+  const fingerprint = String(value ?? "").trim();
+  if (!/^(?:[a-f\d]{64}|(?:[a-f\d]{2}:){31}[a-f\d]{2})$/i.test(fingerprint)) return null;
+  const normalized = fingerprint.replace(/:/g, "").toLowerCase();
+  return /^[a-f\d]{64}$/.test(normalized) ? normalized : null;
+};
+
+export function verifyApkSigningCertificate(output, expectedFingerprint, channel) {
+  const signers = [...output.matchAll(/Signer #\d+ certificate SHA-256 digest:\s*([^\r\n]+)/gi)];
+  if (signers.length !== 1) {
+    throw new Error("APK must have exactly one verifiable signing certificate.");
+  }
+  const actualFingerprint = normalizeSha256Fingerprint(signers[0][1]);
+  if (!actualFingerprint) {
+    throw new Error("APK signing certificate fingerprint is malformed.");
+  }
+
+  const expectedValue = String(expectedFingerprint ?? "").trim();
+  if (channel === "official" && !expectedValue) {
+    throw new Error("Set ANDROID_RELEASE_CERT_SHA256 to the established official signing certificate fingerprint.");
+  }
+  if (expectedValue) {
+    const expected = normalizeSha256Fingerprint(expectedValue);
+    if (!expected) throw new Error("Expected Android signing certificate fingerprint must be SHA-256.");
+    if (actualFingerprint !== expected) {
+      throw new Error(`APK signing certificate mismatch: ${channel} APK does not match its expected identity.`);
+    }
+  }
+  return actualFingerprint;
+}
+
 const run = (command, args, options = {}) => {
   const result = spawnSync(command, args, {
     encoding: "utf8",
@@ -73,20 +104,40 @@ const findAndroidBuildTools = () => {
   return { aapt, apksigner, apksignerPrefixArgs };
 };
 
-export function createAndroidReleaseMetadata({ apk, versionName, channel = "official", buildTools }) {
+export function createAndroidReleaseMetadata({
+  apk,
+  versionName,
+  channel = "official",
+  buildTools,
+  expectedSigningCertificateSha256,
+  couchDbAuthMode,
+}) {
   const normalizedVersion = parseReleaseVersion(versionName).versionName;
+  if (couchDbAuthMode !== "legacy" && couchDbAuthMode !== "scoped") {
+    throw new Error("Set VITE_COUCHDB_AUTH_MODE explicitly to the verified backend mode before packaging.");
+  }
   const names = androidReleaseAssetNames(normalizedVersion, channel);
   const badging = run(buildTools.aapt, ["dump", "badging", apk]);
   const actual = parseApkBadging(badging);
   verifyApkMetadata(actual, normalizedVersion);
-  run(buildTools.apksigner, [...(buildTools.apksignerPrefixArgs ?? []), "verify", "--verbose", apk]);
+  const signerOutput = run(buildTools.apksigner, [
+    ...(buildTools.apksignerPrefixArgs ?? []),
+    "verify",
+    "--print-certs",
+    apk,
+  ]);
+  const signingCertificateSha256 = verifyApkSigningCertificate(
+    signerOutput,
+    expectedSigningCertificateSha256,
+    channel,
+  );
 
   const sha256 = createHash("sha256").update(readFileSync(apk)).digest("hex");
   return {
     actual,
     sha256,
     metadata: {
-      schemaVersion: 1,
+      schemaVersion: 2,
       channel,
       applicationId: ANDROID_APPLICATION_ID,
       versionName: normalizedVersion,
@@ -95,6 +146,9 @@ export function createAndroidReleaseMetadata({ apk, versionName, channel = "offi
       abis: actual.abis,
       apk: names.apk,
       sha256,
+      signingCertificateSha256,
+      couchDbAuthMode,
+      downloadOrigin: "https://github.com",
     },
     names,
   };
@@ -116,11 +170,16 @@ function main(args) {
   if (options.channel !== "official" && options.channel !== "test") throw new Error("Android artifact channel must be official or test.");
   const outputDirectory = path.resolve(options.outputDirectory ?? "dist-android");
   const { aapt, apksigner, apksignerPrefixArgs } = findAndroidBuildTools();
+  const expectedSigningCertificateSha256 = options.channel === "official"
+    ? process.env.ANDROID_RELEASE_CERT_SHA256
+    : process.env.ANDROID_TEST_CERT_SHA256;
   const { actual, sha256, metadata, names } = createAndroidReleaseMetadata({
     apk: path.resolve(options.apk),
     versionName: options.versionName,
     channel: options.channel,
     buildTools: { aapt, apksigner, apksignerPrefixArgs },
+    expectedSigningCertificateSha256,
+    couchDbAuthMode: process.env.VITE_COUCHDB_AUTH_MODE,
   });
 
   mkdirSync(outputDirectory, { recursive: true });

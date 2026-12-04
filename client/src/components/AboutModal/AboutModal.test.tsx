@@ -75,6 +75,8 @@ describe("AboutModal on native", () => {
         versionName: "2.55.0",
         versionCode: 2_055_000,
         apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
+        sha256: "b2".repeat(32),
+        signingCertificateSha256: "a1".repeat(32),
       },
     });
     const openDownload = jest.spyOn(androidExternalBrowser, "openAndroidReleaseDownload").mockResolvedValue();
@@ -103,7 +105,13 @@ describe("AboutModal on native", () => {
     jest.spyOn(versionUtils, "getServerVersion").mockResolvedValue(null);
     jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({
       status: "available",
-      release: { versionName: "2.53.0", versionCode: 2_053_000, apkUrl: "https://example.test/old.apk" },
+      release: {
+        versionName: "2.53.0",
+        versionCode: 2_053_000,
+        apkUrl: "https://example.test/old.apk",
+        sha256: "b2".repeat(32),
+        signingCertificateSha256: "a1".repeat(32),
+      },
     });
     const { rerender } = render(<AboutModal isOpen onClose={jest.fn()} />);
     expect(await screen.findByText(/No newer APK is available for this installation/)).toBeInTheDocument();

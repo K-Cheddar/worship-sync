@@ -42,10 +42,8 @@ import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
 import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
-import {
-  isCapacitorNative,
-  getApiBasePath,
-} from "../utils/environment";
+import { isCapacitorNative } from "../utils/environment";
+import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
@@ -1161,8 +1159,7 @@ const cancelInitialContentReplication = useCallback(async () => {
       const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
       try {
-        const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
-          credentials: "include",
+        const response = await authenticatedApiFetchWithRecovery("api/getDbSession", {
           signal: controller.signal,
         });
 
@@ -1797,7 +1794,6 @@ const cancelInitialContentReplication = useCallback(async () => {
       }
     };
   }, [
-    connectionStatus.status,
     getCouchSession,
     scopedCouchDbAuthEnabled,
     hasCheckedSession,

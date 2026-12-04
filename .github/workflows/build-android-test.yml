@@ -51,33 +51,33 @@ jobs:
         run: node scripts/verify-android-build-config.mjs
         working-directory: client
         env:
-          VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
-          VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
-          VITE_COUCHDB_AUTH_MODE: legacy
-          VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
-          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_DATABASE_URL: ${{ vars.VITE_FIREBASE_DATABASE_URL }}
-          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+          VITE_CAPACITOR_API_URL: ${{ vars.ANDROID_TEST_API_URL }}
+          VITE_CAPACITOR_WEB_URL: ${{ vars.ANDROID_TEST_WEB_URL }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
+          VITE_COUCHDB_HOST: ${{ vars.ANDROID_TEST_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.ANDROID_TEST_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.ANDROID_TEST_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.ANDROID_TEST_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.ANDROID_TEST_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.ANDROID_TEST_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.ANDROID_TEST_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.ANDROID_TEST_FIREBASE_APP_ID }}
 
       - name: Build production Capacitor assets
         run: npm run build:capacitor
         working-directory: client
         env:
-          VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
-          VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
-          VITE_COUCHDB_AUTH_MODE: legacy
-          VITE_COUCHDB_HOST: ${{ vars.VITE_COUCHDB_HOST }}
-          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_DATABASE_URL: ${{ vars.VITE_FIREBASE_DATABASE_URL }}
-          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID }}
+          VITE_CAPACITOR_API_URL: ${{ vars.ANDROID_TEST_API_URL }}
+          VITE_CAPACITOR_WEB_URL: ${{ vars.ANDROID_TEST_WEB_URL }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
+          VITE_COUCHDB_HOST: ${{ vars.ANDROID_TEST_COUCHDB_HOST }}
+          VITE_FIREBASE_API_KEY: ${{ vars.ANDROID_TEST_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ vars.ANDROID_TEST_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_DATABASE_URL: ${{ vars.ANDROID_TEST_FIREBASE_DATABASE_URL }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.ANDROID_TEST_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ vars.ANDROID_TEST_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ vars.ANDROID_TEST_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ vars.ANDROID_TEST_FIREBASE_APP_ID }}
           NODE_OPTIONS: --max-old-space-size=4096
 
       - name: Audit production web assets
@@ -115,6 +115,7 @@ jobs:
           WORSHIPSYNC_ANDROID_STORE_PASSWORD: ${{ env.ANDROID_TEST_STORE_PASSWORD }}
           WORSHIPSYNC_ANDROID_KEY_ALIAS: worshipsync-test
           WORSHIPSYNC_ANDROID_KEY_PASSWORD: ${{ env.ANDROID_TEST_KEY_PASSWORD }}
+          VITE_COUCHDB_AUTH_MODE: ${{ vars.ANDROID_TEST_COUCHDB_AUTH_MODE }}
 
       - name: Upload internal test artifact
         uses: actions/upload-artifact@v4

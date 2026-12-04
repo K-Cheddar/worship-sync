@@ -88,6 +88,8 @@ describe("useAppInstallChrome", () => {
         versionName: "2.55.0",
         versionCode: 2_055_000,
         apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
+        sha256: "b2".repeat(32),
+        signingCertificateSha256: "a1".repeat(32),
       },
     });
     const openSpy = jest.spyOn(window, "open").mockImplementation(() => null);

@@ -54,8 +54,8 @@ import {
 } from "./utils/startupDiagnostics";
 import RehearsalPlayerHost from "./components/RehearsalPlayer/RehearsalPlayerHost";
 import {
-  canInitializePresentationRuntime,
   getPlatformCapabilities,
+  shouldInitializePresentationRuntime,
 } from "./utils/platformCapabilities";
 
 /**
@@ -697,6 +697,50 @@ export const AppRoutes = () => {
   );
 };
 
+const AppGlobalManagers: React.FC<{
+  capabilities: ReturnType<typeof getPlatformCapabilities>;
+}> = ({ capabilities }) => {
+  const location = useLocation();
+  const startsPresentationRuntime = shouldInitializePresentationRuntime(
+    location.pathname,
+    capabilities,
+  );
+  const syncControllerProfiles =
+    capabilities.presentationController ||
+    capabilities.overlayController ||
+    capabilities.auxiliaryControllers;
+  const syncDisplayOutputMetadata = capabilities.displayOutputMetadata;
+
+  useEffect(() => {
+    recordStartupDiagnostic("manager", "app-global-managers.mounted", {
+      chat: true,
+      chatWindowHost: true,
+      routePersistence: true,
+      displayOutputsSync: syncDisplayOutputMetadata,
+      controllerProfilesSync: syncControllerProfiles,
+      timerManager: startsPresentationRuntime,
+      rehearsalPlaybackProvider: true,
+      rehearsalPlayerHost: capabilities.surface !== "capacitor",
+    });
+  }, [
+    capabilities.surface,
+    startsPresentationRuntime,
+    syncControllerProfiles,
+    syncDisplayOutputMetadata,
+  ]);
+
+  return (
+    <>
+      <RoutePersistence />
+      {syncDisplayOutputMetadata ? <DisplayOutputsSync /> : null}
+      {syncControllerProfiles ? <ControllerProfilesSync /> : null}
+      {startsPresentationRuntime ? <TimerManager /> : null}
+      <AppRoutes />
+      <ChatWindowHost />
+    </>
+  );
+};
+
 const App: React.FC = () => {
   const isReplicationOnlyDiagnosticMode =
     getStartupDiagnosticMode() === "replication-only";
@@ -706,26 +750,24 @@ const App: React.FC = () => {
   const skipGlobalManagers =
     isReplicationOnlyDiagnosticMode && !isElectronCaptureHost;
   const capabilities = getPlatformCapabilities();
-  const startsPresentationRuntime = canInitializePresentationRuntime(capabilities);
 
   useEffect(() => {
+    if (!skipGlobalManagers) return;
     recordStartupDiagnostic(
       "manager",
-      skipGlobalManagers
-        ? "app-global-managers.skipped"
-        : "app-global-managers.mounted",
+      "app-global-managers.skipped",
       {
         chat: !skipGlobalManagers,
         chatWindowHost: !skipGlobalManagers,
         routePersistence: !skipGlobalManagers,
-        displayOutputsSync: !skipGlobalManagers && startsPresentationRuntime,
-        controllerProfilesSync: !skipGlobalManagers && startsPresentationRuntime,
-        timerManager: !skipGlobalManagers && startsPresentationRuntime,
+        displayOutputsSync: false,
+        controllerProfilesSync: false,
+        timerManager: false,
         rehearsalPlaybackProvider: !skipGlobalManagers,
         rehearsalPlayerHost: !skipGlobalManagers,
       },
     );
-  }, [skipGlobalManagers, startsPresentationRuntime]);
+  }, [skipGlobalManagers]);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -770,16 +812,7 @@ const App: React.FC = () => {
                 <RehearsalPlaybackProvider>
                   <ToastProvider>
                     <ChatProvider>
-                      <RoutePersistence />
-                      {startsPresentationRuntime ? (
-                        <>
-                          <DisplayOutputsSync />
-                          <ControllerProfilesSync />
-                          <TimerManager />
-                        </>
-                      ) : null}
-                      <AppRoutes />
-                      <ChatWindowHost />
+                      <AppGlobalManagers capabilities={capabilities} />
                       {!isNativeMobile ? <RehearsalPlayerHost /> : null}
                     </ChatProvider>
                   </ToastProvider>

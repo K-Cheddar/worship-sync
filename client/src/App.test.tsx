@@ -326,7 +326,7 @@ jest.mock("./ControllerContextWrapper", () => {
 });
 
 describe("App Component", () => {
-  it("recovers native presentation deep links to Home with an explanation", async () => {
+  it("opens native presentation controller deep links", async () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
@@ -339,11 +339,7 @@ describe("App Component", () => {
       </GlobalInfoContext.Provider>,
     );
 
-    expect(await screen.findByTestId("home-page")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "That feature isn't available in the mobile app.",
-    );
-    expect(screen.queryByTestId("controller-page")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("controller-page")).toBeInTheDocument();
   });
 
   it("keeps the shared Song Library route available on native", async () => {
@@ -627,22 +623,20 @@ describe("App Component", () => {
     expect(screen.getByTestId("app-entry-page")).toBeInTheDocument();
   });
 
-  test("skips native presentation managers while retaining shared service playback context", () => {
+  test("keeps native navigation registries ready and defers live presentation managers", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
     renderApp();
 
-    [
-      "mock-display-outputs-sync",
-      "mock-controller-profiles-sync",
-      "mock-timer-manager",
-      "mock-rehearsal-player-host",
-    ].forEach((marker) => expect(screen.queryByTestId(marker)).not.toBeInTheDocument());
+    expect(screen.getByTestId("mock-display-outputs-sync")).toBeInTheDocument();
+    expect(screen.getByTestId("mock-controller-profiles-sync")).toBeInTheDocument();
+    expect(screen.queryByTestId("mock-timer-manager")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mock-rehearsal-player-host")).not.toBeInTheDocument();
     expect(screen.getByTestId("mock-rehearsal-playback-provider")).toBeInTheDocument();
-    expect(mockGlobalManagerMounts.displayOutputsSync).not.toHaveBeenCalled();
-    expect(mockGlobalManagerMounts.controllerProfilesSync).not.toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.displayOutputsSync).toHaveBeenCalled();
+    expect(mockGlobalManagerMounts.controllerProfilesSync).toHaveBeenCalled();
     expect(mockGlobalManagerMounts.timerManager).not.toHaveBeenCalled();
     expect(mockGlobalManagerMounts.rehearsalPlaybackProvider).toHaveBeenCalled();
   });

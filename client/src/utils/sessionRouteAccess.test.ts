@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe("sessionRouteAccess", () => {
-  it("recovers deferred native routes and still applies session permissions to supported paths", () => {
+  it("allows native controller routes while keeping local display routes restricted", () => {
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
@@ -28,10 +28,10 @@ describe("sessionRouteAccess", () => {
       permissions: { teams: "view" as const, services: "view" as const },
     };
 
-    expect(isRouteAllowedForSession("/controller/outline", human)).toBe(false);
+    expect(isRouteAllowedForSession("/controller/outline", human)).toBe(true);
     expect(isRouteAllowedForSession("/projector", human)).toBe(false);
     expect(getAllowedRouteOrDefault("/controller/songs/create", human)).toBe(
-      "/song-library/create",
+      "/controller/songs/create",
     );
     expect(isRouteAllowedForSession("/song-library", human)).toBe(true);
     expect(isRouteAllowedForSession("/teams-and-services/plans", human)).toBe(true);

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateAndroidBuildConfig } from "./verify-android-build-config.mjs";
+import {
+  validateAndroidBuildConfig,
+  verifyAndroidBackendAuthMode,
+} from "./verify-android-build-config.mjs";
 
 const validConfig = {
   VITE_FIREBASE_API_KEY: "public-firebase-api-key",
@@ -10,6 +13,7 @@ const validConfig = {
   VITE_FIREBASE_STORAGE_BUCKET: "worshipsync.appspot.com",
   VITE_FIREBASE_MESSAGING_SENDER_ID: "123456789",
   VITE_FIREBASE_APP_ID: "1:123456789:web:public-id",
+  VITE_CAPACITOR_WEB_URL: "https://www.worshipsync.net",
   VITE_COUCHDB_HOST: "https://db.example.com",
   VITE_COUCHDB_AUTH_MODE: "legacy",
 };
@@ -24,6 +28,10 @@ test("accepts public Firebase config, HTTPS CouchDB, and the production API defa
 
 test("rejects absent Firebase config and CouchDB endpoints with embedded credentials", () => {
   assert.throws(() => validateAndroidBuildConfig({}), /public Firebase configuration/);
+  assert.throws(
+    () => validateAndroidBuildConfig({ ...validConfig, VITE_CAPACITOR_WEB_URL: "" }),
+    /Set VITE_CAPACITOR_WEB_URL explicitly/,
+  );
   assert.throws(
     () => validateAndroidBuildConfig({ ...validConfig, VITE_COUCHDB_HOST: "https://user:password@db.example.com" }),
     /must use HTTPS and must not contain embedded credentials/,
@@ -42,5 +50,98 @@ test("rejects development APIs, local CouchDB hosts, and unspecified auth modes"
   assert.throws(
     () => validateAndroidBuildConfig({ ...validConfig, VITE_COUCHDB_AUTH_MODE: "" }),
     /Set VITE_COUCHDB_AUTH_MODE explicitly/,
+  );
+  assert.throws(
+    () => validateAndroidBuildConfig({ ...validConfig, VITE_CAPACITOR_API_URL: "https://api.example.com/v1/?tenant=test" }),
+    /must not contain credentials, a query, or a fragment/,
+  );
+  assert.throws(
+    () => validateAndroidBuildConfig({ ...validConfig, VITE_CAPACITOR_WEB_URL: "http://example.com" }),
+    /must use HTTPS without credentials/,
+  );
+});
+
+test("verifies the selected CouchDB mode against the intended API backend", async () => {
+  const fetchImpl = async (url, options) => {
+    assert.equal(String(url), "https://www.worshipsync.net/api/version");
+    assert.equal(options.cache, "no-store");
+    return { ok: true, json: async () => ({ couchDbAuthMode: "legacy" }) };
+  };
+  assert.deepEqual(await verifyAndroidBackendAuthMode(validConfig, fetchImpl), {
+    authMode: "legacy",
+    apiOrigin: "https://www.worshipsync.net",
+    couchDbOrigin: "https://db.example.com",
+    backendAuthMode: "legacy",
+  });
+
+  await verifyAndroidBackendAuthMode({
+    ...validConfig,
+    VITE_CAPACITOR_API_URL: "https://api.example.com/v1/",
+  }, async (url) => {
+    assert.equal(String(url), "https://api.example.com/v1/api/version");
+    return { ok: true, json: async () => ({ couchDbAuthMode: "legacy" }) };
+  });
+});
+
+test("keeps the backend verification timeout active until the response body is read", async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timerToken = { backendVerificationTimeout: true };
+  let timeoutCallback;
+  let timeoutCleared = false;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay === 10_000) {
+      timeoutCallback = callback;
+      return timerToken;
+    }
+    return originalSetTimeout(callback, delay, ...args);
+  };
+  globalThis.clearTimeout = (timer) => {
+    if (timer === timerToken) {
+      timeoutCleared = true;
+      return;
+    }
+    return originalClearTimeout(timer);
+  };
+
+  let finishVersionInfo;
+  let markJsonStarted;
+  const jsonStarted = new Promise((resolve) => { markJsonStarted = resolve; });
+  try {
+    const verification = verifyAndroidBackendAuthMode(validConfig, async () => ({
+      ok: true,
+      json: () => {
+        markJsonStarted();
+        return new Promise((resolve) => { finishVersionInfo = resolve; });
+      },
+    }));
+
+    await jsonStarted;
+    assert.equal(typeof timeoutCallback, "function");
+    assert.equal(timeoutCleared, false);
+    finishVersionInfo({ couchDbAuthMode: "legacy" });
+    await verification;
+    assert.equal(timeoutCleared, true);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+});
+
+test("fails closed when the backend mode differs, is missing, or cannot be reached", async () => {
+  await assert.rejects(
+    verifyAndroidBackendAuthMode(validConfig, async () => ({
+      ok: true,
+      json: async () => ({ couchDbAuthMode: "scoped" }),
+    })),
+    /client selects CouchDB legacy mode, but the backend advertises scoped/,
+  );
+  await assert.rejects(
+    verifyAndroidBackendAuthMode(validConfig, async () => ({ ok: true, json: async () => ({}) })),
+    /does not advertise a supported CouchDB authentication mode/,
+  );
+  await assert.rejects(
+    verifyAndroidBackendAuthMode(validConfig, async () => { throw new Error("network detail"); }),
+    /Could not verify CouchDB authentication mode at https:\/\/www\.worshipsync\.net\/api\/version/,
   );
 });

@@ -17,6 +17,7 @@ import {
   hasSuccessfulInitialContentReplication,
   hasSuccessfulLiveContentReplication,
 } from "../utils/contentReplicationActivity";
+import * as authStorage from "../utils/authStorage";
 import * as couchDbCredentials from "../utils/couchDbCredentials";
 import * as runtimeEnvironment from "../utils/environment";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
@@ -222,6 +223,7 @@ describe("ControllerInfoProvider", () => {
 
   beforeEach(() => {
     jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -725,6 +727,23 @@ describe("ControllerInfoProvider", () => {
     });
   });
 
+  it("uses the native human bearer when preparing a legacy database session", async () => {
+    enableNativeSqlite();
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(true);
+    jest.spyOn(authStorage, "getHumanApiToken").mockReturnValue("native-session-token");
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(replicationCalls.length).toBeGreaterThan(0));
+
+    const sessionRequest = (global.fetch as jest.Mock).mock.calls.find(([url]) =>
+      String(url).endsWith("api/getDbSession"),
+    );
+    expect(sessionRequest?.[1]?.headers).toEqual(
+      expect.objectContaining({ Authorization: "Bearer native-session-token" }),
+    );
+  });
+
   it("uses smaller native SQLite budgets for content, Bible, and live sync", async () => {
     enableNativeSqlite();
     resolveCouchSession();
@@ -834,6 +853,7 @@ describe("ControllerInfoProvider", () => {
 describe("controller replication 413 batch policy", () => {
   beforeEach(() => {
     jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -855,6 +875,10 @@ describe("controller replication 413 batch policy", () => {
         addEventListener: jest.fn(),
         removeEventListener: jest.fn(),
       })) as unknown as typeof BroadcastChannel;
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   it("reduces batch sizes down to one and stops restarting at one", () => {
@@ -1285,6 +1309,46 @@ describe("controller replication 413 batch policy", () => {
     expect(screen.getByTestId("message")).toHaveTextContent(
       "couldn't connect to the server after 5 retries",
     );
+  });
+
+  it("keeps the initial session backoff instead of restarting when status becomes retrying", async () => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("api/version")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        headers: { get: () => "application/json" },
+        json: async () => ({ success: false, failureKind: "authentication" }),
+      } as unknown as Response);
+    }) as jest.Mock;
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_999);
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1);
+    });
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
   });
 
   it("identifies exhausted session authentication failures separately from network failures", async () => {

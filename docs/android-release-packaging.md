@@ -11,7 +11,8 @@ This runbook covers reproducible APK packaging and future release attachment. It
 - `ANDROID_RELEASE_ENABLED` defaults to unset/false. Official APK builds and attachment remain off until you configure the key and explicitly set that repository variable to `true`.
 - The GitHub repository is public, so published GitHub Release assets are suitable for direct public downloads. As of December 3, 2026, the latest ten stable releases have no Android APK. The website therefore has no Android download action to show today. [WorshipSync releases](https://github.com/K-Cheddar/worship-sync/releases)
 - The Android GitHub Actions workflow has been added but has not run. Source review is not a workflow execution.
-- Local production Capacitor assets passed the Android asset audit, and a signed test-channel APK was assembled and verified with a disposable seven-day signing key. The temporary key was deleted. The test APK, metadata, and checksum are in `client/dist-android/`; this artifact is not an official release and is not eligible for website discovery.
+- Phase 5C produced a test-channel APK with a disposable signing key. That artifact predates native controller enablement and is not a Phase 5D test build. Do not use it for controller or upgrade verification.
+- Android packaging now verifies that the selected CouchDB auth mode matches the selected API's read-only `/api/version` response. This checkout has no explicit local mode, and this environment cannot reach the public API, so a current APK has not been produced here.
 
 ## One-time signing setup
 
@@ -67,6 +68,8 @@ Paste the clipboard value directly into the `ANDROID_RELEASE_KEYSTORE_BASE64` se
 
 The build also needs these **repository variables**. They are public client configuration and are compiled into the APK; they are not server passwords:
 
+- `VITE_CAPACITOR_API_URL` — the selected API base URL, including any path prefix.
+- `VITE_CAPACITOR_WEB_URL` — the HTTPS web app base used to create share links. It must be explicit so a test APK cannot fall back to the production website.
 - `VITE_COUCHDB_HOST` — production CouchDB HTTPS origin, with no username or password in the URL.
 - `VITE_FIREBASE_API_KEY`
 - `VITE_FIREBASE_AUTH_DOMAIN`
@@ -75,8 +78,10 @@ The build also needs these **repository variables**. They are public client conf
 - `VITE_FIREBASE_STORAGE_BUCKET`
 - `VITE_FIREBASE_MESSAGING_SENDER_ID`
 - `VITE_FIREBASE_APP_ID`
+- `VITE_COUCHDB_AUTH_MODE` — explicitly set to `legacy` or `scoped` to match the selected backend.
+- `ANDROID_RELEASE_CERT_SHA256` — the SHA-256 fingerprint of the established production signing certificate. Set this only after the permanent signing identity has been created and verified.
 
-Use the same public Firebase and CouchDB client values as the production web app. Never put `COUCHDB_USER`, `COUCHDB_PASSWORD`, service account keys, server credentials, or release signing values in `VITE_` variables. Release CI pins the Android API to `https://www.worshipsync.net/` and uses `VITE_COUCHDB_AUTH_MODE=legacy`, matching the current release workflow. Confirm the deployed value at `/api/version` before a production build; change the client mode only in coordination with the planned scoped-auth rollout.
+Never put `COUCHDB_USER`, `COUCHDB_PASSWORD`, service account keys, server credentials, or release signing values in `VITE_` variables. Release CI uses the controlled repository variable `VITE_COUCHDB_AUTH_MODE`; it no longer assumes `legacy`. Before building, the packaging verifier reads `/api/version` from the selected `VITE_CAPACITOR_API_URL` and requires its advertised `couchDbAuthMode` to match. A missing or unreachable API, unknown backend mode, or mismatch stops packaging. This check is read-only and does not sign in or modify data. Do not set the release mode until the intended deployment is confirmed.
 
 Finally, create the repository variable `ANDROID_RELEASE_ENABLED` and leave it unset or `false` until you explicitly authorize attaching an official APK to a public release. Setting it to `true` asks the existing `auto-release.yml` pipeline to sign the semantic-release tag and attach the APK, JSON metadata, and checksum to that same GitHub Release. It does not create a second release or publish a separate release stream.
 
@@ -103,7 +108,10 @@ $env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA "Android\Sdk"
 $env:PATH = "$env:JAVA_HOME\bin;$env:ANDROID_SDK_ROOT\platform-tools;$env:ANDROID_SDK_ROOT\cmdline-tools\latest\bin;$env:PATH"
 $env:WORSHIPSYNC_ANDROID_KEYSTORE = Join-Path $env:USERPROFILE "worshipsync-android-release.jks"
 $env:WORSHIPSYNC_ANDROID_KEY_ALIAS = "worshipsync-release"
-$env:VITE_COUCHDB_AUTH_MODE = "legacy"
+$env:VITE_CAPACITOR_API_URL = "https://www.worshipsync.net/"
+$env:VITE_CAPACITOR_WEB_URL = "https://www.worshipsync.net"
+$env:VITE_COUCHDB_AUTH_MODE = Read-Host "Auth mode advertised by the selected API (/api/version)"
+if ($env:VITE_COUCHDB_AUTH_MODE -notin @("legacy", "scoped")) { throw "Choose the verified backend mode: legacy or scoped." }
 
 function Set-SecretEnvironment([string]$Name, [string]$Prompt) {
   $SecureValue = Read-Host $Prompt -AsSecureString
@@ -142,7 +150,7 @@ Gradle fails if a signed release is requested with missing or partial credential
 
 Use **Actions → Build Android Test APK → Run workflow** and select the commit or branch to package. The workflow has no release-signing secret access. It creates a one-run test keystore, signs and verifies the test APK, uploads it as an Actions artifact for 14 days, and removes the temporary key. The artifact filename contains `Android-Test`. It is not attached to a GitHub Release, is not suitable for public distribution, and cannot update a previous test build because its signing identity is intentionally temporary.
 
-The manual workflow uses public configuration variables for the production asset build. Building or installing this artifact does not authorize testing with real church data. Do not use it for sign-in, editing, replication, or destructive upgrade testing against production.
+The manual workflow uses dedicated `ANDROID_TEST_*` repository variables for its API, website, CouchDB, auth mode, and Firebase project. It requires an isolated, authorized test environment and fails if those values are missing or if the API does not advertise the selected auth mode. It does not fall back to production configuration or embed the official signing fingerprint, so a test APK will not advertise an official APK that its test signing identity cannot install over. The test workflow creates a one-run signing identity, so its APK cannot update an earlier test APK. Building or installing this artifact does not authorize testing with real church data. Do not use it for sign-in, editing, replication, or destructive upgrade testing against production.
 
 ## Verify signature, metadata, and checksum on Windows
 
@@ -153,7 +161,7 @@ $BuildTools = Get-ChildItem (Join-Path $Sdk "build-tools") -Directory |
   Select-Object -First 1
 $Apk = Get-ChildItem client\dist-android\WorshipSync-Android-*.apk | Select-Object -First 1
 
-& (Join-Path $BuildTools.FullName "apksigner.bat") verify --verbose $Apk.FullName
+& (Join-Path $BuildTools.FullName "apksigner.bat") verify --verbose --print-certs $Apk.FullName
 & (Join-Path $BuildTools.FullName "aapt.exe") dump badging $Apk.FullName |
   Select-String "package:|sdkVersion:|native-code:"
 Get-FileHash $Apk.FullName -Algorithm SHA256
@@ -177,21 +185,29 @@ Only use `adb install -r` for a build with the same package ID and the same sign
 
 ## Test an in-place upgrade without real data
 
-Use a **separate emulator or test phone**, a non-production Firebase/CouchDB/API environment, an authorized test account, and a dedicated temporary test keystore stored outside the repository. Do not use the production keystore for this test. Build two test APKs with that same temporary key and increasing version codes:
+Use a **separate emulator or test phone**, a non-production Firebase/CouchDB/API environment, an authorized test account, and a dedicated persistent test keystore stored outside the repository. Never use the future production keystore for this test. Set `ANDROID_TEST_CERT_SHA256` to the fingerprint of this test key so each build verifies the same identity. Configure all `ANDROID_TEST_*`/`VITE_*` values for the isolated backend; `verify-android-build-config.mjs` must confirm the API's advertised auth mode. Build two test APKs with the same keystore and increasing version codes. For each build, run the configuration verifier, build assets, audit them, run `npx cap sync android`, then assemble and verify the APK:
 
 ```powershell
 # After building Capacitor assets and running npx cap sync android:
 $env:WORSHIPSYNC_ANDROID_KEYSTORE = Join-Path $env:USERPROFILE "worshipsync-android-upgrade-test.jks"
 $env:WORSHIPSYNC_ANDROID_KEY_ALIAS = "worshipsync-test"
-$env:WORSHIPSYNC_ANDROID_STORE_PASSWORD = "<enter-local-test-password-securely>"
-$env:WORSHIPSYNC_ANDROID_KEY_PASSWORD = "<enter-local-test-password-securely>"
+# Set the two signing passwords through Set-SecretEnvironment from the production example above.
+# Set ANDROID_TEST_CERT_SHA256 to this test key's SHA-256 fingerprint.
+
+node client\scripts\verify-android-build-config.mjs
+npm.cmd run build:capacitor --prefix client
+node client\scripts\audit-android-production-assets.mjs client\dist-capacitor
+npx.cmd cap sync android --prefix client
 
 node client\scripts\build-android-release.mjs --test-artifact --version 2.54.0
 Copy-Item client\dist-android\WorshipSync-Android-Test-2.54.0.apk $env:TEMP\WorshipSync-Android-first.apk
-
-node client\scripts\build-android-release.mjs --test-artifact --version 2.54.1
 adb install $env:TEMP\WorshipSync-Android-first.apk
-# Seed only synthetic test data, then install the second APK over the first.
+
+node client\scripts\verify-android-build-config.mjs
+npm.cmd run build:capacitor --prefix client
+node client\scripts\audit-android-production-assets.mjs client\dist-capacitor
+npx.cmd cap sync android --prefix client
+node client\scripts\build-android-release.mjs --test-artifact --version 2.54.1
 adb install -r client\dist-android\WorshipSync-Android-Test-2.54.1.apk
 ```
 
@@ -207,11 +223,13 @@ The website calls the public GitHub Releases API without credentials. It searche
 
 ## Production compatibility and distribution prerequisites
 
-The native client uses the production API URL and has bearer-token authentication paths in the server code. Server CORS explicitly allows the Capacitor origin `https://app.worshipsync.net` and permits the `Authorization` header. The release workflow still selects the legacy CouchDB mode, matching the current CI release configuration. These source checks do not prove the deployed server, Firebase project, or production CouchDB configuration is ready.
+The native client has bearer-token authentication paths in the server code. Server CORS explicitly allows the Capacitor origin `https://app.worshipsync.net` and permits the `Authorization` header. CI now requires a configured CouchDB auth-mode variable and checks it against the selected API's `/api/version` response. These source checks do not prove the deployed server, Firebase project, or production CouchDB configuration is ready.
 
 Do not distribute the app to selected real users until the production security rollout has resolved the documented P0 issue: the current `/api/getDbSession` CouchDB session can be reused against other church databases. Complete the scoped CouchDB rollout and Bible/board provisioning in [CouchDB tenant isolation and credential cutover](security/couchdb-tenant-isolation.md), verify deployed auth mode and direct CouchDB CORS for `https://app.worshipsync.net`, and run the real PouchDB integration gates. No credentials, production databases, or security settings are changed by this packaging work. `npm run dev:safe` is not an isolated database environment.
 
-This repository does not yet prove authenticated Android runtime recovery, native sign-in, authenticated What's New, song editing, synchronization, offline restart, or data preservation through an in-place upgrade. The Android SDK and an existing emulator are available, but no separate emulator/test phone or authorized test session is available for these checks. The existing emulator installation and its app data were left untouched. Record actual emulator and physical-device results separately; do not infer them from APK assembly.
+The logged-in Android 37 medium-phone emulator and desktop Electron session both showed a synced session in the user-confirmed isolated Demo test church after the debug APK was updated in place. The controller opened and loaded its outline panel. Android sent Page 4 and Page 5 from the existing `Test Presentation` outline to the Electron Projector; both changes and reverse navigation were observed remotely. The Projector was then cleared individually, verified blank, and deselected, without clearing Monitor or Stream; it remains blank with no live slide active. Returning to Home worked, and the standalone Song Library card opened its list and a song details view. The controller preview for an existing local video showed `Local source on another device`, but no video playback was tested. During later editor/create-item navigation, `Sync is reconnecting. New changes may be delayed.` appeared intermittently and returned to `Synced` without a manual reconnect. No sanitized request-level diagnostics were collected to attribute this to Firebase, CouchDB renewal, Android proxy, TLS, or another network cause. A test item draft was not saved, and no outline or song edits were persisted. This is basic remote slide-control evidence only. Fresh sign-in, outline edits/saves, song, scripture, timer, background, profile-switch, auxiliary-output, concurrent-controller, offline-restart, authenticated What's New, and a version-increment data-preservation upgrade remain unverified. The emulator app data was not cleared or uninstalled. No physical Android phone is attached. Do not infer these runtime results from APK assembly.
+
+The current checkout does not contain the dedicated `ANDROID_TEST_*` backend configuration or a persistent test signing identity, so no signed internal test APK was produced. Use the manual test workflow only after those isolated backend values are configured and `/api/version` reports the selected auth mode. The updated emulator debug APK is not a physical-install artifact and its debug certificate is not a persistent internal release identity.
 
 Direct GitHub APK distribution does not require a Google Play listing. Android's initial developer-verification enforcement began September 30, 2026 for certified devices in Brazil, Indonesia, Singapore, and Thailand; the initial rollout excludes direct sideloaded APKs. Google says global protections expand during 2027. Before broad distribution, you must personally create the appropriate Android Developer Console account, verify the publisher identity, and register package `net.worshipsync.app` with proof from its signed APK as the rollout requires. See the official [Android developer verification guide](https://developer.android.com/developer-verification) and [verification FAQ](https://developer.android.com/developer-verification/guides/faq). This is separate from creating the Android signing keystore.
 

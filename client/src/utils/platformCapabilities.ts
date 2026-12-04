@@ -4,6 +4,7 @@ export type PlatformCapability =
   | "presentationController"
   | "overlayController"
   | "auxiliaryControllers"
+  | "displayOutputMetadata"
   | "displayOutputs"
   | "livePresentation"
   | "outputControl"
@@ -31,6 +32,7 @@ const WEB_FEATURE_CAPABILITIES: Readonly<Record<PlatformCapability, boolean>> = 
   presentationController: true,
   overlayController: true,
   auxiliaryControllers: true,
+  displayOutputMetadata: true,
   displayOutputs: true,
   livePresentation: true,
   outputControl: true,
@@ -59,12 +61,15 @@ export const resolvePlatformCapabilities = (
     ...WEB_FEATURE_CAPABILITIES,
     ...(isNativeCapacitor
       ? {
-          presentationController: false,
-          overlayController: false,
-          auxiliaryControllers: false,
+          // Controllers publish to other devices through Firebase; this does
+          // not require native display rendering or Electron window APIs.
+          presentationController: true,
+          overlayController: true,
+          auxiliaryControllers: true,
+          displayOutputMetadata: true,
           displayOutputs: false,
-          livePresentation: false,
-          outputControl: false,
+          livePresentation: true,
+          outputControl: true,
         }
       : {}),
     surface,
@@ -175,3 +180,30 @@ export const canInitializePresentationRuntime = (
   capabilities.displayOutputs ||
   capabilities.livePresentation ||
   capabilities.outputControl;
+
+const NATIVE_PRESENTATION_RUNTIME_PREFIXES = [
+  "/controller",
+  "/overlay-controller",
+  "/aux-controller",
+  "/current-service",
+  "/teams-and-services/plans",
+];
+
+/**
+ * Web keeps its existing always-on presentation synchronization. Native apps
+ * retain only the small profile/output registries at Home and attach live
+ * presentation listeners when a supported controller or service workflow is
+ * entered.
+ */
+export const shouldInitializePresentationRuntime = (
+  pathname: string,
+  capabilities: PlatformCapabilities = getPlatformCapabilities(),
+): boolean => {
+  if (!canInitializePresentationRuntime(capabilities)) return false;
+  if (capabilities.surface !== "capacitor") return true;
+
+  const path = stripRouteSuffix(pathname);
+  return NATIVE_PRESENTATION_RUNTIME_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
+};
