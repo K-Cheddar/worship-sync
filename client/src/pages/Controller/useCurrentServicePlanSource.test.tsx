@@ -1406,6 +1406,20 @@ describe("useCurrentServicePlanSource", () => {
     reportError.mockRestore();
   });
 
+  it("refreshes schedules and plans through authorized APIs on scoped invalidations", async () => {
+    const store = makeStore();
+    renderHookWith(store, enabledGlobalInfo);
+    await waitFor(() => expect(mockGetServicePlanAssignments).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockListServicePlans).toHaveBeenCalledTimes(1));
+
+    act(() => mockLiveHandler?.({ type: "teams-data-changed", scope: "teams" }));
+    await waitFor(() => expect(mockGetServicePlanAssignments).toHaveBeenCalledTimes(2));
+
+    act(() => mockLiveHandler?.({ type: "teams-data-changed", scope: "service-plans" }));
+    await waitFor(() => expect(mockListServicePlans).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mockGetServicePlanAssignments).toHaveBeenCalledTimes(3));
+  });
+
   it("ignores an in-flight participant response after switching plans", async () => {
     const store = makeStore();
     renderHookWith(store, enabledGlobalInfo);

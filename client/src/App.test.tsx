@@ -438,6 +438,30 @@ describe("App Component", () => {
     expect(await screen.findByTestId("board-controller-page")).toBeInTheDocument();
   });
 
+  it("opens the board controller directly for a board-only human session", async () => {
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalContext({
+        bootstrapStatus: "ready",
+        loginState: "success",
+        access: "none",
+        controllerAccess: "none",
+        permissions: { teams: "none", services: "none" },
+        canViewTeams: false,
+        canViewServices: false,
+        canModerateBoards: true,
+        canAdministerBoards: false,
+        boardAccess: { moderate: true, administer: false },
+      })}>
+        <MemoryRouter initialEntries={["/boards/controller"]}>
+          <AppRoutes />
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(await screen.findByTestId("board-controller-page")).toBeInTheDocument();
+    expect(screen.queryByTestId("controller-page")).not.toBeInTheDocument();
+  });
+
   it("keeps the delayed splash reveal for a quick normal lazy-route navigation", async () => {
     let finish!: () => void;
     mockBoardControllerPending = new Promise<void>((resolve) => { finish = resolve; });

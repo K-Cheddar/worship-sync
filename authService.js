@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { serializeAuthError } from "./server/authErrorResponse.js";
+import { markAuthorizationEstablished } from "./server/authorizationResult.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
 import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
@@ -103,6 +104,7 @@ import {
   normalizeCurrentServiceWorkspacePatch,
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
+import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
 import { createSmsStatusWebhookHandler } from "./server/smsStatusWebhook.js";
 import { createNotificationIntentHandlers } from "./server/notificationIntents.js";
 import {
@@ -234,6 +236,7 @@ export const COLLECTIONS = {
   churchCreationAttempts: "churchCreationAttempts",
   emailCodeChallenges: "emailCodeChallenges",
   humanApiCredentials: "humanApiCredentials",
+  boardPostOwnerCredentials: "boardPostOwnerCredentials",
 };
 
 const normalizeEmail = (email = "") => email.trim().toLowerCase();
@@ -258,16 +261,33 @@ const hashValue = (value) =>
 const randomSecret = (bytes = 32) => crypto.randomBytes(bytes).toString("hex");
 const isInviteExpired = (invite, now = Date.now()) =>
   Boolean(invite?.expiresAt) && new Date(invite.expiresAt).getTime() <= now;
+const sanitizeInviteWithBoardAccess = (invite) => {
+  const controllerAccess = normalizeControllerAccess(
+    invite.controllerAccess ?? invite.appAccess,
+    "view",
+  );
+  const permissions = normalizeMembershipPermissions(
+    invite.permissions,
+    invite.role || "member",
+  );
+  return sanitizeInviteForClient({
+    ...invite,
+    controllerAccess,
+    appAccess: legacyAppAccessForController(
+      controllerAccess,
+    ),
+    permissions,
+    boardAccess: effectiveBoardAccess({
+      sessionKind: SESSION_KIND_HUMAN,
+      role: invite.role,
+      controllerAccess,
+      permissions,
+    }),
+  });
+};
 const sanitizeInviteWithEffectiveStatus = (invite, now = Date.now()) =>
   sanitizeInviteForClient({
-    ...invite,
-    controllerAccess: normalizeControllerAccess(
-      invite.controllerAccess ?? invite.appAccess,
-      "view",
-    ),
-    appAccess: legacyAppAccessForController(
-      normalizeControllerAccess(invite.controllerAccess ?? invite.appAccess, "view"),
-    ),
+    ...sanitizeInviteWithBoardAccess(invite),
     ...(invite.status === "pending" && isInviteExpired(invite, now)
       ? { status: "expired" }
       : {}),
@@ -340,14 +360,28 @@ const normalizeMembershipPermissions = (
   role = "member",
 ) => {
   if (role === "admin") {
-    return { teams: "edit", services: "edit", teamScopes: normalizeTeamScopes(permissions?.teamScopes) };
+    return {
+      teams: "edit",
+      services: "edit",
+      teamScopes: normalizeTeamScopes(permissions?.teamScopes),
+      boards: { moderate: permissions?.boards?.moderate === true },
+    };
   }
   return {
     teams: normalizeTeamPermission(permissions?.teams, "none"),
     services: normalizeServicesPermission(permissions?.services, "none"),
     teamScopes: normalizeTeamScopes(permissions?.teamScopes),
+    boards: { moderate: permissions?.boards?.moderate === true },
   };
 };
+const mergeMembershipPermissions = (current = {}, incoming = {}) => ({
+  ...current,
+  ...incoming,
+  boards: {
+    ...(current?.boards || {}),
+    ...(incoming?.boards || {}),
+  },
+});
 // A compare-and-swap token for access only. Preference/profile changes must not
 // invalidate an access draft, and map insertion order must not cause conflicts.
 const membershipAccessRevision = (membership) => {
@@ -356,6 +390,7 @@ const membershipAccessRevision = (membership) => {
     membership.churchId, membership.userId, membership.role,
     normalizeControllerAccess(membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess),
     permissions.teams, permissions.services, Object.entries(permissions.teamScopes).sort(),
+    permissions.boards.moderate,
   ]));
 };
 const memberAccessConflict = () => httpError(409,
@@ -666,6 +701,7 @@ const memoryState = {
   churchCreationAttempts: new Map(),
   emailCodeChallenges: new Map(),
   humanApiCredentials: new Map(),
+  boardPostOwnerCredentials: new Map(),
 };
 
 const normalizeChurchServiceTimes = (value) => {
@@ -773,10 +809,30 @@ const collectionMap = {
   [COLLECTIONS.churchCreationAttempts]: memoryState.churchCreationAttempts,
   [COLLECTIONS.emailCodeChallenges]: memoryState.emailCodeChallenges,
   [COLLECTIONS.humanApiCredentials]: memoryState.humanApiCredentials,
+  [COLLECTIONS.boardPostOwnerCredentials]: memoryState.boardPostOwnerCredentials,
 };
 
 const rateLimits = new Map();
 const inviteMutationQueues = new Map();
+const churchAdminMutationQueues = new Map();
+const withChurchAdminMutationLock = async (churchId, operation) => {
+  const previous = churchAdminMutationQueues.get(churchId) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const current = previous.then(() => gate);
+  churchAdminMutationQueues.set(churchId, current);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (churchAdminMutationQueues.get(churchId) === current) {
+      churchAdminMutationQueues.delete(churchId);
+    }
+  }
+};
 const churchCreationQueues = new Map();
 const withChurchCreationQueue = async (key, work) => {
   const previous = churchCreationQueues.get(key) || Promise.resolve();
@@ -867,6 +923,18 @@ const enforceRateLimit = ({ scope, key, limit, windowMs, blockMs }) => {
 
   rateLimits.set(bucketKey, current);
 };
+
+export const enforcePublicBoardRateLimit = (
+  req,
+  { scope, key, limit, windowMs, blockMs = windowMs },
+) =>
+  enforceRateLimit({
+    scope,
+    key: `${key}:${getClientIp(req)}`,
+    limit,
+    windowMs,
+    blockMs,
+  });
 
 const getCookies = (req) => {
   const header = req.headers.cookie || "";
@@ -1583,6 +1651,78 @@ export const deleteDoc = async (collectionName, id) => {
     return;
   }
   collectionMap[collectionName].delete(id);
+};
+
+const BOARD_POST_OWNER_CREDENTIAL_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+const normalizeBoardParticipantIdForCredential = (value) =>
+  typeof value === "string" ? value.trim().slice(0, 120) : "";
+const boardPostOwnerCredentialRecordId = ({ aliasId, boardId, postDocId }) =>
+  hashValue(`${aliasId}\u0000${boardId}\u0000${postDocId}`);
+
+export const storeBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+}) => {
+  const id = boardPostOwnerCredentialRecordId({ aliasId, boardId, postDocId });
+  const expiresAt = Date.now() + BOARD_POST_OWNER_CREDENTIAL_TTL_MS;
+  await setDoc(COLLECTIONS.boardPostOwnerCredentials, id, {
+    aliasId,
+    boardId,
+    postDocId,
+    participantId: normalizeBoardParticipantIdForCredential(participantId),
+    credentialHash: hashValue(credential),
+    expiresAt,
+    createdAt: nowIso(),
+  });
+  return { expiresAt };
+};
+
+export const verifyBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+  participantId,
+  credential,
+  now = Date.now(),
+}) => {
+  if (
+    typeof credential !== "string" ||
+    credential.length < 40 ||
+    credential.length > 120
+  ) {
+    return false;
+  }
+  const id = boardPostOwnerCredentialRecordId({ aliasId, boardId, postDocId });
+  const record = await getDoc(COLLECTIONS.boardPostOwnerCredentials, id);
+  if (
+    !record ||
+    record.aliasId !== aliasId ||
+    record.boardId !== boardId ||
+    record.postDocId !== postDocId ||
+    record.participantId !== normalizeBoardParticipantIdForCredential(participantId) ||
+    !Number.isFinite(record.expiresAt) ||
+    record.expiresAt <= now ||
+    typeof record.credentialHash !== "string"
+  ) {
+    return false;
+  }
+  const expected = Buffer.from(record.credentialHash, "hex");
+  const supplied = Buffer.from(hashValue(credential), "hex");
+  return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
+};
+
+export const deleteBoardPostOwnerCredential = async ({
+  aliasId,
+  boardId,
+  postDocId,
+}) => {
+  await deleteDoc(
+    COLLECTIONS.boardPostOwnerCredentials,
+    boardPostOwnerCredentialRecordId({ aliasId, boardId, postDocId }),
+  );
 };
 
 export const queryDocs = async (
@@ -3873,6 +4013,15 @@ const buildHumanBootstrap = async ({
       ),
     ),
     permissions,
+    boardAccess: effectiveBoardAccess({
+      sessionKind: SESSION_KIND_HUMAN,
+      role: membership.role,
+      controllerAccess: normalizeControllerAccess(
+        membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+        "view",
+      ),
+      permissions,
+    }),
     notifications: normalizeMembershipNotifications(membership.notifications),
     // Which switches to render. Sent rather than derived client-side so the
     // catalog has one owner; a client that hardcoded it would drift the first
@@ -3950,6 +4099,10 @@ const buildWorkstationBootstrap = ({ req, church, workstation }) => ({
   uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
   role: null,
   appAccess: workstation.appAccess,
+  boardAccess: effectiveBoardAccess({
+    sessionKind: SESSION_KIND_WORKSTATION,
+    appAccess: workstation.appAccess,
+  }),
   // appAccess still controls presentation surfaces. Service/Teams permissions
   // come from serviceWorkspaceAccess on the device (see pairing).
   permissions: buildWorkstationPermissions(workstation),
@@ -3975,6 +4128,7 @@ const buildDisplayBootstrap = ({ church, display }) => ({
   uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
   role: null,
   appAccess: "view",
+  boardAccess: { moderate: false, administer: false },
   user: null,
   device: {
     deviceId: display.deviceId,
@@ -4045,6 +4199,10 @@ export const resolveRequestBootstrap = (req) =>
   memoizeRequestResolution(req, "request", () =>
     resolveRequestBootstrapUncached(req),
   );
+
+/** Re-resolves current credentials and membership state without request caching. */
+export const resolveRequestBootstrapFresh = (req) =>
+  resolveRequestBootstrapUncached(req);
 
 const getHumanContext = async ({ uid, churchId }) => {
   const user = await getUserByUid(uid);
@@ -4839,7 +4997,17 @@ const volunteerIdentityOperations = createVolunteerIdentityOperations({
 const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
-  const buildAuditEvents = (memberIds) => [
+  const buildAuditEvents = (memberIds, wasAdmin) => [
+    ...(wasAdmin
+      ? [
+          createSecurityEventRecord({
+            type: "admin_removed",
+            churchId,
+            userId: actorUid,
+            targetUserId: userId,
+          }),
+        ]
+      : []),
     createSecurityEventRecord({
       type: "member_removed",
       churchId,
@@ -4908,7 +5076,7 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
         status:
           nextAdminCount > 0 ? CHURCH_STATUS_ACTIVE : CHURCH_STATUS_NEEDS_ADMIN,
       });
-      const auditEvents = buildAuditEvents(memberIds);
+      const auditEvents = buildAuditEvents(memberIds, membership.role === "admin");
       auditEvents.forEach((event) => {
         transaction.set(
           db.collection(COLLECTIONS.securityEvents).doc(event.eventId),
@@ -4918,9 +5086,10 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
       return { unlinkedMemberIds: memberIds, auditEvents };
     });
   } else {
-    return withVolunteerIdentityMutationLocks(
-      volunteerAccountLockKeys(churchId, userId),
-      async () => {
+    return withChurchAdminMutationLock(churchId, () =>
+      withVolunteerIdentityMutationLocks(
+        volunteerAccountLockKeys(churchId, userId),
+        async () => {
         const membership = await getDoc(COLLECTIONS.memberships, membershipId);
         if (!membership) {
           throw httpError(404, "Membership not found");
@@ -4962,12 +5131,13 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
           },
           { merge: true },
         );
-        const auditEvents = buildAuditEvents(memberIds);
+        const auditEvents = buildAuditEvents(memberIds, membership.role === "admin");
         for (const event of auditEvents) {
           await setDoc(COLLECTIONS.securityEvents, event.eventId, event);
         }
         return { unlinkedMemberIds: memberIds, auditEvents };
-      },
+        },
+      ),
     );
   }
 };
@@ -4984,11 +5154,11 @@ const logCommittedSecurityEvents = (events = []) => {
   }
 };
 
-const demoteAdminMembership = async ({ churchId, userId }) => {
+const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
   if (db) {
-    await db.runTransaction(async (transaction) => {
+    return db.runTransaction(async (transaction) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
@@ -4998,6 +5168,14 @@ const demoteAdminMembership = async ({ churchId, userId }) => {
         throw httpError(404, "Membership not found");
       }
       const membershipData = membershipSnap.data();
+      if (
+        membershipData.churchId !== churchId ||
+        membershipData.userId !== userId ||
+        membershipData.role !== "admin" ||
+        membershipData.status !== "active"
+      ) {
+        throw httpError(400, "That member is not an active church admin.");
+      }
       const controllerAccess = normalizeControllerAccess(
         membershipData.controllerAccess ?? membershipData.appAccess,
         "full",
@@ -5009,10 +5187,22 @@ const demoteAdminMembership = async ({ churchId, userId }) => {
           .where("role", "==", "admin")
           .where("status", "==", "active"),
       );
+      if (adminSnapshot.docs.length <= 1) {
+        throw httpError(
+          400,
+          "Cannot remove the last admin for this church. Invite another admin first.",
+        );
+      }
       const nextAdminCount = Math.max(
         0,
         adminSnapshot.docs.filter((doc) => doc.id !== membershipId).length,
       );
+      if (nextAdminCount <= 0) {
+        throw httpError(
+          400,
+          "Cannot remove the last admin for this church. Invite another admin first.",
+        );
+      }
       transaction.update(membershipRef, {
         role: "member",
         controllerAccess,
@@ -5027,44 +5217,83 @@ const demoteAdminMembership = async ({ churchId, userId }) => {
         status:
           nextAdminCount > 0 ? CHURCH_STATUS_ACTIVE : CHURCH_STATUS_NEEDS_ADMIN,
       });
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_removed",
+        churchId,
+        userId: actorUid,
+        targetUserId: userId,
+      });
+      transaction.set(
+        db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
+        auditEvent,
+      );
+      return { auditEvents: [auditEvent] };
     });
   } else {
-    const membership = await getDoc(COLLECTIONS.memberships, membershipId);
-    if (!membership) {
-      throw httpError(404, "Membership not found");
-    }
-    const controllerAccess = normalizeControllerAccess(
-      membership.controllerAccess ?? membership.appAccess,
-      "full",
-    );
-    await setDoc(
-      COLLECTIONS.memberships,
-      membershipId,
-      {
-        role: "member",
-        controllerAccess,
-        appAccess: legacyAppAccessForController(controllerAccess),
-        permissions: await normalizeMembershipPermissionsForChurch({
-          permissions: { teamScopes: membership.permissions?.teamScopes },
-          role: "member", churchId,
-        }),
-      },
-      { merge: true },
-    );
-    const memberships = await listMembershipsForChurch(churchId);
-    const adminCount = memberships.filter(
-      (item) => item.role === "admin" && item.status === "active",
-    ).length;
-    await setDoc(
-      COLLECTIONS.churches,
-      churchId,
-      {
-        adminCount,
-        status:
-          adminCount > 0 ? CHURCH_STATUS_ACTIVE : CHURCH_STATUS_NEEDS_ADMIN,
-      },
-      { merge: true },
-    );
+    return withChurchAdminMutationLock(churchId, async () => {
+      const membership = await getDoc(COLLECTIONS.memberships, membershipId);
+      if (!membership) {
+        throw httpError(404, "Membership not found");
+      }
+      if (
+        membership.churchId !== churchId ||
+        membership.userId !== userId ||
+        membership.role !== "admin" ||
+        membership.status !== "active"
+      ) {
+        throw httpError(400, "That member is not an active church admin.");
+      }
+      const membershipsBeforeDemotion = await listMembershipsForChurch(churchId);
+      const activeAdminCount = membershipsBeforeDemotion.filter(
+        (item) => item.role === "admin" && item.status === "active",
+      ).length;
+      if (activeAdminCount <= 1) {
+        throw httpError(
+          400,
+          "Cannot remove the last admin for this church. Invite another admin first.",
+        );
+      }
+      const controllerAccess = normalizeControllerAccess(
+        membership.controllerAccess ?? membership.appAccess,
+        "full",
+      );
+      await setDoc(
+        COLLECTIONS.memberships,
+        membershipId,
+        {
+          role: "member",
+          controllerAccess,
+          appAccess: legacyAppAccessForController(controllerAccess),
+          permissions: await normalizeMembershipPermissionsForChurch({
+            permissions: { teamScopes: membership.permissions?.teamScopes },
+            role: "member", churchId,
+          }),
+        },
+        { merge: true },
+      );
+      const memberships = await listMembershipsForChurch(churchId);
+      const adminCount = memberships.filter(
+        (item) => item.role === "admin" && item.status === "active",
+      ).length;
+      await setDoc(
+        COLLECTIONS.churches,
+        churchId,
+        {
+          adminCount,
+          status:
+            adminCount > 0 ? CHURCH_STATUS_ACTIVE : CHURCH_STATUS_NEEDS_ADMIN,
+        },
+        { merge: true },
+      );
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_removed",
+        churchId,
+        userId: actorUid,
+        targetUserId: userId,
+      });
+      await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+      return { auditEvents: [auditEvent] };
+    });
   }
 };
 
@@ -5180,7 +5409,7 @@ const updateMemberAccessSettings = async ({
     }
     if (membership.role === "admin" && controllerAccess !== "full") throw httpError(400, "Admins must keep full access.");
     return { controllerAccess, appAccess, permissions: await normalizeMembershipPermissionsForChurch({
-      permissions: { ...membership.permissions, ...permissions },
+      permissions: mergeMembershipPermissions(membership.permissions, permissions),
       role: membership.role, churchId, transaction,
     }) };
   };
@@ -5288,12 +5517,23 @@ const approveRecoveryRequest = async (recoveryRequest) => {
         approvedAt: nowIso(),
         approvedBy: "recovery-link",
       });
-      return { expired: false };
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_recovery_approved",
+        churchId: recoveryRequest.churchId,
+        userId: recoveryRequest.requesterUid,
+        requestId: recoveryRequest.requestId,
+      });
+      transaction.set(
+        db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
+        auditEvent,
+      );
+      return { expired: false, auditEvents: [auditEvent] };
     });
 
     if (transactionResult?.expired) {
       throw httpError(400, "This recovery request has expired");
     }
+    logCommittedSecurityEvents(transactionResult.auditEvents);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
     await setDoc(
@@ -5337,6 +5577,29 @@ const approveRecoveryRequest = async (recoveryRequest) => {
       },
       { merge: true },
     );
+    const auditEvent = createSecurityEventRecord({
+      type: "admin_recovery_approved",
+      churchId: recoveryRequest.churchId,
+      userId: recoveryRequest.requesterUid,
+      requestId: recoveryRequest.requestId,
+    });
+    try {
+      await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    } catch (error) {
+      // The process-local fallback cannot make recovery and audit atomic. Do
+      // not report a committed promotion as failed because its secondary
+      // durable audit write failed.
+      try {
+        logAuthEvent("error", "admin_recovery.audit_write_failed", {
+          churchId: recoveryRequest.churchId,
+          requestId: recoveryRequest.requestId,
+          errorName: error?.name || "Error",
+        });
+      } catch {
+        // Logging is best-effort after the fallback mutation has committed.
+      }
+    }
+    logCommittedSecurityEvents([auditEvent]);
   }
 };
 
@@ -5675,6 +5938,7 @@ export const requireTeamsViewSession = async (req, churchId) => {
   ) {
     throw httpError(403, "Teams access required");
   }
+  markAuthorizationEstablished(req, "teams", churchId);
   return bootstrap;
 };
 
@@ -5710,6 +5974,7 @@ export const requireServicesViewSession = async (req, churchId) => {
   ) {
     throw httpError(403, "Services access required");
   }
+  markAuthorizationEstablished(req, "services", churchId);
   return bootstrap;
 };
 
@@ -9313,6 +9578,15 @@ export const authHandlers = {
               role: membership.role,
               churchId: req.params.churchId,
             }),
+            boardAccess: effectiveBoardAccess({
+              sessionKind: SESSION_KIND_HUMAN,
+              role: membership.role,
+              controllerAccess: normalizeControllerAccess(
+                membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+                "view",
+              ),
+              permissions: normalizeMembershipPermissions(membership.permissions, membership.role),
+            }),
             user: user
               ? {
                   ...user,
@@ -9512,12 +9786,14 @@ export const authHandlers = {
       if (!email) {
         throw httpError(400, "Email is required.");
       }
-      const role = req.body?.role || "admin";
+      const role = req.body?.role;
       if (role !== "admin" && role !== "member") {
         throw httpError(400, "Choose a valid role.");
       }
       const controllerAccess = normalizeControllerAccess(
-        req.body?.controllerAccess ?? req.body?.appAccess ?? "full",
+        req.body?.controllerAccess ??
+          req.body?.appAccess ??
+          (role === "admin" ? "full" : "none"),
         "",
       );
       if (!controllerAccess) {
@@ -9667,7 +9943,7 @@ export const authHandlers = {
       });
       return res.json({
         success: true,
-        invite: sanitizeInviteForClient({
+        invite: sanitizeInviteWithBoardAccess({
           ...invite,
           inviteLink,
         }),
@@ -9706,22 +9982,26 @@ export const authHandlers = {
       }
       const { role, controllerAccess, permissions } =
         validateUpdateInviteAccessPayload(req.body);
-      const buildAccessUpdate = async (currentInvite, transaction) => ({
-        role,
-        controllerAccess,
-        appAccess: legacyAppAccessForController(controllerAccess),
-        permissions: await normalizeMembershipPermissionsForChurch({
-          permissions: {
-            ...(currentInvite.role === "admin" && role !== "admin"
-              ? { teamScopes: currentInvite.permissions?.teamScopes }
-              : currentInvite.permissions),
-            ...permissions,
-          },
+      const buildAccessUpdate = async (currentInvite, transaction) => {
+        const basePermissions =
+          currentInvite.role === "admin" && role !== "admin"
+            ? {
+                teamScopes: currentInvite.permissions?.teamScopes,
+                boards: currentInvite.permissions?.boards,
+              }
+            : currentInvite.permissions;
+        return {
           role,
-          churchId: req.params.churchId,
-          transaction,
-        }),
-      });
+          controllerAccess,
+          appAccess: legacyAppAccessForController(controllerAccess),
+          permissions: await normalizeMembershipPermissionsForChurch({
+            permissions: mergeMembershipPermissions(basePermissions, permissions),
+            role,
+            churchId: req.params.churchId,
+            transaction,
+          }),
+        };
+      };
       const db = requireFirestore();
       let updatedInvite;
       if (db) {
@@ -9768,7 +10048,7 @@ export const authHandlers = {
       });
       return res.json({
         success: true,
-        invite: sanitizeInviteForClient(updatedInvite),
+        invite: sanitizeInviteWithBoardAccess(updatedInvite),
       });
     } catch (error) {
       return respondInviteAccessError(res, error);
@@ -10424,17 +10704,13 @@ export const authHandlers = {
           "Cannot remove the last admin for this church. Invite another admin first.",
         );
       }
-      await demoteAdminMembership({
+      const demotion = await demoteAdminMembership({
         churchId: req.params.churchId,
         userId: targetUserId,
+        actorUid: admin.user.uid,
       });
+      logCommittedSecurityEvents(demotion.auditEvents);
       const church = await getChurchById(req.params.churchId);
-      await addSecurityEvent({
-        type: "admin_removed",
-        churchId: req.params.churchId,
-        userId: admin.user.uid,
-        targetUserId: req.params.userId,
-      });
       return res.json({ success: true, church });
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {
@@ -10644,12 +10920,6 @@ export const authHandlers = {
         throw httpError(400, "This recovery request has expired.");
       }
       await approveRecoveryRequest(request);
-      await addSecurityEvent({
-        type: "admin_recovery_approved",
-        churchId: request.churchId,
-        userId: request.requesterUid,
-        requestId: request.requestId,
-      });
       return res.json({ success: true, churchId: request.churchId });
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {

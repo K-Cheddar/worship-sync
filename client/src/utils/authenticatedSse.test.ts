@@ -1,11 +1,11 @@
-const mockAuthenticatedApiFetch = jest.fn();
+const mockAuthenticatedStreamFetch = jest.fn();
 
 jest.mock("../api/auth", () => ({
-  authenticatedApiFetch: (...args: unknown[]) =>
-    mockAuthenticatedApiFetch(...args),
+  authenticatedStreamFetch: (...args: unknown[]) =>
+    mockAuthenticatedStreamFetch(...args),
 }));
 
-// Imports follow the mock so the stream client uses the controlled API request.
+// Imports follow the mock so the stream client uses the controlled stream request.
 // eslint-disable-next-line import/first
 import {
   connectAuthenticatedSse,
@@ -31,7 +31,7 @@ const emptyHandlers = (): AuthenticatedSseHandlers => ({
 describe("connectAuthenticatedSse", () => {
   beforeEach(() => {
     jest.useRealTimers();
-    mockAuthenticatedApiFetch.mockReset();
+    mockAuthenticatedStreamFetch.mockReset();
   });
 
   afterEach(() => {
@@ -47,7 +47,7 @@ describe("connectAuthenticatedSse", () => {
         controller.close();
       },
     });
-    mockAuthenticatedApiFetch.mockResolvedValue(openResponse(body));
+    mockAuthenticatedStreamFetch.mockResolvedValue(openResponse(body));
     const handlers = emptyHandlers();
 
     const close = connectAuthenticatedSse(
@@ -56,7 +56,7 @@ describe("connectAuthenticatedSse", () => {
     );
     await flushMicrotasks();
 
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledWith(
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledWith(
       "api/churches/church-1/teams/stream",
       expect.objectContaining({
         method: "GET",
@@ -73,7 +73,7 @@ describe("connectAuthenticatedSse", () => {
   });
 
   it("forwards optional display credentials without replacing SSE headers", async () => {
-    mockAuthenticatedApiFetch.mockResolvedValue(
+    mockAuthenticatedStreamFetch.mockResolvedValue(
       openResponse(new ReadableStream<Uint8Array>({ start() {} })),
     );
     const handlers = emptyHandlers();
@@ -84,7 +84,7 @@ describe("connectAuthenticatedSse", () => {
     );
     await flushMicrotasks();
 
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledWith(
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledWith(
       "api/churches/church-1/service-time-zone/stream",
       expect.objectContaining({
         method: "GET",
@@ -103,7 +103,7 @@ describe("connectAuthenticatedSse", () => {
     "stops retrying after %i %s responses",
     async (status, kind) => {
       jest.useFakeTimers();
-      mockAuthenticatedApiFetch.mockResolvedValue(
+      mockAuthenticatedStreamFetch.mockResolvedValue(
         new Response("denied", { status }),
       );
       const handlers = emptyHandlers();
@@ -113,13 +113,13 @@ describe("connectAuthenticatedSse", () => {
 
       expect(handlers.onError).toHaveBeenCalledWith({ kind, status });
       await jest.advanceTimersByTimeAsync(60000);
-      expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(1);
+      expect(mockAuthenticatedStreamFetch).toHaveBeenCalledTimes(1);
     },
   );
 
   it("retries temporary server failures with a delay", async () => {
     jest.useFakeTimers();
-    mockAuthenticatedApiFetch
+    mockAuthenticatedStreamFetch
       .mockResolvedValueOnce(new Response("busy", { status: 503 }))
       .mockResolvedValueOnce(
         openResponse(new ReadableStream<Uint8Array>({ start() {} })),
@@ -136,12 +136,12 @@ describe("connectAuthenticatedSse", () => {
       status: 503,
       retryable: true,
     });
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(1);
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(499);
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(1);
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(1);
     await flushMicrotasks();
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(2);
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledTimes(2);
     expect(handlers.onOpen).toHaveBeenCalledTimes(1);
 
     close();
@@ -149,7 +149,7 @@ describe("connectAuthenticatedSse", () => {
 
   it("retries network interruptions and aborts the active request on cleanup", async () => {
     jest.useFakeTimers();
-    mockAuthenticatedApiFetch
+    mockAuthenticatedStreamFetch
       .mockRejectedValueOnce(new TypeError("network unavailable"))
       .mockImplementationOnce((_path: string, options: RequestInit) =>
         new Promise((_resolve, reject) => {
@@ -167,8 +167,8 @@ describe("connectAuthenticatedSse", () => {
     expect(handlers.onError).toHaveBeenCalledWith({ kind: "network" });
 
     await jest.advanceTimersByTimeAsync(500);
-    expect(mockAuthenticatedApiFetch).toHaveBeenCalledTimes(2);
-    const [, options] = mockAuthenticatedApiFetch.mock.calls[1];
+    expect(mockAuthenticatedStreamFetch).toHaveBeenCalledTimes(2);
+    const [, options] = mockAuthenticatedStreamFetch.mock.calls[1];
     close();
     expect(options.signal.aborted).toBe(true);
     await flushMicrotasks();

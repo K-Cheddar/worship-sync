@@ -240,17 +240,27 @@ const getSelectedAliasViewData = async (
 export const BoardControllerContent = () => {
   const { db, status, pullFromRemote, retryNow, subscribeToChanges } =
     useBoardSync() || {};
-  const { database, loginState, churchId, userId, logout, churchIntegrations } =
-    useContext(GlobalInfoContext) || {};
+  const {
+    database,
+    loginState,
+    churchId,
+    userId,
+    logout,
+    churchIntegrations,
+    canAdministerBoards,
+  } = useContext(GlobalInfoContext) || {};
   const { showToast, removeToast } = useToast();
   const scrollbarWidth = useSelector(
     (state: RootState) => state.undoable.present.preferences.scrollbarWidth,
   );
-  const restreamSession = useRestreamSession(churchId || "");
+  const restreamSession = useRestreamSession(
+    churchId || "",
+    canAdministerBoards === true,
+  );
   const youtubeConnection = useYouTubeConnectionStatus(
     churchId || "",
-    Boolean(loginState === "success" && churchIntegrations?.youtube?.connected),
-    churchIntegrations?.youtube?.accountLabel || "",
+    Boolean(canAdministerBoards && loginState === "success" && churchIntegrations?.youtube?.connected),
+    canAdministerBoards ? churchIntegrations?.youtube?.accountLabel || "" : "",
     {
       reconcile: Boolean(
         restreamSession.session?.enabled ||
@@ -927,14 +937,17 @@ export const BoardControllerContent = () => {
   );
   const unkeptBoardIsStale = boardIsStale && !boardWasKept;
   const unkeptRestreamIsStale = restreamIsStale && !restreamWasKept;
-  const suggestionScope: StaleBoardSessionScope | null =
-    unkeptBoardIsStale && unkeptRestreamIsStale
+  const suggestionScope: StaleBoardSessionScope | null = canAdministerBoards
+    ? unkeptBoardIsStale && unkeptRestreamIsStale
       ? "both"
       : unkeptBoardIsStale
         ? "board"
         : unkeptRestreamIsStale
           ? "restream"
-          : null;
+          : null
+    : unkeptBoardIsStale
+      ? "board"
+      : null;
   const showStaleSessionSuggestion = Boolean(staleSessionScope && suggestionScope);
   const freshStartPromptIdentity =
     suggestionScope === "both"
@@ -955,7 +968,7 @@ export const BoardControllerContent = () => {
         : `The Restream session started ${formatSessionDay(restreamSession.session?.startedAt)} and has no activity today.`;
   const openFreshStartConfirmation = useCallback(
     (scope: StaleBoardSessionScope) => {
-      if (!staleSessionIdentity) return;
+      if (!canAdministerBoards || !staleSessionIdentity) return;
       freshBoardResetProgressRef.current = {
         churchId: churchId || "",
         aliasId: selectedAlias?.aliasId || "",
@@ -974,6 +987,7 @@ export const BoardControllerContent = () => {
     },
     [
       staleSessionIdentity,
+      canAdministerBoards,
       churchId,
       selectedAlias?.aliasId,
       currentBoard?.id,
@@ -982,6 +996,7 @@ export const BoardControllerContent = () => {
     ],
   );
   const showFreshStartFallback = Boolean(
+    canAdministerBoards &&
     showStaleSessionSuggestion &&
       freshStartPromptIdentity &&
       dismissedFreshStartPromptIdentity === freshStartPromptIdentity,
@@ -1072,21 +1087,23 @@ export const BoardControllerContent = () => {
             >
               Keep current session
             </Button>
-            <Button
-              variant="primary"
-              className="min-h-9 text-xs sm:text-sm"
-              onClick={() => {
-                localStorage.setItem(freshStartPromptStorageKey, "dismissed");
-                setDismissedFreshStartPromptIdentity(freshStartPromptIdentity);
-                handledStaleSessionSuggestionToasts.add(freshStartPromptIdentity);
-                removeToast(toastId);
-                openFreshStartConfirmation(suggestionScope);
-              }}
-            >
-              {suggestionScope === "restream"
-                ? "Start new Restream session"
-                : "Start fresh for today"}
-            </Button>
+            {canAdministerBoards ? (
+              <Button
+                variant="primary"
+                className="min-h-9 text-xs sm:text-sm"
+                onClick={() => {
+                  localStorage.setItem(freshStartPromptStorageKey, "dismissed");
+                  setDismissedFreshStartPromptIdentity(freshStartPromptIdentity);
+                  handledStaleSessionSuggestionToasts.add(freshStartPromptIdentity);
+                  removeToast(toastId);
+                  openFreshStartConfirmation(suggestionScope);
+                }}
+              >
+                {suggestionScope === "restream"
+                  ? "Start new Restream session"
+                  : "Start fresh for today"}
+              </Button>
+            ) : null}
           </div>
         ),
       });
@@ -1114,6 +1131,7 @@ export const BoardControllerContent = () => {
     handleKeepStaleSession,
     openFreshStartConfirmation,
     shownFreshStartPromptIdentity,
+    canAdministerBoards,
   ]);
   const hasPartialFreshBoardReset = Boolean(
     freshBoardResetProgressRef.current &&
@@ -1317,12 +1335,14 @@ export const BoardControllerContent = () => {
   }, [isPinnedToBottom]);
   const renameAlias = aliases.find((alias) => alias.aliasId === renameAliasId) ?? null;
   const showBoardDiscussionComposer =
+    canAdministerBoards === true &&
     Boolean(selectedAliasId) &&
     isViewingCurrent &&
     loginState === "success" &&
     Boolean(String(userId || "").trim());
   const showYouTubeChatComposer =
     showBoardDiscussionComposer &&
+    canAdministerBoards === true &&
     Boolean(churchId) &&
     youtubeConnection.connected;
 
@@ -1411,7 +1431,7 @@ export const BoardControllerContent = () => {
       ) : null}
     </>
   );
-  const hasRestreamStatus =
+  const hasRestreamStatus = canAdministerBoards && (
     restreamSession.isOffline ||
     showStaleSessionSuggestion ||
     Boolean(restreamSession.session?.sessionSuggestion) ||
@@ -1426,7 +1446,7 @@ export const BoardControllerContent = () => {
     (!restreamSession.isLoading &&
       !restreamSession.error &&
       !restreamSession.session?.enabled &&
-      restreamSession.messages.length === 0);
+      restreamSession.messages.length === 0));
 
   const liveActivityContent = (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -1625,6 +1645,7 @@ export const BoardControllerContent = () => {
 
   const manageBoardsContent = (
     <ManageBoardsPanelBody
+      canAdministerBoards={canAdministerBoards === true}
       database={database}
       isActing={isActing}
       runAction={runAction}
@@ -1802,6 +1823,7 @@ export const BoardControllerContent = () => {
               }
             >
               <BoardToolsPanelBody
+                canAdministerBoards={canAdministerBoards === true}
                 churchId={churchId || ""}
                 restreamSession={restreamSession}
                 handleCopy={handleCopy}
@@ -1944,9 +1966,13 @@ export const BoardControllerContent = () => {
 
           {db && !selectedAlias && !isLoading && (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center">
-              <p className="text-lg font-semibold">Create a board to get started.</p>
+              <p className="text-lg font-semibold">
+                {canAdministerBoards ? "Create a board to get started." : "No discussion boards are available."}
+              </p>
               <p className="max-w-sm text-sm text-gray-300">
-                Use the create form to add your first discussion board.
+                {canAdministerBoards
+                  ? "Use the create form to add your first discussion board."
+                  : "Ask a church admin to create a discussion board."}
               </p>
             </div>
           )}
@@ -1987,6 +2013,7 @@ export const BoardControllerContent = () => {
                 )}
               >
                 <BoardToolsPanelBody
+                canAdministerBoards={canAdministerBoards === true}
                   churchId={churchId || ""}
                   restreamSession={restreamSession}
                   handleCopy={handleCopy}

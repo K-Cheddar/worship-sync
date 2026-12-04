@@ -15,6 +15,11 @@ import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import Input from "../components/Input/Input";
 import TextArea from "../components/TextArea/TextArea";
 import { createBoardPost, deleteOwnBoardPost, updateOwnBoardPost } from "../boards/api";
+import {
+  getBoardPostOwnerCredential,
+  removeBoardPostOwnerCredential,
+  storeBoardPostOwnerCredential,
+} from "../boards/boardPostOwnerCredentials";
 import { useBoardData } from "../boards/useBoardData";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
 import { BoardModeratorReplyBadge } from "../boards/BoardModeratorReplyBadge";
@@ -76,6 +81,7 @@ const BoardPage = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [displayNameError, setDisplayNameError] = useState("");
   const [postSubmitError, setPostSubmitError] = useState("");
+  const [postOwnerNotice, setPostOwnerNotice] = useState("");
   const [displayNameModalOpen, setDisplayNameModalOpen] = useState(false);
   const [displayNameDraft, setDisplayNameDraft] = useState("");
   const [editPost, setEditPost] = useState<DBBoardPost | null>(null);
@@ -85,6 +91,7 @@ const BoardPage = () => {
   const [deletePost, setDeletePost] = useState<DBBoardPost | null>(null);
   const [deletePostError, setDeletePostError] = useState("");
   const [isDeletingPost, setIsDeletingPost] = useState(false);
+  const [, setOwnerCredentialRevision] = useState(0);
 
   useBoardEventStream(aliasId, (event) => {
     if (event.type === "connected") return;
@@ -259,11 +266,25 @@ const BoardPage = () => {
     setIsSubmitting(true);
     setPostSubmitError("");
     try {
-      await createBoardPost(aliasId, {
+      const result = await createBoardPost(aliasId, {
         author,
         authorId: participantId,
         text,
+        ...(alias?.currentBoardId ? { expectedBoardId: alias.currentBoardId } : {}),
       });
+      if (result.ownerCredential && result.post?._id && result.post.boardId) {
+        const stored = storeBoardPostOwnerCredential({
+          aliasId,
+          postDocId: result.post._id,
+          boardId: result.post.boardId,
+          credential: result.ownerCredential,
+          expiresAt: result.ownerCredentialExpiresAt,
+        });
+        setOwnerCredentialRevision((revision) => revision + 1);
+        setPostOwnerNotice(stored
+          ? "Edit access stays in this tab. Keep it open to edit or delete your post."
+          : "This browser could not save edit access. Ask a moderator for help if your post needs a change.");
+      }
       setText("");
     } catch (nextError) {
       setPostSubmitError(
@@ -275,8 +296,8 @@ const BoardPage = () => {
   };
 
   const attendeePosts = useMemo(
-    () => getBoardPostsForAttendeeView(posts, { authorId: participantId }),
-    [participantId, posts],
+    () => getBoardPostsForAttendeeView(posts),
+    [posts],
   );
 
   const postsScrollTrigger = useMemo(
@@ -288,22 +309,16 @@ const BoardPage = () => {
     resetKey: aliasId,
   });
 
-  const isCurrentUserPost = (postAuthor: string) => {
-    if (!nameLocked) return false;
-    const mine = author.trim();
-    if (!mine) return false;
-    return postAuthor.trim().toLowerCase() === mine.toLowerCase();
-  };
+  const getPostOwnerCredential = (post: DBBoardPost) =>
+    getBoardPostOwnerCredential({
+      aliasId,
+      postDocId: post._id,
+      boardId: post.boardId,
+    });
 
-  const isMyPost = (post: DBBoardPost) => {
-    if (isBoardPostOwnedByParticipant(post, { authorId: participantId })) {
-      return true;
-    }
-    return isCurrentUserPost(post.author);
-  };
+  const isMyPost = (post: DBBoardPost) => Boolean(getPostOwnerCredential(post));
 
-  const canMutatePost = (post: DBBoardPost) =>
-    isBoardPostOwnedByParticipant(post, { authorId: participantId });
+  const canMutatePost = (post: DBBoardPost) => isMyPost(post);
 
   const openEditPostModal = (post: DBBoardPost) => {
     setEditPost(post);
@@ -323,8 +338,12 @@ const BoardPage = () => {
     setIsSavingEdit(true);
     setEditPostError("");
     try {
+      const ownerCredential = getPostOwnerCredential(editPost);
+      if (!ownerCredential) {
+        throw new Error("This older post needs help from a moderator before it can be changed.");
+      }
       await updateOwnBoardPost(aliasId, editPost._id, {
-        authorId: participantId,
+        ownerCredential,
         text: editPostText,
       });
       closeEditPostModal();
@@ -349,9 +368,15 @@ const BoardPage = () => {
     setIsDeletingPost(true);
     setDeletePostError("");
     try {
+      const ownerCredential = getPostOwnerCredential(deletePost);
+      if (!ownerCredential) {
+        throw new Error("This older post needs help from a moderator before it can be changed.");
+      }
       await deleteOwnBoardPost(aliasId, deletePost._id, {
-        authorId: participantId,
+        ownerCredential,
       });
+      removeBoardPostOwnerCredential(aliasId, deletePost._id);
+      setOwnerCredentialRevision((revision) => revision + 1);
       closeDeletePostModal();
       void loadPosts();
     } catch (nextError) {
@@ -601,34 +626,23 @@ const BoardPage = () => {
               <div className="space-y-4 pb-2">
                 {attendeePosts.map((post) => {
                   const isMine = isMyPost(post);
+                  const isLegacyParticipantPost =
+                    !canMutatePost(post) &&
+                    isBoardPostOwnedByParticipant(post, { authorId: participantId });
                   const isModeratorToolPost = isWorshipSyncModeratorBoardPost(post);
-                  const isHiddenFromOthers =
-                    post.hidden && isBoardPostOwnedByParticipant(post, {
-                      authorId: participantId,
-                    });
-                  const showAsMine = isMine && !isHiddenFromOthers;
+                  const showAsMine = isMine;
                   const showPostActions =
                     nameLocked && canMutatePost(post);
                   return (
                     <article
                       key={post._id}
-                      aria-label={
-                        isHiddenFromOthers
-                          ? "Your post, hidden from others by a moderator"
-                          : undefined
-                      }
                       className={cn(
                         "rounded-xl border p-5 shadow-lg",
-                        isHiddenFromOthers &&
-                        "border-dashed border-stone-500/70 bg-stone-950/90 ring-1 ring-stone-600/40",
-                        !isHiddenFromOthers &&
                         showAsMine &&
                         "border-amber-500/45 bg-amber-950/30 ring-1 ring-amber-500/25",
-                        !isHiddenFromOthers &&
                         !showAsMine &&
                         isModeratorToolPost &&
                         "border-amber-500/35 bg-stone-900/85 ring-1 ring-amber-500/20",
-                        !isHiddenFromOthers &&
                         !showAsMine &&
                         !isModeratorToolPost &&
                         "border-stone-700 bg-stone-900/85",
@@ -639,11 +653,8 @@ const BoardPage = () => {
                           <span
                             className={cn(
                               "font-semibold",
-                              isHiddenFromOthers && "text-stone-400",
-                              !isHiddenFromOthers &&
                               showAsMine &&
                               "text-amber-100",
-                              !isHiddenFromOthers &&
                               !showAsMine &&
                               getBoardAuthorNameColorClass(post),
                             )}
@@ -656,11 +667,6 @@ const BoardPage = () => {
                           {isMine && (
                             <span className="rounded-full bg-amber-500/25 px-2 py-0.5 text-xs font-semibold text-amber-200">
                               You
-                            </span>
-                          )}
-                          {isHiddenFromOthers && (
-                            <span className="rounded-full border border-stone-500/60 bg-stone-900/90 px-2 py-0.5 text-xs font-semibold text-stone-300">
-                              Hidden from others
                             </span>
                           )}
                           {typeof post.editedAt === "number" && (
@@ -704,6 +710,11 @@ const BoardPage = () => {
                         text={post.text}
                         isMine={showAsMine}
                       />
+                      {isLegacyParticipantPost && (
+                        <p className="mt-3 text-xs text-stone-400">
+                          Editing isn’t available for this post in this tab. Ask a moderator for help.
+                        </p>
+                      )}
                     </article>
                   );
                 })}
@@ -801,6 +812,11 @@ const BoardPage = () => {
                   </p>
                 )}
               </div>
+              {postOwnerNotice ? (
+                <p className="text-xs text-stone-400" role="status">
+                  {postOwnerNotice}
+                </p>
+              ) : null}
               <TextArea
                 value={text}
                 onChange={(value) => setText(value)}

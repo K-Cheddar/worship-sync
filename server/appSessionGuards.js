@@ -1,3 +1,5 @@
+import { effectiveBoardAccess } from "./boardAccessPolicy.js";
+
 /**
  * App-session middleware used by boards admin, song-audio, and related mounts.
  * Extracted so authz branches can be unit-tested without booting server.js.
@@ -33,6 +35,8 @@ export const createAppSessionGuards = ({
           access: bootstrap.controllerAccess ?? bootstrap.appAccess ?? "view",
           churchId: bootstrap.churchId || "",
           role: bootstrap.role || "member",
+          permissions: bootstrap.permissions || {},
+          boardAccess: effectiveBoardAccess(bootstrap),
           workstationTokenProvided:
             bootstrap.sessionKind === "workstation" &&
             String(req.headers?.["x-workstation-token"] || "").trim() !== "",
@@ -58,10 +62,27 @@ export const createAppSessionGuards = ({
   };
 
   const requireChurchAdmin = (req, res, next) => {
-    if (req.appSession?.role !== "admin") {
+    if (
+      req.appSession?.sessionKind !== "human" ||
+      req.appSession?.role !== "admin"
+    ) {
       return res.status(403).json({
         error: "A church admin must manage this connection.",
       });
+    }
+    next();
+  };
+
+  const requireBoardModeration = (req, res, next) => {
+    if (req.appSession?.boardAccess?.moderate !== true) {
+      return res.status(403).json({ error: "Board moderation access is required." });
+    }
+    next();
+  };
+
+  const requireBoardAdministration = (req, res, next) => {
+    if (req.appSession?.boardAccess?.administer !== true) {
+      return res.status(403).json({ error: "Board administration access is required." });
     }
     next();
   };
@@ -148,6 +169,8 @@ export const createAppSessionGuards = ({
     requireMutationCsrf,
     requireFullAppAccess,
     requireChurchAdmin,
+    requireBoardModeration,
+    requireBoardAdministration,
     requireSongAudioEditAccess,
     assertSongAudioChurchAccess,
     requireChurchResourceBrowseAccess,

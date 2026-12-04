@@ -160,22 +160,57 @@ test("requireFullAppAccess allows full and blocks view", async () => {
   assert.match(String(blocked.res.payload?.error || ""), /full access/i);
 });
 
-test("requireChurchAdmin allows admins and blocks other church members", async () => {
+test("board moderation is independent while destructive administration stays inherited", async () => {
+  const cases = [
+    ["admin", { sessionKind: "human", role: "admin", controllerAccess: "view" }, true, true],
+    ["full controller", { sessionKind: "human", role: "member", controllerAccess: "full" }, true, true],
+    ["standalone moderator", { sessionKind: "human", role: "member", controllerAccess: "none", permissions: { boards: { moderate: true } } }, true, false],
+    ["music only", { sessionKind: "human", role: "member", controllerAccess: "music", permissions: { boards: { moderate: false } } }, false, false],
+    ["full workstation", { sessionKind: "workstation", appAccess: "full" }, true, true],
+    ["view workstation", { sessionKind: "workstation", appAccess: "view" }, false, false],
+  ];
+  for (const [name, principal, mayModerate, mayAdminister] of cases) {
+    const guards = createAppSessionGuards({
+      resolveRequestBootstrap: async () => ({
+        authenticated: true,
+        churchId: "church_1",
+        database: "db_church_1",
+        ...principal,
+      }),
+    });
+    const { requireAppSession, requireBoardModeration, requireBoardAdministration } = guards;
+    const request = {};
+    const session = await runMiddleware(requireAppSession, request);
+    assert.equal(session.nextCalled, true, `${name} must authenticate`);
+    const moderation = await runMiddleware(requireBoardModeration, request);
+    const administration = await runMiddleware(requireBoardAdministration, request);
+    assert.equal(moderation.nextCalled, mayModerate, `${name} moderation`);
+    assert.equal(administration.nextCalled, mayAdminister, `${name} administration`);
+  }
+});
+
+test("requireChurchAdmin allows human admins and blocks members or device sessions", async () => {
   const { requireChurchAdmin } = createAppSessionGuards({
     resolveRequestBootstrap: async () => ({}),
   });
 
   const allowed = await runMiddleware(requireChurchAdmin, {
-    appSession: { role: "admin" },
+    appSession: { sessionKind: "human", role: "admin" },
   });
   assert.equal(allowed.nextCalled, true);
 
   const blocked = await runMiddleware(requireChurchAdmin, {
-    appSession: { role: "member" },
+    appSession: { sessionKind: "human", role: "member" },
   });
   assert.equal(blocked.nextCalled, false);
   assert.equal(blocked.res.statusCode, 403);
   assert.match(String(blocked.res.payload?.error || ""), /church admin/i);
+
+  const deviceBlocked = await runMiddleware(requireChurchAdmin, {
+    appSession: { sessionKind: "workstation", role: "admin" },
+  });
+  assert.equal(deviceBlocked.nextCalled, false);
+  assert.equal(deviceBlocked.res.statusCode, 403);
 });
 
 test("requireSongAudioEditAccess allows full and music, blocks view", async () => {

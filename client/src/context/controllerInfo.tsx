@@ -84,6 +84,7 @@ import {
   type StartupReplicationRun,
 } from "../utils/startupDiagnostics";
 import { installBoundedRevisionWrites } from "../utils/revisionReplication";
+import { hasControllerAccess } from "../utils/accessTiers";
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -486,6 +487,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     userId,
     device,
     loginState,
+    access,
+    canModerateBoards,
+    canViewTeams,
+    canViewServices,
     logout,
     setLoginState,
     login,
@@ -498,10 +503,18 @@ const ControllerInfoProvider = ({ children }: any) => {
     location.pathname === "/login" || location.pathname.startsWith("/login/");
   const startupDiagnosticMode = getStartupDiagnosticMode();
   const startupDatabasePlan = resolveStartupDatabasePlan(startupDiagnosticMode);
+  const isBoardOnlySession =
+    location.pathname === "/boards/controller" &&
+    isAuthenticatedSession &&
+    canModerateBoards === true &&
+    !hasControllerAccess(access) &&
+    !canViewTeams &&
+    !canViewServices;
   const shouldInitializeControllerData =
     (isAuthenticatedSession || isGuestSession) &&
     location.pathname !== "/" &&
     !isLoginAuthSurface &&
+    !isBoardOnlySession &&
     (startupDatabasePlan.content || startupDatabasePlan.bible);
   const shouldInitializeContentDatabase =
     shouldInitializeControllerData && startupDatabasePlan.content;

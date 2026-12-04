@@ -9,6 +9,7 @@ import {
   getWorkstationToken,
   getDisplayToken,
 } from "../utils/authStorage";
+import { publishAuthorizationLeaseFromResponse } from "../utils/restrictedAuthorizationLease";
 import {
   isAuthenticatedSessionExpected,
   notifyAuthError,
@@ -181,7 +182,7 @@ const readJsonResponse = async <T>(response: Response) => {
 };
 
 /** Adds the credentials shared by authenticated WorshipSync API requests. */
-export const authenticatedApiFetch = (
+export const authenticatedApiFetch = async (
   path: string,
   options: RequestInit = {},
   extraHeaders?: Record<string, string>,
@@ -214,11 +215,41 @@ export const authenticatedApiFetch = (
     setHeader("x-csrf-token", csrfToken);
   }
 
-  return fetch(`${getApiBasePath()}${path}`, {
+  const response = await fetch(`${getApiBasePath()}${path}`, {
     credentials: "include",
     ...options,
     headers,
   });
+  publishAuthorizationLeaseFromResponse(response);
+  return response;
+};
+
+/**
+ * Raw authenticated fetch for streaming responses. Unlike apiFetch, this keeps
+ * the successful response body untouched, while still using the established
+ * session-recovery flow once after a 401.
+ */
+export const authenticatedStreamFetch = async (
+  path: string,
+  options: RequestInit = {},
+  extraHeaders?: Record<string, string>,
+) => {
+  const response = await authenticatedApiFetch(path, options, extraHeaders);
+  if (
+    response.status !== 401 ||
+    !isAuthenticatedSessionExpected() ||
+    options.signal?.aborted
+  ) return response;
+
+  await response.body?.cancel().catch(() => {});
+  let recovered = false;
+  try {
+    recovered = await requestAuthRecovery();
+  } catch {
+    recovered = false;
+  }
+  if (!recovered || options.signal?.aborted) return response;
+  return authenticatedApiFetch(path, options, extraHeaders);
 };
 
 const performApiRequest = async <T>(
@@ -3067,10 +3098,11 @@ export const createAdminInvite = async (churchId: string, body: JsonBody) =>
  * Invites a roster member to create an account, binding the invite to their
  * member record so accepting it establishes the link.
  *
- * Access is deliberately minimal and set here rather than by the caller: the
- * generic invite endpoint defaults to `admin` / `full`, which would hand a band
- * member the whole console. A volunteer needs an identity, not permissions —
- * their own schedule becomes visible with the member self-service scope.
+ * Access is deliberately minimal and set here rather than by the caller. The
+ * generic invite endpoint requires an explicit role; this helper chooses the
+ * member role with no Controller or global Teams/Services access. A volunteer
+ * needs an identity, not permissions — their own schedule comes from the
+ * member self-service scope.
  *
  * Requires an admin session server-side, so a teams-editor who is not an admin
  * will be refused.
