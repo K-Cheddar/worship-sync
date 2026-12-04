@@ -25,7 +25,7 @@ Use the hosting provider’s secret manager. Verify presence, scope, and access 
 | Server-side Cloudinary | `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` |
 | Automatic email | `SCHEDULING_AUTOMATION_EMAIL_ENABLED` (default `false`), `RESEND_API_KEY`, `RESEND_FROM_EMAIL`, optional `RESEND_FROM_NAME` |
 | Automatic SMS and Twilio callbacks | `SCHEDULING_AUTOMATION_SMS_ENABLED` (default `false`), `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WEBHOOK_AUTH_TOKENS_JSON`, `TWILIO_INBOUND_CALLBACK_URL`, `TWILIO_STATUS_CALLBACK_URL` |
-| Twilio sender | `TWILIO_MESSAGING_SERVICE_SID` or one supported sender variable: `TWILIO_SMS_FROM_NUMBER`, `TWILIO_FROM_NUMBER`, or `TWILIO_PHONE_NUMBER` |
+| Church-specific Twilio sender | The Messaging Service SID and sender phone number are stored on that church's `churchMessagingConfigs/{churchId}` record and verified against Twilio. Set them with `--messaging-service-sid` and `--sender-phone-number` in the revisioned CLI. There is no supported global sender environment-variable fallback. |
 | Operator attribution | `PLATFORM_OPERATOR_ID` (non-secret operator identifier) |
 
 `AUTH_VOLUNTEER_PORTAL_SECRET` must be a stable dedicated secret of at least 32 random bytes, shared across server processes and distinct from `AUTH_SESSION_SECRET`. `AUTH_APP_BASE_URL` must be the canonical public HTTPS origin. Cloudinary credentials stay server-only; do not use `VITE_CLOUDINARY_*` variables. Twilio webhook tokens are per-account and must not be reused across accounts. Follow the account-specific rotation procedure in `docs/church-sms-onboarding.md`.
@@ -98,21 +98,33 @@ Configuration edits are previews until `--apply` is supplied. Every write requir
 ## 6. Prepare one controlled staging pilot
 
 1. Deploy the reviewed server and web build to staging. Confirm same-origin API routing, canonical HTTPS, session behavior, `AUTH_APP_BASE_URL`, WebAuth/session secrets, and browser-deny Firestore rules.
-2. Start with email/SMS environment gates off. Use a dedicated Twilio test account or a clearly controlled staging subaccount and explicitly approved test numbers. Never use a congregational distribution list.
+2. Start with email/SMS environment gates off. Use a dedicated Twilio test account or a clearly controlled staging subaccount. Initial provider send verification must use explicitly controlled **test-only** email addresses and phone numbers; do not use congregational recipients or distribution lists.
+
+### Processor CLI contract
+
+The processor accepts exactly one execution mode: `--dry-run` (the default when no mode is supplied), `--execute`, or `--live`. Named options use the `--name=value` form and may appear only once:
+
+- `--church=<id>`
+- `--team=<id>` (requires `--church`)
+- `--period=YYYY-MM` (requires `--church` and `--team`)
+- `--cycle=<id>`
+- `--limit=<n>` (whole number from 1 through 100; defaults to 100)
+
+`--limit` caps the number of scheduling **actions** admitted for processing. One action may fan out to multiple recipients or messages, so `--limit=1` is not a one-recipient or one-message guarantee.
 3. Run the processor dry-run. It is read-only and does not acquire/write the execution lease:
 
    ```powershell
    node --import tsx scripts/process-scheduling-automation.js --dry-run --church=<CHURCH_ID> --limit=10
    ```
 
-   Inspect only safe counts, due actions, scope, and deferred work. Do not copy contact-bearing output into artifacts.
-4. If the run plan is correct, `--execute` writes cycle/action/form/recipient state but makes no provider calls:
+   Inspect only safe counts, due actions, scope, and deferred work. `--limit=10` caps actions, not recipients or messages. Do not copy contact-bearing output into artifacts.
+4. If the run plan is correct, `--execute` writes cycle/action/form/recipient state but makes no provider calls. Its limit is also an action limit:
 
    ```powershell
    node --import tsx scripts/process-scheduling-automation.js --execute --church=<CHURCH_ID> --limit=10
    ```
 
-5. Verify a fresh dry-run sees only intended pending work. For provider testing, use an explicit staging change approval and a controlled address/number. `--live` can persist work and send messages when every server, church, team, purpose, consent, and provider gate is open:
+5. Verify a fresh dry-run sees only intended pending work. Initial provider send testing must use explicitly controlled **test-only** email addresses and phone numbers under an approved staging change. `--live` can persist work and send messages when every server, church, team, purpose, consent, and provider gate is open. `--limit=1` still permits one action to reach multiple recipients or messages:
 
    ```powershell
    node --import tsx scripts/process-scheduling-automation.js --live --church=<CHURCH_ID> --limit=1
@@ -127,7 +139,7 @@ Configuration edits are previews until `--apply` is supplied. Every write requir
 3. Enable manual SMS only after the church’s verified provider configuration and manual-sending readiness have been reviewed. Manual SMS is separate from automatic SMS authorization.
 4. Keep `SCHEDULING_AUTOMATION_EMAIL_ENABLED=false` and `SCHEDULING_AUTOMATION_SMS_ENABLED=false` until the pilot owner approves each channel. Enable email and SMS through their separate server gates and church-level controls.
 5. For automatic SMS, authorize it through the existing church-admin setting, then choose only the specific implemented purpose/channel required for the pilot. Published schedules, availability requests/follow-ups, assignment confirmations, and upcoming reminders have independent controls. Do not infer automatic authorization from Twilio registration, a manual SMS setting, email activation, or another SMS purpose. Replacement invitations remain explicitly reviewed/manual.
-6. Start with one church and `--limit=1`. Verify the action, intent, attempt, segment estimate, provider SID/status, consent record, and accepted/uncertain/retryable result before increasing scope. The CLI hard limit is 100 actions; the processor budget is eight minutes. Automatic SMS shares a per-invocation limit of 10 recipient requests and 30 estimated segments. Published-schedule operations retain their 200-recipient/400-assignment-slot bounds.
+6. Start with one church and `--limit=1`, using controlled test-only recipients for initial provider verification. This limits scheduling actions, not individual recipients or messages; verify the action, intent, attempt, segment estimate, provider SID/status, consent record, and accepted/uncertain/retryable result before increasing scope. The CLI hard limit is 100 actions; the processor budget is eight minutes. Automatic SMS shares a per-invocation limit of 10 recipient requests and 30 estimated segments. Published-schedule operations retain their 200-recipient/400-assignment-slot bounds.
 7. Monitor Heroku process completion/overlap, processor lease events, due/claimed/review-required work, email intent outcomes, SMS attempts and callbacks, contact-index coverage, provider errors, opt-outs, segment estimates, and staging/prod authentication/error rates. Message segments are sizing estimates, not provider billing totals.
 
 ## 8. Emergency disable and rollback

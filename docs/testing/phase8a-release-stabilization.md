@@ -17,6 +17,8 @@
 
 The controlled Phase 8B rollout sequence is in [the rollout runbook](phase8b-rollout-runbook.md). It remains a prepared procedure; it does not authorize operations.
 
+The later release-tooling investigation, local version-preparation change, fresh audit attempts, and current RC/staging/production verdicts are recorded in [the Phase 8A.1 closeout](phase8a1-release-tooling-closeout.md). That closeout is the current authority for the npm release-tooling blocker.
+
 ## Stabilization completed
 
 ### Volunteer availability and schedule operations
@@ -63,7 +65,9 @@ The PDF.js update changes the test teardown API. The Planning Center PDF regress
 | Client | 30 | 0 | 0 | 29 | 1 | 0 |
 | Root/server/release tools | 33 | 0 | 2 | 31 | 0 | 1 |
 
-The client high-severity DOMPurify issue is closed in the final audit. The root high findings are in the nested `npm@11.21.3` CLI and its bundled `tar@7.5.22` below `@semantic-release/npm@13.2.0`. The audit’s available automated fix proposes `@semantic-release/npm@10.0.6`, a major downgrade. That trial was evaluated and reverted because it produced two critical and 27 high findings across the root tree. No root release-tooling downgrade is retained. A security owner must approve a safe toolchain remediation before an RC can receive a GO.
+The client high-severity DOMPurify issue is closed in the Phase 8A audit. The root high findings are in the nested `npm@11.21.3` CLI and its bundled `tar@7.5.22` below `@semantic-release/npm@13.2.0`. The Phase 8A audit proposed `@semantic-release/npm@10.0.6`; that major downgrade trial was reverted after it produced two critical and 27 high findings across the root tree. The Phase 8A.1 fresh audit proposed a separate `semantic-release@21.1.2` major downgrade, which selects the same older npm-plugin line and is not retained. The current findings and remediation review are detailed in the linked closeout. A security owner must approve a safe toolchain remediation before an RC can receive a GO.
+
+This is the successful Phase 8A audit snapshot, not a post-Phase 8A.1 audit result. Fresh root, production-only root, and client audits completed for Phase 8A.1 and returned current advisories; see the linked closeout for their exact counts, exit codes, and reports. Initial sandboxed requests that could not reach the npm advisory endpoint were superseded by those registry-backed results.
 
 The checked-in `dependabot-alerts.json` is a dated snapshot with 94 open records, last written Nov 20, 2026. It is not the final lockfile audit. It includes a high picomatch record for [an advisory GitHub withdrew on Nov 18](https://github.com/advisories/GHSA-fc5q-39xc-vjpf). Use the final `npm audit` results above for the current installed trees; keep the snapshot only as historical evidence.
 

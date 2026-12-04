@@ -1,20 +1,4 @@
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-/** Writes client/src/version.json so the release commit and web deploy use the new version. */
-function prepareVersionJson(pluginConfig, context) {
-  const version = context.nextRelease?.version;
-  if (!version) return;
-  const versionPath = path.join(__dirname, "client", "src", "version.json");
-  fs.writeFileSync(
-    versionPath,
-    JSON.stringify({ version }, null, 2),
-    "utf8"
-  );
-}
+import { prepareReleaseVersions } from "./scripts/prepare-release-versions.js";
 
 export default {
   branches: ["master"],
@@ -22,27 +6,15 @@ export default {
     "@semantic-release/commit-analyzer",
     "@semantic-release/release-notes-generator",
     "@semantic-release/changelog",
-    [
-      "@semantic-release/npm",
-      {
-        npmPublish: false,
-        pkgRoot: ".",
-      },
-    ],
-    [
-      "@semantic-release/npm",
-      {
-        npmPublish: false,
-        pkgRoot: "client",
-      },
-    ],
-    { prepare: prepareVersionJson },
+    { prepare: prepareReleaseVersions },
     [
       "@semantic-release/git",
       {
         assets: [
           "package.json",
+          "package-lock.json",
           "client/package.json",
+          "client/package-lock.json",
           "client/src/version.json",
           "CHANGELOG.md",
         ],
