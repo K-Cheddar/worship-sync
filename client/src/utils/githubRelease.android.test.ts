@@ -62,7 +62,6 @@ const loadSidecar = async (asset: { name?: string }) => {
 const verification = {
   loadAssetText: loadSidecar,
   expectedCertificateFingerprint: certificateFingerprint,
-  expectedAuthMode: "legacy",
 };
 
 describe("Android GitHub release discovery", () => {
@@ -94,7 +93,7 @@ describe("Android GitHub release discovery", () => {
       { channel: "test" },
       { versionName: "2.53.9" },
       { apk: "other.apk" },
-      { couchDbAuthMode: "scoped" },
+      { couchDbAuthMode: "unsupported" },
       { signingCertificateSha256: "c3".repeat(32) },
       { signingCertificateSha256: `zz${certificateFingerprint}` },
       { sha256: "d4".repeat(32) },
@@ -122,6 +121,29 @@ describe("Android GitHub release discovery", () => {
     })).resolves.toEqual({ status: "none" });
   });
 
+  it("accepts an officially signed scoped-mode update for a legacy-mode installation", async () => {
+    const metadata = JSON.parse(buildSidecars("2.55.0").metadata);
+    metadata.couchDbAuthMode = "scoped";
+    const sidecars = buildSidecars("2.55.0");
+    const result = await parseLatestAndroidReleaseList([release("2.55.0")], {
+      expectedCertificateFingerprint: certificateFingerprint,
+      loadAssetText: async (asset) => asset.name?.endsWith(".json")
+        ? JSON.stringify(metadata)
+        : sidecars.checksum,
+    });
+
+    expect(result).toEqual({
+      status: "available",
+      release: {
+        versionName: "2.55.0",
+        versionCode: 2_055_000,
+        apkUrl: "https://github.com/K-Cheddar/worship-sync/releases/download/v2.55.0/WorshipSync-Android-2.55.0.apk",
+        sha256: apkSha256,
+        signingCertificateSha256: certificateFingerprint,
+      },
+    });
+  });
+
   it("does not advertise releases with incomplete assets or an unavailable sidecar lookup", async () => {
     expect(await parseLatestAndroidReleaseList([{
       tag_name: "v2.54.0",
@@ -139,7 +161,6 @@ describe("Android GitHub release discovery", () => {
   it("does not advertise official APKs without a trusted official signing fingerprint", async () => {
     expect(await parseLatestAndroidReleaseList([release("2.54.0")], {
       loadAssetText: loadSidecar,
-      expectedAuthMode: "legacy",
       expectedCertificateFingerprint: "",
     })).toEqual({ status: "none" });
   });

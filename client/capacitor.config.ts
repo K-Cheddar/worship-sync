@@ -1,9 +1,10 @@
 import type { CapacitorConfig } from "@capacitor/cli";
+import { resolveCapacitorWebDirectory } from "./scripts/capacitor-build-staging.mjs";
 
 const config: CapacitorConfig = {
   appId: "net.worshipsync.app",
   appName: "WorshipSync",
-  webDir: "dist-capacitor",
+  webDir: resolveCapacitorWebDirectory(),
   server: {
     // Android serves local assets from this same-site host. Sharing the
     // worshipsync.net site with the API and CouchDB allows their secure,

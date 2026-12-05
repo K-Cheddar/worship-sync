@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   validateAndroidBuildConfig,
+  validateAndroidDevelopmentBuildConfig,
+  verifyAndroidDevelopmentAssets,
   verifyAndroidBackendAuthMode,
 } from "./verify-android-build-config.mjs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const validConfig = {
   VITE_FIREBASE_API_KEY: "public-firebase-api-key",
@@ -24,6 +29,65 @@ test("accepts public Firebase config, HTTPS CouchDB, and the production API defa
     apiOrigin: "https://www.worshipsync.net",
     couchDbOrigin: "https://db.example.com",
   });
+});
+
+test("validates the development API environment separately from production", () => {
+  const developmentConfig = {
+    VITE_CAPACITOR_API_URL: "https://local.worshipsync.net:5000/",
+    VITE_API_ENVIRONMENT: "development",
+  };
+  assert.deepEqual(validateAndroidDevelopmentBuildConfig(developmentConfig), {
+    apiEnvironment: "development",
+    apiOrigin: "https://local.worshipsync.net:5000",
+    apiBaseUrl: "https://local.worshipsync.net:5000/",
+  });
+  assert.throws(
+    () => validateAndroidDevelopmentBuildConfig({
+      ...developmentConfig,
+      VITE_CAPACITOR_API_URL: "https://www.worshipsync.net/",
+    }),
+    /development deployment targets the production API/,
+  );
+  assert.throws(
+    () => validateAndroidDevelopmentBuildConfig({
+      ...developmentConfig,
+      VITE_CAPACITOR_API_URL: "http://test.example.com/",
+    }),
+    /must use HTTPS/,
+  );
+  assert.throws(
+    () => validateAndroidDevelopmentBuildConfig({
+      ...developmentConfig,
+      VITE_CAPACITOR_API_URL: "https://test.example.com/?token=value",
+    }),
+    /without credentials, a query, or a fragment/,
+  );
+  assert.throws(
+    () => validateAndroidDevelopmentBuildConfig({
+      ...developmentConfig,
+      VITE_API_ENVIRONMENT: "production",
+    }),
+    /must set VITE_API_ENVIRONMENT=development/,
+  );
+});
+
+test("requires the development bundle to contain the validated API endpoint", () => {
+  const temporaryRoot = mkdtempSync(path.join(os.tmpdir(), "worshipsync-android-assets-"));
+  try {
+    const scriptDirectory = path.join(temporaryRoot, "assets");
+    mkdirSync(scriptDirectory, { recursive: true });
+    writeFileSync(path.join(scriptDirectory, "index.js"), 'const api="https://local.worshipsync.net:5000/";', "utf8");
+    assert.deepEqual(
+      verifyAndroidDevelopmentAssets(scriptDirectory, "https://local.worshipsync.net:5000/"),
+      { javascriptFileCount: 1 },
+    );
+    assert.throws(
+      () => verifyAndroidDevelopmentAssets(scriptDirectory, "https://test.example.com/"),
+      /do not contain the validated API endpoint/,
+    );
+  } finally {
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  }
 });
 
 test("rejects absent Firebase config and CouchDB endpoints with embedded credentials", () => {

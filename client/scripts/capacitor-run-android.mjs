@@ -8,6 +8,16 @@ const clientDir = path.resolve(scriptDir, "..");
 const argIndex = process.argv.indexOf("--serial");
 const requestedSerial = argIndex >= 0 ? process.argv[argIndex + 1] || "" : "";
 
+const validation = spawnSync(
+  process.execPath,
+  [path.join(scriptDir, "verify-android-build-config.mjs"), "--development"],
+  { cwd: clientDir, stdio: "inherit", env: process.env },
+);
+if (validation.error) throw validation.error;
+if (validation.status !== 0) {
+  throw new Error("Android development API and staged assets must be verified before installation.");
+}
+
 const findAdb = () => {
   const candidates = [
     process.env.ADB_PATH,

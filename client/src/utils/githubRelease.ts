@@ -47,8 +47,6 @@ const androidReleaseAssetsApiRoot = `https://api.github.com/repos/${GITHUB_REPO_
 const androidReleaseDownloadRoot = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}/releases/download`;
 const expectedAndroidReleaseCertificateSha256 =
   import.meta.env.VITE_ANDROID_RELEASE_CERT_SHA256 || "";
-const expectedAndroidReleaseAuthMode =
-  import.meta.env.VITE_COUCHDB_AUTH_MODE || "";
 const androidReleaseCacheMs = 15 * 60 * 1000;
 let androidReleaseCache: { expiresAt: number; result: AndroidReleaseLookup } | null = null;
 let androidReleaseRequest: Promise<AndroidReleaseLookup> | null = null;
@@ -187,7 +185,6 @@ const verifyAndroidReleaseSidecars = (
   metadataText: string,
   checksumText: string,
   expectedCertificateFingerprint: string,
-  expectedAuthMode: string,
 ): AndroidReleaseInfo | null => {
   let metadata: Record<string, unknown>;
   try {
@@ -214,7 +211,6 @@ const verifyAndroidReleaseSidecars = (
     metadata.apk !== candidate.apkName ||
     metadata.downloadOrigin !== "https://github.com" ||
     (metadata.couchDbAuthMode !== "legacy" && metadata.couchDbAuthMode !== "scoped") ||
-    (expectedAuthMode && metadata.couchDbAuthMode !== expectedAuthMode) ||
     !sha256 ||
     !signingCertificateSha256 ||
     !expectedCertificate ||
@@ -241,7 +237,6 @@ export const parseLatestAndroidReleaseList = async (
   options: {
     loadAssetText?: (asset: GitHubReleaseAsset) => Promise<string | null>;
     expectedCertificateFingerprint?: string;
-    expectedAuthMode?: string;
   } = {},
 ): Promise<AndroidReleaseLookup> => {
   const candidates = collectAndroidReleaseCandidates(releases);
@@ -262,7 +257,6 @@ export const parseLatestAndroidReleaseList = async (
       metadataText,
       checksumText,
       options.expectedCertificateFingerprint ?? expectedAndroidReleaseCertificateSha256,
-      options.expectedAuthMode ?? expectedAndroidReleaseAuthMode,
     );
     if (release) return { status: "available", release };
   }

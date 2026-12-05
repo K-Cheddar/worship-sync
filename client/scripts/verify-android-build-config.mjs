@@ -1,6 +1,9 @@
 import { loadEnv } from "vite";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY } from "./capacitor-build-staging.mjs";
+import { resolveAndroidDevelopmentEnvironment } from "./android-development-api.mjs";
 
 const requiredFirebaseKeys = [
   "VITE_FIREBASE_API_KEY",
@@ -11,6 +14,7 @@ const requiredFirebaseKeys = [
   "VITE_FIREBASE_MESSAGING_SENDER_ID",
   "VITE_FIREBASE_APP_ID",
 ];
+const productionApiHosts = new Set(["worshipsync.net", "www.worshipsync.net"]);
 
 export function validateAndroidBuildConfig(env) {
   const missing = requiredFirebaseKeys.filter((key) => !String(env[key] ?? "").trim());
@@ -77,6 +81,69 @@ export function validateAndroidBuildConfig(env) {
   return { authMode, apiOrigin: apiUrl.origin, couchDbOrigin: couchDbUrl.origin };
 }
 
+export function validateAndroidDevelopmentBuildConfig(env) {
+  const apiBase = String(env.VITE_CAPACITOR_API_URL ?? "").trim();
+  if (!apiBase) {
+    throw new Error("Android development build has no VITE_CAPACITOR_API_URL; use the local development API or an approved test API.");
+  }
+
+  let apiUrl;
+  try {
+    apiUrl = new URL(apiBase);
+  } catch {
+    throw new Error("Android development VITE_CAPACITOR_API_URL must be an absolute HTTPS URL.");
+  }
+  if (
+    apiUrl.protocol !== "https:" ||
+    apiUrl.username ||
+    apiUrl.password ||
+    apiUrl.search ||
+    apiUrl.hash
+  ) {
+    throw new Error("Android development VITE_CAPACITOR_API_URL must use HTTPS without credentials, a query, or a fragment.");
+  }
+  if (productionApiHosts.has(apiUrl.hostname.toLowerCase())) {
+    throw new Error(
+      `Android development deployment targets the production API (${apiUrl.origin}). Select the local development API or an approved test API before syncing or installing.`,
+    );
+  }
+  if (String(env.VITE_API_ENVIRONMENT ?? "").trim() !== "development") {
+    throw new Error("Android development build must set VITE_API_ENVIRONMENT=development.");
+  }
+
+  return {
+    apiEnvironment: "development",
+    apiOrigin: apiUrl.origin,
+    apiBaseUrl: apiUrl.href,
+  };
+}
+
+export function verifyAndroidDevelopmentAssets(directory, apiBaseUrl) {
+  const root = path.resolve(directory);
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    throw new Error(`Android development assets were not found at ${root}. Build the development Capacitor assets first.`);
+  }
+
+  const javascriptFiles = [];
+  const collect = (currentDirectory) => {
+    for (const entry of readdirSync(currentDirectory, { withFileTypes: true })) {
+      const target = path.join(currentDirectory, entry.name);
+      if (entry.isDirectory()) collect(target);
+      else if (entry.isFile() && entry.name.endsWith(".js")) javascriptFiles.push(target);
+    }
+  };
+  collect(root);
+  const endpointWasBuilt = javascriptFiles.some((file) =>
+    readFileSync(file, "utf8").includes(apiBaseUrl),
+  );
+  if (!endpointWasBuilt) {
+    throw new Error(
+      `Android development assets do not contain the validated API endpoint (${new URL(apiBaseUrl).origin}). Rebuild before syncing or installing.`,
+    );
+  }
+  return { javascriptFileCount: javascriptFiles.length };
+}
+
 export async function verifyAndroidBackendAuthMode(env, fetchImpl = fetch) {
   const config = validateAndroidBuildConfig(env);
   const apiBase = new URL(String(env.VITE_CAPACITOR_API_URL ?? "https://www.worshipsync.net/"));
@@ -118,12 +185,43 @@ export async function verifyAndroidBackendAuthMode(env, fetchImpl = fetch) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const envFiles = loadEnv("capacitor", process.cwd(), "");
-  const resolvedEnv = { ...envFiles, ...process.env };
-  void verifyAndroidBackendAuthMode(resolvedEnv).then((config) => {
-    console.log(`Android configuration is valid (API ${config.apiOrigin}; CouchDB ${config.couchDbOrigin}; auth mode ${config.authMode}).`);
-  }).catch((error) => {
-    console.error(error instanceof Error ? error.message : "Android production configuration is invalid.");
-    process.exitCode = 1;
-  });
+  const developmentBuild = process.argv.includes("--development");
+  const beforeBuild = process.argv.includes("--before-build");
+  const mode = developmentBuild ? "capacitor-development" : "capacitor";
+  const modeEnv = loadEnv(mode, process.cwd(), "");
+  const resolvedEnv = { ...modeEnv, ...process.env };
+
+  if (developmentBuild) {
+    try {
+      const developmentOverrides = loadEnv(mode, process.cwd(), "WORSHIPSYNC_ANDROID_DEV_API_URL");
+      const developmentEnvironment = resolveAndroidDevelopmentEnvironment({
+        processEnvironment: process.env,
+        modeEnvironment: developmentOverrides,
+      });
+      const config = validateAndroidDevelopmentBuildConfig({
+        ...resolvedEnv,
+        ...developmentEnvironment,
+      });
+      if (!beforeBuild) {
+        if (resolvedEnv.CAPACITOR_WEB_DIR !== CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY) {
+          throw new Error(`Android development deployment must sync ${CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY}; refusing to use another asset directory.`);
+        }
+        const assets = verifyAndroidDevelopmentAssets(CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY, config.apiBaseUrl);
+        console.log(`Android development API environment: Development (${config.apiBaseUrl}).`);
+        console.log(`Android development assets verified (${assets.javascriptFileCount} JavaScript files in ${CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY}).`);
+      } else {
+        console.log(`Android development build API environment: Development (${config.apiBaseUrl}).`);
+      }
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "Android development configuration is invalid.");
+      process.exitCode = 1;
+    }
+  } else {
+    void verifyAndroidBackendAuthMode(resolvedEnv).then((config) => {
+      console.log(`Android production API environment: Production (${config.apiOrigin}; CouchDB ${config.couchDbOrigin}; auth mode ${config.authMode}).`);
+    }).catch((error) => {
+      console.error(error instanceof Error ? error.message : "Android production configuration is invalid.");
+      process.exitCode = 1;
+    });
+  }
 }

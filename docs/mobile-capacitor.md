@@ -1,21 +1,25 @@
 # WorshipSync Capacitor development
 
-The Capacitor target builds the existing React application into `client/dist-capacitor`. Its application ID is `net.worshipsync.app`; the storage proof of concept keeps its separate identifier and project.
+The Capacitor target builds the existing React application into separate production and development stages: `client/dist-capacitor` and `client/dist-capacitor-development`. Its application ID is `net.worshipsync.app`; the storage proof of concept keeps its separate identifier and project.
 
 ## Android local development
 
-The existing `client/.env` remains the source for Firebase and CouchDB client configuration. `capacitor-development` defaults the app API to `https://local.worshipsync.net:5000/`; set `VITE_CAPACITOR_API_URL` only when deliberately selecting a different API endpoint.
+The existing `client/.env` remains the source for Firebase and CouchDB client configuration. Android development builds resolve their API independently: they use `https://local.worshipsync.net:5000/` by default, even when the shared `.env` contains production settings. To select an isolated remote test API, set `WORSHIPSYNC_ANDROID_DEV_API_URL` in the process environment or in the ignored `client/.env.capacitor-development.local` file. An explicit `VITE_CAPACITOR_API_URL` process override is also supported, but the build stops if it points to `worshipsync.net` or `www.worshipsync.net`. The checker prints the API environment and validates the built JavaScript before Capacitor sync or install.
 
 1. Install the existing public mkcert root CA in the Android emulator's user credential store. The debug network policy trusts user-installed CAs. Do not copy `local.worshipsync.net-key.pem` or the mkcert root private key into Android Studio or the app.
 2. From the repository root, run `npm run dev` (or `npm run dev:safe`). This starts the server and client and automatically watches for authorized Android emulators. The proxy starts after the local API health check succeeds, so you can launch an emulator before or after the development command. No emulator is required for normal web/server development.
-3. From `client`, run `npm run cap:run:android` when you choose to build, synchronize, and launch the Android app. The root development command does not launch Android Studio, build the Capacitor app, or start an emulator.
+3. From `client`, run `npm run cap:run:android` when you choose to build, synchronize, and launch the Android app. It builds and verifies the development stage, syncs that stage to Android, checks it again immediately before install, and refuses a production API target. The root development command does not launch Android Studio, build the Capacitor app, or start an emulator.
 4. Stop the root development command to restore each connected emulator's previous global proxy and remove its ADB reverse mapping. If ADB is unavailable, set `ADB_PATH`, `ANDROID_HOME`, or `ANDROID_SDK_ROOT`; the watcher will retry while web/server development continues. Set `WORSHIPSYNC_ANDROID_NETWORKING=false` in the environment or root `.env` to disable automatic Android networking. The default is enabled.
+
+`npm run cap:run:android` always selects the development asset stage. It does not take the API from the shared production `.env`; a development endpoint must be local or an explicitly configured non-production HTTPS host. For an unfinished song form, the client also keeps a local recovery draft scoped to its account, church, database, and create context. This recovers form fields; it does not establish offline database writes or replication.
 
 For troubleshooting, the standalone commands remain available from `client`: `npm run cap:network:android` starts the existing proxy for one selected device, and `npm run cap:network:android:cleanup` restores its saved settings after reconnecting that device. They accept `-- --serial emulator-5554` and `-- --adb C:\path\to\adb.exe` when needed. The automatic watcher and standalone helper share a process lock so they cannot launch duplicate proxy listeners.
 
 The helper validates `https://local.worshipsync.net:5000/api/version` with TLS verification enabled, routes that development hostname through `adb reverse tcp:8888 tcp:8888`, and checks Android's proxy readback. CONNECT requests to known external service domains (Firebase, Google APIs, CouchDB from `client/.env`, media providers, and other app integrations) are allowed on HTTPS port 443 only. External names must resolve exclusively to public IP addresses; the proxy pins each connection to a validated address to prevent DNS rebinding. Other hosts and ports are rejected. Add a custom public service host with `WORSHIPSYNC_ANDROID_PROXY_ALLOWED_HOSTS=host.example` as a comma-separated exact-host allowlist. Private, loopback, link-local, and reserved addresses remain blocked. The device's HTTPS connection still validates the destination certificate; the proxy does not intercept TLS. The helper uses the existing `%LOCALAPPDATA%/mkcert/rootCA.pem` as a trust root for its host-side health check when present. It includes no certificate or private key in the app.
 
 For local API development without external delivery or background dispatch, run `npm run dev:safe` from the repository root. It sets `WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY=true`, `WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS=true`, and disables bulk schedule SMS dispatch while starting the normal server and client; automatic Android networking follows the same default-on behavior and can be disabled with `WORSHIPSYNC_ANDROID_NETWORKING=false`. It explicitly selects legacy CouchDB auth for local compatibility unless `COUCHDB_AUTH_MODE` is already set; legacy mode is not tenant isolation and must not be treated as production remediation. Normal server startup requires an explicit `COUCHDB_AUTH_MODE=legacy` or `COUCHDB_AUTH_MODE=scoped` selection.
+
+For Android Studio development, first run the root `npm run dev` workflow and confirm the local API is ready. Then run `npm run cap:sync:android:dev --prefix client` before clicking Run in Android Studio. This always copies `dist-capacitor-development` into the native project. Open the project with `npm run cap:open:android --prefix client`. After any production packaging or production sync, run the development sync command again before using Android Studio's Run action.
 
 The Android network security override lives only under `app/src/debug`; release builds use normal platform certificate validation. Production Capacitor builds use `https://www.worshipsync.net/` by default and do not need the local proxy.
 
@@ -28,6 +32,7 @@ Android builds require a supported JDK. The generated Gradle 8.14.3 wrapper was 
 | Production Capacitor web assets | `npm run build:capacitor` |
 | Local development Capacitor assets | `npm run build:capacitor:dev` |
 | Build and sync Android | `npm run cap:sync:android` |
+| Build and sync local development Android assets | `npm run cap:sync:android:dev` |
 | Open Android Studio | `npm run cap:open:android` |
 | Build Android | `npm run cap:build:android` |
 | Build a signed production Android APK | `npm run android:release` (see [Android release packaging](android-release-packaging.md)) |
@@ -35,7 +40,7 @@ Android builds require a supported JDK. The generated Gradle 8.14.3 wrapper was 
 | Build and sync iOS | `npm run cap:sync:ios` |
 | Open Xcode | `npm run cap:open:ios` |
 
-Normal web, PWA, and Electron targets keep their existing build output and API URL behavior. Capacitor assets use a separate output directory, and the SQLite-compatible build defines `global` as `globalThis`.
+Normal web, PWA, and Electron targets keep their existing build output and API URL behavior. Development and production Capacitor assets use separate directories; production packaging still audits `dist-capacitor` before sync. Capacitor retains the `app.worshipsync.net` WebView origin, and the SQLite-compatible build defines `global` as `globalThis`.
 
 ## Native mobile feature scope
 
@@ -43,7 +48,7 @@ The app uses Capacitor's native-platform API to choose mobile capabilities. Scre
 
 Runtime surface capabilities in `client/src/utils/platformCapabilities.ts` distinguish desktop browser, mobile browser, installed PWA, Electron, and Capacitor. Responsive layout still follows the available width. Native Home keeps its supported navigation, About, and What's New actions; the Song Library shortcut follows the existing library-access permission. Native menus place the existing zoom control in Preferences > Appearance.
 
-Capacitor does not show browser or PWA install prompts, desktop installer downloads, web-version enforcement, service-worker update checks, or web-update badges. About reads the installed version and build from Capacitor and labels backend version separately. On Android, About checks the public WorshipSync GitHub releases for a stable APK with matching release metadata and checksum. It compares the APK's Android version code with the installed build and offers only a newer APK. A missing release or offline lookup does not block the app. The Android update check is separate from `/api/version`; refreshing the WebView does not install a native update. What's New remains available, with copy that does not present web releases as installable native updates. Google and Microsoft sign-in buttons remain hidden until a system-browser and app-link return flow is supported; email/password sign-in remains available.
+Capacitor does not show browser or PWA install prompts, desktop installer downloads, web-version enforcement, service-worker update checks, or web-update badges. About reads the installed version and build from Capacitor and labels backend version separately. Native development builds also show a sanitized API environment and origin in About; production builds do not show this diagnostic. On Android, About checks the public WorshipSync GitHub releases for a stable APK with matching release metadata and checksum. It compares the APK's Android version code with the installed build and offers only a newer APK. A missing release or offline lookup does not block the app. The Android update check is separate from `/api/version`; refreshing the WebView does not install a native update. What's New remains available, with copy that does not present web releases as installable native updates. Google and Microsoft sign-in buttons remain hidden until a system-browser and app-link return flow is supported; email/password sign-in remains available.
 
 In an Android browser, the Install menu keeps **Install web app** separate from **Download Android app**. The APK option appears only when a public stable release contains the official APK, metadata, and checksum assets. Native Android never shows the browser Install menu or PWA installation instructions; iOS browser and desktop browser options remain on their existing paths.
 

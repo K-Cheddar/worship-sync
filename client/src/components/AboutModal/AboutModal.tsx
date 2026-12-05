@@ -3,7 +3,7 @@ import { App } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
 import Modal from "../Modal/Modal";
 import Button from "../Button/Button";
-import { getAppVersion } from "../../utils/environment";
+import { getAppVersion, getDevelopmentApiSummary } from "../../utils/environment";
 import {
   getBuildTimeVersion,
   getServerVersion,
@@ -53,6 +53,9 @@ const AboutModal = ({
   updateReadyVersion = "",
 }: AboutModalProps) => {
   const capabilities = getPlatformCapabilities();
+  const developmentApiSummary = capabilities.nativeAppInfo
+    ? getDevelopmentApiSummary()
+    : null;
   const [version, setVersion] = useState<string>("");
   const [nativeBuildNumber, setNativeBuildNumber] = useState("");
   const [backendVersion, setBackendVersion] = useState<string | null>(null);
@@ -403,6 +406,9 @@ const AboutModal = ({
         </p>
         {capabilities.nativeAppInfo && nativeBuildNumber ? (
           <p className="text-gray-400 mb-2 text-sm">Build {nativeBuildNumber}</p>
+        ) : null}
+        {developmentApiSummary ? (
+          <p className="text-gray-400 mb-2 text-sm">{developmentApiSummary}</p>
         ) : null}
         {capabilities.nativeAppInfo && backendVersion ? (
           <p className="text-gray-400 mb-4 text-sm">Backend version {backendVersion}</p>

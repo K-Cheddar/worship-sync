@@ -145,6 +145,16 @@ export const getApiBasePath = (): string => {
   return import.meta.env.VITE_API_BASE_PATH || "/";
 };
 
+/** Display a sanitized API origin in native development builds for diagnostics. */
+export const getDevelopmentApiSummary = (): string | null => {
+  if (!import.meta.env.DEV || !isCapacitorNative()) return null;
+  try {
+    return `API environment: Development (${new URL(getApiBasePath()).origin})`;
+  } catch {
+    return "API environment: Development (endpoint unavailable)";
+  }
+};
+
 /** Resolve an API path without ever treating the bundled WebView asset origin as the API. */
 export const getApiUrl = (path: string): string => {
   const base = getApiBasePath();

@@ -8,6 +8,7 @@ import * as versionUtils from "../../utils/versionUtils";
 import * as serviceWorkerRegistration from "../../serviceWorkerRegistration";
 import * as githubRelease from "../../utils/githubRelease";
 import * as androidExternalBrowser from "../../utils/androidExternalBrowser";
+import * as environment from "../../utils/environment";
 
 jest.mock("@capacitor/app", () => ({
   App: { getInfo: jest.fn() },
@@ -54,6 +55,27 @@ describe("AboutModal on native", () => {
     expect(await screen.findByText("Version information unavailable")).toBeInTheDocument();
     expect(screen.queryByText(/Build/)).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Get latest version" })).not.toBeInTheDocument();
+  });
+
+  it("shows the sanitized API environment in a native development build", async () => {
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    jest.spyOn(environment, "getDevelopmentApiSummary").mockReturnValue(
+      "API environment: Development (https://local.worshipsync.net:5000)",
+    );
+    jest.mocked(App.getInfo).mockResolvedValue({
+      name: "WorshipSync",
+      id: "net.worshipsync.app",
+      version: "2.54.0",
+      build: "2054000",
+    });
+    jest.spyOn(githubRelease, "fetchLatestAndroidRelease").mockResolvedValue({ status: "none" });
+    jest.spyOn(versionUtils, "getServerVersion").mockResolvedValue(null);
+
+    render(<AboutModal isOpen onClose={jest.fn()} />);
+
+    expect(await screen.findByText("API environment: Development (https://local.worshipsync.net:5000)")).toBeInTheDocument();
   });
 
   it("offers only a newer published APK and keeps Android and backend versions separate", async () => {

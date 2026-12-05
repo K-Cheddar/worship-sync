@@ -24,6 +24,7 @@ export const getApiBasePath = jest.fn(() => "/");
 export const getApiUrl = jest.fn((path: string) =>
   `${getApiBasePath()}${path.replace(/^\/+/, "")}`,
 );
+export const getDevelopmentApiSummary = jest.fn(() => null);
 export const getIsDev = jest.fn(() => Promise.resolve(false));
 export const getPlatform = jest.fn(() => Promise.resolve(null));
 export const getAppVersion = jest.fn(() => Promise.resolve(null));

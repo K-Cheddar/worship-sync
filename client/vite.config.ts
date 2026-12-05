@@ -1,10 +1,12 @@
-import { defineConfig, type PluginOption } from "vite";
+import { defineConfig, loadEnv, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 import { sentryVitePlugin } from "@sentry/vite-plugin";
 import { VitePWA } from "vite-plugin-pwa";
 import { resolve } from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import { resolveCapacitorBuildOutputDirectory } from "./scripts/capacitor-build-staging.mjs";
+import { resolveAndroidDevelopmentEnvironment } from "./scripts/android-development-api.mjs";
 
 const configDir = fileURLToPath(new URL(".", import.meta.url));
 
@@ -20,6 +22,15 @@ export default defineConfig(({ mode }) => {
     process.env.NODE_ENV = "production";
     process.env.VITE_API_BASE_PATH = "/";
     process.env.VITE_ELECTRON_API_URL = "";
+  }
+  if (isCapacitorDevelopmentBuild) {
+    const modeEnvironment = loadEnv(mode, configDir, "WORSHIPSYNC_ANDROID_DEV_API_URL");
+    const developmentEnvironment = resolveAndroidDevelopmentEnvironment({
+      processEnvironment: process.env,
+      modeEnvironment,
+    });
+    process.env.VITE_CAPACITOR_API_URL = developmentEnvironment.VITE_CAPACITOR_API_URL;
+    process.env.VITE_API_ENVIRONMENT = developmentEnvironment.VITE_API_ENVIRONMENT;
   }
   const enableSentryUpload =
     !isHerokuBuild && Boolean(process.env.SENTRY_AUTH_TOKEN);
@@ -69,7 +80,9 @@ export default defineConfig(({ mode }) => {
       // development hostnames and diagnostic source. Capacitor development
       // builds keep maps available for local debugging.
       sourcemap: !isHerokuBuild && mode !== "capacitor",
-      outDir: isCapacitorBuild ? "dist-capacitor" : "dist",
+      outDir: isCapacitorBuild
+        ? resolveCapacitorBuildOutputDirectory(mode)
+        : "dist",
       rollupOptions: {
         input: {
           index: resolve(configDir, "index.html"),
