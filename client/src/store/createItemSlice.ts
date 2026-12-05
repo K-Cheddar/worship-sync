@@ -5,6 +5,8 @@ import type { NormalizedLrclibTrack } from "../utils/lrclib";
 export type CreateItemState = {
   /** Changes whenever a complete draft is replaced or reset. */
   draftId: number;
+  /** Storage scope that currently owns this in-memory draft. */
+  draftOwnerKey?: string | null;
   name: string;
   type: ItemType;
   /**
@@ -31,6 +33,7 @@ const createDraftId = () => ++nextDraftId;
 
 export const initialCreateItemState: CreateItemState = {
   draftId: 0,
+  draftOwnerKey: null,
   name: "",
   type: "song",
   hasUserSelectedType: false,

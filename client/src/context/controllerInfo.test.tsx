@@ -192,6 +192,7 @@ const Probe = () => {
       <div data-testid="bible-progress">{context?.bibleDbProgress}</div>
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
       <div data-testid="startup-failure">{context?.startupInfo?.failure?.kind}</div>
+      <div data-testid="failure-message">{context?.startupInfo?.failure?.message}</div>
       <button type="button" onClick={() => context?.pullFromRemote()}>Pull</button>
     </div>
   );
@@ -1281,6 +1282,7 @@ describe("controller replication 413 batch policy", () => {
     });
     expect(screen.getByTestId("startup-stage")).toHaveTextContent("failed");
     expect(screen.getByTestId("progress")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("failure-message")).toHaveTextContent("Check that browser storage is available");
   });
 
   it("keeps automatic server retries going before exposing a recovery action", async () => {

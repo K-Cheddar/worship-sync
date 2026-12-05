@@ -70,6 +70,7 @@ jest.mock("../../utils/githubRelease", () => ({
   fetchLatestWindowsInstallerUrl: jest.fn(() => Promise.resolve(null)),
   fetchLatestMacInstallerUrl: jest.fn(() => Promise.resolve(null)),
   fetchLatestLinuxInstallerUrl: jest.fn(() => Promise.resolve(null)),
+  fetchLatestAndroidRelease: jest.fn(() => Promise.resolve({ status: "none" })),
 }));
 
 jest.mock("../../hooks/usePwaInstallPrompt", () => ({
@@ -178,7 +179,7 @@ describe("Home", () => {
     );
   });
 
-  it("removes controller and display navigation on native while keeping supported preparation tools", () => {
+  it("keeps supported controller navigation on native while hiding display outputs", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
@@ -205,10 +206,10 @@ describe("Home", () => {
       { profilesLoaded: false, displayOutputsLoaded: false },
     );
 
-    expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("status", { name: "Loading controller settings" })).not.toBeInTheDocument();
-    expect(screen.queryByText("Cached Presentation")).not.toBeInTheDocument();
-    expect(screen.queryByText("Cached Lobby")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Controllers" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Controllers" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText("Cached Presentation")).toBeInTheDocument();
+    expect(screen.getByText("Cached Lobby")).toBeInTheDocument();
     expect(screen.queryByText("Display outputs")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
 
@@ -216,7 +217,6 @@ describe("Home", () => {
     expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/plans");
     expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
     expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
-    expect(screen.getByRole("region", { name: "Service tools" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
     expect(readHomeNavigationMetadata("church-1")?.controllers[0]?.name).toBe("Cached Presentation");
   });
@@ -258,7 +258,7 @@ describe("Home", () => {
     expect(screen.getByRole("menuitem", { name: /Preferences/ })).toBeInTheDocument();
   });
 
-  it("keeps native supported cards behind the existing permissions and hides empty service tools", () => {
+  it("keeps controller and service cards behind their existing permissions while exposing read-only songs", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
@@ -283,9 +283,9 @@ describe("Home", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.queryByRole("region", { name: "Service tools" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Management" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /^Song Library/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
     expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
@@ -420,7 +420,7 @@ describe("Home", () => {
     expect(toggle).toBeChecked();
     expect(screen.getByText("Manage resources, access, teams, and services.")).toBeInTheDocument();
     expect(screen.getByText("View your assignments and prepare for services.")).toBeInTheDocument();
-    expect(screen.getByText("Run presentations, stream graphics, and displays.")).toBeInTheDocument();
+    expect(screen.getByText("Run presentations, overlays, and remote display outputs.")).toBeInTheDocument();
     expect(screen.getByText("Access shared files and church resources.")).toBeInTheDocument();
     expect(screen.getByText(getDefaultControllerProfileDescription("presentation"))).toBeInTheDocument();
     expect(screen.getByText("Links for room screens and streaming software.")).toBeInTheDocument();

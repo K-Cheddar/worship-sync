@@ -138,12 +138,14 @@ const renderPicker = (
     initialLyrics?: string;
     startInCreate?: boolean;
     controllerContext?: ReturnType<typeof createMockControllerContext>;
+    globalContext?: ReturnType<typeof createMockGlobalContext>;
   } = {},
 ) => {
   const onSelectSong = jest.fn();
   const onClose = jest.fn();
   const {
     controllerContext = createMockControllerContext(),
+    globalContext = createMockGlobalContext(),
     ...pickerProps
   } = props;
   render(
@@ -151,7 +153,7 @@ const renderPicker = (
       <MemoryRouter initialEntries={["/services/plan-123"]}>
         <LocationProbe />
         <ControllerInfoContext.Provider value={controllerContext as never}>
-          <GlobalInfoContext.Provider value={createMockGlobalContext() as never}>
+          <GlobalInfoContext.Provider value={globalContext as never}>
             <ServicePlanLibraryPicker
               isOpen
               onClose={onClose}
@@ -170,6 +172,7 @@ describe("ServicePlanLibraryPicker", () => {
   let getBoundingClientRectSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    localStorage.clear();
     jest.clearAllMocks();
     mockCreateNewSong.mockResolvedValue({
       _id: "song-new",
@@ -225,6 +228,27 @@ describe("ServicePlanLibraryPicker", () => {
     });
   });
 
+  it("keeps existing-song attachment available while hiding song creation from view-only users", async () => {
+    const user = userEvent.setup();
+    const { onSelectSong } = renderPicker(createPickerStore(), {
+      globalContext: createMockGlobalContext({ access: "view" }),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
+    });
+    expect(screen.getByText("You can attach existing songs here. Your access does not allow song creation or editing.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Create a new song/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
+
+    await attachSongNamed(user, "Living Hope");
+    expect(onSelectSong).toHaveBeenCalledWith({
+      kind: "library",
+      songId: "song-1",
+      songName: "Living Hope",
+    });
+  });
+
   it("shows songs from allSongDocs before the cache loading flag settles (Teams session)", async () => {
     renderPicker(
       createPickerStore({ isItemCacheLoading: true }),
@@ -262,7 +286,7 @@ describe("ServicePlanLibraryPicker", () => {
 
     expect(screen.getAllByRole("button", { name: /View song details/i }).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Search external lyrics/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
     expect(
       screen.queryByRole("link", { name: /Create a new song/i }),
     ).not.toBeInTheDocument();
@@ -278,7 +302,7 @@ describe("ServicePlanLibraryPicker", () => {
       expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
     });
 
-    await user.type(screen.getByLabelText(/^Search/i), "Are You Lord");
+    await user.type(screen.getByRole("textbox", { name: "Search:" }), "Are You Lord");
 
     await waitFor(() => {
       expect(screen.queryByText(songTitleMatcher("Living Hope"))).not.toBeInTheDocument();
@@ -377,7 +401,7 @@ describe("ServicePlanLibraryPicker", () => {
     expect(store.getState().createItem).toEqual(draftBefore);
     expect(onSelectSong).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Create and attach" }));
-    await user.click(screen.getByRole("button", { name: "Attach Living Hope" }));
+    await user.click(screen.getByRole("button", { name: "Attach existing song Living Hope" }));
     expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
     expect(onSelectSong).toHaveBeenCalledTimes(1);
     expect(onSelectSong).toHaveBeenCalledWith({ kind: "library", songId: "song-1", songName: "Living Hope", key: "F" });

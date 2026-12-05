@@ -123,15 +123,15 @@ const secondaryControllers: HomeLink[] = [
   },
 ];
 
-const nativeSongLibraryLink: HomeLink = {
+const songLibraryLink: HomeLink = {
   title: "Song Library",
   to: "/song-library",
   icon: Music2,
   iconColorClass: "text-cyan-300",
-  description: "Browse, create, and edit songs.",
+  description: "Browse songs. Editing depends on your access.",
 };
 
-const nativeServicePlansLink: HomeLink = {
+const servicePlansLink: HomeLink = {
   title: "Service Plans",
   to: "/teams-and-services/plans",
   icon: CalendarClock,
@@ -372,7 +372,6 @@ const Welcome = () => {
   } = useContext(GlobalInfoContext) || {};
   const { installMenuItems, installHelpDialogs } = useAppInstallChrome();
   const capabilities = getPlatformCapabilities();
-  const isNativeMobile = capabilities.surface === "capacitor";
   const controllerProfiles = useSelector(selectControllerProfiles);
   const controllerProfilesLoaded = useSelector(selectControllerProfilesLoaded);
   const controllerProfilesChurchId = useSelector(
@@ -538,9 +537,9 @@ const Welcome = () => {
     capabilities.servicePlans && Boolean(canViewServices);
   const showSongLibrary =
     capabilities.songLibrary &&
-    (hasOperatorControllerAccess || isGuest);
+    (isLoggedIn || isGuest);
   const showServicePlans =
-    isNativeMobile && capabilities.servicePlans && Boolean(canViewServices);
+    capabilities.servicePlans && Boolean(canViewServices);
   const showMySchedule = isLoggedIn && isHumanSession;
   const showMyTeams = isLoggedIn && isHumanSession && !canViewTeams;
 
@@ -660,9 +659,7 @@ const Welcome = () => {
               Offline demo
             </h2>
             <p className="mt-1 text-xs text-gray-300">
-              {isNativeMobile
-                ? "Browse and edit songs offline. Sign in to access service plans, scheduling, teams, resources, and church tools."
-                : "Presentation tools work on this device. Sign in to use scheduling, boards, church administration, and display links."}
+              This offline demo uses sample content, not your church library. Sign in to access your church content, service plans, schedules, and team tools.
             </p>
           </section>
         ) : null}
@@ -757,13 +754,13 @@ const Welcome = () => {
               ) : null}
               {showSongLibrary ? (
                 <HomeNavigationLink
-                  {...nativeSongLibraryLink}
+                  {...songLibraryLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
               {showServicePlans ? (
                 <HomeNavigationLink
-                  {...nativeServicePlansLink}
+                  {...servicePlansLink}
                   showDescriptions={showDescriptions}
                 />
               ) : null}
@@ -775,12 +772,8 @@ const Welcome = () => {
         visibleSecondaryControllers.length > 0 ||
         showPendingControllers ? (
           <HomeNavigationSection
-            title={isNativeMobile ? "Service tools" : "Controllers"}
-            description={
-              isNativeMobile
-                ? "Moderate audience posts and prepare service credits."
-                : "Run presentations, stream graphics, and displays."
-            }
+            title="Controllers"
+            description="Run presentations, overlays, and remote display outputs."
             showDescriptions={showDescriptions}
             icon={LayoutDashboard}
             iconColorClass="text-orange-300"
@@ -790,9 +783,7 @@ const Welcome = () => {
               className={HOME_NAVIGATION_GRID_CLASS}
               role="group"
               aria-label={
-                isNativeMobile
-                  ? "Service tools navigation"
-                  : "Controllers navigation"
+                "Controllers navigation"
               }
             >
               {controllerRegistryReady

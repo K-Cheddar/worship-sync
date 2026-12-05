@@ -57,7 +57,7 @@ const SearchInput = ({
           svg={X}
           iconSize="sm"
           padding="p-1"
-          className="inline-flex h-7 w-7 min-h-0 max-lg:h-[2rem] max-lg:min-h-0 shrink-0 items-center justify-center"
+          className="inline-flex !h-[44px] !w-[44px] !min-h-[44px] !min-w-[44px] shrink-0 items-center justify-center"
           aria-label="Clear search"
           disabled={disabled || readOnly}
           onMouseDown={(event) => event.preventDefault()}

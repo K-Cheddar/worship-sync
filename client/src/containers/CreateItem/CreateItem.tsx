@@ -7,6 +7,7 @@ import { useStore } from "react-redux";
 import {
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,8 +24,10 @@ import {
 } from "lucide-react";
 import Button from "../../components/Button/Button";
 import Input from "../../components/Input/Input";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import Icon from "../../components/Icon/Icon";
+import ConfirmDialog from "../../components/Modal/ConfirmDialog";
+import Modal from "../../components/Modal/Modal";
 import { iconColorMap, svgMap } from "../../utils/itemTypeMaps";
 import TextArea from "../../components/TextArea/TextArea";
 import {
@@ -72,11 +75,25 @@ import {
 } from "../../api/lrclib";
 import {
   createSongMetadataFromLrclib,
+  createManualSongMetadata,
   getImportableLyricsFromTrack,
   getLyricsImportSourceBadgeClass,
   getLyricsImportSourceLabel,
   type NormalizedLrclibTrack,
 } from "../../utils/lrclib";
+import {
+  buildCreateItemDraftOwner,
+  clearCreateItemDraft,
+  createItemDraftsMatch,
+  getCreateItemDraftStorageKey,
+  hasMeaningfulCreateItemDraft,
+  readCreateItemDraft,
+  saveCreateItemDraft,
+  type CreateItemDraftContext,
+  type CreateItemDraftOwner,
+} from "../../utils/createItemDraftPersistence";
+import { isCapacitorNative } from "../../utils/environment";
+import { canEditSongContent } from "../../utils/accessTiers";
 import { cn } from "@/utils/cnHelper";
 import CollapsibleSectionTrigger from "../../components/CollapsibleSectionTrigger/CollapsibleSectionTrigger";
 import {
@@ -126,6 +143,10 @@ export type CreateItemProps = {
   onCreated?: (item: ItemState) => void;
   /** Embedded: select a library duplicate in the caller's context. Never creates a song. */
   onSelectExistingSong?: (song: ServiceItem) => void;
+  /** Label for the existing-song action in duplicate review. */
+  existingSongActionLabel?: string;
+  /** Context separates resumable song drafts across library, controller, and plan flows. */
+  draftContext?: CreateItemDraftContext;
   /** Embedded: reports the lifetime of a durable free-form create operation. */
   onCreatingChange?: (isCreating: boolean) => void;
   /** Parent dialog surface for lyrics drawers opened from the embedded form. */
@@ -139,6 +160,8 @@ const CreateItem = ({
   onCancel,
   onCreated,
   onSelectExistingSong,
+  existingSongActionLabel,
+  draftContext,
   onCreatingChange,
   drawerPortalContainer,
 }: CreateItemProps = {}) => {
@@ -149,6 +172,14 @@ const CreateItem = ({
   const isItemCacheInitialized = useSelector((state) => state.allDocs.isInitialized);
   const { songs: songLibrary, documents: songDocuments } = useSelector(selectSongLibrary);
   const [duplicateReview, setDuplicateReview] = useState(false);
+  const [savedDraftConflict, setSavedDraftConflict] = useState<CreateItemState | null>(null);
+  const [showReplaceSavedDraftConfirmation, setShowReplaceSavedDraftConfirmation] = useState(false);
+  const [showCancelDraftDialog, setShowCancelDraftDialog] = useState(false);
+  const [restoredDraftNotice, setRestoredDraftNotice] = useState(false);
+  const [draftPersistenceError, setDraftPersistenceError] = useState(false);
+  const [draftSavedOnDevice, setDraftSavedOnDevice] = useState(false);
+  const [pendingBackDelta, setPendingBackDelta] = useState<number | null>(null);
+  const [pendingNativeBack, setPendingNativeBack] = useState<boolean | null>(null);
 
   const {
     preferences: {
@@ -161,7 +192,14 @@ const CreateItem = ({
       defaultFreeFormFontMode,
     },
   } = useSelector((state: RootState) => state.undoable.present.preferences);
-  const { hostId, access } = useContext(GlobalInfoContext) || {};
+  const {
+    hostId,
+    access,
+    userId,
+    churchId,
+    sessionKind,
+    database: accountDatabase,
+  } = useContext(GlobalInfoContext) || {};
 
   const [searchParams, setSearchParams] = useSearchParams();
   const [justAdded, setJustAdded] = useState(false);
@@ -202,6 +240,203 @@ const CreateItem = ({
   const createItemDraftRef = useRef(createItemDraft);
   createItemDraftRef.current = createItemDraft;
 
+  const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
+  const navigate = useNavigate();
+  const location = useLocation();
+  const controllerBasePath = useControllerBasePath();
+  const dispatch = useDispatch();
+
+  const resolvedDraftContext = draftContext ?? (isEmbedded
+    ? `embedded-${embeddedType}:${location.pathname}`
+    : `controller:${controllerBasePath}`);
+  const draftOwner = useMemo<CreateItemDraftOwner>(() => buildCreateItemDraftOwner({
+    churchId,
+    userId,
+    hostId,
+    sessionKind,
+    databaseKey: accountDatabase || db?.name,
+    context: resolvedDraftContext,
+  }), [accountDatabase, churchId, db?.name, hostId, resolvedDraftContext, sessionKind, userId]);
+  const draftStorageKey = getCreateItemDraftStorageKey(draftOwner);
+  const draftOwnerRef = useRef<{ owner: CreateItemDraftOwner; key: string } | null>(null);
+  const [initializedDraftStorageKey, setInitializedDraftStorageKey] =
+    useState<string | null | undefined>(undefined);
+  const historyIndexRef = useRef<number | null>(null);
+  const restoringPopRef = useRef(false);
+  const allowingPopRef = useRef(false);
+
+  const draftHasMeaningfulChanges = hasMeaningfulCreateItemDraft(createItemDraft);
+  const draftScopeReady = initializedDraftStorageKey === draftStorageKey;
+
+  useLayoutEffect(() => {
+    const previousOwner = draftOwnerRef.current;
+    if (previousOwner?.key === draftStorageKey) return;
+
+    if (previousOwner && createItemDraftRef.current.draftOwnerKey === previousOwner.key) {
+      saveCreateItemDraft(previousOwner.owner, createItemDraftRef.current);
+    }
+
+    if (!draftStorageKey) {
+      draftOwnerRef.current = null;
+      setSavedDraftConflict(null);
+      setRestoredDraftNotice(false);
+      setDraftSavedOnDevice(false);
+      setInitializedDraftStorageKey(null);
+      return;
+    }
+
+    const savedDraft = readCreateItemDraft(draftOwner);
+    draftOwnerRef.current = { owner: draftOwner, key: draftStorageKey };
+
+    const currentDraftOwnerKey = createItemDraftRef.current.draftOwnerKey;
+    const currentDraftBelongsToAnotherScope = Boolean(
+      currentDraftOwnerKey && currentDraftOwnerKey !== draftStorageKey,
+    );
+
+    if (previousOwner || currentDraftBelongsToAnotherScope) {
+      if (savedDraft) {
+        const { draftId: _draftId, ...restored } = savedDraft;
+        dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
+      } else {
+        dispatch(resetCreateItem());
+        dispatch(patchCreateItemDraft({ draftOwnerKey: draftStorageKey }));
+      }
+      setSavedDraftConflict(null);
+      setRestoredDraftNotice(Boolean(savedDraft));
+      setDraftSavedOnDevice(Boolean(savedDraft));
+    } else if (!hasMeaningfulCreateItemDraft(createItemDraftRef.current) && savedDraft) {
+      const { draftId: _draftId, ...restored } = savedDraft;
+      dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
+      setRestoredDraftNotice(true);
+      setDraftSavedOnDevice(true);
+    } else if (
+      savedDraft &&
+      !createItemDraftsMatch(createItemDraftRef.current, savedDraft)
+    ) {
+      setSavedDraftConflict(savedDraft);
+      setDraftSavedOnDevice(true);
+    } else {
+      setSavedDraftConflict(null);
+      setRestoredDraftNotice(false);
+      setDraftSavedOnDevice(Boolean(savedDraft));
+      if (currentDraftOwnerKey !== draftStorageKey) {
+        dispatch(patchCreateItemDraft({ draftOwnerKey: draftStorageKey }));
+      }
+    }
+
+    setDraftPersistenceError(false);
+    setInitializedDraftStorageKey(draftStorageKey);
+  }, [dispatch, draftOwner, draftStorageKey]);
+
+  useEffect(() => {
+    if (!draftScopeReady || !draftOwner || savedDraftConflict) return undefined;
+    const timer = window.setTimeout(() => {
+      if (createItemDraftRef.current.draftOwnerKey !== draftStorageKey) return;
+      const saved = saveCreateItemDraft(draftOwner, createItemDraftRef.current);
+      setDraftPersistenceError(draftHasMeaningfulChanges && !saved);
+      setDraftSavedOnDevice(draftHasMeaningfulChanges && saved);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [draftHasMeaningfulChanges, draftOwner, draftScopeReady, draftStorageKey, savedDraftConflict, createItemDraft]);
+
+  useEffect(() => {
+    if (!draftScopeReady || !draftOwner || savedDraftConflict) return undefined;
+    const ownerKey = draftStorageKey;
+    const flushDraft = () => draftOwnerRef.current?.key === ownerKey &&
+      createItemDraftRef.current.draftOwnerKey === ownerKey
+      ? saveCreateItemDraft(draftOwnerRef.current.owner, createItemDraftRef.current)
+      : false;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flushDraft();
+    };
+    const handlePageHide = () => flushDraft();
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasMeaningfulCreateItemDraft(createItemDraftRef.current)) return;
+      if (flushDraft()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      flushDraft();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [draftOwner, draftScopeReady, draftStorageKey, savedDraftConflict]);
+
+  useEffect(() => {
+    historyIndexRef.current = typeof window.history.state?.idx === "number"
+      ? window.history.state.idx
+      : null;
+  }, [location.key]);
+
+  useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      if (allowingPopRef.current) {
+        allowingPopRef.current = false;
+        return;
+      }
+      if (restoringPopRef.current) {
+        restoringPopRef.current = false;
+        return;
+      }
+      if (!draftHasMeaningfulChanges && !isCreatingItemRef.current) return;
+
+      const targetIndex = event.state?.idx;
+      const currentIndex = historyIndexRef.current;
+      if (
+        typeof targetIndex !== "number" ||
+        currentIndex === null ||
+        targetIndex === currentIndex
+      ) return;
+
+      const delta = targetIndex - currentIndex;
+      event.stopImmediatePropagation();
+      restoringPopRef.current = true;
+      if (isCreatingItemRef.current) {
+        setPendingNativeBack(null);
+      } else {
+        setPendingBackDelta(delta);
+      }
+      window.history.go(-delta);
+    };
+    window.addEventListener("popstate", handlePopState, true);
+    return () => window.removeEventListener("popstate", handlePopState, true);
+  }, [draftHasMeaningfulChanges, location.key]);
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined;
+    let disposed = false;
+    let removeListener: (() => void) | undefined;
+    void import("@capacitor/app")
+      .then(({ App }) => App.addListener("backButton", ({ canGoBack }) => {
+        if (disposed) return;
+        if (isCreatingItemRef.current) {
+          setPendingNativeBack(canGoBack);
+          return;
+        }
+        if (draftHasMeaningfulChanges) {
+          setPendingNativeBack(canGoBack);
+          return;
+        }
+        if (canGoBack) navigate(-1);
+        else if (onCancel) onCancel();
+        else navigate(controllerBasePath, { replace: true });
+      }))
+      .then((handle) => {
+        if (disposed) void handle.remove();
+        else removeListener = () => void handle.remove();
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      removeListener?.();
+    };
+  }, [controllerBasePath, draftHasMeaningfulChanges, navigate, onCancel]);
+
   useEffect(() => {
     lyricsImportMountedRef.current = true;
     return () => {
@@ -211,14 +446,13 @@ const CreateItem = ({
     };
   }, []);
 
-  const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
   const currentDatabaseRef = useRef(db);
   currentDatabaseRef.current = db;
-  const canCreateEmbeddedItem = Boolean(db && isItemCacheInitialized);
-
-  const navigate = useNavigate();
-  const controllerBasePath = useControllerBasePath();
-  const dispatch = useDispatch();
+  const canCreateSongContent = canEditSongContent(access);
+  const canCreateEmbeddedItem = Boolean(
+    db && isItemCacheInitialized &&
+    (embeddedType !== "song" || canCreateSongContent),
+  );
 
   const {
     name: itemName,
@@ -620,6 +854,10 @@ const CreateItem = ({
     // Redux state. The regular Controller creator can still build its local
     // draft before Pouch is ready, but the embedded "Create and attach" path
     // promises a durable library item, so wait for the library connection.
+    if (selectedType === "song" && !canCreateSongContent) {
+      setCreateError("Your access allows you to browse songs, but not create or edit them.");
+      return;
+    }
     if (isEmbedded && !canCreateEmbeddedItem) {
       setCreateError(
         `${embeddedType === "free" ? "Custom document" : "Song"} library is still connecting. Wait a moment, then try again.`,
@@ -639,9 +877,17 @@ const CreateItem = ({
       isCreatingItemRef.current = true;
       setIsCreatingItem(true);
       const draftAtStart = reduxStore.getState().createItem;
-      const isCurrentSongCreate = () => lyricsImportMountedRef.current
-        && currentDatabaseRef.current === db
-        && reduxStore.getState().createItem === draftAtStart;
+      const isCurrentSongCreate = () => {
+        const currentDraft = reduxStore.getState().createItem;
+        const ownerMatches = draftStorageKey
+          ? draftOwnerRef.current?.key === draftStorageKey &&
+            currentDraft.draftOwnerKey === draftStorageKey
+          : !draftOwnerRef.current && !currentDraft.draftOwnerKey;
+        return lyricsImportMountedRef.current &&
+          currentDatabaseRef.current === db &&
+          ownerMatches &&
+          currentDraft === draftAtStart;
+      };
       const { formattedLyrics: _formattedLyrics, songOrder: _songOrder } =
         createSections({
           unformattedLyrics: draftText,
@@ -653,6 +899,20 @@ const CreateItem = ({
       });
 
       try {
+        const reviewedSongMetadata = songMetadata
+          ? {
+              ...songMetadata,
+              trackName: itemName,
+              artistName: songArtist.trim(),
+              albumName: songAlbum.trim() || undefined,
+            }
+          : songArtist.trim() || songAlbum.trim()
+            ? createManualSongMetadata({
+                trackName: itemName,
+                artistName: songArtist,
+                albumName: songAlbum,
+              })
+            : undefined;
         const newItem = await createNewSong({
           name: itemName,
           formattedLyrics,
@@ -662,15 +922,14 @@ const CreateItem = ({
           background: defaultSongBackground.background,
           mediaInfo: defaultSongBackground.mediaInfo,
           brightness: defaultSongBackgroundBrightness,
-          songMetadata: songMetadata?.importFilename ? {
-            ...songMetadata, trackName: itemName, artistName: songArtist, albumName: songAlbum,
-          } : songMetadata,
+          songMetadata: reviewedSongMetadata,
           shouldSendTo,
         });
 
         // The write belongs to its original database. A closed picker or a newer
         // draft must not be reset, navigated away from, or attached on completion.
         if (!isCurrentSongCreate()) return;
+        if (!clearCreateItemDraft(draftOwner)) setDraftPersistenceError(true);
         setJustCreated(true);
         dispatch(resetCreateItem());
         dispatchNewItem(newItem);
@@ -885,8 +1144,246 @@ const CreateItem = ({
     </div>
   );
 
+  const resumeSavedDraft = () => {
+    if (!savedDraftConflict) return;
+    const { draftId: _draftId, ...restored } = savedDraftConflict;
+    dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
+    setSavedDraftConflict(null);
+    setRestoredDraftNotice(true);
+    setDraftSavedOnDevice(true);
+    setDraftPersistenceError(false);
+  };
+
+  const replaceSavedDraft = () => {
+    if (!clearCreateItemDraft(draftOwner)) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    dispatch(patchCreateItemDraft({ draftOwnerKey: draftStorageKey }));
+    setSavedDraftConflict(null);
+    setShowReplaceSavedDraftConfirmation(false);
+    setRestoredDraftNotice(false);
+    setDraftPersistenceError(false);
+  };
+
+  const continueBackNavigation = () => {
+    const backDelta = pendingBackDelta;
+    const nativeCanGoBack = pendingNativeBack;
+    setPendingBackDelta(null);
+    setPendingNativeBack(null);
+    if (backDelta !== null) {
+      allowingPopRef.current = true;
+      window.history.go(backDelta);
+    } else if (nativeCanGoBack) {
+      allowingPopRef.current = true;
+      navigate(-1);
+    } else if (nativeCanGoBack === false && onCancel) {
+      onCancel();
+    } else if (nativeCanGoBack === false) {
+      navigate(controllerBasePath, { replace: true });
+    }
+  };
+
+  const leaveWithDraft = () => {
+    if (savedDraftConflict) return;
+    if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey ||
+      !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+      setDraftPersistenceError(true);
+      setDraftSavedOnDevice(false);
+      return;
+    }
+    setDraftPersistenceError(false);
+    setDraftSavedOnDevice(true);
+    continueBackNavigation();
+  };
+
+  const discardDraftAndLeave = () => {
+    if (!clearCreateItemDraft(draftOwner)) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    dispatch(resetCreateItem());
+    setDraftSavedOnDevice(false);
+    setPendingBackDelta(null);
+    setPendingNativeBack(null);
+    continueBackNavigation();
+  };
+
+  const requestCancelCreateItem = () => {
+    if (isCreatingItemRef.current) return;
+    if (!draftHasMeaningfulChanges) {
+      if (!clearCreateItemDraft(draftOwner)) {
+        setDraftPersistenceError(true);
+        return;
+      }
+      dispatch(resetCreateItem());
+      onCancel?.();
+      return;
+    }
+    setShowCancelDraftDialog(true);
+  };
+
+  const saveDraftAndCancel = () => {
+    if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey ||
+      !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    setDraftPersistenceError(false);
+    setDraftSavedOnDevice(true);
+    setShowCancelDraftDialog(false);
+    onCancel?.();
+  };
+
+  const discardDraftAndCancel = () => {
+    if (!savedDraftConflict && !clearCreateItemDraft(draftOwner)) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    dispatch(resetCreateItem());
+    setDraftSavedOnDevice(Boolean(savedDraftConflict));
+    setShowCancelDraftDialog(false);
+    onCancel?.();
+  };
+
+  const resumeSavedDraftAndCancel = () => {
+    resumeSavedDraft();
+    setShowCancelDraftDialog(false);
+    onCancel?.();
+  };
+
+  const openExistingSongFromDuplicate = (song: ServiceItem) => {
+    if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    if (hasMeaningfulCreateItemDraft(createItemDraftRef.current) &&
+      !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+      setDraftPersistenceError(true);
+      setDraftSavedOnDevice(false);
+      return;
+    }
+    setDraftPersistenceError(false);
+    setDraftSavedOnDevice(hasMeaningfulCreateItemDraft(createItemDraftRef.current));
+    onSelectExistingSong?.(song);
+  };
+
   return (
     <ErrorBoundary>
+      <Modal
+        isOpen={isCreatingItem}
+        onClose={() => undefined}
+        title={selectedType === "song" ? "Creating song" : "Creating item"}
+        busy
+        showCloseButton={false}
+        ariaLabel={selectedType === "song" ? "Creating song" : "Creating item"}
+      >
+        <p className="flex items-center gap-3 text-sm text-gray-200" role="status" aria-live="polite">
+          <Spinner size="sm" />
+          Saving your {selectedType === "song" ? "song" : "item"}. Keep WorshipSync open until this finishes.
+        </p>
+      </Modal>
+      <Modal
+        isOpen={pendingBackDelta !== null || pendingNativeBack !== null}
+        onClose={() => {
+          setPendingBackDelta(null);
+          setPendingNativeBack(null);
+        }}
+        title="Leave song creation?"
+        size="sm"
+        showCloseButton={false}
+        ariaLabel="Leave song creation?"
+      >
+        {savedDraftConflict ? (
+          <p className="mb-6 text-sm text-gray-200" role="status">
+            Choose whether to resume the saved draft or replace it before leaving.
+          </p>
+        ) : (
+          <p className="mb-6 text-sm text-gray-200">
+            {draftPersistenceError
+              ? "A recovery copy could not be saved on this device. Stay here to keep working, or discard the draft before leaving."
+              : "Your unfinished song draft will be saved on this device so you can resume it later."}
+          </p>
+        )}
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button
+            type="button"
+            variant="secondary"
+            className="min-h-11"
+            onClick={() => {
+              setPendingBackDelta(null);
+              setPendingNativeBack(null);
+            }}
+          >
+            Stay here
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            className="min-h-11"
+            onClick={discardDraftAndLeave}
+            disabled={Boolean(savedDraftConflict)}
+          >
+            Discard draft and leave
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            className="min-h-11"
+            onClick={leaveWithDraft}
+            disabled={Boolean(savedDraftConflict) || draftPersistenceError}
+          >
+            Leave with draft
+          </Button>
+        </div>
+      </Modal>
+      <ConfirmDialog
+        open={showReplaceSavedDraftConfirmation}
+        title="Replace the saved song draft?"
+        description="This removes the saved draft from this device. The song currently in the form will be kept instead."
+        confirmLabel="Replace saved draft"
+        cancelLabel="Keep saved draft"
+        destructive
+        onConfirm={replaceSavedDraft}
+        onCancel={() => setShowReplaceSavedDraftConfirmation(false)}
+      />
+      <Modal
+        isOpen={showCancelDraftDialog}
+        onClose={() => setShowCancelDraftDialog(false)}
+        title={savedDraftConflict ? "Choose a song draft" : "Leave song creation?"}
+        size="sm"
+        showCloseButton={false}
+      >
+        <p className="mb-6 text-sm text-gray-200">
+          {savedDraftConflict
+            ? "A different unfinished song is already saved for this account, church, and creation context. Choose which draft to keep."
+            : "Keep working on this song now, save it to resume later, or discard the unfinished draft."}
+        </p>
+        <div className="flex flex-col gap-2">
+          <Button type="button" variant="secondary" className="min-h-11" onClick={() => setShowCancelDraftDialog(false)}>
+            Keep editing
+          </Button>
+          {savedDraftConflict ? (
+            <>
+              <Button type="button" variant="primary" className="min-h-11" onClick={resumeSavedDraftAndCancel}>
+                Resume saved draft and return
+              </Button>
+              <Button type="button" variant="destructive" className="min-h-11" onClick={discardDraftAndCancel}>
+                Discard current song and return
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button type="button" variant="primary" className="min-h-11" onClick={saveDraftAndCancel}>
+                Save draft and return
+              </Button>
+              <Button type="button" variant="destructive" className="min-h-11" onClick={discardDraftAndCancel}>
+                Discard draft and return
+              </Button>
+            </>
+          )}
+        </div>
+      </Modal>
       <ViewExternalLyricsDrawer
         candidate={viewLyricsCandidate}
         isOpen={Boolean(viewLyricsCandidate)}
@@ -895,6 +1392,36 @@ const CreateItem = ({
         portalContainer={drawerPortalContainer}
       />
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
+        {restoredDraftNotice ? (
+          <p className="sr-only" role="status" aria-live="polite">
+            Unfinished song draft restored.
+          </p>
+        ) : null}
+        {draftHasMeaningfulChanges && draftSavedOnDevice && !draftPersistenceError && !savedDraftConflict ? (
+          <p className="sr-only" role="status" aria-live="polite">
+            Draft saved on this device.
+          </p>
+        ) : null}
+        {draftPersistenceError ? (
+          <p className="mx-4 mt-2 rounded-md border border-amber-300/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
+            This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving.
+          </p>
+        ) : null}
+        {savedDraftConflict ? (
+          <section className="mx-4 mt-2 space-y-2 rounded-md border border-amber-300/40 bg-amber-500/10 p-3" aria-label="Unfinished song draft">
+            <p className="text-sm text-amber-100">
+              Another unfinished song draft is saved for this account, church, and creation context. Resume it or replace it with the song in this form.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="secondary" className="min-h-11" onClick={resumeSavedDraft}>
+                Resume saved draft
+              </Button>
+              <Button type="button" variant="destructive" className="min-h-11" onClick={() => setShowReplaceSavedDraftConfirmation(true)}>
+                Replace saved draft
+              </Button>
+            </div>
+          </section>
+        ) : null}
         {isEmbedded && onCancel ? (
           <div className="shrink-0 px-4 pt-1">
             <Button
@@ -902,10 +1429,7 @@ const CreateItem = ({
               variant="tertiary"
               className="justify-start"
               disabled={justCreated || isCreatingItem}
-              onClick={() => {
-                dispatch(resetCreateItem());
-                onCancel();
-              }}
+              onClick={requestCancelCreateItem}
             >
               Back to {embeddedType === "free" ? "custom document" : "song"} search
             </Button>
@@ -1222,18 +1746,47 @@ const CreateItem = ({
             <div className="mt-3 flex shrink-0 flex-col gap-2">
               {duplicateReview && duplicateSongs.length > 0 && <section aria-label="Possible duplicate songs" className="space-y-2 rounded-md border border-amber-300/30 p-3">
                 <p className="text-sm text-amber-200">These songs may already be in your library. You can return to editing or create a separate song.</p>
-                {duplicateSongs.map(song => isEmbedded && !onSelectExistingSong
-                  ? <p key={song._id} className="text-sm">{song.name}</p>
-                  : <Button key={song._id} variant="tertiary" onClick={() => {
-                    if (isEmbedded) onSelectExistingSong?.(song);
-                    else goToItem(song._id, song.listId || song._id);
-                  }}>{isEmbedded ? "Attach" : "Open"} {song.name}</Button>)}
+                {duplicateSongs.map(song => {
+                  const songDocument = songDocuments.find((document) => document._id === song._id);
+                  const details = [
+                    songDocument?.songMetadata?.artistName,
+                    songDocument?.songMetadata?.albumName,
+                    songDocument?.arrangements?.length
+                      ? `${songDocument.arrangements.length} ${songDocument.arrangements.length === 1 ? "arrangement" : "arrangements"}`
+                      : undefined,
+                  ].filter(Boolean).join(" · ");
+                  const actionLabel = existingSongActionLabel ?? (isEmbedded ? "Attach" : "Open");
+                  return (
+                    <div key={song._id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-white/10 px-3 py-2">
+                      <div className="min-w-0">
+                        <p className="break-words text-sm font-medium text-white">{song.name}</p>
+                        {details ? <p className="text-xs text-gray-300">{details}</p> : null}
+                      </div>
+                      {isEmbedded && !onSelectExistingSong ? null : (
+                        <Button variant="tertiary" className="min-h-11 shrink-0" onClick={() => {
+                          if (isEmbedded) openExistingSongFromDuplicate(song);
+                          else goToItem(song._id, song.listId || song._id);
+                        }}>{actionLabel} {song.name}</Button>
+                      )}
+                    </div>
+                  );
+                })}
                 <Button variant="tertiary" onClick={() => setDuplicateReview(false)}>Return to editing</Button>
-                <Button variant="primary" disabled={isCreatingItem} onClick={() => void createItem(true)}>Create separate song</Button>
+                <Button
+                  variant="primary"
+                  disabled={isCreatingItem || !canCreateSongContent || (isEmbedded && !canCreateEmbeddedItem)}
+                  onClick={() => void createItem(true)}
+                >
+                  Create separate song
+                </Button>
               </section>}
-              {isEmbedded && !canCreateEmbeddedItem ? (
+              {selectedType === "song" && !canCreateSongContent ? (
                 <p className="text-sm text-amber-200" role="status">
-                  {embeddedType === "free" ? "Custom document" : "Song"} library is still connecting.
+                  Your access allows you to browse songs, but not create or edit them.
+                </p>
+              ) : isEmbedded && !canCreateEmbeddedItem ? (
+                <p className="text-sm text-amber-200" role="status">
+                  {`${embeddedType === "free" ? "Custom document" : "Song"} library is still connecting.`}
                 </p>
               ) : null}
               {createError ? (
@@ -1247,6 +1800,8 @@ const CreateItem = ({
                   (selectedType !== "song" && !!existingItem) ||
                   justCreated ||
                   isCreatingItem ||
+                  Boolean(savedDraftConflict) ||
+                  (selectedType === "song" && !canCreateSongContent) ||
                   (isEmbedded && !canCreateEmbeddedItem)
                 }
                 variant="cta"

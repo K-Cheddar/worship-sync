@@ -70,6 +70,10 @@ import { getContentDatabaseSessionToken } from "../../utils/contentReplicationAc
 import { removeFirebaseTimerWithTransaction } from "../../utils/firebaseTimerDeletion";
 import { usePresentationControllerMode } from "../../context/presentationControllerMode";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  buildCreateItemDraftOwner,
+  getCreateItemDraftStorageKey,
+} from "../../utils/createItemDraftPersistence";
 import type { LibraryFilter } from "../../store/itemLibraryUiSlice";
 import {
   FILTERED_LIBRARY_GRID_COLUMNS,
@@ -94,6 +98,9 @@ type FilteredItemsProps = {
   heading: string;
   label: string;
   isLoading: boolean;
+  libraryError?: string | null;
+  isBackgroundSyncing?: boolean;
+  onRetryLibrarySync?: () => void;
   allDocs: DBItem[];
   searchValue: string;
   setSearchValue: (value: string) => void;
@@ -126,6 +133,10 @@ type FilteredItemsProps = {
    * `/controller/create` with a prefilled draft.
    */
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  /** Open a saved song after creation or duplicate review without remounting the list. */
+  songToOpen?: { songId: string; requestId: number } | null;
+  /** Owner scope for a song draft seeded from an online result. */
+  draftContext?: string;
   /** Passed through to SongSearchInput (dark modal surfaces need explicit colors). */
   searchLabelClassName?: string;
   searchInputClassName?: string;
@@ -151,6 +162,7 @@ type FilteredItemsVirtualRow =
   | { kind: "external-error"; message: string }
   | { kind: "external-empty" }
   | { kind: "external"; candidate: NormalizedLrclibTrack }
+  | { kind: "library-empty"; state: "no-results" | "empty" | "unavailable" }
   | { kind: "library"; item: filteredItemsListType; libraryIndex: number };
 
 type DeleteConfirmation = { kind: "single" | "bulk"; items: ServiceItem[]; owner: DeletionOwner | null };
@@ -185,6 +197,9 @@ const FilteredItems = ({
   heading,
   label,
   isLoading,
+  libraryError = null,
+  isBackgroundSyncing = false,
+  onRetryLibrarySync,
   allDocs,
   searchValue,
   setSearchValue,
@@ -199,6 +214,8 @@ const FilteredItems = ({
   showCreateAndExternal,
   onCreateNew,
   onCreateFromExternal,
+  songToOpen,
+  draftContext,
   searchLabelClassName,
   searchInputClassName,
   hideHeading = false,
@@ -213,8 +230,20 @@ const FilteredItems = ({
   const [libraryScrollbarGutterWidth, setLibraryScrollbarGutterWidth] = useState(0);
   const [libraryWidth, setLibraryWidth] = useState(0);
   const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
-  const { access, churchId, userId, sessionKind } = useContext(GlobalInfoContext) || {};
+  const { access, churchId, userId, hostId, sessionKind, database: accountDatabase } = useContext(GlobalInfoContext) || {};
   const librarySession = useSelector((state) => state.allDocs.session);
+  const isStandaloneSongLibrary = usageContext === "standalone-song-library";
+  const resolvedDraftContext = draftContext ?? (isStandaloneSongLibrary
+    ? "song-library"
+    : `controller:${controllerBasePath}`);
+  const seededDraftOwnerKey = getCreateItemDraftStorageKey(buildCreateItemDraftOwner({
+    churchId,
+    userId,
+    hostId,
+    sessionKind,
+    databaseKey: accountDatabase || db?.name,
+    context: resolvedDraftContext,
+  }));
 
   useEffect(() => {
     const scrollElement = listScrollRef.current;
@@ -241,7 +270,6 @@ const FilteredItems = ({
     };
   }, []);
 
-  const isStandaloneSongLibrary = usageContext === "standalone-song-library";
   const effectiveFilter: LibraryFilter = isStandaloneSongLibrary
     ? "song"
     : type === "all"
@@ -332,8 +360,19 @@ const FilteredItems = ({
     });
   };
 
-  const [{ list: filteredList, query: filteredSearchValue }, setSearchResults] =
-    useState({ list: listForFilter as filteredItemsListType[], query: "" });
+  const [{
+    list: filteredList,
+    query: filteredSearchValue,
+    sourceList: filteredSourceList,
+    sourceDocs: filteredSourceDocs,
+    sourceFilter: filteredSourceFilter,
+  }, setSearchResults] = useState({
+    list: listForFilter as filteredItemsListType[],
+    query: "",
+    sourceList: list,
+    sourceDocs: allDocs,
+    sourceFilter: effectiveFilter,
+  });
   const setFilteredList = (list: filteredItemsListType[]) =>
     setSearchResults((previous) => ({ ...previous, list }));
   const orderedFilteredList = useMemo(() => {
@@ -346,6 +385,7 @@ const FilteredItems = ({
   );
   const [debouncedSearchValue, setDebouncedSearchValue] = useState("");
   const searchDebounceTimerRef = useRef<number | null>(null);
+  const searchIntentRef = useRef({ query: debouncedSearchValue, filter: effectiveFilter });
   const [deleteConfirmation, setDeleteConfirmation] = useState<DeleteConfirmation | null>(null);
   const [selectionState, setSelectionState] = useState({
     scopeKey: "",
@@ -375,6 +415,7 @@ const FilteredItems = ({
     NormalizedLrclibTrack[]
   >([]);
   const [externalSearchError, setExternalSearchError] = useState("");
+  const [externalSearchResultsOwnerKey, setExternalSearchResultsOwnerKey] = useState("");
   const [viewSectionsSongId, setViewSectionsSongId] = useState<string | null>(
     null,
   );
@@ -382,11 +423,59 @@ const FilteredItems = ({
   const [viewExternalLyricsCandidate, setViewExternalLyricsCandidate] =
     useState<NormalizedLrclibTrack | null>(null);
   const externalSearchCacheRef = useRef(new Map<string, NormalizedLrclibTrack[]>());
+  const externalSearchRequestIdRef = useRef(0);
+  const externalSearchOwnerKey = JSON.stringify([
+    searchValue.trim(), effectiveFilter, churchId, userId, hostId, sessionKind,
+    db?.name, librarySession,
+  ]);
+  const externalSearchOwnerKeyRef = useRef(externalSearchOwnerKey);
+  externalSearchOwnerKeyRef.current = externalSearchOwnerKey;
+  const normalizedExternalSearchValue = searchValue.trim();
+  const searchIdentity = searchValue.trim() ? searchValue : "";
+  const searchResultsAreCurrent = !isSearchLoading &&
+    filteredSearchValue === searchIdentity &&
+    filteredSourceList === list &&
+    filteredSourceDocs === allDocs &&
+    filteredSourceFilter === effectiveFilter;
+
+  useEffect(() => {
+    externalSearchRequestIdRef.current += 1;
+    setExternalSearchQuery("");
+    setExternalSearchResults([]);
+    setExternalSearchError("");
+    setExternalSearchResultsOwnerKey("");
+    setIsExternalSearchLoading(false);
+  }, [externalSearchOwnerKey]);
+
+  useEffect(() => {
+    if (!songToOpen) return;
+    setViewSongInitialMode("view");
+    setViewSectionsSongId(songToOpen.songId);
+  }, [songToOpen]);
 
   const displayRows = useMemo<FilteredItemsVirtualRow[]>(() => {
     const rows: FilteredItemsVirtualRow[] = [];
 
-    if (showExternalSearch && externalSearchQuery) {
+    orderedFilteredList.forEach((item) => {
+      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
+    });
+
+    if (rows.length === 0 && !isLoading && searchResultsAreCurrent) {
+      rows.push({
+        kind: "library-empty",
+        state: libraryError
+          ? "unavailable"
+          : searchValue.trim()
+            ? "no-results"
+            : listForFilter.length === 0
+              ? "empty"
+              : "no-results",
+      });
+    }
+
+    if (showExternalSearch && externalSearchQuery &&
+      externalSearchQuery === normalizedExternalSearchValue &&
+      externalSearchResultsOwnerKey === externalSearchOwnerKey) {
       if (isExternalSearchLoading) {
         rows.push({ kind: "external-loading" });
       } else {
@@ -401,15 +490,9 @@ const FilteredItems = ({
           }
         }
 
-        if (filteredList.length > 0) {
-          rows.push({ kind: "external-section-footer" });
-        }
+        rows.push({ kind: "external-section-footer" });
       }
     }
-
-    orderedFilteredList.forEach((item) => {
-      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
-    });
 
     return rows;
   }, [
@@ -418,9 +501,16 @@ const FilteredItems = ({
     isExternalSearchLoading,
     externalSearchError,
     externalSearchResults,
-    filteredList,
+    externalSearchResultsOwnerKey,
+    externalSearchOwnerKey,
+    normalizedExternalSearchValue,
+    isLoading,
     librarySourceIndices,
+    libraryError,
+    listForFilter.length,
     orderedFilteredList,
+    searchResultsAreCurrent,
+    searchValue,
   ]);
 
   const displayRowKinds = useMemo(
@@ -449,6 +539,7 @@ const FilteredItems = ({
       if (row.kind === "external-loading") return "external-loading";
       if (row.kind === "external-error") return "external-error";
       if (row.kind === "external-empty") return "external-empty";
+      if (row.kind === "library-empty") return `library-empty:${row.state}`;
       if (row.kind === "external") return getExternalCandidateKey(row.candidate);
       return getLibraryItemVirtualKey(row.item, showWordsRef.current);
     },
@@ -464,7 +555,8 @@ const FilteredItems = ({
       if (
         row.kind === "external-loading" ||
         row.kind === "external-error" ||
-        row.kind === "external-empty"
+        row.kind === "external-empty" ||
+        row.kind === "library-empty"
       ) {
         return EXTERNAL_STATUS_ROW_HEIGHT;
       }
@@ -517,6 +609,23 @@ const FilteredItems = ({
   const canMutateLibrary = isStandaloneSongLibrary
     ? canEditSongContent(access)
     : !isViewOnlyAccess(access);
+  const libraryItemNoun = effectiveFilter === "song"
+    ? "songs"
+    : effectiveFilter === "free"
+      ? "custom items"
+      : effectiveFilter === "timer"
+        ? "timers"
+        : "items";
+  const libraryItemSingular = effectiveFilter === "song"
+    ? "song"
+    : effectiveFilter === "free"
+      ? "custom item"
+      : effectiveFilter === "timer"
+        ? "timer"
+        : "item";
+  const libraryLoadingDescription = effectiveFilter === "song"
+    ? "songs saved on this device"
+    : `${libraryItemNoun} saved on this device`;
   const allowDelete = isSelectionContext
     ? false
     : isStandaloneSongLibrary
@@ -598,11 +707,20 @@ const FilteredItems = ({
 
   // Search effect
   useEffect(() => {
+    const intentChanged = searchIntentRef.current.query !== debouncedSearchValue ||
+      searchIntentRef.current.filter !== effectiveFilter;
+    searchIntentRef.current = { query: debouncedSearchValue, filter: effectiveFilter };
     const results = searchItems(debouncedSearchValue);
-    setSearchResults({ list: results, query: debouncedSearchValue });
+    setSearchResults({
+      list: results,
+      query: debouncedSearchValue,
+      sourceList: list,
+      sourceDocs: allDocs,
+      sourceFilter: effectiveFilter,
+    });
     setIsSearchLoading(false);
-    listScrollRef.current?.scrollTo?.({ top: 0 });
-  }, [debouncedSearchValue, searchItems]);
+    if (intentChanged) listScrollRef.current?.scrollTo?.({ top: 0 });
+  }, [allDocs, debouncedSearchValue, effectiveFilter, list, searchItems]);
 
   const captureDeletionOwner = (): DeletionOwner | null => {
     const identity = transferActions?.getCurrentDeletionSessionIdentity();
@@ -723,9 +841,6 @@ const FilteredItems = ({
 
   const selectedResults = filteredList.filter((item) => selectedItemIds.has(item._id));
   const allResultsSelected = selectedResults.length > 0 && selectedResults.length === filteredList.length;
-  const searchIdentity = searchValue.trim() ? searchValue : "";
-  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchIdentity;
-
   const startDeletionActivity = (items: ServiceItem[], owner: DeletionOwner) => {
     if (!transferActions || !items.length) return;
     const uniqueItems = [...new Map(items.map((item) => [item._id, item])).values()];
@@ -905,7 +1020,13 @@ const FilteredItems = ({
         searchDebounceTimerRef.current = null;
       }
       setDebouncedSearchValue("");
-      setSearchResults({ list: searchItems("", effectiveFilter), query: "" });
+      setSearchResults({
+        list: searchItems("", effectiveFilter),
+        query: "",
+        sourceList: list,
+        sourceDocs: allDocs,
+        sourceFilter: effectiveFilter,
+      });
       setIsSearchLoading(false);
       listScrollRef.current?.scrollTo?.({ top: 0 });
     }
@@ -932,15 +1053,8 @@ const FilteredItems = ({
     }
   };
 
-  const normalizedExternalSearchValue = searchValue.trim();
-
-  useEffect(() => {
-    setExternalSearchQuery("");
-    setExternalSearchResults([]);
-    setExternalSearchError("");
-  }, [searchValue, effectiveFilter]);
-
   const createSongFromExternalResult = (candidate: NormalizedLrclibTrack) => {
+    if (externalSearchResultsOwnerKey !== externalSearchOwnerKeyRef.current) return;
     dispatch(
       setCreateItem({
         ...initialCreateItemState,
@@ -951,6 +1065,7 @@ const FilteredItems = ({
         songArtist: candidate.artistName,
         songAlbum: candidate.albumName || "",
         songMetadata: createSongMetadataFromLrclib(candidate),
+        draftOwnerKey: seededDraftOwnerKey,
         lyricsImportCandidates: [],
         lyricsImportError: "",
       }),
@@ -976,10 +1091,10 @@ const FilteredItems = ({
           )}
         >
           <p className="text-xs font-semibold uppercase tracking-wide text-cyan-200/80">
-            External lyrics
+            Online song matches
           </p>
           <p className="text-sm text-gray-400">
-            Matching &ldquo;{externalSearchQuery}&rdquo;
+            Song title matches for &ldquo;{externalSearchQuery}&rdquo;
           </p>
         </div>
       );
@@ -1010,23 +1125,63 @@ const FilteredItems = ({
           )}
         >
           <Spinner />
-          <span>Searching external lyrics...</span>
+          <span>Searching online by song title...</span>
         </div>
       );
     }
 
     if (row.kind === "external-error") {
       return (
-        <p
+        <div
           role="listitem"
           className={cn(
-            "px-4 py-3 text-sm text-red-300",
+            "flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm text-red-200",
             alternatingAdminListRowBg(rowIndex),
             getExternalSectionClassName(sectionPosition),
           )}
         >
-          {row.message}
-        </p>
+          <p>{row.message}</p>
+          <Button type="button" variant="tertiary" className="min-h-11" onClick={() => void searchExternalLyrics()}>
+            Retry online search
+          </Button>
+        </div>
+      );
+    }
+
+    if (row.kind === "library-empty") {
+      const emptyTitle = row.state === "unavailable"
+        ? `Your ${libraryItemNoun} are temporarily unavailable.`
+        : row.state === "no-results"
+          ? `No ${libraryItemNoun} match your search.`
+          : `No ${libraryItemNoun} in your library yet.`;
+      const emptyDescription = row.state === "unavailable"
+        ? `Retry the library sync to load your saved ${libraryItemNoun}.`
+        : row.state === "no-results"
+          ? effectiveFilter === "song"
+            ? "Try another title, artist, or lyric."
+            : "Try another search."
+          : allowCreateAndExternal
+            ? effectiveFilter === "song"
+              ? "Create or import your first song."
+              : `Create your first ${libraryItemNoun.replace(/s$/, "")}.`
+            : `Your saved ${libraryItemNoun} will appear here when they are available.`;
+      return (
+        <div
+          role="listitem"
+          className={cn("px-4 py-6 text-center", alternatingAdminListRowBg(rowIndex))}
+        >
+          <p className="text-sm font-medium text-gray-200">{emptyTitle}</p>
+          <p className="mt-1 text-sm text-gray-400">{emptyDescription}</p>
+          {row.state === "unavailable" && onRetryLibrarySync ? (
+            <Button type="button" variant="tertiary" className="mt-3 min-h-11" onClick={onRetryLibrarySync}>
+              Retry library sync
+            </Button>
+          ) : row.state === "no-results" ? (
+            <Button type="button" variant="tertiary" className="mt-3 min-h-11" onClick={() => setSearchValue("")}>
+              Clear search
+            </Button>
+          ) : null}
+        </div>
       );
     }
 
@@ -1040,7 +1195,7 @@ const FilteredItems = ({
             getExternalSectionClassName(sectionPosition),
           )}
         >
-          No external matches found.
+          No online song matches found.
         </p>
       );
     }
@@ -1054,11 +1209,15 @@ const FilteredItems = ({
           sectionPosition={sectionPosition}
           onCreateSong={createSongFromExternalResult}
           onViewLyrics={setViewExternalLyricsCandidate}
+          canImport={canMutateLibrary}
         />
       );
     }
 
-    return renderFilteredItem(row.item, rowIndex, row.libraryIndex);
+    if (row.kind === "library") {
+      return renderFilteredItem(row.item, rowIndex, row.libraryIndex);
+    }
+    return null;
   };
 
   const renderFilteredItem = (
@@ -1080,9 +1239,9 @@ const FilteredItems = ({
       setItemToBeDeleted={requestSingleDeletion}
       searchValue={filteredSearchValue}
       artistName={songArtistById.get(item._id)}
-      canMutateLibrary={canMutateLibrary}
-      showAddButton={allowAdd}
-      showDelete={allowDelete}
+      canMutateLibrary={canMutateLibrary && searchResultsAreCurrent}
+      showAddButton={allowAdd && searchResultsAreCurrent}
+      showDelete={allowDelete && searchResultsAreCurrent}
       addButtonLabel={addButtonLabel}
       useDetailsGrid={useDetailsGrid}
       libraryColumns={showLibraryControls}
@@ -1093,6 +1252,7 @@ const FilteredItems = ({
       compactLayout={compactLayout}
       standaloneLibrary={isSongLibrary}
       onViewDetails={
+        searchResultsAreCurrent &&
         (item.type === "song" || item.type === "free") &&
         (type !== "all" || effectiveFilter === "all" || effectiveFilter === item.type)
           ? () => {
@@ -1106,7 +1266,7 @@ const FilteredItems = ({
           : undefined
       }
       onEdit={
-        !isSelectionContext && item.type === "song" && canMutateLibrary
+        searchResultsAreCurrent && !isSelectionContext && item.type === "song" && canMutateLibrary
           ? () => {
             setViewSongInitialMode("edit");
             setViewSectionsSongId(item._id);
@@ -1120,18 +1280,29 @@ const FilteredItems = ({
 
   const searchExternalLyrics = async () => {
     if (!normalizedExternalSearchValue) {
-      setExternalSearchError("Enter lyrics to search first.");
+      setExternalSearchError("Enter a song title to search online.");
       return;
     }
+
+    const requestId = ++externalSearchRequestIdRef.current;
+    const ownerKey = externalSearchOwnerKeyRef.current;
 
     const cacheKey = normalizedExternalSearchValue.toLowerCase();
     const cachedResults = externalSearchCacheRef.current.get(cacheKey);
 
     setExternalSearchError("");
     setExternalSearchQuery(normalizedExternalSearchValue);
+    setExternalSearchResultsOwnerKey(ownerKey);
 
     if (cachedResults) {
       setExternalSearchResults(cachedResults);
+      setIsExternalSearchLoading(false);
+      return;
+    }
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setExternalSearchResults([]);
+      setExternalSearchError("You're offline. You can still search your downloaded songs. Reconnect to search online.");
       setIsExternalSearchLoading(false);
       return;
     }
@@ -1144,13 +1315,26 @@ const FilteredItems = ({
         trackName: normalizedExternalSearchValue,
       });
       externalSearchCacheRef.current.set(cacheKey, results);
+      if (requestId !== externalSearchRequestIdRef.current ||
+        ownerKey !== externalSearchOwnerKeyRef.current) return;
       setExternalSearchResults(results);
+      setExternalSearchResultsOwnerKey(ownerKey);
     } catch (error) {
       console.error("External lyrics search failed:", error);
+      if (requestId !== externalSearchRequestIdRef.current ||
+        ownerKey !== externalSearchOwnerKeyRef.current) return;
       setExternalSearchResults([]);
-      setExternalSearchError("Could not search external lyrics right now.");
+      setExternalSearchResultsOwnerKey(ownerKey);
+      setExternalSearchError(
+        typeof navigator !== "undefined" && navigator.onLine === false
+          ? "You're offline. You can still search your downloaded songs. Reconnect to search online."
+          : "Online search is unavailable right now. Retry without changing your search.",
+      );
     } finally {
-      setIsExternalSearchLoading(false);
+      if (requestId === externalSearchRequestIdRef.current &&
+        ownerKey === externalSearchOwnerKeyRef.current) {
+        setIsExternalSearchLoading(false);
+      }
     }
   };
 
@@ -1159,7 +1343,13 @@ const FilteredItems = ({
     setSelectionState({ scopeKey: "", ids: new Set<string>() });
     setDeleteConfirmation(null);
     onLibraryFilterChange?.(filter);
-    setSearchResults({ list: searchItems(searchValue, filter), query: searchValue });
+    setSearchResults({
+      list: searchItems(searchValue, filter),
+      query: searchValue,
+      sourceList: list,
+      sourceDocs: allDocs,
+      sourceFilter: filter,
+    });
     setDebouncedSearchValue(searchValue);
     setIsSearchLoading(false);
     listScrollRef.current?.scrollTo?.({ top: 0 });
@@ -1223,7 +1413,7 @@ const FilteredItems = ({
         isOpen={Boolean(viewSectionsSongId && viewSongDoc)}
         searchHighlight={filteredSearchValue}
         initialMode={viewSongInitialMode}
-        allowEditing={!isSelectionContext}
+        allowEditing={!isSelectionContext && canEditSongContent(access)}
         onClose={() => {
           setViewSongInitialMode("view");
           setViewSectionsSongId(null);
@@ -1248,9 +1438,6 @@ const FilteredItems = ({
       {!hideHeading ? (
         <h2 className="mb-2 w-full text-center text-2xl">{heading}</h2>
       ) : null}
-      {isLoading && (
-        <h3 className="text-lg text-center">{heading} are loading...</h3>
-      )}
       <div className="mb-2 flex w-full flex-col justify-center gap-2 sm:mb-3 sm:flex-row">
         <SongSearchInput
           value={searchValue}
@@ -1260,7 +1447,7 @@ const FilteredItems = ({
           labelClassName={searchLabelClassName}
           inputClassName={searchInputClassName}
           className="text-base flex w-full flex-1 gap-2 items-center sm:max-w-2xl"
-          placeholder="Search titles or lyrics"
+          placeholder="Search titles, artists, or lyrics"
           showSearchIconWhenEmpty
         />
         {hasLyricMatches ? (
@@ -1276,6 +1463,31 @@ const FilteredItems = ({
           </Button>
         ) : null}
       </div>
+      {searchResultsAreCurrent && !isLoading ? (
+        <p className="mb-2 px-1 text-xs text-gray-400" role="status" aria-live="polite">
+          {filteredList.length} {filteredList.length === 1 ? libraryItemSingular : libraryItemNoun}
+          {searchValue.trim()
+            ? filteredList.length === 1 ? " matches your search" : " match your search"
+            : " in this library"}
+        </p>
+      ) : null}
+      {isBackgroundSyncing ? (
+        <p className="mb-2 rounded-md border border-cyan-300/20 bg-cyan-500/5 px-3 py-2 text-sm text-cyan-100" role="status" aria-live="polite">
+          {typeof navigator !== "undefined" && navigator.onLine === false
+            ? `Showing ${libraryLoadingDescription}. WorshipSync will reconnect to sync.`
+            : `Showing saved ${libraryItemNoun} while WorshipSync syncs in the background.`}
+        </p>
+      ) : null}
+      {libraryError && listForFilter.length > 0 ? (
+        <p className="mb-2 rounded-md border border-amber-300/25 bg-amber-500/5 px-3 py-2 text-sm text-amber-100" role="status">
+          Your saved {libraryItemNoun} are available. Library sync will retry in the background.
+        </p>
+      ) : null}
+      {isStandaloneSongLibrary && !canMutateLibrary ? (
+        <p className="mb-2 rounded-md border border-gray-500/30 bg-gray-500/5 px-3 py-2 text-sm text-gray-300" role="status">
+          Read-only access. You can browse song details; editing is unavailable.
+        </p>
+      ) : null}
       {type === "all" && onLibraryFilterChange ? (
         <div
           role="group"
@@ -1312,15 +1524,15 @@ const FilteredItems = ({
           {deletionNotice}
         </p>
       ) : null}
-      {allowCreateAndExternal ? (
+      {allowCreateAndExternal || showExternalSearch ? (
         <div className="mb-2 flex flex-col gap-2">
-          {usageContext === "selection" && onCreateNew ? (
+          {allowCreateAndExternal && usageContext === "selection" && onCreateNew ? (
             <p className="text-center text-sm text-gray-300 sm:text-left">
               Can&apos;t find what you&apos;re looking for?
             </p>
           ) : null}
           <section className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
-            {onCreateNew ? (
+            {allowCreateAndExternal && onCreateNew ? (
               <Button
                 variant="primary"
                 className="min-h-11 relative"
@@ -1330,7 +1542,7 @@ const FilteredItems = ({
               >
                 {createButtonText}
               </Button>
-            ) : (
+            ) : allowCreateAndExternal ? (
               <Button
                 variant="primary"
                 className="min-h-11 relative"
@@ -1341,19 +1553,20 @@ const FilteredItems = ({
               >
                 {createButtonText}
               </Button>
-            )}
-            {showExternalSearch && (
+            ) : null}
+            {showExternalSearch ? (
               <Button
                 variant="tertiary"
                 className="min-h-11 relative"
                 svg={Search}
                 color="#22d3ee"
+                aria-label="Search online by song title"
                 onClick={searchExternalLyrics}
                 disabled={!normalizedExternalSearchValue || isExternalSearchLoading}
               >
-                {isExternalSearchLoading ? "Searching..." : "Search external lyrics"}
+                {isExternalSearchLoading ? "Searching online..." : "Search online by title"}
               </Button>
-            )}
+            ) : null}
           </section>
         </div>
       ) : null}
@@ -1361,9 +1574,11 @@ const FilteredItems = ({
         <div className="mb-2 px-1 sm:px-2">{pinnedTopContent}</div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {isSearchLoading && (
+        {(isSearchLoading || !searchResultsAreCurrent) && filteredList.length > 0 && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-gray-800/35">
-            <Spinner />
+            <span className="flex items-center gap-2 rounded bg-gray-900/90 px-3 py-2 text-sm text-gray-200">
+              <Spinner /> Updating song results...
+            </span>
           </div>
         )}
         {showLibraryControls && !isLoading ? (
@@ -1520,9 +1735,21 @@ const FilteredItems = ({
           data-testid="filtered-items-results"
           className="scrollbar-variable min-h-0 w-full flex-1 overflow-y-auto px-1 [scrollbar-gutter:stable] sm:px-2"
           role="list"
-          aria-busy={isSearchLoading || filteredSearchValue !== searchIdentity}
+          aria-busy={isSearchLoading || !searchResultsAreCurrent}
           data-search-query={filteredSearchValue}
         >
+          {isLoading ? (
+            <div className="flex min-h-40 items-center justify-center gap-2 px-4 py-8 text-sm text-gray-300" role="status" aria-live="polite">
+              <Spinner />
+              <span>Loading saved songs...</span>
+            </div>
+          ) : null}
+          {!isLoading && !searchResultsAreCurrent && filteredList.length === 0 ? (
+            <div className="flex min-h-32 items-center justify-center gap-2 px-4 py-8 text-sm text-gray-300" role="status" aria-live="polite">
+              <Spinner />
+              <span>Updating saved song results...</span>
+            </div>
+          ) : null}
           <div
             className="relative"
             style={{ height: virtualizer.getTotalSize() }}

@@ -44,6 +44,8 @@ import { useMediaQuery } from "../hooks/useMediaQuery";
 import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
 import { isCapacitorNative } from "../utils/environment";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
+import { getLocalDatabaseFailureMessage } from "../utils/startupMessages";
 import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import { subscribeToNativeRecovery } from "../utils/nativeLifecycle";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
@@ -1922,7 +1924,7 @@ const cancelInitialContentReplication = useCallback(async () => {
                 setStartupFailure(sessionAtStart, {
                   kind: "local-storage",
                   message:
-                    "WorshipSync couldn't open the local database. Check that browser storage is available, then reload WorshipSync.",
+                    getLocalDatabaseFailureMessage("open", getPlatformCapabilities().surface),
                   diagnostic: sanitizeStartupDiagnostic(retryError),
                 });
               }
@@ -1959,8 +1961,7 @@ const cancelInitialContentReplication = useCallback(async () => {
         });
         setStartupFailure(sessionAtStart, {
           kind: "local-storage",
-          message:
-            "WorshipSync couldn't prepare the local workspace. Check that browser storage is available, then reload WorshipSync.",
+          message: getLocalDatabaseFailureMessage("prepare", getPlatformCapabilities().surface),
           diagnostic: sanitizeStartupDiagnostic(error),
         });
       }
@@ -2177,8 +2178,7 @@ const cancelInitialContentReplication = useCallback(async () => {
         );
         setStartupFailure(databaseSessionKey, {
           kind: "local-storage",
-          message:
-            "WorshipSync couldn't verify the local database. Check that browser storage is available, then reload WorshipSync.",
+          message: getLocalDatabaseFailureMessage("verify", getPlatformCapabilities().surface),
           diagnostic: sanitizeStartupDiagnostic(error),
         });
       });

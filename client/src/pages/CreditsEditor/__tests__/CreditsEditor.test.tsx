@@ -369,7 +369,7 @@ describe("CreditsEditor", () => {
     });
   });
 
-  it("keeps Credits Editor available while hiding deferred controller shortcuts on native", async () => {
+  it("keeps Credits Editor and supported controller shortcuts available on native", async () => {
     jest.mocked(isCapacitorNative).mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
@@ -379,8 +379,8 @@ describe("CreditsEditor", () => {
 
     expect(screen.getByTestId("credits-editor")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /open menu/i }));
-    expect(screen.queryByRole("menuitem", { name: /Presentation Controller/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Overlay Controller/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Presentation Controller/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Overlay Controller/i })).toBeInTheDocument();
   });
 
 

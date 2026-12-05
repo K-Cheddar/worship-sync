@@ -21,6 +21,7 @@ const songNames = [
   "Great Are You Lord",
   "Holy Spirit, Living Breath of God",
   "How Great Thou Art",
+  "Santo, Santo, Santo — El Señor es bueno",
 ];
 
 const songDocs = songNames.map((name, index) => ({
@@ -29,7 +30,15 @@ const songDocs = songNames.map((name, index) => ({
   name,
   type: "song",
   selectedArrangement: 0,
-  arrangements: [{ id: "default", name: "Default", formattedLyrics: [], songOrder: [], slides: [] }],
+  arrangements: [{
+    id: "default",
+    name: "Default",
+    formattedLyrics: index === songNames.length - 1
+      ? [{ words: "Santo, santo, santo, digno es el Señor; su amor permanece para siempre." }]
+      : [],
+    songOrder: [],
+    slides: [],
+  }],
   slides: [],
   songMetadata: { artistName: index % 2 === 0 ? "Fixture artist" : "Traditional" },
   updatedAt: `2026-11-${String(index + 1).padStart(2, "0")}T12:00:00.000Z`,
@@ -59,7 +68,7 @@ const database = {
 };
 
 const globalInfo = {
-  access: "music",
+  access: new URLSearchParams(window.location.search).get("access") || "music",
   churchId: "responsive-fixture-church",
   userId: "responsive-fixture-user",
   sessionKind: "human",

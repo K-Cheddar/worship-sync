@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import { useLocation } from "react-router-dom";
 import { useDispatch, useSelector } from "../../hooks";
 import FilteredItems from "../../components/FilteredItems/FilteredItems";
@@ -12,6 +12,8 @@ import { NEXT_SERVICE_UPCOMING_REFRESH_GRACE_MS, SERVICE_TIME_COUNTDOWN_ID } fro
 import useDisplayedUpcomingService from "../../hooks/useDisplayedUpcomingService";
 import type { DBItem, LibraryUsageContext } from "../../types";
 import type { NormalizedLrclibTrack } from "../../utils/lrclib";
+import { ControllerInfoContext } from "../../context/controllerInfo";
+import { useControllerBasePath } from "../../context/activeController";
 
 const routeFilterBySegment: Record<string, LibraryFilter> = {
   songs: "song",
@@ -37,6 +39,7 @@ type ItemLibraryProps = {
   routeFilter?: LibraryFilter;
   onCreateNew?: () => void;
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  songToOpen?: { songId: string; requestId: number } | null;
 };
 
 const ItemLibrary = ({
@@ -44,11 +47,15 @@ const ItemLibrary = ({
   routeFilter,
   onCreateNew,
   onCreateFromExternal,
+  songToOpen,
 }: ItemLibraryProps) => {
   const dispatch = useDispatch();
   const location = useLocation();
+  const controllerInfo = useContext(ControllerInfoContext);
+  const controllerBasePath = useControllerBasePath();
   const library = useSelector(selectUnifiedItemLibrary);
   const isItemCacheLoading = useSelector((state) => !state.allDocs.isInitialized);
+  const libraryError = useSelector((state) => state.allDocs.error);
   const {
     libraryFilter,
     librarySearchValue,
@@ -67,6 +74,29 @@ const ItemLibrary = ({
   const routeFilterForPage = routeFilterFromLocation ?? routeFilter;
   const isStandaloneSongLibrary = usageContext === "standalone-song-library";
   const effectiveLibraryFilter = isStandaloneSongLibrary ? "song" : libraryFilter;
+  const initialSyncStages = new Set([
+    "preparing-local-database",
+    "preparing-local-database-and-connecting",
+    "preparing-local-database-and-reconnecting",
+    "connecting-to-server",
+    "preparing-database-sync",
+    "synchronizing-database-content",
+    "finalizing-initialization",
+  ]);
+  const isInitialContentSyncing = Boolean(
+    controllerInfo && !controllerInfo.bootstrapReady &&
+    initialSyncStages.has(controllerInfo.startupInfo.stage),
+  );
+  const libraryLoadFailed = Boolean(libraryError || controllerInfo?.startupInfo.failure);
+  const isLibraryLoading = !libraryLoadFailed &&
+    (isItemCacheLoading || (library.length === 0 && isInitialContentSyncing)) &&
+    library.length === 0;
+  const isBackgroundSyncing = library.length > 0 && Boolean(
+    controllerInfo && (
+      controllerInfo.connectionStatus.status === "retrying" ||
+      controllerInfo.startupInfo.stage === "synchronizing-database-content"
+    ),
+  );
 
   useEffect(() => {
     if (!isStandaloneSongLibrary && routeFilterForPage) {
@@ -110,7 +140,10 @@ const ItemLibrary = ({
         type="all"
         heading={filterHeading[effectiveLibraryFilter]}
         label={filterLabel[effectiveLibraryFilter]}
-        isLoading={isItemCacheLoading && library.length === 0}
+        isLoading={isLibraryLoading}
+        libraryError={libraryError || (controllerInfo?.startupInfo.failure ? "startup-failure" : null)}
+        isBackgroundSyncing={isBackgroundSyncing}
+        onRetryLibrarySync={controllerInfo?.pullFromRemote}
         allDocs={allDocs}
         searchValue={librarySearchValue}
         setSearchValue={(value) => dispatch(setLibrarySearchValue(value))}
@@ -122,6 +155,10 @@ const ItemLibrary = ({
         hideHeading={isStandaloneSongLibrary}
         onCreateNew={onCreateNew}
         onCreateFromExternal={onCreateFromExternal}
+        songToOpen={songToOpen}
+        draftContext={isStandaloneSongLibrary
+          ? "song-library"
+          : `controller:${controllerBasePath}`}
         pinnedTopContent={effectiveLibraryFilter === "timer" ? pinnedTopContent : undefined}
       />
     </ErrorBoundary>

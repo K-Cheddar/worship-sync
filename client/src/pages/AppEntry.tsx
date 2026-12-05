@@ -3,7 +3,6 @@ import { Link, Navigate, useLocation } from "react-router-dom";
 import {
   ArrowLeft,
   Building2,
-  CalendarClock,
   KeyRound,
   Layers,
   MessagesSquare,
@@ -37,53 +36,32 @@ const productHighlights: ProductHighlight[] = [
   {
     title: "Live presentation",
     description:
-      "Run slides and media to projector, monitor, and stream from one controller.",
+      "Run slides and media from one controller and send them to projectors, monitors, and streams.",
     icon: Presentation,
   },
   {
-    title: "Overlays and timers",
-    description:
-      "Send lower thirds, service timers, and credits without leaving the flow.",
-    icon: Layers,
-  },
-  {
-    title: "Teams and scheduling",
-    description:
-      "Plan services, assign roles, and keep volunteers current each week.",
-    icon: CalendarClock,
-  },
-  {
-    title: "Boards and chat",
-    description:
-      "Moderate attendee questions and coordinate with your team between Services.",
-    icon: MessagesSquare,
-  },
-];
-
-const nativeProductHighlights: ProductHighlight[] = [
-  {
     title: "Song library",
-    description: "Browse cached songs, create new ones, and edit lyrics and details.",
+    description: "Browse songs, then create and edit according to your access.",
     icon: Music2,
   },
   {
-    title: "Service plans",
-    description: "Build service outlines and prepare upcoming services.",
+    title: "Overlays and timers",
+    description: "Send lower thirds, service timers, and credits while you present.",
+    icon: Layers,
+  },
+  {
+    title: "Service plans and scheduling",
+    description: "Prepare services, assign roles, and keep schedules current.",
     icon: ScrollText,
   },
   {
-    title: "Teams and scheduling",
-    description: "Assign roles and keep volunteer schedules current each week.",
-    icon: CalendarClock,
-  },
-  {
-    title: "Resources and church tools",
-    description: "Manage shared resources, church settings, and team information.",
+    title: "Teams and resources",
+    description: "Coordinate with your team and manage shared church resources.",
     icon: Building2,
   },
   {
-    title: "Boards and credits",
-    description: "Moderate audience posts and prepare service credits.",
+    title: "Boards and chat",
+    description: "Moderate audience posts and stay in touch with your team.",
     icon: MessagesSquare,
   },
 ];
@@ -91,7 +69,7 @@ const nativeProductHighlights: ProductHighlight[] = [
 const AppEntry = () => {
   const location = useLocation();
   const context = useContext(GlobalInfoContext);
-  const isNativeMobile = getPlatformCapabilities().nativeAppInfo;
+  const capabilities = getPlatformCapabilities();
   const [entryStep, setEntryStep] = useState<EntryStep>("landing");
   const [isRetryingAuthConnection, setIsRetryingAuthConnection] =
     useState(false);
@@ -342,16 +320,12 @@ const AppEntry = () => {
               <h1 className="mt-5 text-2xl font-semibold sm:text-3xl">
                 {isStoredServerSessionBlocked
                   ? "Reconnect to continue"
-                  : isNativeMobile
-                    ? "Prepare every part of worship"
-                    : "Keep every part of worship in sync"}
+                  : "Keep every part of worship in sync"}
               </h1>
               <p className="mt-2 max-w-2xl text-sm text-gray-200 sm:text-base">
                 {isStoredServerSessionBlocked
                   ? "This device has a saved sign-in or link."
-                  : isNativeMobile
-                  ? "Prepare songs, service plans, schedules, and resources wherever your team works."
-                  : "Presentation, scheduling, chat, and discussion boards—so the room, the stream, and the team stay connected."}
+                  : "Prepare songs and services, run presentations, and keep your team connected."}
               </p>
             </div>
 
@@ -366,7 +340,7 @@ const AppEntry = () => {
                 What you can do
               </h2>
               <ul className="mt-4 grid gap-4 sm:grid-cols-2">
-                {(isNativeMobile ? nativeProductHighlights : productHighlights).map((highlight) => (
+                {productHighlights.map((highlight) => (
                   <li key={highlight.title} className="flex gap-3 text-left">
                     <span
                       aria-hidden
@@ -403,7 +377,7 @@ const AppEntry = () => {
                 More ways to get started
               </h2>
               <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {!isNativeMobile ? (
+                {capabilities.externalProviderAuthentication ? (
                   <Button
                     component="button"
                     type="button"

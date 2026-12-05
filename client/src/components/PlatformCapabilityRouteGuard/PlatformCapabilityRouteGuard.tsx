@@ -20,10 +20,11 @@ const PlatformCapabilityRouteGuard = ({
   if (!capability || capabilities[capability]) return <>{children}</>;
 
   const fallback = getPlatformRouteFallback(location.pathname);
-  const message =
-    fallback === "/song-library"
-      ? "Presentation controls aren't available in the mobile app. You can still browse and edit songs here."
-      : "That feature isn't available in the mobile app. Use Home to open supported service and management tools.";
+  const message = capability === "displayOutputs"
+    ? "This app can control presentations and remote display outputs, but it can't render dedicated display pages. Open this link in a browser or desktop app. Home lists supported controller tools."
+    : fallback === "/song-library"
+      ? "Presentation controls aren't available here. You can still browse songs in the Song Library."
+      : "That feature isn't available here. Use Home to open the tools supported on this device.";
 
   return (
     <Navigate

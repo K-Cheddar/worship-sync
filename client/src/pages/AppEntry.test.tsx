@@ -21,12 +21,14 @@ import { createMockGlobalContext } from "../test/mocks";
 import { usePwaInstallPrompt } from "../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../utils/platform";
 import { isCapacitorNative } from "../utils/environment";
+import * as platformCapabilities from "../utils/platformCapabilities";
 
 jest.mock("../utils/devFeatures", () => ({
   isCreateChurchUiEnabled: () => true,
 }));
 
 jest.mock("../utils/environment", () => ({
+  ...jest.requireActual("../utils/environment"),
   isElectron: jest.fn(() => false),
   isCapacitorNative: jest.fn(() => false),
 }));
@@ -97,6 +99,7 @@ const ExpireSessionButton = () => {
 
 describe("AppEntry", () => {
   beforeEach(() => {
+    jest.restoreAllMocks();
     localStorage.clear();
     mockUsePwaInstallPrompt.mockReturnValue({
       canShowInstall: false,
@@ -109,6 +112,9 @@ describe("AppEntry", () => {
 
   it("uses native preparation messaging and hides code pairing", () => {
     mockIsCapacitorNative.mockReturnValue(true);
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
     render(
       <GlobalInfoContext.Provider
         value={
@@ -127,10 +133,10 @@ describe("AppEntry", () => {
       </GlobalInfoContext.Provider>,
     );
 
-    expect(screen.getByRole("heading", { name: "Prepare every part of worship" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Keep every part of worship in sync" })).toBeInTheDocument();
     expect(screen.getByText("Song library")).toBeInTheDocument();
-    expect(screen.getByText("Service plans")).toBeInTheDocument();
-    expect(screen.queryByText("Live presentation")).not.toBeInTheDocument();
+    expect(screen.getByText("Service plans and scheduling")).toBeInTheDocument();
+    expect(screen.getByText("Live presentation")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Link with code/i })).not.toBeInTheDocument();
   });
 
@@ -164,7 +170,7 @@ describe("AppEntry", () => {
       screen.getByRole("heading", { name: "What you can do" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Live presentation")).toBeInTheDocument();
-    expect(screen.getByText("Teams and scheduling")).toBeInTheDocument();
+    expect(screen.getByText("Service plans and scheduling")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute(
       "href",
       "/login",

@@ -1,19 +1,106 @@
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
+import Button from "../components/Button/Button";
+import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import CreateItem from "../containers/CreateItem/CreateItem";
 import Songs from "../containers/Songs/Songs";
+import { ControllerInfoContext } from "../context/controllerInfo";
+import { GlobalInfoContext } from "../context/globalInfo";
 import { useDispatch } from "../hooks";
+import { setLibrarySearchValue } from "../store/itemLibraryUiSlice";
 import { resetCreateItem } from "../store/createItemSlice";
+import type { ItemState, ServiceItem } from "../types";
+import {
+  buildCreateItemDraftOwner,
+  clearCreateItemDraft,
+  getCreateItemDraftStorageKey,
+  readCreateItemDraft,
+} from "../utils/createItemDraftPersistence";
 
 const SongLibrary = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const dispatch = useDispatch();
+  const globalInfo = useContext(GlobalInfoContext);
+  const controllerInfo = useContext(ControllerInfoContext);
   const isCreating = location.pathname === "/song-library/create";
+  const [songToOpen, setSongToOpen] = useState<{
+    songId: string;
+    requestId: number;
+  } | null>(null);
+  const [creationNotice, setCreationNotice] = useState("");
+  const [hasSuspendedDraft, setHasSuspendedDraft] = useState(false);
+  const [discardDraftConfirmationOpen, setDiscardDraftConfirmationOpen] =
+    useState(false);
+  const [draftActionError, setDraftActionError] = useState("");
+  const openRequestIdRef = useRef(0);
 
-  const returnToLibrary = () => {
-    dispatch(resetCreateItem());
+  const draftOwner = useMemo(() => buildCreateItemDraftOwner({
+    churchId: globalInfo?.churchId,
+    userId: globalInfo?.userId,
+    hostId: globalInfo?.hostId,
+    sessionKind: globalInfo?.sessionKind,
+    databaseKey: controllerInfo?.db?.name || globalInfo?.database,
+    context: "song-library",
+  }), [
+    controllerInfo?.db?.name,
+    globalInfo?.churchId,
+    globalInfo?.database,
+    globalInfo?.hostId,
+    globalInfo?.sessionKind,
+    globalInfo?.userId,
+  ]);
+  const draftStorageKey = getCreateItemDraftStorageKey(draftOwner);
+  const hasPersistedDraft = Boolean(readCreateItemDraft(draftOwner));
+  const canResumeDraft = hasPersistedDraft || hasSuspendedDraft;
+
+  useEffect(() => {
+    setHasSuspendedDraft(false);
+  }, [draftStorageKey]);
+
+  useEffect(() => {
+    if (isCreating) return undefined;
+    const refreshDraftAvailability = window.setTimeout(() => {
+      setHasSuspendedDraft(Boolean(readCreateItemDraft(draftOwner)));
+    }, 0);
+    return () => window.clearTimeout(refreshDraftAvailability);
+  }, [draftOwner, isCreating, location.key]);
+
+  const openSong = (songId: string) => {
+    openRequestIdRef.current += 1;
+    setSongToOpen({ songId, requestId: openRequestIdRef.current });
     navigate("/song-library", { replace: true });
+  };
+
+  const handleCancelCreate = () => {
+    setCreationNotice("");
+    setHasSuspendedDraft(Boolean(readCreateItemDraft(draftOwner)));
+    navigate("/song-library", { replace: true });
+  };
+
+  const handleCreated = (item: ItemState) => {
+    dispatch(setLibrarySearchValue(""));
+    setCreationNotice("Song created. Review its lyrics and arrangements.");
+    setHasSuspendedDraft(false);
+    openSong(item._id);
+  };
+
+  const handleSelectExistingSong = (song: ServiceItem) => {
+    setCreationNotice("Existing song opened. Your unfinished draft is still available to resume.");
+    setHasSuspendedDraft(Boolean(readCreateItemDraft(draftOwner)));
+    openSong(song._id);
+  };
+
+  const discardSavedDraft = () => {
+    if (!clearCreateItemDraft(draftOwner)) {
+      setDraftActionError("Could not discard the saved draft on this device. Try again.");
+      return;
+    }
+    dispatch(resetCreateItem());
+    setDraftActionError("");
+    setHasSuspendedDraft(false);
+    setDiscardDraftConfirmationOpen(false);
   };
 
   return (
@@ -26,21 +113,61 @@ const SongLibrary = () => {
         <span aria-hidden className="w-[4.5rem] shrink-0" />
       </header>
       <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-2 pb-3 pt-2 sm:px-4">
-        {isCreating ? (
-          <CreateItem
-            variant="embedded"
-            embeddedType="song"
-            onCancel={returnToLibrary}
-            onCreated={() => navigate("/song-library", { replace: true })}
-          />
-        ) : (
+        {draftActionError ? (
+          <p className="mb-2 text-sm text-red-200" role="alert">{draftActionError}</p>
+        ) : null}
+        {creationNotice ? (
+          <p className="mb-2 rounded-md border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-100" role="status" aria-live="polite">
+            {creationNotice}
+          </p>
+        ) : null}
+        {!isCreating && canResumeDraft ? (
+          <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2" aria-label="Unfinished song draft">
+            <p className="min-w-0 flex-1 text-sm text-amber-100">
+              An unfinished song draft is saved on this device.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" variant="primary" className="min-h-11" onClick={() => navigate("/song-library/create")}>
+                Resume draft
+              </Button>
+              <Button type="button" variant="tertiary" className="min-h-11" onClick={() => setDiscardDraftConfirmationOpen(true)}>
+                Discard draft
+              </Button>
+            </div>
+          </section>
+        ) : null}
+        <div className={isCreating ? "hidden min-h-0 flex-1" : "min-h-0 flex-1"} aria-hidden={isCreating || undefined}>
           <Songs
             usageContext="standalone-song-library"
+            songToOpen={songToOpen}
             onCreateNew={() => navigate("/song-library/create")}
             onCreateFromExternal={() => navigate("/song-library/create")}
           />
-        )}
+        </div>
+        {isCreating ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <CreateItem
+              variant="embedded"
+              embeddedType="song"
+              draftContext="song-library"
+              onCancel={handleCancelCreate}
+              onCreated={handleCreated}
+              onSelectExistingSong={handleSelectExistingSong}
+              existingSongActionLabel="Open existing song"
+            />
+          </div>
+        ) : null}
       </div>
+      <ConfirmDialog
+        open={discardDraftConfirmationOpen}
+        title="Discard the unfinished song?"
+        description="This removes the saved song draft from this device."
+        confirmLabel="Discard draft"
+        cancelLabel="Keep draft"
+        destructive
+        onConfirm={discardSavedDraft}
+        onCancel={() => setDiscardDraftConfirmationOpen(false)}
+      />
     </main>
   );
 };

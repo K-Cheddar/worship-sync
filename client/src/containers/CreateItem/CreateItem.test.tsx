@@ -6,9 +6,11 @@ import { configureStore } from "@reduxjs/toolkit";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Provider } from "react-redux";
 import {
+  BrowserRouter,
   MemoryRouter,
   Route,
   Routes,
+  useNavigate,
   useSearchParams,
 } from "react-router-dom";
 import CreateItem from "./CreateItem";
@@ -33,6 +35,11 @@ import {
 } from "../../test/mocks";
 import type { ItemState, ServiceItem } from "../../types";
 import type { NormalizedLrclibTrack } from "../../utils/lrclib";
+import {
+  buildCreateItemDraftOwner,
+  getCreateItemDraftStorageKey,
+  readCreateItemDraft,
+} from "../../utils/createItemDraftPersistence";
 import {
   createNewFreeForm,
   createNewSong,
@@ -176,14 +183,15 @@ const renderCreateItem = ({
   initialEntry = "/controller/create",
   controllerProfileId,
   db,
+  globalContext = createMockGlobalContext(),
 }: {
   store?: ReturnType<typeof createTestStore>;
   initialEntry?: string;
   controllerProfileId?: string;
   db?: PouchDB.Database;
+  globalContext?: ReturnType<typeof createMockGlobalContext>;
 } = {}) => {
   const controllerContext = createMockControllerContext(db ? { db } : {});
-  const globalContext = createMockGlobalContext();
 
   const routes = (
     <Routes>
@@ -222,7 +230,191 @@ const renderCreateItem = ({
   };
 };
 
+const renderEmbeddedSongCreate = ({
+  store = createTestStore(),
+  onCancel = jest.fn(),
+  globalContext = createMockGlobalContext(),
+  onSelectExistingSong,
+}: {
+  store?: ReturnType<typeof createTestStore>;
+  onCancel?: jest.Mock;
+  globalContext?: ReturnType<typeof createMockGlobalContext>;
+  onSelectExistingSong?: (song: ServiceItem) => void;
+} = {}) => {
+  const controllerContext = createMockControllerContext();
+  const view = render(
+    <Provider store={store}>
+      <ControllerInfoContext.Provider value={controllerContext as any}>
+        <GlobalInfoContext.Provider value={globalContext as any}>
+          <MemoryRouter initialEntries={["/song-library/create"]}>
+            <CreateItem
+              variant="embedded"
+              embeddedType="song"
+              title=""
+              draftContext="song-library"
+              onCancel={onCancel}
+              onSelectExistingSong={onSelectExistingSong}
+              existingSongActionLabel="Open existing"
+            />
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </ControllerInfoContext.Provider>
+    </Provider>,
+  );
+  return { store, onCancel, globalContext, ...view };
+};
+
 describe("CreateItem", () => {
+  it("asks before abandoning a nonempty embedded song draft and saves it on return", async () => {
+    const user = userEvent.setup();
+    const store = createTestStore({ createItem: {
+      ...initialCreateItemState,
+      name: "Draft song",
+      text: "Draft lyrics",
+    } });
+    const { onCancel, globalContext } = renderEmbeddedSongCreate({ store });
+    const owner = buildCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      hostId: globalContext.hostId,
+      sessionKind: globalContext.sessionKind,
+      databaseKey: globalContext.database,
+      context: "song-library",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    expect(screen.getByRole("dialog", { name: "Leave song creation?" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save draft and return" }));
+
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(readCreateItemDraft(owner)).toMatchObject({
+      name: "Draft song",
+      text: "Draft lyrics",
+    });
+  });
+
+  it("does not prompt when an embedded song draft is empty", async () => {
+    const user = userEvent.setup();
+    const { onCancel } = renderEmbeddedSongCreate();
+
+    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog", { name: "Leave song creation?" })).not.toBeInTheDocument();
+  });
+
+  it("keeps direct Song Library creation disabled for users without song-edit access", () => {
+    renderEmbeddedSongCreate({
+      store: createTestStore({ createItem: {
+        ...initialCreateItemState,
+        name: "Read-only draft",
+        text: "Words",
+      } }),
+      globalContext: createMockGlobalContext({ access: "none" }),
+    });
+
+    expect(screen.getByText("Your access allows you to browse songs, but not create or edit them.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create and attach" })).toBeDisabled();
+    expect(mockedCreateNewSong).not.toHaveBeenCalled();
+  });
+
+  it("blocks song creation when a view-only user opens the Controller create route directly", async () => {
+    const user = userEvent.setup();
+    renderCreateItem({
+      store: createTestStore({ createItem: {
+        ...initialCreateItemState,
+        name: "View-only song",
+        text: "Lyrics",
+      } }),
+      globalContext: createMockGlobalContext({ access: "view" }),
+    });
+
+    const createButton = screen.getAllByRole("button").find((button) =>
+      /^Create/i.test(button.textContent?.trim() ?? ""),
+    );
+    if (!createButton) throw new Error("Create action is not available");
+    expect(createButton).toBeDisabled();
+    await user.click(createButton);
+
+    expect(mockedCreateNewSong).not.toHaveBeenCalled();
+    expect(screen.getByText("Your access allows you to browse songs, but not create or edit them.")).toBeInTheDocument();
+  });
+
+  it("only discards an embedded song draft after explicit confirmation", async () => {
+    const user = userEvent.setup();
+    const store = createTestStore({ createItem: {
+      ...initialCreateItemState,
+      name: "Discard me",
+      text: "Words",
+    } });
+    const { onCancel, globalContext } = renderEmbeddedSongCreate({ store });
+    const owner = buildCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      hostId: globalContext.hostId,
+      sessionKind: globalContext.sessionKind,
+      databaseKey: globalContext.database,
+      context: "song-library",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Back to song search" }));
+    expect(store.getState().createItem.name).toBe("Discard me");
+    await user.click(screen.getByRole("button", { name: "Discard draft and return" }));
+
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(store.getState().createItem.name).toBe("");
+    expect(readCreateItemDraft(owner)).toBeNull();
+  });
+
+  it("saves the current draft before opening a possible duplicate", async () => {
+    const user = userEvent.setup();
+    const existingSong = createMockItem({
+      _id: "existing-song",
+      name: "Library title",
+      songMetadata: {
+        source: "manual",
+        trackName: "Library title",
+        artistName: "",
+        importedAt: "",
+        ccliSongNumber: "123",
+      },
+    });
+    const store = createTestStore({
+      createItem: {
+        ...initialCreateItemState,
+        name: "Alternate title",
+        text: "Unfinished lyrics",
+        songMetadata: {
+          source: "manual",
+          trackName: "Alternate title",
+          artistName: "",
+          importedAt: "",
+          ccliSongNumber: "123",
+        },
+      },
+      allSongDocs: [existingSong],
+    });
+    const onSelectExistingSong = jest.fn();
+    const { globalContext } = renderEmbeddedSongCreate({ store, onSelectExistingSong });
+
+    await user.click(screen.getByRole("button", { name: "Create and attach" }));
+    await user.click(screen.getByRole("button", { name: "Open existing Library title" }));
+
+    const owner = buildCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      hostId: globalContext.hostId,
+      sessionKind: globalContext.sessionKind,
+      databaseKey: globalContext.database,
+      context: "song-library",
+    });
+    expect(onSelectExistingSong).toHaveBeenCalledWith(expect.objectContaining({ _id: "existing-song" }));
+    expect(readCreateItemDraft(owner)).toMatchObject({
+      name: "Alternate title",
+      text: "Unfinished lyrics",
+    });
+  });
+
   it("ignores an import result after the song draft is renamed", async () => {
     let finish!: (value: Awaited<ReturnType<typeof resolveLrclibImport>>) => void;
     mockedResolveLrclibImport.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
@@ -364,6 +556,7 @@ describe("CreateItem", () => {
   });
 
   beforeEach(() => {
+    localStorage.clear();
     mockedCreateNewSong.mockReset();
     mockedCreateNewFreeForm.mockReset();
     mockedCreateNewTimer.mockReset();
@@ -371,6 +564,119 @@ describe("CreateItem", () => {
     mockedFetchGeniusLyricsLocally.mockReset();
     let n = 0;
     mockedGenerateRandomId.mockImplementation(() => `list-id-${++n}`);
+  });
+
+  it("restores a meaningful draft after the create screen is reopened", async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderCreateItem();
+    await user.type(screen.getByLabelText("Song name:"), "Draft song");
+
+    await waitFor(() => {
+      expect(screen.getByText("Draft saved on this device.")).toBeInTheDocument();
+    });
+    unmount();
+
+    renderCreateItem({ store: createTestStore() });
+
+    expect(screen.getByLabelText("Song name:")).toHaveValue("Draft song");
+  });
+
+  it("protects browser back, saves the draft, and restores it after browser forward", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({ idx: 0 }, "", "/controller");
+    const store = createTestStore();
+    const controllerContext = createMockControllerContext();
+    const globalContext = createMockGlobalContext();
+    const BrowserCreateHarness = () => {
+      const navigate = useNavigate();
+      return (
+        <Routes>
+          <Route path="/controller" element={(
+            <button type="button" onClick={() => navigate("/controller/create")}>
+              Open create form
+            </button>
+          )} />
+          <Route path="/controller/create" element={<CreateItem />} />
+        </Routes>
+      );
+    };
+    const view = render(
+      <Provider store={store}>
+        <ControllerInfoContext.Provider value={controllerContext as any}>
+          <GlobalInfoContext.Provider value={globalContext as any}>
+            <BrowserRouter><BrowserCreateHarness /></BrowserRouter>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Open create form" }));
+    await user.type(screen.getByLabelText("Song name:"), "Browser back draft");
+    await act(async () => window.history.back());
+
+    expect(await screen.findByRole("dialog", { name: "Leave song creation?" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Leave with draft" }));
+    expect(await screen.findByRole("button", { name: "Open create form" })).toBeInTheDocument();
+
+    await act(async () => window.history.forward());
+    await waitFor(() => expect(screen.getByLabelText("Song name:")).toHaveValue("Browser back draft"));
+    view.unmount();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it.each([
+    ["church", { churchId: "different-church" }],
+    ["account", { userId: "different-user" }],
+  ])("keeps an unfinished draft private after a %s switch", async (_scope, identityChange) => {
+    const store = createTestStore({ createItem: {
+      ...initialCreateItemState,
+      name: "Private draft",
+      text: "Unfinished lyrics",
+    } });
+    const firstGlobalContext = createMockGlobalContext({ churchId: "first-church", userId: "first-user" });
+    const nextGlobalContext = createMockGlobalContext({
+      churchId: "first-church",
+      userId: "first-user",
+      ...identityChange,
+    });
+    const ownerFor = (context: ReturnType<typeof createMockGlobalContext>) => buildCreateItemDraftOwner({
+      churchId: context.churchId,
+      userId: context.userId,
+      hostId: context.hostId,
+      sessionKind: context.sessionKind,
+      databaseKey: context.database,
+      context: "song-library",
+    });
+    const controllerContext = createMockControllerContext();
+    const treeFor = (globalContext: ReturnType<typeof createMockGlobalContext>) => (
+      <Provider store={store}>
+        <ControllerInfoContext.Provider value={controllerContext as any}>
+          <GlobalInfoContext.Provider value={globalContext as any}>
+            <MemoryRouter initialEntries={["/song-library/create"]}>
+              <CreateItem
+                variant="embedded"
+                embeddedType="song"
+                draftContext="song-library"
+              />
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>
+    );
+
+    const view = render(treeFor(firstGlobalContext));
+    await waitFor(() => expect(store.getState().createItem.draftOwnerKey).toBeTruthy());
+    view.rerender(treeFor(nextGlobalContext));
+
+    await waitFor(() => expect(screen.getByLabelText("Song name:")).toHaveValue(""));
+    expect(readCreateItemDraft(ownerFor(firstGlobalContext))).toMatchObject({
+      name: "Private draft",
+      text: "Unfinished lyrics",
+    });
+    expect(readCreateItemDraft(ownerFor(nextGlobalContext))).toBeNull();
+    expect(store.getState().createItem.draftOwnerKey).toBe(
+      getCreateItemDraftStorageKey(ownerFor(nextGlobalContext)),
+    );
   });
 
   it("keeps song first and selected on the presentation controller", () => {
@@ -722,6 +1028,32 @@ describe("CreateItem", () => {
     expect(screen.getByTestId("item-page")).toHaveTextContent(
       `song-1:${insertedListId}`,
     );
+  });
+
+  it("persists manually entered artist and album metadata", async () => {
+    mockedCreateNewSong.mockResolvedValue(createMockItem({ name: "Manual Song" }));
+    const store = createTestStore({ createItem: {
+      ...initialCreateItemState,
+      name: "Manual Song",
+      text: "Pasted lyrics",
+      songArtist: "Manual Artist",
+      songAlbum: "Manual Album",
+    } });
+
+    renderCreateItem({ store });
+    fireEvent.click(screen.getByRole("button", { name: "Create Song" }));
+
+    await waitFor(() => expect(mockedCreateNewSong).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Manual Song",
+        songMetadata: expect.objectContaining({
+          source: "manual",
+          trackName: "Manual Song",
+          artistName: "Manual Artist",
+          albumName: "Manual Album",
+        }),
+      }),
+    ));
   });
 
   it("imports Genius lyrics into the song draft and passes song metadata to createNewSong", async () => {
@@ -1166,7 +1498,9 @@ describe("CreateItem", () => {
     fireEvent.click(createButton);
 
     expect(mockedCreateNewFreeForm).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
+    expect(screen.getByRole("dialog", { name: "Creating item" })).toHaveTextContent(
+      "Saving your item. Keep WorshipSync open until this finishes.",
+    );
 
     await act(async () => resolveCreate(createdDocument));
     expect(onCreated).toHaveBeenCalledWith(createdDocument);
@@ -1255,10 +1589,13 @@ describe("CreateItem", () => {
     await user.clear(screen.getByLabelText("Imported song name:"));
     await user.type(screen.getByLabelText("Imported song name:"), "Reviewed Song");
     await user.click(screen.getByRole("button", { name: "Apply TXT to draft" }));
-    expect(store.getState().createItem).toMatchObject({ name: "Reviewed Song", songArtist: "Example", text: "Verse 1\nOriginal words!", songMetadata: { ccliSongNumber: "123", copyright: "© Example" } });
+    await user.clear(screen.getByLabelText("Artist:"));
+    await user.type(screen.getByLabelText("Artist:"), "Reviewed Artist");
+    await user.type(screen.getByLabelText("Album:"), "Reviewed Album");
+    expect(store.getState().createItem).toMatchObject({ name: "Reviewed Song", songArtist: "Reviewed Artist", songAlbum: "Reviewed Album", text: "Verse 1\nOriginal words!", songMetadata: { ccliSongNumber: "123", copyright: "© Example" } });
     expect(mockedCreateNewSong).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Create Song" }));
-    expect(mockedCreateNewSong).toHaveBeenCalledWith(expect.objectContaining({ name: "Reviewed Song", songMetadata: expect.objectContaining({ ccliSongNumber: "123", trackName: "Reviewed Song" }) }));
+    expect(mockedCreateNewSong).toHaveBeenCalledWith(expect.objectContaining({ name: "Reviewed Song", songMetadata: expect.objectContaining({ ccliSongNumber: "123", trackName: "Reviewed Song", artistName: "Reviewed Artist", albumName: "Reviewed Album" }) }));
   });
 
   it("leaves an existing draft intact on cancel and requires confirmation to replace it", async () => {
@@ -1328,7 +1665,9 @@ describe("CreateItem", () => {
     const store = createTestStore({ createItem: { ...initialCreateItemState, name: "Older song", text: "Words" } });
     renderCreateItem({ store });
     await user.click(screen.getByRole("button", { name: "Create Song" }));
-    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
+    expect(screen.getByRole("dialog", { name: "Creating song" })).toHaveTextContent(
+      "Saving your song. Keep WorshipSync open until this finishes.",
+    );
     act(() => { store.dispatch(createItemSlice.actions.setCreateItem({ ...initialCreateItemState, name: "New draft" })); });
     await act(async () => finish(createMockItem({ name: "Older song" })));
     expect(store.getState().createItem.name).toBe("New draft");
