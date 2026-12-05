@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["custom.d.ts", "src/types/electron.d.ts", "e2e/critical/**/*.ts"]
+}

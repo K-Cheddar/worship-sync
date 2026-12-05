@@ -17,6 +17,8 @@ module.exports = {
   },
   transformIgnorePatterns: ["node_modules/(?!(gsap|@gsap|@cloudinary)/)"],
   setupFilesAfterEnv: ["<rootDir>/src/setupTests.ts"],
+  // Critical browser journeys are Playwright specs and must stay out of Jest.
+  testPathIgnorePatterns: ["<rootDir>/e2e/critical/"],
   // `npm run checks` runs server tests, lint, and typecheck beside Jest.
   // Interaction tests need more than the 5s default while the machine is shared.
   testTimeout: 20000,
