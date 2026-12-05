@@ -90,20 +90,20 @@ export const useScheduleNotificationHistory = ({
     };
   }, [canEdit, churchId, scheduleId, showToast]);
 
-  const refresh = useCallback(async (requestedScheduleId: string) => {
+  const refresh = useCallback(async (requestedScheduleId: string): Promise<PublishedScheduleNotificationStatus | null> => {
     if (
       requestedScheduleId !== scheduleId ||
       !churchId ||
       !canEdit ||
       !isPersistedScheduleId(requestedScheduleId)
-    ) return;
+    ) return null;
     const scope = scheduleNotificationHistoryScope(churchId, scheduleId, canEdit);
     const generation = requestGenerationRef.current;
     const [historyResult, replacementResult] = await Promise.allSettled([
       getNotificationIntents(churchId, { scheduleId: requestedScheduleId, limit: 100 }),
       getNotificationIntents(churchId, { scheduleId: requestedScheduleId, intentType: "replacement_request", limit: 100 }),
     ]);
-    if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
+    if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return null;
     if (historyResult.status === "rejected") throw historyResult.reason;
     const response = historyResult.value;
     setIntents((current) => mergeScheduleNotificationIntents(current, [
@@ -116,6 +116,7 @@ export const useScheduleNotificationHistory = ({
     setReplacementInvitationsHaveMore(
       replacementResult.status === "fulfilled" && Boolean(replacementResult.value.nextCursor),
     );
+    return response.publishedScheduleNotification || null;
   }, [canEdit, churchId, scheduleId]);
 
   const currentGeneration = requestGenerationRef.current;

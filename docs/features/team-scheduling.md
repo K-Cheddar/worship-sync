@@ -4,7 +4,7 @@
 
 **Approval source:** Product-owner request, “WorshipSync Scheduling Foundation, Phase 1,” supplied for this audit on 2026-10-12.
 
-**Last reviewed:** 2026-11-03
+**Last reviewed:** 2026-12-04
 
 **Phase 1 audit:** [Scheduling foundation audit](../team-scheduling-foundation-phase-1.md)
 
@@ -14,7 +14,7 @@ Team scheduling turns church service definitions into volunteer assignments that
 
 ## Operator workflow
 
-Recurring and one-time service definitions generate virtual occurrences automatically. Editors open a period, make an assignment or equipment change, and thereby persist a Draft schedule. A Draft can be edited privately. Editors deliberately publish it to make it visible to members, and may later unpublish it without losing schedule data. Sending is a separate action that notifies people about assignments or selected updates.
+Recurring and one-time service definitions generate virtual occurrences automatically. Editors open a period, make an assignment or equipment change, and thereby persist a Draft schedule. A Draft can be edited privately. Editors deliberately publish it to make it visible to members, and may later unpublish it without losing schedule data. Manual sending is a separate, deliberate action that notifies people about assignments or selected updates. Publishing may also queue configured automatic notifications.
 
 Availability and service plans refer to the same logical service occurrences used by schedules. Changes to service times or grouping must be reconciled against saved operational data, with an explicit operator choice when values conflict.
 
@@ -36,14 +36,16 @@ A schedule follows **Virtual → Draft ↔ Published**.
 - **Virtual:** generated from service definitions; no schedule document exists.
 - **Draft:** the first edit creates a saved, editable schedule that remains private from members.
 - **Published:** visible to members and still editable.
-- Editors publish and unpublish deliberately. Publication itself remains a manual action. By default it sends no message; when Phase 5A email automation is explicitly enabled, a new Draft-to-Published transition queues a separate email action. This never sends SMS.
-- Sending a Draft is disallowed. A deliberate Publish & Send action may be offered.
+- Editors publish and unpublish deliberately. Publication itself remains a manual action. By default publication queues no notification action. When the effective church and team settings authorize email or SMS, a new Draft-to-Published transition queues one durable automatic action for those channels. This background action is separate from manual Send and does not itself prove provider acceptance or delivery. Republishing does not create a duplicate action.
+- Sending a Draft is disallowed. Publish & Continue opens a separate manual email confirmation; automatic notifications remain background work.
 - Unpublishing preserves assignments, responses, equipment, and notification history.
 - A saved schedule with no publication status is treated as Published so existing member visibility is preserved.
 - Publication applies to the whole schedule document. There is no church-level mode, per-occurrence publication state, or approval workflow.
-- The workspace shows one status banner for each lifecycle state: a neutral preview for Virtual schedules, an amber Draft banner with Publish for editors, and a subtle green Published banner with Unpublish for editors. Published uses the normal workspace background. Read-only users can see the status without publication actions; the banner never sends notifications.
+- The workspace shows one status banner for each lifecycle state: a neutral preview for Virtual schedules, an amber Draft banner with Review & Publish for editors, and a subtle green Published banner with Unpublish for editors. Published uses the normal workspace background. Read-only users can see the status without publication actions; the banner itself does not trigger notifications.
 
-**Approval source:** Current product-owner request, 2026-11-18 (unified schedule lifecycle status banner).
+**Approval source:** Current product-owner request, 2026-11-18 (unified schedule lifecycle status banner); Scheduling & Notifications UX refinement, 2026-12-04.
+
+The publication review shows the team, schedule, service dates, staffing, effective church/team channel and current server readiness before a new publication. It does not estimate eligible recipients before background checks. The publication request is revision-checked against the reviewed schedule and settings; stale details are refreshed and require another confirmation. The server action persists independently of the page or dialog, while the status UI distinguishes queued work, provider acceptance and delivery evidence. Manual Send remains separate, and its accepted count means provider acceptance rather than inbox delivery. Unpublishing requires confirmation: volunteers lose public visibility, queued work may be canceled, an in-progress provider request may finish, receipts and schedule history remain, and assignments/responses are preserved. Per-publication channel overrides remain deferred; channel selection continues to come from church/team settings.
 
 ### Shared manual and automated Auto-fill
 
@@ -140,8 +142,8 @@ The existing scheduling processor, notification intents, SMS attempts, grouped d
 - Grouping and ungrouping preserve member, guest, microphone, IEM, extra-position, response, and notification data wherever the mapping is unambiguous.
 - Apply unambiguous mappings automatically. Surface incompatible values for an explicit operator decision; never silently discard one.
 - Archiving or removing a service does not destroy historical schedule records.
-- Publishing controls visibility; sending controls notifications. Both are deliberate and separate.
-- Assignment edits and publishing do not automatically send messages. Support sending relevant updates or selected services without needless resending.
+- Publishing controls visibility and may queue the configured automatic notification action. Manual sending remains a separate deliberate action.
+- Assignment edits do not automatically send messages. Publishing can queue configured automatic notifications; support manual sends for relevant updates or selected services without needless resending.
 - An unmatched independent service is an addition, not an identity conflict. Include it automatically in an applicable saved schedule only after authoritative service validation and exclusive ownership checks. Retain the schedule ID, occurrence keys, assignments, equipment, responses, extra/optional slots, publication and notification history.
 - Reconciled services appear in the applicable schedule without a separate new-service banner, dismissal action, or review workflow. The workspace staffing summary uses the visible schedule occurrences and existing staffing calculation; it updates with optimistic assignment edits and incoming schedule changes. A virtual preview or loading schedule must not present an unpersisted assignment map as zero saved staffing. Show a completed state when all required positions are filled, and omit progress when there are no staffing requirements.
 - Genuine grouping and identity conflicts keep populated saved rows visible and their data unchanged. Reconcile only uniquely identifiable rows with no other active owner; leave conflicted rows untouched and block writes to them until their identity is validated. Do not show a comparison panel for routine additions. When duplicate ownership blocks an action, show a concise warning naming the affected service and link to schedule management.
@@ -233,7 +235,7 @@ Shared identity parity and preservation clarified by the October 21, 2026 Shared
 3. Each team-occurrence pair has at most one active schedule owner. The same occurrence may have one owner per team.
 4. Reconciliation either preserves every source value or reports a conflict for the operator; it never resolves a collision by dropping data.
 5. Missing publication metadata means Published for legacy schedule documents.
-6. Schedule visibility changes do not mutate assignments or notification history. Notification delivery happens only through an explicit send action.
+6. Schedule visibility changes do not mutate assignments or notification history. Notification delivery uses configured automatic actions or separately confirmed manual sends; publication visibility and delivery state remain distinct.
 
 ## Important scenarios
 
@@ -245,7 +247,7 @@ Shared identity parity and preservation clarified by the October 21, 2026 Shared
 | Change a service’s time | Keep the occurrence’s logical identity and assignments. |
 | Two services become one combined occurrence | Preserve nonconflicting values and ask about conflicting assignments or equipment. |
 | Existing duplicate schedule records | Preserve them and ask an operator to resolve ownership ambiguity. |
-| Publish or unpublish | Change member visibility for the schedule; preserve its operational data; do not send a message. |
+| Publish or unpublish | Change member visibility and preserve its operational data. Publication may queue configured automatic work; queueing does not mean a provider accepted or delivered a message. |
 | Previously saved schedule has no status | Treat it as Published. |
 | Member reader requests a Draft | The server does not expose it. |
 | Send an assignment update | Send only after an explicit send action, with deduplication/relevant-update behavior. |

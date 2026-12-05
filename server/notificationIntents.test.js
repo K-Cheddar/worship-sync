@@ -3075,6 +3075,7 @@ test("schedule message history includes published email status without exposing 
   h.storeFor("teamSchedulingAutomationSettings").set(defaultsId, {
     availabilityAutomationEnabled: true,
     automaticPublishedScheduleNotificationsEnabled: true,
+    automaticPublishedScheduleNotificationsActivatedAt: "2026-01-01T00:00:00.000Z",
     availabilityEmailDeliveryEnabled: true,
   });
   h.storeFor("teamSchedulingAutomationSettings").set(overrideId, {
@@ -3103,10 +3104,25 @@ test("schedule message history includes published email status without exposing 
   assert.equal(response.payload.intents[0].previewEligible, false);
   assert.equal(response.payload.intents[0].recipientEmail, undefined);
   assert.equal(response.payload.intents[0].providerIdempotencyKey, undefined);
-  assert.deepEqual(response.payload.publishedScheduleNotification, {
+  const publishedStatus = response.payload.publishedScheduleNotification;
+  const { publicationReviewRevision, ...stablePublishedStatus } = publishedStatus;
+  assert.equal(publishedStatus.effectiveChannelSource, "church");
+  assert.equal(publishedStatus.emailServerGateEnabled, false);
+  assert.equal(publishedStatus.emailProviderReady, false);
+  assert.equal(publicationReviewRevision.churchId, h.churchId);
+  assert.equal(publicationReviewRevision.teamId, h.schedule.teamId);
+  assert.equal(publicationReviewRevision.scheduleId, scheduleId);
+  assert.equal(publicationReviewRevision.scheduleUpdatedAt, h.schedule.updatedAt);
+  assert.equal(publicationReviewRevision.hasExistingAction, true);
+  assert.deepEqual(publicationReviewRevision.configuredChannels, { email: true, sms: false });
+  assert.deepEqual(publicationReviewRevision.willQueueChannels, { email: false, sms: false });
+  assert.deepEqual(stablePublishedStatus, {
     enabled: true,
     channels: { email: true, sms: false },
     effectiveChannel: "email",
+    effectiveChannelSource: "church",
+    emailServerGateEnabled: false,
+    emailProviderReady: false,
     smsAuthorizationEnabled: false,
     smsServerGateEnabled: false,
     smsMessagingReady: true,

@@ -12,6 +12,7 @@ import {
   resolveAvailabilityNotificationChannel,
   resolveAssignmentNotificationChannel,
   resolveEffectiveSchedulingSettings,
+  resolvePublishedScheduleNotificationAuthorization,
   resolvePublishedScheduleNotificationChannel,
   schedulingActionIdFor,
   schedulingCycleIdFor,
@@ -266,4 +267,38 @@ test("published schedule channels preserve legacy email behavior and resolve tea
   }), "off");
   assert.equal(publishedScheduleNotificationChannelIncludes("both", "email"), true);
   assert.equal(publishedScheduleNotificationChannelIncludes("sms", "email"), false);
+});
+
+test("published notification authorization applies activation, channel, and team override rules once", () => {
+  const at = "2026-12-04T12:00:00.000Z";
+  const defaults = {
+    availabilityAutomationEnabled: true,
+    automaticPublishedScheduleNotificationsEnabled: true,
+    automaticPublishedScheduleNotificationsActivatedAt: "2026-12-01T00:00:00.000Z",
+    availabilityEmailDeliveryEnabled: true,
+    automaticSmsDeliveryEnabled: true,
+    automaticSmsDeliveryAuthorizedBy: "church-admin",
+    automaticSmsDeliveryActivatedAt: "2026-12-02T00:00:00.000Z",
+    publishedScheduleNotificationChannel: "both",
+  };
+
+  assert.deepEqual(resolvePublishedScheduleNotificationAuthorization({ defaults, at }), {
+    effectiveChannel: "both",
+    source: "church",
+    email: true,
+    sms: true,
+  });
+  assert.deepEqual(resolvePublishedScheduleNotificationAuthorization({
+    defaults,
+    override: { publishedScheduleNotificationChannelMode: "override", publishedScheduleNotificationChannel: "sms" },
+    at,
+  }), { effectiveChannel: "sms", source: "team", email: false, sms: true });
+  assert.deepEqual(resolvePublishedScheduleNotificationAuthorization({
+    defaults: { ...defaults, automaticSmsDeliveryAuthorizedBy: "" },
+    override: { publishedScheduleNotificationChannelMode: "override", publishedScheduleNotificationChannel: "sms" },
+    at,
+  }), { effectiveChannel: "sms", source: "team", email: false, sms: false });
+  assert.deepEqual(resolvePublishedScheduleNotificationAuthorization({
+    defaults: { ...defaults, automaticPublishedScheduleNotificationsActivatedAt: "2026-12-05T00:00:00.000Z" }, at,
+  }), { effectiveChannel: "both", source: "church", email: false, sms: true });
 });

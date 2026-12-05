@@ -710,6 +710,7 @@ export type TeamScheduleSummary = {
   scheduleId: string;
   churchId: string;
   name: string;
+  updatedAt?: string;
   description?: string;
   teamId: string;
   startDate?: string;
@@ -1050,18 +1051,47 @@ export type NotificationIntent = {
   phoneNumberSnapshot?: string;
 };
 
+export type TeamSchedulePublicationOutcome = {
+  queued: boolean;
+  existing: boolean;
+  effectiveChannel: "off" | "email" | "sms" | "both";
+  source: "church" | "team";
+  channels: { email: boolean; sms: boolean };
+  actionState: string;
+  reason: "queued" | "existing" | "off" | "unavailable";
+};
+
 export type PublishedScheduleNotificationStatus = {
   enabled: boolean;
   channels?: { email: boolean; sms: boolean };
   effectiveChannel?: "off" | "email" | "sms" | "both";
+  effectiveChannelSource?: "church" | "team";
+  emailServerGateEnabled?: boolean;
+  emailProviderReady?: boolean;
   smsAuthorizationEnabled?: boolean;
   smsServerGateEnabled?: boolean;
   smsMessagingReady?: boolean;
   smsMessagingReadinessMessage?: string;
+  publicationReviewRevision?: {
+    churchId: string;
+    teamId: string;
+    scheduleId: string;
+    scheduleUpdatedAt: string;
+    churchSettingsRevision: number;
+    teamSettingsRevision: number;
+    channelSettingsRevision: number;
+    smsAuthorizationRevision: number;
+    messagingConfigRevision: number;
+    reviewedAt: string;
+    hasExistingAction: boolean;
+    configuredChannels: { email: boolean; sms: boolean };
+    willQueueChannels: { email: boolean; sms: boolean };
+  };
   published?: boolean;
   actionState: "pending" | "claimed" | "completed" | "skipped" | "retryable_failure" | "review_required" | "";
   lastError?: string;
   cancelRequestedAt?: string;
+  publicationOutcome?: TeamSchedulePublicationOutcome;
   result?: {
     recipientCount?: number;
     emailEligibleCount?: number;

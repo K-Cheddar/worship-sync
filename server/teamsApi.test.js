@@ -12982,7 +12982,11 @@ test("published schedule email is explicitly activated, team opt-out is honored,
   }, { merge: true });
 
   const publishedWhileOff = await seedAssignedSchedule(context, "published_email_off");
-  await publishTestSchedule(context, publishedWhileOff.scheduleId);
+  const publishedWhileOffResult = await callHandler(authHandlers.publishTeamSchedule, {
+    context, params: { scheduleId: publishedWhileOff.scheduleId },
+  });
+  assert.equal(publishedWhileOffResult.statusCode, 200);
+  assert.equal(publishedWhileOffResult.payload.publicationOutcome.reason, "off");
   const offActionId = createHash("sha256")
     .update(`${context.churchId}|published_schedule_assignment_email|${publishedWhileOff.scheduleId}`)
     .digest("hex");
@@ -13026,6 +13030,87 @@ test("published schedule email is explicitly activated, team opt-out is honored,
     automaticPublishedScheduleNotificationsMode: "inherit",
   }, { merge: true });
 
+  const reviewStatus = await callHandler(authHandlers.listIntents, {
+    context, query: { scheduleId: assigned.scheduleId },
+  });
+  assert.equal(reviewStatus.statusCode, 200, JSON.stringify(reviewStatus.payload));
+  const publicationReview = reviewStatus.payload.publishedScheduleNotification;
+  const staleReview = publicationReview.publicationReviewRevision;
+  assert.equal(staleReview.churchId, context.churchId);
+  assert.equal(staleReview.teamId, assigned.media.teamId);
+  assert.equal(staleReview.scheduleId, assigned.scheduleId);
+  assert.equal(publicationReview.effectiveChannelSource, "church");
+  assert.equal(publicationReview.effectiveChannel, "email");
+  assert.deepEqual(staleReview.configuredChannels, { email: true, sms: false });
+  assert.deepEqual(staleReview.willQueueChannels, { email: true, sms: false });
+  for (const wrongScope of [
+    { churchId: "another-church" },
+    { teamId: "another-team" },
+    { scheduleId: "another-schedule" },
+  ]) {
+    const mismatchedReviewPublication = await callHandler(authHandlers.publishTeamSchedule, {
+      context,
+      params: { scheduleId: assigned.scheduleId },
+      body: { publicationReviewRevision: { ...staleReview, ...wrongScope } },
+    });
+    assert.equal(mismatchedReviewPublication.statusCode, 409, "a review cannot cross church, team, or schedule scope");
+  }
+  const channelChanged = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context,
+    params: { churchId: context.churchId, teamId: assigned.media.teamId },
+    body: {
+      mode: "inherit",
+      revision: 0,
+      publishedScheduleNotificationChannelMode: "override",
+      publishedScheduleNotificationChannel: "off",
+    },
+  });
+  assert.equal(channelChanged.statusCode, 200, JSON.stringify(channelChanged.payload));
+  const stalePublication = await callHandler(authHandlers.publishTeamSchedule, {
+    context,
+    params: { scheduleId: assigned.scheduleId },
+    body: { publicationReviewRevision: staleReview },
+  });
+  assert.equal(stalePublication.statusCode, 409, "a review cannot publish with settings that changed after review");
+  assert.equal((await getDoc(COLLECTIONS.teamSchedules, assigned.scheduleId)).published, false);
+  assert.equal(await getDoc(COLLECTIONS.teamSchedulingActions,
+    createHash("sha256").update(`${context.churchId}|published_schedule_assignment_email|${assigned.scheduleId}`).digest("hex")), null);
+  const channelRestored = await callHandler(authHandlers.saveTeamSchedulingOverride, {
+    context,
+    params: { churchId: context.churchId, teamId: assigned.media.teamId },
+    body: {
+      mode: "inherit",
+      revision: channelChanged.payload.override.revision,
+      publishedScheduleNotificationChannelMode: "inherit",
+    },
+  });
+  assert.equal(channelRestored.statusCode, 200, JSON.stringify(channelRestored.payload));
+  const refreshedReviewResult = await callHandler(authHandlers.listIntents, {
+    context, query: { scheduleId: assigned.scheduleId },
+  });
+  const settingsFreshReview = refreshedReviewResult.payload.publishedScheduleNotification.publicationReviewRevision;
+  await setDoc(COLLECTIONS.teamSchedules, assigned.scheduleId, {
+    updatedAt: new Date(Date.now() - 10_000).toISOString(),
+  }, { merge: true });
+  const staleSchedulePublication = await callHandler(authHandlers.publishTeamSchedule, {
+    context,
+    params: { scheduleId: assigned.scheduleId },
+    body: { publicationReviewRevision: settingsFreshReview },
+  });
+  assert.equal(staleSchedulePublication.statusCode, 409, "a review cannot publish with a schedule snapshot that changed after review");
+  const scheduleFreshReviewResult = await callHandler(authHandlers.listIntents, {
+    context, query: { scheduleId: assigned.scheduleId },
+  });
+  const freshReview = scheduleFreshReviewResult.payload.publishedScheduleNotification.publicationReviewRevision;
+  const reviewedPublication = await callHandler(authHandlers.publishTeamSchedule, {
+    context,
+    params: { scheduleId: assigned.scheduleId },
+    body: { publicationReviewRevision: freshReview },
+  });
+  assert.equal(reviewedPublication.statusCode, 200, JSON.stringify(reviewedPublication.payload));
+  assert.equal(reviewedPublication.payload.publicationOutcome.queued, true);
+  assert.deepEqual(reviewedPublication.payload.publicationOutcome.channels, { email: true, sms: false });
+
   const publications = await Promise.all([
     callHandler(authHandlers.publishTeamSchedule, { context, params: { scheduleId: assigned.scheduleId } }),
     callHandler(authHandlers.publishTeamSchedule, { context, params: { scheduleId: assigned.scheduleId } }),
@@ -13046,6 +13131,8 @@ test("published schedule email is explicitly activated, team opt-out is honored,
     context, params: { scheduleId: assigned.scheduleId },
   });
   assert.equal(republished.statusCode, 200);
+  assert.equal(republished.payload.publicationOutcome.existing, true);
+  assert.equal(republished.payload.publicationOutcome.queued, false);
   assert.equal((await getDoc(COLLECTIONS.teamSchedulingActions, actionId)).createdAt, queued.createdAt,
     "a repeated publication request preserves the first logical notification operation");
 
@@ -16491,6 +16578,13 @@ test("Phase 3B schedule messaging uses current Team ownership through production
       const emailed = await callHandler(authHandlers.sendTeamSchedule, { context: bothManager, params: { scheduleId: fixture.scheduleId } });
       assert.equal(emailed.statusCode, 200, JSON.stringify(emailed.payload));
       assert.equal(emailed.payload.notified, 1);
+      assert.equal(emailed.payload.alreadyNotifiedRecipientCount, 0);
+      const emailedAgain = await callHandler(authHandlers.sendTeamSchedule, { context: bothManager, params: { scheduleId: fixture.scheduleId } });
+      assert.equal(emailedAgain.statusCode, 200, JSON.stringify(emailedAgain.payload));
+      assert.equal(emailedAgain.payload.notified, 0);
+      assert.equal(emailedAgain.payload.alreadyNotified, 1);
+      assert.equal(emailedAgain.payload.alreadyNotifiedRecipientCount, 1,
+        "the repeat result reports distinct people with accepted coverage, not assignment slots");
     }
     assert.equal(emails.length, 2);
     assert.equal(fake.calls.length, 0, "email and draft creation do not send SMS");

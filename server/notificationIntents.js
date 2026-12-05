@@ -25,7 +25,7 @@ import {
   scheduleInitialSmsIdempotencyKey,
 } from "./scheduleInitialSms.js";
 import { publishedScheduleNotificationChannelIncludes, resolveAssignmentNotificationChannel, resolveAvailabilityNotificationChannel, resolvePublishedScheduleNotificationChannel,
-  schedulingActionIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
+  resolvePublishedScheduleNotificationAuthorization, schedulingActionIdFor, schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
@@ -287,6 +287,8 @@ export const createNotificationIntentHandlers = ({
   setDoc,
   automaticSendsDisabled = AUTOMATIC_NOTIFICATION_SENDS_DISABLED,
   automaticSmsDeliveryEnabled = AUTOMATIC_SMS_DELIVERY_ENABLED,
+  automaticEmailDeliveryEnabled = process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
+  automaticEmailProviderReady = false,
   scheduleBulkDispatchReady = SCHEDULE_BULK_DISPATCH_READY,
   scheduleSmsDispatchConfig = resolveScheduleSmsDispatchConfig(),
   logger = console,
@@ -1793,20 +1795,15 @@ export const createNotificationIntentHandlers = ({
         ]);
         const actionId = hashValue(`${churchId}|published_schedule_assignment_email|${scheduleId}`);
         const action = await getDoc(COLLECTIONS.teamSchedulingActions, actionId);
-        const effectiveChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
-        const emailActive = defaults?.availabilityAutomationEnabled === true &&
-          publishedScheduleNotificationChannelIncludes(effectiveChannel, "email") &&
-          defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
-          defaults?.availabilityEmailDeliveryEnabled === true &&
-          (override?.automaticPublishedScheduleNotificationsMode || "inherit") !== "disabled";
-        const smsActive = defaults?.availabilityAutomationEnabled === true &&
-          publishedScheduleNotificationChannelIncludes(effectiveChannel, "sms") &&
-          defaults?.automaticSmsDeliveryEnabled === true &&
-          Boolean(defaults?.automaticSmsDeliveryAuthorizedBy) &&
-          (override?.publishedScheduleNotificationChannelMode !== "override" ||
-            publishedScheduleNotificationChannelIncludes(override?.publishedScheduleNotificationChannel, "sms")) &&
-          (override?.automaticPublishedScheduleNotificationsMode || "inherit") !== "disabled";
+        const reviewedAt = nowIso();
+        const publicationAuthorization = resolvePublishedScheduleNotificationAuthorization({
+          defaults, override, at: reviewedAt,
+        });
+        const { effectiveChannel } = publicationAuthorization;
+        const emailActive = publicationAuthorization.email;
+        const smsActive = publicationAuthorization.sms;
         const active = emailActive || smsActive;
+        const hasPublicationAction = action?.churchId === churchId && action?.scheduleId === scheduleId;
         const messagingStatus = normalizeChurchMessagingConfig(messagingConfig, churchId);
         const followUpActive = defaults?.availabilityAutomationEnabled === true &&
           defaults?.availabilityEmailDeliveryEnabled === true &&
@@ -1892,12 +1889,34 @@ export const createNotificationIntentHandlers = ({
             ? { email: action.notificationChannels?.email !== false, sms: action.notificationChannels?.sms === true }
             : { email: emailActive, sms: smsActive },
           effectiveChannel,
+          effectiveChannelSource: publicationAuthorization.source,
+          emailServerGateEnabled: automaticEmailDeliveryEnabled,
+          emailProviderReady: automaticEmailProviderReady,
           smsAuthorizationEnabled: defaults?.automaticSmsDeliveryEnabled === true,
           smsServerGateEnabled: automaticSmsDeliveryEnabled && isScheduleBulkDispatchReady(),
           smsMessagingReady: Boolean(messagingStatus && isSmsConfigurationReady(messagingStatus, { requireManualEnabled: false })),
           smsMessagingReadinessMessage: messagingStatus && isSmsConfigurationReady(messagingStatus, { requireManualEnabled: false })
             ? "" : smsConfigurationReadinessMessage(messagingStatus, { requireManualEnabled: false }),
           published: scheduleAccess.schedule.published !== false,
+          publicationReviewRevision: {
+            churchId,
+            teamId: scheduleAccess.schedule.teamId,
+            scheduleId,
+            scheduleUpdatedAt: String(scheduleAccess.schedule.updatedAt || ""),
+            churchSettingsRevision: Number(defaults?.revision || 0),
+            teamSettingsRevision: Number(override?.revision || 0),
+            channelSettingsRevision: Number(defaults?.publishedScheduleNotificationChannelRevision || 0),
+            smsAuthorizationRevision: Number(defaults?.automaticSmsDeliveryAuthorizationRevision || 0),
+            messagingConfigRevision: Number(messagingConfig?.revision || 0),
+            reviewedAt,
+            hasExistingAction: hasPublicationAction,
+            configuredChannels: {
+              email: publishedScheduleNotificationChannelIncludes(effectiveChannel, "email"),
+              sms: publishedScheduleNotificationChannelIncludes(effectiveChannel, "sms"),
+            },
+            willQueueChannels: hasPublicationAction ? { email: false, sms: false }
+              : { email: emailActive, sms: smsActive },
+          },
           actionState: action?.churchId === churchId && action?.scheduleId === scheduleId
             ? action.state || "pending" : "",
           lastError: action?.lastError || "",

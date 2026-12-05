@@ -78,6 +78,9 @@ type ScheduleWorkspaceToolbarProps = {
   isScheduleActionPending: boolean;
   isPublicationPending: boolean;
   onPublicationChange: () => void;
+  notificationStatusMessage?: string;
+  notificationStatusNeedsAttention?: boolean;
+  onReviewMessages?: () => void;
   showOrganizeOptions: boolean;
   organizeMode: OccurrenceOrganizeMode;
   onOrganizeModeChange: (mode: OccurrenceOrganizeMode) => void;
@@ -107,6 +110,9 @@ const ScheduleWorkspaceToolbar = ({
   isScheduleActionPending,
   isPublicationPending,
   onPublicationChange,
+  notificationStatusMessage,
+  notificationStatusNeedsAttention = false,
+  onReviewMessages,
   showOrganizeOptions,
   organizeMode,
   onOrganizeModeChange,
@@ -116,7 +122,7 @@ const ScheduleWorkspaceToolbar = ({
   moreMenuItems,
 }: ScheduleWorkspaceToolbarProps) => {
   const isDraft = lifecycleStatus === "draft";
-  const publicationIdleLabel = isDraft ? "Publish" : "Unpublish";
+  const publicationIdleLabel = isDraft ? "Review & Publish" : "Unpublish";
   const publicationPendingLabel = isDraft ? "Publishing…" : "Unpublishing…";
   const publicationButtonLabel = isPublicationPending
     ? publicationPendingLabel
@@ -160,20 +166,42 @@ const ScheduleWorkspaceToolbar = ({
         <div
           role="group"
           aria-label="Schedule status banner"
-          className={`flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-md border px-3 py-2 text-sm ${lifecycleBanner.className}`}
+          className={`flex min-w-0 flex-col gap-2 rounded-md border px-3 py-2 text-sm lg:flex-row lg:flex-wrap lg:items-center lg:justify-between ${lifecycleBanner.className}`}
         >
           <div
             role="status"
             aria-label="Schedule lifecycle status"
-            className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5"
+            className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5"
           >
             <strong className="shrink-0 font-semibold">{lifecycleBanner.heading}</strong>
             {" "}
             <span className="min-w-0 break-words text-current/80">{lifecycleBanner.description}</span>
           </div>
+          {lifecycleStatus === "published" && notificationStatusMessage ? (
+            <div className="flex min-w-0 flex-col items-start gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between lg:order-2 lg:basis-full">
+              <span
+                role="status"
+                aria-label="Schedule notification status"
+                className={`min-w-0 break-words text-sm ${notificationStatusNeedsAttention ? "text-amber-200" : "text-current/80"}`}
+              >
+                {notificationStatusMessage}
+              </span>
+              {canEdit && onReviewMessages ? (
+                <Button
+                  variant={notificationStatusNeedsAttention ? "secondary" : "tertiary"}
+                  className="!min-h-[44px]"
+                  disabled={isScheduleActionPending}
+                  onClick={onReviewMessages}
+                >
+                  Review messages
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {lifecycleStatus !== "virtual" && canEdit ? (
             <Button
               variant={lifecycleStatus === "draft" ? "secondary" : "tertiary"}
+                className="!min-h-[44px] shrink-0 self-start lg:order-1 lg:self-auto"
               disabled={isScheduleActionPending}
               isLoading={isPublicationPending}
               onClick={onPublicationChange}

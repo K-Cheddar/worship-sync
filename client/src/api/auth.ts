@@ -93,6 +93,7 @@ import type {
   TeamScheduleShadowKind,
   SchedulingAutomationSettings,
   PublishedScheduleNotificationStatus,
+  TeamSchedulePublicationOutcome,
   SchedulingCycleAction,
   SchedulingCycleRecord,
   SchedulingEffectiveSettings,
@@ -2263,6 +2264,14 @@ export const sendTeamSchedule = async (churchId: string, scheduleId: string) =>
     sentAt: string;
     notified: number;
     alreadyNotified: number;
+    alreadyNotifiedRecipientCount?: number;
+    eligibleRecipientCount?: number;
+    preferenceSkippedRecipientCount?: number;
+    unreachableRecipientCount?: number;
+    pendingCount?: number;
+    reviewRequiredCount?: number;
+    failedCount?: number;
+    manualDeliveryReconciliationRequired?: boolean;
     /** Members with no address and no linked account — nobody told them. */
     unreachableMemberIds: string[];
   }>(`api/churches/${churchId}/team-schedules/${scheduleId}/send`, {
@@ -3003,10 +3012,18 @@ export const updateTeamSchedule = async (
     },
   );
 
-export const publishTeamSchedule = async (churchId: string, scheduleId: string) =>
-  apiFetch<{ success: boolean; schedule: TeamSchedule }>(
+export const publishTeamSchedule = async (
+  churchId: string,
+  scheduleId: string,
+  publicationReviewRevision?: NonNullable<PublishedScheduleNotificationStatus["publicationReviewRevision"]>,
+) =>
+  apiFetch<{
+    success: boolean;
+    schedule: TeamSchedule;
+    publicationOutcome?: TeamSchedulePublicationOutcome;
+  }>(
     `api/churches/${churchId}/team-schedules/${encodeURIComponent(scheduleId)}/publish`,
-    { method: "POST", body: JSON.stringify({}) },
+    { method: "POST", body: JSON.stringify({ ...(publicationReviewRevision ? { publicationReviewRevision } : {}) }) },
   );
 
 export const unpublishTeamSchedule = async (churchId: string, scheduleId: string) =>

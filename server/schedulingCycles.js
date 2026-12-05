@@ -29,6 +29,35 @@ export const resolvePublishedScheduleNotificationChannel = ({ defaults, override
   return churchChannel;
 };
 
+/** Resolve the exact channels a new publication action may authorize. */
+export const resolvePublishedScheduleNotificationAuthorization = ({ defaults, override, at } = {}) => {
+  const effectiveChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
+  const publishedAt = Date.parse(String(at || ""));
+  const activationHasStarted = (value) => {
+    const activationAt = Date.parse(String(value || ""));
+    return Number.isFinite(publishedAt) && Number.isFinite(activationAt) && activationAt <= publishedAt;
+  };
+  const masterEnabled = defaults?.availabilityAutomationEnabled === true;
+  const email = masterEnabled &&
+    publishedScheduleNotificationChannelIncludes(effectiveChannel, "email") &&
+    defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
+    defaults?.availabilityEmailDeliveryEnabled === true &&
+    activationHasStarted(defaults?.automaticPublishedScheduleNotificationsActivatedAt);
+  const sms = masterEnabled &&
+    publishedScheduleNotificationChannelIncludes(effectiveChannel, "sms") &&
+    defaults?.automaticSmsDeliveryEnabled === true &&
+    Boolean(String(defaults?.automaticSmsDeliveryAuthorizedBy || "").trim()) &&
+    activationHasStarted(defaults?.automaticSmsDeliveryActivatedAt);
+  const usesTeamSetting = override?.publishedScheduleNotificationChannelMode === "override" ||
+    override?.automaticPublishedScheduleNotificationsMode === "disabled";
+  return {
+    effectiveChannel,
+    source: usesTeamSetting ? "team" : "church",
+    email,
+    sms,
+  };
+};
+
 export const resolveAvailabilityNotificationChannel = ({ defaults, override, purpose } = {}) => {
   const field = purpose === "availability_follow_up"
     ? "availabilityFollowUpNotificationChannel"

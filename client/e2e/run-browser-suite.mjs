@@ -18,6 +18,7 @@ const allowedSuites = new Set([
   "service-public-efficiency.mjs",
   "availability-workspace.mjs",
   "team-availability-intake.mjs",
+  "schedule-publication-review.mjs",
 ]);
 if (!allowedSuites.has(suite)) {
   throw new Error(`Unknown browser suite: ${suite || "(missing)"}`);

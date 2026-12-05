@@ -63,8 +63,8 @@ import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
 import { isChurchMessagingReady, normalizeChurchMessagingConfig } from "./churchMessagingConfig.js";
 import { resolveScheduleSmsDispatchConfig } from "./scheduleSmsDispatchConfig.js";
 import { createSchedulingAvailabilityEmailOperations } from "./schedulingAvailabilityEmailOperations.js";
-import { resolveEffectiveSchedulingSettings, resolvePublishedScheduleNotificationChannel,
-  publishedScheduleNotificationChannelIncludes, schedulingSettingsIdFor } from "./schedulingCycles.js";
+import { publishedScheduleNotificationChannelIncludes, resolveEffectiveSchedulingSettings, resolvePublishedScheduleNotificationAuthorization,
+  schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildTeamSchedulePeriod } from "../client/src/pages/Teams/schedule/teamSchedulePeriod.ts";
 import { omitRedundantGroupedMemberOccurrences } from "../client/src/pages/Teams/intakeAvailabilitySuggestion.ts";
 import { scheduleAssignmentIssue } from "../client/src/pages/Teams/schedule/scheduleRoster.ts";
@@ -616,12 +616,16 @@ export const createTeamsAuthHandlers = ({
     const lookupAccount = (userId) => accountByUserId.get(userId) || null;
     const unreachableMemberIds = [...new Set(findUnreachableMemberIds(slots.map((slot) => slot.member), lookupAccount))];
     const candidates = [];
+    const preferenceSkippedMemberIds = new Set();
     for (const slot of slots) {
       const { email, reachable } = resolveMemberAddress(slot.member, lookupAccount);
       if (!reachable) continue;
       const membership = slot.member.userId ? membershipByUserId.get(slot.member.userId) : null;
       if (membership && !isNotificationEnabled("scheduleAssignments",
-        normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) continue;
+        normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) {
+        preferenceSkippedMemberIds.add(slot.member.memberId);
+        continue;
+      }
       candidates.push({ ...slot, email: normalizeEmail(email) });
     }
 
@@ -633,6 +637,9 @@ export const createTeamsAuthHandlers = ({
     });
     const toSend = coverageByCandidate.filter(({ row, existing }) =>
       !isScheduleAssignmentCoverageAccepted(existing, row.recipientId)).map(({ candidate }) => candidate);
+    const eligibleRecipientIds = new Set(candidates.map((candidate) => candidate.member.memberId));
+    const toSendRecipientIds = new Set(toSend.map((candidate) => candidate.member.memberId));
+    const alreadyNotifiedRecipientIds = new Set([...eligibleRecipientIds].filter((memberId) => !toSendRecipientIds.has(memberId)));
     const byRecipient = new Map();
     for (const candidate of toSend) {
       const bucket = byRecipient.get(candidate.member.memberId) || [];
@@ -641,8 +648,8 @@ export const createTeamsAuthHandlers = ({
     }
 
     let sentCount = 0;
-    let alreadyNotified = candidates.length - toSend.length;
     let pendingCount = Math.max(0, byRecipient.size - MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES);
+    let failedCount = 0;
     let manualDeliveryReconciliationRequired = false;
     const actionRef = manualDeliveryClaim?.claimToken
       ? db.collection(COLLECTIONS.teamSchedulingActions).doc(actionId) : null;
@@ -691,7 +698,7 @@ export const createTeamsAuthHandlers = ({
           intent.idempotencyKey !== identity.idempotencyKey ||
           intent.providerIdempotencyKey !== identity.providerIdempotencyKey) return { review: true };
       if (intent.status === "sent" || intent.suppressionReason === "assignment_coverage_already_accepted") {
-        return { alreadyNotified: true };
+        return { alreadyNotified: true, memberId };
       }
       if (["unknown", "review_required"].includes(intent.status)) {
         return { review: true };
@@ -700,7 +707,7 @@ export const createTeamsAuthHandlers = ({
         const recovered = await claimScheduleAssignmentEmail({ db, ref, actionRef,
           actionClaimToken: manualDeliveryClaim?.claimToken || null, coverageRows, recipientId: memberId,
           claimToken: crypto.randomUUID(), timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, now: () => new Date() });
-        return { alreadyNotified: recovered.terminal === "sent", review: recovered.terminal === "review",
+        return { alreadyNotified: recovered.terminal === "sent", memberId, review: recovered.terminal === "review",
           pending: recovered.terminal === "in_progress" || recovered.terminal === "stale" };
       }
       const firstCheck = await revalidateRecipient({ memberId, expectedSlots: intentSlots, expectedEmail: email });
@@ -722,7 +729,7 @@ export const createTeamsAuthHandlers = ({
         actionClaimToken: manualDeliveryClaim?.claimToken || null, coverageRows, recipientId: memberId,
         claimToken, timestamp: nowIso, leaseMs: SCHEDULE_EMAIL_SEND_LEASE_MS, allowKnownFailedRetry: true });
       if (claimed.terminal !== "claimed") {
-        return { alreadyNotified: claimed.terminal === "sent",
+        return { alreadyNotified: claimed.terminal === "sent", memberId,
           pending: ["in_progress", "retry_later"].includes(claimed.terminal),
           review: claimed.terminal === "review", retryAt: claimed.nextAttemptAt };
       }
@@ -857,11 +864,17 @@ export const createTeamsAuthHandlers = ({
 
     for (const result of dispatchResults) {
       if (result?.accepted) sentCount += 1;
-      if (result?.alreadyNotified) alreadyNotified += 1;
+      if (result?.alreadyNotified) {
+        if (result.memberId) alreadyNotifiedRecipientIds.add(result.memberId);
+      }
       if (result?.pending || result?.retryAt) pendingCount += 1;
+      if (result?.failed) failedCount += 1;
       if (result?.review || result?.failed) manualDeliveryReconciliationRequired = true;
     }
-    return { notified: sentCount, alreadyNotified, pendingCount,
+    return { notified: sentCount, alreadyNotified: alreadyNotifiedRecipientIds.size,
+      alreadyNotifiedRecipientCount: alreadyNotifiedRecipientIds.size,
+      eligibleRecipientCount: eligibleRecipientIds.size, preferenceSkippedRecipientCount: preferenceSkippedMemberIds.size,
+      unreachableRecipientCount: unreachableMemberIds.length, pendingCount, failedCount,
       reviewRequiredCount: dispatchResults.filter((result) => result?.review).length,
       unreachableMemberIds, manualDeliveryReconciliationRequired };
   };
@@ -15523,6 +15536,58 @@ export const createTeamsAuthHandlers = ({
 
   const updateTeamSchedulePublication = async (req, published) => {
     const { churchId, scheduleId } = req.params;
+    const publicationReviewRevision = req.body?.publicationReviewRevision;
+    const reviewWasStale = () => httpError(409,
+      "This schedule or its notification settings changed while you were reviewing it. Refresh the review before publishing.");
+    const assertScheduleReviewRevision = (schedule) => {
+      if (published && publicationReviewRevision &&
+          String(publicationReviewRevision.scheduleUpdatedAt || "") !== String(schedule.updatedAt || "")) {
+        throw reviewWasStale();
+      }
+    };
+    const assertNotificationReviewRevision = (schedule, defaults, override, messagingConfig, action) => {
+      if (!published || !publicationReviewRevision) return;
+      if (String(publicationReviewRevision.churchId || "") !== churchId ||
+          String(publicationReviewRevision.teamId || "") !== String(schedule.teamId || "") ||
+          String(publicationReviewRevision.scheduleId || "") !== scheduleId) throw reviewWasStale();
+      const reviewedAt = String(publicationReviewRevision.reviewedAt || "");
+      const reviewedAtMs = Date.parse(reviewedAt);
+      const publishedAtMs = Date.parse(updatedAt);
+      if (!Number.isFinite(reviewedAtMs) || !Number.isFinite(publishedAtMs) ||
+          reviewedAtMs > publishedAtMs || publishedAtMs - reviewedAtMs > 5 * 60 * 1000) throw reviewWasStale();
+      if (
+        Number(publicationReviewRevision.churchSettingsRevision) !== Number(defaults?.revision || 0) ||
+        Number(publicationReviewRevision.teamSettingsRevision) !== Number(override?.revision || 0) ||
+        Number(publicationReviewRevision.channelSettingsRevision) !== Number(defaults?.publishedScheduleNotificationChannelRevision || 0) ||
+        Number(publicationReviewRevision.smsAuthorizationRevision) !== Number(defaults?.automaticSmsDeliveryAuthorizationRevision || 0) ||
+        Number(publicationReviewRevision.messagingConfigRevision) !== Number(messagingConfig?.revision || 0) ||
+        Boolean(publicationReviewRevision.hasExistingAction) !== Boolean(action)
+      ) throw reviewWasStale();
+      const reviewedAuthorization = resolvePublishedScheduleNotificationAuthorization({ defaults, override, at: reviewedAt });
+      const publicationAuthorization = resolvePublishedScheduleNotificationAuthorization({ defaults, override, at: updatedAt });
+      const expectedConfiguredChannels = publicationReviewRevision.configuredChannels || {};
+      const expectedChannels = publicationReviewRevision.willQueueChannels || {};
+      const reviewedConfiguredChannels = {
+        email: publishedScheduleNotificationChannelIncludes(reviewedAuthorization.effectiveChannel, "email"),
+        sms: publishedScheduleNotificationChannelIncludes(reviewedAuthorization.effectiveChannel, "sms"),
+      };
+      const publicationConfiguredChannels = {
+        email: publishedScheduleNotificationChannelIncludes(publicationAuthorization.effectiveChannel, "email"),
+        sms: publishedScheduleNotificationChannelIncludes(publicationAuthorization.effectiveChannel, "sms"),
+      };
+      const reviewedChannels = action ? { email: false, sms: false }
+        : { email: reviewedAuthorization.email, sms: reviewedAuthorization.sms };
+      const publicationChannels = action ? { email: false, sms: false }
+        : { email: publicationAuthorization.email, sms: publicationAuthorization.sms };
+      if (expectedConfiguredChannels.email !== reviewedConfiguredChannels.email ||
+          expectedConfiguredChannels.sms !== reviewedConfiguredChannels.sms ||
+          expectedChannels.email !== reviewedChannels.email || expectedChannels.sms !== reviewedChannels.sms ||
+          publicationConfiguredChannels.email !== reviewedConfiguredChannels.email ||
+          publicationConfiguredChannels.sms !== reviewedConfiguredChannels.sms ||
+          publicationChannels.email !== reviewedChannels.email || publicationChannels.sms !== reviewedChannels.sms) {
+        throw reviewWasStale();
+      }
+    };
     const existing = await assertTeamEntityInChurch(
       "schedule",
       scheduleId,
@@ -15608,23 +15673,10 @@ export const createTeamsAuthHandlers = ({
       `${churchId}|published_schedule_assignment_email|${scheduleId}`,
     );
     const buildPublishedNotificationAction = ({ schedule, defaults, override, church }) => {
-      const selectedChannel = resolvePublishedScheduleNotificationChannel({ defaults, override });
-      const publishedAtMs = Date.parse(updatedAt);
-      const masterEnabled = defaults?.availabilityAutomationEnabled === true;
+      const { effectiveChannel: selectedChannel, email: emailAuthorized, sms: smsAuthorized } =
+        resolvePublishedScheduleNotificationAuthorization({ defaults, override, at: updatedAt });
       const emailBoundary = defaults?.automaticPublishedScheduleNotificationsActivatedAt || "";
-      const emailActivationAt = Date.parse(emailBoundary);
-      const emailAuthorized = masterEnabled &&
-        publishedScheduleNotificationChannelIncludes(selectedChannel, "email") &&
-        defaults?.automaticPublishedScheduleNotificationsEnabled === true &&
-        defaults?.availabilityEmailDeliveryEnabled === true &&
-        Number.isFinite(emailActivationAt) && emailActivationAt <= publishedAtMs;
       const smsBoundary = defaults?.automaticSmsDeliveryActivatedAt || "";
-      const smsActivationAt = Date.parse(smsBoundary);
-      const smsAuthorized = masterEnabled &&
-        publishedScheduleNotificationChannelIncludes(selectedChannel, "sms") &&
-        defaults?.automaticSmsDeliveryEnabled === true &&
-        Boolean(String(defaults?.automaticSmsDeliveryAuthorizedBy || "").trim()) &&
-        Number.isFinite(smsActivationAt) && smsActivationAt <= publishedAtMs;
       if (!emailAuthorized && !smsAuthorized) return null;
       const dates = (schedule.occurrences || []).map((occurrence) => {
         if (/^\d{4}-\d{2}-\d{2}$/.test(String(occurrence?.serviceDate || ""))) return occurrence.serviceDate;
@@ -15682,6 +15734,23 @@ export const createTeamsAuthHandlers = ({
         result: { lifecycle: "awaiting_published_schedule_notification", channels: { email: emailAuthorized, sms: smsAuthorized } },
       };
     };
+    const publicationNotificationOutcome = ({ queued, action, defaults, override }) => {
+      const authorization = resolvePublishedScheduleNotificationAuthorization({ defaults, override, at: updatedAt });
+      const existing = Boolean(action) && !queued;
+      return {
+        queued: Boolean(queued),
+        existing,
+        effectiveChannel: authorization.effectiveChannel,
+        source: authorization.source,
+        channels: queued
+          ? { email: authorization.email, sms: authorization.sms }
+          : action
+            ? { email: action.notificationChannels?.email === true, sms: action.notificationChannels?.sms === true }
+            : { email: false, sms: false },
+        actionState: action?.state || "",
+        reason: queued ? "queued" : existing ? "existing" : authorization.effectiveChannel === "off" ? "off" : "unavailable",
+      };
+    };
 
     const db = requireFirestore();
     let result;
@@ -15703,26 +15772,43 @@ export const createTeamsAuthHandlers = ({
               : null;
           },
         );
-        if ((current.published !== false) === published) {
-          return { schedule: current, changed: false };
-        }
+        assertScheduleReviewRevision(current);
         const notificationActionRef = db.collection(COLLECTIONS.teamSchedulingActions)
           .doc(publishedNotificationActionId);
         const notificationActionSnapshot = await transaction.get(notificationActionRef);
+        let notificationAction = notificationActionSnapshot.exists ? notificationActionSnapshot.data() : null;
+        let notificationActionQueued = false;
         let notificationDefaults = null;
         let notificationOverride = null;
         let notificationChurch = null;
+        let notificationMessagingConfig = null;
         if (published) {
-          const [defaultsSnapshot, overrideSnapshot, churchSnapshot] = await Promise.all([
+          const [defaultsSnapshot, overrideSnapshot, churchSnapshot, messagingSnapshot] = await Promise.all([
             transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
               .doc(schedulingSettingsIdFor({ churchId }))),
             transaction.get(db.collection(COLLECTIONS.teamSchedulingAutomationSettings)
               .doc(schedulingSettingsIdFor({ churchId, teamId: current.teamId }))),
             transaction.get(db.collection(COLLECTIONS.churches).doc(churchId)),
+            transaction.get(db.collection(COLLECTIONS.churchMessagingConfigs).doc(churchId)),
           ]);
           notificationDefaults = defaultsSnapshot.exists ? defaultsSnapshot.data() : null;
           notificationOverride = overrideSnapshot.exists ? overrideSnapshot.data() : null;
           notificationChurch = churchSnapshot.exists ? churchSnapshot.data() : null;
+          notificationMessagingConfig = messagingSnapshot.exists ? messagingSnapshot.data() : null;
+          assertNotificationReviewRevision(current, notificationDefaults, notificationOverride,
+            notificationMessagingConfig, notificationAction);
+        }
+        if ((current.published !== false) === published) {
+          return {
+            schedule: current,
+            changed: false,
+            ...(published ? { publicationOutcome: publicationNotificationOutcome({
+              queued: false,
+              action: notificationAction,
+              defaults: notificationDefaults,
+              override: notificationOverride,
+            }) } : {}),
+          };
         }
         const events = buildPublicationEvents(current);
         transaction.update(scheduleRef, update);
@@ -15732,9 +15818,13 @@ export const createTeamsAuthHandlers = ({
           { merge: false },
         ));
         if (published && !notificationActionSnapshot.exists) {
-          const notificationAction = buildPublishedNotificationAction({ schedule: current,
+          const builtAction = buildPublishedNotificationAction({ schedule: current,
             defaults: notificationDefaults, override: notificationOverride, church: notificationChurch });
-          if (notificationAction) transaction.create(notificationActionRef, notificationAction);
+          if (builtAction) {
+            transaction.create(notificationActionRef, builtAction);
+            notificationActionQueued = true;
+            notificationAction = builtAction;
+          }
         } else if (!published && notificationActionSnapshot.exists &&
             ["pending", "retryable_failure", "claimed"].includes(notificationActionSnapshot.data().state)) {
           transaction.set(notificationActionRef, {
@@ -15755,6 +15845,12 @@ export const createTeamsAuthHandlers = ({
           schedule: { ...current, ...update },
           changed: true,
           operationIds: events.map((event) => event.id),
+          ...(published ? { publicationOutcome: publicationNotificationOutcome({
+            queued: notificationActionQueued,
+            action: notificationAction,
+            defaults: notificationDefaults,
+            override: notificationOverride,
+          }) } : {}),
         };
       });
     } else {
@@ -15767,20 +15863,50 @@ export const createTeamsAuthHandlers = ({
               rawCurrent ? { scheduleId, ...rawCurrent } : null,
               (teamId) => getDoc(COLLECTIONS.teams, teamId),
             );
-            if ((current.published !== false) === published) {
-              return { schedule: current, changed: false };
-            }
-            await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, update);
-            const events = buildPublicationEvents(current);
+            assertScheduleReviewRevision(current);
             const existingNotificationAction = await getDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId);
-            if (published && !existingNotificationAction) {
-              const [defaults, override, church] = await Promise.all([
+            let notificationAction = existingNotificationAction;
+            let notificationActionQueued = false;
+            let notificationDefaults = null;
+            let notificationOverride = null;
+            let notificationChurch = null;
+            let notificationMessagingConfig = null;
+            if (published) {
+              const [defaults, override, church, messagingConfig] = await Promise.all([
                 getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId })),
                 getDoc(COLLECTIONS.teamSchedulingAutomationSettings, schedulingSettingsIdFor({ churchId, teamId: current.teamId })),
                 getDoc(COLLECTIONS.churches, churchId),
+                getDoc(COLLECTIONS.churchMessagingConfigs, churchId),
               ]);
-              const notificationAction = buildPublishedNotificationAction({ schedule: current, defaults, override, church });
-              if (notificationAction) await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, notificationAction);
+              notificationDefaults = defaults;
+              notificationOverride = override;
+              notificationChurch = church;
+              notificationMessagingConfig = messagingConfig;
+              assertNotificationReviewRevision(current, notificationDefaults, notificationOverride,
+                notificationMessagingConfig, notificationAction);
+            }
+            if ((current.published !== false) === published) {
+              return {
+                schedule: current,
+                changed: false,
+                ...(published ? { publicationOutcome: publicationNotificationOutcome({
+                  queued: false,
+                  action: notificationAction,
+                  defaults: notificationDefaults,
+                  override: notificationOverride,
+                }) } : {}),
+              };
+            }
+            await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, update);
+            const events = buildPublicationEvents(current);
+            if (published && !existingNotificationAction) {
+              const builtAction = buildPublishedNotificationAction({ schedule: current,
+                defaults: notificationDefaults, override: notificationOverride, church: notificationChurch });
+              if (builtAction) {
+                await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, builtAction);
+                notificationAction = builtAction;
+                notificationActionQueued = true;
+              }
             } else if (!published && existingNotificationAction &&
                 ["pending", "retryable_failure", "claimed"].includes(existingNotificationAction.state)) {
               await setDoc(COLLECTIONS.teamSchedulingActions, publishedNotificationActionId, {
@@ -15801,6 +15927,12 @@ export const createTeamsAuthHandlers = ({
               schedule: { ...current, ...update },
               changed: true,
               operationIds: events.map((event) => event.id),
+              ...(published ? { publicationOutcome: publicationNotificationOutcome({
+                queued: notificationActionQueued,
+                action: notificationAction,
+                defaults: notificationDefaults,
+                override: notificationOverride,
+              }) } : {}),
             };
           },
         ),
@@ -15812,7 +15944,7 @@ export const createTeamsAuthHandlers = ({
         processTeamSchedulePublicationEvent(eventId),
       ));
     }
-    return result.schedule;
+    return { ...result, schedule: result.schedule };
   };
 
   const createAutomatedAvailabilityRequest = async ({ churchId, teamId, cycle, operationId, dryRun = false }) => {
@@ -21093,8 +21225,9 @@ export const createTeamsAuthHandlers = ({
     async publishTeamSchedule(req, res) {
       try {
         await assertCsrf(req);
-        const schedule = await updateTeamSchedulePublication(req, true);
-        return res.json({ success: true, schedule });
+        const publication = await updateTeamSchedulePublication(req, true);
+        return res.json({ success: true, schedule: publication.schedule,
+          ...(publication.publicationOutcome ? { publicationOutcome: publication.publicationOutcome } : {}) });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not publish this schedule.");
       }
@@ -21103,7 +21236,8 @@ export const createTeamsAuthHandlers = ({
     async unpublishTeamSchedule(req, res) {
       try {
         await assertCsrf(req);
-        const schedule = await updateTeamSchedulePublication(req, false);
+        const publication = await updateTeamSchedulePublication(req, false);
+        const schedule = publication.schedule;
         for (const [occurrenceId, row] of Object.entries(schedule.assignments || {})) {
           for (const [cellKey, cell] of Object.entries(row || {})) {
             const holderId = readAssignmentCellHolderId(cell);

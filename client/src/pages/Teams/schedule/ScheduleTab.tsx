@@ -85,6 +85,7 @@ import ScheduleWorkspaceToolbar, {
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
 } from "./ScheduleWorkspaceToolbar";
+import SchedulePublicationReview, { type SchedulePublicationReviewMode } from "./SchedulePublicationReview";
 import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
 import { getScheduleSendScope, resolveScheduleWorkspace } from "./scheduleWorkspaceModel";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
@@ -170,6 +171,8 @@ import {
   type TeamScheduleOccurrence,
   type TeamScheduleShadowKind,
   type NotificationIntent,
+  type PublishedScheduleNotificationStatus,
+  type TeamSchedulePublicationOutcome,
 } from "../../../api/authTypes";
 import type { ReplacementInvitationEmailPreview } from "../../../api/auth";
 import type { ServiceEquipment, ServicePlanMicrophone } from "../../../types/servicePlan";
@@ -333,6 +336,163 @@ const SHOW_PASTE_FROM_EXCEL = false;
 
 // Paces the auto-fill reveal animation (see commitAutoFillAssignments).
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const isScheduleReviewConflict = (error: unknown) => {
+  if (!error || typeof error !== "object") return false;
+  const status = (error as { status?: unknown; statusCode?: unknown }).status ??
+    (error as { statusCode?: unknown }).statusCode;
+  return Number(status) === 409;
+};
+
+const scheduleNotificationChannelIncludes = (
+  channel: PublishedScheduleNotificationStatus["effectiveChannel"],
+  target: "email" | "sms",
+) => channel === target || channel === "both";
+
+const hasSelectedChannelNotQueued = (
+  effectiveChannel: PublishedScheduleNotificationStatus["effectiveChannel"],
+  queuedChannels: { email?: boolean; sms?: boolean } | undefined,
+) => Boolean(
+  (scheduleNotificationChannelIncludes(effectiveChannel, "email") && !queuedChannels?.email) ||
+  (scheduleNotificationChannelIncludes(effectiveChannel, "sms") && !queuedChannels?.sms),
+);
+
+const getPublicationFeedback = (
+  status: PublishedScheduleNotificationStatus | null,
+  outcome?: TeamSchedulePublicationOutcome | null,
+) => {
+  if (outcome?.queued) {
+    const channels = [outcome.channels.email ? "email" : "", outcome.channels.sms ? "text" : ""]
+      .filter(Boolean).join(" and ");
+    const selectedNotQueued = hasSelectedChannelNotQueued(outcome.effectiveChannel, outcome.channels);
+    const selectedChannelUnavailable =
+      (scheduleNotificationChannelIncludes(outcome.effectiveChannel, "email") &&
+        (status?.emailServerGateEnabled === false || status?.emailProviderReady === false)) ||
+      (scheduleNotificationChannelIncludes(outcome.effectiveChannel, "sms") &&
+        (status?.smsServerGateEnabled === false || status?.smsMessagingReady === false));
+    return {
+      message: `Schedule published. Automatic ${channels || "notification"} notifications were queued.${selectedNotQueued || selectedChannelUnavailable ? " A selected channel was not queued or is currently unavailable." : ""} Review Schedule messages for provider acceptance and delivery status.`,
+      tone: selectedNotQueued || selectedChannelUnavailable ? "warning" as const : "success" as const,
+    };
+  }
+  if (outcome?.existing) {
+    return {
+      message: "Schedule published. An existing automatic notification action was found, so no duplicate was created.",
+      tone: "warning" as const,
+    };
+  }
+  if (outcome?.reason === "off") {
+    return {
+      message: "Schedule published. No automatic notifications were queued because the effective setting is Off.",
+      tone: "success" as const,
+    };
+  }
+  if (outcome?.reason === "unavailable") {
+    return {
+      message: "Schedule published. No automatic notifications were queued because the selected channel is not currently authorized and active.",
+      tone: "warning" as const,
+    };
+  }
+  if (!status) {
+    return {
+      message: "Schedule published. Volunteers can now view it. Review Schedule messages to confirm notification status.",
+      tone: "warning" as const,
+    };
+  }
+  if (["pending", "retryable_failure"].includes(status.actionState)) {
+    const selectedNotQueued = hasSelectedChannelNotQueued(status.effectiveChannel, status.channels);
+    const channelUnavailable =
+      (scheduleNotificationChannelIncludes(status.effectiveChannel, "email") &&
+        (status.emailServerGateEnabled === false || status.emailProviderReady === false)) ||
+      (scheduleNotificationChannelIncludes(status.effectiveChannel, "sms") &&
+        (status.smsServerGateEnabled === false || status.smsMessagingReady === false));
+    const needsAttention = Boolean(channelUnavailable || selectedNotQueued || status.actionState === "retryable_failure");
+    return {
+      message: needsAttention
+        ? `Schedule published. Notifications are queued, but ${selectedNotQueued ? "a selected channel was not queued" : "a selected channel is unavailable"}. Review Schedule messages.`
+        : "Schedule published. Volunteers can now view it. Notifications have been queued.",
+      tone: needsAttention ? "warning" as const : "success" as const,
+    };
+  }
+  if (status.actionState === "claimed") {
+    return {
+      message: "Schedule published. Volunteers can now view it. Notification work is in progress.",
+      tone: "success" as const,
+    };
+  }
+  if (status.actionState === "review_required") {
+    return {
+      message: "Schedule published. Some volunteers may not receive a message. Review Schedule messages.",
+      tone: "warning" as const,
+    };
+  }
+  if (status.actionState === "completed") {
+    const result = status.result || {};
+    const excluded = Number(result.noEmailContactCount || 0) + Number(result.preferenceSkippedCount || 0) +
+      Number(result.suppressedCount || 0) + Number(result.smsExcludedCount || 0);
+    const issues = Number(result.failedCount || 0) + Number(result.uncertainCount || 0) +
+      Number(result.smsFailedCount || 0) + Number(result.smsUncertainCount || 0) +
+      Number(result.smsReviewRequiredCount || 0);
+    return excluded || issues
+      ? {
+        message: "Schedule published. Some volunteers may not receive a message. Review recipients and delivery status.",
+        tone: "warning" as const,
+      }
+      : {
+        message: "Schedule published. Notification processing is complete. Check provider status in Schedule messages.",
+        tone: "success" as const,
+      };
+  }
+  if (status.actionState === "skipped") {
+    return {
+      message: "Schedule published. No automatic notifications were queued.",
+      tone: "warning" as const,
+    };
+  }
+  return {
+    message: "Schedule published. Volunteers can now view it. No automatic notifications were queued.",
+    tone: "success" as const,
+  };
+};
+
+const getPublishedNotificationBanner = (
+  status: PublishedScheduleNotificationStatus | null,
+  loading: boolean,
+) => {
+  if (loading && !status) return { message: "Checking notification status…", needsAttention: false };
+  if (!status) return { message: "Notification status unavailable. Review messages.", needsAttention: true };
+  if (status.actionState === "pending" || status.actionState === "retryable_failure") {
+    const selectedNotQueued = hasSelectedChannelNotQueued(status.effectiveChannel, status.channels);
+    const unavailable =
+      (scheduleNotificationChannelIncludes(status.effectiveChannel, "email") &&
+        (status.emailServerGateEnabled === false || status.emailProviderReady === false)) ||
+      (scheduleNotificationChannelIncludes(status.effectiveChannel, "sms") &&
+        (status.smsServerGateEnabled === false || status.smsMessagingReady === false));
+    const needsAttention = Boolean(unavailable || selectedNotQueued || status.actionState === "retryable_failure");
+    return {
+      message: needsAttention
+        ? `Notifications are queued, but ${selectedNotQueued ? "a selected channel was not queued" : "a selected channel is unavailable"}.`
+        : "Notifications are queued.",
+      needsAttention,
+    };
+  }
+  if (status.actionState === "claimed") return { message: "Notifications are in progress.", needsAttention: false };
+  if (["review_required", "skipped"].includes(status.actionState)) {
+    return { message: "Notification issues need attention.", needsAttention: true };
+  }
+  if (status.actionState === "completed") {
+    const result = status.result || {};
+    const excluded = Number(result.noEmailContactCount || 0) + Number(result.preferenceSkippedCount || 0) +
+      Number(result.suppressedCount || 0) + Number(result.smsExcludedCount || 0);
+    const issues = Number(result.failedCount || 0) + Number(result.uncertainCount || 0) +
+      Number(result.smsFailedCount || 0) + Number(result.smsUncertainCount || 0) +
+      Number(result.smsReviewRequiredCount || 0);
+    return excluded || issues
+      ? { message: "Some volunteers may not receive a message. Review recipients.", needsAttention: true }
+      : { message: "Notification processing is complete.", needsAttention: false };
+  }
+  return { message: "No automatic notifications were queued for this publication.", needsAttention: false };
+};
 
 type ScheduleAssignmentSwapPlan = ScheduleAssignmentSwapRecommendation & {
   serviceId: string;
@@ -1952,6 +2112,15 @@ const ScheduleTab = ({
     published: boolean;
     publicUrl?: string;
   } | null>(null);
+  const [publicationReviewMode, setPublicationReviewMode] = useState<SchedulePublicationReviewMode | null>(null);
+  const [publicationReviewScheduleId, setPublicationReviewScheduleId] = useState("");
+  const [publicationReviewScope, setPublicationReviewScope] = useState("");
+  const [publicationReviewStatus, setPublicationReviewStatus] = useState<PublishedScheduleNotificationStatus | null>(null);
+  const [publicationReviewOutcome, setPublicationReviewOutcome] = useState<TeamSchedulePublicationOutcome | null>(null);
+  const [publicationReviewLoading, setPublicationReviewLoading] = useState(false);
+  const [publicationReviewError, setPublicationReviewError] = useState("");
+  const [publicationReviewChanged, setPublicationReviewChanged] = useState(false);
+  const publicationReviewRequestRef = useRef(0);
   const [pasteRowOpen, setPasteRowOpen] = useState(false);
   const [scheduleLayout, setScheduleLayout] = useState<TeamScheduleAdminLayout>(
     resolveInitialTeamScheduleAdminLayout,
@@ -3243,16 +3412,15 @@ const ScheduleTab = ({
   ]);
 
   /**
-   * How many distinct people a send would email. Shown before the click,
-   * because sending is irreversible — there is no unsend, and an owner
-   * exploring the button should not discover what it does by mailing the whole
-   * team. Counts people, not slots: someone on four services gets one email.
+   * How many distinct primary assignees a send would email. Shadows are not
+   * recipients. Counts people, not slots: someone on four services gets one email.
    */
   const sendRecipientCount = useMemo(() => {
     const holders = new Set<string>();
     Object.values(selectedSchedule?.assignments || {}).forEach((row) => {
       Object.values(row || {}).forEach((cell) => {
-        getCellMemberIds(cell).forEach((id) => holders.add(id));
+        const primaryMemberId = getCellPrimaryMemberId(cell);
+        if (primaryMemberId) holders.add(primaryMemberId);
       });
     });
     return holders.size;
@@ -3355,7 +3523,11 @@ const ScheduleTab = ({
   const updateSchedulePublication = useCallback(async (
     schedule: TeamSchedule,
     published: boolean,
-  ): Promise<TeamSchedule | null> => {
+    reviewRevision?: NonNullable<PublishedScheduleNotificationStatus["publicationReviewRevision"]>,
+  ): Promise<{
+    schedule: TeamSchedule;
+    publicationOutcome?: TeamSchedulePublicationOutcome;
+  } | null> => {
     if (
       !canEdit || !churchId || !isPersistedScheduleId(schedule.scheduleId) ||
       scheduleActionPendingRef.current
@@ -3375,51 +3547,118 @@ const ScheduleTab = ({
         showToast("The active schedule changed while its assignments were saving. Review the selected schedule before continuing.", "error");
         return null;
       }
-      const update = published ? publishTeamSchedule : unpublishTeamSchedule;
-      const result = await trackTeamsSave(update(churchId, schedule.scheduleId));
+      if (published) {
+        const result = await trackTeamsSave(publishTeamSchedule(churchId, schedule.scheduleId, reviewRevision));
+        publishScheduleSnapshot(result.schedule, ["published"]);
+        return {
+          schedule: result.schedule,
+          ...(result.publicationOutcome ? { publicationOutcome: result.publicationOutcome } : {}),
+        };
+      }
+      const result = await trackTeamsSave(unpublishTeamSchedule(churchId, schedule.scheduleId));
       publishScheduleSnapshot(result.schedule, ["published"]);
-      return result.schedule;
+      return { schedule: result.schedule };
     } catch (error) {
-      showApiErrorToast(
-        showToast,
-        error,
-        published
-          ? "Could not publish this schedule. Refresh and try again."
-          : "Could not unpublish this schedule. Refresh and try again.",
-      );
-      return null;
+      throw error;
     } finally {
       scheduleActionPendingRef.current = false;
       setIsPublicationPending(false);
     }
   }, [canEdit, churchId, flushPendingScheduleSaves, publishScheduleSnapshot, showToast, trackTeamsSave]);
 
+  const closePublicationReview = useCallback(() => {
+    publicationReviewRequestRef.current += 1;
+    setPublicationReviewMode(null);
+    setPublicationReviewScheduleId("");
+    setPublicationReviewScope("");
+    setPublicationReviewError("");
+    setPublicationReviewChanged(false);
+    setPublicationReviewOutcome(null);
+    setPublicationReviewLoading(false);
+    if (publicationReviewMode === "copy-link") setPublishAndCopyLink(null);
+  }, [publicationReviewMode]);
+
+  const openPublicationReview = useCallback(async (
+    mode: SchedulePublicationReviewMode,
+    schedule: TeamSchedule,
+  ) => {
+    if (!canEdit || !churchId || !isPersistedScheduleId(schedule.scheduleId)) return;
+    const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
+    const requestId = ++publicationReviewRequestRef.current;
+    if (!isCurrentScheduleAction(schedule, workspaceIdentity)) {
+      showToast("The active schedule changed. Select it again before reviewing publication.", "error");
+      return;
+    }
+    setPublicationReviewMode(mode);
+    setPublicationReviewScheduleId(schedule.scheduleId);
+    setPublicationReviewScope(JSON.stringify([churchId, schedule.teamId, schedule.scheduleId]));
+    setPublicationReviewStatus(mode === "unpublish" || (mode === "copy-link" && schedule.published !== false)
+      ? publishedScheduleNotification
+      : null);
+    setPublicationReviewOutcome(null);
+    setPublicationReviewError("");
+    setPublicationReviewChanged(false);
+    const needsPublicationReview = mode !== "unpublish" && !(mode === "copy-link" && schedule.published !== false);
+    if (!needsPublicationReview) return;
+    setPublicationReviewLoading(true);
+    try {
+      if (schedule.published === false && !(await flushPendingScheduleSaves(schedule, "publish"))) {
+        setPublicationReviewError("Save pending assignment changes before reviewing publication.");
+        return;
+      }
+      if (requestId !== publicationReviewRequestRef.current || !isCurrentScheduleAction(schedule, workspaceIdentity)) return;
+      const currentSchedule = latestScheduleRef.current?.scheduleId === schedule.scheduleId &&
+        latestScheduleRef.current.churchId === churchId
+        ? latestScheduleRef.current
+        : schedule;
+      if (!isCurrentScheduleAction(currentSchedule, workspaceIdentity)) return;
+      const status = await refreshScheduleNotificationHistory(schedule.scheduleId);
+      if (requestId !== publicationReviewRequestRef.current || !isCurrentScheduleAction(currentSchedule, workspaceIdentity)) return;
+      setPublicationReviewStatus(status);
+      const revision = status?.publicationReviewRevision;
+      if (!revision || revision.churchId !== churchId || revision.scheduleId !== currentSchedule.scheduleId) {
+        setPublicationReviewError("Current notification settings couldn't be checked. Retry before publishing.");
+        return;
+      }
+      const reviewedUpdatedAt = revision.scheduleUpdatedAt;
+      if (revision.teamId !== currentSchedule.teamId || reviewedUpdatedAt !== String(currentSchedule.updatedAt || "")) {
+        const detail = await getTeamScheduleDetail(churchId, schedule.scheduleId);
+        if (requestId !== publicationReviewRequestRef.current || !isCurrentScheduleAction(currentSchedule, workspaceIdentity) || detail.schedule.scheduleId !== schedule.scheduleId) return;
+        onScheduleSaved(detail.schedule);
+        setPublicationReviewChanged(true);
+        setPublicationReviewError("");
+        showToast("This schedule changed. Review the updated details before continuing.", "warning");
+        return;
+      }
+    } catch (error) {
+      if (requestId === publicationReviewRequestRef.current) {
+        setPublicationReviewError("Current notification settings couldn't be checked. Retry before publishing.");
+      }
+    } finally {
+      if (requestId === publicationReviewRequestRef.current) setPublicationReviewLoading(false);
+    }
+  }, [canEdit, churchId, flushPendingScheduleSaves, onScheduleSaved, publishedScheduleNotification, refreshScheduleNotificationHistory, showToast]);
+
+  const activeSelectedScheduleReviewScope = selectedSchedule
+    ? JSON.stringify([churchId, selectedSchedule.teamId, selectedSchedule.scheduleId])
+    : "";
+  useEffect(() => {
+    if (publicationReviewMode && publicationReviewScope &&
+        publicationReviewScope !== activeSelectedScheduleReviewScope) {
+      closePublicationReview();
+    }
+  }, [activeSelectedScheduleReviewScope, closePublicationReview, publicationReviewMode, publicationReviewScope]);
+
   const handleSchedulePublication = useCallback(async () => {
     if (!selectedSchedule) return;
-    const published = selectedSchedule.published === false;
-    const result = await updateSchedulePublication(selectedSchedule, published);
-    if (!result) return;
-    showToast(
-      published
-        ? "Schedule published. Volunteers can now see it."
-        : "Schedule unpublished. It is hidden from volunteers and view-only links.",
-      "success",
-    );
-  }, [selectedSchedule, showToast, updateSchedulePublication]);
+    void openPublicationReview(selectedSchedule.published === false ? "publish" : "unpublish", selectedSchedule);
+  }, [openPublicationReview, selectedSchedule]);
 
   const handlePublishAndContinue = useCallback(async () => {
     if (!selectedSchedule) return;
-    const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
-    const scheduleId = selectedSchedule.scheduleId;
-    const result = await updateSchedulePublication(selectedSchedule, true);
-    if (
-      result && activeChurchIdRef.current === churchId &&
-      activeScheduleIdRef.current === scheduleId &&
-      isCurrentScheduleAction(result, workspaceIdentity)
-    ) {
-      setIsConfirmingSend(true);
-    }
-  }, [churchId, selectedSchedule, updateSchedulePublication]);
+    setIsConfirmingSend(false);
+    void openPublicationReview("continue", selectedSchedule);
+  }, [openPublicationReview, selectedSchedule]);
 
   /**
    * Tell everyone on this schedule. Deliberately a button rather than a
@@ -3454,18 +3693,44 @@ const ScheduleTab = ({
       const result = await sendTeamSchedule(churchId, scheduleId);
       await refreshScheduleNotificationHistory(scheduleId);
       const unreachable = result.unreachableMemberIds?.length || 0;
-      const sentLabel =
-        result.notified === 0
-          ? "Everyone on this schedule has already been notified."
-          : `Sent to ${result.notified} ${result.notified === 1 ? "person" : "people"}.`;
-      // Who could *not* be told is the part worth interrupting for: the failure
-      // that matters is an owner assuming everyone knows.
-      showToast(
-        unreachable > 0
-          ? `${sentLabel} ${unreachable} ${unreachable === 1 ? "person has" : "people have"} no email on file.`
-          : sentLabel,
-        unreachable > 0 ? "warning" : "success",
+      const pendingCount = result.pendingCount || 0;
+      const reviewRequiredCount = result.reviewRequiredCount || 0;
+      const failedCount = result.failedCount || 0;
+      const parts: string[] = [];
+      if (typeof result.eligibleRecipientCount === "number") {
+        parts.push(`${result.eligibleRecipientCount} ${result.eligibleRecipientCount === 1 ? "person was" : "people were"} eligible for email`);
+      }
+      if (result.notified > 0) {
+        parts.push(`${result.notified} ${result.notified === 1 ? "email was" : "emails were"} accepted by the provider`);
+      }
+      if ((result.alreadyNotifiedRecipientCount || 0) > 0) {
+        parts.push(`${result.alreadyNotifiedRecipientCount} ${result.alreadyNotifiedRecipientCount === 1 ? "person already had" : "people already had"} accepted emails for all eligible assignments`);
+      }
+      if (pendingCount > 0) {
+        parts.push(`${pendingCount} ${pendingCount === 1 ? "person is" : "people are"} waiting for a send result`);
+      }
+      if (failedCount > 0) {
+        parts.push(`${failedCount} ${failedCount === 1 ? "email attempt failed" : "email attempts failed"}; review Schedule messages before retrying`);
+      }
+      if (reviewRequiredCount > 0) {
+        parts.push(`${reviewRequiredCount} ${reviewRequiredCount === 1 ? "delivery result needs" : "delivery results need"} a status review before retrying`);
+      } else if (result.manualDeliveryReconciliationRequired) {
+        parts.push("Some delivery outcomes are uncertain or need review before retrying");
+      }
+      if (unreachable > 0) {
+        parts.push(`${unreachable} ${unreachable === 1 ? "person has" : "people have"} no email address`);
+      }
+      if ((result.preferenceSkippedRecipientCount || 0) > 0) {
+        parts.push(`${result.preferenceSkippedRecipientCount} ${result.preferenceSkippedRecipientCount === 1 ? "person was" : "people were"} skipped by email preferences`);
+      }
+      const feedback = parts.length
+        ? `${parts.join(". ")}.`
+        : "No new emails were accepted. Review Schedule messages for recipient and delivery status.";
+      const needsAttention = Boolean(
+        pendingCount || reviewRequiredCount || failedCount || result.manualDeliveryReconciliationRequired || unreachable,
       );
+      showToast(feedback, needsAttention ? "warning" : "success");
+      setScheduleMessagesOpen(true);
       const currentSchedule = latestScheduleRef.current?.scheduleId === scheduleId &&
         latestScheduleRef.current.churchId === churchId
         ? latestScheduleRef.current
@@ -5153,6 +5418,7 @@ const ScheduleTab = ({
       if (!activeSchedule) return;
       if (activeSchedule.published === false) {
         setPublishAndCopyLink({ schedule: activeSchedule, published: false });
+        await openPublicationReview("copy-link", activeSchedule);
         return;
       }
       publicUrl = await getSchedulePublicUrl(activeSchedule.scheduleId);
@@ -5165,6 +5431,7 @@ const ScheduleTab = ({
           published: true,
           ...(publicUrl ? { publicUrl } : {}),
         });
+        await openPublicationReview("copy-link", activeSchedule);
         showApiErrorToast(
           showToast,
           error,
@@ -5179,44 +5446,137 @@ const ScheduleTab = ({
       copyingLinkRef.current = false;
       setCopyingLink(false);
     }
-  }, [canEdit, copySchedulePublicUrl, ensureActiveSchedule, getSchedulePublicUrl, selectedSchedule, showToast]);
+  }, [canEdit, copySchedulePublicUrl, ensureActiveSchedule, getSchedulePublicUrl, openPublicationReview, selectedSchedule, showToast]);
 
-  const confirmPublishAndCopyLink = useCallback(async () => {
-    const pending = publishAndCopyLink;
-    if (!pending || copyingLinkRef.current) return;
-    copyingLinkRef.current = true;
-    setCopyingLink(true);
-    let schedule = pending.schedule;
-    try {
-      if (!pending.published) {
-        const published = await updateSchedulePublication(schedule, true);
-        if (!published) return;
-        schedule = published;
-        setPublishAndCopyLink({ schedule, published: true });
-      }
-      let publicUrl = pending.publicUrl;
-      if (!publicUrl) {
-        publicUrl = await getSchedulePublicUrl(schedule.scheduleId);
-        setPublishAndCopyLink({ schedule, published: true, publicUrl });
-      }
-      try {
-        await copySchedulePublicUrl(publicUrl);
-        setPublishAndCopyLink(null);
-        showToast("Schedule published and view-only link copied.", "success");
-      } catch (error) {
-        publicLinkInputRef.current?.focus();
-        publicLinkInputRef.current?.select();
-        showApiErrorToast(showToast, error, "Schedule is published. Use the Copy link button or select the link and copy it manually.");
-      }
-    } catch (error) {
-      showApiErrorToast(showToast, error, "Schedule is published, but the view-only link could not be prepared. Retry to get the link.");
-    } finally {
-      copyingLinkRef.current = false;
-      setCopyingLink(false);
+  const handleConfirmPublicationReview = useCallback(async () => {
+    const mode = publicationReviewMode;
+    const schedule = mode === "copy-link" ? publishAndCopyLink?.schedule : selectedSchedule;
+    if (!mode || !schedule || schedule.scheduleId !== publicationReviewScheduleId) return;
+    if (schedule.churchId !== churchId || publicationReviewScope !== JSON.stringify([churchId, schedule.teamId, schedule.scheduleId])) {
+      closePublicationReview();
+      showToast("The active church or schedule changed. Review publication again before continuing.", "warning");
+      return;
     }
-  }, [copySchedulePublicUrl, getSchedulePublicUrl, publishAndCopyLink, showToast, updateSchedulePublication]);
+    const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
+    const isCopyingLink = mode === "copy-link";
+    if (isCopyingLink && copyingLinkRef.current) return;
+    if (isCopyingLink) {
+      copyingLinkRef.current = true;
+      setCopyingLink(true);
+    }
+    setPublicationReviewError("");
+    try {
+      if (mode === "unpublish") {
+        const result = await updateSchedulePublication(schedule, false);
+        if (!result) return;
+        await refreshScheduleNotificationHistory(schedule.scheduleId).catch(() => null);
+        closePublicationReview();
+        showToast("Schedule unpublished. Volunteers can no longer view it. Queued notifications may be canceled; messages already sent can't be recalled.", "success");
+        return;
+      }
 
+      if (mode === "publish" && schedule.published !== false) {
+        closePublicationReview();
+        return;
+      }
 
+      let publishedSchedule = schedule;
+      let resultingStatus = publicationReviewStatus;
+      let resultingOutcome = publicationReviewOutcome;
+      if (schedule.published === false) {
+        const revision = publicationReviewStatus?.publicationReviewRevision;
+        if (!revision) {
+          setPublicationReviewError("Current notification settings couldn't be checked. Retry before publishing.");
+          return;
+        }
+        const result = await updateSchedulePublication(schedule, true, revision);
+        if (!result) return;
+        publishedSchedule = result.schedule;
+        resultingOutcome = result.publicationOutcome || null;
+        setPublicationReviewOutcome(resultingOutcome);
+        resultingStatus = await refreshScheduleNotificationHistory(schedule.scheduleId).catch(() => null);
+        setPublicationReviewStatus(resultingStatus);
+        if (mode === "copy-link") setPublishAndCopyLink({ schedule: publishedSchedule, published: true });
+      }
+
+      if (mode === "continue") {
+        const feedback = getPublicationFeedback(resultingStatus, resultingOutcome);
+        closePublicationReview();
+        showToast(feedback.message, feedback.tone);
+        if (isCurrentScheduleAction(publishedSchedule, workspaceIdentity)) setIsConfirmingSend(true);
+        return;
+      }
+
+      if (mode === "copy-link") {
+        let publicUrl = publishAndCopyLink?.publicUrl;
+        if (!publicUrl) {
+          publicUrl = await getSchedulePublicUrl(publishedSchedule.scheduleId);
+          setPublishAndCopyLink({ schedule: publishedSchedule, published: true, publicUrl });
+        }
+        try {
+          await copySchedulePublicUrl(publicUrl);
+          const wasJustPublished = schedule.published === false;
+          const feedback = wasJustPublished
+            ? getPublicationFeedback(resultingStatus, resultingOutcome)
+            : { message: "View-only link copied to clipboard.", tone: "success" as const };
+          showToast(wasJustPublished ? `${feedback.message} View-only link copied.` : feedback.message, feedback.tone);
+          closePublicationReview();
+        } catch (error) {
+          publicLinkInputRef.current?.focus();
+          publicLinkInputRef.current?.select();
+          showApiErrorToast(showToast, error, "Schedule is published. Select the link and copy it manually, or try Copy link again.");
+        }
+        return;
+      }
+
+      const feedback = getPublicationFeedback(resultingStatus, resultingOutcome);
+      showToast(feedback.message, feedback.tone);
+    } catch (error) {
+      if (isScheduleReviewConflict(error) && mode !== "unpublish") {
+        try {
+          const detail = await getTeamScheduleDetail(churchId, schedule.scheduleId);
+          const refreshedStatus = await refreshScheduleNotificationHistory(schedule.scheduleId);
+          if (detail.schedule.scheduleId !== schedule.scheduleId || !isCurrentScheduleAction(schedule, workspaceIdentity)) return;
+          onScheduleSaved(detail.schedule);
+          setPublicationReviewStatus(refreshedStatus);
+          setPublicationReviewOutcome(null);
+          setPublicationReviewChanged(true);
+          setPublicationReviewError("");
+        } catch {
+          setPublicationReviewError("The schedule changed while you were reviewing it. Refresh the page and open publication review again.");
+        }
+      } else {
+        showApiErrorToast(
+          showToast,
+          error,
+          mode === "unpublish"
+            ? "Could not unpublish this schedule. Refresh and try again."
+            : "Could not publish this schedule. Refresh and try again.",
+        );
+      }
+    } finally {
+      if (isCopyingLink) {
+        copyingLinkRef.current = false;
+        setCopyingLink(false);
+      }
+    }
+  }, [
+    churchId,
+    closePublicationReview,
+    copySchedulePublicUrl,
+    getSchedulePublicUrl,
+    onScheduleSaved,
+    publicationReviewMode,
+    publicationReviewScheduleId,
+    publicationReviewScope,
+    publicationReviewStatus,
+    publicationReviewOutcome,
+    publishAndCopyLink,
+    refreshScheduleNotificationHistory,
+    selectedSchedule,
+    showToast,
+    updateSchedulePublication,
+  ]);
   // Seed a copy-specific draft and open an explicit create flow. The operator
   // typically just changes the date; assignments are remapped onto the new
   // dates on save.
@@ -7109,6 +7469,25 @@ const ScheduleTab = ({
   const scheduleLifecycleStatus = schedulePublicationStatus || (
     selectedSchedule?.scheduleId.startsWith("virtual:") ? "virtual" : undefined
   );
+  const publicationReviewSchedule = publicationReviewMode === "copy-link"
+    ? publishAndCopyLink?.schedule || selectedSchedule
+    : selectedSchedule;
+  const activePublicationReviewScope = publicationReviewSchedule
+    ? JSON.stringify([churchId, publicationReviewSchedule.teamId, publicationReviewSchedule.scheduleId])
+    : "";
+  const publicationReviewIsOpen = Boolean(
+    publicationReviewMode && publicationReviewSchedule &&
+    publicationReviewSchedule.scheduleId === publicationReviewScheduleId &&
+    selectedSchedule?.scheduleId === publicationReviewScheduleId &&
+    publicationReviewScope === activePublicationReviewScope,
+  );
+  const publicationReviewIsPublished = publicationReviewMode === "copy-link" && publishAndCopyLink
+    ? publishAndCopyLink.published
+    : publicationReviewSchedule?.published !== false;
+  const publishedNotificationBanner = getPublishedNotificationBanner(
+    publishedScheduleNotification,
+    loadingScheduleNotifications,
+  );
   let publishAndCopyButtonLabel = publishAndCopyLink?.published
     ? publishAndCopyLink.publicUrl ? "Copy link" : "Copy view-only link"
     : "Publish & Copy Link";
@@ -7170,8 +7549,17 @@ const ScheduleTab = ({
               <>
                 <ScheduleSendScopeNotice scope={scheduleSendScope} timeZone={serviceTimeZone} />
                 <p className="text-sm text-gray-300">
-                  Email {sendRecipientCount} {sendRecipientCount === 1 ? "person" : "people"} on this schedule?
+                  {sendRecipientCount} currently assigned {sendRecipientCount === 1 ? "person" : "people"}. Contact details and prior delivery are checked before sending.
                 </p>
+                {["pending", "claimed", "retryable_failure"].includes(publishedScheduleNotification?.actionState || "") ? (
+                  <p role="status" className="text-xs text-sky-200">
+                    Automatic schedule notifications are already queued or processing. This email checks the same delivery history before sending.
+                  </p>
+                ) : null}
+                <details className="text-xs text-gray-400">
+                  <summary className="min-h-11 cursor-pointer py-3 font-medium text-gray-300">Delivery checks</summary>
+                  <p className="pb-2">Previously accepted assignments are skipped. An uncertain result is held for review and isn't sent again automatically.</p>
+                </details>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <Button
                     variant="cta"
@@ -7180,7 +7568,7 @@ const ScheduleTab = ({
                     disabled={isScheduleActionPending}
                     onClick={handleSendSchedule}
                   >
-                    {isSendingSchedule ? "Sending…" : "Yes, send email"}
+                    {isSendingSchedule ? "Sending…" : "Send email"}
                   </Button>
                   <Button
                     variant="secondary"
@@ -7417,6 +7805,18 @@ const ScheduleTab = ({
                   isScheduleActionPending={isScheduleActionPending}
                   isPublicationPending={isPublicationPending}
                   onPublicationChange={() => void handleSchedulePublication()}
+                  notificationStatusMessage={schedulePublicationStatus === "published"
+                    ? publishedNotificationBanner.message
+                    : undefined}
+                  notificationStatusNeedsAttention={publishedNotificationBanner.needsAttention}
+                  onReviewMessages={() => {
+                    setScheduleMessagesOpen(true);
+                    if (selectedSchedule) {
+                      void refreshScheduleNotificationHistory(selectedSchedule.scheduleId).catch(() => {
+                        showToast("Could not refresh schedule message status. You can still review the latest available history.", "warning");
+                      });
+                    }
+                  }}
                   showOrganizeOptions={scheduleHasMultipleServices}
                   organizeMode={organizeMode}
                   onOrganizeModeChange={changeOrganizeMode}
@@ -8215,55 +8615,41 @@ const ScheduleTab = ({
                   </div>
                 ) : null}
               </Modal>
-              <Modal
-                isOpen={Boolean(publishAndCopyLink)}
-                onClose={() => setPublishAndCopyLink(null)}
-                title={publishAndCopyLink?.published ? "Schedule published" : "Publish schedule?"}
-                description={publishAndCopyLink?.published
-                  ? "Copy the view-only link to share this published schedule."
-                  : "Publishing makes this schedule visible to teammates. It won't send email or text messages."}
-                size="sm"
+              <SchedulePublicationReview
+                open={publicationReviewIsOpen}
+                mode={publicationReviewMode || "publish"}
+                published={publicationReviewIsPublished}
+                teamName={data.teams.find((team) => team.teamId === publicationReviewSchedule?.teamId)?.name || "Team"}
+                scheduleName={publicationReviewSchedule?.name || scheduleDateRangeLabel}
+                serviceDates={scheduleOccurrences.map((occurrence) => getOccurrenceDate(occurrence, serviceTimeZone))}
+                filledPositions={staffingProgress.filled}
+                requiredPositions={staffingProgress.required}
+                scheduledVolunteerCount={sendRecipientCount}
+                notificationStatus={publicationReviewStatus}
+                publicationOutcome={publicationReviewOutcome || undefined}
+                loading={publicationReviewLoading}
+                error={publicationReviewError}
+                changedDuringReview={publicationReviewChanged}
                 busy={isPublicationPending || copyingLink}
-              >
-                {publishAndCopyLink?.publicUrl ? (
-                  <div className="mb-4 space-y-1">
-                    <label htmlFor="published-team-schedule-link" className="text-sm font-medium text-gray-200">
-                      View-only schedule link
-                    </label>
-                    <input
-                      id="published-team-schedule-link"
-                      ref={publicLinkInputRef}
-                      type="text"
-                      readOnly
-                      value={publishAndCopyLink.publicUrl}
-                      onFocus={(event) => event.currentTarget.select()}
-                      onClick={(event) => event.currentTarget.select()}
-                      className="w-full rounded border border-gray-700 bg-gray-950 px-3 py-2 text-sm text-gray-100"
-                      aria-describedby="published-team-schedule-link-help"
-                    />
-                    <p id="published-team-schedule-link-help" className="text-xs text-gray-400">
-                      If copying doesn't work, select this link and copy it manually.
-                    </p>
-                  </div>
-                ) : null}
-                <div className="flex justify-end gap-2 text-sm">
-                  <Button
-                    variant="secondary"
-                    disabled={isPublicationPending || copyingLink}
-                    onClick={() => setPublishAndCopyLink(null)}
-                  >
-                    {publishAndCopyLink?.published ? "Done" : "Cancel"}
-                  </Button>
-                  <Button
-                    variant="cta"
-                    disabled={isPublicationPending || copyingLink}
-                    isLoading={isPublicationPending || copyingLink}
-                    onClick={() => void confirmPublishAndCopyLink()}
-                  >
-                    {publishAndCopyButtonLabel}
-                  </Button>
-                </div>
-              </Modal>
+                publicUrl={publicationReviewMode === "copy-link" ? publishAndCopyLink?.publicUrl : undefined}
+                confirmLabelOverride={publicationReviewMode === "copy-link" ? publishAndCopyButtonLabel : undefined}
+                linkInputRef={publicLinkInputRef}
+                onRetry={() => {
+                  if (publicationReviewMode && publicationReviewSchedule) {
+                    void openPublicationReview(publicationReviewMode, publicationReviewSchedule);
+                  }
+                }}
+                onClose={closePublicationReview}
+                onConfirm={() => void handleConfirmPublicationReview()}
+                onReviewMessages={() => {
+                  const scheduleId = publicationReviewSchedule?.scheduleId;
+                  closePublicationReview();
+                  setScheduleMessagesOpen(true);
+                  if (scheduleId) void refreshScheduleNotificationHistory(scheduleId).catch(() => {
+                    showToast("Could not refresh schedule message status. You can still review the latest available history.", "warning");
+                  });
+                }}
+              />
               <Modal
                 isOpen={Boolean(replacementIntentToClose)}
                 onClose={() => { if (!closingReplacement) setReplacementIntentToClose(null); }}

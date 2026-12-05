@@ -51,6 +51,7 @@ import {
 import type { TeamSchedulePayload } from "../../api/auth";
 import type {
   NotificationIntent,
+  PublishedScheduleNotificationStatus,
   TeamRecord,
   TeamSchedule,
   TeamScheduleSummary,
@@ -301,6 +302,45 @@ const mockCreateTeamRosterMember = jest.mocked(createTeamRosterMember);
 const mockCreateTeamSchedule = jest.mocked(createTeamSchedule);
 const mockAddTeamSchedulePositionSlot = jest.mocked(addTeamSchedulePositionSlot);
 const mockRemoveTeamSchedulePositionSlot = jest.mocked(removeTeamSchedulePositionSlot);
+
+const mockPublicationReviewStatus = (scheduleId: string, scheduleUpdatedAt = "") => {
+  const review = (published: boolean): PublishedScheduleNotificationStatus => ({
+    enabled: true,
+    channels: { email: true, sms: false },
+    effectiveChannel: "email",
+    effectiveChannelSource: "church",
+    emailServerGateEnabled: true,
+    emailProviderReady: true,
+    smsServerGateEnabled: true,
+    smsMessagingReady: true,
+    published,
+    actionState: published ? "pending" : "",
+    publicationReviewRevision: {
+      churchId: "church-1",
+      teamId: "team-main",
+      scheduleId,
+      scheduleUpdatedAt,
+      churchSettingsRevision: 1,
+      teamSettingsRevision: 0,
+      channelSettingsRevision: 1,
+      smsAuthorizationRevision: 0,
+      messagingConfigRevision: 1,
+      reviewedAt: "2026-11-04T12:00:00.000Z",
+      hasExistingAction: published,
+      configuredChannels: { email: true, sms: false },
+      willQueueChannels: { email: !published, sms: false },
+    },
+  });
+  mockGetNotificationIntents.mockImplementation(async () => ({
+    success: true,
+    intents: [],
+    nextCursor: "",
+    limit: 20,
+    publishedScheduleNotification: review(
+      mockPublishTeamSchedule.mock.calls.some(([, id]) => id === scheduleId),
+    ),
+  }));
+};
 const mockUpdateTeam = jest.mocked(updateTeam);
 const lazyRouteTestControl = jest.requireMock("../../utils/lazyRoute")
   .__testControl as {
@@ -2160,7 +2200,7 @@ describe("Teams", () => {
     expect(sendScope).toHaveTextContent(/current service preview/i);
     expect(sendScope).toHaveTextContent("Saved assignments remain eligible to send.");
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Worship");
-    await user.click(screen.getByRole("button", { name: "Yes, send email" }));
+    await user.click(screen.getByRole("button", { name: "Send email" }));
     await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", saved.scheduleId));
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
   });
@@ -5677,7 +5717,6 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [schedule],
     }));
-
     renderTeams();
     await waitForScheduleGrid();
     const staffingSummary = screen.getByRole("status", { name: "Schedule staffing summary" });
@@ -5708,14 +5747,34 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
-    mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
+    mockPublishTeamSchedule.mockResolvedValue({
+      success: true,
+      schedule: published,
+      publicationOutcome: {
+        queued: true,
+        existing: false,
+        effectiveChannel: "email",
+        source: "church",
+        channels: { email: true, sms: false },
+        actionState: "pending",
+        reason: "queued",
+      },
+    });
     mockUnpublishTeamSchedule.mockResolvedValue({ success: true, schedule: draft });
     mockSendTeamSchedule.mockResolvedValue({
       success: true,
       sentAt: "2026-11-04T12:00:00.000Z",
       notified: 1,
       alreadyNotified: 0,
-      unreachableMemberIds: [],
+      alreadyNotifiedRecipientCount: 1,
+      eligibleRecipientCount: 3,
+      preferenceSkippedRecipientCount: 1,
+      pendingCount: 1,
+      failedCount: 1,
+      reviewRequiredCount: 1,
+      manualDeliveryReconciliationRequired: true,
+      unreachableMemberIds: ["member-unreachable"],
     });
 
     renderTeams();
@@ -5728,21 +5787,60 @@ describe("Teams", () => {
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Publish & Continue" }));
-    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
+    expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
+    await user.click(within(screen.getByRole("dialog", { name: "Review before publishing" }))
+      .getByRole("button", { name: "Publish & Continue" }));
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith(
+      "church-1", draft.scheduleId, expect.objectContaining({ reviewedAt: "2026-11-04T12:00:00.000Z" }),
+    ));
     expect(await screen.findByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Published");
-    expect(await screen.findByText(/Email 1 person on this schedule\?/i)).toBeInTheDocument();
+    expect(await screen.findByText(/1 currently assigned person/i)).toBeInTheDocument();
+    expect(screen.getByText(/Automatic schedule notifications are already queued or processing/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Review volunteers for text messages/i })).toBeInTheDocument();
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Send schedule" }));
-    await user.click(screen.getByRole("button", { name: "Yes, send email" }));
+    await user.click(screen.getByRole("button", { name: "Send email" }));
     await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
+    expect(await screen.findByText(/3 people were eligible for email/)).toBeInTheDocument();
+    expect(screen.getByText(/1 email was accepted by the provider/)).toBeInTheDocument();
+    expect(screen.getByText(/1 person already had accepted emails for all eligible assignments/)).toBeInTheDocument();
+    expect(screen.getByText(/1 person is waiting for a send result/)).toBeInTheDocument();
+    expect(screen.getByText(/1 email attempt failed/)).toBeInTheDocument();
+    expect(screen.getByText(/1 delivery result needs a status review before retrying/)).toBeInTheDocument();
+    expect(screen.getByText(/1 person has no email address/)).toBeInTheDocument();
+    expect(screen.getByText(/1 person was skipped by email preferences/)).toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", { name: "Unpublish" }));
+    expect(await screen.findByRole("dialog", { name: "Unpublish schedule?" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Unpublish schedule" }));
     await waitFor(() => expect(mockUnpublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
     expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
+  });
+
+  it("closes a publication review if the active church changes with the same schedule id", async () => {
+    const user = userEvent.setup();
+    const draft = { ...scheduleBootstrap.schedules[0], published: false };
+    const contextOverrides = { churchId: "church-1" };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...scheduleBootstrap,
+      schedules: [draft],
+    }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
+
+    const view = renderTeams("/teams-and-services/schedules", contextOverrides);
+    await waitForScheduleGrid();
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
+
+    contextOverrides.churchId = "church-2";
+    view.rerenderWithCurrentTestState();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Review before publishing" })).not.toBeInTheDocument());
+    expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
   });
 
   it("offers Publish & Copy Link for a Draft and mints the link only after publishing", async () => {
@@ -5754,6 +5852,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
     mockGetTeamSchedulePublicLink.mockResolvedValue({
       success: true,
@@ -5765,7 +5864,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "More schedule actions" }));
     await user.click(screen.getByRole("menuitem", { name: "Copy view-only link" }));
 
-    expect(await screen.findByRole("dialog", { name: "Publish schedule?" })).toBeInTheDocument();
+    expect(await screen.findByRole("dialog", { name: "Review before publishing" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Publish & Copy Link" })).toBeInTheDocument();
     expect(mockGetTeamSchedulePublicLink).not.toHaveBeenCalled();
     const publishAndCopyButton = screen.getByRole("button", { name: "Publish & Copy Link" });
@@ -5776,7 +5875,9 @@ describe("Teams", () => {
     });
     fireEvent.click(publishAndCopyButton);
 
-    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId));
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalledWith(
+      "church-1", draft.scheduleId, expect.objectContaining({ reviewedAt: "2026-11-04T12:00:00.000Z" }),
+    ));
     await waitFor(() => expect(mockGetTeamSchedulePublicLink).toHaveBeenCalledWith("church-1", draft.scheduleId));
     await expect(mockGetTeamSchedulePublicLink.mock.results[0]?.value).resolves.toMatchObject({
       publicToken: "published-schedule-token",
@@ -5800,6 +5901,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockResolvedValue({ success: true, schedule: published });
     mockGetTeamSchedulePublicLink.mockResolvedValue({
       success: true,
@@ -5888,6 +5990,7 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [schedule],
     }));
+    if (action === "publish") mockPublicationReviewStatus(schedule.scheduleId, schedule.updatedAt || "");
     mockUpdateTeamScheduleAssignment.mockImplementationOnce(() => new Promise((resolve) => {
       finishAssignment = resolve;
     }));
@@ -5907,26 +6010,46 @@ describe("Teams", () => {
 
     const actionRequest = action === "publish" ? mockPublishTeamSchedule : mockSendTeamSchedule;
     if (action === "publish") {
-      await user.click(screen.getByRole("button", { name: "Publish" }));
-      await screen.findByRole("button", { name: "Publishing…" });
+      await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+      await screen.findByRole("dialog", { name: "Review before publishing" });
     } else {
       await user.click(screen.getByRole("button", { name: "Send schedule" }));
-      await user.click(screen.getByRole("button", { name: "Yes, send email" }));
+      await user.click(screen.getByRole("button", { name: "Send email" }));
       await waitFor(() => {
-        if (!(screen.getByRole("button", { name: "Yes, send email" }) as HTMLButtonElement).disabled) {
+        if (!(screen.getByRole("button", { name: "Send email" }) as HTMLButtonElement).disabled) {
           throw new Error("The email action has not entered its pending state.");
         }
       });
     }
     expect(actionRequest).not.toHaveBeenCalled();
-    expect(screen.getAllByRole("combobox")[0]).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Range preset:/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "More schedule options" })).toBeDisabled();
+    const blockedControls = action === "publish"
+      ? [within(screen.getByRole("dialog", { name: "Review before publishing" }))
+        .getByRole("button", { name: "Checking settings…" })]
+      : [
+        screen.getAllByRole("combobox")[0],
+        screen.getByRole("button", { name: /Range preset:/ }),
+        screen.getByRole("button", { name: "More schedule options" }),
+      ];
+    expect(blockedControls.every((control) => (control as HTMLButtonElement).disabled)).toBe(true);
 
     await act(async () => {
       finishAssignment({ success: true, schedule: savedSchedule });
     });
-    await waitFor(() => expect(actionRequest).toHaveBeenCalledWith("church-1", schedule.scheduleId));
+    const confirmPublish = action === "publish"
+      ? await screen.findByRole("button", { name: "Publish & queue email" })
+      : null;
+    if (confirmPublish) await user.click(confirmPublish);
+    const requestCalls = action === "publish"
+      ? mockPublishTeamSchedule.mock.calls
+      : mockSendTeamSchedule.mock.calls;
+    await waitFor(() => expect(requestCalls).toHaveLength(1));
+    const requestArguments: unknown[] = [...requestCalls[0]];
+    expect(requestArguments[0]).toBe("church-1");
+    expect(requestArguments[1]).toBe(schedule.scheduleId);
+    const publicationReview = requestArguments[2] as { reviewedAt?: string } | undefined;
+    expect(publicationReview?.reviewedAt).toBe(
+      action === "publish" ? "2026-11-04T12:00:00.000Z" : undefined,
+    );
   });
 
   it("blocks publication when an assignment save failed and explains what to resolve", async () => {
@@ -5946,7 +6069,7 @@ describe("Teams", () => {
     await openVocalSlot(user, /Sunday Vocal, Empty/i);
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
-    await user.click(screen.getByRole("button", { name: "Publish" }));
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
 
     expect(mockPublishTeamSchedule).not.toHaveBeenCalled();
     expect(await screen.findByText(/schedule changes haven't saved/i)).toBeInTheDocument();
@@ -5959,16 +6082,19 @@ describe("Teams", () => {
       ...scheduleBootstrap,
       schedules: [draft],
     }));
+    mockPublicationReviewStatus(draft.scheduleId, draft.updatedAt || "");
     mockPublishTeamSchedule.mockRejectedValue(new Error("The Team is archived."));
 
     renderTeams();
     await waitForScheduleGrid();
-    await user.click(screen.getByRole("button", { name: "Publish" }));
+    await user.click(screen.getByRole("button", { name: "Review & Publish" }));
+    await user.click(await screen.findByRole("button", { name: "Publish & queue email" }));
 
-    await screen.findByRole("status", { name: "Schedule lifecycle status" });
-    expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
-    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+    await waitFor(() => expect(mockPublishTeamSchedule).toHaveBeenCalled());
     expect(await screen.findByText("The Team is archived.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft");
+    expect(screen.getByRole("button", { name: "Review & Publish" })).toBeEnabled();
   });
 
   it("keeps New schedule and Send schedule actions available with send confirmation", async () => {
@@ -5998,7 +6124,7 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Close" }));
     await waitForScheduleGrid();
     await user.click(screen.getByRole("button", { name: /Send schedule/i }));
-    expect(await screen.findByText(/Email 1 person on this schedule\?/i)).toBeInTheDocument();
+    expect(await screen.findByText(/1 currently assigned person/i)).toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "Schedule message scope" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mockSendTeamSchedule).not.toHaveBeenCalled();

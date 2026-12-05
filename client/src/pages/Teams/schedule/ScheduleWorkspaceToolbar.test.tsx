@@ -90,10 +90,10 @@ describe("ScheduleWorkspaceToolbar", () => {
     expect(statusBanner).toHaveTextContent(
       "Draft schedule Not published · Not visible to volunteers",
     );
-    expect(statusBanner).toHaveClass("flex-wrap", "py-2", "min-w-0");
+    expect(statusBanner).toHaveClass("flex", "flex-col", "lg:flex-wrap", "py-2", "min-w-0");
     const toolbarControls = within(screen.getByRole("group", { name: "Team schedule controls" }));
     expect(toolbarControls.queryByRole("status", { name: "Schedule lifecycle status" })).not.toBeInTheDocument();
-    expect(toolbarControls.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(toolbarControls.queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     expect(toolbarControls.queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Expand all services" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Collapse all services" })).not.toBeInTheDocument();
@@ -129,7 +129,7 @@ describe("ScheduleWorkspaceToolbar", () => {
     expect(screen.getByRole("menuitem", { name: "Layout" })).toBeInTheDocument();
   });
 
-  it("shows Publish in the Draft banner and retains pending feedback", async () => {
+  it("shows Review & Publish in the Draft banner and retains pending feedback", async () => {
     const onPublicationChange = jest.fn();
     const user = userEvent.setup();
     const { rerender } = render(
@@ -137,10 +137,10 @@ describe("ScheduleWorkspaceToolbar", () => {
     );
 
     const publicationGroup = within(screen.getByRole("group", { name: "Schedule status banner" }));
-    const publishButton = publicationGroup.getByRole("button", { name: "Publish" });
+    const publishButton = publicationGroup.getByRole("button", { name: "Review & Publish" });
     expect(publicationGroup.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft schedule");
     expect(publishButton).toHaveAttribute("data-variant", "presentSecondary");
-    expect(within(screen.getByRole("group", { name: "Team schedule controls" })).queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(within(screen.getByRole("group", { name: "Team schedule controls" })).queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     await user.click(publishButton);
     expect(onPublicationChange).toHaveBeenCalledTimes(1);
     expect(publicationGroup.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft schedule");
@@ -219,7 +219,7 @@ describe("ScheduleWorkspaceToolbar", () => {
     const virtualBanner = screen.getByRole("group", { name: "Schedule status banner" });
     expect(virtualBanner).toHaveTextContent("Schedule preview Not saved yet · Make an assignment to start a draft");
     expect(virtualBanner).toHaveClass("border-slate-700", "bg-slate-900/50");
-    expect(within(virtualBanner).queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(within(virtualBanner).queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     expect(within(virtualBanner).queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
 
     // Once the first edit persists, the banner follows the selected Draft schedule.
@@ -231,7 +231,7 @@ describe("ScheduleWorkspaceToolbar", () => {
     const firstEditDraftBanner = screen.getByRole("group", { name: "Schedule status banner" });
     expect(firstEditDraftBanner).toHaveTextContent("Draft schedule Not published · Not visible to volunteers");
     expect(firstEditDraftBanner).toHaveClass("border-amber-500/40", "bg-amber-950/35");
-    expect(within(firstEditDraftBanner).getByRole("button", { name: "Publish" })).toBeEnabled();
+    expect(within(firstEditDraftBanner).getByRole("button", { name: "Review & Publish" })).toBeEnabled();
   });
 
   it("shows Published status without an action for read-only users and keeps Unpublish low emphasis", () => {
@@ -244,7 +244,7 @@ describe("ScheduleWorkspaceToolbar", () => {
     const statusBanner = screen.getByRole("group", { name: "Schedule status banner" });
     expect(statusBanner).toHaveTextContent("Published schedule Visible to volunteers");
     expect(within(statusBanner).queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
-    expect(within(statusBanner).queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(within(statusBanner).queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
 
     rerender(
       <ScheduleWorkspaceToolbar
@@ -252,6 +252,23 @@ describe("ScheduleWorkspaceToolbar", () => {
       />,
     );
     expect(within(screen.getByRole("group", { name: "Schedule status banner" })).getByRole("button", { name: "Unpublish" })).toHaveAttribute("data-variant", "presentTertiary");
+  });
+
+  it("shows notification progress separately from the Published lifecycle", async () => {
+    const user = userEvent.setup();
+    const onReviewMessages = jest.fn();
+    render(<ScheduleWorkspaceToolbar {...makeProps({
+      lifecycleStatus: "published",
+      notificationStatusMessage: "Notifications are queued.",
+      notificationStatusNeedsAttention: true,
+      onReviewMessages,
+    })} />);
+
+    const banner = screen.getByRole("group", { name: "Schedule status banner" });
+    expect(within(banner).getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Published schedule");
+    expect(within(banner).getByRole("status", { name: "Schedule notification status" })).toHaveTextContent("Notifications are queued.");
+    await user.click(within(banner).getByRole("button", { name: "Review messages" }));
+    expect(onReviewMessages).toHaveBeenCalledTimes(1);
   });
 
   it("shows Draft messaging to read-only users without publication actions", () => {
@@ -266,7 +283,7 @@ describe("ScheduleWorkspaceToolbar", () => {
       "Not published · Not visible to volunteers",
     );
     expect(within(statusBanner).getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft schedule");
-    expect(within(statusBanner).queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(within(statusBanner).queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     expect(within(statusBanner).queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
   });
 
@@ -286,7 +303,7 @@ describe("ScheduleWorkspaceToolbar", () => {
     expect(screen.getByRole("group", { name: "Schedule status banner" })).toHaveTextContent(
       "Schedule preview Not saved yet · Make an assignment to start a draft",
     );
-    expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Redo" })).toBeEnabled();
@@ -301,7 +318,7 @@ describe("ScheduleWorkspaceToolbar", () => {
 
     expect(screen.queryByRole("group", { name: "Schedule status banner" })).not.toBeInTheDocument();
     expect(screen.queryByRole("status", { name: "Schedule lifecycle status" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Review & Publish" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Unpublish" })).not.toBeInTheDocument();
   });
 
@@ -312,7 +329,7 @@ describe("ScheduleWorkspaceToolbar", () => {
       <ScheduleWorkspaceToolbar {...makeProps({ onPublicationChange })} />,
     );
 
-    await user.click(within(screen.getByRole("group", { name: "Schedule status banner" })).getByRole("button", { name: "Publish" }));
+    await user.click(within(screen.getByRole("group", { name: "Schedule status banner" })).getByRole("button", { name: "Review & Publish" }));
     expect(onPublicationChange).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("status", { name: "Schedule lifecycle status" })).toHaveTextContent("Draft schedule");
 
@@ -334,7 +351,7 @@ describe("ScheduleWorkspaceToolbar", () => {
         {...makeProps({ onPublicationChange })}
       />,
     );
-    expect(within(screen.getByRole("group", { name: "Schedule status banner" })).getByRole("button", { name: "Publish" })).toBeEnabled();
+    expect(within(screen.getByRole("group", { name: "Schedule status banner" })).getByRole("button", { name: "Review & Publish" })).toBeEnabled();
 
     // The parent updates the selected schedule only after a successful response.
     rerender(

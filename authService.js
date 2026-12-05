@@ -7639,6 +7639,8 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
   smsServerReadiness: (config) => getTwilioServerReadiness({ config }),
   validateTwilioStatusCallbackUrl: () => resolveTwilioStatusCallbackUrl(),
   setDoc,
+  automaticEmailDeliveryEnabled: process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED === "true",
+  automaticEmailProviderReady: Boolean(resendClient || (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && sendEmailForServerTests)),
   prepareAvailabilityNotificationRecipients: (...args) =>
     teamsAuthHandlers.prepareAvailabilityNotificationRecipients(...args),
   resolveAvailabilityNotificationContext: (...args) =>
