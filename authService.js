@@ -1,6 +1,9 @@
 import "dotenv/config";
 import { serializeAuthError } from "./server/authErrorResponse.js";
-import { markAuthorizationEstablished } from "./server/authorizationResult.js";
+import {
+  classifyAuthorizationError,
+  markAuthorizationEstablished,
+} from "./server/authorizationResult.js";
 import { buildSharedDataWriteClaims } from "./server/sharedDataAuthClaims.js";
 import crypto from "node:crypto";
 import { changesVolunteerContactOwnership, volunteerContactIndexFields } from "./server/volunteerContactIndex.js";
@@ -52,7 +55,12 @@ import {
   provisionInitialOutlineDocuments,
 } from "./server/couchContentDatabase.js";
 import { getFirebaseAdminRuntime } from "./server/firebaseAdminRuntime.js";
-import { isRecoverableInvalidHumanSessionError } from "./server/authSessionRecovery.js";
+import {
+  getHumanCredentialCookieMaxAge,
+  getHumanCredentialLifetime,
+  nextHumanCredentialActivity,
+  HUMAN_CREDENTIAL_ACTIVITY_RENEWAL_INTERVAL_MS,
+} from "./server/humanCredentialPolicy.js";
 import { getInviteMembershipConflict } from "./server/inviteMembershipGuards.js";
 import {
   buildInviteAcceptedAccessLines,
@@ -987,6 +995,12 @@ const parseAuthorizationBearerToken = (req) => {
 };
 
 const parseHumanApiCredential = (req) => {
+  const electronBearerToken = req.headers?.["x-worshipsync-client"] === "electron"
+    ? parseAuthorizationBearerToken(req)
+    : "";
+  if (electronBearerToken) {
+    return { token: electronBearerToken, source: "bearer" };
+  }
   const cookieToken = getCookies(req)[humanApiCredentialCookieName];
   if (typeof cookieToken === "string" && cookieToken) {
     return { token: cookieToken, source: "cookie" };
@@ -994,6 +1008,10 @@ const parseHumanApiCredential = (req) => {
   const bearerToken = parseAuthorizationBearerToken(req);
   return bearerToken ? { token: bearerToken, source: "bearer" } : null;
 };
+
+const isPackagedElectronCredentialRequest = (req) =>
+  req.headers?.["x-worshipsync-client"] === "electron" &&
+  (req.headers?.origin === "null" || req.headers?.origin === "file://");
 
 /**
  * Per-screen display setting overrides, validated server-side.
@@ -1043,15 +1061,19 @@ const sanitizeDisplaySettings = (raw) => {
 };
 
 const humanApiCredentialDocId = (token) => `hac_${hashValue(token)}`;
+// A replacement stays claimable only as long as its own idle lifetime, and
+// never beyond the parent credential's original absolute expiry.
+const HUMAN_CREDENTIAL_HANDOVER_TTL_MS = SESSION_IDLE_TTL_MS;
 
-const humanApiCredentialWithinAbsoluteTtl = (credential) => {
-  const createdMs = new Date(credential?.createdAt || "").getTime();
-  return (
-    Number.isFinite(createdMs) &&
-    createdMs > 0 &&
-    Date.now() - createdMs <= SESSION_ABSOLUTE_TTL_MS
-  );
-};
+const humanApiCredentialLifetime = (credential, now = Date.now()) =>
+  getHumanCredentialLifetime(credential, {
+    now,
+    idleTtlMs: SESSION_IDLE_TTL_MS,
+    absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+  });
+
+const humanApiCredentialWithinTtl = (credential, now = Date.now()) =>
+  humanApiCredentialLifetime(credential, now).valid;
 
 const revokeHumanApiCredentialByBearerHeader = async (req) => {
   const presentedCredential = parseHumanApiCredential(req);
@@ -1062,15 +1084,77 @@ const revokeHumanApiCredentialByBearerHeader = async (req) => {
     { limit: 1 },
   );
   if (!storedCredential) return;
-  await setDoc(
-    COLLECTIONS.humanApiCredentials,
-    storedCredential.id,
-    { revokedAt: nowIso() },
-    { merge: true },
-  );
+  const db = requireFirestore();
+  const revokedAt = nowIso();
+  if (db) {
+    const credentials = db.collection(COLLECTIONS.humanApiCredentials);
+    const presentedRef = credentials.doc(storedCredential.id);
+    await db.runTransaction(async (transaction) => {
+      const presentedSnapshot = await transaction.get(presentedRef);
+      if (!presentedSnapshot.exists) return;
+      const record = { id: presentedSnapshot.id, ...presentedSnapshot.data() };
+      let relatedRef = null;
+      let relatedSnapshot = null;
+      if (record.pendingHandover && record.parentCredentialId) {
+        relatedRef = credentials.doc(record.parentCredentialId);
+        relatedSnapshot = await transaction.get(relatedRef);
+      } else if (record.pendingReplacementId) {
+        relatedRef = credentials.doc(record.pendingReplacementId);
+        relatedSnapshot = await transaction.get(relatedRef);
+      }
+      transaction.set(presentedRef, {
+        revokedAt,
+        pendingReplacementId: null,
+        pendingReplacementExpiresAt: null,
+      }, { merge: true });
+      if (relatedRef && relatedSnapshot?.exists) {
+        const related = relatedSnapshot.data();
+        const isRelatedPendingChild = record.pendingHandover
+          ? related.pendingReplacementId === record.id
+          : related.pendingHandover && related.parentCredentialId === record.id;
+        if (isRelatedPendingChild) {
+          transaction.set(relatedRef, { revokedAt }, { merge: true });
+        }
+      }
+    });
+    return;
+  }
+
+  const credentials = collectionMap[COLLECTIONS.humanApiCredentials];
+  const storedRecord = credentials.get(storedCredential.id);
+  const record = storedRecord
+    ? { id: storedCredential.id, ...storedRecord }
+    : null;
+  if (!record) return;
+  credentials.set(record.id, {
+    ...record,
+    revokedAt,
+    pendingReplacementId: null,
+    pendingReplacementExpiresAt: null,
+  });
+  const relatedId = record.pendingHandover
+    ? record.parentCredentialId
+    : record.pendingReplacementId;
+  const relatedValue = relatedId ? credentials.get(relatedId) : null;
+  const related = relatedValue ? { id: relatedId, ...relatedValue } : null;
+  const isRelatedPendingChild = record.pendingHandover
+    ? related?.pendingReplacementId === record.id
+    : related?.pendingHandover && related.parentCredentialId === record.id;
+  if (related && isRelatedPendingChild) {
+    credentials.set(related.id, { ...related, revokedAt });
+  }
 };
 
-const issueHumanApiCredential = async ({ req, userId, churchId, deviceId, createdAt = nowIso() }) => {
+const issueHumanApiCredential = async ({
+  req,
+  userId,
+  churchId,
+  deviceId,
+  createdAt = nowIso(),
+  lastActivityAt = createdAt,
+  parentCredentialId = null,
+  handoverExpiresAt = null,
+}) => {
   const uid = String(userId || "").trim();
   if (!uid) return null;
   const churchIdTrim = String(churchId || "").trim();
@@ -1088,47 +1172,245 @@ const issueHumanApiCredential = async ({ req, userId, churchId, deviceId, create
       deviceId: deviceIdTrim,
       csrfToken,
       createdAt,
+      lastActivityAt,
       revokedAt: null,
+      ...(parentCredentialId
+        ? { parentCredentialId, handoverExpiresAt, pendingHandover: true }
+        : {}),
     },
     { merge: false },
   );
   return plaintext;
 };
 
-const humanApiCredentialCookieOptions = () => ({
+const humanApiCredentialCookieOptions = (maxAge = SESSION_IDLE_TTL_MS) => ({
   httpOnly: true,
   sameSite: "lax",
   secure: process.env.NODE_ENV !== "development",
-  maxAge: SESSION_IDLE_TTL_MS,
+  maxAge: Math.max(0, Math.min(SESSION_IDLE_TTL_MS, maxAge)),
   domain: process.env.AUTH_COOKIE_DOMAIN || undefined,
   path: process.env.AUTH_COOKIE_PATH || "/",
 });
 
-const setHumanApiCredentialCookie = (res, token) => {
+const setHumanApiCredentialCookie = (res, token, maxAge = SESSION_IDLE_TTL_MS) => {
   if (res && typeof res.cookie === "function") {
-    res.cookie(humanApiCredentialCookieName, token, humanApiCredentialCookieOptions());
+    res.cookie(humanApiCredentialCookieName, token, humanApiCredentialCookieOptions(maxAge));
   }
 };
 
-const appendHumanApiToken = async (req, res, payload, { user, church, device, credentialCreatedAt }) => {
+const linkHumanCredentialHandover = async ({
+  parentId,
+  parentToken,
+  childId,
+  userId,
+  churchId,
+  deviceId,
+  now = Date.now(),
+  expiresAt,
+}) => {
+  const db = requireFirestore();
+  if (db) {
+    const parentRef = db.collection(COLLECTIONS.humanApiCredentials).doc(parentId);
+    return db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(parentRef);
+      if (!snapshot.exists) return false;
+      const parent = { id: snapshot.id, ...snapshot.data() };
+      if (
+        parent.revokedAt ||
+        parent.credentialHash !== hashValue(parentToken) ||
+        parent.userId !== userId ||
+        !humanApiCredentialWithinTtl(parent, now)
+      ) return false;
+      if (
+        parent.pendingReplacementId &&
+        Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) > now
+      ) return false;
+      if ((parent.deviceId || null) !== (deviceId || null)) return false;
+      transaction.update(parentRef, {
+        pendingReplacementId: childId,
+        pendingReplacementExpiresAt: expiresAt,
+      });
+      return true;
+    });
+  }
+
+  const credentials = collectionMap[COLLECTIONS.humanApiCredentials];
+  const parent = credentials.get(parentId);
+  if (
+    !parent || parent.revokedAt ||
+    parent.credentialHash !== hashValue(parentToken) ||
+    parent.userId !== userId ||
+    !humanApiCredentialWithinTtl(parent, now) ||
+    (parent.pendingReplacementId &&
+      Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) > now) ||
+    (parent.deviceId || null) !== (deviceId || null)
+  ) return false;
+  credentials.set(parentId, {
+    ...parent,
+    pendingReplacementId: childId,
+    pendingReplacementExpiresAt: expiresAt,
+  });
+  return true;
+};
+
+const confirmHumanCredentialHandover = async ({
+  childId,
+  childToken,
+  now = Date.now(),
+}) => {
+  const db = requireFirestore();
+  if (db) {
+    const credentials = db.collection(COLLECTIONS.humanApiCredentials);
+    const childRef = credentials.doc(childId);
+    return db.runTransaction(async (transaction) => {
+      const childSnapshot = await transaction.get(childRef);
+      if (!childSnapshot.exists) return { status: "denied" };
+      const child = { id: childSnapshot.id, ...childSnapshot.data() };
+      if (
+        child.revokedAt ||
+        child.credentialHash !== hashValue(childToken) ||
+        !child.pendingHandover ||
+        Number(new Date(child.handoverExpiresAt || "").getTime()) <= now ||
+        !humanApiCredentialWithinTtl(child, now)
+      ) return { status: "denied" };
+      const parentRef = credentials.doc(child.parentCredentialId);
+      const parentSnapshot = await transaction.get(parentRef);
+      if (!parentSnapshot.exists) return { status: "denied" };
+      const parent = { id: parentSnapshot.id, ...parentSnapshot.data() };
+      if (
+        parent.revokedAt ||
+        parent.pendingReplacementId !== child.id ||
+        Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= now ||
+        parent.userId !== child.userId ||
+        (parent.deviceId || null) !== (child.deviceId || null)
+      ) return { status: "denied" };
+      transaction.update(parentRef, {
+        revokedAt: new Date(now).toISOString(),
+        pendingReplacementId: null,
+        pendingReplacementExpiresAt: null,
+      });
+      transaction.update(childRef, {
+        pendingHandover: false,
+        parentCredentialId: null,
+        handoverExpiresAt: null,
+      });
+      return { status: "confirmed", credential: { ...child, pendingHandover: false } };
+    });
+  }
+
+  const credentials = collectionMap[COLLECTIONS.humanApiCredentials];
+  const childValue = credentials.get(childId);
+  const child = childValue ? { id: childId, ...childValue } : null;
+  const parent = child?.parentCredentialId
+    ? {
+        id: child.parentCredentialId,
+        ...credentials.get(child.parentCredentialId),
+      }
+    : null;
+  if (
+    !child || !parent || child.revokedAt ||
+    child.credentialHash !== hashValue(childToken) ||
+    !child.pendingHandover ||
+    Number(new Date(child.handoverExpiresAt || "").getTime()) <= now ||
+    !humanApiCredentialWithinTtl(child, now) ||
+    parent.revokedAt || parent.pendingReplacementId !== child.id ||
+    Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= now ||
+    parent.userId !== child.userId ||
+    (parent.deviceId || null) !== (child.deviceId || null)
+  ) return { status: "denied" };
+  const nowIsoValue = new Date(now).toISOString();
+  credentials.set(parent.id, {
+    ...parent,
+    revokedAt: nowIsoValue,
+    pendingReplacementId: null,
+    pendingReplacementExpiresAt: null,
+  });
+  const confirmed = {
+    ...child,
+    pendingHandover: false,
+    parentCredentialId: null,
+    handoverExpiresAt: null,
+  };
+  credentials.set(child.id, confirmed);
+  return { status: "confirmed", credential: confirmed };
+};
+
+export const appendHumanApiToken = async (req, res, payload, { user, church, device, credentialCreatedAt }) => {
   const previousCredential = parseHumanApiCredential(req);
+  let previousRecord = null;
+  if (previousCredential) {
+    [previousRecord] = await queryDocs(
+      COLLECTIONS.humanApiCredentials,
+      [{ field: "credentialHash", value: hashValue(previousCredential.token) }],
+      { limit: 1 },
+    );
+  }
+  const canHandover = Boolean(
+    previousCredential && previousRecord && !previousRecord.revokedAt &&
+    humanApiCredentialWithinTtl(previousRecord) &&
+    previousRecord.userId === user.uid &&
+    (previousRecord.deviceId || null) === (device?.deviceId || null),
+  );
+  const issuedCreatedAt = canHandover
+    ? previousRecord.createdAt
+    : credentialCreatedAt || nowIso();
+  const issuedAt = Date.now();
+  const inheritedActivityAt = canHandover
+    ? new Date(issuedAt).toISOString()
+    : issuedCreatedAt;
+  const parentLifetime = canHandover
+    ? humanApiCredentialLifetime(previousRecord, issuedAt)
+    : null;
+  const handoverExpiresAt = canHandover
+    ? new Date(Math.min(
+        issuedAt + HUMAN_CREDENTIAL_HANDOVER_TTL_MS,
+        parentLifetime.absoluteExpiresAtMs,
+      )).toISOString()
+    : null;
   const humanApiToken = await issueHumanApiCredential({
     req,
     userId: user.uid,
     churchId: church.churchId,
     deviceId: device?.deviceId || null,
-    ...(credentialCreatedAt ? { createdAt: credentialCreatedAt } : {}),
+    createdAt: issuedCreatedAt,
+    lastActivityAt: inheritedActivityAt,
+    parentCredentialId: canHandover ? previousRecord.id : null,
+    handoverExpiresAt,
   });
   if (!humanApiToken) return payload;
-  if (previousCredential) {
-    await revokeHumanApiCredentialByBearerHeader({
-      headers: previousCredential.source === "bearer"
-        ? { authorization: `Bearer ${previousCredential.token}` }
-        : { cookie: `${humanApiCredentialCookieName}=${encodeURIComponent(previousCredential.token)}` },
+  let linked = false;
+  if (canHandover) {
+    linked = await linkHumanCredentialHandover({
+      parentId: previousRecord.id,
+      parentToken: previousCredential.token,
+      childId: humanApiCredentialDocId(humanApiToken),
+      userId: user.uid,
+      churchId: church.churchId,
+      deviceId: device?.deviceId || null,
+      expiresAt: handoverExpiresAt,
     });
+    if (!linked) {
+      await setDoc(
+        COLLECTIONS.humanApiCredentials,
+        humanApiCredentialDocId(humanApiToken),
+        { revokedAt: nowIso() },
+        { merge: true },
+      );
+      return payload;
+    }
   }
-  setHumanApiCredentialCookie(res, humanApiToken);
-  return payload;
+  const cookieMaxAge = getHumanCredentialCookieMaxAge({
+    createdAt: issuedCreatedAt,
+    lastActivityAt: inheritedActivityAt,
+  }, {
+    now: Date.now(),
+    idleTtlMs: SESSION_IDLE_TTL_MS,
+    absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+  });
+  setHumanApiCredentialCookie(res, humanApiToken, cookieMaxAge);
+  return isPackagedElectronCredentialRequest(req)
+    ? { ...payload, humanApiToken }
+    : payload;
 };
 
 /** Resend tag names/values may only use ASCII letters, numbers, underscores, or dashes. */
@@ -1582,8 +1864,9 @@ const finalizeDesktopAuthAfterEmailVerification = async ({ challenge }) => {
 };
 
 const sessionExpired = (authSession) =>
-  Boolean(authSession?.issuedAt) &&
-  Date.now() - authSession.issuedAt > SESSION_ABSOLUTE_TTL_MS;
+  !Number.isFinite(authSession?.issuedAt) ||
+  authSession.issuedAt <= 0 ||
+  Date.now() - authSession.issuedAt >= SESSION_ABSOLUTE_TTL_MS;
 
 const ensureSessionCsrfToken = (req) => {
   if (!req.session.csrfToken) {
@@ -1607,7 +1890,17 @@ const assertCsrf = async (req) => {
     return;
   }
 
-  const humanBootstrap = await resolveHumanBootstrap(req);
+  let humanBootstrap;
+  try {
+    humanBootstrap = await resolveHumanBootstrap(req);
+  } catch (error) {
+    const failure = authorizationHttpFailure(error);
+    throw httpError(failure.statusCode, failure.message, failure.code);
+  }
+  const presentedCredential = parseHumanApiCredential(req);
+  if (presentedCredential && !humanBootstrap) {
+    throw httpError(401, "Authentication required.", "AUTHENTICATION_REQUIRED");
+  }
   if (humanBootstrap) {
     const expected = humanBootstrap.csrfToken;
     const provided = String(req.headers["x-csrf-token"] || "").trim();
@@ -4375,6 +4668,7 @@ const buildRealtimeAuthUid = ({ sessionKind, userId, deviceId }) => {
 };
 
 const REQUEST_BOOTSTRAP_RESOLUTIONS = Symbol("requestBootstrapResolutions");
+const HUMAN_CREDENTIAL_RESOLUTION = Symbol("humanCredentialResolution");
 
 const memoizeRequestResolution = (req, key, resolve) => {
   let resolutions = req[REQUEST_BOOTSTRAP_RESOLUTIONS];
@@ -6115,7 +6409,6 @@ const resolveCookieHumanBootstrap = async (req) => {
       hasWorkstationToken: Boolean(parseDeviceTokens(req).workstationToken),
       hasDisplayToken: Boolean(parseDeviceTokens(req).displayToken),
     });
-    await destroySession(req);
     return null;
   }
   let humanContext;
@@ -6125,16 +6418,8 @@ const resolveCookieHumanBootstrap = async (req) => {
       churchId: authSession.churchId,
     });
   } catch (error) {
-    if (!isRecoverableInvalidHumanSessionError(error)) {
-      throw error;
-    }
-    logAuthEvent("warn", "auth.session.invalid_human_recovered", {
-      message: error.message,
-      userId: authSession.userId || null,
-      churchId: authSession.churchId || null,
-    });
-    await destroySession(req);
-    return null;
+    if (Number(error?.statusCode) === 401) return null;
+    throw error;
   }
   const { user, membership, church } = humanContext;
   const device = authSession.deviceId
@@ -6144,7 +6429,6 @@ const resolveCookieHumanBootstrap = async (req) => {
       })
     : null;
   if (authSession.deviceId && !device) {
-    await destroySession(req);
     return null;
   }
   const profileDisplayName = await resolveHumanProfileDisplayName(user);
@@ -6156,25 +6440,6 @@ const resolveCookieHumanBootstrap = async (req) => {
     device,
     profileDisplayName,
   });
-  if (
-    !authSession.humanApiCredentialIssuedAt &&
-    req.res &&
-    typeof req.res.cookie === "function"
-  ) {
-    const credential = await issueHumanApiCredential({
-      req,
-      userId: user.uid,
-      churchId: church.churchId,
-      deviceId: device?.deviceId || null,
-      createdAt: Number.isFinite(authSession.issuedAt)
-        ? new Date(authSession.issuedAt).toISOString()
-        : nowIso(),
-    });
-    if (credential) {
-      setHumanApiCredentialCookie(req.res, credential);
-      authSession.humanApiCredentialIssuedAt = nowIso();
-    }
-  }
   return bootstrap;
 };
 
@@ -6193,20 +6458,35 @@ const resolveBearerHumanBootstrap = async (req) => {
     { limit: 1 },
   );
   if (!credential || credential.revokedAt) return null;
-  if (!humanApiCredentialWithinAbsoluteTtl(credential)) return null;
+  if (!humanApiCredentialWithinTtl(credential)) return null;
+  if (credential.pendingHandover) {
+    if (!credential.parentCredentialId) return null;
+    const parent = await getDoc(
+      COLLECTIONS.humanApiCredentials,
+      credential.parentCredentialId,
+    );
+    if (
+      !parent || parent.revokedAt ||
+      parent.pendingReplacementId !== credential.id ||
+      Number(new Date(credential.handoverExpiresAt || "").getTime()) <= Date.now() ||
+      Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= Date.now() ||
+      parent.userId !== credential.userId ||
+      (parent.deviceId || null) !== (credential.deviceId || null)
+    ) return null;
+  }
   let humanContext;
   try {
     humanContext = await getHumanContext({
       uid: credential.userId,
       churchId: credential.churchId || undefined,
     });
-  } catch {
-    return null;
+  } catch (error) {
+    // A confirmed missing identity is invalid authentication. Membership loss
+    // and service failures remain distinguishable to REST and SSE callers.
+    if (Number(error?.statusCode) === 401) return null;
+    throw error;
   }
   const { user, membership, church } = humanContext;
-  if (credential.csrfToken && req.session) {
-    req.session.csrfToken = credential.csrfToken;
-  }
   const device = credential.deviceId
     ? await getActiveTrustedHumanDevice({
         userId: user.uid,
@@ -6217,18 +6497,17 @@ const resolveBearerHumanBootstrap = async (req) => {
     return null;
   }
   const profileDisplayName = await resolveHumanProfileDisplayName(user);
-  if (req.res && typeof req.res.cookie === "function") {
-    if (presentedCredential.source === "cookie") {
-      setHumanApiCredentialCookie(req.res, rawToken);
-    } else {
-      await appendHumanApiToken(req, req.res, null, {
-        user,
-        church,
-        device,
-        credentialCreatedAt: credential.createdAt,
-      });
-    }
-  }
+  Object.defineProperty(req, HUMAN_CREDENTIAL_RESOLUTION, {
+    configurable: true,
+    enumerable: false,
+    value: {
+      id: credential.id || humanApiCredentialDocId(rawToken),
+      rawToken,
+      source: presentedCredential.source,
+      credential,
+    },
+    writable: true,
+  });
   return buildHumanBootstrap({
     req,
     user,
@@ -6260,6 +6539,226 @@ const resolveHumanBootstrap = (req) =>
   memoizeRequestResolution(req, "human", () =>
     resolveHumanBootstrapUncached(req),
   );
+
+const isAuthenticatedSseRequest = (req) =>
+  String(req.headers?.accept || "").toLowerCase().includes("text/event-stream");
+
+const recentHumanActivityAt = (req, now) => {
+  if (
+    isAuthenticatedSseRequest(req) ||
+    String(req.originalUrl || req.url || "").split("?")[0] === "/api/auth/me"
+  ) return null;
+  const activityAt = Number(req.headers?.["x-worshipsync-human-activity"]);
+  return Number.isSafeInteger(activityAt) && activityAt > 0 &&
+    activityAt <= now && now - activityAt <= 15 * 60 * 1000
+    ? activityAt
+    : null;
+};
+
+const authorizationHttpFailure = (error) => {
+  const result = classifyAuthorizationError(error);
+  if (result.status === "indeterminate") {
+    return {
+      statusCode: 503,
+      code: "AUTHORIZATION_UNAVAILABLE",
+      message: "Could not verify current access. Try again.",
+    };
+  }
+  return {
+    statusCode: result.statusCode || Number(error?.statusCode) || 500,
+    code: result.reasonCode,
+    message: result.kind === "authentication"
+      ? "Authentication required."
+      : result.kind === "permission"
+        ? "Current access is not available."
+        : "Could not verify current access. Try again.",
+  };
+};
+
+const renewHumanApiCredentialActivity = async ({ id, rawToken, now, activityAt }) => {
+  const db = requireFirestore();
+  const currentTime = Number.isFinite(now) ? now : Date.now();
+  if (db) {
+    const ref = db.collection(COLLECTIONS.humanApiCredentials).doc(id);
+    return db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      if (!snapshot.exists) return { status: "denied" };
+      const credential = { id: snapshot.id, ...snapshot.data() };
+      if (
+        credential.revokedAt ||
+        credential.credentialHash !== hashValue(rawToken)
+      ) return { status: "denied" };
+      const next = nextHumanCredentialActivity(credential, {
+        now: currentTime,
+        activityAt,
+        idleTtlMs: SESSION_IDLE_TTL_MS,
+        absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+        renewalIntervalMs: HUMAN_CREDENTIAL_ACTIVITY_RENEWAL_INTERVAL_MS,
+      });
+      if (!next.lifetime.valid) return { status: "denied" };
+      if (!next.shouldWrite) return { status: "valid", credential, renewed: false };
+      transaction.update(ref, { lastActivityAt: next.lastActivityAt });
+      return {
+        status: "valid",
+        credential: { ...credential, lastActivityAt: next.lastActivityAt },
+        renewed: true,
+      };
+    });
+  }
+
+  const record = collectionMap[COLLECTIONS.humanApiCredentials].get(id);
+  if (!record || record.revokedAt || record.credentialHash !== hashValue(rawToken)) {
+    return { status: "denied" };
+  }
+  const next = nextHumanCredentialActivity(record, {
+    now: currentTime,
+    activityAt,
+    idleTtlMs: SESSION_IDLE_TTL_MS,
+    absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+    renewalIntervalMs: HUMAN_CREDENTIAL_ACTIVITY_RENEWAL_INTERVAL_MS,
+  });
+  if (!next.lifetime.valid) return { status: "denied" };
+  if (!next.shouldWrite) return { status: "valid", credential: record, renewed: false };
+  const updated = { ...record, lastActivityAt: next.lastActivityAt };
+  collectionMap[COLLECTIONS.humanApiCredentials].set(id, updated);
+  return { status: "valid", credential: updated, renewed: true };
+};
+
+/**
+ * HTTP lifecycle boundary for legacy session migration and explicit activity
+ * renewal. Credential/principal resolution itself remains response agnostic,
+ * which makes the same resolver safe for SSE revalidation and internal checks.
+ */
+export const createHumanCredentialHttpLifecycle = ({ clock = Date.now } = {}) =>
+  async (req, res, next) => {
+    const presentedCredential = parseHumanApiCredential(req);
+    const authSession = req.session?.auth;
+    const hasLegacyHumanSession =
+      !presentedCredential && authSession?.sessionKind === SESSION_KIND_HUMAN;
+    if (!presentedCredential && !hasLegacyHumanSession) return next();
+
+    let bootstrap;
+    try {
+      bootstrap = await resolveHumanBootstrap(req);
+    } catch (error) {
+      if (hasLegacyHumanSession) await destroySession(req);
+      const failure = authorizationHttpFailure(error);
+      return res.status(failure.statusCode).json({
+        error: failure.message,
+        code: failure.code,
+      });
+    }
+
+    if (!bootstrap || bootstrap.sessionKind !== SESSION_KIND_HUMAN) {
+      if (hasLegacyHumanSession && sessionExpired(authSession)) {
+        await destroySession(req);
+      }
+      return next();
+    }
+
+    const currentTime = clock();
+    if (hasLegacyHumanSession) {
+      const isAuthCreationOrLogout = /^\/api\/auth\/(?:session|desktop\/exchange|email-code\/verify|email-code\/resend|logout)/.test(
+        String(req.originalUrl || req.url || "").split("?")[0],
+      );
+      if (
+        !isAuthCreationOrLogout &&
+        !authSession.humanApiCredentialIssuedAt &&
+        !res.headersSent
+      ) {
+        const createdAt = new Date(authSession.issuedAt).toISOString();
+        const sessionCookieExpiryMs = new Date(req.session?.cookie?.expires || "").getTime();
+        const lastActivityAt = Number.isFinite(sessionCookieExpiryMs)
+          ? new Date(Math.max(authSession.issuedAt, sessionCookieExpiryMs - SESSION_IDLE_TTL_MS)).toISOString()
+          : createdAt;
+        const legacyCredential = { createdAt, lastActivityAt };
+        const lifetime = humanApiCredentialLifetime(legacyCredential, currentTime);
+        if (lifetime.valid) {
+          const token = await issueHumanApiCredential({
+            req,
+            userId: bootstrap.user.uid,
+            churchId: bootstrap.churchId,
+            deviceId: bootstrap.device?.deviceId || null,
+            createdAt,
+            lastActivityAt,
+          });
+          if (token) {
+            const maxAge = getHumanCredentialCookieMaxAge(
+              { ...legacyCredential },
+              {
+                now: currentTime,
+                idleTtlMs: SESSION_IDLE_TTL_MS,
+                absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+              },
+            );
+            setHumanApiCredentialCookie(res, token, maxAge);
+            authSession.humanApiCredentialIssuedAt = nowIso();
+          }
+        }
+      }
+      return next();
+    }
+
+    const activityAt = recentHumanActivityAt(req, currentTime);
+    const resolution = req[HUMAN_CREDENTIAL_RESOLUTION];
+    if (!resolution) return next();
+    if (resolution.credential?.pendingHandover) {
+      let confirmed;
+      try {
+        confirmed = await confirmHumanCredentialHandover({
+          childId: resolution.id,
+          childToken: resolution.rawToken,
+          now: currentTime,
+        });
+      } catch (error) {
+        const failure = authorizationHttpFailure(error);
+        return res.status(failure.statusCode).json({
+          error: failure.message,
+          code: failure.code,
+        });
+      }
+      if (confirmed.status !== "confirmed") {
+        return res.status(401).json({
+          error: "Authentication required.",
+          code: "AUTHENTICATION_REQUIRED",
+        });
+      }
+      req[HUMAN_CREDENTIAL_RESOLUTION] = {
+        ...resolution,
+        credential: confirmed.credential,
+      };
+    }
+    if (!activityAt) return next();
+    let activity;
+    try {
+      activity = await renewHumanApiCredentialActivity({
+        ...resolution,
+        now: currentTime,
+        activityAt,
+      });
+    } catch (error) {
+      const failure = authorizationHttpFailure(error);
+      return res.status(failure.statusCode).json({
+        error: failure.message,
+        code: failure.code,
+      });
+    }
+    if (activity.status !== "valid") {
+      return res.status(401).json({
+        error: "Authentication required.",
+        code: "AUTHENTICATION_REQUIRED",
+      });
+    }
+    if (activity.renewed && resolution.source === "cookie" && !res.headersSent) {
+      const maxAge = getHumanCredentialCookieMaxAge(activity.credential, {
+        now: currentTime,
+        idleTtlMs: SESSION_IDLE_TTL_MS,
+        absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+      });
+      setHumanApiCredentialCookie(res, resolution.rawToken, maxAge);
+    }
+    return next();
+  };
 
 const resolveWorkstationFromSession = async (req) => {
   const authSession = req.session?.auth;
@@ -8336,9 +8835,10 @@ export const authHandlers = {
       });
     } catch (error) {
       logAuthEvent("error", "auth.me.error", { message: error.message });
-      return res.status(error.statusCode || 500).json({
-        authenticated: false,
-        errorMessage: error.message || "Could not validate the current session",
+      const failure = authorizationHttpFailure(error);
+      return res.status(failure.statusCode).json({
+        errorMessage: failure.message,
+        code: failure.code,
       });
     }
   },

@@ -1,4 +1,5 @@
 import { effectiveBoardAccess } from "./boardAccessPolicy.js";
+import { classifyAuthorizationError } from "./authorizationResult.js";
 
 /**
  * App-session middleware used by boards admin, song-audio, and related mounts.
@@ -81,7 +82,19 @@ export const createAppSessionGuards = ({
       return res.status(401).json({ error: "Sign in to continue." });
     } catch (error) {
       console.error("Board auth error:", error);
-      return res.status(401).json({ error: "Sign in to continue." });
+      const failure = classifyAuthorizationError(error);
+      if (failure.status === "indeterminate") {
+        return res.status(503).json({
+          error: "Could not verify current access. Try again.",
+          code: "AUTHORIZATION_UNAVAILABLE",
+        });
+      }
+      return res.status(failure.statusCode || 401).json({
+        error: failure.kind === "permission"
+          ? "Current access is not available."
+          : "Sign in to continue.",
+        ...(failure.reasonCode ? { code: failure.reasonCode } : {}),
+      });
     }
   };
 
@@ -132,9 +145,25 @@ export const createAppSessionGuards = ({
       await assertRequestCsrf?.(req);
       next();
     } catch (error) {
-      return res.status(error?.statusCode || 403).json({
-        error: error?.message || "Could not verify this request.",
-        ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}),
+      const failure = classifyAuthorizationError(error);
+      const statusCode = error?.code === "AUTH_CSRF_MISMATCH"
+        ? 403
+        : failure.status === "indeterminate"
+          ? 503
+          : failure.statusCode || error?.statusCode || 403;
+      return res.status(statusCode).json({
+        error: error?.code === "AUTH_CSRF_MISMATCH"
+          ? error?.message || "Could not verify this request."
+          : failure.status === "indeterminate"
+            ? "Could not verify current access. Try again."
+            : error?.message || "Could not verify this request.",
+        ...(error?.code === "AUTH_CSRF_MISMATCH"
+          ? { code: error.code }
+          : failure.status === "indeterminate"
+            ? { code: "AUTHORIZATION_UNAVAILABLE" }
+            : failure.reasonCode
+              ? { code: failure.reasonCode }
+              : {}),
       });
     }
   };

@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getPlatform: () => ipcRenderer.invoke("get-platform"),
   isElectron: () => ipcRenderer.invoke("is-electron"),
   isDev: () => ipcRenderer.invoke("is-dev"),
+  getHumanApiCredential: () =>
+    ipcRenderer.invoke("get-human-api-credential") as Promise<string>,
+  setHumanApiCredential: (credential: string) =>
+    ipcRenderer.invoke("set-human-api-credential", credential) as Promise<boolean>,
+  clearHumanApiCredential: () =>
+    ipcRenderer.invoke("clear-human-api-credential") as Promise<boolean>,
   openExternalUrl: (url: string, options?: { allowArbitraryHttps?: boolean }) =>
     ipcRenderer.invoke("open-external-url", url, options),
   fetchGeniusLyrics: (url: string) =>

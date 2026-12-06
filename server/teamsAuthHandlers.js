@@ -17,6 +17,7 @@ import {
   resolveSelfMemberId,
 } from "./teamsBootstrapProjection.js";
 import { serializeAuthError } from "./authErrorResponse.js";
+import { classifyAuthorizationError } from "./authorizationResult.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   addServicePlanSseClient,
@@ -447,14 +448,21 @@ export const createTeamsAuthHandlers = ({
   };
 
   const sendTeamsJsonError = (res, error, fallbackMessage) => {
-    const statusCode =
-      Number.isInteger(error?.statusCode) && error.statusCode >= 400
-        ? error.statusCode
-        : 500;
+    const classified = classifyAuthorizationError(error);
+    const statusCode = Number.isInteger(error?.statusCode) && error.statusCode >= 400
+      ? error.statusCode
+      : classified.status === "indeterminate"
+        ? 503
+        : classified.statusCode || 500;
+    const responseError = classified.status === "indeterminate" && !error?.code
+      ? Object.assign(error instanceof Error ? error : new Error("Authorization unavailable."), {
+          code: "AUTHORIZATION_UNAVAILABLE",
+        })
+      : error;
     if (statusCode >= 500) {
       console.error(fallbackMessage, error);
     }
-    return res.status(statusCode).json(serializeAuthError(error, {
+    return res.status(statusCode).json(serializeAuthError(responseError, {
       errorMessage:
         statusCode < 500 && error?.message
           ? error.message

@@ -9,6 +9,7 @@ import {
   getCsrfToken,
   getDisplayToken,
   getHumanApiToken,
+  loadHumanApiToken,
   getLastSignInMethod,
   getOrCreateDeviceId,
   getPendingDesktopAuthState,
@@ -31,6 +32,7 @@ import {
   setWorkstationToken,
   setWorkstationSessionOperatorName,
 } from "./authStorage";
+import * as environment from "./environment";
 
 const RUNTIME_SESSION_ID_KEY = "worshipsync_runtime_session_id";
 const WORKSTATION_OPERATOR_BINDING_KEY =
@@ -136,6 +138,57 @@ describe("authStorage workstation session operator", () => {
   });
 });
 
+describe("authStorage packaged Electron human credential", () => {
+  let packagedElectronSpy: jest.SpyInstance<boolean, []>;
+  let secureToken = "";
+  const credentialKey = "worshipsync_human_api_token";
+
+  beforeEach(() => {
+    packagedElectronSpy = jest.spyOn(environment, "isPackagedElectronRenderer").mockReturnValue(true);
+    window.__ELECTRON__ = true;
+    secureToken = "";
+    window.electronAPI = {
+      getHumanApiCredential: jest.fn(async () => secureToken),
+      setHumanApiCredential: jest.fn(async (token: string) => {
+        secureToken = token;
+        return true;
+      }),
+      clearHumanApiCredential: jest.fn(async () => {
+        secureToken = "";
+        return true;
+      }),
+    } as unknown as ElectronAPI;
+    window.localStorage.removeItem(credentialKey);
+  });
+
+  afterEach(() => {
+    packagedElectronSpy.mockRestore();
+    window.localStorage.removeItem(credentialKey);
+    delete window.__ELECTRON__;
+    delete window.electronAPI;
+  });
+
+  it("migrates an old renderer token into encrypted main-process storage", async () => {
+    window.localStorage.setItem(credentialKey, "wsh_legacy_token_123");
+
+    await expect(loadHumanApiToken()).resolves.toBe("wsh_legacy_token_123");
+
+    expect(window.electronAPI?.setHumanApiCredential).toHaveBeenCalledWith(
+      "wsh_legacy_token_123",
+    );
+    expect(window.localStorage.getItem(credentialKey)).toBeNull();
+  });
+
+  it("stores new tokens securely and clears them through the main process", async () => {
+    expect(window.electronAPI?.setHumanApiCredential).toBeDefined();
+    await setHumanApiToken("wsh_new_secure_token_123");
+    expect(secureToken).toBe("wsh_new_secure_token_123");
+    expect(window.localStorage.getItem(credentialKey)).toBeNull();
+    await clearHumanApiToken();
+    expect(secureToken).toBe("");
+  });
+});
+
 describe("authStorage pending email code sign-in method", () => {
   let sessionMock: ReturnType<typeof memoryStorage>;
 
@@ -218,10 +271,12 @@ describe("authStorage human API token", () => {
     });
   });
 
-  it("stores and reads human API token", () => {
-    setHumanApiToken("wsh_test_token");
-    expect(getHumanApiToken()).toBe("wsh_test_token");
-    expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBe("wsh_test_token");
+  it("does not persist a browser human bearer in localStorage", async () => {
+    await expect(setHumanApiToken("wsh_test_token")).rejects.toThrow(
+      "Secure human credential storage is unavailable.",
+    );
+    expect(getHumanApiToken()).toBe("");
+    expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();
     clearHumanApiToken();
     expect(getHumanApiToken()).toBe("");
     expect(localMock.getItem(HUMAN_API_TOKEN_KEY)).toBeNull();

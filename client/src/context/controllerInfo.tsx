@@ -37,7 +37,7 @@ import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
 import type { RootState } from "../store/store";
 import { backoff } from "../utils/generalUtils";
-import { getApiBasePath } from "../utils/environment";
+import { authenticatedApiFetch } from "../api/auth";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
 import {
   MAX_INITIAL_SESSION_RETRIES,
@@ -1008,8 +1008,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s timeout
 
       try {
-        const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
-          credentials: "include",
+        const response = await authenticatedApiFetch("api/getDbSession", {
           signal: controller.signal,
         });
 

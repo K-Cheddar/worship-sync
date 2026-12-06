@@ -131,7 +131,7 @@ test("requireAppSession rejects unauthenticated and display sessions", async () 
     },
   });
 
-  for (const guards of [unauth, display, noDb, boom]) {
+  for (const guards of [unauth, display, noDb]) {
     const { res, nextCalled } = await runMiddleware(
       guards.requireAppSession,
       {},
@@ -139,6 +139,31 @@ test("requireAppSession rejects unauthenticated and display sessions", async () 
     assert.equal(nextCalled, false);
     assert.equal(res.statusCode, 401);
     assert.match(String(res.payload?.error || ""), /sign in/i);
+  }
+
+  const unavailable = await runMiddleware(boom.requireAppSession, {});
+  assert.equal(unavailable.nextCalled, false);
+  assert.equal(unavailable.res.statusCode, 503);
+  assert.equal(unavailable.res.payload.code, "AUTHORIZATION_UNAVAILABLE");
+});
+
+test("authorization lookup failures stay indeterminate in REST and CSRF guards", async () => {
+  for (const error of [
+    Object.assign(new Error("Firestore is unavailable"), { code: "unavailable" }),
+    Object.assign(new Error("deadline exceeded"), { code: "deadline-exceeded" }),
+    Object.assign(new TypeError("network interruption"), { code: "ECONNRESET" }),
+  ]) {
+    const guards = createAppSessionGuards({
+      resolveRequestBootstrap: async () => { throw error; },
+      assertRequestCsrf: async () => { throw error; },
+    });
+    const rest = await runMiddleware(guards.requireAppSession, {});
+    assert.equal(rest.res.statusCode, 503);
+    assert.equal(rest.res.payload.code, "AUTHORIZATION_UNAVAILABLE");
+
+    const csrf = await runMiddleware(guards.requireMutationCsrf, {});
+    assert.equal(csrf.res.statusCode, 503);
+    assert.equal(csrf.res.payload.code, "AUTHORIZATION_UNAVAILABLE");
   }
 });
 

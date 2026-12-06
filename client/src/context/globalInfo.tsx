@@ -104,6 +104,7 @@ import {
   clearCsrfToken,
   clearDisplayToken,
   clearHumanApiToken,
+  loadHumanApiToken,
   clearLegacyWorkstationOperatorName,
   clearOperatorNameStorage,
   clearWorkstationSessionOperatorName,
@@ -120,6 +121,7 @@ import {
   consumePendingEmailCodeSignInMethod,
   inferLastSignInMethodFromProviderIds,
   setLastSignInMethod,
+  setHumanApiToken,
   setPendingEmailCodeSignInMethod,
   setPendingLinkCredentialState,
   setPendingLinkState,
@@ -975,7 +977,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     bootstrap?: AuthBootstrap | null,
     options?: { clearWorkstationSessionOperator?: boolean }
   ) => {
-    if (bootstrap?.sessionKind === "human") clearHumanApiToken();
+    if (bootstrap?.sessionKind === "human" && !isPackagedElectronRenderer()) {
+      clearHumanApiToken();
+    }
     recordStartupDiagnostic("auth", "bootstrap.applied", {
       authenticated: Boolean(bootstrap?.authenticated),
       sessionKind: bootstrap?.sessionKind ?? "none",
@@ -1201,23 +1205,43 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }, [recoverAuthSessionForApi]);
 
   const finalizeHumanSignIn = useCallback(
-    ({
+    async ({
       bootstrap,
       method,
+      humanApiToken,
       postAuthPath,
     }: {
       bootstrap: AuthBootstrap;
       method: HumanAuthMethod;
       humanApiToken?: string;
       postAuthPath?: string;
-    }) => {
+    }): Promise<boolean> => {
+      if (isPackagedElectronRenderer()) {
+        try {
+          if (humanApiToken) {
+            await setHumanApiToken(humanApiToken);
+          } else if (!(await loadHumanApiToken())) {
+            throw new Error("No secure Electron credential was returned.");
+          }
+        } catch (error) {
+          setAuthError(
+            "Secure credential storage is unavailable. Sign-in was not saved on this device.",
+          );
+          setLoginState("error");
+          logAuthDiagnostic("error", "electron_credential_persistence_failed", {
+            ...getAuthErrorDetails(error),
+          });
+          return false;
+        }
+      } else {
+        clearHumanApiToken();
+      }
       setPendingEmailVerificationId(null);
       setPendingEmailVerificationEmail(null);
       setPendingEmailCodeSignInMethod(null);
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       applyBootstrap(bootstrap);
-      clearHumanApiToken();
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
       const sanitizedPostAuthPath = sanitizeAuthRedirectTo(postAuthPath);
@@ -1226,6 +1250,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           ? sanitizedPostAuthPath
           : getHumanPostAuthPath(location);
       navigate(safePostAuthPath, { replace: true });
+      return true;
     },
     [applyBootstrap, dispatch, location, navigate],
   );
@@ -1796,8 +1821,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           setAuthServerStatus("online");
 
           if (restoredSession.bootstrap) {
+            if (isPackagedElectronRenderer()) {
+              if (restoredSession.humanApiToken) {
+                await setHumanApiToken(restoredSession.humanApiToken);
+              } else {
+                await loadHumanApiToken();
+              }
+            } else {
+              clearHumanApiToken();
+            }
             applyBootstrap(restoredSession.bootstrap);
-            clearHumanApiToken();
             return Boolean(restoredSession.bootstrap.authenticated);
           }
 
@@ -3020,7 +3053,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       if (response.bootstrap) {
         setPendingProviderRedirectState(null);
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -3097,12 +3130,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           desktopAuthSecret,
           exchangeCode,
         });
-        finalizeHumanSignIn({
+        const finalized = await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
         });
-        return true;
+        return finalized;
       } catch (error) {
         console.error("completeDesktopExchange error:", error);
         if (isReachabilityError(error)) {
@@ -3251,13 +3284,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const pendingRedirect = getPendingProviderRedirectState();
           setPendingProviderRedirectState(null);
           setPendingDesktopEmailResendState(null);
-          finalizeHumanSignIn({
+          const finalized = await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
             postAuthPath: pendingRedirect?.returnPath,
           });
-          return true;
+          return finalized;
         } catch (error) {
           if (!isCurrentAttempt()) {
             setLoginState("idle");
@@ -3329,7 +3362,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (response.bootstrap) {
           const completedMethod =
             consumePendingEmailCodeSignInMethod() ?? "password";
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3556,6 +3589,11 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     clearOperatorNameStorage();
     clearWorkstationSessionOperatorName();
     clearCsrfToken();
+    await clearHumanApiToken().catch((error) => {
+      logAuthDiagnostic("error", "electron_credential_clear_failed", {
+        ...getAuthErrorDetails(error),
+      });
+    });
     if (sessionKind === "workstation") {
       clearWorkstationToken();
       // Same partition as projector/monitor/stream windows; do not leave a display token behind.

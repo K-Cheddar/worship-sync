@@ -145,6 +145,9 @@ interface ElectronAPI {
   getPlatform: () => Promise<string>;
   isElectron: () => Promise<boolean>;
   isDev: () => Promise<boolean>;
+  getHumanApiCredential: () => Promise<string>;
+  setHumanApiCredential: (credential: string) => Promise<boolean>;
+  clearHumanApiCredential: () => Promise<boolean>;
   openExternalUrl: (url: string) => Promise<boolean>;
   fetchGeniusLyrics: (url: string) => Promise<{
     ok: boolean;

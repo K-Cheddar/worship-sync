@@ -1,0 +1,234 @@
+process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT ||= "1";
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { deleteApp, initializeApp } from "firebase-admin/app";
+import { getFirestore } from "firebase-admin/firestore";
+import * as auth from "../authService.js";
+
+const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
+if (process.env.FIRESTORE_EMULATOR_REQUIRED === "true" && !emulatorHost) {
+  throw new Error("FIRESTORE_EMULATOR_REQUIRED is set but FIRESTORE_EMULATOR_HOST is missing.");
+}
+const enabled = Boolean(emulatorHost);
+const projectId = process.env.GCLOUD_PROJECT || "demo-worshipsync";
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let appCounter = 0;
+
+const startInstance = async () => {
+  const child = spawn(process.execPath, ["--import", "tsx", "server/humanCredentialInstanceHarness.js"], {
+    cwd: repositoryRoot,
+    env: {
+      ...process.env,
+      GCLOUD_PROJECT: projectId,
+      FIREBASE_PROJECT_ID: "",
+      FIREBASE_CLIENT_EMAIL: "",
+      FIREBASE_PRIVATE_KEY: "",
+      GOOGLE_APPLICATION_CREDENTIALS: "",
+      WORSHIPSYNC_SERVER_TEST_SUPPORT: "1",
+      WORSHIPSYNC_AUTH_LIFECYCLE_HARNESS: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  let errors = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { output += chunk; });
+  child.stderr.on("data", (chunk) => { errors += chunk; });
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    const readyLine = output.split(/\r?\n/).find((line) => line.startsWith("WORSHIPSYNC_HUMAN_AUTH_READY="));
+    if (readyLine) {
+      const { port } = JSON.parse(readyLine.slice("WORSHIPSYNC_HUMAN_AUTH_READY=".length));
+      return { child, baseUrl: `http://127.0.0.1:${port}` };
+    }
+    if (child.exitCode !== null) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  child.kill();
+  throw new Error(`Human credential test server did not start. ${errors}`);
+};
+
+const stopInstance = async (instance) => {
+  if (!instance?.child || instance.child.exitCode !== null) return;
+  instance.child.kill();
+  await Promise.race([
+    once(instance.child, "exit"),
+    new Promise((resolve) => setTimeout(resolve, 5_000)),
+  ]);
+  if (instance.child.exitCode === null) instance.child.kill();
+};
+
+const requestJson = async (instance, route, { method = "GET", token, csrfToken, activityAt, body } = {}) => {
+  const headers = {};
+  if (token) headers.cookie = `worshipsync_human_auth=${encodeURIComponent(token)}`;
+  if (csrfToken) headers["x-csrf-token"] = csrfToken;
+  if (activityAt) headers["x-worshipsync-human-activity"] = String(activityAt);
+  if (body) headers["content-type"] = "application/json";
+  const response = await fetch(`${instance.baseUrl}${route}`, {
+    method,
+    headers,
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(8_000),
+  });
+  return { status: response.status, body: await response.json() };
+};
+
+test("durable human credential survives an independent server restart and shared-instance revocation", {
+  skip: !enabled,
+}, async (t) => {
+  assert.equal(projectId, "demo-worshipsync", "must use the isolated demo project");
+  const firebaseApp = initializeApp({ projectId }, `human-credential-restart-test-${++appCounter}-${randomUUID()}`);
+  const db = getFirestore(firebaseApp);
+  auth.setServerFirestoreForTests(db);
+  const suffix = randomUUID().replaceAll("-", "");
+  const churchId = `human_restart_${suffix}`;
+  const userId = `human_restart_user_${suffix}`;
+  const membershipId = `${churchId}_${userId}`;
+  const servers = [];
+  let credentialIds = [];
+
+  t.after(async () => {
+    await Promise.all(servers.map(stopInstance));
+    auth.setServerFirestoreForTests(null);
+    const childCredentials = await db.collection(auth.COLLECTIONS.humanApiCredentials)
+      .where("parentCredentialId", "==", credentialIds[0])
+      .get();
+    await Promise.all(childCredentials.docs.map((doc) => doc.ref.delete().catch(() => {})));
+    await Promise.all(credentialIds.map((id) => db.collection(auth.COLLECTIONS.humanApiCredentials).doc(id).delete().catch(() => {})));
+    await Promise.all([
+      db.collection(auth.COLLECTIONS.memberships).doc(membershipId).delete().catch(() => {}),
+      db.collection(auth.COLLECTIONS.users).doc(userId).delete().catch(() => {}),
+      db.collection(auth.COLLECTIONS.churches).doc(churchId).delete().catch(() => {}),
+    ]);
+    await deleteApp(firebaseApp);
+  });
+
+  await Promise.all([
+    db.collection(auth.COLLECTIONS.churches).doc(churchId).set({
+      churchId,
+      name: "Synthetic restart test church",
+      status: "active",
+      adminCount: 0,
+      contentDatabaseKey: `db_${churchId}`,
+    }),
+    db.collection(auth.COLLECTIONS.users).doc(userId).set({
+      uid: userId,
+      email: `${userId}@example.test`,
+      primaryEmail: `${userId}@example.test`,
+      displayName: userId,
+    }),
+    db.collection(auth.COLLECTIONS.memberships).doc(membershipId).set({
+      membershipId,
+      churchId,
+      userId,
+      role: "member",
+      status: "active",
+      controllerAccess: "full",
+      appAccess: "full",
+      permissions: { teams: "none", services: "none", teamScopes: {} },
+    }),
+  ]);
+
+  let instanceA = await startInstance();
+  servers.push(instanceA);
+  const signIn = await requestJson(instanceA, "/__test/sign-in", {
+    method: "POST",
+    body: { userId, churchId },
+  });
+  assert.equal(signIn.status, 200);
+  const tokenA = signIn.body.humanApiToken;
+  assert.match(tokenA, /^wsh_/);
+  const tokenAId = `hac_${createHash("sha256").update(tokenA).digest("hex")}`;
+  credentialIds.push(tokenAId);
+  const initial = await requestJson(instanceA, "/api/auth/me", { token: tokenA });
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.authenticated, true);
+
+  // Two simultaneous replacements from A must converge on one bounded child.
+  // Treat the replacement response as lost; the parent must continue working
+  // until a later request confirms the child or logout revokes both.
+  const rotations = await Promise.all([
+    requestJson(instanceA, "/__test/rotate", {
+      method: "POST",
+      body: { parentToken: tokenA, userId, churchId },
+    }),
+    requestJson(instanceA, "/__test/rotate", {
+      method: "POST",
+      body: { parentToken: tokenA, userId, churchId },
+    }),
+  ]);
+  assert.ok(rotations.every((result) => result.status === 200));
+  const replacementTokens = rotations.map((result) => result.body.humanApiToken).filter(Boolean);
+  assert.equal(replacementTokens.length, 1);
+  const replacementToken = replacementTokens[0];
+  const replacementId = `hac_${createHash("sha256").update(replacementToken).digest("hex")}`;
+  credentialIds.push(replacementId);
+  const parentRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
+  assert.equal(parentRecord.get("pendingReplacementId"), replacementId);
+  assert.equal(parentRecord.get("revokedAt"), null);
+
+  // A separate credential for the same user stands in for another legitimate
+  // browser/device session and must remain valid when tokenA is logged out.
+  const secondSignIn = await requestJson(instanceA, "/__test/sign-in", {
+    method: "POST",
+    body: { userId, churchId },
+  });
+  assert.equal(secondSignIn.status, 200);
+  const tokenB = secondSignIn.body.humanApiToken;
+  const tokenBId = `hac_${createHash("sha256").update(tokenB).digest("hex")}`;
+  credentialIds.push(tokenBId);
+
+  await stopInstance(instanceA);
+  instanceA = null;
+  const instanceB = await startInstance();
+  servers.push(instanceB);
+  const recovered = await requestJson(instanceB, "/api/auth/me", { token: tokenA });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.body.authenticated, true);
+  assert.equal(recovered.body.churchId, churchId);
+
+  const oldActivityAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).update({ lastActivityAt: oldActivityAt });
+  const mutation = await requestJson(instanceB, "/api/test/csrf-mutation", {
+    method: "POST",
+    token: tokenA,
+    csrfToken: recovered.body.csrfToken,
+    activityAt: Date.now(),
+    body: {},
+  });
+  assert.equal(mutation.status, 200);
+  const renewedRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
+  assert.notEqual(renewedRecord.get("lastActivityAt"), oldActivityAt);
+
+  const logout = await requestJson(instanceB, "/api/auth/logout", {
+    method: "POST",
+    token: tokenA,
+    csrfToken: recovered.body.csrfToken,
+    body: {},
+  });
+  assert.equal(logout.status, 200);
+  assert.ok((await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get()).get("revokedAt"));
+  assert.ok((await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(replacementId).get()).get("revokedAt"));
+  const independent = await requestJson(instanceB, "/api/auth/me", { token: tokenB });
+  assert.equal(independent.body.authenticated, true);
+
+  const instanceAAfterRestart = await startInstance();
+  servers.push(instanceAAfterRestart);
+  const revokedOnA = await requestJson(instanceAAfterRestart, "/api/auth/me", { token: tokenA });
+  assert.equal(revokedOnA.body.authenticated, false);
+  const stillValidOnA = await requestJson(instanceAAfterRestart, "/api/auth/me", { token: tokenB });
+  assert.equal(stillValidOnA.body.authenticated, true);
+
+  await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenBId).update({
+    lastActivityAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+  });
+  const idleExpiredOnB = await requestJson(instanceB, "/api/auth/me", { token: tokenB });
+  assert.equal(idleExpiredOnB.body.authenticated, false);
+});

@@ -10,8 +10,9 @@ import {
   RestreamMessage,
   RestreamSession,
 } from "../types";
-import { getHumanApiToken, getWorkstationToken } from "../utils/authStorage";
+import { getHumanApiToken, loadHumanApiToken, getWorkstationToken } from "../utils/authStorage";
 import { debugBoardSync } from "./boardSyncDebug";
+import { getRecentHumanActivityHeaders } from "../api/auth";
 
 type JsonRequestInit = Omit<RequestInit, "body"> & {
   body?: Record<string, unknown> | string;
@@ -19,15 +20,22 @@ type JsonRequestInit = Omit<RequestInit, "body"> & {
 
 const BOARD_REQUEST_TIMEOUT_MS = 15000;
 
-export const createBoardRequestHeaders = (initHeaders?: HeadersInit) => {
+export const createBoardRequestHeaders = async (
+  path = "",
+  initHeaders?: HeadersInit,
+) => {
   const headers = new Headers(initHeaders ?? {});
+  Object.entries(getRecentHumanActivityHeaders(path)).forEach(([name, value]) =>
+    headers.set(name, value),
+  );
   const workstationToken = getWorkstationToken();
   if (workstationToken) {
     headers.set("x-workstation-token", workstationToken);
   }
-  const humanApiToken = getHumanApiToken();
-  if (isPackagedElectronRenderer() && humanApiToken) {
-    headers.set("Authorization", `Bearer ${humanApiToken}`);
+  if (isPackagedElectronRenderer()) {
+    headers.set("x-worshipsync-client", "electron");
+    const humanApiToken = await loadHumanApiToken() || getHumanApiToken();
+    if (humanApiToken) headers.set("Authorization", `Bearer ${humanApiToken}`);
   }
   return headers;
 };
@@ -88,7 +96,7 @@ const fetchJson = async <T>(
   path: string,
   init?: JsonRequestInit,
 ): Promise<T> => {
-  const headers = createBoardRequestHeaders(init?.headers);
+  const headers = await createBoardRequestHeaders(path, init?.headers);
   let body = init?.body as BodyInit | undefined;
   const controller = new AbortController();
   const timeoutId = setTimeout(

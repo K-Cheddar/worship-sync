@@ -11,6 +11,7 @@ import {
   dialog,
   Menu,
   shell,
+  safeStorage,
   type WebContents,
   type NativeImage,
   type OpenDialogOptions,
@@ -70,6 +71,7 @@ import {
 } from "./localAssetStore";
 import { VideoDownloader } from "./videoDownloader";
 import { VideoDownloadPreferencesStore } from "./videoDownloadPreferences";
+import { HumanCredentialStore } from "./humanCredentialStore";
 import { resolveVideoToolPaths } from "./videoDownloaderBinaries";
 import { registerVideoDownloaderIpc } from "./videoDownloaderIpc";
 import {
@@ -332,6 +334,7 @@ let windowStateManager: WindowStateManager;
 let mediaCacheManager: MediaCacheManager;
 let localAssetStore: LocalAssetStore;
 let videoDownloadPreferencesStore: VideoDownloadPreferencesStore | null = null;
+let humanCredentialStore: HumanCredentialStore | null = null;
 let videoDownloader: VideoDownloader | null = null;
 let isVideoDownloaderShutdownPending = false;
 let localVideoCaptureHost: BrowserWindow | null = null;
@@ -979,6 +982,19 @@ app.whenReady().then(() => {
   localAssetStore = new LocalAssetStore(
     join(app.getPath("userData"), "local-assets"),
   );
+  humanCredentialStore = new HumanCredentialStore(
+    join(app.getPath("userData"), "human-api-credential.bin"),
+    {
+      isEncryptionAvailable: () => {
+        if (!safeStorage.isEncryptionAvailable()) return false;
+        if (process.platform !== "linux") return true;
+        const backend = safeStorage.getSelectedStorageBackend();
+        return backend !== "basic_text" && backend !== "unknown";
+      },
+      encryptString: (value) => safeStorage.encryptString(value),
+      decryptString: (value) => safeStorage.decryptString(value),
+    },
+  );
   videoDownloadPreferencesStore = new VideoDownloadPreferencesStore(
     join(app.getPath("userData"), "video-download-preferences.json"),
   );
@@ -1420,6 +1436,30 @@ ipcMain.handle("is-electron", () => {
 
 ipcMain.handle("is-dev", () => {
   return isDev;
+});
+
+ipcMain.handle("get-human-api-credential", async (event) => {
+  assertControllerIpcSender(event.sender);
+  if (!humanCredentialStore) return "";
+  return humanCredentialStore.get();
+});
+
+ipcMain.handle("set-human-api-credential", async (event, value: unknown) => {
+  assertControllerIpcSender(event.sender);
+  if (!humanCredentialStore) {
+    throw new Error("Human credential storage is unavailable.");
+  }
+  if (typeof value !== "string") {
+    throw new Error("Human credential must be a string.");
+  }
+  await humanCredentialStore.set(value);
+  return true;
+});
+
+ipcMain.handle("clear-human-api-credential", async (event) => {
+  assertControllerIpcSender(event.sender);
+  await humanCredentialStore?.clear();
+  return true;
 });
 
 ipcMain.handle("get-prepared-video-metrics", (event) => {

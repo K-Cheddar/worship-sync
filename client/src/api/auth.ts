@@ -6,6 +6,7 @@ import type { VolunteerAvailabilityRequest, VolunteerBulkResult } from "../pages
 import {
   getCsrfToken,
   getHumanApiToken,
+  loadHumanApiToken,
   getWorkstationToken,
   getDisplayToken,
 } from "../utils/authStorage";
@@ -97,6 +98,42 @@ import type { ChurchResource } from "../types/churchResource";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
 import type { ExternalResourceResolution } from "./externalResource";
 
+const HUMAN_ACTIVITY_WINDOW_MS = 15 * 60 * 1000;
+let lastHumanUserActivityAt = 0;
+let humanActivityListenersInstalled = false;
+
+const recordHumanUserActivity = () => {
+  lastHumanUserActivityAt = Date.now();
+};
+
+const installHumanActivityListeners = () => {
+  if (humanActivityListenersInstalled || typeof window === "undefined") return;
+  humanActivityListenersInstalled = true;
+  for (const eventName of ["pointerdown", "keydown", "touchstart", "wheel"]) {
+    window.addEventListener(eventName, recordHumanUserActivity, {
+      capture: true,
+      passive: true,
+    });
+  }
+};
+
+export const getRecentHumanActivityHeaders = (
+  path: string,
+  isSseRequest = false,
+): Record<string, string> => {
+  installHumanActivityListeners();
+  const requestPath = path.split("?")[0];
+  if (
+    isSseRequest ||
+    requestPath === "api/auth/me" ||
+    requestPath === "/api/auth/me"
+  ) return {};
+  return lastHumanUserActivityAt > 0 &&
+    Date.now() - lastHumanUserActivityAt <= HUMAN_ACTIVITY_WINDOW_MS
+    ? { "x-worshipsync-human-activity": String(lastHumanUserActivityAt) }
+    : {};
+};
+
 export type RichLinkPreview = {
   provider: "youtube" | "spotify";
   kind:
@@ -187,8 +224,12 @@ export const authenticatedApiFetch = async (
   options: RequestInit = {},
   extraHeaders?: Record<string, string>,
 ) => {
+  installHumanActivityListeners();
+  const secureElectronHumanToken = isPackagedElectronRenderer()
+    ? await loadHumanApiToken()
+    : "";
   const workstationToken = getWorkstationToken();
-  const legacyElectronHumanToken = getHumanApiToken();
+  const legacyElectronHumanToken = secureElectronHumanToken || getHumanApiToken();
   const csrfToken = getCsrfToken();
   const headers: Record<string, string> = {};
   const setHeader = (name: string, value: string) => {
@@ -207,12 +248,20 @@ export const authenticatedApiFetch = async (
   setHeader("Content-Type", "application/json");
   mergeHeaders(options.headers);
   mergeHeaders(extraHeaders);
-  // Temporary migration bridge: a previously stored Electron bearer is sent
-  // until the server exchanges it for the HttpOnly cookie on authenticated
-  // bootstrap. New credentials are never returned to or stored by the client.
+  // Electron reads the bearer from OS-encrypted main-process storage. A bounded
+  // server handover keeps the previous credential valid until this replacement
+  // is used successfully by a later request.
+  if (isPackagedElectronRenderer()) {
+    setHeader("x-worshipsync-client", "electron");
+  }
   if (isPackagedElectronRenderer() && legacyElectronHumanToken) {
     setHeader("Authorization", `Bearer ${legacyElectronHumanToken}`);
   }
+  const isSseRequest = new Headers(options.headers).get("Accept")
+    ?.toLowerCase().includes("text/event-stream") || false;
+  Object.entries(getRecentHumanActivityHeaders(path, isSseRequest)).forEach(
+    ([name, value]) => setHeader(name, value),
+  );
   if (workstationToken) setHeader("x-workstation-token", workstationToken);
   if ((options.method || "GET").toUpperCase() !== "GET" && csrfToken) {
     setHeader("x-csrf-token", csrfToken);
@@ -413,6 +462,7 @@ export const apiFetch = async <T>(
       {
         status: response.status,
         code: data?.code,
+        isReachabilityError: response.status >= 500 || response.status === 408 || response.status === 429,
         details: data,
       },
     );

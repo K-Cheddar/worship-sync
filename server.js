@@ -21,6 +21,7 @@ import {
   getServerFirestore,
   getServerRealtimeDatabase,
   authSessionConfig,
+  createHumanCredentialHttpLifecycle,
   getDoc,
   nowIso,
   queryDocs,
@@ -1024,6 +1025,8 @@ app.use(
       "x-csrf-token",
       "x-song-audio-id",
       "x-song-audio-key",
+      "x-worshipsync-human-activity",
+      "x-worshipsync-client",
       "Authorization",
     ],
     exposedHeaders: [
@@ -1035,6 +1038,11 @@ app.use(
     credentials: true,
   }),
 );
+
+// This boundary owns durable cookie migration and activity renewal. The shared
+// auth resolver remains read-only so SSE revalidation can safely use it after
+// response headers have been committed.
+app.use("/api", createHumanCredentialHttpLifecycle());
 
 // Successful Teams and Services authorization guards mark the request. Add
 // their server-issued cache lease only to successful JSON responses.

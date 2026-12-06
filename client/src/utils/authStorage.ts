@@ -1,3 +1,5 @@
+import { isPackagedElectronRenderer } from "./environment";
+
 const DEVICE_ID_KEY = "worshipsync_device_id";
 const WORKSTATION_TOKEN_KEY = "worshipsync_workstation_token";
 const DISPLAY_TOKEN_KEY = "worshipsync_display_token";
@@ -26,6 +28,17 @@ const PENDING_DESKTOP_AUTH_KEY = "worshipsync_pending_desktop_auth";
 const PENDING_DESKTOP_EMAIL_RESEND_KEY = "worshipsync_desktop_email_resend";
 const PENDING_PROVIDER_REDIRECT_KEY = "worshipsync_pending_provider_redirect";
 let csrfToken = "";
+let cachedHumanApiToken = "";
+let humanApiTokenLoaded = false;
+let humanApiTokenLoadPromise: Promise<string> | null = null;
+let humanApiTokenMutationQueue: Promise<void> = Promise.resolve();
+let humanApiTokenGeneration = 0;
+
+const queueHumanApiTokenMutation = (mutation: () => Promise<void>) => {
+  const next = humanApiTokenMutationQueue.then(mutation, mutation);
+  humanApiTokenMutationQueue = next.catch(() => undefined);
+  return next;
+};
 
 export type StoredServerSessionHint =
   | "human"
@@ -251,10 +264,105 @@ export const setDisplayToken = (value: string) =>
   writeStorage(DISPLAY_TOKEN_KEY, value);
 export const clearDisplayToken = () => writeStorage(DISPLAY_TOKEN_KEY, "");
 
-export const getHumanApiToken = () => readStorage(HUMAN_API_TOKEN_KEY);
-export const setHumanApiToken = (value: string) =>
-  writeStorage(HUMAN_API_TOKEN_KEY, value);
-export const clearHumanApiToken = () => writeStorage(HUMAN_API_TOKEN_KEY, "");
+/**
+ * Loads the packaged Electron credential from OS-backed safeStorage. The old
+ * localStorage entry is accepted once as a migration source, then removed only
+ * after the encrypted write succeeds.
+ */
+export const loadHumanApiToken = (): Promise<string> => {
+  if (!isPackagedElectronRenderer()) {
+    if (typeof window !== "undefined") writeStorage(HUMAN_API_TOKEN_KEY, "");
+    humanApiTokenGeneration += 1;
+    cachedHumanApiToken = "";
+    humanApiTokenLoaded = true;
+    return Promise.resolve("");
+  }
+  if (humanApiTokenLoaded) return Promise.resolve(cachedHumanApiToken);
+  if (humanApiTokenLoadPromise) return humanApiTokenLoadPromise;
+
+  humanApiTokenLoadPromise = (async () => {
+    const generation = humanApiTokenGeneration;
+    await humanApiTokenMutationQueue;
+    let secureToken = "";
+    try {
+      secureToken = await window.electronAPI?.getHumanApiCredential?.() || "";
+    } catch {
+      // A previous installation may not have this preload method. Keep its
+      // legacy bearer usable until a later successful native-store migration.
+    }
+    if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
+    if (secureToken) {
+      cachedHumanApiToken = secureToken;
+      writeStorage(HUMAN_API_TOKEN_KEY, "");
+      humanApiTokenLoaded = true;
+      return secureToken;
+    }
+
+    const legacyToken = readStorage(HUMAN_API_TOKEN_KEY);
+    if (legacyToken && window.electronAPI?.setHumanApiCredential) {
+      try {
+        await queueHumanApiTokenMutation(async () => {
+          await window.electronAPI!.setHumanApiCredential!(legacyToken);
+        });
+        if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
+        writeStorage(HUMAN_API_TOKEN_KEY, "");
+        cachedHumanApiToken = legacyToken;
+        humanApiTokenLoaded = true;
+        return legacyToken;
+      } catch {
+        // Preserve the pre-existing credential when OS encryption is
+        // temporarily unavailable; never replace it with plaintext storage.
+      }
+    }
+    cachedHumanApiToken = legacyToken;
+    humanApiTokenLoaded = true;
+    return legacyToken;
+  })().finally(() => {
+    humanApiTokenLoadPromise = null;
+  });
+  return humanApiTokenLoadPromise;
+};
+
+/** Synchronous in-memory accessor for UI diagnostics and legacy request helpers. */
+export const getHumanApiToken = () => {
+  if (humanApiTokenLoaded) return cachedHumanApiToken;
+  return isPackagedElectronRenderer() ? readStorage(HUMAN_API_TOKEN_KEY) : "";
+};
+
+/** Persists Electron bearer credentials through the main process safeStorage bridge. */
+export const setHumanApiToken = async (value: string) => {
+  const token = String(value || "").trim();
+  if (!token) return clearHumanApiToken();
+  if (!/^wsh_[A-Za-z0-9_-]{1,200}$/.test(token)) {
+    throw new Error("Human credential is invalid.");
+  }
+  if (!isPackagedElectronRenderer() || !window.electronAPI?.setHumanApiCredential) {
+    throw new Error("Secure human credential storage is unavailable.");
+  }
+  const generation = ++humanApiTokenGeneration;
+  await queueHumanApiTokenMutation(async () => {
+    await window.electronAPI!.setHumanApiCredential!(token);
+  });
+  if (generation !== humanApiTokenGeneration) return;
+  cachedHumanApiToken = token;
+  humanApiTokenLoaded = true;
+  writeStorage(HUMAN_API_TOKEN_KEY, "");
+};
+
+/** Clears secure and legacy Electron credential material, serialized after pending writes. */
+export const clearHumanApiToken = () => {
+  humanApiTokenGeneration += 1;
+  cachedHumanApiToken = "";
+  humanApiTokenLoaded = true;
+  if (typeof window === "undefined") return Promise.resolve();
+  writeStorage(HUMAN_API_TOKEN_KEY, "");
+  if (isPackagedElectronRenderer() && window.electronAPI?.clearHumanApiCredential) {
+    return queueHumanApiTokenMutation(async () => {
+      await window.electronAPI!.clearHumanApiCredential!();
+    });
+  }
+  return Promise.resolve();
+};
 
 export const getStoredServerSessionHint = (): StoredServerSessionHint => {
   if (getWorkstationToken()) return "workstation";

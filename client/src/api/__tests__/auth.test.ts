@@ -18,6 +18,7 @@ jest.mock("../../utils/authStorage", () => ({
   setCsrfToken: jest.fn(),
   getDisplayToken: () => "",
   getHumanApiToken: () => humanApiTokenStore.value,
+  loadHumanApiToken: async () => humanApiTokenStore.value,
   getOperatorName: () => "",
   getOrCreateDeviceId: () => "device-1",
   getWorkstationToken: () => workstationTokenStore.value,
@@ -85,7 +86,7 @@ describe("api/auth", () => {
     );
   });
 
-  it("sends a legacy Electron bearer once so bootstrap can exchange it for a cookie", async () => {
+  it("loads the Electron bearer and identifies the native credential transport", async () => {
     packagedElectron.value = true;
     humanApiTokenStore.value = "wsh_test_token";
     await getAuthBootstrap({});
@@ -95,7 +96,10 @@ describe("api/auth", () => {
       expect.objectContaining({
         method: "GET",
         credentials: "include",
-        headers: expect.objectContaining({ Authorization: "Bearer wsh_test_token" }),
+        headers: expect.objectContaining({
+          Authorization: "Bearer wsh_test_token",
+          "x-worshipsync-client": "electron",
+        }),
       }),
     );
   });
@@ -117,6 +121,24 @@ describe("api/auth", () => {
     const [, options] = (global.fetch as jest.Mock).mock.calls[0];
     expect(options.headers.Authorization).toBeUndefined();
     expect(options.headers["x-workstation-token"]).toBeUndefined();
+  });
+
+  it("marks requests after direct user input and excludes SSE and auth bootstrap", async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    const activity = Date.now();
+    await authenticatedApiFetch("api/churches/church-1/teams");
+    const firstHeaders = (global.fetch as jest.Mock).mock.calls[0][1].headers;
+    expect(Number(firstHeaders["x-worshipsync-human-activity"])).toBeGreaterThanOrEqual(activity - 10);
+    expect(Number(firstHeaders["x-worshipsync-human-activity"])).toBeLessThanOrEqual(Date.now());
+
+    await authenticatedApiFetch("api/churches/church-1/teams/stream", {
+      headers: { Accept: "text/event-stream" },
+    });
+    await getAuthBootstrap({});
+    const sseHeaders = (global.fetch as jest.Mock).mock.calls[1][1].headers;
+    const bootstrapHeaders = (global.fetch as jest.Mock).mock.calls[2][1].headers;
+    expect(sseHeaders["x-worshipsync-human-activity"]).toBeUndefined();
+    expect(bootstrapHeaders["x-worshipsync-human-activity"]).toBeUndefined();
   });
 
   it("sends a legacy Electron bearer for SSE until bootstrap replaces it with a cookie", async () => {
@@ -1012,5 +1034,34 @@ describe("api/auth", () => {
     }
 
     expect(authErrorHandler).not.toHaveBeenCalled();
+  });
+
+  it("treats an indeterminate authorization response as retryable without prompting for sign-in", async () => {
+    setAuthenticatedSessionExpected(true);
+    const authErrorHandler = jest.fn();
+    const unsubscribeError = registerAuthErrorHandler(authErrorHandler);
+    (global.fetch as jest.Mock).mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: () => Promise.resolve({
+        code: "AUTHORIZATION_UNAVAILABLE",
+        errorMessage: "Could not verify current access. Try again.",
+      }),
+    });
+
+    try {
+      await expect(removeChurchMember("church-1", "user-7")).rejects.toEqual(
+        expect.objectContaining({
+          status: 503,
+          isReachabilityError: true,
+          code: "AUTHORIZATION_UNAVAILABLE",
+        }),
+      );
+    } finally {
+      unsubscribeError();
+    }
+
+    expect(authErrorHandler).not.toHaveBeenCalled();
+    expect(global.fetch).toHaveBeenCalledTimes(1);
   });
 });
