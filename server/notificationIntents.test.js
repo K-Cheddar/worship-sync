@@ -3149,6 +3149,67 @@ test("schedule message history includes published email status without exposing 
   });
 });
 
+test("schedule communication coverage uses current assignment generation and only provider acceptance", async () => {
+  const h = createHarness();
+  const hash = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
+  const scheduleId = h.schedule.scheduleId;
+  const createdAt = "2026-12-01T12:00:00.000Z";
+  const currentGeneration = hash(JSON.stringify([h.member.memberId, createdAt]));
+  const priorGeneration = hash(JSON.stringify([h.member.memberId, "2026-11-01T12:00:00.000Z"]));
+  h.schedule.assignments = { occ_1: {
+    "position::0": { primaryMemberId: h.member.memberId },
+    "position::1": { primaryMemberId: "member_b" },
+    "position::2": { primaryMemberId: "member_c" },
+  } };
+  h.schedule.primaryAssignmentCreatedAt = { occ_1: {
+    "position::0": createdAt,
+    "position::1": createdAt,
+    "position::2": createdAt,
+  } };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  const ledger = h.storeFor("notificationDeliveries");
+  ledger.set("prior-generation", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#position::0#${priorGeneration}`, status: "sent",
+    assignmentGeneration: priorGeneration, recipientId: h.member.memberId,
+    acceptedMembers: [h.member.memberId], acceptedChannels: ["email"],
+  });
+  ledger.set("current-generation", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#position::0#${currentGeneration}`, status: "sent",
+    assignmentGeneration: currentGeneration, recipientId: h.member.memberId,
+    acceptedMembers: [h.member.memberId], acceptedChannels: ["email"],
+    acceptedReceipts: [{ acceptedAt: "2026-12-02T12:00:00.000Z" }],
+  });
+  ledger.set("current-failure", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#position::1#${hash(JSON.stringify(["member_b", createdAt]))}`,
+    assignmentGeneration: hash(JSON.stringify(["member_b", createdAt])),
+    status: "failed", recipientId: "member_b", memberId: "member_b",
+  });
+  ledger.set("other-schedule", {
+    churchId: h.churchId, subject: "different-schedule", event: "schedule.assigned",
+    occurrence: `occ_1#position::2#${hash(JSON.stringify(["member_c", createdAt]))}`,
+    status: "sent", recipientId: "member_c", acceptedMembers: ["member_c"], acceptedChannels: ["sms"],
+  });
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId } }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.payload.scheduleCoverage, {
+    complete: true,
+    rows: [
+      { memberId: h.member.memberId, occurrenceId: "occ_1", cellKey: "position::0", coverageState: "covered",
+        acceptedChannels: ["email"], acceptedAt: "2026-12-02T12:00:00.000Z", deliveryStates: [] },
+      { memberId: "member_b", occurrenceId: "occ_1", cellKey: "position::1", coverageState: "failed",
+        acceptedChannels: [], acceptedAt: "", deliveryStates: ["failed"] },
+      { memberId: "member_c", occurrenceId: "occ_1", cellKey: "position::2", coverageState: "not_contacted",
+        acceptedChannels: [], acceptedAt: "", deliveryStates: [] },
+    ],
+  });
+});
+
 test("schedule history can narrowly page replacement invitations for Needs Attention", async () => {
   const h = createHarness();
   h.storeFor("notificationIntents").set("replacement-history", {
@@ -3174,6 +3235,22 @@ test("schedule history can narrowly page replacement invitations for Needs Atten
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.payload.intents.map((intent) => intent.intentId), ["replacement-history"]);
   assert.equal(response.payload.intents[0].status, "unknown");
+
+  const memberHistory = h.makeResponse();
+  await h.handler.listIntents({
+    params: { churchId: h.churchId },
+    query: { scheduleId: h.schedule.scheduleId, memberId: h.member.memberId, limit: "100" },
+  }, memberHistory);
+  assert.equal(memberHistory.statusCode, 200);
+  assert.deepEqual(memberHistory.payload.intents.map((intent) => intent.intentId), ["other-message"]);
+  assert.equal(memberHistory.payload.scheduleCoverage, undefined);
+  assert.equal(memberHistory.payload.publishedScheduleNotification, undefined);
+
+  const invalidMemberHistory = h.makeResponse();
+  await h.handler.listIntents({
+    params: { churchId: h.churchId }, query: { memberId: h.member.memberId },
+  }, invalidMemberHistory);
+  assert.equal(invalidMemberHistory.statusCode, 400);
 
   const invalid = h.makeResponse();
   await h.handler.listIntents({

@@ -865,10 +865,55 @@ it("keeps church defaults available for administrators without a team and explai
   expect(await screen.findByRole("heading", { name: "Scheduling automation", level: 1 })).toBeInTheDocument();
   expect(screen.getByText("Teams and Services · Church defaults")).toBeInTheDocument();
   expect(await screen.findByText(/Cycle timing previews need a team, but these settings are still available without one/)).toBeInTheDocument();
+  expect(await screen.findByText(/Enabling requires a team and schedule period for the activation review/)).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Enable automation" })).toBeDisabled();
   expect(getSchedulingAutomation).toHaveBeenCalledWith("church-1", {
     teamId: "", periodId: "2026-12", includeActivity: false,
   });
   expect(await screen.findByText(/Select a team to calculate its cycle timing preview/)).toBeInTheDocument();
   expect(previewSchedulingCycle).not.toHaveBeenCalled();
   expect(screen.getByRole("spinbutton", { name: "Prepare the schedule by day" })).toBeEnabled();
+});
+
+it("disables existing church-wide automation without sending an incomplete review scope", async () => {
+  const interaction = userEvent.setup();
+  const noTeamData = {
+    ...response(), team: null, override: null,
+    defaults: { ...response().defaults, availabilityAutomationEnabled: true },
+  };
+  renderPanel(noTeamData, "");
+
+  await interaction.click(await screen.findByRole("button", { name: "Disable automation" }));
+
+  await waitFor(() => expect(setAvailabilityAutomation).toHaveBeenCalledTimes(1));
+  const body = jest.mocked(setAvailabilityAutomation).mock.calls[0][1];
+  expect(body).toMatchObject({
+    enabled: false,
+    formCreationEnabled: false,
+    revision: noTeamData.defaults.revision,
+    confirmAlreadyStarted: false,
+  });
+  expect(body).not.toHaveProperty("teamId");
+  expect(body).not.toHaveProperty("periodId");
+});
+
+it("keeps church-wide form creation manageable without a team and omits both review fields", async () => {
+  const interaction = userEvent.setup();
+  const noTeamData = { ...response(), team: null, override: null };
+  renderPanel(noTeamData, "");
+
+  await interaction.click(await screen.findByRole("button", { name: "Enable form creation" }));
+  const confirmation = await screen.findByRole("dialog", { name: "Enable automatic form creation?" });
+  await interaction.click(within(confirmation).getByRole("button", { name: "Enable form creation" }));
+
+  await waitFor(() => expect(setAvailabilityAutomation).toHaveBeenCalledTimes(1));
+  const body = jest.mocked(setAvailabilityAutomation).mock.calls[0][1];
+  expect(body).toMatchObject({
+    enabled: false,
+    formCreationEnabled: true,
+    revision: noTeamData.defaults.revision,
+    confirmAlreadyStarted: true,
+  });
+  expect(body).not.toHaveProperty("teamId");
+  expect(body).not.toHaveProperty("periodId");
 });

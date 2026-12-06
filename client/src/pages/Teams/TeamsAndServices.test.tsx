@@ -6383,7 +6383,7 @@ describe("Teams", () => {
     expect(within(membersDrawer).getByText(/Vocal.*Jul 5, 2026/i)).toBeInTheDocument();
   });
 
-  it("shows unique message attention counts and delivery status in the toolbar", async () => {
+  it("shows person-level communication counts in the toolbar and delivery details in the drawer", async () => {
     const user = userEvent.setup();
     const baseIntent: NotificationIntent = {
       intentId: "intent-pending",
@@ -6431,7 +6431,7 @@ describe("Teams", () => {
     await waitForScheduleGrid();
 
     await user.click(screen.getByRole("button", { name: /More schedule options/i }));
-    expect(screen.getByRole("menuitem", { name: /Messages 2.*1 pending · 1 delivered · 1 failed/i })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: /Messages 1.*1 assigned people · 0 with accepted contact/i })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: /Messages/i }));
     expect(await screen.findByText("Needs a status check 1")).toBeInTheDocument();
     expect(screen.getByText("We couldn't confirm whether this text was sent · Volunteer: waiting")).toBeInTheDocument();

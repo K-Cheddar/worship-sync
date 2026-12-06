@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getNotificationIntents } from "../../../api/auth";
-import type { NotificationIntent, PublishedScheduleNotificationStatus } from "../../../api/authTypes";
+import type { NotificationIntent, PublishedScheduleNotificationStatus, ScheduleCommunicationCoverage } from "../../../api/authTypes";
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import {
   isPersistedScheduleId,
@@ -21,8 +21,10 @@ export const useScheduleNotificationHistory = ({
 }) => {
   const [intents, setIntents] = useState<NotificationIntent[]>([]);
   const [publishedScheduleNotification, setPublishedScheduleNotification] = useState<PublishedScheduleNotificationStatus | null>(null);
+  const [scheduleCoverage, setScheduleCoverage] = useState<ScheduleCommunicationCoverage | null>(null);
   const [nextCursor, setNextCursor] = useState("");
   const [loading, setLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
   const [replacementInvitationsLoaded, setReplacementInvitationsLoaded] = useState(false);
   const [replacementInvitationsHaveMore, setReplacementInvitationsHaveMore] = useState(false);
   const [historyScope, setHistoryScope] = useState("");
@@ -39,6 +41,8 @@ export const useScheduleNotificationHistory = ({
     setHistoryScope(scope);
     setIntents([]);
     setPublishedScheduleNotification(null);
+    setScheduleCoverage(null);
+    setHistoryError(false);
     setNextCursor("");
     setReplacementInvitationsLoaded(false);
     setReplacementInvitationsHaveMore(false);
@@ -68,6 +72,7 @@ export const useScheduleNotificationHistory = ({
           : [];
         setIntents(mergeScheduleNotificationIntents(history.intents || [], replacementIntents));
         setPublishedScheduleNotification(history.publishedScheduleNotification || null);
+        setScheduleCoverage(history.scheduleCoverage || null);
         setNextCursor(history.nextCursor || "");
         setReplacementInvitationsLoaded(replacementResult.status === "fulfilled");
         setReplacementInvitationsHaveMore(
@@ -75,7 +80,10 @@ export const useScheduleNotificationHistory = ({
         );
       })
       .catch((error) => {
-        if (isCurrent()) showApiErrorToast(showToast, error, "Could not load schedule message status.");
+        if (isCurrent()) {
+          setHistoryError(true);
+          showApiErrorToast(showToast, error, "Could not load schedule message status.");
+        }
       })
       .finally(() => {
         if (isCurrent()) setLoading(false);
@@ -104,13 +112,18 @@ export const useScheduleNotificationHistory = ({
       getNotificationIntents(churchId, { scheduleId: requestedScheduleId, intentType: "replacement_request", limit: 100 }),
     ]);
     if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return null;
-    if (historyResult.status === "rejected") throw historyResult.reason;
+    if (historyResult.status === "rejected") {
+      if (requestGenerationRef.current === generation && requestScopeRef.current === scope) setHistoryError(true);
+      throw historyResult.reason;
+    }
     const response = historyResult.value;
     setIntents((current) => mergeScheduleNotificationIntents(current, [
       ...(response.intents || []),
       ...(replacementResult.status === "fulfilled" ? replacementResult.value.intents || [] : []),
     ]));
     setPublishedScheduleNotification(response.publishedScheduleNotification || null);
+    setScheduleCoverage(response.scheduleCoverage || null);
+    setHistoryError(false);
     setNextCursor(response.nextCursor || "");
     setReplacementInvitationsLoaded(replacementResult.status === "fulfilled");
     setReplacementInvitationsHaveMore(
@@ -144,11 +157,13 @@ export const useScheduleNotificationHistory = ({
       if (requestGenerationRef.current !== generation || requestScopeRef.current !== scope) return;
       setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
       setPublishedScheduleNotification(response.publishedScheduleNotification || null);
+      setScheduleCoverage(response.scheduleCoverage || null);
       setNextCursor(response.nextCursor || "");
       if (response.intents?.some((intent) => intent.intentType === "replacement_request")) setReplacementInvitationsLoaded(true);
       if (!response.nextCursor) setReplacementInvitationsHaveMore(false);
     } catch (error) {
       if (requestGenerationRef.current === generation && requestScopeRef.current === scope) {
+        setHistoryError(true);
         showApiErrorToast(showToast, error, "Could not load older schedule message history.");
       }
     } finally {
@@ -172,6 +187,8 @@ export const useScheduleNotificationHistory = ({
   return {
     intents: hasCurrentHistory ? intents : [],
     publishedScheduleNotification: hasCurrentHistory ? publishedScheduleNotification : null,
+    scheduleCoverage: hasCurrentHistory ? scheduleCoverage : null,
+    historyError: hasCurrentHistory && historyError,
     replacementInvitationsLoaded: hasCurrentHistory && replacementInvitationsLoaded,
     replacementInvitationsHaveMore: hasCurrentHistory && replacementInvitationsHaveMore,
     nextCursor: hasCurrentHistory ? nextCursor : "",

@@ -1,10 +1,15 @@
-import type { NotificationIntent, PublishedScheduleNotificationStatus, TeamRosterMember } from "../../../api/authTypes";
+import { useRef, useState } from "react";
+import { getNotificationIntents } from "../../../api/auth";
+import type { NotificationIntent, PublishedScheduleNotificationStatus, ScheduleCommunicationCoverage, TeamRosterMember } from "../../../api/authTypes";
 import Button from "../../../components/Button/Button";
 import Drawer from "../../../components/Drawer/Drawer";
+import SearchInput from "../../../components/Input/SearchInput";
 import { scheduleMemberName } from "../teamsUtils";
 import ScheduleReplacementInvitationForm, { type ScheduleReplacementVacancy } from "./ScheduleReplacementInvitationForm";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
 import { isReplacementInvitationResolved } from "./scheduleDeclines";
+import ScheduleResponseIndicator from "./ScheduleResponseIndicator";
+import type { ScheduleCommunicationRecipient } from "./scheduleCommunicationModel";
 
 type ScheduleMessageCounts = {
   requested: number;
@@ -28,6 +33,21 @@ type ScheduleMessageCounts = {
 };
 
 type ScheduleMessagesPanelProps = {
+  churchId?: string;
+  scheduleId?: string;
+  scheduleName?: string;
+  teamName?: string;
+  startDate?: string;
+  endDate?: string;
+  published?: boolean;
+  reviewAvailable?: boolean;
+  recipients?: ScheduleCommunicationRecipient[];
+  coverage?: ScheduleCommunicationCoverage | null;
+  onOpenEmailReview?: () => void;
+  onOpenSmsReview?: () => void;
+  historyError?: boolean;
+  onRetryHistory?: () => void;
+  fetchRecipientHistory?: (memberId: string) => Promise<NotificationIntent[] | { intents: NotificationIntent[]; nextCursor?: string }>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   intents: NotificationIntent[];
@@ -66,8 +86,9 @@ const deliveryStatusLabel = (intent: NotificationIntent) => {
     return "We couldn't confirm whether this text was sent";
   }
   if (wasSent) {
-    const delivery = status === "delivered" ? "Delivered" : status === "undelivered" || status === "failed" ? "Delivery failed" : ["pending", "accepted", "sent"].includes(status) ? "Waiting for delivery confirmation" : "";
-    return `Sent${delivery ? ` · ${delivery}` : ""}`;
+    if (status === "delivered") return "Delivered by provider callback";
+    if (status === "undelivered" || status === "failed") return "Provider reports delivery failed";
+    return "Accepted by provider · waiting for delivery confirmation";
   }
   if (status === "sending") return "Sending";
   if (status === "failed") return "Failed";
@@ -86,6 +107,21 @@ const preparationEligibilityLabel = (reason: string) => ({
 }[reason] || "This recipient was not eligible at preparation.");
 
 const ScheduleMessagesPanel = ({
+  churchId = "",
+  scheduleId = "",
+  scheduleName = "Schedule",
+  teamName = "Team",
+  startDate,
+  endDate,
+  published = true,
+  reviewAvailable = true,
+  recipients = [],
+  coverage = null,
+  onOpenEmailReview = () => undefined,
+  onOpenSmsReview = () => undefined,
+  historyError = false,
+  onRetryHistory = () => undefined,
+  fetchRecipientHistory,
   open,
   onOpenChange,
   intents,
@@ -104,7 +140,65 @@ const ScheduleMessagesPanel = ({
   replacementVacancies = [],
   onPrepareReplacement,
   replacementPrefill,
-}: ScheduleMessagesPanelProps) => (
+}: ScheduleMessagesPanelProps) => {
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<"all" | "awaiting" | "not_contacted" | "attention" | "accepted" | "declined">("all");
+  const [expandedMemberId, setExpandedMemberId] = useState("");
+  const [recipientHistory, setRecipientHistory] = useState<Record<string, { loading: boolean; loaded: boolean; error: boolean; intents: NotificationIntent[]; hasMore: boolean }>>({});
+  const requestGeneration = useRef(0);
+  const count = (predicate: (recipient: ScheduleCommunicationRecipient) => boolean) =>
+    recipients.filter((recipient) => recipient.primaryAssignments.length > 0 && predicate(recipient)).length;
+  const filters = [
+    { id: "all" as const, label: "All", amount: recipients.length },
+    { id: "awaiting" as const, label: "Awaiting response", amount: count((recipient) => recipient.responseState === "awaiting") },
+    { id: "not_contacted" as const, label: "Not yet contacted", amount: count((recipient) => recipient.notContacted) },
+    { id: "attention" as const, label: "Needs attention", amount: count((recipient) => recipient.attention) },
+    { id: "accepted" as const, label: "Accepted", amount: count((recipient) => recipient.responseState === "accepted") },
+    { id: "declined" as const, label: "Declined", amount: count((recipient) => recipient.responseState === "declined") },
+  ];
+  const visibleRecipients = recipients.filter((recipient) => {
+    const matchesSearch = !search.trim() || recipient.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase());
+    const matchesFilter = filter === "all" ||
+      (filter === "awaiting" && recipient.primaryAssignments.length > 0 && recipient.responseState === "awaiting") ||
+      (filter === "not_contacted" && recipient.notContacted) ||
+      (filter === "attention" && recipient.primaryAssignments.length > 0 && recipient.attention) ||
+      (filter === "accepted" && recipient.primaryAssignments.length > 0 && recipient.responseState === "accepted") ||
+      (filter === "declined" && recipient.primaryAssignments.length > 0 && recipient.responseState === "declined");
+    return matchesSearch && matchesFilter;
+  });
+  const loadRecipientHistory = async (memberId: string) => {
+    const cached = recipientHistory[memberId];
+    if (cached?.loaded || cached?.loading) return;
+    const generation = ++requestGeneration.current;
+    setRecipientHistory((current) => ({ ...current, [memberId]: { loading: true, loaded: false, error: false, intents: [], hasMore: false } }));
+    try {
+      if (!fetchRecipientHistory && (!churchId || !scheduleId)) throw new Error("Schedule history is not available.");
+      const response = fetchRecipientHistory
+        ? await fetchRecipientHistory(memberId)
+        : await getNotificationIntents(churchId, { scheduleId, memberId, limit: 100 });
+      if (requestGeneration.current !== generation) return;
+      const historyItems = [...(Array.isArray(response) ? response : response.intents || [])]
+        .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
+      const hasMore = !Array.isArray(response) && Boolean(response.nextCursor);
+      setRecipientHistory((current) => ({ ...current, [memberId]: { loading: false, loaded: true, error: false, intents: historyItems, hasMore } }));
+    } catch {
+      if (requestGeneration.current !== generation) return;
+      setRecipientHistory((current) => ({ ...current, [memberId]: { loading: false, loaded: false, error: true, intents: [], hasMore: false } }));
+    }
+  };
+  const openRecipient = (memberId: string) => {
+    if (expandedMemberId === memberId) {
+      setExpandedMemberId("");
+      requestGeneration.current += 1;
+      return;
+    }
+    setExpandedMemberId(memberId);
+    void loadRecipientHistory(memberId);
+  };
+  const summaryCount = (value: number, singular: string, plural = `${singular}s`) => `${value} ${value === 1 ? singular : plural}`;
+  const contextDate = startDate && endDate ? `${startDate} – ${endDate}` : startDate || endDate || "Schedule dates not set";
+
+  return (
   <Drawer
     isOpen={open}
     onClose={() => onOpenChange(false)}
@@ -112,14 +206,30 @@ const ScheduleMessagesPanel = ({
     position="right"
     size="xl"
     showBackdrop
-    className="!max-w-[min(42rem,50vw)] max-sm:!max-w-full"
+    className="!max-w-[min(72rem,calc(100vw-2rem))] sm:!w-[min(72rem,calc(100vw-2rem))] max-sm:!max-w-full max-sm:!w-full"
     contentPadding="p-0"
     contentClassName="scrollbar-variable min-h-0 flex-1 overflow-y-auto p-4 sm:p-5"
   >
-    <div className="mb-4 space-y-1">
+    <div className="mb-5 space-y-4">
+      <div>
+        <p className="text-base font-semibold text-gray-100">{scheduleName}</p>
+        <p className="mt-1 text-sm text-gray-300">{teamName} · {contextDate} · {published ? "Published" : "Draft"}</p>
+      </div>
       <p className="text-sm text-gray-300">
-        Manual schedule texts stay in draft until you review and send them. Published schedule email and SMS follow the church and team settings.
+        This view follows current assignments. Responses, accepted schedule contacts, and message delivery have separate statuses.
       </p>
+      <div className="flex flex-wrap gap-2" aria-label="Schedule communication actions">
+        <Button variant="cta" disabled={!reviewAvailable} onClick={onOpenEmailReview}>Review schedule email</Button>
+        <Button variant="secondary" disabled={!reviewAvailable} onClick={onOpenSmsReview}>Review schedule texts</Button>
+        <a href="#/teams-and-services/messages" className="inline-flex min-h-10 items-center rounded-md px-3 text-sm text-cyan-200 underline underline-offset-4 hover:text-cyan-100">Open Messages workspace</a>
+      </div>
+      {!reviewAvailable ? <p className="text-xs text-gray-400">Save this schedule before opening its email or text review.</p> : null}
+      {historyError ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-amber-700/60 px-3 py-2 text-sm text-amber-100">
+          <span>Schedule message history could not be loaded.</span>
+          <Button variant="secondary" onClick={onRetryHistory}>Try again</Button>
+        </div>
+      ) : null}
       {publishedScheduleNotification ? (
         <>
           <p role="status" className="text-sm text-gray-300">
@@ -132,10 +242,9 @@ const ScheduleMessagesPanel = ({
           ) : null}
         </>
       ) : null}
-      <div
-        className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-400"
-        aria-label="Schedule message and response counts"
-      >
+      <details className="rounded-md border border-gray-700 bg-gray-900/50 px-3 py-2">
+        <summary className="cursor-pointer text-sm font-medium text-gray-200">Automation and delivery history</summary>
+        <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-gray-400" aria-label="Loaded message history details">
         <span>Loaded {counts.requested}</span>
         <span>Sent {counts.accepted}</span>
         <span>Schedule email accepted by provider {counts.emailAccepted}</span>
@@ -153,9 +262,127 @@ const ScheduleMessagesPanel = ({
         <span>Volunteer responses {counts.responded}</span>
         <span>Waiting for a response {counts.waiting}</span>
         <span>Phone numbers opted out {counts.optedOut}</span>
-      </div>
+        </div>
+      </details>
     </div>
 
+    <section aria-labelledby="schedule-volunteer-list-heading" className="space-y-3">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6" aria-label="Current schedule people counts">
+        {[
+          ["Assigned people", count((recipient) => recipient.primaryAssignments.length > 0)],
+          ["Awaiting response", count((recipient) => recipient.responseState === "awaiting")],
+          ["Accepted every assignment", count((recipient) => recipient.responseState === "accepted")],
+          ["Declined an assignment", count((recipient) => recipient.responseState === "declined")],
+          ["Contacted", count((recipient) => recipient.contacted)],
+          ["Needs attention", count((recipient) => recipient.attention)],
+        ].map(([label, amount]) => (
+          <div key={String(label)} className="rounded-md border border-gray-700 px-3 py-2">
+            <p className="text-xl font-semibold text-gray-100">{amount}</p>
+            <p className="text-xs text-gray-400">{label}</p>
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-gray-400">
+        Contacted counts people with provider-accepted contact for at least one current primary assignment; it does not confirm delivery or that every assignment was covered. Shadow roles remain visible but are excluded from response and contact totals.
+      </p>
+      {!coverage?.complete ? (
+        <p role="status" className="rounded-md border border-amber-700/60 bg-amber-950/20 px-3 py-2 text-sm text-amber-100">
+          Contact coverage is incomplete. Missing rows are shown as unknown and are not counted as not contacted.
+        </p>
+      ) : null}
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <h2 id="schedule-volunteer-list-heading" className="text-lg font-semibold text-gray-100">Current volunteers</h2>
+        <div className="w-full md:max-w-xs">
+          <SearchInput aria-label="Search current volunteers" placeholder="Search volunteers" value={search} onChange={setSearch} />
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2" role="group" aria-label="Filter current volunteers">
+        {filters.map((item) => (
+          <Button key={item.id} type="button" variant={filter === item.id ? "secondary" : "tertiary"} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>
+            {item.label} <span className="ml-1 text-xs text-gray-400">{item.amount}</span>
+          </Button>
+        ))}
+      </div>
+      {recipients.length === 0 ? (
+        <p className="rounded-md border border-gray-700 px-4 py-5 text-sm text-gray-300">No one is assigned to this schedule yet.</p>
+      ) : visibleRecipients.length === 0 ? (
+        <p className="rounded-md border border-gray-700 px-4 py-5 text-sm text-gray-300">No volunteers match this search and filter.</p>
+      ) : (
+        <div className="space-y-2">
+          {visibleRecipients.map((recipient) => {
+            const expanded = expandedMemberId === recipient.memberId;
+            const history = recipientHistory[recipient.memberId];
+            const responseCounts = recipient.primaryAssignments.reduce((summary, assignment) => {
+              summary[assignment.response] += 1;
+              return summary;
+            }, { accepted: 0, pending: 0, declined: 0 });
+            const responseSummary = recipient.primaryAssignments.length === 0 ? "Shadow role · not counted in response or contact totals"
+              : recipient.responseState === "accepted" ? "Accepted all assignments"
+                : responseCounts.declined === recipient.primaryAssignments.length ? "Declined all assignments"
+                  : [
+                    responseCounts.accepted ? `${responseCounts.accepted} accepted` : "",
+                    responseCounts.pending ? `${responseCounts.pending} pending` : "",
+                    responseCounts.declined ? `${responseCounts.declined} declined` : "",
+                  ].filter(Boolean).join(" · ");
+            const acceptedAt = recipient.primaryAssignments.map((assignment) => assignment.coverage?.acceptedAt || "").filter(Boolean).sort().at(-1);
+            const coveredCount = recipient.primaryAssignments.filter((assignment) => assignment.coverage?.coverageState === "covered").length;
+            const contactSummary = recipient.primaryAssignments.length === 0 ? "Contact not applicable to shadow roles"
+              : recipient.contacted ? `Provider accepted contact for ${coveredCount} of ${summaryCount(recipient.primaryAssignments.length, "current assignment")}${acceptedAt ? ` · ${new Date(acceptedAt).toLocaleString()}` : ""}`
+                : recipient.coverageUnclear ? "Contact status unknown"
+                  : recipient.notContacted ? "No contact accepted for current assignments"
+                    : "No provider-accepted contact yet";
+            return (
+              <article key={recipient.memberId} className="rounded-md border border-gray-700 bg-gray-900/40">
+                <button type="button" className="flex w-full flex-col gap-2 p-3 text-left sm:flex-row sm:items-center sm:justify-between" aria-expanded={expanded} onClick={() => openRecipient(recipient.memberId)}>
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-medium text-gray-100"><MemberNameWithIndicator name={recipient.name} memberId={recipient.memberId} />{recipient.guest ? <span className="ml-2 text-xs text-gray-400">Guest</span> : null}</span>
+                    <span className="mt-1 block text-xs text-gray-300">{responseSummary} · {summaryCount(recipient.primaryAssignments.length, "assignment")}</span>
+                  </span>
+                  <span className="text-left text-xs text-gray-300 sm:max-w-[22rem] sm:text-right">
+                    {contactSummary}
+                    {recipient.attention ? <span className="ml-2 text-amber-200">Needs attention</span> : null}
+                  </span>
+                </button>
+                {expanded ? (
+                  <div className="space-y-3 border-t border-gray-700 px-3 py-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-gray-100">Assignments and responses</h3>
+                      <ul className="mt-2 space-y-2">
+                        {recipient.assignments.map((assignment) => (
+                          <li key={`${assignment.occurrenceId}:${assignment.cellKey}:${assignment.shadow ? "shadow" : "primary"}`} className="flex flex-col gap-1 rounded border border-gray-800 px-3 py-2 text-sm sm:flex-row sm:items-center sm:justify-between">
+                            <span className="min-w-0 text-gray-200">{assignment.dateLabel} · {assignment.occurrenceName} · {assignment.positionName}{assignment.shadow ? " · Shadow" : ""}</span>
+                            {assignment.shadow ? <span className="text-xs text-gray-400">Not applicable to shadow assignments</span> : (
+                              <span className="inline-flex items-center gap-2 text-xs text-gray-300">
+                                <ScheduleResponseIndicator response={assignment.response} memberName={recipient.name} />
+                                {assignment.response === "pending" ? "Awaiting response" : assignment.response === "accepted" ? "Accepted" : "Declined"}
+                                <span>·</span>{coverageLabel(assignment.coverage?.coverageState, assignment.coverage?.acceptedChannels)}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-gray-100">Recent communication</h3>
+                      {history?.loading ? <p className="mt-1 text-sm text-gray-400" role="status">Loading message history…</p>
+                        : history?.error ? <div className="mt-1 flex flex-wrap items-center gap-2"><p className="text-sm text-amber-200">Message history could not be loaded.</p><Button variant="secondary" onClick={() => { setRecipientHistory((current) => ({ ...current, [recipient.memberId]: { loading: false, loaded: false, error: false, intents: [], hasMore: false } })); void loadRecipientHistory(recipient.memberId); }}>Retry</Button></div>
+                          : history?.intents.length ? <ul className="mt-1 space-y-1">{history.intents.slice(0, 10).map((intent) => <li key={intent.intentId} className="text-sm text-gray-300">{historyIntentLabel(intent)} · {deliveryStatusLabel(intent)} · {new Date(intent.createdAt).toLocaleString()}</li>)}</ul>
+                            : history?.loaded ? <p className="mt-1 text-sm text-gray-400">No message history for this volunteer on this schedule.</p>
+                              : <p className="mt-1 text-sm text-gray-400">Open this section to load message history for this volunteer.</p>}
+                      {history?.hasMore ? <p className="mt-1 text-xs text-gray-400">Showing the 10 most recent here. Open full schedule history below to review older messages.</p> : null}
+                    </div>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+
+    <details className="mt-5 rounded-md border border-gray-700 px-3 py-2">
+      <summary className="cursor-pointer text-sm font-medium text-gray-200">Replacement invitations and full message history</summary>
+      <div className="mt-3 space-y-3">
     {onPrepareReplacement ? <ScheduleReplacementInvitationForm vacancies={replacementVacancies} members={members} duplicateFirstNames={duplicateFirstNames} onPrepare={onPrepareReplacement} prefill={replacementPrefill} /> : null}
     {loading && intents.length === 0 ? (
       <p className="text-sm text-gray-400" role="status">Loading schedule messages…</p>
@@ -291,8 +518,33 @@ const ScheduleMessagesPanel = ({
         ) : null}
       </div>
     )}
+      </div>
+    </details>
   </Drawer>
-);
+  );
+};
+
+const coverageLabel = (state?: string, channels: string[] = []) => {
+  if (state === "covered") return `Provider accepted${channels.length ? ` · ${channels.join(" and ")}` : ""}`;
+  if (state === "not_contacted") return "No contact accepted";
+  if (state === "sending") return "Sending";
+  if (state === "waiting_to_retry") return "Waiting to retry";
+  if (state === "failed") return "Send failed";
+  if (state === "needs_review") return "Needs status review";
+  if (state === "not_sent") return "Not sent";
+  return "Status unknown";
+};
+
+const historyIntentLabel = (intent: NotificationIntent) => ({
+  schedule_assignment_email_notification: "Schedule email",
+  schedule_initial_notification: "Schedule text",
+  assignment_notification: "Assignment text",
+  assignment_confirmation: "Response message",
+  assignment_confirmation_follow_up: "Confirmation follow-up",
+  upcoming_service_reminder: "Service reminder",
+  schedule_change: "Schedule change",
+  replacement_request: "Replacement invitation",
+} as Partial<Record<NotificationIntent["intentType"], string>>)[intent.intentType] || "Schedule message";
 
 export default ScheduleMessagesPanel;
 

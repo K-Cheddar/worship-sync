@@ -259,6 +259,7 @@ import {
 } from "./scheduleAutoFill";
 import ScheduleMembersPanel from "./ScheduleMembersPanel";
 import ScheduleMessagesPanel from "./ScheduleMessagesPanel";
+import { buildScheduleCommunicationRecipients, summarizeScheduleCommunicationRecipients } from "./scheduleCommunicationModel";
 import ScheduleNeedsAttention, { type ScheduleNeedsAttentionItem } from "./ScheduleNeedsAttention";
 import { findUpcomingDeclinedPrimarySlots, type ScheduleDeclinedSlot } from "./scheduleDeclines";
 import { readAssignmentResponse, readCellPrimaryMemberId } from "./scheduleResponseState";
@@ -1634,6 +1635,8 @@ const ScheduleTab = ({
   const {
     intents: scheduleNotificationIntents,
     publishedScheduleNotification,
+    scheduleCoverage: scheduleCommunicationCoverage,
+    historyError: scheduleNotificationHistoryError,
     replacementInvitationsLoaded,
     nextCursor: scheduleNotificationNextCursor,
     loading: loadingScheduleNotifications,
@@ -1646,6 +1649,25 @@ const ScheduleTab = ({
     canEdit,
     showToast,
   });
+  const scheduleCommunicationRecipients = useMemo(() => {
+    if (!selectedSchedule) return [];
+    return buildScheduleCommunicationRecipients({
+      schedule: selectedSchedule,
+      members: data.members,
+      positions: schedulePositions,
+      coverage: scheduleCommunicationCoverage,
+      intents: scheduleNotificationIntents,
+      timeZone: serviceTimeZone,
+    }).map((recipient) => {
+      if (recipient.guest) return recipient;
+      const member = data.members.find((item) => item.memberId === recipient.memberId);
+      return member ? { ...recipient, name: scheduleMemberName(member, duplicateScheduleFirstNames) } : recipient;
+    });
+  }, [data.members, duplicateScheduleFirstNames, scheduleCommunicationCoverage, scheduleNotificationIntents, schedulePositions, selectedSchedule, serviceTimeZone]);
+  const scheduleCommunicationSummary = useMemo(
+    () => summarizeScheduleCommunicationRecipients(scheduleCommunicationRecipients),
+    [scheduleCommunicationRecipients],
+  );
   const [sendingNotificationIntentId, setSendingNotificationIntentId] = useState("");
   const [scheduleSmsPreview, setScheduleSmsPreview] = useState<{
     intent: NotificationIntent;
@@ -1731,18 +1753,6 @@ const ScheduleTab = ({
       optedOut: scheduleNotificationIntents.filter((intent) => intent.previewError?.toLowerCase().includes("opted out")).length,
     };
   }, [scheduleNotificationIntents, selectedSchedule?.responses]);
-  const pendingScheduleMessageCount = scheduleNotificationIntents.filter((intent) =>
-    ["preview", "ready"].includes(intent.status),
-  ).length;
-  const scheduleMessagesRequiringAttention = scheduleNotificationIntents.filter(
-    (intent) =>
-      ["preview", "ready"].includes(intent.status) ||
-      ["failed", "undelivered"].includes(intent.attemptStatus || "") ||
-      (intent.channel === "email" && ["unknown", "review_required", "failed"].includes(intent.status)) ||
-      intent.status === "unknown" ||
-      intent.attemptOutcome === "unknown",
-  ).length;
-
   const handleSendScheduleIntent = async (intent: NotificationIntent) => {
     if (!canEdit || sendingNotificationIntentId || scheduleSmsPreview || intent.churchId !== churchId) return;
     setSendingNotificationIntentId(intent.intentId);
@@ -7236,15 +7246,15 @@ const ScheduleTab = ({
               <span className="flex items-center gap-2">
                 <MessageSquareText className="h-4 w-4" aria-hidden />
                 Messages
-                {scheduleMessagesRequiringAttention > 0 ? (
+                {scheduleCommunicationSummary.needsAttention > 0 ? (
                   <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 py-0.5 text-xs font-semibold text-amber-200">
-                    {scheduleMessagesRequiringAttention}
+                    {scheduleCommunicationSummary.needsAttention}
                   </span>
                 ) : null}
               </span>
-              {scheduleNotificationIntents.length > 0 ? (
+              {scheduleCommunicationSummary.people > 0 ? (
                 <span className="pl-6 text-xs text-gray-400">
-                  {pendingScheduleMessageCount} pending · {scheduleNotificationCounts.delivered} delivered · {scheduleNotificationCounts.failed} failed
+                  {scheduleCommunicationSummary.people} assigned people · {scheduleCommunicationSummary.contacted} with accepted contact
                 </span>
               ) : null}
             </span>
@@ -8322,6 +8332,29 @@ const ScheduleTab = ({
               {canEdit && selectedSchedule ? (
                 <ScheduleMessagesPanel
                   key={`${churchId}:${selectedSchedule.scheduleId}`}
+                  churchId={churchId}
+                  scheduleId={selectedSchedule.scheduleId}
+                  scheduleName={selectedSchedule.name || "Schedule"}
+                  teamName={data.teams.find((team) => team.teamId === selectedSchedule.teamId)?.name || "Team"}
+                  startDate={selectedSchedule.startDate}
+                  endDate={selectedSchedule.endDate}
+                  published={selectedSchedule.published !== false}
+                  reviewAvailable={isPersistedScheduleId(selectedSchedule.scheduleId)}
+                  recipients={scheduleCommunicationRecipients}
+                  coverage={scheduleCommunicationCoverage}
+                  onOpenEmailReview={() => {
+                    setScheduleMessagesOpen(false);
+                    setIsConfirmingSend(true);
+                  }}
+                  onOpenSmsReview={() => {
+                    setScheduleMessagesOpen(false);
+                    void handleOpenScheduleSms();
+                  }}
+                  historyError={scheduleNotificationHistoryError}
+                  onRetryHistory={() => {
+                    void refreshScheduleNotificationHistory(selectedSchedule.scheduleId).catch((error) =>
+                      showApiErrorToast(showToast, error, "Could not reload schedule message history."));
+                  }}
                   open={scheduleMessagesOpen}
                   onOpenChange={setScheduleMessagesOpen}
                   intents={scheduleNotificationIntents}

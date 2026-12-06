@@ -1045,12 +1045,12 @@ export const SchedulingAutomationPanel = ({
 
   const runAvailabilityAutomation = (enabled: boolean) => {
     if (!currentData) return;
+    const activationReviewContext = teamId && periodId ? { teamId, periodId } : {};
     void runDefaultMutation("activation", () => setAvailabilityAutomation(churchId, {
       enabled,
       formCreationEnabled: currentData.defaults.availabilityFormCreationEnabled === true,
       revision: currentData.defaults.revision,
-      teamId,
-      periodId,
+      ...activationReviewContext,
       confirmAlreadyStarted: enabled,
     }), "Could not update church availability automation.");
   };
@@ -1058,7 +1058,7 @@ export const SchedulingAutomationPanel = ({
   const changeAutomationActivation = () => {
     if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.availabilityAutomationEnabled !== true;
-    if (enabled && !teamId) {
+    if (enabled && (!teamId || !periodId)) {
       setSaveError("Select a team and schedule period before enabling church-wide availability automation.");
       return;
     }
@@ -1076,12 +1076,12 @@ export const SchedulingAutomationPanel = ({
 
   const runFormCreationActivation = (formCreationEnabled: boolean) => {
     if (!currentData) return;
+    const activationReviewContext = teamId && periodId ? { teamId, periodId } : {};
     void runDefaultMutation("form-creation", () => setAvailabilityAutomation(churchId, {
       enabled: currentData.defaults.availabilityAutomationEnabled === true,
       formCreationEnabled,
       revision: currentData.defaults.revision,
-      teamId,
-      periodId,
+      ...activationReviewContext,
       confirmAlreadyStarted: formCreationEnabled,
     }), "Could not update automatic form creation.");
   };
@@ -1402,6 +1402,7 @@ export const SchedulingAutomationPanel = ({
         ? "Paused because church-wide automation is off" : "Enabled for eligible services";
   const selectionValue = scope;
   const settingsControlsDisabled = loading || mutationPending || Boolean(pendingConfirmation);
+  const hasActivationReviewContext = Boolean(teamId && /^\d{4}-(0[1-9]|1[0-2])$/.test(periodId));
   const changeScope = (nextScope: SettingsScope) => {
     if (nextScope === scope || (nextScope === "team" && !teamId) || mutationPending) return;
     if (isDirty) {
@@ -1510,13 +1511,18 @@ export const SchedulingAutomationPanel = ({
                         : "Disabled church-wide. Timing settings and previews do not activate processing."}
                     </p>
                     <p className="mt-1 text-xs text-gray-400">Form creation, email delivery, and automatic texting authorization have separate controls.</p>
+                    {!hasActivationReviewContext ? (
+                      <p role="status" className="mt-1 text-xs text-amber-200">
+                        Enabling requires a team and schedule period for the activation review. Existing church-wide automation can still be disabled.
+                      </p>
+                    ) : null}
                   </div>
                   <Button
                     variant={currentData.defaults.availabilityAutomationEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeAutomationActivation()}
                     isLoading={activationSaving}
                     disabled={settingsControlsDisabled ||
-                      (!currentData.defaults.availabilityAutomationEnabled && !teamId)}
+                      (!currentData.defaults.availabilityAutomationEnabled && !hasActivationReviewContext)}
                   >
                     {currentData.defaults.availabilityAutomationEnabled ? "Disable automation" : "Enable automation"}
                   </Button>

@@ -1051,6 +1051,19 @@ export type NotificationIntent = {
   phoneNumberSnapshot?: string;
 };
 
+export type ScheduleCommunicationCoverage = {
+  complete: boolean;
+  rows: {
+    memberId: string;
+    occurrenceId: string;
+    cellKey: string;
+    coverageState: "covered" | "not_contacted" | "sending" | "waiting_to_retry" | "failed" | "needs_review" | "not_sent" | "unknown";
+    acceptedChannels: Array<"email" | "sms">;
+    acceptedAt: string;
+    deliveryStates: string[];
+  }[];
+};
+
 export type TeamSchedulePublicationOutcome = {
   queued: boolean;
   existing: boolean;

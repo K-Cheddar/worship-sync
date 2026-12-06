@@ -354,6 +354,26 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
     periodId: "2027-02",
   }));
   assert.equal(noDisabledCycle, null);
+
+  const noTeamDisable = await callHandler(authHandlers.setAvailabilityAutomation, {
+    context: admin,
+    body: { enabled: false, formCreationEnabled: false, revision: changedDefaults.payload.defaults.revision },
+  });
+  assert.equal(noTeamDisable.statusCode, 200, JSON.stringify(noTeamDisable.payload));
+  assert.equal(noTeamDisable.payload.activationImpact.selectedTeamId, null);
+  assert.equal(noTeamDisable.payload.activationImpact.selectedPeriodId, null);
+  const noTeamFormCreation = await callHandler(authHandlers.setAvailabilityAutomation, {
+    context: admin,
+    body: { enabled: false, formCreationEnabled: true, revision: noTeamDisable.payload.defaults.revision },
+  });
+  assert.equal(noTeamFormCreation.statusCode, 200, JSON.stringify(noTeamFormCreation.payload));
+  assert.equal(noTeamFormCreation.payload.defaults.availabilityFormCreationEnabled, true);
+  const noTeamActivation = await callHandler(authHandlers.setAvailabilityAutomation, {
+    context: admin,
+    body: { enabled: true, formCreationEnabled: true, revision: noTeamFormCreation.payload.defaults.revision },
+  });
+  assert.equal(noTeamActivation.statusCode, 400);
+  assert.equal((await getDoc(COLLECTIONS.teamSchedulingAutomationSettings, defaultsRow.settingsId)).availabilityAutomationEnabled, false);
 });
 
 const callStreamHandler = async (

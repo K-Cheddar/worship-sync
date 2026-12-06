@@ -29,7 +29,7 @@ import { publishedScheduleNotificationChannelIncludes, resolveAssignmentNotifica
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
-import { acceptedScheduleAssignmentCoveragePatch, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
+import { acceptedScheduleAssignmentCoveragePatch, isScheduleAssignmentCoverageAccepted, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 import { evaluateUpcomingServiceReminderSpacing } from "./schedulingUpcomingServiceReminderPolicy.js";
 import {
@@ -559,6 +559,83 @@ export const createNotificationIntentHandlers = ({
     const hasMore = page.length > limit;
     const intents = page.slice(0, limit);
     return { intents, nextCursor: hasMore ? intents[intents.length - 1]?.intentId || intents[intents.length - 1]?.id || "" : "" };
+  };
+
+  const loadScheduleCommunicationCoverage = async (churchId, schedule) => {
+    const assignments = [];
+    for (const [occurrenceId, cells] of Object.entries(schedule?.assignments || {})) {
+      for (const [cellKey, cell] of Object.entries(cells || {})) {
+        const memberId = readAssignmentCellHolderId(cell);
+        if (memberId) assignments.push({ memberId, occurrenceId, cellKey });
+      }
+    }
+    if (assignments.length > 400) return { complete: false, rows: [] };
+
+    const records = await queryDocs(COLLECTIONS.notificationDeliveries, [
+      { field: "churchId", value: churchId },
+      { field: "subject", value: schedule.scheduleId },
+      { field: "event", value: "schedule.assigned" },
+    ], {
+      limit: 1001,
+      includeDocumentId: true,
+      select: ["churchId", "subject", "event", "occurrence", "status", "recipientId", "memberId",
+        "acceptedMembers", "acceptedChannels", "acceptedReceipts", "channel", "providerAcceptedAt", "sentAt",
+        "assignmentGeneration", "updatedAt"],
+    });
+    const complete = records.length <= 1000;
+    const recordsByOccurrence = new Map();
+    for (const record of records) {
+      if (record.event !== "schedule.assigned" || record.subject !== schedule.scheduleId) continue;
+      const identity = String(record.occurrence || "").split("#").slice(0, 2).join("#");
+      if (!identity) continue;
+      const bucket = recordsByOccurrence.get(identity) || [];
+      bucket.push(record);
+      recordsByOccurrence.set(identity, bucket);
+    }
+    const rows = assignments.map(({ memberId, occurrenceId, cellKey }) => {
+      const key = `${occurrenceId}#${cellKey}`;
+      const createdAt = String(schedule.primaryAssignmentCreatedAt?.[occurrenceId]?.[cellKey] || "");
+      const assignmentGeneration = createdAt ? hashValue(JSON.stringify([memberId, createdAt])) : "";
+      const candidates = recordsByOccurrence.get(key) || [];
+      const matching = candidates.filter((record) => {
+        const ownerMatches = Array.isArray(record.acceptedMembers)
+          ? record.acceptedMembers.includes(memberId)
+          : (record.recipientId || record.memberId) === memberId;
+        const generationMatches = assignmentGeneration
+          ? record.assignmentGeneration === assignmentGeneration
+          : !record.assignmentGeneration && String(record.occurrence || "") === key;
+        return ownerMatches && generationMatches;
+      });
+      const accepted = matching.filter((record) => isScheduleAssignmentCoverageAccepted(record, memberId));
+      const acceptedChannels = [...new Set(accepted.flatMap((record) =>
+        Array.isArray(record.acceptedChannels) && record.acceptedChannels.length
+          ? record.acceptedChannels
+          : [record.channel || ""],
+      ).filter((channel) => channel === "email" || channel === "sms"))];
+      const acceptedAt = accepted.flatMap((record) => [
+        ...(Array.isArray(record.acceptedReceipts) ? record.acceptedReceipts.map((receipt) => receipt?.acceptedAt || "") : []),
+        record.providerAcceptedAt || record.sentAt || "",
+      ]).filter((value) => Number.isFinite(Date.parse(value))).sort().at(-1) || "";
+      const deliveryStates = [...new Set(matching.map((record) => record.status).filter((status) =>
+        ["sending", "retryable_failure", "failed", "unknown", "review_required", "suppressed"].includes(status)))];
+      const ambiguousEvidence = candidates.some((record) => {
+        const owners = Array.isArray(record.acceptedMembers) ? record.acceptedMembers
+          : [record.recipientId || record.memberId].filter(Boolean);
+        if (owners.length && !owners.includes(memberId)) return false;
+        return !owners.length || Boolean(assignmentGeneration && !record.assignmentGeneration) ||
+          Boolean(!assignmentGeneration && record.assignmentGeneration);
+      });
+      const coverageState = acceptedChannels.length ? "covered"
+        : deliveryStates.some((status) => ["unknown", "review_required"].includes(status)) ? "needs_review"
+          : deliveryStates.includes("sending") ? "sending"
+            : deliveryStates.includes("retryable_failure") ? "waiting_to_retry"
+              : deliveryStates.includes("failed") ? "failed"
+                : deliveryStates.includes("suppressed") ? "not_sent"
+                : ambiguousEvidence ? "unknown"
+                    : complete ? "not_contacted" : "unknown";
+      return { memberId, occurrenceId, cellKey, coverageState, acceptedChannels, acceptedAt, deliveryStates };
+    });
+    return { complete, rows };
   };
 
   const loadAttemptsForIntents = async (churchId, intents) => {
@@ -1704,7 +1781,9 @@ export const createNotificationIntentHandlers = ({
       const formId = normalize(req.query?.formId);
       const scheduleId = normalize(req.query?.scheduleId);
       const intentType = normalize(req.query?.intentType);
+      const memberId = normalize(req.query?.memberId);
       if (formId && scheduleId) throw httpError(400, "Choose an intake form or schedule history view.");
+      if (memberId && !scheduleId) throw httpError(400, "Choose a schedule before filtering a volunteer's message history.");
       if (intentType && (intentType !== "replacement_request" || !scheduleId)) {
         throw httpError(400, "Only schedule replacement invitation history can be filtered by type.");
       }
@@ -1717,6 +1796,7 @@ export const createNotificationIntentHandlers = ({
           ? [
               { field: "sourceId", value: scheduleId },
               { field: "sourceType", value: "team_schedule" },
+              ...(memberId ? [{ field: "memberId", value: memberId }] : []),
               ...(intentType ? [{ field: "intentType", value: intentType }] : []),
             ]
           : [{ field: "channel", value: "sms" }];
@@ -1739,6 +1819,7 @@ export const createNotificationIntentHandlers = ({
         const known = new Set(intents.map((intent) => intent.intentId));
         intents = [...intents, ...activeClaimOwners.filter((intent) => !known.has(intent.intentId))];
       }
+      if (memberId) intents = intents.filter((intent) => intent.memberId === memberId);
       if (formAccess?.scoped === true && formAccess.form?.purpose === "team_availability") {
         const inScope = [];
         for (const intent of intents) {
@@ -1785,7 +1866,7 @@ export const createNotificationIntentHandlers = ({
         });
       }));
       let publishedScheduleNotification = null;
-      if (scheduleId && scheduleAccess?.schedule) {
+      if (scheduleId && !memberId && scheduleAccess?.schedule) {
         const [defaults, override, messagingConfig] = await Promise.all([
           getDoc(COLLECTIONS.teamSchedulingAutomationSettings,
             schedulingSettingsIdFor({ churchId })),
@@ -1925,7 +2006,16 @@ export const createNotificationIntentHandlers = ({
           confirmationFollowUps: followUpSummary,
         };
       }
+      let scheduleCoverage = null;
+      if (scheduleId && !intentType && !memberId && scheduleAccess?.schedule) {
+        try {
+          scheduleCoverage = await loadScheduleCommunicationCoverage(churchId, scheduleAccess.schedule);
+        } catch {
+          scheduleCoverage = { complete: false, rows: [] };
+        }
+      }
       return res.json({ success: true, intents: enriched, nextCursor: page.nextCursor, limit,
+        ...(scheduleCoverage ? { scheduleCoverage } : {}),
         ...(publishedScheduleNotification ? { publishedScheduleNotification } : {}) });
     } catch (error) {
       return res.status(error.statusCode || 500).json({ success: false, errorMessage: safeErrorMessage(error, "Could not load message previews."), ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}) });

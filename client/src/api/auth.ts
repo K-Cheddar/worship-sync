@@ -1496,6 +1496,7 @@ export const getNotificationIntents = async (
   filter: {
     formId?: string;
     scheduleId?: string;
+    memberId?: string;
     intentType?: "replacement_request";
     limit?: number;
     cursor?: string;
@@ -1504,6 +1505,7 @@ export const getNotificationIntents = async (
   const query = new URLSearchParams();
   if (filter.formId) query.set("formId", filter.formId);
   if (filter.scheduleId) query.set("scheduleId", filter.scheduleId);
+  if (filter.memberId) query.set("memberId", filter.memberId);
   if (filter.intentType) query.set("intentType", filter.intentType);
   if (filter.limit) query.set("limit", String(filter.limit));
   if (filter.cursor) query.set("cursor", filter.cursor);
@@ -1512,6 +1514,7 @@ export const getNotificationIntents = async (
     intents: NotificationIntent[];
     nextCursor: string;
     limit: number;
+    scheduleCoverage?: import("./authTypes").ScheduleCommunicationCoverage;
     publishedScheduleNotification?: PublishedScheduleNotificationStatus;
   }>(
     `api/churches/${churchId}/notification-intents${query.size ? `?${query.toString()}` : ""}`,
@@ -2846,8 +2849,8 @@ export const setAvailabilityAutomation = async (
     enabled: boolean;
     formCreationEnabled: boolean;
     revision: number;
-    teamId: string;
-    periodId: string;
+    teamId?: string;
+    periodId?: string;
     confirmAlreadyStarted: boolean;
   },
 ) => apiFetch<{
