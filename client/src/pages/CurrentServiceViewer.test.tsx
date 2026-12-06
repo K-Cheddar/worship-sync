@@ -230,6 +230,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "connected",
       connectionFailure: null,
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
   });
 
@@ -289,6 +291,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "disconnected",
       connectionFailure: "network",
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
     jest.mocked(getServicePlanViewer).mockResolvedValue({
       success: true,
@@ -967,6 +971,8 @@ describe("CurrentServiceViewer", () => {
     jest.mocked(useServicePlanLiveSync).mockReturnValue({
       connectionState: "disconnected",
       connectionFailure: "network",
+      authorizationFresh: true,
+      authorizationLeaseKnown: true,
     });
     jest.mocked(getServicePlanViewer).mockResolvedValue({
       success: true,
@@ -1010,13 +1016,13 @@ describe("CurrentServiceViewer", () => {
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
     expect(onMessage).toBeDefined();
 
-    act(() => {
-      onMessage?.({ type: "service-plan-updated", planKey: "another@2026-09-13" });
+    await act(async () => {
+      await onMessage?.({ type: "service-plan-updated", planKey: "another@2026-09-13" });
     });
     expect(getServicePlanViewer).toHaveBeenCalledTimes(1);
 
-    act(() => {
-      onMessage?.({ type: "service-plan-updated", planKey: updatedPlan.planKey });
+    await act(async () => {
+      await onMessage?.({ type: "service-plan-updated", planKey: updatedPlan.planKey });
     });
     expect(await screen.findByRole("heading", { name: "Updated live service" })).toBeInTheDocument();
     await waitFor(() => expect(getServicePlanViewer).toHaveBeenCalledTimes(2));
@@ -1025,8 +1031,8 @@ describe("CurrentServiceViewer", () => {
       "svc-1@2026-09-13",
     );
 
-    act(() => {
-      onMessage?.({ type: "service-plan-removed", planKey: "svc-1@2026-09-13" });
+    await act(async () => {
+      await onMessage?.({ type: "service-plan-removed", planKey: "svc-1@2026-09-13" });
     });
     expect(await screen.findByText("No Service Plan yet")).toBeInTheDocument();
     expect(getServicePlanViewer).toHaveBeenCalledTimes(3);
@@ -1049,7 +1055,7 @@ describe("CurrentServiceViewer", () => {
     renderViewer([morningService]);
     expect(await screen.findByText("Obsolete Published Church")).toBeInTheDocument();
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
-    act(() => onMessage?.({ type: "service-plan-updated", planKey: plan.planKey }));
+    await act(async () => { await onMessage?.({ type: "service-plan-updated", planKey: plan.planKey }); });
 
     expect(await screen.findByRole("heading", { name: "Updated live service" })).toBeInTheDocument();
     expect(screen.queryByText("Obsolete Published Church")).not.toBeInTheDocument();
@@ -1088,7 +1094,7 @@ describe("CurrentServiceViewer", () => {
     renderViewer([morningService, tomorrowService], false, { sessionKind: "workstation" });
     expect(await screen.findByText("Old Team Member")).toBeInTheDocument();
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
-    act(() => onMessage?.({ type: "service-plan-updated", planKey: plan.planKey }));
+    await act(async () => { await onMessage?.({ type: "service-plan-updated", planKey: plan.planKey }); });
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Detailed service information is unavailable.",
@@ -1124,7 +1130,10 @@ describe("CurrentServiceViewer", () => {
     renderViewer([morningService]);
     expect(getServicePlanViewer).toHaveBeenCalledTimes(1);
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
-    act(() => onMessage?.({ type: "connected", churchId: "church-1" }));
+    await act(async () => {
+      void onMessage?.({ type: "connected", churchId: "church-1" });
+      await Promise.resolve();
+    });
     expect(getServicePlanViewer).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -1152,7 +1161,7 @@ describe("CurrentServiceViewer", () => {
     expect(await screen.findByRole("heading", { name: "Tomorrow Service" })).toBeInTheDocument();
 
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
-    act(() => onMessage?.({ type: "service-plan-removed", planKey: plan.planKey }));
+    await act(async () => { await onMessage?.({ type: "service-plan-removed", planKey: plan.planKey }); });
     await user.click(screen.getByRole("button", { name: /return to current service/i }));
     await waitFor(() => expect(getServicePlanViewer).toHaveBeenCalledTimes(3));
     expect(screen.queryByRole("heading", { name: "Sunday Service" })).not.toBeInTheDocument();
@@ -1213,7 +1222,7 @@ describe("CurrentServiceViewer", () => {
     expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
 
-    act(() => onMessage?.({ type: "connected", churchId: "church-1" }));
+    await act(async () => { await onMessage?.({ type: "connected", churchId: "church-1" }); });
 
     expect(await screen.findByRole("heading", { name: "Reconnected service" })).toBeInTheDocument();
     expect(getServicePlanViewer).toHaveBeenCalledTimes(2);
@@ -1240,8 +1249,11 @@ describe("CurrentServiceViewer", () => {
     expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
 
-    act(() => onMessage?.({ type: "service-plan-updated", planKey: plan.planKey }));
-    act(() => onMessage?.({ type: "service-plan-removed", planKey: plan.planKey }));
+    await act(async () => {
+      void onMessage?.({ type: "service-plan-updated", planKey: plan.planKey });
+      await Promise.resolve();
+    });
+    await act(async () => { await onMessage?.({ type: "service-plan-removed", planKey: plan.planKey }); });
 
     expect(await screen.findByText("No Service Plan yet")).toBeInTheDocument();
     expect(getServicePlanViewer).toHaveBeenCalledTimes(3);
@@ -1322,8 +1334,8 @@ describe("CurrentServiceViewer", () => {
     expect(await screen.findByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
 
-    act(() => {
-      onMessage?.({ type: "service-plan-updated", planKey: remotePlan.planKey });
+    await act(async () => {
+      await onMessage?.({ type: "service-plan-updated", planKey: remotePlan.planKey });
     });
 
     expect(await screen.findByLabelText("Live-adjusted time 12:58 PM; planned 1:02 PM"))
@@ -1382,8 +1394,9 @@ describe("CurrentServiceViewer", () => {
     expect(screen.getByText("Red IEM")).toBeInTheDocument();
 
     const onMessage = jest.mocked(useServicePlanLiveSync).mock.calls[0]?.[1];
-    act(() => {
-      onMessage?.({ type: "service-plan-updated", planKey: updatedPlan.planKey });
+    await act(async () => {
+      void onMessage?.({ type: "service-plan-updated", planKey: updatedPlan.planKey });
+      await Promise.resolve();
     });
 
     expect(screen.getByRole("heading", { name: "Sunday Service" })).toBeInTheDocument();

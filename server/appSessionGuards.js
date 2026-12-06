@@ -1,3 +1,5 @@
+import { effectiveBoardAccess } from "./boardAccessPolicy.js";
+
 /**
  * App-session middleware used by boards admin, song-audio, and related mounts.
  * Extracted so authz branches can be unit-tested without booting server.js.
@@ -6,7 +8,36 @@
 export const createAppSessionGuards = ({
   resolveRequestBootstrap,
   assertRequestCsrf,
+  shadowAuthorization,
 }) => {
+  const compareShadow = (req, capability, legacyAllowed, route) => {
+    if (!shadowAuthorization || !req?.appSession?.churchId) return;
+    try {
+      void Promise.resolve(shadowAuthorization({
+        principal: req.appSession,
+        churchId: req.appSession.churchId,
+        capability,
+        legacyDecision: legacyAllowed,
+        resource: {
+          churchId: req.appSession.churchId,
+          scope: { type: "church", id: req.appSession.churchId },
+        },
+        ownership: typeof req.appSession.churchStatus === "string"
+          ? {
+              churches: { [req.appSession.churchId]: { status: req.appSession.churchStatus } },
+              teams: {},
+              categories: {},
+              positions: {},
+              serviceTypes: {},
+            }
+          : undefined,
+        route,
+      })).catch(() => {});
+    } catch {
+      // Optional shadow diagnostics never participate in route enforcement.
+    }
+  };
+
   const requireAppSession = async (req, res, next) => {
     try {
       const bootstrap = await resolveRequestBootstrap(req);
@@ -16,6 +47,8 @@ export const createAppSessionGuards = ({
         bootstrap.database
       ) {
         req.appSession = {
+          authenticated: bootstrap.authenticated === true,
+          credentialActive: bootstrap.credentialActive === true,
           userId: bootstrap.user?.uid || "",
           actorId: bootstrap.user?.uid || bootstrap.device?.deviceId || "",
           username:
@@ -24,6 +57,8 @@ export const createAppSessionGuards = ({
             bootstrap.device?.label ||
             "Operator",
           sessionKind: bootstrap.sessionKind,
+          membership: bootstrap.membership,
+          device: bootstrap.device,
           database: bootstrap.database,
           controllerAccess:
             bootstrap.sessionKind === "human"
@@ -32,7 +67,10 @@ export const createAppSessionGuards = ({
           // Compatibility alias for existing workstation and route consumers.
           access: bootstrap.controllerAccess ?? bootstrap.appAccess ?? "view",
           churchId: bootstrap.churchId || "",
+          churchStatus: bootstrap.churchStatus,
           role: bootstrap.role || "member",
+          permissions: bootstrap.permissions || {},
+          boardAccess: effectiveBoardAccess(bootstrap),
           workstationTokenProvided:
             bootstrap.sessionKind === "workstation" &&
             String(req.headers?.["x-workstation-token"] || "").trim() !== "",
@@ -51,17 +89,40 @@ export const createAppSessionGuards = ({
     appSession?.controllerAccess ?? appSession?.access;
 
   const requireFullAppAccess = (req, res, next) => {
-    if (getControllerAccess(req.appSession) !== "full") {
+    const allowed = getControllerAccess(req.appSession) === "full";
+    compareShadow(req, "controller.presentation.content.edit", allowed, "controller.full");
+    if (!allowed) {
       return res.status(403).json({ error: "Full access is required." });
     }
     next();
   };
 
   const requireChurchAdmin = (req, res, next) => {
-    if (req.appSession?.role !== "admin") {
+    const allowed = req.appSession?.sessionKind === "human" &&
+      req.appSession?.role === "admin";
+    compareShadow(req, "church.admin", allowed, "church.admin");
+    if (!allowed) {
       return res.status(403).json({
         error: "A church admin must manage this connection.",
       });
+    }
+    next();
+  };
+
+  const requireBoardModeration = (req, res, next) => {
+    const allowed = req.appSession?.boardAccess?.moderate === true;
+    compareShadow(req, "boards.moderate", allowed, "boards.moderate");
+    if (!allowed) {
+      return res.status(403).json({ error: "Board moderation access is required." });
+    }
+    next();
+  };
+
+  const requireBoardAdministration = (req, res, next) => {
+    const allowed = req.appSession?.boardAccess?.administer === true;
+    compareShadow(req, "boards.administer", allowed, "boards.administer");
+    if (!allowed) {
+      return res.status(403).json({ error: "Board administration access is required." });
     }
     next();
   };
@@ -79,10 +140,10 @@ export const createAppSessionGuards = ({
   };
 
   const requireSongAudioEditAccess = (req, res, next) => {
-    if (
-      getControllerAccess(req.appSession) !== "full" &&
-      getControllerAccess(req.appSession) !== "music"
-    ) {
+    const access = getControllerAccess(req.appSession);
+    const allowed = access === "full" || access === "music";
+    compareShadow(req, "controller.music.edit", allowed, "controller.music");
+    if (!allowed) {
       return res.status(403).json({ error: "Music access is required." });
     }
     next();
@@ -104,7 +165,9 @@ export const createAppSessionGuards = ({
   // is separate from Teams and Services permission normalization. A paired
   // workstation is not a library browser merely because it belongs to church.
   const requireChurchResourceBrowseAccess = (req, res, next) => {
-    if (!hasHumanChurchResourceReadAccess(req)) {
+    const allowed = hasHumanChurchResourceReadAccess(req);
+    compareShadow(req, "controller.resources.access", allowed, "controller.resources");
+    if (!allowed) {
       return res.status(403).json({
         error: "Church resource access is not available for this session.",
       });
@@ -148,6 +211,8 @@ export const createAppSessionGuards = ({
     requireMutationCsrf,
     requireFullAppAccess,
     requireChurchAdmin,
+    requireBoardModeration,
+    requireBoardAdministration,
     requireSongAudioEditAccess,
     assertSongAudioChurchAccess,
     requireChurchResourceBrowseAccess,

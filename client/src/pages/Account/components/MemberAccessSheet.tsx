@@ -44,6 +44,7 @@ const MemberAccessSheet = () => {
     setMemberTeamsAccessDrafts,
     setMemberServicesAccessDrafts,
     setMemberTeamScopeDrafts,
+    setMemberBoardModerationDrafts,
     setInviteAccessDraft,
     setInvitePendingAccessDrafts,
     runMemberAction,
@@ -54,6 +55,7 @@ const MemberAccessSheet = () => {
     getMemberTeamsAccessValue,
     getMemberServicesAccessValue,
     getMemberTeamScopeValue,
+    getMemberBoardModerationValue,
     getInvitePendingAccessValue,
     toTeamsAccessOption,
     buildTeamScopesPermissions,
@@ -73,6 +75,9 @@ const MemberAccessSheet = () => {
     ? getMemberTeamScopeValue(member)
     : inviteDraft.teamScopeIds;
   const selectedTeamScopeIds = draftTeamScopeIds;
+  const selectedBoardModeration = member
+    ? getMemberBoardModerationValue(member)
+    : inviteDraft.boardModeration;
   const currentTeamScopeIds = member
     ? getEditableTeamScopeIds(member.permissions)
     : inviteDraft.teamScopeIds;
@@ -145,6 +150,9 @@ const MemberAccessSheet = () => {
     isMemberTarget && selectedTeamsAccess !== currentTeamsAccess;
   const memberServicesAccessChanged =
     isMemberTarget && selectedServicesAccess !== currentServicesAccess;
+  const memberBoardModerationChanged =
+    isMemberTarget &&
+    selectedBoardModeration !== (member?.permissions?.boards?.moderate === true);
 
   const hasChanges = isInviteDraftTarget
     ? true
@@ -152,6 +160,7 @@ const MemberAccessSheet = () => {
       ? memberAccessChanged ||
       memberTeamsAccessChanged ||
       memberServicesAccessChanged ||
+      memberBoardModerationChanged ||
       memberTeamScopesChanged
       : inviteAccessChanged;
 
@@ -163,6 +172,7 @@ const MemberAccessSheet = () => {
   const isSaving = Boolean(memberActionLoading[saveAccessKey]);
   const showPerTeamSection = teams.length > 0;
   const servicesEditingIncluded = isAdminAccess || selectedTeamsAccess === "edit";
+  const hasInheritedBoardModeration = isAdminAccess || selectedAccess === "full";
 
   const headerTitle = isMemberTarget
     ? memberLabel
@@ -171,10 +181,10 @@ const MemberAccessSheet = () => {
       : "New invite";
   const headerEmail = isMemberTarget ? memberEmail : "";
   const headerDescription = isMemberTarget
-    ? "Set Controller, Teams, and Services access for this member."
+    ? "Set Controller, Teams, Services, and Board Moderation access for this member."
     : isInviteTarget
       ? "Update access before this invite is accepted."
-      : "Choose Controller, Teams, and Services access for the new invite.";
+      : "Choose Controller, Teams, Services, and Board Moderation access for the new invite.";
 
   const clearMemberDrafts = (membershipId: string) => {
     setMemberAccessDrafts((prev) => {
@@ -193,6 +203,11 @@ const MemberAccessSheet = () => {
       return next;
     });
     setMemberTeamScopeDrafts((prev) => {
+      const next = { ...prev };
+      delete next[membershipId];
+      return next;
+    });
+    setMemberBoardModerationDrafts((prev) => {
       const next = { ...prev };
       delete next[membershipId];
       return next;
@@ -247,6 +262,10 @@ const MemberAccessSheet = () => {
             teams: selectedTeamsAccess,
             services: selectedServicesAccess,
             teamScopes: buildTeamScopesPermissions(selectedTeamScopeIds, member?.permissions),
+            boards: {
+              ...member?.permissions?.boards,
+              moderate: selectedBoardModeration,
+            },
           }, member?.accessRevision);
         } catch (error) {
           if (error instanceof AuthApiError && error.code === "MEMBER_ACCESS_CONFLICT") await refresh();
@@ -371,6 +390,17 @@ const MemberAccessSheet = () => {
     });
   };
 
+  const handleBoardModerationChange = (checked: boolean) => {
+    if (isMemberTarget && member) {
+      setMemberBoardModerationDrafts((prev) => ({
+        ...prev,
+        [member.membershipId]: checked,
+      }));
+      return;
+    }
+    updateInviteDraft({ boardModeration: checked });
+  };
+
   const controllerAccessFieldId = getAppAccessFieldId(target);
   const teamsAccessFieldId = getTeamsAccessFieldId(target);
 
@@ -433,6 +463,27 @@ const MemberAccessSheet = () => {
               disabled={isAdminAccess || isSaving}
               onChange={handleControllerAccessChange}
             />
+          </section>
+
+          <section className="space-y-3 border-t border-gray-700/70 pt-5">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Board access</h3>
+              <p className="mt-1 text-xs text-gray-400">
+                Allows access to discussion boards and moderation tools without requiring access to presentation controllers, teams or service planning.
+              </p>
+            </div>
+            <Checkbox
+              label="Board Moderation"
+              checked={selectedBoardModeration}
+              disabled={isSaving}
+              onCheckedChange={handleBoardModerationChange}
+              className="inline-flex items-center gap-2 rounded-md border border-gray-700 px-3 py-2 text-sm text-gray-200"
+            />
+            {hasInheritedBoardModeration ? (
+              <p className="rounded-lg border border-cyan-500/30 bg-cyan-950/20 px-3 py-2 text-xs text-cyan-100/90">
+                Admin and Full Controller access already include board moderation. This setting records the independent grant and does not remove inherited access.
+              </p>
+            ) : null}
           </section>
 
           <section className="space-y-3 border-t border-gray-700/70 pt-5">

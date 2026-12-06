@@ -100,6 +100,7 @@ const member: Member = {
     teams: "view" as const,
     services: "edit" as const,
     teamScopes: { worship: "edit" as const },
+    boards: { moderate: false },
   },
   user: { uid: "user-1", email: "person@example.com" },
 };
@@ -108,6 +109,7 @@ const renderMemberSheet = () => {
   let access = "full";
   let teamsAccess = "view";
   let servicesAccess = "edit";
+  let boardModeration = false;
   let teamScopeIds = ["worship"];
   const setters = {
     setMemberAccessDrafts: jest.fn((update) => {
@@ -118,6 +120,9 @@ const renderMemberSheet = () => {
     }),
     setMemberServicesAccessDrafts: jest.fn((update) => {
       servicesAccess = update({})[member.membershipId];
+    }),
+    setMemberBoardModerationDrafts: jest.fn((update) => {
+      boardModeration = update({})[member.membershipId];
     }),
     setMemberTeamScopeDrafts: jest.fn((update) => {
       teamScopeIds = update({})[member.membershipId];
@@ -133,6 +138,7 @@ const renderMemberSheet = () => {
       controllerAccess: "full",
       teamsAccess: "none",
       servicesAccess: "none",
+      boardModeration: false,
       teamScopeIds: [],
     },
     ...setters,
@@ -146,6 +152,7 @@ const renderMemberSheet = () => {
     getMemberTeamsAccessValue: jest.fn(() => teamsAccess),
     getMemberServicesAccessValue: jest.fn(() => servicesAccess),
     getMemberTeamScopeValue: jest.fn(() => teamScopeIds),
+    getMemberBoardModerationValue: jest.fn(() => boardModeration),
     getInvitePendingAccessValue: jest.fn(),
     toTeamsAccessOption: jest.fn(() => "none"),
     buildTeamScopesPermissions: (ids: string[]) =>
@@ -154,7 +161,7 @@ const renderMemberSheet = () => {
   };
   (useAccountPage as jest.Mock).mockReturnValue(context);
   const view = render(<MemberAccessSheet />);
-  return { ...view, context, setters, getDrafts: () => ({ access, teamsAccess, servicesAccess, teamScopeIds }) };
+  return { ...view, context, setters, getDrafts: () => ({ access, teamsAccess, servicesAccess, teamScopeIds }), getBoardModeration: () => boardModeration };
 };
 
 const renderInviteSheet = (
@@ -164,6 +171,7 @@ const renderInviteSheet = (
     controllerAccess: "full",
     teamsAccess: "view",
     servicesAccess: "edit",
+    boardModeration: false,
     teamScopeIds: ["worship"],
   },
 ) => {
@@ -177,6 +185,7 @@ const renderInviteSheet = (
       teams: "view" as const,
       services: "edit" as const,
       teamScopes: { worship: "edit" as const },
+      boards: { moderate: false },
     },
     status: "pending",
   };
@@ -205,6 +214,7 @@ const renderInviteSheet = (
     getMemberTeamsAccessValue: jest.fn(),
     getMemberServicesAccessValue: jest.fn(),
     getMemberTeamScopeValue: jest.fn(),
+    getMemberBoardModerationValue: jest.fn(),
     getInvitePendingAccessValue: jest.fn(() => draft),
     toTeamsAccessOption: jest.fn(() => "none"),
     buildTeamScopesPermissions: (ids: string[]) =>
@@ -235,6 +245,7 @@ describe("MemberAccessSheet independent access axes", () => {
           teams: "edit",
           services: "edit",
           teamScopes: {},
+          boards: { moderate: false },
         },
       },
     };
@@ -334,7 +345,22 @@ describe("MemberAccessSheet independent access axes", () => {
       "church-1",
       "user-1",
       "none",
-      { teams: "none", services: "none", teamScopes: { worship: "edit" } },
+      { teams: "none", services: "none", teamScopes: { worship: "edit" }, boards: { moderate: false } },
+      "loaded-revision",
+    ));
+  });
+
+  it("saves independent board moderation for a member", async () => {
+    const { rerender } = renderMemberSheet();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Board Moderation" }));
+    rerender(<MemberAccessSheet />);
+    fireEvent.click(screen.getByRole("button", { name: "Save access" }));
+
+    await waitFor(() => expect(updateChurchMemberAccess).toHaveBeenCalledWith(
+      "church-1",
+      "user-1",
+      "full",
+      expect.objectContaining({ boards: { moderate: true } }),
       "loaded-revision",
     ));
   });
@@ -356,6 +382,7 @@ describe("MemberAccessSheet independent access axes", () => {
         teams: "view",
         services: "edit",
         teamScopes: { worship: "edit" },
+        boards: { moderate: false },
       },
       "loaded-revision",
     );
@@ -378,6 +405,7 @@ describe("MemberAccessSheet independent access axes", () => {
         controllerAccess: "none",
         teamsAccess: "view",
         servicesAccess: "edit",
+        boardModeration: false,
         teamScopeIds: ["worship"],
       });
       expect(screen.getByRole("combobox", { name: "Global Teams access" })).toBeEnabled();
@@ -406,6 +434,7 @@ describe("MemberAccessSheet independent access axes", () => {
             teams: "view",
             services: "edit",
             teamScopes: { worship: "edit" },
+            boards: { moderate: false },
           },
         },
       ),

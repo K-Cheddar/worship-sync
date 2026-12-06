@@ -137,6 +137,8 @@ jest.mock("../api/auth", () => ({
   updateChurchMemberAccess: jest.fn(),
   authenticatedApiFetch: (path: RequestInfo | URL, options?: RequestInit) =>
     fetch(path, options),
+  authenticatedStreamFetch: (path: RequestInfo | URL, options?: RequestInit) =>
+    fetch(path, options),
   getSharedDataToken: jest.fn(() =>
     Promise.resolve({ success: true, token: "test-token", database: "main" })
   ),

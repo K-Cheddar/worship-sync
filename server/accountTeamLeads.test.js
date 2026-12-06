@@ -120,6 +120,7 @@ test("bootstrap batches Firestore scope reads, retains memory reads, and skips e
     assert.equal(me.statusCode, 200);
     assert.deepEqual(me.payload.permissions, {
       teams: "none", services: "view", teamScopes: { media: "edit", praise: "view" },
+      boards: { moderate: false },
     });
     assert.deepEqual(batches.map((refs) => refs.sort()),
       firestore ? [Object.keys(teamScopes).map((id) => [C.teams, id]).sort()] : []);
@@ -184,7 +185,10 @@ test("a second admin's commit between request parsing and the access transaction
 
 test("legacy access patches merge fresh scopes but cannot replace them without a revision", async () => {
   for (const firestore of [false, true]) {
-    const { admins: [adminA, adminB], readTarget, save } = await concurrentAccessFixture(firestore);
+    const { churchId, admins: [adminA, adminB], readTarget, save } = await concurrentAccessFixture(firestore);
+    await setDoc(C.memberships, `${churchId}_target`, {
+      permissions: { boards: { moderate: true } },
+    }, { merge: true });
     const stale = await readTarget(adminA);
     const assigned = { ...stale.permissions, teamScopes: { praise: "view", media: "edit" } };
     assert.equal((await save(adminB, stale, assigned)).statusCode, 200);
@@ -238,7 +242,7 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   const promoted = await call(authHandlers.makeAdmin, admin, { params: { userId: lead.userId } });
   assert.equal(promoted.statusCode, 200);
   let me = await call(authHandlers.getAuthMe, lead);
-  assert.deepEqual(me.payload.permissions, { teams: "edit", services: "edit", teamScopes: scopes });
+  assert.deepEqual(me.payload.permissions, { teams: "edit", services: "edit", teamScopes: scopes, boards: { moderate: false } });
   assert.ok(me.payload.notificationCategories.includes("intakeSubmissions"));
 
   const saved = await call(authHandlers.updateMemberAccess, admin, {
@@ -251,7 +255,7 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   });
   assert.equal(saved.statusCode, 200);
   assert.deepEqual((await getDoc(C.memberships, `${churchId}_${lead.userId}`)).permissions,
-    { teams: "edit", services: "edit", teamScopes: scopes });
+    { teams: "edit", services: "edit", teamScopes: scopes, boards: { moderate: false } });
   const listed = await call(authHandlers.listChurchMembers, admin);
   assert.deepEqual(listed.payload.members.find((member) => member.userId === lead.userId).permissions.teamScopes, scopes);
   // Historic invalid scopes must not become grants when an admin is demoted.
@@ -262,7 +266,7 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   const demoted = await call(authHandlers.removeAdmin, admin, { params: { userId: lead.userId } });
   assert.equal(demoted.statusCode, 200);
   me = await call(authHandlers.getAuthMe, lead);
-  assert.deepEqual(me.payload.permissions, { teams: "none", services: "none", teamScopes: scopes });
+  assert.deepEqual(me.payload.permissions, { teams: "none", services: "none", teamScopes: scopes, boards: { moderate: false } });
   await auth.requireTeamsEditForTeamSession({ session: lead.session, headers: lead.headers }, churchId, media);
   await assert.rejects(auth.requireTeamsEditForTeamSession(
     { session: lead.session, headers: lead.headers }, churchId, praise), /edit access/i);
@@ -279,6 +283,93 @@ test("admins can save explicit Team Leads; promotion and demotion retain only va
   assert.deepEqual((await getDoc(C.memberships, `${churchId}_${lead.userId}`)).permissions, beforePreferences);
 });
 
+test("invites require an explicit role and default omitted member access to none", async () => {
+  const { churchId } = await teams();
+  const admin = await account(churchId, "inviteadmin", "admin");
+  auth.setSendEmailForServerTests(async () => {});
+
+  const missingRole = await call(authHandlers.createInvite, admin, {
+    body: { email: "missing-role@example.test" },
+  });
+  assert.equal(missingRole.statusCode, 400);
+
+  const invalidRole = await call(authHandlers.createInvite, admin, {
+    body: { email: "invalid-role@example.test", role: "owner" },
+  });
+  assert.equal(invalidRole.statusCode, 400);
+
+  const memberInvite = await call(authHandlers.createInvite, admin, {
+    body: { email: "least-privilege@example.test", role: "member" },
+  });
+  assert.equal(memberInvite.statusCode, 200);
+  assert.equal(memberInvite.payload.invite.role, "member");
+  assert.equal(memberInvite.payload.invite.controllerAccess, "none");
+  assert.deepEqual(memberInvite.payload.invite.permissions, {
+    teams: "none",
+    services: "none",
+    teamScopes: {},
+    boards: { moderate: false },
+  });
+
+  const adminInvite = await call(authHandlers.createInvite, admin, {
+    body: { email: "explicit-admin@example.test", role: "admin" },
+  });
+  assert.equal(adminInvite.statusCode, 200);
+  assert.equal(adminInvite.payload.invite.role, "admin");
+  assert.equal(adminInvite.payload.invite.controllerAccess, "full");
+});
+
+test("only an administrator can issue an explicit administrator invite", async () => {
+  const { churchId } = await teams();
+  const member = await account(churchId, "inviteonlymember", "member");
+  let emailSent = false;
+  auth.setSendEmailForServerTests(async () => {
+    emailSent = true;
+  });
+  const response = await call(authHandlers.createInvite, member, {
+    body: { email: "unauthorized-admin-invite@example.test", role: "admin" },
+  });
+  assert.equal(response.statusCode, 403);
+  assert.equal(emailSent, false);
+});
+
+test("concurrent admin demotion and membership removal leave one admin with one audit event", async () => {
+  const { churchId } = await teams();
+  const adminA = await account(churchId, "raceadminA", "admin");
+  const adminB = await account(churchId, "raceadminB", "admin");
+
+  const results = await Promise.all([
+    call(authHandlers.removeAdmin, adminA, {
+      params: { userId: adminB.userId },
+    }),
+    call(authHandlers.removeMember, adminB, {
+      params: { userId: adminA.userId },
+    }),
+  ]);
+  assert.deepEqual(
+    results.map((result) => result.statusCode).sort((a, b) => a - b),
+    [200, 400],
+  );
+
+  const memberships = await queryDocs(C.memberships, [
+    { field: "churchId", value: churchId },
+  ]);
+  assert.equal(
+    memberships.filter(
+      (membership) =>
+        membership.role === "admin" && membership.status === "active",
+    ).length,
+    1,
+  );
+  const auditEvents = await queryDocs(C.securityEvents, [
+    { field: "churchId", value: churchId },
+  ]);
+  assert.equal(
+    auditEvents.filter((event) => event.type === "admin_removed").length,
+    1,
+  );
+});
+
 test("pending admin/global-editor invitations preserve leads through edits and unlinked acceptance", async () => {
   for (const role of ["admin", "member"]) {
     const { churchId, media, praise, archived, foreign } = await teams();
@@ -292,6 +383,7 @@ test("pending admin/global-editor invitations preserve leads through edits and u
     const created = await call(authHandlers.createInvite, admin, { body: {
       email, role, controllerAccess: "full", permissions: {
         teams: "edit", services: "view", teamScopes: { [media]: "edit", [praise]: "view" },
+        boards: { moderate: true },
       },
     } });
     assert.equal(created.statusCode, 200);
@@ -303,6 +395,7 @@ test("pending admin/global-editor invitations preserve leads through edits and u
       });
       assert.equal(roleOnly.statusCode, 200);
       assert.deepEqual(roleOnly.payload.invite.permissions.teamScopes, { [media]: "edit", [praise]: "view" });
+      assert.deepEqual(roleOnly.payload.invite.permissions.boards, { moderate: true });
       if (nextRole === "member") {
         assert.equal(roleOnly.payload.invite.permissions.teams, "none");
         assert.equal(roleOnly.payload.invite.permissions.services, "none");
@@ -318,6 +411,7 @@ test("pending admin/global-editor invitations preserve leads through edits and u
     assert.equal(edited.statusCode, 200);
     assert.deepEqual((await getDoc(C.invites, inviteId)).permissions.teamScopes,
       { [media]: "edit", [praise]: "view" });
+    assert.deepEqual((await getDoc(C.invites, inviteId)).permissions.boards, { moderate: true });
     // A team archived while the invite is pending must not survive acceptance.
     await setDoc(C.teams, praise, { archivedAt: new Date().toISOString() }, { merge: true });
     const userId = `${churchId}_accepted`;
@@ -329,8 +423,10 @@ test("pending admin/global-editor invitations preserve leads through edits and u
     acceptContext.session.auth = { sessionKind: "human", userId, churchId };
     const bootstrap = await call(authHandlers.getAuthMe, acceptContext);
     assert.deepEqual(bootstrap.payload.permissions.teamScopes, { [media]: "edit" });
+    assert.deepEqual(bootstrap.payload.permissions.boards, { moderate: true });
     assert.deepEqual((await getDoc(C.memberships, `${churchId}_${userId}`)).permissions.teamScopes,
       { [media]: "edit" });
+    assert.deepEqual((await getDoc(C.memberships, `${churchId}_${userId}`)).permissions.boards, { moderate: true });
     assert.equal((await queryDocs(C.teamRosterMembers, [{ field: "userId", value: userId }])).length, 0);
   }
 });
@@ -397,10 +493,10 @@ test("Firestore role transactions retain valid scopes and replace privilege maps
   owner.headers["x-csrf-token"] = (await call(authHandlers.getAuthMe, owner)).payload.csrfToken;
   assert.equal((await call(authHandlers.makeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
   assert.deepEqual(db.read(C.memberships, `${churchId}_lead`).permissions,
-    { teams: "edit", services: "edit", teamScopes: { media: "edit", praise: "view" } });
+    { teams: "edit", services: "edit", teamScopes: { media: "edit", praise: "view" }, boards: { moderate: false } });
   assert.equal((await call(authHandlers.removeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
   assert.deepEqual(db.read(C.memberships, `${churchId}_lead`).permissions,
-    { teams: "none", services: "none", teamScopes: { media: "edit", praise: "view" } });
+    { teams: "none", services: "none", teamScopes: { media: "edit", praise: "view" }, boards: { moderate: false } });
   assert.deepEqual(transactionTeamReads, [...Object.keys(scopes), "media", "praise"]);
 });
 
@@ -434,7 +530,7 @@ test("recovery promotions preserve explicit scopes and personal preferences in b
         { body: support ? { email } : { token } });
       assert.equal(result.statusCode, 200);
       const membership = await getDoc(C.memberships, membershipId);
-      assert.deepEqual(membership.permissions, { teams: "edit", services: "edit", teamScopes: { media: "edit", praise: "view" } });
+      assert.deepEqual(membership.permissions, { teams: "edit", services: "edit", teamScopes: { media: "edit", praise: "view" }, boards: { moderate: false } });
       assert.deepEqual(membership.notifications, notifications);
       auth.setServerFirestoreForTests(null);
     }

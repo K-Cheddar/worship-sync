@@ -14,13 +14,12 @@ import {
   getServicePlanMicrophones,
   getServiceEquipment,
   listServicePlanTemplates,
-  listServicePlans,
   saveServicePlan,
   updateTeamScheduleAssignmentMicrophones,
   updateTeamScheduleAssignmentIems,
 } from "../../../api/auth";
 import type { TeamService } from "../../../api/authTypes";
-import type { ServicePlanTemplate } from "../../../types/servicePlan";
+import type { ServicePlanSummary, ServicePlanTemplate } from "../../../types/servicePlan";
 import { plainTextToRichText } from "../../../types/richText";
 import { setServerTimeOffset } from "../../../utils/serverTime";
 import { formatResolvedDateRange } from "../rangeSelection";
@@ -35,7 +34,6 @@ jest.mock("../../../api/auth", () => ({
     status?: number;
     details?: unknown;
   },
-  listServicePlans: jest.fn(),
   // The nested ServicePlanEditor still uses this API outside the bulk flow.
   listServicePlanTemplates: jest.fn(),
   getServicePlan: jest.fn(),
@@ -137,6 +135,16 @@ const useServices = (services: TeamService[]) => {
 };
 
 const mockUseTeamsPage = jest.fn();
+const mockRefreshServicePlanSummaries = jest.fn().mockResolvedValue(true);
+const mockEmptyServicePlanSummaries: ServicePlanSummary[] = [];
+const updateMockTeamsPage = (updates: Record<string, unknown>) => {
+  const currentPage = mockUseTeamsPage() ?? {};
+  mockUseTeamsPage.mockReturnValue({ ...currentPage, ...updates });
+};
+const setMockServicePlanSummaries = (
+  servicePlanSummaries: ServicePlanSummary[],
+  servicePlanSummariesLoaded = true,
+) => updateMockTeamsPage({ servicePlanSummaries, servicePlanSummariesLoaded });
 let mockTemplatesResource: {
   data: ServicePlanTemplate[];
   loaded: boolean;
@@ -151,7 +159,19 @@ const mockHydrateSchedules = jest.fn();
 const mockUpsertData = jest.fn();
 const mockTrackTeamsSave = jest.fn(<T,>(promise: Promise<T>) => promise);
 jest.mock("../TeamsPageContext", () => ({
-  useTeamsPage: () => ({ ...mockUseTeamsPage(), templates: mockTemplatesResource }),
+  useTeamsPage: () => {
+    const page = mockUseTeamsPage();
+    return {
+      ...page,
+      servicePlanSummaries:
+        page?.servicePlanSummaries ?? mockEmptyServicePlanSummaries,
+      servicePlanSummariesLoaded:
+        page?.servicePlanSummariesLoaded ?? true,
+      refreshServicePlanSummaries:
+        page?.refreshServicePlanSummaries ?? mockRefreshServicePlanSummaries,
+      templates: mockTemplatesResource,
+    };
+  },
 }));
 
 const mockChurchServiceTimeZone = {
@@ -173,7 +193,6 @@ const mockUpdateTeamScheduleAssignmentIems = jest.mocked(updateTeamScheduleAssig
 const mockGetServicePlanAssignmentHistory = jest.mocked(getServicePlanAssignmentHistory);
 const mockGetServicePlanAssignments = jest.mocked(getServicePlanAssignments);
 const mockListServicePlanTemplates = jest.mocked(listServicePlanTemplates);
-const mockListServicePlans = jest.mocked(listServicePlans);
 const mockSaveServicePlan = jest.mocked(saveServicePlan);
 
 const originalMatchMedia = window.matchMedia;
@@ -189,8 +208,7 @@ const makeMatchMedia = (matches: boolean): typeof window.matchMedia =>
     dispatchEvent: jest.fn(),
   })) as unknown as typeof window.matchMedia;
 
-const renderPage = () =>
-  render(
+const createPageTree = () => (
     <GlobalInfoContext.Provider
       value={
         createMockGlobalContext({ churchId: "church-1" }) as ContextType<
@@ -209,8 +227,10 @@ const renderPage = () =>
           </Routes>
         </MemoryRouter>
       </ToastProvider>
-    </GlobalInfoContext.Provider>,
+    </GlobalInfoContext.Provider>
   );
+
+const renderPage = () => render(createPageTree());
 
 describe("TeamsPlansPage", () => {
   beforeAll(() => {
@@ -229,6 +249,7 @@ describe("TeamsPlansPage", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRefreshServicePlanSummaries.mockReset().mockResolvedValue(true);
     mockChurchServiceTimeZone.status = "ready";
     mockChurchServiceTimeZone.timeZone = "America/New_York";
     mockChurchServiceTimeZone.isConfigured = true;
@@ -254,12 +275,14 @@ describe("TeamsPlansPage", () => {
       serviceTimeZone: "America/New_York",
       canEditTeams: true,
       hasTeamsWorkspaceAccess: true,
+      servicePlanSummaries: mockEmptyServicePlanSummaries,
+      servicePlanSummariesLoaded: true,
+      refreshServicePlanSummaries: mockRefreshServicePlanSummaries,
       hydrateSchedules: mockHydrateSchedules,
       hydratingScheduleIds: [],
       upsertData: mockUpsertData,
       trackTeamsSave: mockTrackTeamsSave,
     });
-    mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
     mockListServicePlanTemplates.mockResolvedValue({ success: true, templates: [] });
     mockGetServicePlan.mockResolvedValue({ success: true, servicePlan: null });
     mockGetServicePlanAssignments.mockResolvedValue({ success: true, assignments: [] });
@@ -315,16 +338,13 @@ describe("TeamsPlansPage", () => {
       ...mockUseTeamsPage(),
       serviceTimeZone: "",
     });
-    mockListServicePlans.mockResolvedValue({
-      success: true,
-      servicePlans: [{
-        planKey: "sabbath@2026-10-10",
-        serviceId: "sabbath",
-        date: "2026-10-10",
-        startsAt: "2026-10-10T14:00:00.000Z",
-        name: "Saved Sabbath plan",
-      }],
-    });
+    setMockServicePlanSummaries([{
+      planKey: "sabbath@2026-10-10",
+      serviceId: "sabbath",
+      date: "2026-10-10",
+      startsAt: "2026-10-10T14:00:00.000Z",
+      name: "Saved Sabbath plan",
+    }]);
     mockGetServicePlan.mockResolvedValue({
       success: true,
       servicePlan: {
@@ -546,18 +566,9 @@ describe("TeamsPlansPage", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("shows mild plan-status placeholders until service plans load", async () => {
-    let resolvePlans!: (value: {
-      success: true;
-      servicePlans: [];
-    }) => void;
-    mockListServicePlans.mockReturnValue(
-      new Promise((resolve) => {
-        resolvePlans = resolve;
-      }),
-    );
-
-    renderPage();
+  it("shows mild plan-status placeholders until service plan summaries load", async () => {
+    setMockServicePlanSummaries([], false);
+    const view = renderPage();
 
     expect(
       await screen.findByRole("status", { name: /Loading plan status/i }),
@@ -567,9 +578,8 @@ describe("TeamsPlansPage", () => {
       screen.getAllByRole("button", { name: /^Plan for /i }).length,
     ).toBeGreaterThan(0);
 
-    await act(async () => {
-      resolvePlans({ success: true, servicePlans: [] });
-    });
+    setMockServicePlanSummaries([], true);
+    view.rerender(createPageTree());
 
     expect(
       (await screen.findAllByText("None planned")).length,
@@ -583,17 +593,12 @@ describe("TeamsPlansPage", () => {
   });
 
   it("marks an occurrence that already has a saved plan as Open plan", async () => {
-    mockListServicePlans.mockResolvedValue({
-      success: true,
-      servicePlans: [
-        {
-          planKey: `easter@${oneTimePlainDate}`,
-          serviceId: "easter",
-          date: oneTimePlainDate,
-          name: "Easter Sunday",
-        },
-      ],
-    });
+    setMockServicePlanSummaries([{
+      planKey: `easter@${oneTimePlainDate}`,
+      serviceId: "easter",
+      date: oneTimePlainDate,
+      name: "Easter Sunday",
+    }]);
 
     renderPage();
 
@@ -607,17 +612,12 @@ describe("TeamsPlansPage", () => {
 
   it("opens a saved plan in read mode from the plan list", async () => {
     const user = userEvent.setup();
-    mockListServicePlans.mockResolvedValue({
-      success: true,
-      servicePlans: [
-        {
-          planKey: `easter@${oneTimePlainDate}`,
-          serviceId: "easter",
-          date: oneTimePlainDate,
-          name: "Easter Sunday",
-        },
-      ],
-    });
+    setMockServicePlanSummaries([{
+      planKey: `easter@${oneTimePlainDate}`,
+      serviceId: "easter",
+      date: oneTimePlainDate,
+      name: "Easter Sunday",
+    }]);
     mockGetServicePlan.mockResolvedValue({
       success: true,
       servicePlan: {
@@ -642,15 +642,12 @@ describe("TeamsPlansPage", () => {
 
   it("shows Services-only users plan-scoped serving names without schedule access", async () => {
     const user = userEvent.setup();
-    mockListServicePlans.mockResolvedValue({
-      success: true,
-      servicePlans: [{
-        planKey: `easter@${oneTimePlainDate}`,
-        serviceId: "easter",
-        date: oneTimePlainDate,
-        name: "Easter Sunday",
-      }],
-    });
+    setMockServicePlanSummaries([{
+      planKey: `easter@${oneTimePlainDate}`,
+      serviceId: "easter",
+      date: oneTimePlainDate,
+      name: "Easter Sunday",
+    }]);
     mockGetServicePlanAssignments.mockResolvedValue({
       success: true,
       assignments: [{
@@ -744,8 +741,7 @@ describe("TeamsPlansPage", () => {
     }));
 
     renderPage();
-    // Flush listServicePlans microtasks so plan-status setState stays inside act
-    // under fake timers.
+    // Flush the summary refresh so state updates stay inside act under fake timers.
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -1216,9 +1212,9 @@ describe("TeamsPlansPage", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("fetches the plan summary list for the current church on mount", async () => {
+  it("refreshes plan summaries on mount", async () => {
     renderPage();
-    await waitFor(() => expect(mockListServicePlans).toHaveBeenCalledWith("church-1"));
+    await waitFor(() => expect(mockRefreshServicePlanSummaries).toHaveBeenCalled());
     expect(
       await screen.findAllByRole("button", { name: /Add plan for /i }),
     ).not.toHaveLength(0);

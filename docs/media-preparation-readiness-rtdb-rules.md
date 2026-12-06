@@ -8,16 +8,32 @@ verified.
 
 ## Required authorization
 
-Readiness data is transient and output scoped:
+The checked-in client keeps the legacy path as its default until a coordinated
+client/rules cutover is enabled:
 
 ```text
-churches/{churchId}/data/presentation/mediaPreparationReadiness/{outputId}/{deviceId}/{sessionId}
+legacy default: churches/{churchId}/data/presentation/mediaPreparationReadiness/{outputId}/{deviceId}/{sessionId}
+cutover opt-in: churches/{churchId}/data/presentationReadiness/{outputId}/{deviceId}/{sessionId}
 ```
+
+`VITE_MEDIA_PREPARATION_READINESS_PATH_VERSION=sibling` selects the new path
+for a build. The hook reads and writes only the selected version; it does not
+dual-read or dual-write. Do not enable the sibling path on only some clients,
+because controller diagnostics and display reports would then use different
+trees. The strict candidate rules allow display-owned writes only on the sibling
+path, so supported controller, projector, monitor, stream, auxiliary, and
+remote-display clients must be upgraded with the opt-in before candidate rules
+are activated. The legacy path remains the deployed-baseline behavior until
+that staged cutover. No production rule or client flag was changed here.
+
+Readiness data is transient and output scoped. The rules below describe the
+sibling path used after cutover.
 
 Configure the project's existing authorization claims and role model so that:
 
 - A signed-in controller authorized for `{churchId}` can read readiness below
-  that church's presentation path.
+  that church's presentation path, including the sibling readiness node after
+  cutover.
 - A paired display authorized for `{churchId}` and `{outputId}` can write and
   remove only its own `{deviceId}/{sessionId}` leaf. It cannot write another
   output, device, session, church, or the parent collection.

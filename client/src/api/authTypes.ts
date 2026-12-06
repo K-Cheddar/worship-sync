@@ -76,6 +76,12 @@ export type MemberPermissions = {
   teams: TeamsPermission;
   services?: ServicesPermission;
   teamScopes?: Record<string, TeamScopedPermission>;
+  boards?: { moderate?: boolean };
+};
+
+export type EffectiveBoardAccess = {
+  moderate: boolean;
+  administer: boolean;
 };
 
 export type CurrentServiceWorkspaceSectionKey =
@@ -137,6 +143,8 @@ export type AuthBootstrap = {
   controllerAccess?: ControllerAccess;
   appAccess?: "full" | "music" | "view" | "member";
   permissions?: MemberPermissions;
+  /** Server-derived effective authority; client grant fields are never proof. */
+  boardAccess?: EffectiveBoardAccess;
   notifications?: MemberNotifications;
   /**
    * Categories this person should be offered, server-derived. Sent rather than

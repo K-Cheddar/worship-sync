@@ -28,6 +28,10 @@ import {
   removeChurchServiceTimeZoneSseClient,
 } from "./teamsSse.js";
 import {
+  createAuthenticatedSseRouteHandler,
+  createServicesSseEventPolicy,
+} from "./authenticatedSseRoute.js";
+import {
   addServiceFlowSseClient,
   emitServiceFlowUpdated,
   removeServiceFlowSseClient,
@@ -275,6 +279,7 @@ export const createTeamsAuthHandlers = ({
   resolveRequestBootstrap,
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
+  shadowAuthorization,
   saveNotificationEventIntents = async () => [],
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
@@ -307,6 +312,39 @@ export const createTeamsAuthHandlers = ({
     requireServicesWorkspaceViewSession || requireServicesView;
   const requireBroadTeamsView =
     requireBroadTeamsViewSession || requireAdminSession;
+  const compareTeamScheduleShadow = ({ bootstrap, access, canonical, churchId, teamId }) => {
+    if (!shadowAuthorization || !teamId) return;
+    const teamRows = canonical.teams.map((team) => ({
+      ...team,
+      teamId: team.teamId || team.id,
+      status: team.archivedAt ? "archived" : "active",
+    }));
+    const team = teamRows.find((row) => (row.teamId || row.id) === teamId);
+    if (!team) return;
+    const editable = canEditTeam(access, teamId);
+    const memberTeamIds = [...(access.memberTeamIds || [])];
+    try {
+      void Promise.resolve(shadowAuthorization({
+        principal: { ...bootstrap, memberTeamIds },
+        churchId,
+        capability: editable ? "teams.schedule.viewDraft" : "teams.schedule.viewPublished",
+        legacyDecision: canViewTeam(access, teamId),
+        resource: { ...team, churchId, teamId, scope: { type: "team", id: teamId } },
+        ownership: {
+          churches: typeof bootstrap?.churchStatus === "string"
+            ? { [churchId]: { status: bootstrap.churchStatus } }
+            : {},
+          teams: Object.fromEntries(teamRows.map((row) => [row.teamId || row.id, row])),
+          categories: {},
+          positions: {},
+          serviceTypes: {},
+        },
+        route: "teams.schedule.detail",
+      })).catch(() => {});
+    } catch {
+      // Shadow comparison is observational and cannot affect schedule reads.
+    }
+  };
   const requireChurchWideTeamsEdit = async (req, churchId) => {
     const editor = await requireTeamsEdit(req, churchId);
     if (editor.role !== "admin" && editor.permissions?.teams !== "edit") {
@@ -17300,6 +17338,7 @@ export const createTeamsAuthHandlers = ({
       }
     },
     async getTeamsBootstrap(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
         const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
@@ -17763,8 +17802,9 @@ export const createTeamsAuthHandlers = ({
      * bounded by team count, not by how many months of history exist.
      */
     async getTeamScheduleDetail(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
-        const { access } = await resolveTeamsReadAccess(
+        const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
           req.params.churchId,
         );
@@ -17775,6 +17815,13 @@ export const createTeamsAuthHandlers = ({
         if (!schedule || schedule.churchId !== req.params.churchId) {
           throw httpError(404, "Schedule not found.");
         }
+        compareTeamScheduleShadow({
+          bootstrap,
+          access,
+          canonical,
+          churchId: req.params.churchId,
+          teamId: schedule.teamId,
+        });
         if (!canViewTeam(access, schedule.teamId)) {
           throw httpError(403, "Teams access required");
         }
@@ -21770,48 +21817,25 @@ export const createTeamsAuthHandlers = ({
     },
 
     async streamServicePlanUpdates(req, res) {
-      const churchId = req.params.churchId;
-      let subscriber = null;
-      let heartbeat = null;
-      let streamStarted = false;
-      let closed = false;
-      const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        if (heartbeat) clearInterval(heartbeat);
-        if (subscriber) removeServicePlanSseClient(churchId, subscriber);
-      };
-
-      try {
-        await requireServicesView(req, churchId);
-        res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Connection", "keep-alive");
-        res.flushHeaders?.();
-        streamStarted = true;
-
-        subscriber = { write: (chunk) => res.write(chunk) };
-        addServicePlanSseClient(churchId, subscriber);
-        heartbeat = setInterval(() => {
-          res.write(": keep-alive\n\n");
-        }, 25000);
-        req.on("close", () => {
-          cleanup();
-          res.end();
-        });
-        res.write(`data: ${JSON.stringify({ type: "connected", churchId })}\n\n`);
-      } catch (error) {
-        cleanup();
-        if (streamStarted) {
-          res.end();
-          return;
-        }
-        return sendTeamsJsonError(
-          res,
-          error,
-          "Could not open the service plan update stream.",
-        );
-      }
+      const handleStream = createAuthenticatedSseRouteHandler({
+        policy: {
+          ...createServicesSseEventPolicy(async (freshReq, churchId) => {
+            const principal = await requireServicesView(freshReq, churchId);
+            if (
+              !principal ||
+              principal.churchId !== churchId ||
+              !["human", "workstation"].includes(principal.sessionKind)
+            ) return null;
+            return principal;
+          }),
+          ...(shadowAuthorization
+            ? { shadowEvaluate: (context) => shadowAuthorization({ ...context, route: "services.sse" }) }
+            : {}),
+        },
+        addClient: addServicePlanSseClient,
+        removeClient: removeServicePlanSseClient,
+      });
+      return handleStream(req, res);
     },
 
     async updateChurchServiceTimeZone(req, res) {

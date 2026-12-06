@@ -56,14 +56,20 @@ test("reads Canva import progress events from the NDJSON response", async () => 
 
 test("aborts an active Canva import when its caller cancels", async () => {
   const externalController = new AbortController();
+  let markReadStarted!: () => void;
+  const readStarted = new Promise<void>((resolve) => {
+    markReadStarted = resolve;
+  });
   const reader = {
     read: jest.fn(
-      () =>
-        new Promise<never>((_resolve, reject) => {
+      () => {
+        markReadStarted();
+        return new Promise<never>((_resolve, reject) => {
           externalController.signal.addEventListener("abort", () => {
             reject(new DOMException("cancelled", "AbortError"));
           });
-        }),
+        });
+      },
     ),
   };
   const fetchMock = jest.spyOn(global, "fetch").mockResolvedValue({
@@ -83,7 +89,7 @@ test("aborts an active Canva import when its caller cancels", async () => {
     undefined,
     { signal: externalController.signal },
   );
-  await Promise.resolve();
+  await readStarted;
   externalController.abort();
 
   await expect(importPromise).rejects.toThrow("Canva import cancelled.");

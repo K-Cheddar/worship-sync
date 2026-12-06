@@ -41,6 +41,8 @@ const createRes = () => {
   const res = {
     statusCode: 200,
     payload: null,
+    cookies: [],
+    clearedCookies: [],
     status(code) {
       this.statusCode = code;
       return this;
@@ -52,7 +54,12 @@ const createRes = () => {
     set() {
       return this;
     },
-    clearCookie() {
+    cookie(name, value, options) {
+      this.cookies.push({ name, value, options });
+      return this;
+    },
+    clearCookie(name, options) {
+      this.clearedCookies.push({ name, options });
       return this;
     },
   };
@@ -265,9 +272,22 @@ test("cookie human authentication destroys sessions with missing, revoked, or fo
   };
 
   const valid = createHumanSessionReq();
+  const upgradeRes = createRes();
+  valid.req.res = upgradeRes;
   const validBootstrap = await resolveRequestBootstrap(valid.req);
   assert.equal(validBootstrap.sessionKind, "human");
   assert.equal(valid.wasDestroyed(), false);
+  assert.equal(upgradeRes.cookies.length, 1);
+  assert.equal(upgradeRes.cookies[0].name, "worshipsync_human_auth");
+  const recoveredAfterRestart = await resolveRequestBootstrap(
+    createReq({
+      headers: {
+        cookie: `worshipsync_human_auth=${upgradeRes.cookies[0].value}`,
+      },
+    }),
+  );
+  assert.equal(recoveredAfterRestart?.authenticated, true);
+  assert.equal(recoveredAfterRestart?.churchId, churchId);
 
   const missing = createHumanSessionReq("missing-device-id");
   assert.equal(await resolveRequestBootstrap(missing.req), null);
@@ -382,6 +402,123 @@ test("getAuthMe returns authenticated human session for valid Bearer credential"
   assert.ok(String(res.payload?.csrfToken || "").length > 0);
 });
 
+test("HttpOnly human credential cookie restores auth without Express session memory", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const seedReq = createReq();
+  const { humanApiToken, churchId } = await seedActiveHumanBearerForServerTests({
+    req: seedReq,
+    userId: "test_human_cookie_restore_uid",
+    email: "human-cookie-restore@example.com",
+    churchId: "test_human_cookie_restore_church",
+  });
+  const req = createReq({
+    headers: { cookie: `worshipsync_human_auth=${humanApiToken}` },
+  });
+  const res = createRes();
+  req.res = res;
+
+  await authHandlers.getAuthMe(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.payload?.authenticated, true);
+  assert.equal(res.payload?.sessionKind, "human");
+  assert.equal(res.payload?.churchId, churchId);
+  assert.equal(res.payload?.humanApiToken, undefined);
+  assert.equal(res.cookies.length, 1);
+  assert.equal(res.cookies[0].name, "worshipsync_human_auth");
+  assert.equal(res.cookies[0].value, humanApiToken);
+  assert.equal(res.cookies[0].options.httpOnly, true);
+  assert.equal(res.cookies[0].options.sameSite, "lax");
+});
+
+test("legacy Electron bearer upgrades to a cookie and revokes the old bearer", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const seedReq = createReq();
+  const { humanApiToken, churchId } = await seedActiveHumanBearerForServerTests({
+    req: seedReq,
+    userId: "test_human_legacy_bearer_upgrade_uid",
+    email: "human-legacy-bearer-upgrade@example.com",
+    churchId: "test_human_legacy_bearer_upgrade_church",
+  });
+  const request = createReq({ headers: { authorization: `Bearer ${humanApiToken}` } });
+  const response = createRes();
+  request.res = response;
+
+  await authHandlers.getAuthMe(request, response);
+
+  assert.equal(response.payload?.authenticated, true);
+  assert.equal(response.payload?.churchId, churchId);
+  assert.equal(response.payload?.humanApiToken, undefined);
+  assert.equal(response.cookies.length, 1);
+  assert.equal(response.cookies[0].name, "worshipsync_human_auth");
+  assert.notEqual(response.cookies[0].value, humanApiToken);
+
+  const staleBearerResponse = createRes();
+  await authHandlers.getAuthMe(createReq({
+    headers: { authorization: `Bearer ${humanApiToken}` },
+  }), staleBearerResponse);
+  assert.equal(staleBearerResponse.payload?.authenticated, false);
+
+  const cookieResponse = createRes();
+  await authHandlers.getAuthMe(createReq({
+    headers: { cookie: `worshipsync_human_auth=${response.cookies[0].value}` },
+  }), cookieResponse);
+  assert.equal(cookieResponse.payload?.authenticated, true);
+});
+
+test("revoked durable cookie does not fall back to a legacy in-memory human session", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const seedReq = createReq();
+  const { humanApiToken, userId, churchId } = await seedActiveHumanBearerForServerTests({
+    req: seedReq,
+    userId: "test_human_revoked_cookie_uid",
+    email: "human-revoked-cookie@example.com",
+    churchId: "test_human_revoked_cookie_church",
+  });
+  const bootstrapRes = createRes();
+  await authHandlers.getAuthMe(
+    createReq({
+      headers: { cookie: `worshipsync_human_auth=${humanApiToken}` },
+    }),
+    bootstrapRes,
+  );
+  const logoutRes = createRes();
+  await authHandlers.logout(
+    createReq({
+      headers: {
+        cookie: `worshipsync_human_auth=${humanApiToken}`,
+        "x-csrf-token": bootstrapRes.payload.csrfToken,
+      },
+    }),
+    logoutRes,
+  );
+  assert.equal(logoutRes.statusCode, 200);
+  assert.deepEqual(
+    logoutRes.clearedCookies.map(({ name }) => name),
+    ["worshipsync_sid", "worshipsync_human_auth"],
+  );
+
+  const res = createRes();
+  await authHandlers.getAuthMe(
+    createReq({
+      headers: { cookie: `worshipsync_human_auth=${humanApiToken}` },
+      session: {
+        auth: {
+          sessionKind: "human",
+          userId,
+          churchId,
+          issuedAt: Date.now(),
+        },
+        destroy(callback) {
+          callback?.();
+        },
+      },
+    }),
+    res,
+  );
+  assert.equal(res.payload?.authenticated, false);
+});
+
 test("logout revokes human API credential so Bearer no longer authenticates", async (t) => {
   if (skipUnlessHumanBearerSeedInMemory(t)) return;
   const session = {
@@ -431,6 +568,59 @@ test("logout revokes human API credential so Bearer no longer authenticates", as
   );
   assert.equal(afterRes.statusCode, 200);
   assert.equal(afterRes.payload?.authenticated, false);
+});
+
+test("logout revokes the presented credential without invalidating another session", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const first = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: "test_human_parallel_sessions_uid",
+    email: "human-parallel-sessions@example.com",
+    churchId: "test_human_parallel_sessions_church",
+  });
+  const second = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: first.userId,
+    email: "human-parallel-sessions@example.com",
+    churchId: first.churchId,
+  });
+  assert.notEqual(first.humanApiToken, second.humanApiToken);
+
+  const firstBootstrap = createRes();
+  await authHandlers.getAuthMe(
+    createReq({
+      headers: { cookie: `worshipsync_human_auth=${first.humanApiToken}` },
+    }),
+    firstBootstrap,
+  );
+  const logoutRes = createRes();
+  await authHandlers.logout(
+    createReq({
+      headers: {
+        cookie: `worshipsync_human_auth=${first.humanApiToken}`,
+        "x-csrf-token": firstBootstrap.payload.csrfToken,
+      },
+    }),
+    logoutRes,
+  );
+  assert.equal(logoutRes.statusCode, 200);
+
+  const firstAfterLogout = createRes();
+  await authHandlers.getAuthMe(
+    createReq({
+      headers: { cookie: `worshipsync_human_auth=${first.humanApiToken}` },
+    }),
+    firstAfterLogout,
+  );
+  const secondAfterLogout = createRes();
+  await authHandlers.getAuthMe(
+    createReq({
+      headers: { cookie: `worshipsync_human_auth=${second.humanApiToken}` },
+    }),
+    secondAfterLogout,
+  );
+  assert.equal(firstAfterLogout.payload?.authenticated, false);
+  assert.equal(secondAfterLogout.payload?.authenticated, true);
 });
 
 test("createSharedDataToken succeeds for valid human Bearer when Firebase Admin is configured", async (t) => {

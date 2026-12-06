@@ -1,4 +1,4 @@
-import { authenticatedApiFetch } from "../api/auth";
+import { authenticatedStreamFetch } from "../api/auth";
 
 export type AuthenticatedSseFailure =
   | { kind: "authentication"; status: 401 }
@@ -13,6 +13,8 @@ export type AuthenticatedSseHandlers = {
   onMessage: (data: string) => void;
   onError: (failure: AuthenticatedSseFailure) => void;
 };
+
+export type AuthenticatedSsePath = string | (() => string);
 
 const INITIAL_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 30000;
@@ -73,7 +75,7 @@ const parseEventStream = async (
  * and workstation headers as ordinary authenticated API requests.
  */
 export const connectAuthenticatedSse = (
-  path: string,
+  path: AuthenticatedSsePath,
   handlers: AuthenticatedSseHandlers,
   extraHeaders?: Record<string, string>,
 ) => {
@@ -102,11 +104,15 @@ export const connectAuthenticatedSse = (
 
     let response: Response;
     try {
-      response = await authenticatedApiFetch(path, {
+      response = await authenticatedStreamFetch(
+        typeof path === "function" ? path() : path,
+        {
         method: "GET",
         headers: { Accept: "text/event-stream" },
         signal: controller.signal,
-      }, extraHeaders);
+        },
+        extraHeaders,
+      );
     } catch {
       if (disposed || controller.signal.aborted) return;
       handlers.onError({ kind: "network" });
