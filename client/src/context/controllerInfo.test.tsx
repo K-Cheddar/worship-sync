@@ -38,6 +38,7 @@ jest.mock("../utils/startupDiagnostics", () => {
 const mockPouchInstances: Array<{
   name: string;
   get: jest.Mock;
+  close: jest.Mock;
   info: jest.Mock;
   put: jest.Mock;
   destroy: jest.Mock;
@@ -66,6 +67,7 @@ let completeInitialPullAutomatically = true;
 let localPouchConstructorFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
+const mockLocalDocsByName = new Map<string, Map<string, Record<string, unknown>>>();
 
 const createSyncHandle = (completeAfterSetup = false) => {
   const listeners = new Map<string, (value?: any) => void>();
@@ -87,10 +89,14 @@ jest.mock("pouchdb-browser", () => {
     if (name === localPouchConstructorFailureName) {
       throw new Error("Local PouchDB initialization failed");
     }
-    const localDocs = new Map<string, Record<string, unknown>>();
+    const localDocs = name.includes("storage-recovery-church")
+      ? mockLocalDocsByName.get(name) ?? new Map<string, Record<string, unknown>>()
+      : new Map<string, Record<string, unknown>>();
+    if (name.includes("storage-recovery-church")) mockLocalDocsByName.set(name, localDocs);
     const originalBulkDocs = jest.fn().mockResolvedValue([]);
     const instance = {
       name,
+      close: jest.fn().mockResolvedValue(undefined),
       get: jest.fn(async (id: string) => {
         if (
           id === "_local/worship-sync-initial-content-replication-v1" &&
@@ -205,6 +211,7 @@ describe("ControllerInfoProvider", () => {
     localPouchConstructorFailureName = null;
     deferredLocalItemSnapshot = null;
     verifiedCheckpointDatabaseNames.clear();
+    mockLocalDocsByName.clear();
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
     jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
     jest.mocked(startupDiagnostics.recordStartupDiagnostic).mockClear();
@@ -709,7 +716,7 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(initialPullHandles.length).toBeGreaterThan(0));
     const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
     localDb.originalBulkDocs.mockImplementation(async () => []);
-    const docs = Array.from({ length: 8 }, (_, index) => {
+    const docs = Array.from({ length: 52 }, (_, index) => {
       const ids = Array.from({ length: 1000 }, (_, depth) => `history-${depth}-${index}`);
       return {
         _id: "complex-document",
@@ -725,9 +732,9 @@ describe("controller replication 413 batch policy", () => {
       result = await localDb.bulkDocs({ docs, new_edits: false });
     });
 
-    expect(localDb.originalBulkDocs).toHaveBeenCalledTimes(2);
+    expect(localDb.originalBulkDocs).toHaveBeenCalledTimes(13);
     expect(localDb.originalBulkDocs.mock.calls.map(([request]) =>
-      (request as { docs: unknown[] }).docs.length)).toEqual([4, 4]);
+      (request as { docs: unknown[] }).docs.length)).toEqual(Array(13).fill(4));
     expect(result).toEqual([]);
     expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
       .toBe("writes-complete");
@@ -785,7 +792,14 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(1));
 
     view.rerender(renderForChurch("checkpoint-b"));
+    expect(initialPullHandles).toHaveLength(1);
+    expect(dbA.destroy).not.toHaveBeenCalled();
+    await act(async () => {
+      resumeFirstWrite([]);
+      await expect(pendingWriteA).rejects.toMatchObject({ name: "AbortError" });
+    });
     await waitFor(() => expect(initialPullHandles).toHaveLength(2));
+    await waitFor(() => expect(dbA.destroy).toHaveBeenCalledTimes(1));
     const pullB = initialPullHandles[1];
     const dbB = mockPouchInstances.find((instance) => instance.name === "worship-sync-checkpoint-b")!;
     act(() => pullB.emit("checkpoint", { start_next_batch: "sequence-b" }));
@@ -798,24 +812,88 @@ describe("controller replication 413 batch policy", () => {
     expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
       .toBe("writes-complete");
 
-    await act(async () => {
-      resumeFirstWrite([]);
-      await pendingWriteA;
-    });
-    expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(2);
+    expect(dbA.originalBulkDocs).toHaveBeenCalledTimes(1);
     act(() => {
       pullA.emit("checkpoint", { checkpoint: "sequence-a" });
       pullA.emit("complete", { ok: true });
     });
-    expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
-      .toBe("writes-complete");
+    expect(hasSuccessfulInitialContentReplication(dbB.name)).toBe(false);
 
     act(() => pullB.emit("checkpoint", { checkpoint: "sequence-b" }));
     expect(getReplicationDiagnosticsSnapshot(true).expensiveBatches.at(-1)?.outcome)
       .toBe("complete");
+    act(() => pullB.emit("complete", { ok: true }));
+    await waitFor(() => expect(hasSuccessfulInitialContentReplication(dbB.name)).toBe(true));
     view.unmount();
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
     jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
+  });
+
+  it("reopens the same local database once after a confirmed IndexedDB write failure", async () => {
+    completeInitialPullAutomatically = false;
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId: "storage-recovery-church",
+          database: "storage-recovery-church",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    const databaseName = "worship-sync-storage-recovery-church";
+    const originalDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    await originalDb.put({ _id: "pending-local-edit", content: "preserve" });
+    const idbFailure = Object.assign(new Error("IndexedDB write failed"), {
+      name: "indexed_db_went_bad",
+      status: 500,
+      reason: "UnknownError",
+    });
+    originalDb.originalBulkDocs.mockRejectedValueOnce(idbFailure);
+    const docs = Array.from({ length: 8 }, (_, index) => ({
+      _id: "complex-credit-document",
+      _rev: `1000-revision-${index}`,
+      _revisions: {
+        start: 1000,
+        ids: Array.from({ length: 1000 }, (_, depth) => `revision-${depth}-${index}`),
+      },
+    }));
+
+    await expect(originalDb.bulkDocs({ docs, new_edits: false })).rejects.toMatchObject({
+      name: "indexed_db_went_bad",
+    });
+    await act(async () => {
+      await initialPullHandles[0].emit("error", idbFailure);
+    });
+
+    await waitFor(() => expect(initialPullHandles).toHaveLength(2));
+    const reopenedDb = mockPouchInstances
+      .filter((instance) => instance.name === databaseName)
+      .at(-1)!;
+    expect(reopenedDb).not.toBe(originalDb);
+    expect(originalDb.close).toHaveBeenCalledTimes(1);
+    await expect(reopenedDb.get("pending-local-edit")).resolves.toMatchObject({
+      content: "preserve",
+    });
+    expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(false);
+
+    act(() => initialPullHandles[0].emit("complete", { ok: true }));
+    expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(false);
+    act(() => initialPullHandles[1].emit("complete", { ok: true }));
+    await waitFor(() => expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true));
+    view.unmount();
   });
 
   it("keeps a previously verified local database ready while the server is unavailable", async () => {

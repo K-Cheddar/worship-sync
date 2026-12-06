@@ -16,6 +16,8 @@ const stageLabels: Record<ControllerStartupInfo["stage"], string> = {
   "connecting-to-server": "Connecting to the server",
   "preparing-database-sync": "Preparing database synchronization",
   "synchronizing-database-content": "Synchronizing database content",
+  "processing-content-locally": "Processing content locally",
+  "recovering-local-storage": "Recovering local database access",
   "finalizing-initialization": "Finalizing initialization",
   reconnecting: "Reconnecting to the server",
   completed: "WorshipSync is ready",
@@ -111,7 +113,9 @@ export function DbStartupLoadingDetails({
         </p>
         <p>
           Progress: {" "}
-          {dbProgress === null ? (
+          {startupInfo.stage === "processing-content-locally" ? (
+            <span data-testid="startup-details-progress">Processing content locally</span>
+          ) : dbProgress === null ? (
             <span data-testid="startup-details-progress">Not yet measurable</span>
           ) : (
             <span className="text-orange-500" data-testid="startup-details-progress">

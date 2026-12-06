@@ -83,7 +83,17 @@ import {
   type StartupDatabaseKind,
   type StartupReplicationRun,
 } from "../utils/startupDiagnostics";
-import { installBoundedRevisionWrites } from "../utils/revisionReplication";
+import {
+  classifyLocalIndexedDbFailure,
+  installBoundedRevisionWrites,
+  waitForRevisionWritesIdle,
+  type LocalIndexedDbFailureClass,
+  type RevisionWriteLifecycle,
+} from "../utils/revisionReplication";
+
+const LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS = 120_000;
+const LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS = 1;
+const LOCAL_STORAGE_RECOVERY_BACKOFF_MS = 1_000;
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -118,6 +128,8 @@ export type ControllerStartupInfo = {
     | "connecting-to-server"
     | "preparing-database-sync"
     | "synchronizing-database-content"
+    | "processing-content-locally"
+    | "recovering-local-storage"
     | "finalizing-initialization"
     | "reconnecting"
     | "completed"
@@ -397,6 +409,8 @@ type StartupReplicationPhase =
   | "waiting"
   | "preparing"
   | "synchronizing"
+  | "processing"
+  | "recovering-local-storage"
   | "finalizing";
 
 const sanitizeStartupDiagnostic = (error: unknown): string => {
@@ -960,6 +974,15 @@ const ControllerInfoProvider = ({ children }: any) => {
   const initialContentRevisionWritesRef = useRef<ReturnType<
     typeof installBoundedRevisionWrites
   > | null>(null);
+  const retiredInitialContentRevisionWritesRef = useRef<RevisionWriteLifecycle | null>(null);
+  const contentStorageRecoveryRef = useRef<{
+    sessionKey: string;
+    attempts: number;
+  } | null>(null);
+  const localStorageWriteFailureRef = useRef<{
+    database: PouchDB.Database;
+    failureClass: LocalIndexedDbFailureClass;
+  } | null>(null);
   const initialContentCheckpointSettlementRef = useRef<
     ((outcome: "complete" | "cancelled" | "failure") => void) | null
   >(null);
@@ -978,6 +1001,12 @@ const ControllerInfoProvider = ({ children }: any) => {
     settleCheckpoints?.("cancelled");
     const revisionWrites = initialContentRevisionWritesRef.current;
     initialContentRevisionWritesRef.current = null;
+    revisionWrites?.cancel();
+    if (revisionWrites?.hasInFlightWrite) {
+      retiredInitialContentRevisionWritesRef.current = revisionWrites;
+    } else if (retiredInitialContentRevisionWritesRef.current === revisionWrites) {
+      retiredInitialContentRevisionWritesRef.current = null;
+    }
     revisionWrites?.restore();
     const replication = replicateRef.current;
     replicateRef.current = null;
@@ -1713,6 +1742,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     if (!shouldInitializeControllerData) return "idle";
     if (activeStartupMetadata.failure) return "failed";
     if (bootstrapReady) return "completed";
+    if (activeReplicationPhase === "recovering-local-storage") {
+      return "recovering-local-storage";
+    }
     if (connectionStatus.status === "retrying") {
       return localDatabaseReady
         ? "reconnecting"
@@ -1723,6 +1755,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     }
     if (activeReplicationPhase === "synchronizing") {
       return "synchronizing-database-content";
+    }
+    if (activeReplicationPhase === "processing") {
+      return "processing-content-locally";
     }
     if (activeReplicationPhase === "preparing") {
       return "preparing-database-sync";
@@ -2048,6 +2083,38 @@ const ControllerInfoProvider = ({ children }: any) => {
         syncRef.current?.cancel();
         await cancelInitialContentReplication();
         if (!isActivePull()) return;
+        const retiredWriter = retiredInitialContentRevisionWritesRef.current;
+        if (retiredWriter?.hasInFlightWrite) {
+          recordStartupDiagnostic("content", "local-write-retirement.waiting");
+          const previousWriteSettled = await waitForRevisionWritesIdle(
+            retiredWriter,
+            LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+          );
+          if (!isActivePull()) return;
+          if (!previousWriteSettled) {
+            const message =
+              "A local database write from an earlier sync is still pending. WorshipSync stopped sync to protect your saved data. Return to the app and reload to resume from the last completed checkpoint.";
+            pullActive = false;
+            recordStartupDiagnostic("content", "local-write-retirement.pending");
+            setConnectionStatus({
+              status: "failed",
+              retryCount: 0,
+              failureReason: "replication",
+              message,
+            });
+            setStartupFailure(sessionAtStart, {
+              kind: "local-storage",
+              message,
+              diagnostic: "An earlier local database write did not settle while the app was foregrounded",
+            });
+            void remoteDb.close();
+            return;
+          }
+          recordStartupDiagnostic("content", "local-write-retirement.settled");
+        }
+        if (retiredInitialContentRevisionWritesRef.current === retiredWriter) {
+          retiredInitialContentRevisionWritesRef.current = null;
+        }
         initialContentReplicationActivityRef.current?.release();
         const activePullActivity = trackContentReplication(localDb.name);
         pullActivity = activePullActivity;
@@ -2057,6 +2124,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         const progressForThisReplication = createReplicationProgressTracker();
         let lastObservedPendingChangeRows: number | null = null;
         const replicationOptions = REPLICATION_OPTIONS.content;
+        localStorageWriteFailureRef.current = null;
         initialPullDiagnosticRun = beginStartupReplication("content", {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
@@ -2068,6 +2136,40 @@ const ControllerInfoProvider = ({ children }: any) => {
           {
             // An accepted write stays bound to this local database and is allowed to finish
             // even if its pull is retired; the event handlers below suppress stale results.
+            onTransactionStart: (_documentCount, bounded) => {
+              if (!isActivePull()) return;
+              if (bounded) setReplicationPhase(sessionAtStart, "processing");
+              noteStartupActivity(sessionAtStart);
+              void waitForRevisionWritesIdle(
+                revisionWrites,
+                LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+              ).then((settled) => {
+                if (settled || !isActivePull()) return;
+                pullActive = false;
+                recordStartupDiagnostic("content", "local-write-stall.foreground-timeout", {
+                  timeoutMs: LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+                  bounded,
+                });
+                const message =
+                  "A local database write is still pending, so WorshipSync stopped synchronization to protect your saved data. Reload to resume from the last completed checkpoint.";
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: 0,
+                  failureReason: "replication",
+                  message,
+                });
+                setStartupFailure(sessionAtStart, {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: "A local database write remained pending for two minutes of foreground time",
+                });
+                void cancelInitialContentReplication().catch((cancelError) => {
+                  recordStartupDiagnostic("content", "local-write-stall.cancel-failed", {
+                    error: sanitizeStartupDiagnostic(cancelError),
+                  });
+                });
+              });
+            },
             onBatchStart: (summary, boundedWriteProcessingActivated) => {
               if (!isActivePull()) return undefined;
               const fetchHeadersDurationMs = Math.max(
@@ -2100,6 +2202,15 @@ const ControllerInfoProvider = ({ children }: any) => {
                 );
               }
             },
+            onWriteFailure: (error) => {
+              const failureClass = classifyLocalIndexedDbFailure(error);
+              if (failureClass) {
+                localStorageWriteFailureRef.current = {
+                  database: localDb,
+                  failureClass,
+                };
+              }
+            },
             onBatchFinish: (token, summary, metrics, outcome) => {
               if (!token || typeof token !== "object" || !("summary" in token))
                 return;
@@ -2112,6 +2223,10 @@ const ControllerInfoProvider = ({ children }: any) => {
                   "cancelled",
                 );
                 return;
+              }
+              if (outcome === "complete") {
+                setReplicationPhase(sessionAtStart, "synchronizing");
+                noteStartupActivity(sessionAtStart, true);
               }
               finishReplicationBatchDiagnostics(
                 diagnosticToken,
@@ -2255,16 +2370,145 @@ const ControllerInfoProvider = ({ children }: any) => {
             if (!isActivePull()) return;
             initialPullDiagnosticRun?.finish("error");
             settlePendingCheckpointTokens("failure");
-            if (initialContentRevisionWritesRef.current === revisionWrites) {
-              revisionWrites.restore();
-              initialContentRevisionWritesRef.current = null;
-            }
             if (!isCurrentSession()) return;
             pullFailed = true;
             console.error(
               "Replication error:",
               sanitizeStartupDiagnostic(error),
             );
+            const localStorageFailure =
+              localStorageWriteFailureRef.current?.database === localDb
+                ? localStorageWriteFailureRef.current.failureClass
+                : classifyLocalIndexedDbFailure(error);
+            if (localStorageWriteFailureRef.current?.database === localDb) {
+              localStorageWriteFailureRef.current = null;
+            }
+            if (localStorageFailure) {
+              pullActive = false;
+              if (
+                initialContentCheckpointSettlementRef.current ===
+                settlePendingCheckpointTokens
+              ) {
+                initialContentCheckpointSettlementRef.current = null;
+              }
+              const recovery = contentStorageRecoveryRef.current;
+              const recoveryAttempts = recovery?.sessionKey === sessionAtStart
+                ? recovery.attempts
+                : 0;
+              if (recoveryAttempts >= LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS) {
+                const message =
+                  "WorshipSync couldn't recover local database writes after another storage error. Your local data was left in place. Reload WorshipSync to try again. If this continues, contact support.";
+                recordStartupDiagnostic("content", "local-storage.recovery.exhausted", {
+                  failureClass: localStorageFailure,
+                });
+                await cancelInitialContentReplication();
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: recoveryAttempts,
+                  failureReason: "replication",
+                  message,
+                });
+                setStartupFailure(sessionAtStart, {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: localStorageFailure,
+                });
+                return;
+              }
+              contentStorageRecoveryRef.current = {
+                sessionKey: sessionAtStart,
+                attempts: recoveryAttempts + 1,
+              };
+              recordStartupDiagnostic("content", "local-storage.recovery.started", {
+                attempt: recoveryAttempts + 1,
+                failureClass: localStorageFailure,
+                backoffMs: LOCAL_STORAGE_RECOVERY_BACKOFF_MS,
+              });
+              setReplicationPhase(sessionAtStart, "recovering-local-storage");
+              setConnectionStatus({ status: "retrying", retryCount: recoveryAttempts + 1 });
+              noteStartupActivity(sessionAtStart, true);
+              await cancelInitialContentReplication();
+              if (remoteDbRef.current === remoteDb) remoteDbRef.current = null;
+              if (globalRemoteContentDb === remoteDb) globalRemoteContentDb = undefined;
+              void remoteDb.close();
+              const writeSettled = await waitForRevisionWritesIdle(
+                revisionWrites,
+                LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+              );
+              if (!isCurrentSession()) return;
+              if (!writeSettled) {
+                const message =
+                  "A local database write is still pending, so WorshipSync stopped automatic recovery to protect your saved data. Return to the app and reload to resume from the last completed checkpoint.";
+                recordStartupDiagnostic("content", "local-storage.recovery.pending", {
+                  failureClass: localStorageFailure,
+                });
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: recoveryAttempts + 1,
+                  failureReason: "replication",
+                  message,
+                });
+                setStartupFailure(sessionAtStart, {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: "The affected local database write has not settled",
+                });
+                return;
+              }
+              try {
+                await localDb.close();
+                if (!isCurrentSession() || db !== localDb) return;
+                await new Promise<void>((resolve) =>
+                  setTimeout(resolve, LOCAL_STORAGE_RECOVERY_BACKOFF_MS),
+                );
+                if (!isCurrentSession() || db !== localDb) return;
+                const reopenedDb = new PouchDB(localDb.name);
+                await reopenedDb.info();
+                if (!isCurrentSession() || db !== localDb) {
+                  await reopenedDb.close();
+                  return;
+                }
+                recordLocalDatabaseOpen("content", reopenedDb);
+                setGlobalContentDatabase(reopenedDb, {
+                  databaseKey: activeDatabaseKey,
+                  churchId: churchId || "",
+                  accountId: contentAccountId,
+                });
+                setDb(reopenedDb);
+                setIsDbSetup(true);
+                setDbProgress(null);
+                recordStartupDiagnostic("content", "local-storage.recovery.completed", {
+                  attempt: recoveryAttempts + 1,
+                  failureClass: localStorageFailure,
+                });
+                noteStartupActivity(sessionAtStart, true);
+              } catch (reopenError) {
+                const message =
+                  "WorshipSync couldn't reopen the local database after a storage error. Your local data was left in place. Reload WorshipSync to try again. If this continues, contact support.";
+                recordStartupDiagnostic("content", "local-storage.recovery.failed", {
+                  attempt: recoveryAttempts + 1,
+                  failureClass: localStorageFailure,
+                  error: sanitizeStartupDiagnostic(reopenError),
+                });
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: recoveryAttempts + 1,
+                  failureReason: "replication",
+                  message,
+                });
+                setStartupFailure(sessionAtStart, {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: sanitizeStartupDiagnostic(reopenError),
+                });
+              }
+              return;
+            }
+            if (initialContentRevisionWritesRef.current === revisionWrites) {
+              revisionWrites.cancel();
+              revisionWrites.restore();
+              initialContentRevisionWritesRef.current = null;
+            }
             if (error.status === 401 || error.status === 403) {
               await recoverInitialReplicationSession();
               return;
@@ -2498,6 +2742,8 @@ const ControllerInfoProvider = ({ children }: any) => {
     isSequentialStartup,
     databaseSessionKey,
     activeDatabaseKey,
+    churchId,
+    contentAccountId,
     broadcastDatabaseKey,
     isGuestSession,
     initialPullRestartVersion,
@@ -2759,6 +3005,16 @@ const ControllerInfoProvider = ({ children }: any) => {
     await syncRef.current?.cancel();
     await bibleSyncRef.current?.cancel();
     await cancelInitialContentReplication();
+    const retiredWriter = retiredInitialContentRevisionWritesRef.current;
+    const retiredWriteSettled = retiredWriter?.hasInFlightWrite
+      ? await waitForRevisionWritesIdle(
+        retiredWriter,
+        LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+      )
+      : true;
+    if (retiredWriteSettled && retiredInitialContentRevisionWritesRef.current === retiredWriter) {
+      retiredInitialContentRevisionWritesRef.current = null;
+    }
     await bibleReplicateRef.current?.cancel();
     manualContentPullRef.current?.cancel();
     contentSyncActivityRef.current?.release();
@@ -2772,13 +3028,20 @@ const ControllerInfoProvider = ({ children }: any) => {
       globalRemoteContentDb = undefined;
     }
     remoteDbRef.current = null;
-    if (contentOwnerAtTeardown && contentDatabaseAtTeardown) {
+    if (retiredWriteSettled && contentOwnerAtTeardown && contentDatabaseAtTeardown) {
       await flushContentDatabaseBeforeTeardown(
         contentOwnerAtTeardown,
         contentDatabaseAtTeardown,
       );
     }
-    setGlobalContentDatabase(undefined);
+    if (retiredWriteSettled) {
+      setGlobalContentDatabase(undefined);
+    } else {
+      recordStartupDiagnostic("content", "local-write-retirement.teardown-pending");
+      globalDb = undefined;
+      globalRemoteContentDb = undefined;
+      setActiveContentDatabase(null);
+    }
     globalBibleDb = undefined;
     setDb(undefined);
     setDbProgress(null);
@@ -2790,9 +3053,39 @@ const ControllerInfoProvider = ({ children }: any) => {
     });
     dispatch({ type: "RESET_INITIALIZATION" });
 
-    if (mainDb) {
+    if (mainDb && retiredWriteSettled) {
       await mainDb.destroy().catch((e) => {
         console.error(e);
+      });
+    } else if (mainDb && retiredWriter) {
+      // Keep teardown finite. Once the old writer settles, finish the existing
+      // logout cleanup against its original, now-unowned database.
+      void retiredWriter.whenIdle().then(async () => {
+        if (retiredInitialContentRevisionWritesRef.current === retiredWriter) {
+          retiredInitialContentRevisionWritesRef.current = null;
+        }
+        const replacementOwnsSameDatabaseName = () =>
+          Boolean(globalDb && globalDb !== mainDb && globalDb.name === mainDb.name);
+        if (replacementOwnsSameDatabaseName()) {
+          recordStartupDiagnostic("content", "local-write-retirement.teardown-skipped-reused-database");
+          return;
+        }
+        if (contentOwnerAtTeardown && contentDatabaseAtTeardown) {
+          await flushContentDatabaseBeforeTeardown(
+            contentOwnerAtTeardown,
+            contentDatabaseAtTeardown,
+          );
+        }
+        if (replacementOwnsSameDatabaseName()) {
+          recordStartupDiagnostic("content", "local-write-retirement.teardown-skipped-reused-database");
+          return;
+        }
+        await mainDb.destroy();
+        recordStartupDiagnostic("content", "local-write-retirement.teardown-completed");
+      }).catch((error) => {
+        recordStartupDiagnostic("content", "local-write-retirement.teardown-failed", {
+          error: sanitizeStartupDiagnostic(error),
+        });
       });
     }
     if (bibleDbInstance) {

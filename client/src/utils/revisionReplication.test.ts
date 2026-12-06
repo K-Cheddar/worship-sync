@@ -2,9 +2,11 @@ import {
   BOUNDED_REVISION_MIN_LEAVES,
   BOUNDED_REVISION_MIN_METADATA_COMPLEXITY,
   BOUNDED_REVISION_WRITE_LIMIT,
+  classifyLocalIndexedDbFailure,
   installBoundedRevisionWrites,
   planRevisionWrites,
   summarizeIncomingRevisions,
+  waitForRevisionWritesIdle,
   type IncomingRevisionDocument,
 } from "./revisionReplication";
 
@@ -29,6 +31,38 @@ const revision = (
 }) as TestRevisionDocument;
 
 describe("incoming revision complexity", () => {
+  it("classifies only known IndexedDB write failures", () => {
+    expect(classifyLocalIndexedDbFailure({ name: "indexed_db_went_bad", status: 500 }))
+      .toBe("indexeddb-global-failure");
+    expect(classifyLocalIndexedDbFailure({ name: "UnknownError", status: 500 }))
+      .toBe("indexeddb-global-failure");
+    expect(classifyLocalIndexedDbFailure({ name: "InvalidStateError" }))
+      .toBe("indexeddb-transaction-state");
+    expect(classifyLocalIndexedDbFailure({ name: "AbortError" })).toBeNull();
+    expect(classifyLocalIndexedDbFailure(new Error("network unavailable"))).toBeNull();
+  });
+
+  it("reports a foreground stall without claiming or causing transaction abort", async () => {
+    jest.useFakeTimers();
+    let finishWrite: (() => void) | undefined;
+    const writer = {
+      hasInFlightWrite: true,
+      whenIdle: () => new Promise<void>((resolve) => { finishWrite = resolve; }),
+    };
+    let settled = false;
+    const waiting = waitForRevisionWritesIdle(writer, 100).then((idle) => {
+      settled = true;
+      return idle;
+    });
+
+    jest.advanceTimersByTime(100);
+    await expect(waiting).resolves.toBe(false);
+    expect(settled).toBe(true);
+    expect(writer.hasInFlightWrite).toBe(true);
+    finishWrite?.();
+    jest.useRealTimers();
+  });
+
   it("keeps ordinary documents together even when the batch contains many unique IDs", () => {
     const docs = Array.from({ length: 150 }, (_, index) => revision(`ordinary-${index}`, `hash-${index}`, 5));
     const plan = planRevisionWrites(docs);
@@ -53,6 +87,33 @@ describe("incoming revision complexity", () => {
     expect(plan.summary.estimatedMetadataComplexity).toBe(175_000);
     expect(plan.boundedDocuments).toHaveLength(1);
     expect(plan.boundedDocuments[0].documents).toHaveLength(175);
+  });
+
+  it("keeps the measured 28-leaf workload in one bulk write", () => {
+    const conflictDepths = [1000, ...Array.from({ length: 26 }, () => 528), 537];
+    const conflictedLeaves = conflictDepths.map((depth, index) =>
+      revision("moderate-credits", `revision-${index}`, depth));
+    const ordinaryDocuments = Array.from({ length: 74 }, (_, index) =>
+      revision(`ordinary-${index}`, `ordinary-revision-${index}`, 1));
+    const plan = planRevisionWrites([...conflictedLeaves, ...ordinaryDocuments]);
+
+    expect(plan.summary.uniqueDocumentCount).toBe(75);
+    expect(plan.summary.incomingLeafRevisionCount).toBe(102);
+    expect(plan.summary.maxLeafCountPerDocument).toBe(28);
+    expect(plan.summary.maxRevisionHistoryDepth).toBe(1000);
+    expect(plan.summary.estimatedMetadataComplexity).toBe(15_339);
+    expect(plan.boundedDocuments).toHaveLength(0);
+    expect(plan.ordinaryDocuments).toHaveLength(102);
+  });
+
+  it("bounds only revision metadata above the measured 50,000-complexity cutoff", () => {
+    const belowCutoff = Array.from({ length: 40 }, (_, index) =>
+      revision("large-but-ordinary", `below-${index}`, 1000));
+    const aboveCutoff = Array.from({ length: 51 }, (_, index) =>
+      revision("extreme-conflicts", `above-${index}`, 1000));
+
+    expect(planRevisionWrites(belowCutoff).boundedDocuments).toHaveLength(0);
+    expect(planRevisionWrites(aboveCutoff).boundedDocuments[0].documents).toHaveLength(51);
   });
 
   it("counts tombstones as incoming revisions and does not serialize document bodies", () => {
@@ -100,7 +161,7 @@ describe("bounded incoming revision writes", () => {
     const { database, bulkDocs } = createDatabase();
     const docs = Array.from({ length: 150 }, (_, index) => revision(`ordinary-${index}`, `hash-${index}`, 5));
     const request = { docs, new_edits: false };
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, minMetadataComplexity: 8_000 });
 
     await database.bulkDocs(request);
 
@@ -120,7 +181,9 @@ describe("bounded incoming revision writes", () => {
       ...Array.from({ length: 7 }, (_, index) => revision("complex", `e-${index}`, 1000)),
     ];
     const onTransaction = jest.fn();
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onTransaction });
+    const processor = installBoundedRevisionWrites(database, {
+      writeLimit: 4, minMetadataComplexity: 8_000, onTransaction,
+    });
 
     const response = await database.bulkDocs({ docs, new_edits: false });
 
@@ -141,7 +204,7 @@ describe("bounded incoming revision writes", () => {
       ...(index === 7 ? { _deleted: true } : {}),
       ...(index === 0 ? { _attachments: { file: { stub: true, digest: "md5-local" } } } : {}),
     }));
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, minMetadataComplexity: 8_000 });
 
     await database.bulkDocs({ docs, new_edits: false });
 
@@ -171,7 +234,9 @@ describe("bounded incoming revision writes", () => {
       1000,
       index === 11 ? { _deleted: true } : {},
     ));
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchFinish });
+    const processor = installBoundedRevisionWrites(database, {
+      writeLimit: 4, minMetadataComplexity: 8_000, onBatchFinish,
+    });
     let checkpoint = "sequence-before";
     const replicateBatch = async () => {
       const rows = await database.bulkDocs({ docs, new_edits: false });
@@ -208,7 +273,9 @@ describe("bounded incoming revision writes", () => {
     bulkDocs.mockImplementationOnce(async () => [denied]);
     const onBatchFinish = jest.fn();
     const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchFinish });
+    const processor = installBoundedRevisionWrites(database, {
+      writeLimit: 4, minMetadataComplexity: 8_000, onBatchFinish,
+    });
 
     await expect(database.bulkDocs({ docs, new_edits: false })).resolves.toEqual([denied]);
 
@@ -230,6 +297,7 @@ describe("bounded incoming revision writes", () => {
     const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
     const processor = installBoundedRevisionWrites(database, {
       writeLimit: 4,
+      minMetadataComplexity: 8_000,
       isCancelled: () => cancelled,
       onBatchFinish,
     });
@@ -241,10 +309,40 @@ describe("bounded incoming revision writes", () => {
     processor.restore();
   });
 
+  it("lets an entered write settle, then stops before the next transaction after cancel and restore", async () => {
+    const { database, bulkDocs } = createDatabase();
+    let finishFirstWrite: ((rows: unknown[]) => void) | undefined;
+    let notifyFirstWriteStarted: (() => void) | undefined;
+    const firstWriteStarted = new Promise<void>((resolve) => {
+      notifyFirstWriteStarted = resolve;
+    });
+    bulkDocs.mockImplementationOnce(() => new Promise((resolve) => {
+      finishFirstWrite = resolve;
+      notifyFirstWriteStarted?.();
+    }));
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, minMetadataComplexity: 8_000 });
+
+    const write = database.bulkDocs({ docs, new_edits: false });
+    await firstWriteStarted;
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+    expect(processor.hasInFlightWrite).toBe(true);
+
+    processor.cancel();
+    processor.restore();
+    const idle = processor.whenIdle();
+    finishFirstWrite?.([]);
+
+    await expect(write).rejects.toMatchObject({ name: "AbortError" });
+    await expect(idle).resolves.toBeUndefined();
+    expect(processor.hasInFlightWrite).toBe(false);
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+  });
+
   it("only wraps new_edits:false writes and can be cancelled explicitly", async () => {
     const { database, bulkDocs } = createDatabase();
     const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, minMetadataComplexity: 8_000 });
 
     await database.bulkDocs({ docs, new_edits: true });
     processor.cancel();
@@ -254,10 +352,25 @@ describe("bounded incoming revision writes", () => {
     processor.restore();
   });
 
+  it("unwinds restored wrappers without replacing a newer wrapper", () => {
+    const { database, bulkDocs } = createDatabase();
+    const first = installBoundedRevisionWrites(database);
+    const firstWrapper = database.bulkDocs;
+    const second = installBoundedRevisionWrites(database);
+    const secondWrapper = database.bulkDocs;
+
+    first.restore();
+    expect(database.bulkDocs).toBe(secondWrapper);
+    second.restore();
+
+    expect(database.bulkDocs).toBe(bulkDocs);
+    expect(database.bulkDocs).not.toBe(firstWrapper);
+  });
+
   it("uses the bulk options new_edits value before the request body value", async () => {
     const { database, bulkDocs } = createDatabase();
     const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
-    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, minMetadataComplexity: 8_000 });
 
     await database.bulkDocs({ docs, new_edits: false }, { new_edits: true });
     expect(bulkDocs).toHaveBeenCalledTimes(1);
@@ -271,6 +384,7 @@ describe("bounded incoming revision writes", () => {
     const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
     const processor = installBoundedRevisionWrites(database, {
       writeLimit: 4,
+      minMetadataComplexity: 8_000,
       onBatchStart: () => { throw new Error("diagnostic failure"); },
       onTransaction: () => { throw new Error("metric failure"); },
       onBatchFinish: () => { throw new Error("reporting failure"); },

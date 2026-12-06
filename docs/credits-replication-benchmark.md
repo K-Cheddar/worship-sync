@@ -3,6 +3,8 @@
 **Date:** November 27, 2026  
 **Runtime:** Chromium 156, PouchDB 9.0.0, fresh IndexedDB targets, local HTTP fixture handler
 
+**Current-policy update (December 5, 2026):** The 8,000-complexity selection threshold below was the initial setting. Follow-up 28-, 40-, 80-, and 175-leaf measurements moved the production threshold to 50,000. See [initial sync performance and reliability hotfix](initial-sync-performance-reliability-hotfix.md) for the current comparison and limits of the evidence.
+
 ## Exact fixture and safety
 
 One authenticated GET retrieved the authorized `open_revs=all&revs=true` response for the credits document. The fixture is saved outside the repository at `%LOCALAPPDATA%\Temp\worshipsync-credits-eliathah-open-revs.json`. The production connection was closed immediately afterward. The benchmark used only that local file, fresh disposable browser IndexedDB databases, and a request-intercepted local CouchDB-style endpoint. It made no production replication or checkpoint request and did not write to the source document.
@@ -38,7 +40,7 @@ Ordinary batches still require a metadata-only pass to estimate revision complex
 
 Only content initial pulls use the new processor. Existing content `batch_size: 150`, `batches_limit: 15`, Bible `1000 x 25`, and live-sync settings remain unchanged.
 
-A revision group is bounded when it has at least 8 distinct incoming leaf revisions **and** the sum of their revision-history depths is at least 8,000. The history estimate is the sum of incoming `_revisions.ids.length` values (or `_rev` generations when ancestry metadata is unavailable); it is a workload heuristic, not a count of unique tree nodes. Bounded groups are written sequentially in chunks of four. Other documents remain in the original bulk write. Winning-revision selection, tombstones, attachments, losing leaves and history are passed through unchanged. A retryable write failure or cancellation rejects the bulk write so PouchDB cannot checkpoint while writes are incomplete. Permission-denied rows are returned to PouchDB after all chunks finish, preserving its existing denied-event handling.
+A revision group is currently bounded when it has at least 8 distinct incoming leaf revisions **and** the sum of their revision-history depths is at least 50,000. The earlier exact-fixture matrix above used the 8,000 threshold; all 175-leaf exact-fixture runs still qualify at the current threshold. The history estimate is the sum of incoming `_revisions.ids.length` values (or `_rev` generations when ancestry metadata is unavailable); it is a workload heuristic, not a count of unique tree nodes. Bounded groups are written sequentially in chunks of four. Other documents remain in the original bulk write. Winning-revision selection, tombstones, attachments, losing leaves and history are passed through unchanged. A retryable write failure or cancellation rejects the bulk write so PouchDB cannot checkpoint while writes are incomplete. Permission-denied rows are returned to PouchDB after all chunks finish, preserving its existing denied-event handling.
 
 `client/src/utils/revisionReplication.test.ts` covers ordinary fast-path behavior, threshold selection, PouchDB's `new_edits: false` result semantics, tombstones, attachments, failed writes, denied rows and cancellation. The interrupted/resumed fixture run verifies all 175 leaves and confirms a zero-write warm pull.
 
