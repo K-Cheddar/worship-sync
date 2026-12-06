@@ -113,6 +113,7 @@ const SongLibrary = lazyRoute(() => import("./pages/SongLibrary"));
 
 // Planning / people
 const MySchedule = lazyRoute(() => import("./pages/MySchedule"));
+const More = lazyRoute(() => import("./pages/More"));
 const Account = lazyRoute(() => import("./pages/Account"));
 const Resources = lazyRoute(() => import("./pages/Resources"));
 const TeamsAndServices = lazyRoute(
@@ -388,6 +389,14 @@ export const AppRoutes = () => {
                 element={
                   <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
                     <Home />
+                  </AuthGate>
+                }
+              />
+              <Route
+                path="/more"
+                element={
+                  <AuthGate allowedKinds={["human", "workstation"]} allowGuest>
+                    <More />
                   </AuthGate>
                 }
               />

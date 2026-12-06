@@ -2,12 +2,13 @@
 
 - **Branch:** `in-progress-2`
 - **Phase 1 closeout review date:** December 5, 2026
-**Scope:** Correctness, data safety, shared access, responsive behavior, and capability messaging. Phase 2 and later work is proposed only; do not begin it until Phase 1 has been reviewed.
+**Current phase:** Phase 2 implementation on `in-progress-2`. Phase 1 remains complete; Phases 3–6 remain proposed.
+**Scope:** Shared responsive navigation, Home, onboarding, and application-shell improvements, while preserving Phase 1 correctness and existing permissions.
 
 ## Roadmap
 
-1. **UX correctness, safety, and shared experience foundation** — protect unfinished work, persist reviewed metadata, correct access and capability messaging, improve search/library states, and verify responsive interactions. This is the current phase.
-2. **Shared responsive mobile navigation, Home, onboarding, and application shell** — organize entry points and onboarding around available space, session, permission, and capability while retaining one shared application shell.
+1. **UX correctness, safety, and shared experience foundation** — protect unfinished work, persist reviewed metadata, correct access and capability messaging, improve search/library states, and verify responsive interactions. **Complete; see Phase 1 closeout below.**
+2. **Shared responsive mobile navigation, Home, onboarding, and application shell** — organize entry points and onboarding around available space, session, permission, and capability while retaining one shared application shell. **Current phase.**
 3. **Song Library browsing, song details, creation, and service-plan integration redesign** — improve the full library and details experience and make the create/import/attach journey easier to use on phones and tablets.
 4. **Mobile-first lyrics editing, arrangement editing, and synchronization confidence** — make editing comfortable at phone widths and show clear local-save, sync, and recovery status without weakening existing conflict handling.
 5. **Native integration and platform-specific polish** — verify and improve native lifecycle, secure storage, SQLite, app update, and device integration where a true platform capability calls for it.
@@ -106,10 +107,59 @@ Closeout results recorded December 5, 2026:
 - Ongoing Song V2 work remains a compatibility boundary. Phase 1 adds no persisted song fields and does not modify the V2 writer, codec, or migration.
 - No server API change or migration is required. A network-enabled full repository rerun remains outstanding because the Firestore-backed server test could not establish a connection. No Android device was attached, so Android device verification was not possible; iOS device verification was not available in this Windows environment. These are release verification blockers, not unresolved Phase 1 implementation findings.
 
-### Phase 2 recommendations
+### Phase 2 starting recommendations (historical)
 
 1. Observe the Phase 1 flow on physical mobile browsers and Android/iOS before redesigning Home or navigation.
 2. Research a single responsive shell that derives layout from space and destinations from existing permissions/capabilities.
 3. Preserve all supported native controller, overlay, auxiliary-output, and remote-control workflows in navigation and onboarding.
 4. Keep guest/sample-library messaging separate from a signed-in church library.
 5. Use the validated accessibility, startup, and draft-safety patterns from this phase; avoid broad visual redesign until those interaction contracts are accepted.
+
+## Phase 2 implementation record — December 6, 2026
+
+### Product decisions
+
+- The five primary destinations are **Home**, **Plans**, **Songs**, **Schedule**, and **More**. Plans opens Service Plans at `/teams-and-services/plans`; Schedule opens the signed-in user's My Schedule; Songs opens the Song Library.
+- Current Service Workspace (`/current-service`) and Current Service Viewer (`/current-service/view`) remain distinct. They appear in More when their existing capability and permission checks permit access.
+- The bottom bar is shared across mobile web, installed PWA, and Capacitor layouts at widths below 1024 CSS pixels. Desktop keeps the current menus, headers, and sidebars. The responsive breakpoint, not native-platform detection, selects the layout.
+- Plans is available to signed-in human sessions with service-plan view permission. Schedule is available to signed-in human sessions. Songs follows the current song-library capability and guest/workstation/human route rules. Home and More are available to guest, human, and operator workstation sessions; display sessions remain on their dedicated outputs.
+- The primary bar is hidden for authentication routes, the focused Song Library creation route, modal dialogs, presentation controllers, current-service surfaces, dedicated displays, public viewers, and accountless schedule links.
+- The existing Teams and Services and Church Administration mobile shortcut bars are replaced by shared primary navigation. Their nested route tabs, desktop sidebar links, URL mappings, pending-route behavior, and authorization checks remain.
+
+### Before and after
+
+**Before:** Common mobile workflows were entered through Home or separate feature-specific bottom bars. Home presented the same broad feature directory at phone widths as at desktop widths, and the entry page placed a long product overview before useful actions.
+
+**After:** Ordinary phone and tablet workflows have one persistent permission-aware navigation bar. Home leads with any authorized upcoming plan, the user's next assignment, a small set of role-relevant actions, and a saved-song-draft shortcut when available. Optional service and assignment lookups load independently and are omitted when empty or unavailable. More groups secondary presentation, service, church-management, and help destinations. The entry page presents branding, Sign in, and Explore the demo before its longer overview.
+
+### Shared behavior and boundaries
+
+- Responsive layout follows viewport width across browser, PWA, and native sessions. It does not change controller, display, synchronization, storage, or authorization architecture.
+- The established WorshipSync colors, typography, component library, minimum 44-pixel navigation targets, focus rings, and safe-area insets remain in use. Bottom navigation is suppressed while modal dialogs are active and on dedicated or focused routes.
+- Desktop Home keeps the existing feature directory and the desktop shell keeps its existing navigation. Controller, overlay, auxiliary, projector, monitor, stream, public-viewer, and accountless-schedule surfaces retain their specialized layouts.
+- Optional Home data is requested only for signed-in human users who can view service plans or their own schedule. Neither query blocks the Home shell, and the assignment result remains self-scoped through the existing endpoint.
+- The Phase 1 asynchronous service-plan attachment scope check remains covered by its targeted regression tests.
+
+### Verification record
+
+**Passing checks**
+
+- Targeted Jest: 11 suites and 187 tests passed across Home, App Entry, More, primary navigation, route access, application shells, account/Teams secondary tabs, and Phase 1 service-plan song attachment. The two Teams route-history tests updated for the shared bar also passed separately (2 passed, 139 skipped).
+- TypeScript (`npm run type-check`) and ESLint (`npm run lint:check`) passed.
+- Production builds passed for web (`npm run build`), Capacitor (`npm run build:capacitor`), and Electron (`npm run build:electron`). Vite reported chunks larger than 500 KB and a mixed static/dynamic import for `songV2Writer`; no before/after bundle benchmark was taken.
+- Responsive browser suites passed for Home/More/onboarding, account navigation, Teams/service plans/equipment, Song Library, and My Schedule. Covered phone widths from 320px, short and landscape viewports, tablets, and desktop widths through 1920px.
+- Rendered screenshots were inspected for Home at 320/390/768/1024/1440px, guest and volunteer Home, short and landscape Home, More, phone entry, actual sign-in, Song Library at 390/1024px, Teams at phone/desktop widths, and signed-in My Schedule at 390/1280px. Screenshots use synthetic fixture data, not production church data. Representative files: `client/node_modules/.cache/phase2-responsive-screenshots/home-320x844.png`, `home-guest-390x844.png`, `home-volunteer-390x844.png`, `home-short-390x500.png`, `home-landscape-844x390.png`, `more-390x844.png`, `entry-390x844.png`, `sign-in-390x844.png`, `my-schedule-390x844.png`, `my-schedule-1280x900.png`, `client/e2e/artifacts/navigation-320x568.png`, `client/e2e/artifacts/navigation-1440x900.png`, `client/node_modules/.cache/song-library-responsive-screenshots/song-library-390.png`, and `client/node_modules/.cache/song-library-responsive-screenshots/song-library-1024.png`.
+
+**Broader verification and remaining limits**
+
+- The full client Jest scan (`npm test -- --runInBand --silent`) was stopped before it completed. It first exposed a stale Teams test expectation for the old bottom-bar label; that expectation was corrected and its two affected tests passed. The scan also reported LRCLIB tests whose environment mock lacks `getApiUrl`, and mobile-PoC Jest discovery failures (`setImmediate` missing and a discovered suite with no Jest tests). These are outside Phase 2; the full-run result is not a pass.
+- No server code changed. The Phase 1 Firestore connectivity limitation remains; the long server/Firestore check was not repeated. Full repository checks therefore remain outstanding in a network-enabled environment.
+- Web browser tests and Capacitor/Electron builds are not physical device tests. Android and iOS safe areas, keyboard behavior, native back, PWA standalone behavior, and lifecycle behavior still need device review.
+- No before/after startup or interaction benchmark was available. Home's optional plan and assignment requests remain permission-scoped, self-scoped where applicable, and independent of the initial Home render.
+- No Phase 2-specific release blocker was found in the targeted checks. Native device review and a passing full repository/server run remain release sign-off items.
+
+### Phase 3 handoff
+
+1. Continue with the Song Library browsing, song details, creation, and plan-integration redesign using the shared responsive shell.
+2. Keep the full mobile lyrics editor and creation-method selection outside Phase 2.
+3. Revisit native lifecycle, Android back, PWA standalone, and iOS safe-area behavior on physical devices when available.

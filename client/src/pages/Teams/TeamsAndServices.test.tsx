@@ -1033,7 +1033,7 @@ describe("Teams", () => {
       });
     });
     expect(window.location.hash).toBe("#/teams-and-services/groups");
-    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Teams" })).toHaveAttribute("aria-current", "page");
+    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "More" })).toHaveAttribute("aria-current", "page");
     expect(within(screen.getByRole("navigation", { name: "Teams pages" })).getByRole("tab", { name: "Teams" })).toHaveAttribute("aria-selected", "true");
     expect((await screen.findAllByRole("button", { name: /Create team/i })).length).toBeGreaterThan(0);
   });
@@ -1051,7 +1051,7 @@ describe("Teams", () => {
 
     expect(window.location.hash).toBe("#/teams-and-services/messages");
     expect(screen.queryByRole("dialog", { name: "Menu" })).not.toBeInTheDocument();
-    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Scheduling" })).toHaveAttribute("aria-current", "page");
+    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "More" })).toHaveAttribute("aria-current", "page");
     expect(within(screen.getByRole("navigation", { name: "Scheduling pages" })).getByRole("tab", { name: "Messages" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getAllByRole("heading", { name: /Messages/ }).length).toBeGreaterThan(0);
     expect(screen.getByRole("status", { name: "Loading messages" })).toBeInTheDocument();

@@ -8,6 +8,7 @@ import FilteredItems from "../src/components/FilteredItems/FilteredItems";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext } from "../src/context/globalInfo";
 import { PresentationControllerModeProvider } from "../src/context/presentationControllerMode";
+import PrimaryNavigation from "../src/components/PrimaryNavigation/PrimaryNavigation";
 import { controllerProfilesSlice } from "../src/store/controllerProfilesSlice";
 import { createItemSlice } from "../src/store/createItemSlice";
 import type { DBItem, LibraryUsageContext } from "../src/types";
@@ -91,7 +92,7 @@ const Fixture = () => {
         <ControllerInfoContext.Provider value={controllerInfo}>
           <PresentationControllerModeProvider>
             <MemoryRouter initialEntries={[standalone ? "/song-library" : "/controller"]}>
-              <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white">
+              <main className={`flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white ${standalone ? "pb-[calc(64px_+_env(safe-area-inset-bottom))] lg:pb-0" : ""}`}>
                 <header className="flex h-12 shrink-0 items-center border-b border-gray-700 px-4">
                   <h1 className="text-base font-semibold">
                     {standalone ? "Song Library" : "Controller Item Library"}
@@ -113,6 +114,11 @@ const Fixture = () => {
                     hideHeading={standalone}
                   />
                 </div>
+                {standalone ? (
+                  <GlobalInfoContext.Provider value={{ ...globalInfo, loginState: "success", canViewServices: true } as any}>
+                    <PrimaryNavigation />
+                  </GlobalInfoContext.Provider>
+                ) : null}
               </main>
             </MemoryRouter>
           </PresentationControllerModeProvider>

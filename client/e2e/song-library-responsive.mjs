@@ -36,6 +36,10 @@ try {
   page.on("pageerror", (error) => pageErrors.push(error.message));
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html");
 
+  const primaryNavigation = page.getByRole("navigation", { name: "Primary navigation" });
+  assert.equal(await primaryNavigation.getByRole("link").count(), 5);
+  assert.equal(await primaryNavigation.getByRole("link", { name: "Songs", exact: true }).getAttribute("aria-current"), "page");
+
   const longTitle = "A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen";
   const longTitleButton = page.getByRole("button", { name: `View song details for ${longTitle}` });
   await longTitleButton.waitFor();
@@ -98,6 +102,11 @@ try {
   for (const width of [320, 360, 390, 430, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: 900 });
     await page.waitForTimeout(150);
+    assert.equal(await primaryNavigation.isVisible(), width < 1024, `shared primary navigation visibility at ${width}px`);
+    if (width < 1024) {
+      const destinations = await Promise.all((await primaryNavigation.getByRole("link").all()).map((link) => link.boundingBox()));
+      assert(destinations.every((bounds) => bounds && bounds.height >= 44), `shared navigation targets meet 44px at ${width}px`);
+    }
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
     assert.equal(overflow, false, `standalone library does not overflow at ${width}px`);
     await search.fill("Amazing Grace");

@@ -42,6 +42,7 @@ type RouteSessionContext = {
 const GUEST_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
 const GUEST_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
   "/song-library",
   "/overlay-controller",
   "/credits-editor",
@@ -75,6 +76,7 @@ const HUMAN_ALLOWED_PREFIXES = [
 ];
 const HUMAN_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
   "/resources",
   // Reachable by every authenticated human: an admin who is also
   // on a roster uses it, and omitting it made Electron route restore fall back
@@ -121,6 +123,7 @@ export const isWorkstationDisplaySurfacePath = (pathname: string): boolean =>
 
 const WORKSTATION_ALLOWED_EXACT = new Set([
   "/home",
+  "/more",
   "/overlay-controller",
   "/credits-editor",
   "/boards/controller",

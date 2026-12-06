@@ -9,7 +9,6 @@ import {
   Music2,
   ScrollText,
   Presentation,
-  UserRound,
   type LucideIcon,
 } from "lucide-react";
 import WorshipSyncWordmark from "../assets/WorshipSyncWordmark.png";
@@ -209,7 +208,7 @@ const AppEntry = () => {
 
   return (
     <AuthScreenMain extraMenuItems={installMenuItems}>
-      <div className="flex w-full max-w-3xl flex-col rounded-2xl border border-gray-500 bg-gray-800 p-6 sm:p-8">
+      <div className="flex w-full max-w-3xl flex-col rounded-2xl border border-gray-500 bg-gray-800 p-5 sm:p-8">
         {entryStep === "link" ? (
           <section aria-labelledby="entry-link-heading">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -281,24 +280,11 @@ const AppEntry = () => {
           </section>
         ) : (
           <>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                component="link"
-                to="/login"
-                variant="cta"
-                padding="px-4 py-2"
-                state={nextState}
-                disabled={isServerBackedModeDisabled}
-              >
-                Sign in
-              </Button>
-            </div>
-
             <div className="mt-6 flex flex-col items-center text-center">
               <div
                 role="img"
                 aria-label="WorshipSync"
-                className="mx-auto flex w-[220px] max-w-[42%] flex-col items-center gap-2 sm:max-w-[36%]"
+                className="mx-auto flex w-48 max-w-[72%] flex-col items-center gap-2 sm:w-[220px] sm:max-w-[36%]"
               >
                 <img
                   src={`${import.meta.env.BASE_URL}logo192.png`}
@@ -317,21 +303,42 @@ const AppEntry = () => {
                   loading="eager"
                 />
               </div>
-              <h1 className="mt-5 text-2xl font-semibold sm:text-3xl">
+              <h1 className="mt-4 text-2xl font-semibold sm:mt-5 sm:text-3xl">
                 {isStoredServerSessionBlocked
                   ? "Reconnect to continue"
                   : "Keep every part of worship in sync"}
               </h1>
-              <p className="mt-2 max-w-2xl text-sm text-gray-200 sm:text-base">
+              <p className="mt-2 max-w-2xl text-sm leading-relaxed text-gray-200 sm:text-base">
                 {isStoredServerSessionBlocked
                   ? "This device has a saved sign-in or link."
                   : "Prepare songs and services, run presentations, and keep your team connected."}
               </p>
+              <div className="mt-5 flex w-full max-w-sm flex-col gap-2 sm:max-w-md sm:flex-row sm:justify-center">
+                <Button
+                  component="link"
+                  to="/login"
+                  variant="cta"
+                  className="min-h-12 justify-center sm:min-w-36"
+                  state={nextState}
+                  disabled={isServerBackedModeDisabled}
+                >
+                  Sign in
+                </Button>
+                <Button
+                  component="button"
+                  type="button"
+                  variant="tertiary"
+                  className="min-h-12 justify-center border border-gray-500 sm:min-w-44"
+                  onClick={() => context?.enterGuestMode(guestDestination)}
+                >
+                  Explore the demo
+                </Button>
+              </div>
             </div>
 
             <section
               aria-labelledby="entry-product-heading"
-              className="mt-8 border-t border-gray-600/80 pt-6"
+              className="mt-6 hidden border-t border-gray-600/80 pt-6 sm:mt-8 sm:block"
             >
               <h2
                 id="entry-product-heading"
@@ -394,20 +401,6 @@ const AppEntry = () => {
                     Link with code
                   </Button>
                 ) : null}
-                <Button
-                  component="button"
-                  type="button"
-                  variant="secondary"
-                  svg={UserRound}
-                  iconSize="sm"
-                  gap="gap-2"
-                  className="w-full justify-center"
-                  onClick={() => {
-                    context?.enterGuestMode(guestDestination);
-                  }}
-                >
-                  Test as guest
-                </Button>
                 {isCreateChurchUiEnabled() ? (
                   <div className="sm:col-span-2">
                     <Button

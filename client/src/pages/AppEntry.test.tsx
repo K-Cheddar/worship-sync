@@ -176,7 +176,7 @@ describe("AppEntry", () => {
       "/login",
     );
     expect(
-      screen.getByRole("button", { name: /Test as guest/i }),
+      screen.getByRole("button", { name: /Explore the demo/i }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /Link with code/i }),
@@ -288,7 +288,7 @@ describe("AppEntry", () => {
     expect(
       screen.getByRole("button", { name: /Link with code/i }),
     ).toBeDisabled();
-    const guestDemo = screen.getByRole("button", { name: /Test as guest/i });
+    const guestDemo = screen.getByRole("button", { name: /Explore the demo/i });
     expect(guestDemo).toBeInTheDocument();
     expect(guestDemo).not.toBeDisabled();
 

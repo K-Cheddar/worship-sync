@@ -156,7 +156,7 @@ const AccountShell = () => {
       centerTitleOnMobile
       {...PAGE_APPEARANCES.churchAdministration}
       compactMobileToolbar
-      className="[--account-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--account-bottom-navigation-height)] lg:[--account-bottom-navigation-height:0px]"
+      showPrimaryNavigation
       toolbarLogos={toolbarLogos}
       churchName={churchNameTrimmed}
       scrollbarWidth={scrollbarWidth}

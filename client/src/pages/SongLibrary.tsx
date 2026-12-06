@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
+import PrimaryNavigation from "../components/PrimaryNavigation/PrimaryNavigation";
 import Button from "../components/Button/Button";
 import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import CreateItem from "../containers/CreateItem/CreateItem";
@@ -69,6 +70,7 @@ const SongLibrary = () => {
   const hasPersistedDraft = Boolean(readCreateItemDraft(draftOwner));
   const canResumeDraft = hasPersistedDraft || hasSuspendedDraft;
   const canEditSongs = canEditSongContent(globalInfo?.access);
+  const showPrimaryNavigation = !isCreating && !discardDraftConfirmationOpen && !songToOpen;
 
   useEffect(() => {
     setHasSuspendedDraft(false);
@@ -164,7 +166,7 @@ const SongLibrary = () => {
   };
 
   return (
-    <main className="flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white">
+    <main className={`flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white ${showPrimaryNavigation ? "pb-[calc(64px_+_env(safe-area-inset-bottom))]" : ""}`}>
       <header className="flex h-12 shrink-0 items-center gap-3 border-b border-gray-700 px-2 sm:px-4">
         <HomeToolbarMenu />
         <h1 className="min-w-0 flex-1 truncate text-center text-base font-semibold sm:text-lg">
@@ -240,6 +242,7 @@ const SongLibrary = () => {
           setDraftActionError("");
         }}
       />
+      <PrimaryNavigation hidden={!showPrimaryNavigation} />
     </main>
   );
 };

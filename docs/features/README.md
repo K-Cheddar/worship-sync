@@ -15,7 +15,7 @@ Keep these kinds of statements visibly separate:
 
 Do not mark agent-authored prose as confirmed merely because it is in this repository. Likewise, tests describe and enforce code expectations; they do not by themselves establish product approval. If a change to confirmed behavior is approved, update the contract and the regression tests that protect it in the same work.
 
-The [Teams and Services navigation contract](responsive-navigation.md) and [Church Administration navigation contract](church-administration-navigation.md) record their confirmed responsive shell organization and scope.
+The [Shared responsive application navigation contract](shared-responsive-navigation.md) records the Phase 2 primary destinations, breakpoint, visibility rules, Home and More behavior, and focused-surface exceptions. The [Teams and Services navigation contract](responsive-navigation.md) and [Church Administration navigation contract](church-administration-navigation.md) record their retained nested route-tab and desktop sidebar behavior under the shared shell.
 The [Current member identification contract](current-member-identification.md) records the confirmed identity resolution and presentation behavior for **You** markers across Teams and Services.
 The [Resources responsive browsing contract](resources.md) records the October 20, 2026 request for compact mobile browsing, shared file-type visuals, and existing permission-aware resource actions.
 The [Account Team Leads contract](account-team-leads.md) records account-scoped team leadership, personal routine email eligibility, and durable digest delivery confirmed on October 23, 2026.
