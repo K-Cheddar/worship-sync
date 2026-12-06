@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
-import { aggregateExitCode, E2E_SUITES, e2eSuiteInvocationArgs, evaluateApplicationWorkflowAccess, getReservedSchedulingTeamId, npmInvocation, redactText, runAggregateGroups, runSequential } from "./run-test-aggregate.mjs";
+import { aggregateExitCode, E2E_SCRIPT_INVENTORY, E2E_SUITES, e2eSuiteInvocationArgs, evaluateApplicationWorkflowAccess, getReservedSchedulingTeamId, npmInvocation, redactText, runAggregateGroups, runSequential } from "./run-test-aggregate.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -167,22 +167,27 @@ test("application permission preflight distinguishes smoke, scheduling, and cont
   );
 });
 
-test("maps each standalone client browser script exactly once and excludes auth workflows", async () => {
+test("maps every client E2E command exactly once to aggregate or explicit manual status", async () => {
   const rootPackage = JSON.parse(await readFile(resolve(repoRoot, "package.json"), "utf8"));
   const clientPackage = JSON.parse(await readFile(resolve(repoRoot, "client/package.json"), "utf8"));
   const clientScripts = Object.keys(clientPackage.scripts).filter((name) => name.startsWith("test:e2e:") && name !== "test:e2e:browser").sort();
   const mappedClientScripts = E2E_SUITES.filter((suite) => suite.client).map((suite) => suite.script).sort();
+  const inventoriedClientScripts = E2E_SCRIPT_INVENTORY.filter((suite) => suite.client).map((suite) => suite.script).sort();
   const mappedRootScripts = E2E_SUITES.filter((suite) => !suite.client).map((suite) => suite.script).sort();
 
-  assert.deepEqual(mappedClientScripts, clientScripts);
+  assert.deepEqual(inventoriedClientScripts, clientScripts);
+  assert.deepEqual(E2E_SCRIPT_INVENTORY.filter((suite) => suite.client && suite.status === "aggregate").map((suite) => suite.script).sort(), mappedClientScripts);
+  assert.deepEqual(E2E_SCRIPT_INVENTORY.filter((suite) => suite.client && suite.status === "manual").map((suite) => suite.script).sort(), ["test:e2e:credits-storage-sharing", "test:e2e:local-video-sharing"]);
   assert.deepEqual(mappedRootScripts, ["test:e2e:controller", "test:e2e:scheduling", "test:e2e:smoke"]);
-  assert.equal(new Set(E2E_SUITES.map((suite) => suite.script)).size, E2E_SUITES.length);
-  assert.equal(E2E_SUITES.length, 18);
+  assert.equal(new Set(E2E_SCRIPT_INVENTORY.map((suite) => suite.script)).size, E2E_SCRIPT_INVENTORY.length);
+  assert.equal(E2E_SUITES.length, 21);
   assert.ok(!E2E_SUITES.some((suite) => ["test:e2e:auth", "test:e2e:auth:refresh"].includes(suite.script)));
   assert.ok(!E2E_SUITES.some((suite) => suite.script.startsWith("test:e2e:auth:")));
   assert.ok(!E2E_SUITES.some((suite) => suite.script === "test:e2e:browser"));
   assert.ok(rootPackage.scripts["test:e2e:auth:validate"]);
   assert.ok(rootPackage.scripts["test:e2e:auth:refresh"]);
+  assert.ok(rootPackage.scripts["test:e2e:critical"]);
+  assert.ok(!E2E_SUITES.some((suite) => suite.script === "test:e2e:critical"));
 });
 
 test("uses the Node/npm CLI invocation that works from Windows shells", () => {

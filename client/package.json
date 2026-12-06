@@ -150,6 +150,8 @@
     "test:e2e:responsive-navigation:smoke": "node --import tsx e2e/responsive-navigation.mjs --smoke",
     "test:e2e:schedules-performance": "node e2e/schedules-performance.mjs",
     "test:e2e:schedule-staffing-responsive": "node e2e/schedules-performance.mjs --responsive-only",
+    "test:e2e:credits-storage-sharing": "node e2e/credits-storage-sharing.mjs",
+    "test:e2e:local-video-sharing": "node e2e/local-video-sharing.mjs",
     "test:e2e:browser": "npm run test:e2e:responsive-navigation && npm run test:e2e:board-controller-mobile && npm run test:e2e:schedule-quick-member",
     "eject": "vite eject",
     "lint": "eslint src --ext .ts,.tsx,.js,.jsx && eslint e2e --ext .mjs",

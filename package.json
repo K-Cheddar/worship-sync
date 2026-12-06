@@ -7,6 +7,8 @@
     "test": "npm run test:server",
     "test:quick": "node scripts/run-test-aggregate.mjs quick",
     "test:e2e:all": "node scripts/run-test-aggregate.mjs e2e",
+    "test:e2e:critical": "node --import tsx scripts/run-critical-e2e-wrapper.mjs",
+    "type-check:e2e:critical": "tsc --noEmit -p client/tsconfig.critical-e2e.json",
     "test:all": "node scripts/run-test-aggregate.mjs all",
     "test:dev:android-network": "node --test scripts/dev-android-network.test.mjs scripts/dev-safe.test.mjs",
     "test:aggregate-runner": "node --test scripts/run-test-aggregate.test.mjs",

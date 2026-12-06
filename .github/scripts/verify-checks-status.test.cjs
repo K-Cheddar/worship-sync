@@ -75,7 +75,7 @@ test("Realtime Database emulator coverage runs once as a required isolated demo-
   assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
   const job = workflow.slice(jobStart, jobEnd);
   assert.match(job, /name: Setup Java for Firebase emulators/);
-  assert.match(job, /java-version: "17"/);
+  assert.match(job, /java-version: "21"/);
   assert.match(job, /working-directory: client/);
   assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
   assert.match(job, /emulators:exec/);

@@ -1,4 +1,6 @@
 import {
+  connectFirebaseAuthEmulator,
+  connectFirebaseDatabaseEmulator,
   getHumanAuth,
   getSharedDataAuth,
   getSharedDataDatabase,
@@ -12,6 +14,8 @@ const getAppMock = jest.fn();
 const getAuthMock = jest.fn();
 const initializeAuthMock = jest.fn();
 const getDatabaseMock = jest.fn();
+const connectAuthEmulatorMock = jest.fn();
+const connectDatabaseEmulatorMock = jest.fn();
 const mockNativeStorageInitialize = jest.fn(async () => undefined);
 const mockNativeStorageGet = jest.fn(async (key: string) =>
   mockNativeSecureValues.get(key) ?? null,
@@ -34,9 +38,11 @@ jest.mock("firebase/auth", () => ({
   getAuth: (...args: unknown[]) => getAuthMock(...args),
   inMemoryPersistence: { type: "NONE" },
   initializeAuth: (...args: unknown[]) => initializeAuthMock(...args),
+  connectAuthEmulator: (...args: unknown[]) => connectAuthEmulatorMock(...args),
 }));
 
 jest.mock("firebase/database", () => ({
+  connectDatabaseEmulator: (...args: unknown[]) => connectDatabaseEmulatorMock(...args),
   getDatabase: (...args: unknown[]) => getDatabaseMock(...args),
 }));
 
@@ -60,6 +66,40 @@ describe("Firebase app isolation", () => {
     initializeAuthMock.mockReturnValue({ name: "shared-data-auth" });
     getDatabaseMock.mockReturnValue({ name: "shared-data-db" });
   });
+
+  it("connects only to explicitly configured loopback Auth emulators", () => {
+    const auth = { name: "emulated-auth" } as never;
+    expect(connectFirebaseAuthEmulator(auth, "127.0.0.1:9099")).toBe(auth);
+    expect(connectAuthEmulatorMock).toHaveBeenCalledWith(
+      auth,
+      "http://127.0.0.1:9099",
+      { disableWarnings: true },
+    );
+  });
+
+  it.each(["https://localhost:9099", "https://auth.example.test:9099", "localhost"])(
+    "rejects unsafe or incomplete Auth emulator endpoints (%s)",
+    (address) => {
+      expect(() => connectFirebaseAuthEmulator({} as never, address)).toThrow(
+        /loopback HTTP host and port|local host and port/,
+      );
+    },
+  );
+
+  it("connects only to explicitly configured loopback Realtime Database emulators", () => {
+    const database = { name: "emulated-database" } as never;
+    expect(connectFirebaseDatabaseEmulator(database, "127.0.0.1:9000")).toBe(database);
+    expect(connectDatabaseEmulatorMock).toHaveBeenCalledWith(database, "127.0.0.1", 9000);
+  });
+
+  it.each(["https://localhost:9000", "https://database.example.test:9000", "localhost"])(
+    "rejects unsafe or incomplete Realtime Database emulator endpoints (%s)",
+    (address) => {
+      expect(() => connectFirebaseDatabaseEmulator({} as never, address)).toThrow(
+        /loopback HTTP host and port|local host and port/,
+      );
+    },
+  );
 
   it("keeps human auth persistent while shared-data auth is renderer-local", () => {
     expect(getHumanAuth()).toEqual({ name: "human-auth" });
@@ -119,6 +159,7 @@ describe("Firebase app isolation", () => {
   it("uses the same shared-data app for Auth and Realtime Database", () => {
     getSharedDataAuth();
     expect(getSharedDataDatabase()).toEqual({ name: "shared-data-db" });
+    expect(connectDatabaseEmulatorMock).not.toHaveBeenCalled();
 
     expect(initializeAuthMock).toHaveBeenCalledWith(
       expect.objectContaining({ name: "worshipsync-shared-data" }),
