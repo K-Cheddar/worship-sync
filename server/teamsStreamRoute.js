@@ -29,6 +29,7 @@ export const createTeamsStreamRouteHandler = ({
   heartbeatIntervalMs = 25_000,
   maxConnectionLifetimeMs = 15 * 60 * 1000,
   onError,
+  shadowEvaluate,
 }) => {
   const resolvePrincipal = async (req, churchId) => {
     const bootstrap = await requireBroadTeamsViewSession(req, churchId);
@@ -42,7 +43,10 @@ export const createTeamsStreamRouteHandler = ({
   };
 
   return createAuthenticatedSseRouteHandler({
-    policy: createTeamsSseEventPolicy(resolvePrincipal),
+    policy: {
+      ...createTeamsSseEventPolicy(resolvePrincipal),
+      ...(shadowEvaluate ? { shadowEvaluate } : {}),
+    },
     addClient: addTeamsSseClient,
     removeClient: removeTeamsSseClient,
     heartbeatIntervalMs,

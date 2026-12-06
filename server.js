@@ -43,6 +43,7 @@ import { createAppSessionGuards } from "./server/appSessionGuards.js";
 import { createBoardMutationOriginGuard } from "./server/boardMutationOrigin.js";
 import { createTeamsStreamRouteHandler } from "./server/teamsStreamRoute.js";
 import { writeAuthorizationLeaseHeaders } from "./server/authorizationResult.js";
+import { authorizationShadowRuntime } from "./server/authorizationShadow.js";
 import { createLyricsImportService } from "./lyricsImport.js";
 import {
   BOARD_DB_NAME,
@@ -137,6 +138,8 @@ import { readReleaseNotes } from "./server/releaseNotes.js";
 const packageJson = JSON.parse(readFileSync("./package.json", "utf8"));
 
 dotenv.config();
+
+const authorizationShadow = authorizationShadowRuntime();
 
 const minimumSupportedWebVersion = resolveMinimumSupportedWebVersion(
   process.env.MIN_SUPPORTED_WEB_VERSION,
@@ -339,6 +342,7 @@ const {
 } = createAppSessionGuards({
   resolveRequestBootstrap,
   assertRequestCsrf: assertServerCsrf,
+  shadowAuthorization: authorizationShadow.compare,
 });
 
 configureTeamsSseTransport({ getFirestore: getServerFirestore });
@@ -3018,6 +3022,10 @@ app.get(
     requireBroadTeamsViewSession,
     addTeamsSseClient,
     removeTeamsSseClient,
+    shadowEvaluate: (context) => authorizationShadow.compare({
+      ...context,
+      route: "teams.sse",
+    }),
   }),
 );
 

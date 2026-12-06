@@ -1,6 +1,6 @@
 # Permissions Implementation Tracker
 
-**Updated:** 2026-12-04 (America/New_York)
+**Updated:** 2026-12-05 (America/New_York)
 **Checkout:** `worship-sync-4`, branch `in-progress-4`  
 **Phase 0 starting HEAD:** `755d53d576e8617ed0a030e3a62700f2c5e37595`
 **Integration branch:** `staging` (this branch descends from the existing shared base and has not been merged).
@@ -10,12 +10,12 @@ Implementation progress is separate from security severity. A Critical or High f
 
 ## Closeout classification
 
-- **Existing production security exposure:** SEC-001 remains Critical because `/api/getDbSession` still issues the shared CouchDB identity and direct PouchDB replication can bypass tenant policy. SEC-002's REST projection does not close that independent database path. SEC-008 does not assert a confirmed exposure; it records missing deployment evidence.
+- **Existing production security exposure:** SEC-001 remains Critical because `/api/getDbSession` still issues the shared CouchDB identity and direct PouchDB replication can bypass tenant policy. SEC-002's REST projection does not close that independent database path. SEC-008 now records owner-supplied Firestore and RTDB rules evidence plus local emulator results; deployed project/ruleset identity and other providers remain unverified, and no RTDB vulnerability is inferred beyond the supplied rules.
 - **Feature-specific release blockers:** SEC-001 blocks release of any feature whose confidentiality depends on CouchDB tenant isolation. SEC-003 board-only account acceptance and paired-workstation compatibility remain application release evidence. Production release decisions must be made per affected feature and boundary.
-- **Development blockers:** No open source dependency blocks isolated AUTH-001 development. Focused source tests, Firestore emulator coverage, client lint/type-check, and Electron build passed locally. GitHub Checks run `47297223970` passed all four client Jest shards, lint/type-check, Electron and Heroku builds, and the RTDB emulator check; the full Firestore-emulator server job was canceled after about 20 minutes while tests were still passing and produced no final summary. The broad local sequential server runner also did not complete after repeated Firebase OAuth token fetch failures. Neither broad run is reported as passing. Outstanding production evidence does not indefinitely block AUTH-001 or independently safe production fixes.
-- **Unverified deployment configuration:** SEC-008 remains open until authorized review covers deployed Firebase rules/claims and the relevant storage-provider policies. No production or staging console was accessed.
+- **Development blockers:** No open source dependency blocks this isolated AUTH-001 increment. The previous Phase 0 closeout records focused Firestore emulator and client/Electron evidence; for this increment the RTDB rules emulator, client lint/type-check/Vite build and compatibility regressions are independently recorded below. The requested additional Firestore emulator run could not download its emulator JAR in this network-restricted environment. The broad local sequential server runner was not reported as passing. Outstanding production evidence does not indefinitely block isolated evaluator development.
+- **Unverified deployment configuration:** SEC-008 remains open until an authorized owner verifies the supplied screenshots against the deployed project, confirms current credentials/claims, and reviews CouchDB/storage-provider policies. No production or staging console was accessed.
 - **Deferred improvements:** Representative production-shaped performance, cross-instance targeted schedule detail, and authorization-revision propagation reliability remain tracked work. Do not expand Phase 0 into transport redesign.
-- **Production feature policy:** New granular AUTH-001 functionality stays behind production-disabled feature flags until its boundaries, migration, and release criteria have passed review.
+- **Production feature policy:** Granular AUTH-001 enforcement stays disabled in production unless both `AUTHZ_GRANULAR_ENFORCEMENT=true` and `AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED=true` are explicitly configured after review. No production config was changed.
 
 ## Existing Phase 0 commit map
 
@@ -134,14 +134,14 @@ Implementation progress is separate from security severity. A Critical or High f
 
 - **Description:** Verify deployed Firestore, RTDB, CouchDB, object storage, and provider authorization rather than infer safety from source configuration.
 - **Severity:** High evidence gap; no vulnerability is confirmed by the missing evidence alone.
-- **Implementation status:** Source inventory exists; no deployment evidence changed.
-- **Verification status:** No live service or production policy was accessed.
+- **Implementation status:** Source inventory is supplemented by an owner-supplied Firestore deny-all screenshot and RTDB rules screenshot transcription. The transcription is preserved as [deployed baseline evidence](database.rules.deployed-baseline.json); a hardened candidate and isolated emulator configs are separate files and are not referenced by `firebase.json`.
+- **Verification status:** Local RTDB emulator suite passed against the captured baseline (3/3) and candidate (11/11). This verifies behavior of the supplied/transcribed rule content in the emulator, not which rules are currently deployed. The Firestore source remains deny-all and matches the supplied screenshot; this increment did not independently run a Firestore emulator test.
 - **Deployment status:** Unknown; no deployment performed.
 - **Dependencies:** Authorized operations owner and redacted configuration/test evidence.
-- **Acceptance:** Rules, claims, database grants, storage policies, session topology, and deployed version are captured and tested in isolated environments.
+- **Acceptance:** Partially met for the supplied Firestore and RTDB rule snapshots only. Rules, claims, database grants, storage policies, session topology, and deployed version still require authorized project verification and provider review.
 - **Source evidence:** [database authorization evidence](database-authorization-evidence.md), [deployment evidence checklist](deployment-evidence-checklist.md), [owner operations checklist](owner-operations-checklist.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** No authorized deployed Firebase or relevant storage-provider policy evidence supplied. Do not classify this evidence gap alone as a confirmed vulnerability.
+- **Blockers:** Verify owner screenshots against the deployed project, review issued Firebase claims and custom-token/session freshness, current client path compatibility, CouchDB grants, and relevant storage-provider policy. The candidate requires AUTH-002 membership/device revisions and instance ownership claims unavailable in current token issuance. Do not classify this evidence gap alone as a confirmed vulnerability.
 - **Relevant commits:** None for this increment.
 
 ## SEC-009 — Active-stream authorization
@@ -165,16 +165,28 @@ Implementation progress is separate from security severity. A Critical or High f
 
 - **Description:** Implement a deny-by-default evaluator for subject, capability, resource ownership/state, scope, restrictions, and expiry.
 - **Priority:** High; future foundation.
-- **Implementation status:** Not started by design. The board policy is a narrow compatibility function, not the evaluator.
-- **Verification status:** Not applicable; no evaluator implementation.
+- **Implementation status:** Implemented in this isolated increment. Added the 57-capability registry, deterministic tri-state evaluator, server context resolver boundary, legacy compatibility adapter, optional mismatch-only shadow recorder, strict feature flags, browser-facing UI-hint re-export, and optional shadow comparisons in representative Teams, Services, Controller, board and authenticated-stream paths. Legacy policy remains authoritative by default.
+- **Verification status:** Shared evaluator, flags, adapters, route and stream focused tests passed locally; see closeout entry below for final counts and benchmark. RTDB baseline/candidate emulator coverage is recorded under SEC-008. Client lint/type-check/build and the broader server suite remain separate checks and are not implied by focused tests.
 - **Deployment status:** Not deployed.
-- **Dependencies:** Approved authorization contract, stable grant representation, migration and test strategy.
+- **Dependencies:** AUTH-002 revision propagation and durable device/membership state, category entity migration, scoped mutation migrations, and route-by-route authorization adoption.
 - **Acceptance:** Each matching grant keeps capability and scope associated; authoritative current state is evaluated at request/transaction time.
-- **Source evidence:** [authorization contract](authorization-contract.md).
+- **Source evidence:** [authorization contract](authorization-contract.md), `shared/authorization/`, `server/authorizationAdapter.js`, and `server/authorizationShadow.js`.
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** Separate implementation increment.
-- **Development readiness:** Phase 0 source fixes, focused client/server regressions, emulator coverage, client lint/type-check, and Electron build are complete locally. Proceed directly to isolated AUTH-001 development while draft-PR CI and manual board-only acceptance are completed.
-- **Relevant commits:** None.
+- **Blockers:** Not a production rollout. AUTH-002 and SEC-001 remain unresolved; category grants are not migrated to stable category records; representative integrations are shadow-only and incomplete.
+- **Development readiness:** This authorized isolated increment is implemented locally with shadow mode default-off and production enforcement gated. Follow-on rollout still requires migration evidence and release approval.
+- **Relevant commits:** Uncommitted on `in-progress-4`.
+
+### AUTH-001 verification closeout (2026-12-05)
+
+- **Pure evaluator, registry, flags, adapter, session, Board and stream tests:** **60 passed, 0 failed, 0 skipped** under Node 24.12.0. The generated matrix covers every registered capability, valid grant scope, exact target, declared inherited target, and denied sibling/unrelated target. Explicit tests cover additive unions, Camera Edit + Audio View not implying Audio Edit, tenant/ownership failures, moves, service-type restrictions, self identity, workstation/display mapping, board independence, temporary lookup failure, and malformed feature flags.
+- **Existing account/Board/Teams/Services compatibility regression group:** **508 passed, 0 failed, 19 skipped** across 527 tests, including the Teams API suite (320 passed, 0 failed, 2 skipped). The 19 are reported as skips, not passes; Firebase-dependent cases remain conditional in the ordinary non-emulator run.
+- **Client bridge:** **1/1 passed** using Node 24 with the repository `tsx` loader; it verifies the browser entry point resolves the same 57-capability registry and evaluator.
+- **RTDB rules emulator:** Baseline **3/3**, candidate **11/11**. Full Controller publication, credits/timer/monitor transactions, scoped Music edits, view denial, stale membership/device revision, display projections, presence ownership, and parent/multi-location denials were exercised with synthetic identities.
+- **Client static/build checks:** `npm run lint:check --prefix client`, `npm run type-check --prefix client`, and `npm run build --prefix client` passed. Vite emitted its existing large-chunk and mixed static/dynamic import warnings; output was still generated successfully.
+- **Firestore emulator:** The selected admin-transaction and Teams SSE emulator tests did not run because the CLI could not download `cloud-firestore-emulator-v1.20.4.jar` from Google storage. The failure occurred before test startup; no result is claimed. This AUTH-001 code does not change Firestore rules or grant persistence.
+- **Diff check:** `git diff --check` passed; Git emitted only expected working-tree line-ending notices.
+- **Local synthetic benchmark:** 25,000 measured decisions per case after 2,000 warmup iterations, 25 batches: pure evaluator with 1 grant **1.29 μs p50 / 2.27 μs p95**; 100 grants **19.16 μs / 36.36 μs**; legacy mapping **1.68 μs / 2.59 μs**; legacy-only adapter **0.22 μs / 0.35 μs**; legacy plus shadow adapter **1.57 μs / 3.40 μs**. In a 25,000-decision repeated mismatch storm, one log was emitted and one dedupe key retained. These are local synthetic timings, not production latency guarantees.
+- **Additional authorization reads:** The pure evaluator performs **zero** database reads. Source review of the selected shadow integrations found **zero additional auth lookups**: SSE reuses the principal from the existing authorization check; app-session guards reuse the already-resolved session; and team schedule detail reuses its existing bootstrap/access/canonical ownership result. The generic adapter benchmark made one mocked `resolveContext` call per decision; it did not connect to a database. No live or emulator Firestore read-count/latency measurement was possible in this environment.
 
 ## AUTH-002 — Durable authentication and sessions
 

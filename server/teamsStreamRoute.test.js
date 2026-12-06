@@ -14,6 +14,7 @@ const startStreamServer = async ({
   churchId = "church-a",
   heartbeatIntervalMs = 60_000,
   maxConnectionLifetimeMs = 60_000,
+  shadowEvaluate,
 } = {}) => {
   const app = express();
   let authorizationChecks = 0;
@@ -46,6 +47,7 @@ const startStreamServer = async ({
       removeTeamsSseClient: (...args) => { removed += 1; return removeTeamsSseClient(...args); },
       heartbeatIntervalMs,
       maxConnectionLifetimeMs,
+      shadowEvaluate,
       onError: () => {},
     }),
   );
@@ -67,6 +69,20 @@ const startStreamServer = async ({
     }),
   };
 };
+
+test("Teams stream delivery does not wait for shadow comparison", async (t) => {
+  const running = await startStreamServer({
+    churchId: "route-shadow-does-not-block",
+    shadowEvaluate: () => new Promise(() => {}),
+  });
+  t.after(() => running.close());
+  const response = await fetch(running.url);
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const event = await readUntil(reader, "authorization-verified");
+  assert.match(event, /"type":"authorization-verified"/);
+  await reader.cancel();
+});
 
 const readUntil = async (reader, expected) => {
   const decoder = new TextDecoder();

@@ -96,8 +96,7 @@ export const getMediaPreparationReadinessPath = (
   outputId: string,
 ) => getChurchDataPath(
   churchId,
-  "presentation",
-  "mediaPreparationReadiness",
+  "presentationReadiness",
   encodeURIComponent(outputId),
 );
 

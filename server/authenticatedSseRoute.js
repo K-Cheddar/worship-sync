@@ -108,7 +108,22 @@ export const createAuthenticatedSseRouteHandler = ({
         capability: policy.capability,
       }),
       timeoutResult,
-    ]).finally(() => {
+    ]).then((authorization) => {
+      if (policy.shadowEvaluate && authorization.status !== "indeterminate") {
+        try {
+          void Promise.resolve(policy.shadowEvaluate({
+            principal: authorization.principal,
+            churchId,
+            capability: policy.shadowCapability || policy.capability,
+            legacyDecision: authorization,
+            req: freshRequest,
+          })).catch(() => {});
+        } catch {
+          // Shadow comparison must never alter the existing authoritative result.
+        }
+      }
+      return authorization;
+    }).finally(() => {
       clearTimeout(timeout);
       if (authorizationPromise === check) authorizationPromise = null;
     });
@@ -245,6 +260,7 @@ export const createTeamsSseEventPolicy = (resolvePrincipal) => ({
   name: "Teams",
   streamKind: "teams",
   capability: "teams:view:broad",
+  shadowCapability: "teams.view",
   evaluatePrincipal: evaluatePrincipalAuthorization,
   getTenantId: (req) => req.params.churchId,
   resolvePrincipal,
@@ -314,6 +330,7 @@ export const createServicesSseEventPolicy = (resolvePrincipal) => ({
   name: "Services",
   streamKind: "services",
   capability: "services:view",
+  shadowCapability: "services.plan.view",
   evaluatePrincipal: evaluatePrincipalAuthorization,
   getTenantId: (req) => req.params.churchId,
   resolvePrincipal,

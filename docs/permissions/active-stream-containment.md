@@ -1,6 +1,6 @@
 # Teams and Services Active Stream Containment
 
-**Updated:** 2026-12-04 (America/New_York)
+**Updated:** 2026-12-05 (America/New_York)
 **Checkout:** `worship-sync-4`, branch `in-progress-4`
 **Reviewed base HEAD:** `755d53d576e8617ed0a030e3a62700f2c5e37595`
 **Status:** Shared tri-state Teams/Services stream lifecycle and the server-issued 24-hour restricted-cache freshness policy are implemented and locally verified. Focused source checks, Firestore emulator checks, client lint/type-check, and Electron build passed. Phase 0 remains incomplete pending GitHub Checks, repository-owner browser/Electron account acceptance, and production evidence for separate security boundaries.
@@ -26,9 +26,15 @@ Clients serialize stream reconciliation. A family checkpoint advances only after
 - SSE 401 uses the existing one-time authentication recovery. Confirmed 403/revocation clears only the affected Teams or Services state and invalidates pending results. Account/church identity changes reset scoped state.
 - Successful authorized REST responses and SSE admission/heartbeats issue `serverNow` and `leaseExpiresAt`. Teams and Services restricted projections are visible for at most 24 hours from the last successful authorization check. The client uses the server-time offset and checks expiry on a timer, focus, visibility change, and reconnect. Expiry clears the affected in-memory projection and blocks the restricted route until a fresh check; local schedule drafts remain recoverable and every replayed write is reauthorized by the server. The same expiry applies offline and while authorization is indeterminate. The 8-hour paired-presentation lease is separate and applies to devices without restricted roster data.
 - Connectivity and 5xx failures preserve the last authorized projection only while its lease remains fresh. A disconnected device cannot be remotely wiped. Client-side expiry is a bounded stale-cache usability policy, not a security boundary; sensitive roster fields must not be cached offline, and the shared CouchDB path remains outside this mechanism.
-- A small unavoidable window remains between a successful current-authority check and writing the generic SSE event. No permission-version shortcut is used; reliable atomic permission revisions remain future AUTH-001/AUTH-002 work.
+- A small unavoidable window remains between a successful current-authority check and writing the generic SSE event. No permission-version shortcut is used; reliable membership/device permission revisions remain future AUTH-002 work.
 
 The church service-timezone stream was reviewed and left unchanged. It emits only a narrow timezone revision to its existing church-member/display consumers and carries no Teams or Services projection.
+
+## AUTH-001 shadow comparison follow-up (2026-12-05)
+
+The optional central evaluator now compares with existing Teams/Services stream, Teams API/SSE, Controller session, board-policy, and authenticated session behavior when `AUTHZ_SHADOW_MODE=true`. It reuses already-resolved principal/resource context where those integrations provide it; the evaluator itself performs no reads. This flag defaults off, diagnostic failures are ignored, and legacy authorization remains authoritative in shadow mode. These comparisons do not replace each stream's fresh authorization at admission/delivery/heartbeat.
+
+`permissionsRevision` and `deviceRevision` are not currently shipped as a reliable app-level grant-revocation mechanism. AUTH-002 must design monotonic membership/device revisions, atomically update server-owned state with grants, propagate fresh claims to new and existing Firebase sessions, and define reconnect/remint behavior before rules may rely on them. The RTDB candidate rules require such revisions and instance ownership claims and are not rollout-compatible with current token issuance.
 
 ## Verification and remaining evidence
 

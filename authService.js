@@ -105,6 +105,7 @@ import {
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
 import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
+import { authorizationShadowRuntime } from "./server/authorizationShadow.js";
 import { createSmsStatusWebhookHandler } from "./server/smsStatusWebhook.js";
 import { createNotificationIntentHandlers } from "./server/notificationIntents.js";
 import {
@@ -7636,6 +7637,7 @@ export const setScheduleAssignmentResponseDigestForServerTests = (handler = null
     handler || scheduleAssignmentResponseDigest;
 };
 
+const authorizationShadow = authorizationShadowRuntime();
 const teamsAuthHandlers = createTeamsAuthHandlers({
   COLLECTIONS,
   scheduleIntakeSubmissionDigest,
@@ -7643,6 +7645,9 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
   persistTeamIntakeSubmission,
   scheduleAssignmentResponseDigest: (...args) =>
     scheduleAssignmentResponseDigestForHandlers(...args),
+  shadowAuthorization: authorizationShadow.flags.shadowEnabled
+    ? authorizationShadow.compare
+    : undefined,
   addSecurityEvent,
   // Shared so member contact addresses normalize identically to account
   // emails; divergence here would make linked/unlinked comparisons unreliable.

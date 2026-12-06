@@ -46,7 +46,7 @@ The audit cannot attest to production deployment state, secret grants, RTDB rule
 
 ## Current next step
 
-Complete draft-PR CI and the repository-owner browser/Electron account acceptance. Proceed directly to isolated AUTH-001 development while SEC-001 CouchDB isolation and SEC-008 deployment evidence remain separate production release gates. No production verification was performed. See the [implementation tracker](implementation-tracker.md), [Phase 0 status](phase-0-status.md), and [board-only manual acceptance](board-only-manual-acceptance.md).
+The isolated AUTH-001 foundation is now implemented on `in-progress-4`; its shadow comparisons remain opt-in and production enforcement remains explicitly gated. SEC-001 CouchDB isolation and SEC-008 deployment verification remain separate production release gates. No production verification or deployment was performed. See the [implementation tracker](implementation-tracker.md), [Phase 0 status](phase-0-status.md), [authorization contract](authorization-contract.md), and [board-only manual acceptance](board-only-manual-acceptance.md).
 
 ## Additional Phase 0 documents
 

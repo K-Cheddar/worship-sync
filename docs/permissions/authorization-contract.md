@@ -1,6 +1,41 @@
-# Proposed Authorization Contract
+# Authorization Contract and AUTH-001 Implementation
 
-This is the Phase 1 design contract for review before implementation. It does not change current access. The current system is described in [architecture-and-endpoints.md](architecture-and-endpoints.md).
+This document preserves the approved authorization contract and records its first isolated implementation. The existing production policies remain authoritative unless a non-production feature flag explicitly enables the new adapter. The current system is described in [architecture-and-endpoints.md](architecture-and-endpoints.md).
+
+## AUTH-001 implementation status (2026-12-05)
+
+The shared pure evaluator is implemented in `shared/authorization/`. It currently registers 57 capability IDs and the six scope types `church`, `team`, `category`, `position`, `serviceType`, and `self`. Decisions have `allow`, `deny`, or `indeterminate` status, a stable reason code, and policy version `auth-001.1`; authentication denial is marked with `kind: authentication`. The evaluator takes an explicit time, principal, church, resource, and authoritative ownership directory. It performs no infrastructure reads. The server resolver/adapter is separate and treats incomplete or unavailable authority as indeterminate.
+
+Grants are additive while capability and scope remain bound to the same grant. Team, category, and position ownership is resolved through active server-supplied records; service type is a separate scope and may also constrain a team grant. A move helper requires the same capability on both its source and destination. Self grants require linked user and volunteer identity. Restrictions are allowlisted (`serviceTypeIds`, `outputIds`); unknown grant fields, unsupported delegation sources, invalid/inactive scopes, expiry, and ownership mismatches cannot grant access. The legacy adapter maps existing Admin, Controller, Teams, Services, board moderation, workstation/display, and self-link state for staged comparison. Public-link, attendee-owner-capability, and unlinked guest workflows remain on their existing purpose-bound route policies and are not flattened into church-member grants; the new evaluator does not authorize those flows.
+
+`server/authorizationAdapter.js` keeps existing authorization authoritative by default. `AUTHZ_SHADOW_MODE` is off unless exactly `true`; shadow decisions are mismatch-only and redacted, deduplicated for 60 seconds, and bounded to 500 remembered keys. Diagnostics are best-effort and cannot change route behavior. Granular enforcement is off in production unless both `AUTHZ_GRANULAR_ENFORCEMENT=true` and the explicit `AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED=true` gate are supplied. No environment or deployment config was changed. Optional comparisons cover representative Teams, Services, Controller, board and session/SSE paths, not every authorization route.
+
+Proposed shadow review date: **2027-01-05**, or before any production enforcement approval, whichever comes first. Shadow mode should be sunset only after at least 30 consecutive days of approved staging traffic covering the selected integrations, zero unexplained cases where the new evaluator allows a legacy denial, and every deny mismatch is classified with affected workflows verified. If those conditions are not met by the review date, keep shadow default-off and document a dated owner-approved extension; do not leave a permanent dual-policy mode without review.
+
+This increment does **not** implement persistent grants, grant management/delegation workflows, membership-scoped monotonic permission revisions, transaction-time grant propagation, authorization cache leases, category entity migration, or complete route adoption. The legacy category/team adapter only uses existing stable team IDs; free-text position group labels are not trusted. Board-only authority remains separate. AUTH-002 must design durable membership/device revisions and propagation before RTDB candidate rules can work with issued credentials. Do not treat the evaluator foundation as production rollout approval.
+
+### Registered capability-to-scope applicability
+
+The following groups enumerate all 57 IDs in `CAPABILITY_REGISTRY`. `Church` grants apply at the church resource; inheritance is only the exact downward relationship named in the table. “Organizational” means church/team/category/position grant scopes with church → team/category/position, team → category/position, and category → position inheritance. Exact category or position grants do not flow to sibling scopes. Service-type restriction narrows a grant by an allowlisted service-type ID; it does not make service type a child of a team.
+
+| Domain / capability IDs | Grant scopes and inheritance | Principal/restriction notes |
+|---|---|---|
+| Church: `church.admin`, `church.accounts.manage`, `church.memberships.manage`, `church.invitations.manage`, `church.permissions.assign`, `church.devices.manage`, `church.settings.manage` | Church only; no descendants | Active human church administrator grant is the explicit administrative override. |
+| Teams organizational: `teams.view`, `teams.roster.view`, `teams.qualifications.manage`, `teams.training.manage`, `teams.availability.view`, `teams.schedule.viewPublished`, `teams.schedule.viewDraft`, `teams.schedule.assignments.create`, `teams.schedule.assignments.edit`, `teams.schedule.assignments.remove`, `teams.replacements.manage`, `teams.shadows.manage`, `teams.replacements.invite` | Organizational | Availability, schedule view, assignment, replacement, and replacement-invite grants may carry a service-type restriction. |
+| Team administration: `teams.admin`, `teams.volunteers.manage`, `teams.categories.manage`, `teams.positions.manage`, `teams.schedule.publish`, `teams.schedule.archive`, `notifications.settings.manage` | Church or team; church grants inherit to team only | No category/position grant. Whole-team publication remains team-level or church-level. |
+| Scheduling generation: `teams.schedule.generate` | Church/team/category/position; church inherits to team/category/position; team inherits to category/position; category and position grants are exact | May carry service-type restriction. |
+| Services: `services.plan.view`, `services.plan.edit`, `services.plan.publish`, `services.templates.manage`, `services.participants.view`, `services.participants.manage`, `services.equipment.manage`, `services.operations.plan` | Church or service type; church inherits to service type | Human/workstation only. A service-type grant does not authorize Teams. |
+| Controller view: `controller.presentation.view` | Church only | Human/workstation/display; display authority is bound to its output ID. |
+| Controller operation: `controller.presentation.operate`, `controller.liveOutput.control` | Church or service type; church inherits to service type | Human/workstation; may be restricted to named service types. |
+| Controller editing: `controller.presentation.content.edit` | Church only | Human/workstation. |
+| Controller library/resources: `controller.music.edit`, `controller.library.manage`, `controller.resources.access` | Church only | Human only. The legacy mapping keeps resource browsing human-only even for a Full workstation. |
+| Boards: `boards.view`, `boards.moderate`, `boards.administer` | Church only | Human/workstation. Moderation remains independent of Controller/Teams/Services. |
+| Destructive boards: `boards.delete` | Church only | Human only. |
+| Notifications, organizational unrestricted: `notifications.volunteers.send`, `notifications.leadership.send` | Organizational | Human only; recipient/consent policy remains a separate check. |
+| Notifications, service-restricted: `notifications.schedule.send`, `notifications.availability.request`, `notifications.replacements.invite` | Organizational | Human only; may carry a service-type restriction. |
+| Self service: `self.schedule.view`, `self.availability.manage`, `self.assignment.respond`, `self.profile.view`, `self.profile.edit` | Self only; exact linked identity | Human only; resource owner user/volunteer IDs must match the resolved principal. |
+
+This registry is the internal authorization vocabulary, not a user-facing checkbox list. `shared/authorization/capabilities.js` is the executable source of these definitions; the generated matrix test checks each declared scope and all exact/inherited target combinations.
 
 ## Phase 0 approved architecture decisions
 
@@ -16,9 +51,9 @@ The following decisions are approved for the future authorization design. They a
 - Proposed visibility: category leads may see the overall published team schedule through a privacy-safe projection and their authorized draft assignment details; other categories' draft data is limited to necessary context; private availability reasons and unrelated volunteer data stay restricted. Whole-team publication remains a separate team-level capability.
 - Do not add a blanket service-day revocation exemption. Paired booth presentation leases are a separate policy with an eight-hour proposed ceiling and must not carry restricted roster data. Teams and Services restricted-cache freshness is 24 hours from the last successful authorization check. A successful bootstrap, authorized REST response, or SSE authorization heartbeat renews the lease; the same expiry applies offline and when authorization is indeterminate. The server issues the expiry and server time; the client estimates server time and fails closed on expiry or local-clock rollback. Expiry hides and clears restricted in-memory projections until a fresh check succeeds. Queued offline writes may remain recoverable but must be reauthorized server-side at replay and each cell must be checked against current grants. Client leases are a stale-data usability limit, not a security boundary; especially sensitive fields must stay out of offline caches.
 
-## AUTH-001 implementation requirements
+## AUTH-001 contract and remaining requirements
 
-The next implementation phase must preserve these decisions. They are requirements for the design and tests; AUTH-001 is not implemented by this closeout.
+The implementation and later milestones must preserve these decisions:
 
 - Return explicit `allow`, `deny`, and `indeterminate` authorization outcomes. Keep authentication failure separately identifiable. Separate a pure deterministic capability evaluator from infrastructure-dependent identity and membership resolution.
 - Evaluate capability and scope together for church, team, category, position, service type, and self scopes. Grants combine by additive union only; no capability from one grant can be paired with another grant's broader scope.

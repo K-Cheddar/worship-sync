@@ -473,7 +473,7 @@ describe("useRemoteMediaPreparationManifest", () => {
       view.rerender({ outputId: "lobby" });
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
       expect(setMock).toHaveBeenCalledTimes(2);
-      expect(refMock).toHaveBeenCalledWith({ name: "shared" }, expect.stringContaining("churches/church-new/data/presentation/mediaPreparationReadiness/lobby"));
+      expect(refMock).toHaveBeenCalledWith({ name: "shared" }, expect.stringContaining("churches/church-new/data/presentationReadiness/lobby"));
       await act(async () => { await jest.advanceTimersByTimeAsync(1000); });
       expect(setMock).toHaveBeenCalledTimes(2);
     } finally {

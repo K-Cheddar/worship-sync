@@ -6,6 +6,10 @@
 **Commit status:** This increment is uncommitted.
 **Scope:** Local source and synthetic/local test fixtures only. No deployment, production data/configuration, or live service was accessed.
 
+## Follow-up note (2026-12-05)
+
+The status table and readiness assessment below are a historical Phase 0 snapshot; Phase 0 was not reopened or rerun for this follow-up. In response to the separate AUTH-001 request, the current checkout now contains the isolated evaluator foundation, legacy adapter, shadow wiring, focused tests, RTDB baseline/candidate emulator suite, and evidence updates described in the [implementation tracker](implementation-tracker.md). This does not change the historical Phase 0 acceptance state or close SEC-001/SEC-008 production release gates. The supplied Firestore and RTDB screenshots are recorded in [database authorization evidence](database-authorization-evidence.md).
+
 ## Overall status
 
 **Implementation status: INCOMPLETE.** Shared authenticated Teams/Services streams, independent Firestore revisions, cross-instance emulator verification, access-loss handling, and administrator transaction emulator tests are implemented and verified in focused runs. A single known same-instance schedule change refreshes only selected schedule detail; broader cases safely fall back. Representative workload measurements remain open. Board-only browser/Electron acceptance and broad repository regression are also unverified.

@@ -279,6 +279,7 @@ export const createTeamsAuthHandlers = ({
   resolveRequestBootstrap,
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
+  shadowAuthorization,
   saveNotificationEventIntents = async () => [],
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
@@ -311,6 +312,37 @@ export const createTeamsAuthHandlers = ({
     requireServicesWorkspaceViewSession || requireServicesView;
   const requireBroadTeamsView =
     requireBroadTeamsViewSession || requireAdminSession;
+  const compareTeamScheduleShadow = ({ bootstrap, access, canonical, churchId, teamId }) => {
+    if (!shadowAuthorization || !teamId) return;
+    const teamRows = canonical.teams.map((team) => ({
+      ...team,
+      teamId: team.teamId || team.id,
+      status: team.archivedAt ? "archived" : "active",
+    }));
+    const team = teamRows.find((row) => (row.teamId || row.id) === teamId);
+    if (!team) return;
+    const editable = canEditTeam(access, teamId);
+    const memberTeamIds = [...(access.memberTeamIds || [])];
+    try {
+      void Promise.resolve(shadowAuthorization({
+        principal: { ...bootstrap, memberTeamIds },
+        churchId,
+        capability: editable ? "teams.schedule.viewDraft" : "teams.schedule.viewPublished",
+        legacyDecision: canViewTeam(access, teamId),
+        resource: { churchId, teamId, scope: { type: "team", id: teamId } },
+        ownership: {
+          churches: { [churchId]: { status: "active" } },
+          teams: Object.fromEntries(teamRows.map((row) => [row.teamId || row.id, row])),
+          categories: {},
+          positions: {},
+          serviceTypes: {},
+        },
+        route: "teams.schedule.detail",
+      })).catch(() => {});
+    } catch {
+      // Shadow comparison is observational and cannot affect schedule reads.
+    }
+  };
   const requireChurchWideTeamsEdit = async (req, churchId) => {
     const editor = await requireTeamsEdit(req, churchId);
     if (editor.role !== "admin" && editor.permissions?.teams !== "edit") {
@@ -17770,7 +17802,7 @@ export const createTeamsAuthHandlers = ({
     async getTeamScheduleDetail(req, res) {
       res.setHeader("Cache-Control", "private, no-store");
       try {
-        const { access } = await resolveTeamsReadAccess(
+        const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
           req.params.churchId,
         );
@@ -17781,6 +17813,13 @@ export const createTeamsAuthHandlers = ({
         if (!schedule || schedule.churchId !== req.params.churchId) {
           throw httpError(404, "Schedule not found.");
         }
+        compareTeamScheduleShadow({
+          bootstrap,
+          access,
+          canonical,
+          churchId: req.params.churchId,
+          teamId: schedule.teamId,
+        });
         if (!canViewTeam(access, schedule.teamId)) {
           throw httpError(403, "Teams access required");
         }
@@ -21777,15 +21816,20 @@ export const createTeamsAuthHandlers = ({
 
     async streamServicePlanUpdates(req, res) {
       const handleStream = createAuthenticatedSseRouteHandler({
-        policy: createServicesSseEventPolicy(async (freshReq, churchId) => {
-          const principal = await requireServicesView(freshReq, churchId);
-          if (
-            !principal ||
-            principal.churchId !== churchId ||
-            !["human", "workstation"].includes(principal.sessionKind)
-          ) return null;
-          return principal;
-        }),
+        policy: {
+          ...createServicesSseEventPolicy(async (freshReq, churchId) => {
+            const principal = await requireServicesView(freshReq, churchId);
+            if (
+              !principal ||
+              principal.churchId !== churchId ||
+              !["human", "workstation"].includes(principal.sessionKind)
+            ) return null;
+            return principal;
+          }),
+          ...(shadowAuthorization
+            ? { shadowEvaluate: (context) => shadowAuthorization({ ...context, route: "services.sse" }) }
+            : {}),
+        },
         addClient: addServicePlanSseClient,
         removeClient: removeServicePlanSseClient,
       });
