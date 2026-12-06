@@ -23,14 +23,17 @@ const memberRows = Object.fromEntries([
   ["user-teams", { active: true, permissionsRevision: 7 }],
   ["user-revoked", { active: false, permissionsRevision: 7 }],
   ["user-stale", { active: true, permissionsRevision: 7 }],
-].map(([key, value]) => [key, value]));
+].map(([userId, value]) => [
+  `church-a_${userId}`,
+  { ...value, churchId: "church-a", userId, membershipId: `church-a_${userId}` },
+]));
 
 const deviceRows = {
-  "ws-full": { active: true, revision: 2 },
-  "ws-revoked": { active: false, revision: 2 },
-  "ws-stale": { active: true, revision: 3 },
-  "display-a": { active: true, revision: 4 },
-  "display-b": { active: true, revision: 1 },
+  "ws-full": { active: true, revision: 2, churchId: "church-a", deviceId: "ws-full", authUid: "workstation_ws-full" },
+  "ws-revoked": { active: false, revision: 2, churchId: "church-a", deviceId: "ws-revoked", authUid: "workstation_ws-revoked" },
+  "ws-stale": { active: true, revision: 3, churchId: "church-a", deviceId: "ws-stale", authUid: "workstation_ws-stale" },
+  "display-a": { active: true, revision: 4, churchId: "church-a", deviceId: "display-a", authUid: "display_display-a" },
+  "display-b": { active: true, revision: 1, churchId: "church-a", deviceId: "display-b", authUid: "display_display-b" },
 };
 
 const adminApp = initializeApp({
@@ -63,19 +66,25 @@ const authClaims = {
   sessionKind: "human",
   permissionsRevision: 7,
 };
+const humanToken = (uid, claims = {}) => tokenFor(uid, {
+  ...authClaims,
+  membershipId: `church-a_${uid}`,
+  ...claims,
+});
 const users = {
-  admin: tokenFor("user-admin", { ...authClaims, role: "admin", controllerAccess: "full", servicesAccess: "edit" }),
-  full: tokenFor("user-full", { ...authClaims, role: "member", controllerAccess: "full", servicesAccess: "none", instanceId: "host-full" }),
-  view: tokenFor("user-view", { ...authClaims, controllerAccess: "view", servicesAccess: "none" }),
-  music: tokenFor("user-music", { ...authClaims, controllerAccess: "music", servicesAccess: "none" }),
-  none: tokenFor("user-none", { ...authClaims, controllerAccess: "none", servicesAccess: "none" }),
-  board: tokenFor("user-board", { ...authClaims, controllerAccess: "none", servicesAccess: "none", boardModeration: true }),
-  services: tokenFor("user-services", { ...authClaims, controllerAccess: "none", servicesAccess: "edit" }),
-  teams: tokenFor("user-teams", { ...authClaims, controllerAccess: "none", servicesAccess: "none", teamsAccess: "edit" }),
-  revoked: tokenFor("user-revoked", { ...authClaims, controllerAccess: "full" }),
-  stale: tokenFor("user-stale", { ...authClaims, permissionsRevision: 6, controllerAccess: "full" }),
-  invalidClaim: tokenFor("user-full", { ...authClaims, worshipsyncRealtime: false, controllerAccess: "full" }),
-  crossChurch: tokenFor("user-full", { ...authClaims, churchId: "church-b", controllerAccess: "full" }),
+  admin: humanToken("user-admin", { role: "admin", controllerAccess: "full", servicesAccess: "edit" }),
+  full: humanToken("user-full", { role: "member", controllerAccess: "full", servicesAccess: "none", instanceId: "host-full" }),
+  view: humanToken("user-view", { controllerAccess: "view", servicesAccess: "none" }),
+  music: humanToken("user-music", { controllerAccess: "music", servicesAccess: "none" }),
+  none: humanToken("user-none", { controllerAccess: "none", servicesAccess: "none" }),
+  board: humanToken("user-board", { controllerAccess: "none", servicesAccess: "none", boardModeration: true }),
+  services: humanToken("user-services", { controllerAccess: "none", servicesAccess: "edit" }),
+  teams: humanToken("user-teams", { controllerAccess: "none", servicesAccess: "none", teamsAccess: "edit" }),
+  revoked: humanToken("user-revoked", { controllerAccess: "full" }),
+  stale: humanToken("user-stale", { permissionsRevision: 6, controllerAccess: "full" }),
+  mismatchedMembership: humanToken("user-full", { membershipId: "church-a_user-admin", controllerAccess: "full" }),
+  invalidClaim: humanToken("user-full", { worshipsyncRealtime: false, controllerAccess: "full" }),
+  crossChurch: humanToken("user-full", { churchId: "church-b", controllerAccess: "full" }),
   workstation: tokenFor("workstation_ws-full", {
     worshipsyncRealtime: true, churchId: "church-a", sessionKind: "workstation",
     controllerAccess: "full", servicesAccess: "none", deviceId: "ws-full", deviceRevision: 2,
@@ -88,6 +97,10 @@ const users = {
   staleWorkstation: tokenFor("workstation_ws-stale", {
     worshipsyncRealtime: true, churchId: "church-a", sessionKind: "workstation",
     controllerAccess: "full", deviceId: "ws-stale", deviceRevision: 2,
+  }),
+  mismatchedDevice: tokenFor("workstation_ws-other", {
+    worshipsyncRealtime: true, churchId: "church-a", sessionKind: "workstation",
+    controllerAccess: "full", deviceId: "ws-full", deviceRevision: 2,
   }),
   display: tokenFor("display_display-a", {
     worshipsyncRealtime: true, churchId: "church-a", sessionKind: "display",
@@ -155,7 +168,7 @@ const transactDenied = async (path, token, nextValue) => {
 };
 
 before(async () => {
-  await adminDatabase.ref("churches/church-a/data/authorization").set({
+  await adminDatabase.ref("churches/church-a/authorization").set({
     members: memberRows,
     devices: deviceRows,
   });
@@ -199,8 +212,10 @@ if (ruleset === "baseline") {
   test("candidate: revision state blocks inactive members and stale membership/device claims", async () => {
     await denied("churches/church-a/data/presentation", { token: users.revoked });
     await denied("churches/church-a/data/presentation", { token: users.stale });
+      await denied("churches/church-a/data/presentation", { token: users.mismatchedMembership });
     await denied("churches/church-a/data/presentation", { token: users.revokedWorkstation });
     await denied("churches/church-a/data/presentation", { token: users.staleWorkstation });
+      await denied("churches/church-a/data/presentation", { token: users.mismatchedDevice });
   });
 
   test("candidate: admin and Full retain controller publication while View stays read-only", async () => {
@@ -301,9 +316,19 @@ if (ruleset === "baseline") {
   test("candidate: collection writes, parent writes and unsafe multi-location changes are denied", async () => {
     await putDenied("churches/church-a/data", users.full, { presentation: { projectorInfo: {} } });
     await putDenied("churches/church-a/data/presentationReadiness", users.full, { "projector-a/display-a/session-a": { candidateCount: 1 } });
+    await denied("churches/church-a/authorization", { token: users.full });
+    await putDenied("churches/church-a/authorization/members/user-full", users.full, { active: true, permissionsRevision: 99 });
+    await putDenied("churches/church-a/authorization/devices/ws-full", users.workstation, { active: true, revision: 99 });
     await denied("churches/church-a/data", {
       method: "PATCH", token: users.full,
       body: { "presentation/projectorInfo/itemId": "slide-1", "authorization/members/user-board/active": true },
+    });
+    await denied("churches/church-a", {
+      method: "PATCH", token: users.full,
+      body: {
+        "data/presentation/projectorInfo/itemId": "slide-2",
+        "authorization/members/user-full/active": false,
+      },
     });
   });
 

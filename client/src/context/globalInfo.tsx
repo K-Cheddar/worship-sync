@@ -109,7 +109,6 @@ import {
   clearWorkstationSessionOperatorName,
   clearWorkstationToken,
   setCsrfToken,
-  setHumanApiToken,
   getDisplayToken,
   getOperatorName,
   getOrCreateDeviceId,
@@ -976,6 +975,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     bootstrap?: AuthBootstrap | null,
     options?: { clearWorkstationSessionOperator?: boolean }
   ) => {
+    if (bootstrap?.sessionKind === "human") clearHumanApiToken();
     recordStartupDiagnostic("auth", "bootstrap.applied", {
       authenticated: Boolean(bootstrap?.authenticated),
       sessionKind: bootstrap?.sessionKind ?? "none",
@@ -1173,9 +1173,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         applyBootstrap(restoredSession.bootstrap);
-        if (isPackagedElectronRenderer() && restoredSession.humanApiToken) {
-          setHumanApiToken(restoredSession.humanApiToken);
-        }
+        clearHumanApiToken();
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
         setAuthError("");
@@ -1206,7 +1204,6 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     ({
       bootstrap,
       method,
-      humanApiToken,
       postAuthPath,
     }: {
       bootstrap: AuthBootstrap;
@@ -1220,15 +1217,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       applyBootstrap(bootstrap);
-      if (isPackagedElectronRenderer()) {
-        if (humanApiToken) {
-          setHumanApiToken(humanApiToken);
-        } else {
-          clearHumanApiToken();
-        }
-      } else {
-        clearHumanApiToken();
-      }
+      clearHumanApiToken();
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
       const sanitizedPostAuthPath = sanitizeAuthRedirectTo(postAuthPath);
@@ -1808,12 +1797,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
           if (restoredSession.bootstrap) {
             applyBootstrap(restoredSession.bootstrap);
-            if (
-              isPackagedElectronRenderer() &&
-              restoredSession.humanApiToken
-            ) {
-              setHumanApiToken(restoredSession.humanApiToken);
-            }
+            clearHumanApiToken();
             return Boolean(restoredSession.bootstrap.authenticated);
           }
 

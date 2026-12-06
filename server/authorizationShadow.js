@@ -1,6 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { adaptLegacyPrincipal } from "../shared/authorization/legacyCompatibility.js";
-import { evaluateCapability } from "../shared/authorization/evaluator.js";
+import {
+  AUTHORIZATION_POLICY_VERSION,
+  evaluateCapability,
+} from "../shared/authorization/evaluator.js";
 import { resolveAuthorizationFeatureFlags } from "../shared/authorization/featureFlags.js";
 
 const processRedactionKey = randomBytes(32);
@@ -8,7 +11,13 @@ const redactedIdentifier = (value) => createHmac("sha256", processRedactionKey)
   .update(String(value))
   .digest("hex")
   .slice(0, 12);
-const legacyAllows = (decision) => decision === true || decision?.status === "allow";
+const decisionStatus = (decision) => {
+  if (decision === true) return "allow";
+  if (decision === false) return "deny";
+  return ["allow", "deny", "indeterminate"].includes(decision?.status)
+    ? decision.status
+    : "indeterminate";
+};
 
 export const createAuthorizationShadowRecorder = ({
   enabled = false,
@@ -20,10 +29,19 @@ export const createAuthorizationShadowRecorder = ({
   const lastEmittedAt = new Map();
 
   const record = ({ legacyDecision, authorization, capability, churchId, principalType, route }) => {
-    if (!enabled || !authorization || authorization.status === "allow" === legacyAllows(legacyDecision)) {
+    if (!enabled || !authorization || !["allow", "deny", "indeterminate"].includes(authorization.status)) {
       return false;
     }
-    const key = [route, capability, principalType, legacyAllows(legacyDecision), authorization.status, authorization.reasonCode].join("|");
+    const legacy = decisionStatus(legacyDecision);
+    const unavailable = legacy === "indeterminate" || authorization.status === "indeterminate";
+    if (!unavailable && legacy === authorization.status) return false;
+    const event = unavailable ? "authorization_shadow_unavailable" : "authorization_shadow_mismatch";
+    const reasonCode = authorization.status === "indeterminate"
+      ? authorization.reasonCode
+      : legacy === "indeterminate"
+        ? legacyDecision?.reasonCode || "LEGACY_CONTEXT_UNAVAILABLE"
+        : authorization.reasonCode;
+    const key = [event, route, capability, principalType, legacy, authorization.status, reasonCode].join("|");
     const currentTime = now();
     const previous = lastEmittedAt.get(key);
     if (previous !== undefined && currentTime - previous < dedupeMs) return false;
@@ -33,14 +51,15 @@ export const createAuthorizationShadowRecorder = ({
     }
     lastEmittedAt.set(key, currentTime);
     logger(Object.freeze({
-      event: "authorization_shadow_mismatch",
+      event,
       route: String(route || "unknown").slice(0, 80),
       capability,
       principalType,
       churchRef: churchId ? redactedIdentifier(churchId) : null,
-      legacy: legacyAllows(legacyDecision) ? "allow" : "deny",
+      classification: unavailable ? "comparison_unavailable" : "policy_mismatch",
+      legacy,
       granular: authorization.status,
-      reasonCode: authorization.reasonCode,
+      reasonCode: String(reasonCode || "UNKNOWN").slice(0, 80),
     }));
     return true;
   };
@@ -55,28 +74,13 @@ export const createLegacyShadowEvaluator = ({
   route,
 }) => async ({ principal, churchId, capability, legacyDecision, resource, ownership }) => {
   if (!enabled) return null;
-  const directory = ownership ?? {
-    churches: { [churchId]: { status: "active" } },
-    teams: {},
-    categories: {},
-    positions: {},
-    serviceTypes: {},
-  };
-  const normalized = adaptLegacyPrincipal({
-    ...principal,
-    authenticated: principal?.authenticated ?? true,
-    churchId,
-    membership: { churchId, active: true },
-    device: principal?.device ?? (principal?.sessionKind === "workstation" || principal?.sessionKind === "display"
-      ? { eligible: true }
-      : undefined),
-  });
+  const normalized = adaptLegacyPrincipal(principal);
   const authorization = evaluateCapability({
     principal: normalized,
     churchId,
     capability,
-    resource: resource ?? { churchId, scope: { type: "church", id: churchId } },
-    ownership: directory,
+    resource,
+    ownership,
     now: now(),
   });
   recorder?.record({

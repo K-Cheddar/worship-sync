@@ -18,6 +18,19 @@ export const createAppSessionGuards = ({
         churchId: req.appSession.churchId,
         capability,
         legacyDecision: legacyAllowed,
+        resource: {
+          churchId: req.appSession.churchId,
+          scope: { type: "church", id: req.appSession.churchId },
+        },
+        ownership: typeof req.appSession.churchStatus === "string"
+          ? {
+              churches: { [req.appSession.churchId]: { status: req.appSession.churchStatus } },
+              teams: {},
+              categories: {},
+              positions: {},
+              serviceTypes: {},
+            }
+          : undefined,
         route,
       })).catch(() => {});
     } catch {
@@ -34,6 +47,8 @@ export const createAppSessionGuards = ({
         bootstrap.database
       ) {
         req.appSession = {
+          authenticated: bootstrap.authenticated === true,
+          credentialActive: bootstrap.credentialActive === true,
           userId: bootstrap.user?.uid || "",
           actorId: bootstrap.user?.uid || bootstrap.device?.deviceId || "",
           username:
@@ -42,6 +57,8 @@ export const createAppSessionGuards = ({
             bootstrap.device?.label ||
             "Operator",
           sessionKind: bootstrap.sessionKind,
+          membership: bootstrap.membership,
+          device: bootstrap.device,
           database: bootstrap.database,
           controllerAccess:
             bootstrap.sessionKind === "human"
@@ -50,6 +67,7 @@ export const createAppSessionGuards = ({
           // Compatibility alias for existing workstation and route consumers.
           access: bootstrap.controllerAccess ?? bootstrap.appAccess ?? "view",
           churchId: bootstrap.churchId || "",
+          churchStatus: bootstrap.churchStatus,
           role: bootstrap.role || "member",
           permissions: bootstrap.permissions || {},
           boardAccess: effectiveBoardAccess(bootstrap),

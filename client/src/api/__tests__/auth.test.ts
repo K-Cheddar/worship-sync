@@ -85,7 +85,7 @@ describe("api/auth", () => {
     );
   });
 
-  it("sends Authorization Bearer when packaged Electron has a stored human API token", async () => {
+  it("sends a legacy Electron bearer once so bootstrap can exchange it for a cookie", async () => {
     packagedElectron.value = true;
     humanApiTokenStore.value = "wsh_test_token";
     await getAuthBootstrap({});
@@ -95,9 +95,7 @@ describe("api/auth", () => {
       expect.objectContaining({
         method: "GET",
         credentials: "include",
-        headers: expect.objectContaining({
-          Authorization: "Bearer wsh_test_token",
-        }),
+        headers: expect.objectContaining({ Authorization: "Bearer wsh_test_token" }),
       }),
     );
   });
@@ -121,7 +119,7 @@ describe("api/auth", () => {
     expect(options.headers["x-workstation-token"]).toBeUndefined();
   });
 
-  it("uses the stored human bearer for packaged Electron SSE requests", async () => {
+  it("sends a legacy Electron bearer for SSE until bootstrap replaces it with a cookie", async () => {
     packagedElectron.value = true;
     humanApiTokenStore.value = "human-sse-token";
 
@@ -140,6 +138,8 @@ describe("api/auth", () => {
         }),
       }),
     );
+    const [, options] = (global.fetch as jest.Mock).mock.calls[0];
+    expect(options.headers.Authorization).toBe("Bearer human-sse-token");
   });
 
   it("uses the stored workstation token for packaged Electron SSE requests", async () => {

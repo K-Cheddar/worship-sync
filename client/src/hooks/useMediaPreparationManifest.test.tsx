@@ -8,6 +8,8 @@ import {
   useReportRemoteMediaPreparationReadiness,
   usePublishMediaPreparationManifest,
   getManifestLifecycleCountsForTests,
+  getMediaPreparationReadinessPath,
+  resolveMediaPreparationReadinessPathVersion,
   MEDIA_READINESS_STATUS_EVENT,
 } from "./useMediaPreparationManifest";
 import {
@@ -96,6 +98,18 @@ describe("useRemoteMediaPreparationManifest", () => {
 
   afterEach(() => {
     delete (window as { electronAPI?: unknown }).electronAPI;
+  });
+
+  it("defaults readiness to the legacy path and uses the sibling path only for an explicit coordinated cutover", () => {
+    expect(resolveMediaPreparationReadinessPathVersion(undefined)).toBe("legacy");
+    expect(resolveMediaPreparationReadinessPathVersion("invalid")).toBe("legacy");
+    expect(resolveMediaPreparationReadinessPathVersion("sibling")).toBe("sibling");
+    expect(getMediaPreparationReadinessPath("church-1", "lobby", "legacy")).toBe(
+      "churches/church-1/data/presentation/mediaPreparationReadiness/lobby",
+    );
+    expect(getMediaPreparationReadinessPath("church-1", "lobby", "sibling")).toBe(
+      "churches/church-1/data/presentationReadiness/lobby",
+    );
   });
 
   it("accepts only fresh readiness reports whose payload identity matches its output/device/session path", async () => {
@@ -473,7 +487,7 @@ describe("useRemoteMediaPreparationManifest", () => {
       view.rerender({ outputId: "lobby" });
       await act(async () => { await Promise.resolve(); await Promise.resolve(); });
       expect(setMock).toHaveBeenCalledTimes(2);
-      expect(refMock).toHaveBeenCalledWith({ name: "shared" }, expect.stringContaining("churches/church-new/data/presentationReadiness/lobby"));
+      expect(refMock).toHaveBeenCalledWith({ name: "shared" }, expect.stringContaining("churches/church-new/data/presentation/mediaPreparationReadiness/lobby"));
       await act(async () => { await jest.advanceTimersByTimeAsync(1000); });
       expect(setMock).toHaveBeenCalledTimes(2);
     } finally {

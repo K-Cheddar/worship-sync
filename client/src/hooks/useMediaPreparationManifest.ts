@@ -91,14 +91,37 @@ const publishManifestStatus = (
   window.dispatchEvent(new CustomEvent("worship-sync-media-manifest-publish-status", { detail: scopedStatus }));
 };
 
+export type MediaPreparationReadinessPathVersion = "legacy" | "sibling";
+
+export const resolveMediaPreparationReadinessPathVersion = (
+  value: unknown,
+): MediaPreparationReadinessPathVersion => value === "sibling" ? "sibling" : "legacy";
+
+/**
+ * Readiness path migration is a coordinated client/rules cutover. Keep
+ * deployed clients on the old path unless the build explicitly opts in.
+ */
+export const MEDIA_PREPARATION_READINESS_PATH_VERSION =
+  resolveMediaPreparationReadinessPathVersion(
+    import.meta.env.VITE_MEDIA_PREPARATION_READINESS_PATH_VERSION,
+  );
+
 export const getMediaPreparationReadinessPath = (
   churchId: string,
   outputId: string,
-) => getChurchDataPath(
-  churchId,
-  "presentationReadiness",
-  encodeURIComponent(outputId),
-);
+  version: MediaPreparationReadinessPathVersion = MEDIA_PREPARATION_READINESS_PATH_VERSION,
+) => version === "sibling"
+  ? getChurchDataPath(
+      churchId,
+      "presentationReadiness",
+      encodeURIComponent(outputId),
+    )
+  : getChurchDataPath(
+      churchId,
+      "presentation",
+      "mediaPreparationReadiness",
+      encodeURIComponent(outputId),
+    );
 
 const mediaPreparationSessionId = typeof crypto !== "undefined" && crypto.randomUUID
   ? crypto.randomUUID()

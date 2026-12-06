@@ -5,6 +5,7 @@ import {
   AUTHORIZATION_SCOPE_TYPES,
   CAPABILITY_IDS,
   CAPABILITY_REGISTRY,
+  adaptLegacyPrincipal,
   evaluateCapability,
   evaluateCapabilityMove,
   resolveCapabilityAuthorization,
@@ -51,6 +52,7 @@ const principal = (grants, overrides = {}) => ({
   userId: "user-1",
   volunteerId: "volunteer-1",
   membership: { churchId, active: true },
+  credentialActive: true,
   grants,
   ...overrides,
 });
@@ -99,6 +101,98 @@ test("registry covers the approved authorization domains and scope vocabulary", 
   assert.deepEqual(CAPABILITY_IDS, expected);
   assert.deepEqual(AUTHORIZATION_SCOPE_TYPES, ["church", "team", "category", "position", "serviceType", "self"]);
   assert.equal(AUTHORIZATION_POLICY_VERSION, "auth-001.1");
+  assert.equal(Object.isFrozen(CAPABILITY_REGISTRY["teams.view"].inheritTo.church), true);
+  assert.equal(Object.isFrozen(CAPABILITY_REGISTRY["teams.view"].grantScopes), true);
+});
+
+const evaluateLegacy = (legacy, capability, resource = makeResource("church")) => {
+  const type = legacy.type ?? legacy.sessionKind;
+  const adapted = adaptLegacyPrincipal({
+    ...legacy,
+    churchId: legacy.churchId ?? churchId,
+  });
+  return evaluate({
+    principal: {
+      ...adapted,
+      authenticated: true,
+      credentialActive: true,
+      churchId: legacy.churchId ?? churchId,
+      ...(type === "human"
+        ? { membership: { churchId: legacy.churchId ?? churchId, active: true } }
+        : {
+            device: {
+              churchId: legacy.churchId ?? churchId,
+              eligible: true,
+              ...(legacy.device || {}),
+            },
+          }),
+    },
+    capability,
+    resource,
+  });
+};
+
+test("legacy compatibility matrix preserves effective authorization by principal and permission", () => {
+  const admin = { type: "human", role: "admin", appAccess: "full" };
+  assert.equal(evaluateLegacy(admin, "boards.delete").status, "allow");
+  assert.equal(evaluateLegacy(admin, "teams.schedule.publish").status, "allow");
+
+  for (const access of ["none", "view", "music", "full"]) {
+    const human = { type: "human", role: "member", appAccess: access };
+    const expected = access !== "none";
+    assert.equal(evaluateLegacy(human, "controller.presentation.view").status === "allow", expected, `human ${access} view`);
+    assert.equal(evaluateLegacy(human, "controller.presentation.operate").status === "allow", access === "full", `human ${access} operate`);
+    assert.equal(evaluateLegacy(human, "controller.music.edit").status === "allow", access === "music" || access === "full", `human ${access} music`);
+  }
+
+  const moderator = {
+    type: "human", role: "member", appAccess: "none",
+    permissions: { boards: { moderate: true } },
+  };
+  assert.equal(evaluateLegacy(moderator, "boards.view").status, "allow");
+  assert.equal(evaluateLegacy(moderator, "boards.moderate").status, "allow");
+  for (const capability of ["boards.administer", "boards.delete", "controller.presentation.view", "teams.view", "services.plan.view"]) {
+    assert.equal(evaluateLegacy(moderator, capability).status, "deny", `board-only moderator must not receive ${capability}`);
+  }
+
+  const fullWorkstation = { type: "workstation", churchId, appAccess: "full", device: { eligible: true } };
+  const viewWorkstation = { type: "workstation", churchId, appAccess: "view", device: { eligible: true } };
+  assert.equal(evaluateLegacy(fullWorkstation, "controller.presentation.operate").status, "allow");
+  assert.equal(evaluateLegacy(viewWorkstation, "controller.presentation.view").status, "allow");
+  assert.equal(evaluateLegacy(viewWorkstation, "controller.presentation.operate").status, "deny");
+  assert.equal(evaluateLegacy(fullWorkstation, "controller.library.manage").status, "deny");
+
+  const outputBoundDisplay = {
+    type: "display", churchId, outputId: "projector-a", device: { eligible: true },
+  };
+  assert.equal(evaluateLegacy(outputBoundDisplay, "controller.presentation.view", {
+    churchId,
+    outputId: "projector-a",
+    scope: { type: "church", id: churchId },
+  }).status, "allow");
+  assert.equal(evaluateLegacy(outputBoundDisplay, "controller.presentation.view", {
+    churchId,
+    outputId: "projector-b",
+    scope: { type: "church", id: churchId },
+  }).status, "deny");
+
+  const teamsOnly = { type: "human", role: "member", appAccess: "none", permissions: { teams: "view" } };
+  assert.equal(evaluateLegacy(teamsOnly, "teams.view").status, "allow");
+  assert.equal(evaluateLegacy(teamsOnly, "services.plan.view").status, "deny");
+  const scopedTeams = {
+    type: "human", role: "member", appAccess: "none",
+    permissions: { teamScopes: { media: "edit" } },
+  };
+  assert.equal(evaluateLegacy(scopedTeams, "teams.schedule.assignments.edit", makeResource("team", "media")).status, "allow");
+  assert.equal(evaluateLegacy(scopedTeams, "teams.schedule.assignments.edit", makeResource("team", "worship")).status, "deny");
+
+  const servicesOnly = { type: "human", role: "member", appAccess: "none", permissions: { services: "edit" } };
+  assert.equal(evaluateLegacy(servicesOnly, "services.plan.edit").status, "allow");
+  assert.equal(evaluateLegacy(servicesOnly, "teams.view").status, "deny");
+
+  const volunteer = { type: "human", role: "member", appAccess: "none", volunteerId: "volunteer-1", userId: "user-1" };
+  assert.equal(evaluateLegacy(volunteer, "self.schedule.view", makeResource("self")).status, "allow");
+  assert.equal(evaluateLegacy(volunteer, "self.schedule.view", makeResource("self", undefined, { ownerUserId: "other" })).status, "deny");
 });
 
 test("generated capability/scope matrix exercises every valid source and inherited target", () => {
@@ -281,6 +375,42 @@ test("unknown capabilities, missing context, and missing identity fail safely", 
   assert.equal(evaluate({ principal: principal([]), capability: "teams.view", resource: undefined }).status, "indeterminate");
   assert.equal(evaluateCapability({ principal: principal([]), capability: "teams.view", churchId, resource: makeResource("church"), now: 1 }).status, "indeterminate");
   assert.equal(evaluate({ principal: null, capability: "teams.view", resource: makeResource("church") }).kind, "authentication");
+});
+
+test("prototype names, unknown and malformed capability values deterministically deny", () => {
+  for (const capability of ["constructor", "toString", "__proto__", "hasOwnProperty", "future.unknown", "", " ", null, 7, {}]) {
+    const first = evaluate({ principal: principal([]), capability, resource: makeResource("church") });
+    const second = evaluate({ principal: principal([]), capability, resource: makeResource("church") });
+    assert.deepEqual(first, second, `capability ${String(capability)} should be deterministic`);
+    assert.equal(first.status, "deny", `capability ${String(capability)} should deny`);
+    assert.equal(first.reasonCode, "UNKNOWN_CAPABILITY", `capability ${String(capability)} should be unsupported`);
+  }
+  for (const capability of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    const result = evaluate({
+      principal: principal([makeGrant(capability, "church", churchId)]),
+      capability: "teams.view",
+      resource: makeResource("church"),
+    });
+    assert.notEqual(result.status, "allow", `grant ${capability} must not be treated as registered`);
+  }
+});
+
+test("inherited scope-directory properties and malformed IDs cannot establish ownership", () => {
+  const inheritedTeams = Object.create({
+    constructor: { churchId, status: "active" },
+    toString: { churchId, status: "active" },
+    __proto__: { churchId, status: "active" },
+  });
+  const directory = { ...ownership, teams: inheritedTeams };
+  for (const id of ["constructor", "toString", "__proto__", "hasOwnProperty", ""]) {
+    const result = evaluate({
+      principal: principal([makeGrant("teams.view", "team", id)]),
+      capability: "teams.view",
+      resource: makeResource("team", id),
+      ownership: directory,
+    });
+    assert.notEqual(result.status, "allow", `scope ${id} must not resolve through a prototype`);
+  }
 });
 
 test("temporary principal/context resolution failures stay indeterminate", async () => {

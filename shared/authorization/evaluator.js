@@ -1,6 +1,5 @@
 import {
   AUTHORIZATION_SCOPE_TYPES,
-  CAPABILITY_REGISTRY,
   getCapabilityDefinition,
 } from "./capabilities.js";
 
@@ -10,7 +9,10 @@ export const AUTHORIZATION_STATUSES = Object.freeze(["allow", "deny", "indetermi
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const hasId = (value) => typeof value === "string" && value.length > 0 && value.trim() === value;
-const byId = (collection, id) => isRecord(collection) ? collection[id] : undefined;
+const byId = (collection, id) =>
+  isRecord(collection) && typeof id === "string" && own(collection, id)
+    ? collection[id]
+    : undefined;
 const isActive = (record) => isRecord(record) &&
   record.status !== "archived" && record.status !== "deleted" && record.status !== "inactive" &&
   !record.archivedAt && !record.deletedAt && record.active !== false;
@@ -230,15 +232,27 @@ const validatePrincipal = (principal, churchId) => {
   if (principal.type && principal.sessionKind && principal.type !== principal.sessionKind) {
     return { error: "INVALID_PRINCIPAL" };
   }
+  if (typeof type !== "string") return { incomplete: true };
   if (!["human", "workstation", "display"].includes(type)) return { error: "UNSUPPORTED_PRINCIPAL_TYPE" };
+  if (typeof principal.authenticated !== "boolean") return { incomplete: true };
   if (principal.authenticated !== true) return { error: "AUTHENTICATION_REQUIRED", authentication: true };
-  if (principal.churchId !== churchId || principal.membership?.churchId !== churchId) {
+  if (typeof principal.churchId !== "string" || !principal.churchId) return { incomplete: true };
+  if (principal.churchId !== churchId) {
     return { error: "TENANT_MISMATCH" };
   }
-  if (principal.membership?.active !== true) return { error: "MEMBERSHIP_INACTIVE" };
+  if (typeof principal.credentialActive !== "boolean") return { incomplete: true };
   if (principal.credentialActive === false || principal.revoked === true) return { error: "CREDENTIAL_REVOKED" };
-  if (type === "workstation" && principal.device?.eligible !== true) return { error: "DEVICE_INELIGIBLE" };
-  if (type === "display" && principal.device?.eligible !== true) return { error: "DEVICE_INELIGIBLE" };
+  if (type === "human") {
+    if (!isRecord(principal.membership) || typeof principal.membership.active !== "boolean" ||
+        typeof principal.membership.churchId !== "string") return { incomplete: true };
+    if (principal.membership.churchId !== churchId) return { error: "TENANT_MISMATCH" };
+    if (principal.membership.active !== true) return { error: "MEMBERSHIP_INACTIVE" };
+  } else {
+    if (!isRecord(principal.device) || typeof principal.device.eligible !== "boolean" ||
+        typeof principal.device.churchId !== "string") return { incomplete: true };
+    if (principal.device.churchId !== churchId) return { error: "TENANT_MISMATCH" };
+    if (principal.device.eligible !== true) return { error: "DEVICE_INELIGIBLE" };
+  }
   return { type };
 };
 
@@ -263,14 +277,19 @@ export const evaluateCapability = ({
   ownership,
   now,
 } = {}) => {
-  if (!hasId(capabilityId) || !CAPABILITY_REGISTRY[capabilityId]) {
-    return deny("UNKNOWN_CAPABILITY", { capability: capabilityId ?? null });
+  if (!hasId(capabilityId) || !getCapabilityDefinition(capabilityId)) {
+    return deny("UNKNOWN_CAPABILITY", {
+      capability: typeof capabilityId === "string" ? capabilityId : null,
+    });
   }
   const definition = getCapabilityDefinition(capabilityId);
   if (!hasId(churchId)) return indeterminate("AUTHORIZATION_CONTEXT_INCOMPLETE", { capability: capabilityId });
   if (!Number.isFinite(now)) return indeterminate("AUTHORIZATION_TIME_UNAVAILABLE", { capability: capabilityId });
 
   const principalResult = validatePrincipal(principal, churchId);
+  if (principalResult.incomplete) {
+    return indeterminate("AUTHORIZATION_CONTEXT_INCOMPLETE", { capability: capabilityId });
+  }
   if (principalResult.error) {
     return deny(principalResult.error, {
       ...(principalResult.authentication ? { kind: "authentication" } : { kind: "permission" }),

@@ -111,11 +111,22 @@ export const createAuthenticatedSseRouteHandler = ({
     ]).then((authorization) => {
       if (policy.shadowEvaluate && authorization.status !== "indeterminate") {
         try {
+          const principal = authorization.principal;
           void Promise.resolve(policy.shadowEvaluate({
-            principal: authorization.principal,
+            principal,
             churchId,
             capability: policy.shadowCapability || policy.capability,
             legacyDecision: authorization,
+            resource: { churchId, scope: { type: "church", id: churchId } },
+            ownership: typeof principal?.churchStatus === "string"
+              ? {
+                  churches: { [churchId]: { status: principal.churchStatus } },
+                  teams: {},
+                  categories: {},
+                  positions: {},
+                  serviceTypes: {},
+                }
+              : undefined,
             req: freshRequest,
           })).catch(() => {});
         } catch {

@@ -24,6 +24,19 @@ export const createAuthorizationAdapter = ({
 } = {}) => {
   const featureFlags = resolveAuthorizationFeatureFlags(environment);
 
+  const resolveGranular = async (request) => {
+    let resolvedContext;
+    const authorization = await resolveCapabilityAuthorization({
+      resolveContext: async (input) => {
+        resolvedContext = await resolveContext(input);
+        return { ...resolvedContext, now: resolvedContext?.now ?? clock() };
+      },
+      request,
+      capability,
+    });
+    return { authorization, resolvedContext };
+  };
+
   return async (request) => {
     let legacyDecision;
     try {
@@ -37,15 +50,24 @@ export const createAuthorizationAdapter = ({
       return legacyDecision;
     }
 
-    let resolvedContext;
-    const authorization = await resolveCapabilityAuthorization({
-      resolveContext: async (input) => {
-        resolvedContext = await resolveContext(input);
-        return { ...resolvedContext, now: resolvedContext?.now ?? clock() };
-      },
-      request,
-      capability,
-    });
+    if (featureFlags.shadowEnabled && !featureFlags.enforcementEnabled) {
+      // Shadow-only resolution may perform infrastructure reads. Let the
+      // authoritative legacy decision return without waiting for diagnostics.
+      void Promise.resolve()
+        .then(() => resolveGranular(request))
+        .then(({ authorization, resolvedContext }) => recorder?.record({
+          legacyDecision,
+          authorization,
+          capability,
+          churchId: resolvedContext?.churchId,
+          principalType: resolvedContext?.principal?.type ?? resolvedContext?.principal?.sessionKind,
+          route,
+        }))
+        .catch(() => {});
+      return legacyDecision;
+    }
+
+    const { authorization, resolvedContext } = await resolveGranular(request);
     if (featureFlags.shadowEnabled) {
       try {
         recorder?.record({
@@ -60,13 +82,11 @@ export const createAuthorizationAdapter = ({
         // Shadow comparison is observational; diagnostics must never change route behavior.
       }
     }
-    return featureFlags.enforcementEnabled
-      ? {
-          ...authorization,
-          ...(authorization.status === "deny"
-            ? { statusCode: authorization.kind === "authentication" ? 401 : 403 }
-            : authorization.status === "indeterminate" ? { statusCode: 503 } : {}),
-        }
-      : legacyDecision;
+    return {
+      ...authorization,
+      ...(authorization.status === "deny"
+        ? { statusCode: authorization.kind === "authentication" ? 401 : 403 }
+        : authorization.status === "indeterminate" ? { statusCode: 503 } : {}),
+    };
   };
 };

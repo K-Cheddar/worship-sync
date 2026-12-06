@@ -105,6 +105,16 @@ import {
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
 import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
+import { AUTHORIZATION_POLICY_VERSION } from "./shared/authorization/evaluator.js";
+import {
+  buildAuthorizationOutboxEvent,
+  buildDeviceAuthorizationRecord,
+  buildMembershipAuthorizationRecord,
+  nextDeviceAuthorizationRevision,
+  membershipPermissionRevision,
+  nextMembershipPermissionRevision,
+} from "./server/authorizationRevisions.js";
+import { createAuthorizationOutboxWorker } from "./server/authorizationOutboxWorker.js";
 import { authorizationShadowRuntime } from "./server/authorizationShadow.js";
 import { createSmsStatusWebhookHandler } from "./server/smsStatusWebhook.js";
 import { createNotificationIntentHandlers } from "./server/notificationIntents.js";
@@ -226,6 +236,7 @@ export const COLLECTIONS = {
   churchResources: "churchResources",
   adminRecoveryRequests: "adminRecoveryRequests",
   securityEvents: "securityEvents",
+  authorizationOutbox: "authorizationOutbox",
   // Idempotency ledger for notification sends; see server/notificationLedger.js.
   notificationDeliveries: "notificationDeliveries",
   notificationIntents: "notificationIntents",
@@ -587,6 +598,7 @@ const resendClient =
     : null;
 
 const sessionCookieName = "worshipsync_sid";
+const humanApiCredentialCookieName = "worshipsync_human_auth";
 const sessionSecret = process.env.AUTH_SESSION_SECRET;
 const inviteTokenEncryptionKey = crypto
   .createHash("sha256")
@@ -692,6 +704,7 @@ const memoryState = {
   churchResources: new Map(),
   adminRecoveryRequests: new Map(),
   securityEvents: new Map(),
+  authorizationOutbox: new Map(),
   notificationDeliveries: new Map(),
   notificationIntents: new Map(),
   notificationBatches: new Map(),
@@ -800,6 +813,7 @@ const collectionMap = {
   [COLLECTIONS.churchResources]: memoryState.churchResources,
   [COLLECTIONS.adminRecoveryRequests]: memoryState.adminRecoveryRequests,
   [COLLECTIONS.securityEvents]: memoryState.securityEvents,
+  [COLLECTIONS.authorizationOutbox]: memoryState.authorizationOutbox,
   [COLLECTIONS.notificationDeliveries]: memoryState.notificationDeliveries,
   [COLLECTIONS.notificationIntents]: memoryState.notificationIntents,
   [COLLECTIONS.notificationBatches]: memoryState.notificationBatches,
@@ -938,7 +952,7 @@ export const enforcePublicBoardRateLimit = (
   });
 
 const getCookies = (req) => {
-  const header = req.headers.cookie || "";
+  const header = req.headers?.cookie || "";
   return header.split(";").reduce((cookies, chunk) => {
     const [rawName, ...rest] = chunk.split("=");
     const name = rawName?.trim();
@@ -970,6 +984,15 @@ const parseAuthorizationBearerToken = (req) => {
   ).trim();
   const match = /^Bearer\s+(\S+)/i.exec(raw);
   return match ? match[1].trim() : "";
+};
+
+const parseHumanApiCredential = (req) => {
+  const cookieToken = getCookies(req)[humanApiCredentialCookieName];
+  if (typeof cookieToken === "string" && cookieToken) {
+    return { token: cookieToken, source: "cookie" };
+  }
+  const bearerToken = parseAuthorizationBearerToken(req);
+  return bearerToken ? { token: bearerToken, source: "bearer" } : null;
 };
 
 /**
@@ -1019,8 +1042,7 @@ const sanitizeDisplaySettings = (raw) => {
   return Object.keys(next).length ? next : null;
 };
 
-const humanApiCredentialDocId = (userId, deviceId) =>
-  `hac_${hashValue(`${userId}|${deviceId || ""}`)}`;
+const humanApiCredentialDocId = (token) => `hac_${hashValue(token)}`;
 
 const humanApiCredentialWithinAbsoluteTtl = (credential) => {
   const createdMs = new Date(credential?.createdAt || "").getTime();
@@ -1031,42 +1053,31 @@ const humanApiCredentialWithinAbsoluteTtl = (credential) => {
   );
 };
 
-const revokeHumanApiCredentialSlot = async (userId, deviceId) => {
-  const uid = String(userId || "").trim();
-  if (!uid) return;
-  await setDoc(
-    COLLECTIONS.humanApiCredentials,
-    humanApiCredentialDocId(uid, deviceId),
-    { revokedAt: nowIso() },
-    { merge: true },
-  );
-};
-
 const revokeHumanApiCredentialByBearerHeader = async (req) => {
-  const rawToken = parseAuthorizationBearerToken(req);
-  if (!rawToken) return;
-  const [credential] = await queryDocs(
+  const presentedCredential = parseHumanApiCredential(req);
+  if (!presentedCredential) return;
+  const [storedCredential] = await queryDocs(
     COLLECTIONS.humanApiCredentials,
-    [{ field: "credentialHash", value: hashValue(rawToken) }],
+    [{ field: "credentialHash", value: hashValue(presentedCredential.token) }],
     { limit: 1 },
   );
-  if (!credential) return;
+  if (!storedCredential) return;
   await setDoc(
     COLLECTIONS.humanApiCredentials,
-    credential.id,
+    storedCredential.id,
     { revokedAt: nowIso() },
     { merge: true },
   );
 };
 
-const issueHumanApiCredential = async ({ req, userId, churchId, deviceId }) => {
+const issueHumanApiCredential = async ({ req, userId, churchId, deviceId, createdAt = nowIso() }) => {
   const uid = String(userId || "").trim();
   if (!uid) return null;
   const churchIdTrim = String(churchId || "").trim();
   const deviceIdTrim = deviceId ? String(deviceId).trim() : null;
-  const id = humanApiCredentialDocId(uid, deviceIdTrim);
   const csrfToken = ensureSessionCsrfToken(req);
   const plaintext = `wsh_${randomSecret(32)}`;
+  const id = humanApiCredentialDocId(plaintext);
   await setDoc(
     COLLECTIONS.humanApiCredentials,
     id,
@@ -1076,7 +1087,7 @@ const issueHumanApiCredential = async ({ req, userId, churchId, deviceId }) => {
       churchId: churchIdTrim,
       deviceId: deviceIdTrim,
       csrfToken,
-      createdAt: nowIso(),
+      createdAt,
       revokedAt: null,
     },
     { merge: false },
@@ -1084,14 +1095,40 @@ const issueHumanApiCredential = async ({ req, userId, churchId, deviceId }) => {
   return plaintext;
 };
 
-const appendHumanApiToken = async (req, payload, { user, church, device }) => {
+const humanApiCredentialCookieOptions = () => ({
+  httpOnly: true,
+  sameSite: "lax",
+  secure: process.env.NODE_ENV !== "development",
+  maxAge: SESSION_IDLE_TTL_MS,
+  domain: process.env.AUTH_COOKIE_DOMAIN || undefined,
+  path: process.env.AUTH_COOKIE_PATH || "/",
+});
+
+const setHumanApiCredentialCookie = (res, token) => {
+  if (res && typeof res.cookie === "function") {
+    res.cookie(humanApiCredentialCookieName, token, humanApiCredentialCookieOptions());
+  }
+};
+
+const appendHumanApiToken = async (req, res, payload, { user, church, device, credentialCreatedAt }) => {
+  const previousCredential = parseHumanApiCredential(req);
   const humanApiToken = await issueHumanApiCredential({
     req,
     userId: user.uid,
     churchId: church.churchId,
     deviceId: device?.deviceId || null,
+    ...(credentialCreatedAt ? { createdAt: credentialCreatedAt } : {}),
   });
-  return humanApiToken ? { ...payload, humanApiToken } : payload;
+  if (!humanApiToken) return payload;
+  if (previousCredential) {
+    await revokeHumanApiCredentialByBearerHeader({
+      headers: previousCredential.source === "bearer"
+        ? { authorization: `Bearer ${previousCredential.token}` }
+        : { cookie: `${humanApiCredentialCookieName}=${encodeURIComponent(previousCredential.token)}` },
+    });
+  }
+  setHumanApiCredentialCookie(res, humanApiToken);
+  return payload;
 };
 
 /** Resend tag names/values may only use ASCII letters, numbers, underscores, or dashes. */
@@ -1318,6 +1355,157 @@ const requireFirebaseAdmin = () => {
 const requireFirestore = () =>
   firestoreTestOverride || firebaseRuntime?.db || null;
 
+const authorizationOutboxWorker = createAuthorizationOutboxWorker({
+  getFirestore: requireFirestore,
+  getRealtimeDatabase: () => firebaseRuntime?.rtdb || null,
+  logger: (entry) => logAuthEvent("warn", entry.event, entry),
+});
+
+export const startAuthorizationOutboxRecovery = () => authorizationOutboxWorker.start();
+export const stopAuthorizationOutboxRecovery = () => authorizationOutboxWorker.stop();
+export const dispatchAuthorizationOutboxEvent = (eventId) =>
+  authorizationOutboxWorker.processEvent(eventId);
+
+const membershipAuthorizationOutboxEvent = (membership, updatedAt = nowIso()) => {
+  const membershipId = membership.membershipId || membership.id ||
+    `${membership.churchId}_${membership.userId}`;
+  return buildAuthorizationOutboxEvent({
+    kind: "membership",
+    churchId: membership.churchId,
+    subjectId: membershipId,
+    revision: membershipPermissionRevision(membership),
+    record: buildMembershipAuthorizationRecord({ membership, membershipId, updatedAt }),
+    createdAt: updatedAt,
+  });
+};
+
+const deviceAuthorizationOutboxEvent = (deviceId, device, updatedAt = nowIso()) => {
+  const revision = Number.isSafeInteger(device?.deviceRevision) && device.deviceRevision > 0
+    ? device.deviceRevision : 1;
+  return buildAuthorizationOutboxEvent({
+    kind: "device",
+    churchId: device.churchId,
+    subjectId: deviceId,
+    revision,
+    record: buildDeviceAuthorizationRecord({ deviceId, device, revision, updatedAt }),
+    createdAt: updatedAt,
+  });
+};
+
+const makeDeviceAuthorizationChange = (deviceId, device, changes, updatedAt = nowIso()) => {
+  const next = {
+    ...device,
+    ...changes,
+    deviceRevision: nextDeviceAuthorizationRevision(device),
+    authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+    authorizationUpdatedAt: updatedAt,
+  };
+  return { device: next, event: deviceAuthorizationOutboxEvent(deviceId, next, updatedAt) };
+};
+
+const updateDeviceAuthorization = async ({
+  collectionName,
+  deviceId,
+  churchId,
+  actorUid = null,
+  changes,
+  auditType,
+}) => {
+  const db = requireFirestore();
+  let result;
+  if (db) {
+    result = await db.runTransaction(async (transaction) => {
+      const deviceRef = db.collection(collectionName).doc(deviceId);
+      const snapshot = await transaction.get(deviceRef);
+      if (!snapshot.exists || snapshot.data().churchId !== churchId) {
+        throw httpError(404, "Device not found");
+      }
+      const previous = snapshot.data();
+      if (previous.status === "revoked" && changes.status === "revoked") {
+        return { eventId: null, auditEvent: null };
+      }
+      const authUid = buildRealtimeAuthUid({
+        sessionKind: collectionName === COLLECTIONS.displayDevices ? SESSION_KIND_DISPLAY : SESSION_KIND_WORKSTATION,
+        deviceId,
+      });
+      const revised = makeDeviceAuthorizationChange(deviceId, previous, { ...changes, authUid });
+      const auditEvent = createSecurityEventRecord({
+        type: auditType,
+        churchId,
+        userId: actorUid,
+        deviceId,
+        previousDeviceRevision: Number.isSafeInteger(previous.deviceRevision) ? previous.deviceRevision : 1,
+        deviceRevision: revised.device.deviceRevision,
+      });
+      transaction.update(deviceRef, revised.device);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
+      transaction.set(db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId), auditEvent);
+      return { eventId: revised.event.eventId, auditEvent };
+    });
+  } else {
+    const current = await getDoc(collectionName, deviceId);
+    if (!current || current.churchId !== churchId) throw httpError(404, "Device not found");
+    if (current.status === "revoked" && changes.status === "revoked") {
+      return { eventId: null, auditEvent: null };
+    }
+    const authUid = buildRealtimeAuthUid({
+      sessionKind: collectionName === COLLECTIONS.displayDevices ? SESSION_KIND_DISPLAY : SESSION_KIND_WORKSTATION,
+      deviceId,
+    });
+    const revised = makeDeviceAuthorizationChange(deviceId, current, { ...changes, authUid });
+    const auditEvent = createSecurityEventRecord({
+      type: auditType,
+      churchId,
+      userId: actorUid,
+      deviceId,
+      previousDeviceRevision: Number.isSafeInteger(current.deviceRevision) ? current.deviceRevision : 1,
+      deviceRevision: revised.device.deviceRevision,
+    });
+    await setDoc(collectionName, deviceId, revised.device);
+    await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
+    await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    result = { eventId: revised.event.eventId, auditEvent };
+  }
+  await dispatchAuthorizationOutboxBestEffort(result?.eventId);
+  if (result?.auditEvent) logCommittedSecurityEvents([result.auditEvent]);
+  return result;
+};
+
+const makeMembershipAuthorizationChange = (membership, changes, updatedAt = nowIso()) => {
+  const next = {
+    ...membership,
+    ...changes,
+    membershipId: membership.membershipId || membership.id ||
+      `${changes.churchId || membership.churchId}_${changes.userId || membership.userId}`,
+    permissionsRevision: nextMembershipPermissionRevision(membership),
+    authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+    authorizationUpdatedAt: updatedAt,
+  };
+  return {
+    membership: next,
+    event: membershipAuthorizationOutboxEvent(next, updatedAt),
+  };
+};
+
+const stageAuthorizationOutboxEvent = (transaction, db, event) => {
+  transaction.create(
+    db.collection(COLLECTIONS.authorizationOutbox).doc(event.eventId),
+    event,
+  );
+};
+
+const dispatchAuthorizationOutboxBestEffort = async (eventId) => {
+  if (!eventId || !requireFirestore()) return;
+  try {
+    await dispatchAuthorizationOutboxEvent(eventId);
+  } catch (error) {
+    logAuthEvent("warn", "authorization.outbox.immediate_delivery_failed", {
+      eventId,
+      errorCode: String(error?.code || error?.name || "delivery_failed").slice(0, 64),
+    });
+  }
+};
+
 let authReadObserverForServerTests = null;
 
 export const setAuthReadObserverForServerTests = (observer) => {
@@ -1419,31 +1607,14 @@ const assertCsrf = async (req) => {
     return;
   }
 
-  const cookieHuman = await getHumanBootstrap(req);
-  if (cookieHuman) {
-    const expected = cookieHuman.csrfToken;
+  const humanBootstrap = await resolveHumanBootstrap(req);
+  if (humanBootstrap) {
+    const expected = humanBootstrap.csrfToken;
     const provided = String(req.headers["x-csrf-token"] || "").trim();
     if (!expected || !provided || provided !== expected) {
       logAuthEvent("warn", "auth.csrf.rejected", {
         sessionKind: SESSION_KIND_HUMAN,
-        source: "cookie",
-      });
-      throw httpError(
-        403,
-        "Could not verify this request.",
-        "AUTH_CSRF_MISMATCH",
-      );
-    }
-    return;
-  }
-  const bearerHuman = await getHumanBootstrapFromBearerToken(req);
-  if (bearerHuman) {
-    const expected = bearerHuman.csrfToken;
-    const provided = String(req.headers["x-csrf-token"] || "").trim();
-    if (!expected || !provided || provided !== expected) {
-      logAuthEvent("warn", "auth.csrf.rejected", {
-        sessionKind: SESSION_KIND_HUMAN,
-        source: "bearer",
+        source: parseHumanApiCredential(req)?.source || "session",
       });
       throw httpError(
         403,
@@ -3463,11 +3634,15 @@ const redeemWorkstationPairingFirestore = async (
     const deviceId = createId("workstation");
     const workstation = {
       churchId: pairing.churchId,
+      authUid: buildRealtimeAuthUid({ sessionKind: SESSION_KIND_WORKSTATION, deviceId }),
       label: pairing.label,
       appAccess: pairing.appAccess,
       platformType: platformTypeFromBody || pairing.platformType || "web",
       serviceWorkspaceAccess: Boolean(pairing.serviceWorkspaceAccess),
       status: "active",
+      deviceRevision: 1,
+      authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+      authorizationUpdatedAt: nowIso(),
       credentialHash: hashValue(credential),
       createdAt: nowIso(),
       lastSeenAt: nowIso(),
@@ -3475,10 +3650,12 @@ const redeemWorkstationPairingFirestore = async (
       revokedBy: null,
       lastOperatorName: null,
     };
+    const authorizationEvent = deviceAuthorizationOutboxEvent(deviceId, workstation, workstation.authorizationUpdatedAt);
     transaction.set(
       db.collection(COLLECTIONS.workstationDevices).doc(deviceId),
       workstation,
     );
+    stageAuthorizationOutboxEvent(transaction, db, authorizationEvent);
     transaction.update(pairingRef, {
       status: "redeemed",
       redeemedAt: nowIso(),
@@ -3489,6 +3666,7 @@ const redeemWorkstationPairingFirestore = async (
       deviceId,
       workstation,
       pairingChurchId: pairing.churchId,
+      authorizationOutboxEventId: authorizationEvent.eventId,
     };
   });
 };
@@ -3514,11 +3692,15 @@ const redeemWorkstationPairingMemory = async (token, platformTypeFromBody) => {
   const deviceId = createId("workstation");
   const workstation = {
     churchId: pairing.churchId,
+    authUid: buildRealtimeAuthUid({ sessionKind: SESSION_KIND_WORKSTATION, deviceId }),
     label: pairing.label,
     appAccess: pairing.appAccess,
     platformType: platformTypeFromBody || pairing.platformType || "web",
     serviceWorkspaceAccess: Boolean(pairing.serviceWorkspaceAccess),
     status: "active",
+    deviceRevision: 1,
+    authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+    authorizationUpdatedAt: nowIso(),
     credentialHash: hashValue(credential),
     createdAt: nowIso(),
     lastSeenAt: nowIso(),
@@ -3526,7 +3708,9 @@ const redeemWorkstationPairingMemory = async (token, platformTypeFromBody) => {
     revokedBy: null,
     lastOperatorName: null,
   };
+  const authorizationEvent = deviceAuthorizationOutboxEvent(deviceId, workstation, workstation.authorizationUpdatedAt);
   await setDoc(COLLECTIONS.workstationDevices, deviceId, workstation);
+  await setDoc(COLLECTIONS.authorizationOutbox, authorizationEvent.eventId, authorizationEvent);
   await setDoc(
     COLLECTIONS.workstationPairings,
     pairing.pairingId,
@@ -3542,6 +3726,7 @@ const redeemWorkstationPairingMemory = async (token, platformTypeFromBody) => {
     deviceId,
     workstation,
     pairingChurchId: pairing.churchId,
+    authorizationOutboxEventId: authorizationEvent.eventId,
   };
 };
 
@@ -3571,20 +3756,26 @@ const redeemDisplayPairingFirestore = async (token) => {
     const deviceId = createId("display");
     const display = {
       churchId: pairing.churchId,
+      authUid: buildRealtimeAuthUid({ sessionKind: SESSION_KIND_DISPLAY, deviceId }),
       label: pairing.label,
       surfaceType: pairing.surfaceType,
       outputId: pairing.outputId ?? null,
       status: "active",
+      deviceRevision: 1,
+      authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+      authorizationUpdatedAt: nowIso(),
       credentialHash: hashValue(credential),
       createdAt: nowIso(),
       lastSeenAt: nowIso(),
       revokedAt: null,
       revokedBy: null,
     };
+    const authorizationEvent = deviceAuthorizationOutboxEvent(deviceId, display, display.authorizationUpdatedAt);
     transaction.set(
       db.collection(COLLECTIONS.displayDevices).doc(deviceId),
       display,
     );
+    stageAuthorizationOutboxEvent(transaction, db, authorizationEvent);
     transaction.update(pairingRef, {
       status: "redeemed",
       redeemedAt: nowIso(),
@@ -3595,6 +3786,7 @@ const redeemDisplayPairingFirestore = async (token) => {
       deviceId,
       display,
       pairingChurchId: pairing.churchId,
+      authorizationOutboxEventId: authorizationEvent.eventId,
     };
   });
 };
@@ -3617,17 +3809,23 @@ const redeemDisplayPairingMemory = async (token) => {
   const deviceId = createId("display");
   const display = {
     churchId: pairing.churchId,
+    authUid: buildRealtimeAuthUid({ sessionKind: SESSION_KIND_DISPLAY, deviceId }),
     label: pairing.label,
     surfaceType: pairing.surfaceType,
     outputId: pairing.outputId ?? null,
     status: "active",
+    deviceRevision: 1,
+    authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+    authorizationUpdatedAt: nowIso(),
     credentialHash: hashValue(credential),
     createdAt: nowIso(),
     lastSeenAt: nowIso(),
     revokedAt: null,
     revokedBy: null,
   };
+  const authorizationEvent = deviceAuthorizationOutboxEvent(deviceId, display, display.authorizationUpdatedAt);
   await setDoc(COLLECTIONS.displayDevices, deviceId, display);
+  await setDoc(COLLECTIONS.authorizationOutbox, authorizationEvent.eventId, authorizationEvent);
   await setDoc(
     COLLECTIONS.displayPairings,
     pairing.pairingId,
@@ -3643,6 +3841,7 @@ const redeemDisplayPairingMemory = async (token) => {
     deviceId,
     display,
     pairingChurchId: pairing.churchId,
+    authorizationOutboxEventId: authorizationEvent.eventId,
   };
 };
 
@@ -3991,6 +4190,7 @@ const buildHumanBootstrap = async ({
   });
   return {
     authenticated: true,
+    credentialActive: true,
     sessionKind: SESSION_KIND_HUMAN,
     churchId: church.churchId,
     churchName: church.name || "",
@@ -4003,6 +4203,16 @@ const buildHumanBootstrap = async ({
     database: church.contentDatabaseKey,
     uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
     role: membership.role,
+    membership: {
+      membershipId: membership.membershipId || membership.id || membershipIdFor({
+        churchId: church.churchId,
+        userId: user.uid,
+      }),
+      churchId: church.churchId,
+      active: membership.status === "active",
+      permissionsRevision: membershipPermissionRevision(membership),
+      policyVersion: membership.authorizationPolicyVersion || AUTHORIZATION_POLICY_VERSION,
+    },
     controllerAccess: normalizeControllerAccess(
       membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
       "view",
@@ -4090,6 +4300,7 @@ export const getSessionActorUid = (bootstrap) => {
 
 const buildWorkstationBootstrap = ({ req, church, workstation }) => ({
   authenticated: true,
+  credentialActive: true,
   sessionKind: SESSION_KIND_WORKSTATION,
   churchId: church.churchId,
   churchName: church.name || "",
@@ -4110,6 +4321,10 @@ const buildWorkstationBootstrap = ({ req, church, workstation }) => ({
   user: null,
   device: {
     deviceId: workstation.deviceId,
+    churchId: workstation.churchId || church.churchId,
+    eligible: workstation.status === "active" && !workstation.revokedAt,
+    deviceRevision: Number.isSafeInteger(workstation.deviceRevision) && workstation.deviceRevision > 0
+      ? workstation.deviceRevision : 1,
     label: workstation.label,
     operatorName: workstation.lastOperatorName || null,
     serviceWorkspaceAccess: hasWorkstationServiceWorkspaceAccess(workstation),
@@ -4119,6 +4334,7 @@ const buildWorkstationBootstrap = ({ req, church, workstation }) => ({
 
 const buildDisplayBootstrap = ({ church, display }) => ({
   authenticated: true,
+  credentialActive: true,
   sessionKind: SESSION_KIND_DISPLAY,
   churchId: church.churchId,
   churchName: church.name || "",
@@ -4133,6 +4349,10 @@ const buildDisplayBootstrap = ({ church, display }) => ({
   user: null,
   device: {
     deviceId: display.deviceId,
+    churchId: display.churchId || church.churchId,
+    eligible: display.status === "active" && !display.revokedAt,
+    deviceRevision: Number.isSafeInteger(display.deviceRevision) && display.deviceRevision > 0
+      ? display.deviceRevision : 1,
     label: display.label,
     operatorName: null,
     surfaceType: display.surfaceType,
@@ -4245,6 +4465,14 @@ const establishHumanSession = async ({
   membership,
   device,
 }) => {
+  if (typeof req.session?.regenerate === "function") {
+    await new Promise((resolve, reject) => {
+      req.session.regenerate((error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+  }
   ensureSessionCsrfToken(req);
   req.session.auth = {
     sessionKind: SESSION_KIND_HUMAN,
@@ -4565,9 +4793,16 @@ const createChurchWithRootAdmin = async ({
     appAccess: "full",
     permissions: normalizeMembershipPermissions(null, "admin"),
     status: "active",
+    permissionsRevision: 1,
+    authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+    authorizationUpdatedAt: nowIso(),
     createdAt: nowIso(),
     createdByUid: uid,
   };
+  const membershipEvent = membershipAuthorizationOutboxEvent(
+    membership,
+    membership.authorizationUpdatedAt,
+  );
 
   if (db) {
     await db.runTransaction(async (transaction) => {
@@ -4605,6 +4840,7 @@ const createChurchWithRootAdmin = async ({
         db.collection(COLLECTIONS.memberships).doc(membershipId),
         membership,
       );
+      stageAuthorizationOutboxEvent(transaction, db, membershipEvent);
       transaction.set(
         db.collection(COLLECTIONS.users).doc(uid),
         {
@@ -4637,6 +4873,11 @@ const createChurchWithRootAdmin = async ({
     await setDoc(COLLECTIONS.churches, churchId, church);
     await setDoc(COLLECTIONS.memberships, membershipId, membership);
     await setDoc(
+      COLLECTIONS.authorizationOutbox,
+      membershipEvent.eventId,
+      membershipEvent,
+    );
+    await setDoc(
       COLLECTIONS.users,
       uid,
       {
@@ -4661,6 +4902,7 @@ const createChurchWithRootAdmin = async ({
     });
   }
 
+  await dispatchAuthorizationOutboxBestEffort(membershipEvent.eventId);
   return { church, membership };
 };
 
@@ -4701,6 +4943,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
         if (!inviteSnap.exists) {
           throw httpError(404, "Invite not found");
         }
+        const membershipSnap = await transaction.get(membershipRef);
         const inviteData = inviteSnap.data();
         if (inviteData.churchId !== churchId) {
           throw httpError(404, "Invite not found");
@@ -4787,22 +5030,37 @@ const acceptInviteMembership = async ({ invite, user }) => {
             })
           : null;
 
-        transaction.set(
-          membershipRef,
-          {
-            membershipId,
-            churchId,
-            userId: user.uid,
-            role: acceptedInvite.role,
-            controllerAccess: acceptedInvite.controllerAccess,
-            appAccess: acceptedInvite.appAccess,
-            permissions: acceptedInvite.permissions,
-            status: "active",
-            createdAt: acceptedInvite.createdAt,
-            createdByUid: acceptedInvite.createdByUid,
-          },
-          { merge: true },
+        const nextMembershipBase = {
+          membershipId,
+          churchId,
+          userId: user.uid,
+          role: acceptedInvite.role,
+          controllerAccess: acceptedInvite.controllerAccess,
+          appAccess: acceptedInvite.appAccess,
+          permissions: acceptedInvite.permissions,
+          status: "active",
+          createdAt: acceptedInvite.createdAt,
+          createdByUid: acceptedInvite.createdByUid,
+        };
+        const previousMembership = membershipSnap.exists
+          ? { membershipId, ...membershipSnap.data() }
+          : null;
+        const revised = previousMembership
+          ? makeMembershipAuthorizationChange(previousMembership, nextMembershipBase)
+          : {
+              membership: {
+                ...nextMembershipBase,
+                permissionsRevision: 1,
+                authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+                authorizationUpdatedAt: nowIso(),
+              },
+            };
+        const membershipEvent = membershipAuthorizationOutboxEvent(
+          revised.membership,
+          revised.membership.authorizationUpdatedAt,
         );
+        transaction.set(membershipRef, revised.membership);
+        stageAuthorizationOutboxEvent(transaction, db, membershipEvent);
 
         const nextAdminCount =
           adminSnapshot.docs.some((doc) => doc.id === membershipId) ||
@@ -4822,6 +5080,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
         return {
           expired: false,
           acceptedInvite,
+          authorizationOutboxEventId: membershipEvent.eventId,
           auditEvents: linkPlan?.auditEvent ? [linkPlan.auditEvent] : [],
         };
       });
@@ -4839,6 +5098,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
     if (!acceptedInvite) {
       throw httpError(400, "This invite is not active");
     }
+    await dispatchAuthorizationOutboxBestEffort(transactionResult.authorizationOutboxEventId);
     logCommittedSecurityEvents(transactionResult.auditEvents);
     return acceptedInvite;
   }
@@ -4928,23 +5188,39 @@ const acceptInviteMembership = async ({ invite, user }) => {
             })
           : null;
 
+        const previousMembership = await getDoc(COLLECTIONS.memberships, membershipId);
+        const nextMembershipBase = {
+          membershipId,
+          churchId,
+          userId: user.uid,
+          role: acceptedInvite.role,
+          controllerAccess: acceptedInvite.controllerAccess,
+          appAccess: acceptedInvite.appAccess,
+          permissions: acceptedInvite.permissions,
+          status: "active",
+          createdAt: acceptedInvite.createdAt,
+          createdByUid: acceptedInvite.createdByUid,
+        };
+        const revised = previousMembership
+          ? makeMembershipAuthorizationChange(previousMembership, nextMembershipBase)
+          : {
+              membership: {
+                ...nextMembershipBase,
+                permissionsRevision: 1,
+                authorizationPolicyVersion: AUTHORIZATION_POLICY_VERSION,
+                authorizationUpdatedAt: nowIso(),
+              },
+            };
+        const membershipEvent = membershipAuthorizationOutboxEvent(
+          revised.membership,
+          revised.membership.authorizationUpdatedAt,
+        );
         await setDoc(
           COLLECTIONS.memberships,
           membershipId,
-          {
-            membershipId,
-            churchId,
-            userId: user.uid,
-            role: acceptedInvite.role,
-            controllerAccess: acceptedInvite.controllerAccess,
-            appAccess: acceptedInvite.appAccess,
-            permissions: acceptedInvite.permissions,
-            status: "active",
-            createdAt: acceptedInvite.createdAt,
-            createdByUid: acceptedInvite.createdByUid,
-          },
-          { merge: true },
+          revised.membership,
         );
+        await setDoc(COLLECTIONS.authorizationOutbox, membershipEvent.eventId, membershipEvent);
         const memberships = await listMembershipsForChurch(churchId);
         const adminCount = memberships.filter(
           (item) => item.role === "admin" && item.status === "active",
@@ -4968,6 +5244,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
         if (linkPlan) await linkPlan.applyToStore();
         return {
           acceptedInvite,
+          authorizationOutboxEventId: membershipEvent.eventId,
           auditEvents: linkPlan?.auditEvent ? [linkPlan.auditEvent] : [],
         };
       }),
@@ -4979,6 +5256,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
     throw error;
   }
 
+  await dispatchAuthorizationOutboxBestEffort(transactionResult.authorizationOutboxEventId);
   logCommittedSecurityEvents(transactionResult.auditEvents);
   return transactionResult.acceptedInvite;
 };
@@ -4998,7 +5276,7 @@ const volunteerIdentityOperations = createVolunteerIdentityOperations({
 const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
-  const buildAuditEvents = (memberIds, wasAdmin) => [
+  const buildAuditEvents = (memberIds, wasAdmin, permissionsRevision) => [
     ...(wasAdmin
       ? [
           createSecurityEventRecord({
@@ -5014,6 +5292,7 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
       churchId,
       userId: actorUid,
       targetUserId: userId,
+      permissionsRevision,
     }),
     ...(memberIds.length > 0
       ? [
@@ -5030,7 +5309,7 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
   ];
 
   if (db) {
-    return db.runTransaction(async (transaction) => {
+    const result = await db.runTransaction(async (transaction) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
@@ -5067,7 +5346,13 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
         actorUid,
         transaction,
       });
-      transaction.delete(membershipRef);
+      const revised = makeMembershipAuthorizationChange(membership, {
+        status: "removed",
+        removedAt: nowIso(),
+        removedByUid: actorUid,
+      });
+      transaction.update(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
       const nextAdminCount = Math.max(
         0,
         adminSnapshot.docs.filter((doc) => doc.id !== membershipId).length,
@@ -5077,17 +5362,27 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
         status:
           nextAdminCount > 0 ? CHURCH_STATUS_ACTIVE : CHURCH_STATUS_NEEDS_ADMIN,
       });
-      const auditEvents = buildAuditEvents(memberIds, membership.role === "admin");
+      const auditEvents = buildAuditEvents(
+        memberIds,
+        membership.role === "admin",
+        revised.membership.permissionsRevision,
+      );
       auditEvents.forEach((event) => {
         transaction.set(
           db.collection(COLLECTIONS.securityEvents).doc(event.eventId),
           event,
         );
       });
-      return { unlinkedMemberIds: memberIds, auditEvents };
+      return {
+        unlinkedMemberIds: memberIds,
+        auditEvents,
+        authorizationOutboxEventId: revised.event.eventId,
+      };
     });
+    await dispatchAuthorizationOutboxBestEffort(result.authorizationOutboxEventId);
+    return result;
   } else {
-    return withChurchAdminMutationLock(churchId, () =>
+    const result = await withChurchAdminMutationLock(churchId, () =>
       withVolunteerIdentityMutationLocks(
         volunteerAccountLockKeys(churchId, userId),
         async () => {
@@ -5117,7 +5412,13 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
           userId,
           actorUid,
         });
-        await deleteDoc(COLLECTIONS.memberships, membershipId);
+        const revised = makeMembershipAuthorizationChange(membership, {
+          status: "removed",
+          removedAt: nowIso(),
+          removedByUid: actorUid,
+        });
+        await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
+        await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
         const memberships = await listMembershipsForChurch(churchId);
         const adminCount = memberships.filter(
           (item) => item.role === "admin" && item.status === "active",
@@ -5132,14 +5433,24 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
           },
           { merge: true },
         );
-        const auditEvents = buildAuditEvents(memberIds, membership.role === "admin");
+        const auditEvents = buildAuditEvents(
+          memberIds,
+          membership.role === "admin",
+          revised.membership.permissionsRevision,
+        );
         for (const event of auditEvents) {
           await setDoc(COLLECTIONS.securityEvents, event.eventId, event);
         }
-        return { unlinkedMemberIds: memberIds, auditEvents };
+        return {
+          unlinkedMemberIds: memberIds,
+          auditEvents,
+          authorizationOutboxEventId: revised.event.eventId,
+        };
         },
       ),
     );
+    await dispatchAuthorizationOutboxBestEffort(result.authorizationOutboxEventId);
+    return result;
   }
 };
 
@@ -5159,7 +5470,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
   if (db) {
-    return db.runTransaction(async (transaction) => {
+    const result = await db.runTransaction(async (transaction) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
@@ -5204,7 +5515,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
           "Cannot remove the last admin for this church. Invite another admin first.",
         );
       }
-      transaction.update(membershipRef, {
+      const revised = makeMembershipAuthorizationChange(membershipData, {
         role: "member",
         controllerAccess,
         appAccess: legacyAppAccessForController(controllerAccess),
@@ -5213,6 +5524,8 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
           role: "member", churchId, transaction,
         }),
       });
+      transaction.update(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
       transaction.update(churchRef, {
         adminCount: nextAdminCount,
         status:
@@ -5223,15 +5536,18 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
         churchId,
         userId: actorUid,
         targetUserId: userId,
+        permissionsRevision: revised.membership.permissionsRevision,
       });
       transaction.set(
         db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
         auditEvent,
       );
-      return { auditEvents: [auditEvent] };
+      return { auditEvents: [auditEvent], authorizationOutboxEventId: revised.event.eventId };
     });
+    await dispatchAuthorizationOutboxBestEffort(result.authorizationOutboxEventId);
+    return result;
   } else {
-    return withChurchAdminMutationLock(churchId, async () => {
+    const result = await withChurchAdminMutationLock(churchId, async () => {
       const membership = await getDoc(COLLECTIONS.memberships, membershipId);
       if (!membership) {
         throw httpError(404, "Membership not found");
@@ -5258,10 +5574,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
         membership.controllerAccess ?? membership.appAccess,
         "full",
       );
-      await setDoc(
-        COLLECTIONS.memberships,
-        membershipId,
-        {
+      const revised = makeMembershipAuthorizationChange(membership, {
           role: "member",
           controllerAccess,
           appAccess: legacyAppAccessForController(controllerAccess),
@@ -5269,9 +5582,9 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
             permissions: { teamScopes: membership.permissions?.teamScopes },
             role: "member", churchId,
           }),
-        },
-        { merge: true },
-      );
+      });
+      await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
+      await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
       const memberships = await listMembershipsForChurch(churchId);
       const adminCount = memberships.filter(
         (item) => item.role === "admin" && item.status === "active",
@@ -5291,18 +5604,21 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
         churchId,
         userId: actorUid,
         targetUserId: userId,
+        permissionsRevision: revised.membership.permissionsRevision,
       });
       await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
-      return { auditEvents: [auditEvent] };
+      return { auditEvents: [auditEvent], authorizationOutboxEventId: revised.event.eventId };
     });
+    await dispatchAuthorizationOutboxBestEffort(result.authorizationOutboxEventId);
+    return result;
   }
 };
 
-const promoteAdminMembership = async ({ churchId, userId }) => {
+const promoteAdminMembership = async ({ churchId, userId, actorUid }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
   if (db) {
-    await db.runTransaction(async (transaction) => {
+    const result = await db.runTransaction(async (transaction) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
@@ -5330,7 +5646,7 @@ const promoteAdminMembership = async ({ churchId, userId }) => {
       )
         ? adminSnapshot.size
         : adminSnapshot.size + 1;
-      transaction.update(membershipRef, {
+      const revised = makeMembershipAuthorizationChange(membershipData, {
         role: "admin",
         controllerAccess: "full",
         appAccess: "full",
@@ -5339,11 +5655,27 @@ const promoteAdminMembership = async ({ churchId, userId }) => {
           role: "admin", churchId, transaction,
         }),
       });
+      transaction.update(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
       transaction.update(churchRef, {
         adminCount: nextAdminCount,
         status: CHURCH_STATUS_ACTIVE,
       });
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_promoted",
+        churchId,
+        userId: actorUid,
+        targetUserId: userId,
+        permissionsRevision: revised.membership.permissionsRevision,
+      });
+      transaction.set(
+        db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
+        auditEvent,
+      );
+      return { authorizationOutboxEventId: revised.event.eventId, auditEvents: [auditEvent] };
     });
+    await dispatchAuthorizationOutboxBestEffort(result.authorizationOutboxEventId);
+    logCommittedSecurityEvents(result.auditEvents);
   } else {
     const membership = await getDoc(COLLECTIONS.memberships, membershipId);
     if (!membership) {
@@ -5355,10 +5687,7 @@ const promoteAdminMembership = async ({ churchId, userId }) => {
     if (membership.role === "admin") {
       throw httpError(400, "That member is already a church admin.");
     }
-    await setDoc(
-      COLLECTIONS.memberships,
-      membershipId,
-      {
+    const revised = makeMembershipAuthorizationChange(membership, {
         role: "admin",
         controllerAccess: "full",
         appAccess: "full",
@@ -5366,9 +5695,9 @@ const promoteAdminMembership = async ({ churchId, userId }) => {
           permissions: membership.permissions,
           role: "admin", churchId,
         }),
-      },
-      { merge: true },
-    );
+    });
+    await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
+    await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
     const memberships = await listMembershipsForChurch(churchId);
     const adminCount = memberships.filter(
       (item) => item.role === "admin" && item.status === "active",
@@ -5382,12 +5711,23 @@ const promoteAdminMembership = async ({ churchId, userId }) => {
       },
       { merge: true },
     );
+    const auditEvent = createSecurityEventRecord({
+      type: "admin_promoted",
+      churchId,
+      userId: actorUid,
+      targetUserId: userId,
+      permissionsRevision: revised.membership.permissionsRevision,
+    });
+    await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    await dispatchAuthorizationOutboxBestEffort(revised.event.eventId);
+    logCommittedSecurityEvents([auditEvent]);
   }
 };
 
 const updateMemberAccessSettings = async ({
   churchId,
   userId,
+  actorUid,
   controllerAccess,
   permissions,
   expectedRole,
@@ -5416,7 +5756,7 @@ const updateMemberAccessSettings = async ({
   };
   const db = requireFirestore();
   if (db) {
-    return db.runTransaction(async (transaction) => {
+    const transactionResult = await db.runTransaction(async (transaction) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
@@ -5426,9 +5766,40 @@ const updateMemberAccessSettings = async ({
       }
       const membershipData = membershipSnap.data();
       const update = await buildUpdate(membershipData, transaction);
-      transaction.update(membershipRef, update);
-      return update.permissions;
+      const changed =
+        normalizeControllerAccess(membershipData.controllerAccess ?? membershipData.appAccess, "view") !== update.controllerAccess ||
+        JSON.stringify(normalizeMembershipPermissions(membershipData.permissions, membershipData.role)) !==
+          JSON.stringify(update.permissions);
+      if (!changed) {
+        transaction.update(membershipRef, update);
+        return { permissions: update.permissions, eventId: null, auditEvent: null };
+      }
+      const revised = makeMembershipAuthorizationChange(membershipData, update);
+      transaction.update(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
+      const auditEvent = createSecurityEventRecord({
+        type: "member_access_updated",
+        churchId,
+        userId: actorUid,
+        targetUserId: userId,
+        permissionsRevision: revised.membership.permissionsRevision,
+        previousAccessRevision: membershipAccessRevision(membershipData),
+        resultingAccessRevision: membershipAccessRevision(revised.membership),
+        controllerAccess: revised.membership.controllerAccess,
+      });
+      transaction.set(
+        db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
+        auditEvent,
+      );
+      return {
+        permissions: update.permissions,
+        eventId: revised.event.eventId,
+        auditEvent,
+      };
     });
+    await dispatchAuthorizationOutboxBestEffort(transactionResult.eventId);
+    logCommittedSecurityEvents(transactionResult.auditEvent ? [transactionResult.auditEvent] : []);
+    return transactionResult.permissions;
   } else {
     const membership = await getDoc(COLLECTIONS.memberships, membershipId);
     if (!membership) {
@@ -5439,8 +5810,38 @@ const updateMemberAccessSettings = async ({
     const store = collectionMap[COLLECTIONS.memberships];
     const latest = store.get(membershipId);
     if (!latest || latest.status !== "active" || membershipAccessRevision(latest) !== revision) throw memberAccessConflict();
+    const changed =
+      normalizeControllerAccess(latest.controllerAccess ?? latest.appAccess, "view") !== update.controllerAccess ||
+      JSON.stringify(normalizeMembershipPermissions(latest.permissions, latest.role)) !==
+        JSON.stringify(update.permissions);
+    let eventId = null;
+    let auditEvent = null;
+    const nextMembership = changed
+      ? makeMembershipAuthorizationChange(latest, update)
+      : { membership: { ...latest, ...update } };
     // No await between comparison and commit: mirror Firestore's atomic CAS.
-    store.set(membershipId, { ...latest, ...update });
+    store.set(membershipId, nextMembership.membership);
+    if (changed) {
+      await setDoc(
+        COLLECTIONS.authorizationOutbox,
+        nextMembership.event.eventId,
+        nextMembership.event,
+      );
+      eventId = nextMembership.event.eventId;
+      auditEvent = createSecurityEventRecord({
+        type: "member_access_updated",
+        churchId,
+        userId: actorUid,
+        targetUserId: userId,
+        permissionsRevision: nextMembership.membership.permissionsRevision,
+        previousAccessRevision: membershipAccessRevision(latest),
+        resultingAccessRevision: membershipAccessRevision(nextMembership.membership),
+        controllerAccess: nextMembership.membership.controllerAccess,
+      });
+      await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    }
+    await dispatchAuthorizationOutboxBestEffort(eventId);
+    if (auditEvent) logCommittedSecurityEvents([auditEvent]);
     return update.permissions;
   }
 };
@@ -5484,25 +5885,23 @@ const approveRecoveryRequest = async (recoveryRequest) => {
           .where("status", "==", "active"),
       );
 
-      transaction.set(
-        membershipRef,
-        {
-          ...existingMembership,
-          membershipId,
-          churchId: recoveryRequest.churchId,
-          userId: recoveryRequest.requesterUid,
-          role: "admin",
-          controllerAccess: "full",
-          appAccess: "full",
-          permissions: await normalizeMembershipPermissionsForChurch({
-            permissions: existingMembership?.permissions, role: "admin",
-            churchId: recoveryRequest.churchId, transaction,
-          }),
-          status: "active",
-          createdAt: requestData.createdAt || nowIso(),
-          createdByUid: "recovery",
-        },
-      );
+      const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+        membershipId,
+        churchId: recoveryRequest.churchId,
+        userId: recoveryRequest.requesterUid,
+        role: "admin",
+        controllerAccess: "full",
+        appAccess: "full",
+        permissions: await normalizeMembershipPermissionsForChurch({
+          permissions: existingMembership?.permissions, role: "admin",
+          churchId: recoveryRequest.churchId, transaction,
+        }),
+        status: "active",
+        createdAt: requestData.createdAt || nowIso(),
+        createdByUid: "recovery",
+      });
+      transaction.set(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
 
       const nextAdminCount = adminSnapshot.docs.some(
         (doc) => doc.id === membershipId,
@@ -5523,39 +5922,42 @@ const approveRecoveryRequest = async (recoveryRequest) => {
         churchId: recoveryRequest.churchId,
         userId: recoveryRequest.requesterUid,
         requestId: recoveryRequest.requestId,
+        permissionsRevision: revised.membership.permissionsRevision,
       });
       transaction.set(
         db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId),
         auditEvent,
       );
-      return { expired: false, auditEvents: [auditEvent] };
+      return {
+        expired: false,
+        auditEvents: [auditEvent],
+        authorizationOutboxEventId: revised.event.eventId,
+      };
     });
 
     if (transactionResult?.expired) {
       throw httpError(400, "This recovery request has expired");
     }
+    await dispatchAuthorizationOutboxBestEffort(transactionResult.authorizationOutboxEventId);
     logCommittedSecurityEvents(transactionResult.auditEvents);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
-    await setDoc(
-      COLLECTIONS.memberships,
+    const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
       membershipId,
-      {
-        membershipId,
-        churchId: recoveryRequest.churchId,
-        userId: recoveryRequest.requesterUid,
-        role: "admin",
-        controllerAccess: "full",
-        appAccess: "full",
-        permissions: await normalizeMembershipPermissionsForChurch({
-          permissions: existingMembership?.permissions, role: "admin", churchId: recoveryRequest.churchId,
-        }),
-        status: "active",
-        createdAt: nowIso(),
-        createdByUid: "recovery",
-      },
-      { merge: true },
-    );
+      churchId: recoveryRequest.churchId,
+      userId: recoveryRequest.requesterUid,
+      role: "admin",
+      controllerAccess: "full",
+      appAccess: "full",
+      permissions: await normalizeMembershipPermissionsForChurch({
+        permissions: existingMembership?.permissions, role: "admin", churchId: recoveryRequest.churchId,
+      }),
+      status: "active",
+      createdAt: nowIso(),
+      createdByUid: "recovery",
+    });
+    await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
+    await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
     const memberships = await listMembershipsForChurch(
       recoveryRequest.churchId,
     );
@@ -5583,6 +5985,7 @@ const approveRecoveryRequest = async (recoveryRequest) => {
       churchId: recoveryRequest.churchId,
       userId: recoveryRequest.requesterUid,
       requestId: recoveryRequest.requestId,
+      permissionsRevision: revised.membership.permissionsRevision,
     });
     try {
       await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
@@ -5600,6 +6003,7 @@ const approveRecoveryRequest = async (recoveryRequest) => {
         // Logging is best-effort after the fallback mutation has committed.
       }
     }
+    await dispatchAuthorizationOutboxBestEffort(revised.event.eventId);
     logCommittedSecurityEvents([auditEvent]);
   }
 };
@@ -5608,7 +6012,7 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
   const membershipId = membershipIdFor({ churchId, userId });
   const db = requireFirestore();
   if (db) {
-    await db.runTransaction(async (transaction) => {
+    const result = await db.runTransaction(async (transaction) => {
       const churchRef = db.collection(COLLECTIONS.churches).doc(churchId);
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
@@ -5621,25 +6025,23 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
           .where("role", "==", "admin")
           .where("status", "==", "active"),
       );
-      transaction.set(
-        membershipRef,
-        {
-          ...existingMembership,
-          membershipId,
-          churchId,
-          userId,
-          role: "admin",
-          controllerAccess: "full",
-          appAccess: "full",
-          permissions: await normalizeMembershipPermissionsForChurch({
-            permissions: existingMembership?.permissions, role: "admin",
-            churchId: churchId, transaction,
-          }),
-          status: "active",
-          createdAt: nowIso(),
-          createdByUid: "support",
-        },
-      );
+      const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+        membershipId,
+        churchId,
+        userId,
+        role: "admin",
+        controllerAccess: "full",
+        appAccess: "full",
+        permissions: await normalizeMembershipPermissionsForChurch({
+          permissions: existingMembership?.permissions, role: "admin",
+          churchId, transaction,
+        }),
+        status: "active",
+        createdAt: nowIso(),
+        createdByUid: "support",
+      });
+      transaction.set(membershipRef, revised.membership);
+      stageAuthorizationOutboxEvent(transaction, db, revised.event);
       const nextAdminCount = adminSnapshot.docs.some(
         (doc) => doc.id === membershipId,
       )
@@ -5649,28 +6051,36 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
         adminCount: nextAdminCount,
         status: CHURCH_STATUS_ACTIVE,
       });
+      const auditEvent = createSecurityEventRecord({
+        type: "admin_recovery_supported",
+        churchId,
+        userId: "support",
+        targetUserId: userId,
+        permissionsRevision: revised.membership.permissionsRevision,
+      });
+      transaction.set(db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId), auditEvent);
+      return { eventId: revised.event.eventId, auditEvent };
     });
+    await dispatchAuthorizationOutboxBestEffort(result.eventId);
+    logCommittedSecurityEvents([result.auditEvent]);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
-    await setDoc(
-      COLLECTIONS.memberships,
+    const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
       membershipId,
-      {
-        membershipId,
-        churchId,
-        userId,
-        role: "admin",
-        controllerAccess: "full",
-        appAccess: "full",
-        permissions: await normalizeMembershipPermissionsForChurch({
-          permissions: existingMembership?.permissions, role: "admin", churchId: churchId,
-        }),
-        status: "active",
-        createdAt: nowIso(),
-        createdByUid: "support",
-      },
-      { merge: true },
-    );
+      churchId,
+      userId,
+      role: "admin",
+      controllerAccess: "full",
+      appAccess: "full",
+      permissions: await normalizeMembershipPermissionsForChurch({
+        permissions: existingMembership?.permissions, role: "admin", churchId: churchId,
+      }),
+      status: "active",
+      createdAt: nowIso(),
+      createdByUid: "support",
+    });
+    await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
+    await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
     const memberships = await listMembershipsForChurch(churchId);
     const adminCount = memberships.filter(
       (item) => item.role === "admin" && item.status === "active",
@@ -5681,6 +6091,16 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
       { adminCount, status: CHURCH_STATUS_ACTIVE },
       { merge: true },
     );
+    const auditEvent = createSecurityEventRecord({
+      type: "admin_recovery_supported",
+      churchId,
+      userId: "support",
+      targetUserId: userId,
+      permissionsRevision: revised.membership.permissionsRevision,
+    });
+    await setDoc(COLLECTIONS.securityEvents, auditEvent.eventId, auditEvent);
+    await dispatchAuthorizationOutboxBestEffort(revised.event.eventId);
+    logCommittedSecurityEvents([auditEvent]);
   }
 };
 
@@ -5695,10 +6115,6 @@ const resolveCookieHumanBootstrap = async (req) => {
       hasWorkstationToken: Boolean(parseDeviceTokens(req).workstationToken),
       hasDisplayToken: Boolean(parseDeviceTokens(req).displayToken),
     });
-    await revokeHumanApiCredentialSlot(
-      authSession.userId,
-      authSession.deviceId,
-    );
     await destroySession(req);
     return null;
   }
@@ -5717,10 +6133,6 @@ const resolveCookieHumanBootstrap = async (req) => {
       userId: authSession.userId || null,
       churchId: authSession.churchId || null,
     });
-    await revokeHumanApiCredentialSlot(
-      authSession.userId,
-      authSession.deviceId,
-    );
     await destroySession(req);
     return null;
   }
@@ -5732,15 +6144,11 @@ const resolveCookieHumanBootstrap = async (req) => {
       })
     : null;
   if (authSession.deviceId && !device) {
-    await revokeHumanApiCredentialSlot(
-      authSession.userId,
-      authSession.deviceId,
-    );
     await destroySession(req);
     return null;
   }
   const profileDisplayName = await resolveHumanProfileDisplayName(user);
-  return buildHumanBootstrap({
+  const bootstrap = await buildHumanBootstrap({
     req,
     user,
     church,
@@ -5748,6 +6156,26 @@ const resolveCookieHumanBootstrap = async (req) => {
     device,
     profileDisplayName,
   });
+  if (
+    !authSession.humanApiCredentialIssuedAt &&
+    req.res &&
+    typeof req.res.cookie === "function"
+  ) {
+    const credential = await issueHumanApiCredential({
+      req,
+      userId: user.uid,
+      churchId: church.churchId,
+      deviceId: device?.deviceId || null,
+      createdAt: Number.isFinite(authSession.issuedAt)
+        ? new Date(authSession.issuedAt).toISOString()
+        : nowIso(),
+    });
+    if (credential) {
+      setHumanApiCredentialCookie(req.res, credential);
+      authSession.humanApiCredentialIssuedAt = nowIso();
+    }
+  }
+  return bootstrap;
 };
 
 const getHumanBootstrap = (req) =>
@@ -5756,8 +6184,9 @@ const getHumanBootstrap = (req) =>
   );
 
 const resolveBearerHumanBootstrap = async (req) => {
-  const rawToken = parseAuthorizationBearerToken(req);
-  if (!rawToken) return null;
+  const presentedCredential = parseHumanApiCredential(req);
+  if (!presentedCredential) return null;
+  const rawToken = presentedCredential.token;
   const [credential] = await queryDocs(
     COLLECTIONS.humanApiCredentials,
     [{ field: "credentialHash", value: hashValue(rawToken) }],
@@ -5775,6 +6204,9 @@ const resolveBearerHumanBootstrap = async (req) => {
     return null;
   }
   const { user, membership, church } = humanContext;
+  if (credential.csrfToken && req.session) {
+    req.session.csrfToken = credential.csrfToken;
+  }
   const device = credential.deviceId
     ? await getActiveTrustedHumanDevice({
         userId: user.uid,
@@ -5785,6 +6217,18 @@ const resolveBearerHumanBootstrap = async (req) => {
     return null;
   }
   const profileDisplayName = await resolveHumanProfileDisplayName(user);
+  if (req.res && typeof req.res.cookie === "function") {
+    if (presentedCredential.source === "cookie") {
+      setHumanApiCredentialCookie(req.res, rawToken);
+    } else {
+      await appendHumanApiToken(req, req.res, null, {
+        user,
+        church,
+        device,
+        credentialCreatedAt: credential.createdAt,
+      });
+    }
+  }
   return buildHumanBootstrap({
     req,
     user,
@@ -5802,9 +6246,14 @@ const getHumanBootstrapFromBearerToken = (req) =>
   );
 
 const resolveHumanBootstrapUncached = async (req) => {
-  const cookieHuman = await getHumanBootstrap(req);
-  if (cookieHuman) return cookieHuman;
-  return getHumanBootstrapFromBearerToken(req);
+  const cookies = getCookies(req);
+  if (cookies[humanApiCredentialCookieName]) {
+    return getHumanBootstrapFromBearerToken(req);
+  }
+  if (parseAuthorizationBearerToken(req)) {
+    return getHumanBootstrapFromBearerToken(req);
+  }
+  return getHumanBootstrap(req);
 };
 
 const resolveHumanBootstrap = (req) =>
@@ -5830,7 +6279,7 @@ const resolveWorkstationFromSession = async (req) => {
     COLLECTIONS.workstationDevices,
     authSession.deviceId,
   );
-  if (!workstation || workstation.revokedAt) {
+  if (!workstation || workstation.revokedAt || workstation.status !== "active") {
     return null;
   }
   const church = await getChurchById(
@@ -5858,7 +6307,7 @@ const getWorkstationBootstrap = async (req, token) => {
     [{ field: "credentialHash", value: hashValue(token) }],
     { limit: 1 },
   );
-  if (!workstation || workstation.revokedAt) {
+  if (!workstation || workstation.revokedAt || workstation.status !== "active") {
     return null;
   }
   const church = await getChurchById(workstation.churchId);
@@ -5881,7 +6330,7 @@ const getDisplayBootstrap = async (req, token) => {
     [{ field: "credentialHash", value: hashValue(token) }],
     { limit: 1 },
   );
-  if (!display || display.revokedAt) {
+  if (!display || display.revokedAt || display.status !== "active") {
     return null;
   }
   const church = await getChurchById(display.churchId);
@@ -7979,7 +8428,14 @@ export const authHandlers = {
         appAccess: bootstrap.appAccess || "view",
         ...buildSharedDataWriteClaims(bootstrap),
         role: bootstrap.role || null,
+        ...(bootstrap.sessionKind === SESSION_KIND_HUMAN
+          ? {
+              membershipId: bootstrap.membership?.membershipId || null,
+              permissionsRevision: bootstrap.membership?.permissionsRevision ?? null,
+            }
+          : {}),
         deviceId: bootstrap.device?.deviceId || null,
+        deviceRevision: bootstrap.device?.deviceRevision ?? null,
         outputId: bootstrap.device?.outputId || null,
       });
 
@@ -8236,6 +8692,7 @@ export const authHandlers = {
         return res.json(
           await appendHumanApiToken(
             req,
+            res,
             { success: true, bootstrap },
             {
               user,
@@ -8636,6 +9093,7 @@ export const authHandlers = {
       return res.json(
         await appendHumanApiToken(
           req,
+          res,
           { success: true, bootstrap },
           {
             user,
@@ -8792,6 +9250,7 @@ export const authHandlers = {
           return res.json(
             await appendHumanApiToken(
               req,
+              res,
               { success: true, bootstrap },
               { user, church, device: trustedDevice },
             ),
@@ -8867,6 +9326,7 @@ export const authHandlers = {
         return res.json(
           await appendHumanApiToken(
             req,
+            res,
             { success: true, bootstrap },
             { user, church, device: trustedDevice },
           ),
@@ -8966,7 +9426,6 @@ export const authHandlers = {
         logAuthEvent("warn", "email-code.verify.delete-challenge.error", {
           message: deleteErr.message,
         });
-        await revokeHumanApiCredentialSlot(user.uid, device.deviceId);
         await destroySession(req);
         throw httpError(500, "Could not finish sign-in. Try again.");
       }
@@ -8981,6 +9440,7 @@ export const authHandlers = {
       return res.json(
         await appendHumanApiToken(
           req,
+          res,
           { success: true, bootstrap },
           { user, church, device },
         ),
@@ -9000,15 +9460,12 @@ export const authHandlers = {
     try {
       await assertCsrf(req);
       await revokeHumanApiCredentialByBearerHeader(req);
-      const authSession = req.session?.auth;
-      if (authSession?.sessionKind === SESSION_KIND_HUMAN) {
-        await revokeHumanApiCredentialSlot(
-          authSession.userId,
-          authSession.deviceId,
-        );
-      }
       await destroySession(req);
       res.clearCookie(sessionCookieName, {
+        path: process.env.AUTH_COOKIE_PATH || "/",
+        domain: process.env.AUTH_COOKIE_DOMAIN || undefined,
+      });
+      res.clearCookie(humanApiCredentialCookieName, {
         path: process.env.AUTH_COOKIE_PATH || "/",
         domain: process.env.AUTH_COOKIE_DOMAIN || undefined,
       });
@@ -9530,7 +9987,8 @@ export const authHandlers = {
   async listChurchMembers(req, res) {
     try {
       await requireAdminSession(req, req.params.churchId);
-      const memberships = await listMembershipsForChurch(req.params.churchId);
+      const memberships = (await listMembershipsForChurch(req.params.churchId))
+        .filter((membership) => membership.status === "active");
       let auth = null;
       try {
         auth = requireFirebaseAdmin();
@@ -10660,14 +11118,9 @@ export const authHandlers = {
       await promoteAdminMembership({
         churchId: req.params.churchId,
         userId: targetUserId,
+        actorUid: admin.user.uid,
       });
       const church = await getChurchById(req.params.churchId);
-      await addSecurityEvent({
-        type: "admin_promoted",
-        churchId: req.params.churchId,
-        userId: admin.user.uid,
-        targetUserId: req.params.userId,
-      });
       return res.json({ success: true, church });
     } catch (error) {
       return res.status(error.statusCode || 500).json(serializeAuthError(error, {
@@ -10782,7 +11235,6 @@ export const authHandlers = {
       if (!controllerAccess) {
         throw httpError(400, "Choose a valid access level.");
       }
-      const appAccess = legacyAppAccessForController(controllerAccess);
       const memberships = await listMembershipsForChurch(req.params.churchId);
       const targetMembership = memberships.find(
         (membership) =>
@@ -10799,22 +11251,14 @@ export const authHandlers = {
       if (accessRevision !== undefined && (typeof accessRevision !== "string" || !accessRevision.trim())) {
         throw httpError(400, "Refresh access settings and try again.");
       }
-      const permissions = await updateMemberAccessSettings({
+      await updateMemberAccessSettings({
         churchId: req.params.churchId,
         userId: req.params.userId,
+        actorUid: admin.user.uid,
         controllerAccess,
         permissions: req.body?.permissions,
         expectedRole: targetMembership.role,
         accessRevision,
-      });
-      await addSecurityEvent({
-        type: "member_access_updated",
-        churchId: req.params.churchId,
-        userId: admin.user.uid,
-        targetUserId: req.params.userId,
-        controllerAccess,
-        appAccess,
-        permissions,
       });
       return res.json({ success: true });
     } catch (error) {
@@ -11480,6 +11924,7 @@ export const authHandlers = {
           );
 
       const { credential, deviceId, workstation, pairingChurchId } = payload;
+      await dispatchAuthorizationOutboxBestEffort(payload.authorizationOutboxEventId);
       const church = await getChurchById(pairingChurchId);
       if (req.body?.platformType === "web" && church) {
         const bootstrap = await establishWorkstationSession({
@@ -11558,21 +12003,13 @@ export const authHandlers = {
       if (!workstation || workstation.churchId !== req.params.churchId) {
         throw httpError(404, "Workstation not found");
       }
-      await setDoc(
-        COLLECTIONS.workstationDevices,
-        req.params.deviceId,
-        {
-          revokedAt: nowIso(),
-          revokedBy: admin.user.uid,
-          status: "revoked",
-        },
-        { merge: true },
-      );
-      await addSecurityEvent({
-        type: "workstation_revoked",
-        churchId: req.params.churchId,
-        userId: admin.user.uid,
+      await updateDeviceAuthorization({
+        collectionName: COLLECTIONS.workstationDevices,
         deviceId: req.params.deviceId,
+        churchId: req.params.churchId,
+        actorUid: admin.user.uid,
+        changes: { revokedAt: nowIso(), revokedBy: admin.user.uid, status: "revoked" },
+        auditType: "workstation_revoked",
       });
       return res.json({ success: true });
     } catch (error) {
@@ -11592,22 +12029,18 @@ export const authHandlers = {
         throw httpError(403, "That workstation is not available.");
       }
       const revokedAt = nowIso();
-      await setDoc(
-        COLLECTIONS.workstationDevices,
-        workstation.deviceId,
-        {
+      await updateDeviceAuthorization({
+        collectionName: COLLECTIONS.workstationDevices,
+        deviceId: workstation.deviceId,
+        churchId: workstation.churchId,
+        changes: {
           lastOperatorName: null,
           lastSeenAt: revokedAt,
           revokedAt,
           revokedBy: null,
           status: "revoked",
         },
-        { merge: true },
-      );
-      await addSecurityEvent({
-        type: "workstation_unlinked",
-        churchId: workstation.churchId,
-        deviceId: workstation.deviceId,
+        auditType: "workstation_unlinked",
       });
       if (
         req.session?.auth?.sessionKind === SESSION_KIND_WORKSTATION &&
@@ -11788,6 +12221,7 @@ export const authHandlers = {
           );
 
       const { credential, deviceId, display, pairingChurchId } = payload;
+      await dispatchAuthorizationOutboxBestEffort(payload.authorizationOutboxEventId);
       await addSecurityEvent({
         type: "display_pairing_redeemed",
         churchId: pairingChurchId,
@@ -11875,21 +12309,13 @@ export const authHandlers = {
       if (!display || display.churchId !== req.params.churchId) {
         throw httpError(404, "Display not found");
       }
-      await setDoc(
-        COLLECTIONS.displayDevices,
-        req.params.deviceId,
-        {
-          revokedAt: nowIso(),
-          revokedBy: admin.user.uid,
-          status: "revoked",
-        },
-        { merge: true },
-      );
-      await addSecurityEvent({
-        type: "display_revoked",
-        churchId: req.params.churchId,
-        userId: admin.user.uid,
+      await updateDeviceAuthorization({
+        collectionName: COLLECTIONS.displayDevices,
         deviceId: req.params.deviceId,
+        churchId: req.params.churchId,
+        actorUid: admin.user.uid,
+        changes: { revokedAt: nowIso(), revokedBy: admin.user.uid, status: "revoked" },
+        auditType: "display_revoked",
       });
       return res.json({ success: true });
     } catch (error) {

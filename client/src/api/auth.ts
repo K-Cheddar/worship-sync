@@ -188,7 +188,7 @@ export const authenticatedApiFetch = async (
   extraHeaders?: Record<string, string>,
 ) => {
   const workstationToken = getWorkstationToken();
-  const humanToken = getHumanApiToken();
+  const legacyElectronHumanToken = getHumanApiToken();
   const csrfToken = getCsrfToken();
   const headers: Record<string, string> = {};
   const setHeader = (name: string, value: string) => {
@@ -207,8 +207,11 @@ export const authenticatedApiFetch = async (
   setHeader("Content-Type", "application/json");
   mergeHeaders(options.headers);
   mergeHeaders(extraHeaders);
-  if (isPackagedElectronRenderer() && humanToken) {
-    setHeader("Authorization", `Bearer ${humanToken}`);
+  // Temporary migration bridge: a previously stored Electron bearer is sent
+  // until the server exchanges it for the HttpOnly cookie on authenticated
+  // bootstrap. New credentials are never returned to or stored by the client.
+  if (isPackagedElectronRenderer() && legacyElectronHumanToken) {
+    setHeader("Authorization", `Bearer ${legacyElectronHumanToken}`);
   }
   if (workstationToken) setHeader("x-workstation-token", workstationToken);
   if ((options.method || "GET").toUpperCase() !== "GET" && csrfToken) {

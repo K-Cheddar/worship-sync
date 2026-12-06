@@ -16,6 +16,13 @@ const capability = (domain, grantScopes, options = {}) => Object.freeze({
   principalTypes: Object.freeze(options.principalTypes ?? ["human"]),
 });
 
+const deepFreeze = (value) => {
+  if (!value || typeof value !== "object") return value;
+  Object.values(value).forEach(deepFreeze);
+  if (!Object.isFrozen(value)) Object.freeze(value);
+  return value;
+};
+
 const organizational = ["church", "team", "category", "position"];
 const descendants = {
   church: ["team", "category", "position"],
@@ -182,7 +189,7 @@ const definitions = {
   "self.profile.edit": capability("self", ["self"]),
 };
 
-export const CAPABILITY_REGISTRY = Object.freeze(definitions);
+export const CAPABILITY_REGISTRY = deepFreeze(definitions);
 export const CAPABILITY_IDS = Object.freeze(Object.keys(CAPABILITY_REGISTRY).sort());
 export const AUTHORIZATION_SCOPE_TYPES = Object.freeze([
   "church",
@@ -195,4 +202,6 @@ export const AUTHORIZATION_SCOPE_TYPES = Object.freeze([
 export const AUTHORIZATION_SCOPE_HIERARCHY = hierarchy;
 
 export const getCapabilityDefinition = (capabilityId) =>
-  CAPABILITY_REGISTRY[capabilityId] ?? null;
+  typeof capabilityId === "string" && Object.hasOwn(CAPABILITY_REGISTRY, capabilityId)
+    ? CAPABILITY_REGISTRY[capabilityId]
+    : null;

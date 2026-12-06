@@ -329,9 +329,11 @@ export const createTeamsAuthHandlers = ({
         churchId,
         capability: editable ? "teams.schedule.viewDraft" : "teams.schedule.viewPublished",
         legacyDecision: canViewTeam(access, teamId),
-        resource: { churchId, teamId, scope: { type: "team", id: teamId } },
+        resource: { ...team, churchId, teamId, scope: { type: "team", id: teamId } },
         ownership: {
-          churches: { [churchId]: { status: "active" } },
+          churches: typeof bootstrap?.churchStatus === "string"
+            ? { [churchId]: { status: bootstrap.churchStatus } }
+            : {},
           teams: Object.fromEntries(teamRows.map((row) => [row.teamId || row.id, row])),
           categories: {},
           positions: {},

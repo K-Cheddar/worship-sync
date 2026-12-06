@@ -44,13 +44,15 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
       add("controller.presentation.view");
       add("controller.presentation.operate");
       add("controller.presentation.content.edit");
-      add("controller.library.manage");
       add("controller.liveOutput.control");
+      add("boards.view");
       add("boards.moderate");
       add("boards.administer");
       if (type === "human") {
+        add("controller.library.manage");
         add("controller.music.edit");
         add("controller.resources.access");
+        add("boards.delete");
       }
     } else if (type === "human" && controllerAccess === "music") {
       add("controller.presentation.view");
@@ -59,14 +61,21 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
     } else if (type === "human" && controllerAccess === "view") {
       add("controller.presentation.view");
       add("controller.resources.access");
+    } else if (type === "workstation" && eligibleWorkstation && controllerAccess === "view") {
+      add("controller.presentation.view");
     }
 
     const boardAccess = legacy.boardAccess;
     if (boardAccess?.moderate === true ||
         (type === "human" && permissions.boards?.moderate === true)) {
+      add("boards.view");
       add("boards.moderate");
     }
-    if (boardAccess?.administer === true) add("boards.administer");
+    if (boardAccess?.administer === true) {
+      add("boards.view");
+      add("boards.administer");
+      if (type === "human") add("boards.delete");
+    }
 
     const teamCapabilities = [
       "teams.view",

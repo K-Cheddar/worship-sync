@@ -35,6 +35,8 @@ import {
   startIntakeSubmissionDigestRecovery,
   startScheduleResponseDigestRecovery,
   startTeamSchedulePublicationEventRecovery,
+  startAuthorizationOutboxRecovery,
+  stopAuthorizationOutboxRecovery,
   startScheduleInitialSmsBatchDispatcher,
   stopScheduleInitialSmsBatchDispatcher,
   setDoc,
@@ -3904,6 +3906,7 @@ const startServerBackgroundWork = () => {
   startScheduleResponseDigestRecovery();
   startTeamSchedulePublicationEventRecovery();
   startScheduleInitialSmsBatchDispatcher();
+  startAuthorizationOutboxRecovery();
 };
 
 const shutdownWebProcess = async (signal) => {
@@ -3919,10 +3922,17 @@ const shutdownWebProcess = async (signal) => {
     ? new Promise((resolve) => activeHttpServer.close(resolve))
     : Promise.resolve();
   let dispatcherStopped = false;
+  let authorizationRecoveryStopped = false;
   try {
     dispatcherStopped = await stopScheduleInitialSmsBatchDispatcher({ timeoutMs: 20_000 });
   } catch (error) {
     console.error("Could not stop schedule SMS dispatch cleanly:", error?.code || error?.name || "shutdown_error");
+  }
+  try {
+    await stopAuthorizationOutboxRecovery();
+    authorizationRecoveryStopped = true;
+  } catch (error) {
+    console.error("Could not stop authorization outbox recovery cleanly:", error?.code || error?.name || "shutdown_error");
   }
   activeHttpServer?.closeAllConnections?.();
   let serverStopped = false;
@@ -3932,7 +3942,7 @@ const shutdownWebProcess = async (signal) => {
     new Promise((resolve) => { closeTimeout = setTimeout(resolve, 5_000); }),
   ]);
   if (closeTimeout) clearTimeout(closeTimeout);
-  if (dispatcherStopped && serverStopped) clearTimeout(forcedExit);
+  if (dispatcherStopped && authorizationRecoveryStopped && serverStopped) clearTimeout(forcedExit);
 };
 
 process.once("SIGTERM", () => void shutdownWebProcess("SIGTERM"));
