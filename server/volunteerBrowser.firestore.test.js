@@ -30,7 +30,8 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const requestResults = [];
   const authBootstrapSummaries = [];
   application.use((req, res, next) => {
-    requestPaths.push(req.originalUrl);
+    const isApiRequest = req.originalUrl.startsWith("/api/");
+    if (isApiRequest) requestPaths.push(req.originalUrl);
     const sendJson = res.json;
     res.json = function sendJsonWithSafeTestDiagnostics(payload) {
       if (req.path === "/api/auth/me") {
@@ -47,12 +48,16 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       }
       return sendJson.call(this, payload);
     };
-    res.on("finish", () => requestResults.push({
-      method: req.method,
-      path: req.originalUrl,
-      status: res.statusCode,
-      hasAuthorizationHeader: Boolean(req.headers.authorization),
-    }));
+    if (isApiRequest) {
+      res.on("finish", () => requestResults.push({
+        method: req.method,
+        path: req.originalUrl,
+        status: res.statusCode,
+        hasAuthorizationHeader: Boolean(req.headers.authorization),
+        hasTeamsAuthorizationLease: Boolean(res.getHeader("X-WorshipSync-Authorization-Capability") === "teams" &&
+          res.getHeader("X-WorshipSync-Authorization-Church")),
+      }));
+    }
     next();
   });
   const server = createServer({ key: readFileSync("client/local.worshipsync.net-key.pem"), cert: readFileSync("client/local.worshipsync.net.pem") }, application);
@@ -62,6 +67,22 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const secret = `synthetic-local-browser-portal-test-${randomUUID()}`;
   process.env.AUTH_VOLUNTEER_PORTAL_SECRET = secret;
   const { authHandlers, COLLECTIONS, setServerFirestoreForTests, seedActiveHumanBearerForServerTests } = await import("../authService.js");
+  const { writeAuthorizationLeaseHeaders } = await import("./authorizationResult.js");
+  // The production app installs this shared response finalizer after the
+  // human-credential lifecycle. Successful authorization guards mark the
+  // request; the finalizer publishes their short-lived lease to the client.
+  // Without it this isolated app can authenticate the admin but the built UI
+  // correctly keeps Teams data hidden because it cannot confirm authorization.
+  application.use((req, res, next) => {
+    const sendJson = res.json;
+    res.json = function sendJsonWithAuthorizationLease(payload) {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        writeAuthorizationLeaseHeaders(res, req.authorizationLease);
+      }
+      return sendJson.call(this, payload);
+    };
+    next();
+  });
   registerVolunteerRoutes(application, authHandlers);
   // Real operator entry/guards and Teams data for the administrator journey.
   application.get("/api/auth/me", authHandlers.getAuthMe);
@@ -159,7 +180,16 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
     const adminBrowserErrors = [];
     adminPage.on("pageerror", (error) => adminBrowserErrors.push(error.message));
     adminPage.setDefaultTimeout(15_000);
+    const teamsBootstrapResponsePromise = adminPage.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === `/api/churches/${churchId}/teams/bootstrap`;
+    });
     await adminPage.goto(`${base}/#/teams-and-services/members`);
+    const teamsBootstrapResponse = await teamsBootstrapResponsePromise;
+    assert.equal(teamsBootstrapResponse.status(), 200, "The real Teams bootstrap route should authorize the admin");
+    assert.equal(teamsBootstrapResponse.headers()["x-worshipsync-authorization-capability"], "teams",
+      "The production authorization response lease must be present for the built client");
+    assert.equal(teamsBootstrapResponse.headers()["x-worshipsync-authorization-church"], churchId);
     await adminPage.getByRole("button", { name: /Alex Volunteer/ }).click().catch(async (error) => {
       // This is before any credential is prepared; diagnostics contain no link.
       console.error("Synthetic operator entry:", await adminPage.locator("body").innerText());
