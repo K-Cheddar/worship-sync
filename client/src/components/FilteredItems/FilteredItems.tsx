@@ -10,7 +10,7 @@ import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../../hooks";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowUpDown, FilePlus, Search, Tag, WholeWord } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import Button from "../Button/Button";
 import SortableColumnButton from "../SortableColumnButton";
@@ -136,6 +136,8 @@ type FilteredItemsProps = {
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
   /** Open a saved song after creation or duplicate review without remounting the list. */
   songToOpen?: { songId: string; requestId: number } | null;
+  /** Reports the actual song details drawer state to the standalone page shell. */
+  onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
   /** Owner scope for a song draft seeded from an online result. */
   draftContext?: string;
   /** Passed through to SongSearchInput (dark modal surfaces need explicit colors). */
@@ -216,12 +218,14 @@ const FilteredItems = ({
   onCreateNew,
   onCreateFromExternal,
   songToOpen,
+  onSongDetailsVisibilityChange,
   draftContext,
   searchLabelClassName,
   searchInputClassName,
   hideHeading = false,
   className,
 }: FilteredItemsProps) => {
+  const location = useLocation();
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const transferActions = useOptionalTransferActions();
@@ -592,6 +596,17 @@ const FilteredItems = ({
     );
     return doc ?? null;
   }, [viewSectionsSongId, allDocs, effectiveFilter, type]);
+  const songDetailsOpen = Boolean(viewSectionsSongId && viewSongDoc);
+
+  useEffect(() => {
+    onSongDetailsVisibilityChange?.(songDetailsOpen);
+  }, [onSongDetailsVisibilityChange, songDetailsOpen]);
+
+  useEffect(() => {
+    if (isStandaloneSongLibrary && location.pathname === "/song-library/create") {
+      setViewSectionsSongId(null);
+    }
+  }, [isStandaloneSongLibrary, location.pathname]);
   const [customItemForDetails, setCustomItemForDetails] = useState<{
     id: string;
     name: string;

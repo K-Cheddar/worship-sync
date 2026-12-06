@@ -7,6 +7,7 @@ import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { useSelector } from "../../hooks";
 import type { RootState } from "../../store/store";
 import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../PrimaryNavigation/primaryNavigationShell";
 
 /**
  * Chrome for a signed-in, full-page product surface: the app menu, a title, and
@@ -50,8 +51,7 @@ const AppPageShell = ({
     <main
       className={cn(
         "flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white",
-        showPrimaryNavigation && "[--teams-bottom-navigation-height:0px]",
-        showPrimaryNavigation && "max-lg:[--teams-bottom-navigation-height:calc(64px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)]",
+        showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS,
       )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >

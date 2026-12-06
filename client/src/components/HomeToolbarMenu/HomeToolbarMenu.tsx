@@ -119,7 +119,7 @@ const HomeToolbarMenu = ({
               TriggeringButton={
                 <Button
                   variant="tertiary"
-                  className="w-fit max-md:min-h-0 max-md:px-1 max-md:py-0.5"
+                    className="w-fit max-md:min-h-[44px] max-md:min-w-[44px] max-md:p-2"
                   aria-label="Open menu"
                   svg={MenuIcon}
                   iconSize="md"

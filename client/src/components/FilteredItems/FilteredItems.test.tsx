@@ -53,6 +53,7 @@ const renderStandaloneSongList = ({
   access = "full",
   isLoading = false,
   setSearchValue = jest.fn(),
+  onSongDetailsVisibilityChange,
 }: {
   songs?: any[];
   documents?: any[];
@@ -60,6 +61,7 @@ const renderStandaloneSongList = ({
   access?: string;
   isLoading?: boolean;
   setSearchValue?: (value: string) => void;
+  onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
 } = {}) => render(
   <Provider store={createTestStore()}>
     <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
@@ -76,6 +78,7 @@ const renderStandaloneSongList = ({
             setSearchValue={setSearchValue}
             usageContext="standalone-song-library"
             libraryFilter="song"
+            onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
           />
         </MemoryRouter>
       </GlobalInfoContext.Provider>
@@ -157,6 +160,19 @@ describe("FilteredItems", () => {
     renderStandaloneSongList();
     expect(screen.getByText("No songs in your library yet.")).toBeInTheDocument();
     expect(screen.getByText("Create or import your first song.")).toBeInTheDocument();
+  });
+
+  it("reports the actual song details drawer visibility and returns to closed state", async () => {
+    const callback = jest.fn();
+    const song = { _id: "details-song", name: "Amazing Grace", type: "song", listId: "details-song" } as any;
+    renderStandaloneSongList({ songs: [song], documents: [song], onSongDetailsVisibilityChange: callback });
+
+    await userEvent.setup().click(await screen.findByRole("button", { name: "View song details for Amazing Grace" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    await waitFor(() => expect(callback).toHaveBeenLastCalledWith(true));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(callback).toHaveBeenLastCalledWith(false));
   });
 
   it("explains no matches and lets the user clear their search", async () => {

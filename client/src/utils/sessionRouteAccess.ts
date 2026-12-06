@@ -3,6 +3,7 @@ import { hasControllerAccess, isControllerViewOnly } from "./accessTiers";
 import {
   getPlatformRouteFallback,
   isPlatformPathAvailable,
+  type PlatformCapabilities,
 } from "./platformCapabilities";
 
 type LoginState =
@@ -21,7 +22,7 @@ type TeamsPermission = "none" | "view" | "edit" | null | undefined;
 type TeamScopedPermission = "view" | "edit";
 type ServicesPermission = "none" | "view" | "edit" | null | undefined;
 
-type RouteSessionContext = {
+export type RouteSessionContext = {
   loginState?: LoginState;
   sessionKind?: SessionKind;
   access?: Access;
@@ -32,6 +33,8 @@ type RouteSessionContext = {
     services?: ServicesPermission;
     teamScopes?: Record<string, TeamScopedPermission>;
   } | null;
+  canViewTeams?: boolean;
+  canViewServices?: boolean;
   operatorName?: string | null;
   displaySurfaceType?: string | null;
   displayOutputId?: string | null;
@@ -200,8 +203,9 @@ const hasServicePlansViewAccess = (context: RouteSessionContext) =>
 export const isRouteAllowedForSession = (
   pathname: string,
   context: RouteSessionContext,
+  capabilities?: PlatformCapabilities,
 ): boolean => {
-  if (!isPlatformPathAvailable(pathname)) return false;
+  if (!isPlatformPathAvailable(pathname, capabilities)) return false;
   if (!pathname || pathname === "/") {
     return false;
   }
@@ -314,6 +318,7 @@ export const getDefaultRouteForSession = (
 export const getAllowedRouteOrDefault = (
   to: string | null | undefined,
   context: RouteSessionContext,
+  capabilities?: PlatformCapabilities,
 ): string => {
   if (!to || to === "/") {
     return getDefaultRouteForSession(context);
@@ -324,10 +329,10 @@ export const getAllowedRouteOrDefault = (
   const destinationPath = searchIndex === -1 ? beforeHash : beforeHash.slice(0, searchIndex);
   const searchSuffix = searchIndex === -1 ? "" : beforeHash.slice(searchIndex);
   const hashSuffix = hashIndex === -1 ? "" : to.slice(hashIndex);
-  if (!isPlatformPathAvailable(destinationPath)) {
+  if (!isPlatformPathAvailable(destinationPath, capabilities)) {
     return getPlatformRouteFallback(destinationPath);
   }
-  if (isRouteAllowedForSession(destinationPath, context)) {
+  if (isRouteAllowedForSession(destinationPath, context, capabilities)) {
     return `${destinationPath}${searchSuffix}${hashSuffix}`;
   }
   return getDefaultRouteForSession(context);

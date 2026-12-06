@@ -9,9 +9,9 @@ const web = resolvePlatformCapabilities("mobile-browser");
 
 describe("primary navigation destinations", () => {
   it("shows only supported, permission-aware destinations for a human account", () => {
-    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", canViewServices: true }, web).map(({ id }) => id))
+    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "view" }, canViewServices: true }, web).map(({ id }) => id))
       .toEqual(["home", "plans", "songs", "schedule", "more"]);
-    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", canViewServices: false }, web).map(({ id }) => id))
+    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "none" }, canViewServices: false }, web).map(({ id }) => id))
       .toEqual(["home", "songs", "schedule", "more"]);
   });
 
@@ -25,7 +25,7 @@ describe("primary navigation destinations", () => {
 
   it("removes destinations when the platform does not provide them", () => {
     const native = resolvePlatformCapabilities("capacitor");
-    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", canViewServices: true }, native).map(({ id }) => id))
+    expect(getPrimaryNavigationDestinations({ loginState: "success", sessionKind: "human", access: "full", permissions: { teams: "view", services: "view" }, canViewServices: true }, native).map(({ id }) => id))
       .toEqual(["home", "plans", "songs", "schedule", "more"]);
   });
 

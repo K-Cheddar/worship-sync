@@ -40,6 +40,7 @@ type ItemLibraryProps = {
   onCreateNew?: () => void;
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
   songToOpen?: { songId: string; requestId: number } | null;
+  onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
 };
 
 const ItemLibrary = ({
@@ -48,6 +49,7 @@ const ItemLibrary = ({
   onCreateNew,
   onCreateFromExternal,
   songToOpen,
+  onSongDetailsVisibilityChange,
 }: ItemLibraryProps) => {
   const dispatch = useDispatch();
   const location = useLocation();
@@ -156,6 +158,7 @@ const ItemLibrary = ({
         onCreateNew={onCreateNew}
         onCreateFromExternal={onCreateFromExternal}
         songToOpen={songToOpen}
+        onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
         draftContext={isStandaloneSongLibrary
           ? "song-library"
           : `controller:${controllerBasePath}`}

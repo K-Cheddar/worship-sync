@@ -4,12 +4,15 @@ import PrimaryNavigation from "./PrimaryNavigation";
 import { GlobalInfoContext } from "../../context/globalInfo";
 
 jest.mock("../../utils/platformCapabilities", () => ({
+  ...jest.requireActual<typeof import("../../utils/platformCapabilities")>("../../utils/platformCapabilities"),
   getPlatformCapabilities: () => ({ songLibrary: true, servicePlans: true, scheduling: true }),
 }));
 
 const renderAt = (path: string, value: unknown = {
   loginState: "success",
   sessionKind: "human",
+  access: "full",
+  permissions: { teams: "view", services: "view" },
   canViewServices: true,
 }) => render(
   <GlobalInfoContext.Provider value={value as never}>

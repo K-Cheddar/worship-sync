@@ -1,12 +1,9 @@
 import type { PlatformCapabilities } from "./platformCapabilities";
+import { isNavigationPathEligible, type NavigationAccessContext } from "./navigationEligibility";
 
 export type PrimaryDestinationId = "home" | "plans" | "songs" | "schedule" | "more";
 
-export type PrimaryNavigationAccess = {
-  loginState?: string | null;
-  sessionKind?: string | null;
-  canViewServices?: boolean;
-};
+export type PrimaryNavigationAccess = NavigationAccessContext;
 
 export type PrimaryDestination = {
   id: PrimaryDestinationId;
@@ -16,37 +13,19 @@ export type PrimaryDestination = {
 
 const DESTINATIONS: readonly PrimaryDestination[] = [
   { id: "home", label: "Home", path: "/home" },
-  { id: "plans", label: "Plans", path: "/teams-and-services/plans" },
+  { id: "plans", label: "Plans", path: "/teams-and-services/services" },
   { id: "songs", label: "Songs", path: "/song-library" },
   { id: "schedule", label: "Schedule", path: "/my-schedule" },
   { id: "more", label: "More", path: "/more" },
 ];
 
-const hasApplicationSession = (access: PrimaryNavigationAccess) =>
-  access.loginState === "guest" ||
-  (access.loginState === "success" &&
-    (access.sessionKind === "human" || access.sessionKind === "workstation"));
-
 export const getPrimaryNavigationDestinations = (
   access: PrimaryNavigationAccess,
   capabilities: PlatformCapabilities,
 ): PrimaryDestination[] => {
-  if (!hasApplicationSession(access)) return [];
-
-  return DESTINATIONS.filter((destination) => {
-    if (destination.id === "plans") {
-      return access.sessionKind === "human" &&
-        Boolean(access.canViewServices) &&
-        capabilities.servicePlans;
-    }
-    if (destination.id === "songs") return capabilities.songLibrary;
-    if (destination.id === "schedule") {
-      return access.loginState === "success" &&
-        access.sessionKind === "human" &&
-        capabilities.scheduling;
-    }
-    return true;
-  });
+  return DESTINATIONS.filter((destination) =>
+    isNavigationPathEligible(destination.path, access, capabilities),
+  );
 };
 
 export const getActivePrimaryDestination = (
@@ -56,7 +35,12 @@ export const getActivePrimaryDestination = (
   if (path === "/home") return "home";
   if (path === "/song-library" || path.startsWith("/song-library/")) return "songs";
   if (path === "/my-schedule" || path.startsWith("/my-schedule/")) return "schedule";
-  if (path === "/teams-and-services/plans" || path.startsWith("/teams-and-services/plans/")) {
+  if (
+    path === "/teams-and-services/services" ||
+    path.startsWith("/teams-and-services/services/") ||
+    path === "/teams-and-services/plans" ||
+    path.startsWith("/teams-and-services/plans/")
+  ) {
     return "plans";
   }
   if (path === "/more") return "more";

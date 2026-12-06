@@ -11,6 +11,7 @@ import {
 } from "../../utils/primaryNavigation";
 import Icon from "../Icon/Icon";
 import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_HEIGHT_STYLE } from "./primaryNavigationShell";
 
 const icons = {
   home: HomeIcon,
@@ -57,7 +58,7 @@ const PrimaryNavigation = ({ hidden = false }: { hidden?: boolean }) => {
       data-testid="primary-navigation"
       className="fixed inset-x-0 bottom-0 z-40 grid items-stretch border-t border-gray-700/80 bg-gray-950/95 px-[max(0.25rem,env(safe-area-inset-left))] pb-[env(safe-area-inset-bottom)] pr-[max(0.25rem,env(safe-area-inset-right))] pt-1 backdrop-blur lg:hidden"
       style={{
-        height: "var(--teams-bottom-navigation-height, calc(64px + env(safe-area-inset-bottom)))",
+        height: PRIMARY_NAVIGATION_HEIGHT_STYLE,
         gridTemplateColumns: `repeat(${destinations.length}, minmax(0, 1fr))`,
       }}
     >

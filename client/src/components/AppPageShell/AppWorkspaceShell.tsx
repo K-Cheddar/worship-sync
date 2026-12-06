@@ -7,6 +7,7 @@ import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
 import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { ChurchLogoImg } from "../ChurchLogoImg";
 import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../PrimaryNavigation/primaryNavigationShell";
 import type { MenuItemType } from "../../types";
 import type { ChurchToolbarLogoUrls } from "../../utils/churchBranding";
 
@@ -368,8 +369,7 @@ const AppWorkspaceShell = ({
     <main
       className={cn(
         "flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white",
-        showPrimaryNavigation && "[--teams-bottom-navigation-height:0px]",
-        showPrimaryNavigation && "max-lg:[--teams-bottom-navigation-height:calc(64px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)]",
+        showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS,
         className,
       )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}

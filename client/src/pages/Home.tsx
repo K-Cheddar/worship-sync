@@ -10,13 +10,7 @@ import {
   ChevronDown,
   Info,
   LayoutDashboard,
-  MessagesSquare,
   Music2,
-  Monitor,
-  Presentation,
-  Projector,
-  Radio,
-  ScrollText,
   ScreenShare,
 } from "lucide-react";
 import Button from "../components/Button/Button";
@@ -30,8 +24,13 @@ import UserSection from "../containers/Toolbar/ToolbarElements/UserSection";
 import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
 import type { EntityIcon } from "../components/icons/iconTypes";
 import { GlobalInfoContext } from "../context/globalInfo";
-import { getMyTeamAssignments, listServicePlans, type MyScheduleOccurrence } from "../api/auth";
+import {
+  getMyTeamAssignments,
+  listServicePlans,
+  type MyScheduleOccurrence,
+} from "../api/auth";
 import type { ServicePlanSummary } from "../types/servicePlan";
+import { useChurchServiceTimeZone } from "../context/churchServiceTimeZone";
 import { useAppInstallChrome } from "../hooks/useAppInstallChrome";
 import { useSelector } from "../hooks";
 import {
@@ -44,31 +43,19 @@ import {
   selectDisplayOutputsChurchId,
   selectDisplayOutputsLoaded,
 } from "../store/displayOutputsSlice";
-import { canEditSongContent, hasControllerAccess, isViewOnlyAccess } from "../utils/accessTiers";
+import { canEditSongContent, hasControllerAccess } from "../utils/accessTiers";
 import {
-  getControllerIconColorClass,
-  getControllerIconComponent,
-  getRenderableControllerHomeIcon,
-  normalizeControllerIcon,
   normalizeControllerIconColor,
+  normalizeControllerIcon,
 } from "../utils/controllerAppearance";
 import type { ControllerProfile } from "../utils/controllerProfiles";
 import {
-  OVERLAY_CONTROLLER_ID,
-  PRESENTATION_CONTROLLER_ID,
-  getControllerProfileDescription,
   getControllerProfilesInNavigationOrder,
-  getControllerProfileTypeForId,
-  getDefaultControllerProfileDescription,
-  resolveHomeControllerDisplayName,
 } from "../utils/controllerProfiles";
-import {
-  getDisplayOutputBrowserSourceHomePath,
-  getDisplayOutputFullscreenHomePath,
-  getEnabledDisplayOutputs,
-  type DisplayOutput,
-} from "../utils/displayOutputs";
+import { getEnabledDisplayOutputs } from "../utils/displayOutputs";
 import { cn } from "../utils/cnHelper";
+import { isNavigationPathEligible } from "../utils/navigationEligibility";
+import { getControllerNavigationItem } from "../utils/controllerNavigation";
 import {
   readHomeNavigationMetadata,
   writeHomeNavigationMetadata,
@@ -86,17 +73,25 @@ import {
   HomeNavigationLink,
   HomeNavigationSection,
   HomeSectionHeading,
-  HomeOutputLinkCard,
 } from "./home/HomeNavigation";
+import { DisplayOutputDirectory } from "./home/DisplayOutputDirectory";
 import { PAGE_APPEARANCES } from "./pageAppearances";
 import {
   getPlatformCapabilities,
-  getRequiredCapabilityForPath,
+  isPlatformPathAvailable,
 } from "../utils/platformCapabilities";
 import {
   readCreateItemDraft,
   resolveCreateItemDraftOwner,
 } from "../utils/createItemDraftPersistence";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../components/PrimaryNavigation/primaryNavigationShell";
+import {
+  formatHomeServiceDate,
+  formatHomeServiceTime,
+  getHomeDashboardOwnerKey,
+  getNextUserAssignment,
+  getUpcomingServicePlan,
+} from "./home/homeDashboard";
 
 type HomeLink = {
   title: string;
@@ -111,57 +106,7 @@ type LockedFeaturePrompt = {
   title: string;
 };
 
-const primaryControllerPaths: Record<string, string> = {
-  [PRESENTATION_CONTROLLER_ID]: "/controller",
-  [OVERLAY_CONTROLLER_ID]: "/overlay-controller",
-};
 const EMPTY_CONTROLLER_PROFILES: ControllerProfile[] = [];
-
-const localDateKey = (date: Date): string => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
-
-const getUpcomingServicePlans = (plans: ServicePlanSummary[]): ServicePlanSummary[] => {
-  const now = Date.now();
-  const today = localDateKey(new Date());
-  return plans
-    .filter((plan) => {
-      if (plan.startsAt) {
-        const startsAt = Date.parse(plan.startsAt);
-        return Number.isFinite(startsAt) && startsAt > now;
-      }
-      return /^\d{4}-\d{2}-\d{2}$/.test(plan.date) && plan.date > today;
-    })
-    .sort((left, right) => {
-      const leftTime = Date.parse(left.startsAt || `${left.date}T12:00:00`);
-      const rightTime = Date.parse(right.startsAt || `${right.date}T12:00:00`);
-      return leftTime - rightTime;
-    });
-};
-
-const formatHomeDate = (dateValue: string): string => {
-  const value = dateValue.includes("T") ? dateValue : `${dateValue}T12:00:00`;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "Date to be confirmed"
-    : date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
-};
-
-const formatHomeAssignment = (occurrence: MyScheduleOccurrence, timeZone?: string): string => {
-  const startsAt = new Date(occurrence.startsAt);
-  if (Number.isNaN(startsAt.getTime())) return "Date to be confirmed";
-  return startsAt.toLocaleString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    ...(timeZone ? { timeZone } : {}),
-  });
-};
 
 const useCompactHomeLayout = () => {
   const [isCompact, setIsCompact] = useState(() =>
@@ -219,7 +164,7 @@ const songLibraryLink: HomeLink = {
 
 const servicePlansLink: HomeLink = {
   title: "Service Plans",
-  to: "/teams-and-services/plans",
+  to: "/teams-and-services/services",
   icon: CalendarClock,
   iconColorClass: "text-blue-300",
   description: "Browse plans and prepare upcoming services.",
@@ -259,93 +204,6 @@ const guestLockedFeatures: HomeLink[] = [
     description: "Links for room screens and streaming software.",
   },
 ];
-
-const outputIcon = (type: DisplayOutput["type"]) => {
-  if (type === "monitor") return Monitor;
-  if (type === "projector") return Projector;
-  if (type === "stream") return Radio;
-  if (type === "stream-info") return Info;
-  if (type === "credits") return ScrollText;
-  if (type === "board") return MessagesSquare;
-  return ScreenShare;
-};
-
-const outputIconColor = (type: DisplayOutput["type"]) => {
-  if (type === "monitor") return "text-cyan-300";
-  if (type === "projector") return "text-blue-300";
-  if (type === "stream") return "text-violet-300";
-  if (type === "stream-info") return "text-indigo-300";
-  if (type === "credits") return "text-pink-300";
-  if (type === "board") return "text-teal-300";
-  return "text-gray-300";
-};
-
-const getPrimaryControllerLink = (profile: ControllerProfile): HomeLink => ({
-  title: resolveHomeControllerDisplayName(profile.id, profile.name),
-  description: getControllerProfileDescription(profile),
-  to:
-    primaryControllerPaths[profile.id] ??
-    `/aux-controller/${encodeURIComponent(profile.id)}`,
-  icon: getControllerIconComponent(
-    normalizeControllerIcon(profile.icon, profile.type),
-  ),
-  iconColorClass: getControllerIconColorClass(
-    normalizeControllerIconColor(
-      profile.iconColor,
-      profile.type,
-      profile.order,
-    ),
-  ),
-  iconRef: getRenderableControllerHomeIcon(profile.homeIcon),
-});
-
-const isHomeLinkAvailable = (
-  link: Pick<HomeLink, "to">,
-  capabilities: ReturnType<typeof getPlatformCapabilities>,
-) => {
-  const required = getRequiredCapabilityForPath(link.to);
-  return !required || capabilities[required];
-};
-
-const asDisplayOutput = (output: {
-  id: string;
-  type: DisplayOutput["type"];
-  name: string;
-  order: number;
-}): DisplayOutput => ({ ...output, enabled: true });
-
-type DisplayLink = {
-  title: string;
-  to: string | null;
-  icon: typeof Presentation;
-  iconColorClass: string;
-};
-
-const getDisplayLinks = (
-  outputs: Array<{
-    id: string;
-    type: DisplayOutput["type"];
-    name: string;
-    order: number;
-  }>,
-  kind: "fullscreen" | "browser-source",
-): DisplayLink[] =>
-  outputs.flatMap((entry) => {
-    const output = asDisplayOutput(entry);
-    const to =
-      kind === "fullscreen"
-        ? getDisplayOutputFullscreenHomePath(output)
-        : getDisplayOutputBrowserSourceHomePath(output);
-    if (!to) return [];
-    return [
-      {
-        title: output.name,
-        to,
-        icon: outputIcon(output.type),
-        iconColorClass: outputIconColor(output.type),
-      },
-    ];
-  });
 
 const HomeLockedFeatureCard = ({
   title,
@@ -400,58 +258,16 @@ const HomeLockedFeatureCard = ({
   </Button>
 );
 
-const HomeOutputGroup = ({
-  heading,
-  description,
-  linkContext,
-  links,
-  pending,
-  showDescriptions,
-}: {
-  heading: string;
-  description: string;
-  linkContext: "fullscreen" | "browser source";
-  links: DisplayLink[];
-  pending: boolean;
-  showDescriptions: boolean;
-}) => (
-  <div className="space-y-2">
-    <h3 className="text-xs font-semibold text-gray-300">{heading}</h3>
-    {showDescriptions ? (
-      <p className="text-xs leading-relaxed text-gray-400">{description}</p>
-    ) : null}
-    {links.length ? (
-      <div
-        className={HOME_NAVIGATION_GRID_CLASS}
-        role="group"
-        aria-label={`${heading} navigation`}
-      >
-        {links.map((link) => (
-          <HomeOutputLinkCard
-            key={`${heading}:${link.to ?? link.title}`}
-            title={link.title}
-            linkContext={linkContext}
-            to={link.to}
-            icon={link.icon}
-            iconColorClass={link.iconColorClass}
-            pending={pending}
-            showDescriptions={showDescriptions}
-          />
-        ))}
-      </div>
-    ) : !pending ? (
-      <p className="text-xs text-gray-400">No links in this group.</p>
-    ) : null}
-  </div>
-);
-
 const Welcome = () => {
   const location = useLocation();
   const isCompactViewport = useCompactHomeLayout();
+  const globalInfo = useContext(GlobalInfoContext);
   const {
     loginState,
     role,
     access,
+    controllerAccess,
+    permissions,
     canViewTeams,
     canViewServices,
     sessionKind,
@@ -460,8 +276,10 @@ const Welcome = () => {
     userId,
     hostId,
     database,
-  } = useContext(GlobalInfoContext) || {};
+  } = globalInfo || {};
+  const navigationAccess = globalInfo || {};
   const { installMenuItems, installHelpDialogs } = useAppInstallChrome();
+  const { timeZone: churchTimeZone } = useChurchServiceTimeZone();
   const capabilities = getPlatformCapabilities();
   const controllerProfiles = useSelector(selectControllerProfiles);
   const controllerProfilesLoaded = useSelector(selectControllerProfilesLoaded);
@@ -480,21 +298,33 @@ const Welcome = () => {
   const [displayOutputsDetailsOpen, setDisplayOutputsDetailsOpen] =
     useState(false);
   const [nextServiceState, setNextServiceState] = useState<{
-    churchId: string;
-    plan: ServicePlanSummary | null;
+    ownerKey: string;
+    plans: ServicePlanSummary[];
   } | null>(null);
   const [nextAssignmentState, setNextAssignmentState] = useState<{
-    churchId: string;
-    userId?: string;
+    ownerKey: string;
     occurrence: MyScheduleOccurrence | null;
     timeZone?: string;
   } | null>(null);
   const isLoggedIn = loginState === "success";
   const isGuest = loginState === "guest";
-  const isHumanSession = sessionKind === "human";
-  const isAdmin = role === "admin";
-  const isMusicAccess = isLoggedIn && access === "music";
-  const hasOperatorControllerAccess = hasControllerAccess(access);
+  const effectiveControllerAccess = controllerAccess ?? access;
+  const isMusicAccess = isLoggedIn && effectiveControllerAccess === "music";
+  const hasOperatorControllerAccess = hasControllerAccess(effectiveControllerAccess);
+  const dashboardOwnerKey = getHomeDashboardOwnerKey({
+    loginState,
+    sessionKind,
+    churchId,
+    userId,
+    hostId,
+    database,
+    role,
+    access,
+    controllerAccess,
+    canViewTeams,
+    canViewServices,
+    permissions,
+  });
   const controllerRegistryMatchesChurch =
     Boolean(churchId) && controllerProfilesChurchId === churchId;
   const displayRegistryMatchesChurch =
@@ -576,16 +406,16 @@ const Welcome = () => {
     capabilities.presentationController,
   ]);
 
-  const visibleAdminLinks = adminLinks.filter(
-    (link) => isAdmin || (link.to === "/teams-and-services" && canViewTeams),
-  );
+  const isPathEligible = (path: string) =>
+    isNavigationPathEligible(path, navigationAccess, capabilities);
+  const visibleAdminLinks = adminLinks.filter((link) => isPathEligible(link.to));
   const primaryControllerLinks = controllerNavigationProfiles
     .filter((profile) => profile.enabled)
     .filter(
-      (profile) => !isMusicAccess || profile.id === PRESENTATION_CONTROLLER_ID,
+      (profile) => !isMusicAccess || profile.id === "presentation",
     )
-    .map(getPrimaryControllerLink)
-    .filter((link) => isHomeLinkAvailable(link, capabilities));
+    .map(getControllerNavigationItem)
+    .filter((link) => isPathEligible(link.to));
   const visiblePrimaryControllers = hasOperatorControllerAccess
     ? primaryControllerLinks
     : [];
@@ -596,54 +426,23 @@ const Welcome = () => {
   const cachedControllerLinks = getControllerProfilesInNavigationOrder(
     cachedNavigation?.controllers ?? [],
   )
-    .filter(
-      (profile) => !isMusicAccess || profile.id === PRESENTATION_CONTROLLER_ID,
-    )
-    .map((profile) => ({
-      title: resolveHomeControllerDisplayName(profile.id, profile.name),
-      to:
-        profile.id === PRESENTATION_CONTROLLER_ID
-          ? "/controller"
-          : profile.id === OVERLAY_CONTROLLER_ID
-            ? "/overlay-controller"
-            : `/aux-controller/${encodeURIComponent(profile.id)}`,
-      icon: getControllerIconComponent(profile.icon),
-      iconColorClass: getControllerIconColorClass(profile.iconColor),
-      iconRef: getRenderableControllerHomeIcon(profile.homeIcon),
-      description:
-        profile.description ??
-        getDefaultControllerProfileDescription(
-          getControllerProfileTypeForId(profile.id),
-        ),
-    }))
-    .filter((link) => isHomeLinkAvailable(link, capabilities));
-  const visibleSecondaryControllers = !hasOperatorControllerAccess
+    .filter((profile) => profile.id !== "presentation" || !isMusicAccess)
+    .map(getControllerNavigationItem)
+    .filter((link) => isPathEligible(link.to));
+  const visibleSecondaryControllers = isMusicAccess
     ? []
-    : isMusicAccess
-      ? []
-      : isLoggedIn
-        ? secondaryControllers.filter((link) =>
-            (!isViewOnlyAccess(access) || link.to !== "/boards/controller") &&
-            isHomeLinkAvailable(link, capabilities),
-          )
-        : secondaryControllers.filter(
-            (link) =>
-              link.to !== "/boards/controller" &&
-              isHomeLinkAvailable(link, capabilities),
-          );
+    : secondaryControllers.filter((link) => isPathEligible(link.to));
 
-  const showServiceWorkspace =
-    capabilities.currentServiceWorkspace && Boolean(canViewTeams);
-  const showCurrentServiceViewer =
-    capabilities.servicePlans && Boolean(canViewServices) &&
-    (isHumanSession || sessionKind === "workstation");
-  const showSongLibrary =
-    capabilities.songLibrary &&
-    (isLoggedIn || isGuest);
-  const showServicePlans =
-    capabilities.servicePlans && isLoggedIn && isHumanSession && Boolean(canViewServices);
-  const showMySchedule = isLoggedIn && isHumanSession;
-  const showMyTeams = isLoggedIn && isHumanSession && !canViewTeams;
+  const showServiceWorkspace = isPathEligible("/current-service");
+  const showCurrentServiceViewer = isPathEligible("/current-service/view");
+  const showSongLibrary = isPathEligible("/song-library");
+  const showServicePlans = isPathEligible("/teams-and-services/services");
+  const showMySchedule = isPathEligible("/my-schedule");
+  const showMyTeams =
+    isLoggedIn &&
+    sessionKind === "human" &&
+    !canViewTeams &&
+    isPathEligible("/teams-and-services/groups");
 
   const mobileQuickActions: HomeLink[] = [];
   if (showServiceWorkspace) mobileQuickActions.push({ title: "Current Service Workspace", to: "/current-service", ...PAGE_APPEARANCES.serviceWorkspace });
@@ -657,43 +456,41 @@ const Welcome = () => {
     .slice(0, 4);
 
   useEffect(() => {
-    if (!showServicePlans || !churchId) {
+    if (!isCompactViewport || !showServicePlans || !churchId) {
       setNextServiceState(null);
       return undefined;
     }
     let cancelled = false;
-    setNextServiceState((current) => current?.churchId === churchId ? current : null);
+    setNextServiceState((current) => current?.ownerKey === dashboardOwnerKey ? current : null);
     void listServicePlans(churchId)
       .then((result) => {
         if (cancelled) return;
-        setNextServiceState({ churchId, plan: getUpcomingServicePlans(result.servicePlans)[0] ?? null });
+        setNextServiceState({ ownerKey: dashboardOwnerKey, plans: result.servicePlans });
       })
       .catch(() => {
-        if (!cancelled) setNextServiceState({ churchId, plan: null });
+        if (!cancelled) setNextServiceState({ ownerKey: dashboardOwnerKey, plans: [] });
       });
     return () => { cancelled = true; };
-  }, [churchId, showServicePlans]);
+  }, [churchId, dashboardOwnerKey, isCompactViewport, showServicePlans]);
 
   useEffect(() => {
-    if (!showMySchedule || !churchId || !capabilities.scheduling) {
+    if (!isCompactViewport || !showMySchedule || !churchId || !capabilities.scheduling) {
       setNextAssignmentState(null);
       return undefined;
     }
     let cancelled = false;
-    setNextAssignmentState((current) => current?.churchId === churchId && current.userId === userId ? current : null);
+    setNextAssignmentState((current) => current?.ownerKey === dashboardOwnerKey ? current : null);
     void getMyTeamAssignments(churchId)
       .then((result) => {
         if (cancelled) return;
-        const next = result.occurrences
-          .filter((occurrence) => Number.isFinite(Date.parse(occurrence.startsAt)) && Date.parse(occurrence.startsAt) > Date.now())
-          .sort((left, right) => Date.parse(left.startsAt) - Date.parse(right.startsAt))[0] ?? null;
-        setNextAssignmentState({ churchId, userId, occurrence: next, timeZone: result.serviceTimeZone });
+        const next = getNextUserAssignment(result.occurrences);
+        setNextAssignmentState({ ownerKey: dashboardOwnerKey, occurrence: next, timeZone: result.serviceTimeZone });
       })
       .catch(() => {
-        if (!cancelled) setNextAssignmentState({ churchId, occurrence: null });
+        if (!cancelled) setNextAssignmentState({ ownerKey: dashboardOwnerKey, occurrence: null });
       });
     return () => { cancelled = true; };
-  }, [capabilities.scheduling, churchId, showMySchedule, userId]);
+  }, [capabilities.scheduling, churchId, dashboardOwnerKey, isCompactViewport, showMySchedule]);
 
   const songDraftOwner = useMemo(() => resolveCreateItemDraftOwner({
     churchId,
@@ -705,14 +502,18 @@ const Welcome = () => {
     context: "song-library",
   }), [churchId, database, hostId, loginState, sessionKind, userId]);
   const hasResumableSongDraft = Boolean(showSongLibrary && readCreateItemDraft(songDraftOwner));
-  const nextService = nextServiceState && nextServiceState.churchId === churchId ? nextServiceState.plan : null;
-  const nextAssignment = nextAssignmentState && nextAssignmentState.churchId === churchId && nextAssignmentState.userId === userId ? nextAssignmentState.occurrence : null;
-  const assignmentTimeZone = nextAssignmentState && nextAssignmentState.churchId === churchId && nextAssignmentState.userId === userId ? nextAssignmentState.timeZone : undefined;
+  const dashboardServiceState = nextServiceState?.ownerKey === dashboardOwnerKey ? nextServiceState : null;
+  const dashboardAssignmentState = nextAssignmentState?.ownerKey === dashboardOwnerKey ? nextAssignmentState : null;
+  const nextService = dashboardServiceState
+    ? getUpcomingServicePlan(dashboardServiceState.plans, new Date(), churchTimeZone)
+    : null;
+  const nextAssignment = dashboardAssignmentState?.occurrence ?? null;
+  const assignmentTimeZone = churchTimeZone || dashboardAssignmentState?.timeZone;
 
   const displayMetadataPending =
     capabilities.displayOutputs &&
     isLoggedIn &&
-    access === "full" &&
+    effectiveControllerAccess === "full" &&
     !(displayOutputsLoaded && displayRegistryMatchesChurch);
   const visibleOutputs =
     capabilities.displayOutputs && displayOutputsLoaded && displayRegistryMatchesChurch
@@ -723,8 +524,6 @@ const Welcome = () => {
           order: output.order,
         }))
       : (capabilities.displayOutputs ? (cachedNavigation?.displays ?? []) : []);
-  const fullscreenDisplayLinks = getDisplayLinks(visibleOutputs, "fullscreen");
-  const browserSourceLinks = getDisplayLinks(visibleOutputs, "browser-source");
   const platformNotice = (
     location.state as
       | { platformFeatureUnavailable?: { message?: unknown } }
@@ -757,7 +556,7 @@ const Welcome = () => {
   };
 
   return (
-    <main className="flex h-dvh flex-col overflow-y-auto bg-homepage-canvas pb-[calc(64px_+_env(safe-area-inset-bottom))] text-white lg:pb-0">
+    <main className={cn("flex h-dvh flex-col overflow-y-auto bg-homepage-canvas text-white", PRIMARY_NAVIGATION_CLEARANCE_CLASS)}>
       <header
         data-testid="home-toolbar"
         className="relative w-full shrink-0 border-b border-gray-700"
@@ -827,13 +626,17 @@ const Welcome = () => {
             </div>
             <p className="mt-3 text-lg font-semibold leading-snug text-white">{nextService.name || "Service"}</p>
             <p className="mt-1 text-sm text-gray-300">
-              {formatHomeDate(nextService.startsAt || nextService.date)}
-              {nextService.startsAt && Number.isFinite(Date.parse(nextService.startsAt))
-                ? ` · ${new Date(nextService.startsAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`
+              {formatHomeServiceDate(nextService.startsAt || nextService.date, churchTimeZone)}
+                            {nextService.startsAt && formatHomeServiceTime(nextService.startsAt, churchTimeZone)
+                ? ` · ${formatHomeServiceTime(nextService.startsAt, churchTimeZone)}`
                 : ""}
             </p>
-            <Link to="/teams-and-services/plans" className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-lg bg-cyan-500/15 px-3 text-sm font-semibold text-cyan-100 hover:bg-cyan-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300">
-              Open service plans <ArrowRight aria-hidden className="size-4" />
+            <Link
+              to="/teams-and-services/services"
+              state={{ openServicePlan: { churchId, planKey: nextService.planKey } }}
+              className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-lg bg-cyan-500/15 px-3 text-sm font-semibold text-cyan-100 hover:bg-cyan-500/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"
+            >
+              Open this service plan <ArrowRight aria-hidden className="size-4" />
             </Link>
           </section>
         ) : null}
@@ -845,7 +648,12 @@ const Welcome = () => {
               <h2 id="home-next-assignment-heading">My next assignment</h2>
             </div>
             <p className="mt-3 text-base font-semibold text-white">{nextAssignment.name || "Service"}</p>
-            <p className="mt-1 text-sm text-gray-300">{formatHomeAssignment(nextAssignment, assignmentTimeZone)}</p>
+            <p className="mt-1 text-sm text-gray-300">
+              {formatHomeServiceDate(nextAssignment.startsAt, assignmentTimeZone)}
+              {formatHomeServiceTime(nextAssignment.startsAt, assignmentTimeZone)
+                ? ` · ${formatHomeServiceTime(nextAssignment.startsAt, assignmentTimeZone)}`
+                : ""}
+            </p>
             {nextAssignment.serving.filter((slot) => slot.isMe).length ? (
               <p className="mt-1 text-xs text-gray-400">{nextAssignment.serving.filter((slot) => slot.isMe).map((slot) => slot.positionName).join(" · ")}</p>
             ) : null}
@@ -1110,7 +918,7 @@ const Welcome = () => {
               aria-label="Guest navigation"
             >
               {guestLockedFeatures
-                .filter((feature) => isHomeLinkAvailable(feature, capabilities))
+                .filter((feature) => isPlatformPathAvailable(feature.to, capabilities))
                 .map((feature) => (
                   <HomeLockedFeatureCard
                     key={feature.title}
@@ -1125,7 +933,7 @@ const Welcome = () => {
           </HomeNavigationSection>
         ) : null}
 
-        {capabilities.displayOutputs && isLoggedIn && access === "full" ? (
+        {capabilities.displayOutputs && isLoggedIn && sessionKind === "human" && effectiveControllerAccess === "full" ? (
           <details
             data-testid="display-outputs-details"
             open={displayOutputsDetailsOpen}
@@ -1163,29 +971,12 @@ const Welcome = () => {
                 className={`mt-3 space-y-4 border-t border-gray-700 pt-4 transition-opacity duration-200 ease-out motion-reduce:transition-none ${displayOutputsExpanded ? "opacity-100" : "opacity-0"}`}
                 aria-busy={displayMetadataPending}
               >
-                {displayMetadataPending && !visibleOutputs.length ? (
-                  <p className="text-xs text-gray-400" role="status">
-                    Loading this church&apos;s displays...
-                  </p>
-                ) : null}
-                <HomeOutputGroup
-                  heading="Fullscreen in the browser"
-                  description="Open these displays full-screen in your browser."
-                  linkContext="fullscreen"
-                  links={fullscreenDisplayLinks}
+                <DisplayOutputDirectory
+                  outputs={visibleOutputs}
                   pending={displayMetadataPending}
                   showDescriptions={showDescriptions}
+                  isPathAvailable={isPathEligible}
                 />
-                <div className="border-t border-gray-700 pt-3">
-                  <HomeOutputGroup
-                    heading="Browser sources (streaming)"
-                    description="Copy these links into OBS or other streaming software as browser sources."
-                    linkContext="browser source"
-                    links={browserSourceLinks}
-                    pending={displayMetadataPending}
-                    showDescriptions={showDescriptions}
-                  />
-                </div>
               </div>
             </AnimateCollapse>
           </details>

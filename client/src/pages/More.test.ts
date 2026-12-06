@@ -1,22 +1,135 @@
+import { getDefaultControllerProfiles } from "../utils/controllerProfiles";
+import { getDefaultDisplayOutputs } from "../utils/displayOutputs";
 import { resolvePlatformCapabilities } from "../utils/platformCapabilities";
 import { getMoreSections } from "./More";
 
 const web = resolvePlatformCapabilities("mobile-browser");
-const links = (sections: ReturnType<typeof getMoreSections>) => sections.flatMap((section) => section.links.map((link) => link.to));
+const links = (sections: ReturnType<typeof getMoreSections>) =>
+  sections.flatMap((section) => section.links.map((link) => link.to));
+const signedInAdmin = {
+  loginState: "success",
+  sessionKind: "human",
+  role: "admin",
+  access: "full",
+  controllerAccess: "full",
+  canViewTeams: true,
+  canViewServices: true,
+} as const;
 
 describe("More navigation", () => {
   it("keeps the Current Service Workspace distinct from the Current Service Viewer", () => {
-    const destinations = links(getMoreSections({
-      loginState: "success",
-      sessionKind: "human",
-      role: "admin",
-      access: "full",
-      canViewTeams: true,
-      canViewServices: true,
-    }, web));
+    const destinations = links(getMoreSections(signedInAdmin, web));
     expect(destinations).toContain("/current-service");
     expect(destinations).toContain("/current-service/view");
     expect(destinations).not.toContain("/my-schedule");
+  });
+
+  it("shows enabled customized controller profiles in registry order and hides disabled profiles", () => {
+    const [presentation, overlay] = getDefaultControllerProfiles();
+    const profiles = [
+      { ...presentation, name: "Worship Central", description: "Main sanctuary presentation", order: 0 },
+      { ...overlay, enabled: false, order: 1 },
+      {
+        ...presentation,
+        id: "aux-stage",
+        type: "aux-presentation" as const,
+        name: "Stage Screens",
+        description: "Independent stage display",
+        homeIcon: { source: "lucide" as const, name: "MonitorPlay" },
+        order: 2,
+      },
+      {
+        ...presentation,
+        id: "aux-disabled",
+        type: "aux-presentation" as const,
+        name: "Disabled Controller",
+        order: 3,
+        enabled: false,
+      },
+    ];
+    const section = getMoreSections(signedInAdmin, web, {
+      controllerProfiles: profiles,
+      controllerProfilesReady: true,
+    }).find((candidate) => candidate.label === "Presentation and live tools");
+
+    expect(section?.links.map((link) => link.to)).toEqual([
+      "/controller",
+      "/aux-controller/aux-stage",
+      "/credits-editor",
+      "/boards/controller",
+    ]);
+    expect(section?.links[0]).toMatchObject({ label: "Worship Central", description: "Main sanctuary presentation" });
+    expect(section?.links[1]).toMatchObject({ label: "Stage Screens", description: "Independent stage display", iconRef: { name: "MonitorPlay" } });
+    expect(section?.links.map((link) => link.label)).not.toContain("Disabled Controller");
+    expect(section?.links.map((link) => link.to)).not.toContain("/overlay-controller");
+  });
+
+  it("keeps music-only accounts on presentation while exposing other routes their own access permits", () => {
+    const profiles = getDefaultControllerProfiles();
+    const sections = getMoreSections({
+      loginState: "success",
+      sessionKind: "human",
+      role: "member",
+      access: "music",
+      controllerAccess: "music",
+      permissions: { teams: "none", services: "none" },
+      canViewTeams: false,
+      canViewServices: false,
+    }, web, { controllerProfiles: profiles, controllerProfilesReady: true });
+    const controllerSection = sections.find((section) => section.label === "Presentation and live tools");
+    expect(controllerSection?.links.map((link) => link.to)).toEqual(["/controller"]);
+    expect(links(sections)).toContain("/resources");
+    expect(links(sections)).not.toContain("/overlay-controller");
+    expect(links(sections)).not.toContain("/credits-editor");
+  });
+
+  it("keeps configured display links and copy actions on web, with native display restrictions", () => {
+    const displayOutputs = getDefaultDisplayOutputs().map((output, index) => ({
+      ...output,
+      enabled: index !== 1,
+    }));
+    const webSections = getMoreSections(signedInAdmin, web, {
+      controllerProfilesReady: true,
+      displayOutputs,
+      displayOutputsReady: true,
+    });
+    const outputs = webSections.find((section) => section.label === "Display outputs");
+    expect(outputs?.displayOutputs?.map((output) => output.id)).toEqual(
+      displayOutputs.filter((output) => output.enabled).map((output) => output.id),
+    );
+
+    const native = resolvePlatformCapabilities("capacitor");
+    expect(getMoreSections(signedInAdmin, native, {
+      controllerProfilesReady: true,
+      displayOutputs,
+      displayOutputsReady: true,
+    }).some((section) => section.label === "Display outputs")).toBe(false);
+  });
+
+  it("keeps My Teams and service-only viewer access discoverable without broadening access", () => {
+    const myTeams = getMoreSections({
+      loginState: "success",
+      sessionKind: "human",
+      access: "none",
+      permissions: { teams: "none", services: "none" },
+      canViewTeams: false,
+      canViewServices: false,
+    }, web);
+    expect(links(myTeams)).toContain("/teams-and-services/groups");
+    expect(links(myTeams)).not.toContain("/resources");
+    expect(links(myTeams)).not.toContain("/account");
+    expect(links(myTeams)).not.toContain("/credits-editor");
+
+    const serviceOnly = getMoreSections({
+      loginState: "success",
+      sessionKind: "human",
+      access: "none",
+      permissions: { teams: "none", services: "view" },
+      canViewTeams: false,
+      canViewServices: true,
+    }, web);
+    expect(links(serviceOnly)).toContain("/current-service/view");
+    expect(links(serviceOnly)).not.toContain("/current-service");
   });
 
   it("does not expose church management to guests or workstations", () => {
@@ -26,9 +139,16 @@ describe("More navigation", () => {
       .not.toContain("/account");
   });
 
-  it("omits presentation and resource links when permissions or capabilities are missing", () => {
-    const limited = { ...web, presentationController: false, overlayController: false, resourceManagement: false, servicePlans: false };
-    const destinations = links(getMoreSections({ loginState: "success", sessionKind: "human", role: "volunteer", access: "none", canViewTeams: false, canViewServices: false }, limited));
-    expect(destinations).toEqual(["/support", "/privacy", "/terms"]);
+  it("omits unsupported controllers and resources while preserving My Teams", () => {
+    const limited = { ...web, presentationController: false, overlayController: false, auxiliaryControllers: false, resourceManagement: false, servicePlans: false };
+    const destinations = links(getMoreSections({
+      loginState: "success",
+      sessionKind: "human",
+      role: "volunteer",
+      access: "none",
+      canViewTeams: false,
+      canViewServices: false,
+    }, limited));
+    expect(destinations).toEqual(["/teams-and-services/groups", "/support", "/privacy", "/terms"]);
   });
 });

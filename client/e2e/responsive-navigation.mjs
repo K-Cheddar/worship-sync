@@ -341,7 +341,7 @@ try {
   await page.emulateMedia({reducedMotion:'reduce'});
   assert.equal(await page.getByLabel('Application header').evaluate(el=>el.className.includes('transition-')),false);
   assert.equal((await page.locator('[data-app-toolbar]').boundingBox()).height,48);
-  await page.addStyleTag({content:'main { --teams-bottom-navigation-height: calc(57px + 20px) !important; }'});
+  await page.addStyleTag({content:'main { --app-primary-navigation-height: calc(57px + 20px) !important; }'});
   const safeBar = await page.getByRole('navigation',{name:'Primary navigation'}).boundingBox();
   const safeContent = await page.locator('[data-teams-workspace]').boundingBox();
   assert.equal(safeBar.height,77);

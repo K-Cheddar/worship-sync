@@ -17,6 +17,7 @@ const virtualModules = new Map([
   ["\0home-launcher-user", `import React from "react"; export default function UserSection(){return React.createElement("div", null, "Account");}`],
   ["\0home-launcher-install", `export const useAppInstallChrome=()=>({installMenuItems:[],installHelpDialogs:null});`],
   ["\0home-launcher-hooks", `export { useSelector } from "react-redux";`],
+  ["virtual:home-launcher-timezone", `export const useChurchServiceTimeZone=()=>({timeZone:"America/New_York",status:"ready",isConfigured:true,refreshIssue:null});`],
 ]);
 
 const fixturePlugin = {
@@ -29,6 +30,7 @@ const fixturePlugin = {
       if (source === "../containers/Toolbar/ToolbarElements/UserSection") return "\0home-launcher-user";
       if (source === "../hooks/useAppInstallChrome") return "\0home-launcher-install";
       if (source === "../hooks") return "\0home-launcher-hooks";
+      if (source === "../context/churchServiceTimeZone") return "virtual:home-launcher-timezone";
     }
     if (file.endsWith("/src/components/AppPageShell/AppPageShell.tsx")) {
       if (source === "../HomeToolbarMenu/HomeToolbarMenu") return "\0home-launcher-menu";
@@ -71,6 +73,7 @@ try {
   browser = await chromium.launch({ headless: true });
 
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://127.0.0.1:3116" });
   const page = await context.newPage();
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -138,6 +141,12 @@ try {
     console.log(`[home launcher] inspected ${width}x844 with five authorized destinations`);
   }
 
+  await page.getByRole("link", { name: /Open this service plan/ }).click();
+  await page.getByTestId("fixture-plans").waitFor();
+  assert.equal(await page.getByTestId("opened-service-plan").textContent(), `service-1@${localDate}`, "Home should open the specific upcoming service plan");
+  await page.goBack();
+  await page.getByRole("heading", { name: "Upcoming service" }).waitFor();
+
   await page.getByRole("link", { name: "Songs" }).click();
   await page.getByTestId("fixture-songs").waitFor();
   assert.equal(await page.getByRole("link", { name: "Songs" }).getAttribute("aria-current"), "page");
@@ -150,8 +159,17 @@ try {
   await page.getByRole("heading", { name: "Presentation and live tools" }).waitFor();
   assert.ok(await page.getByRole("link", { name: /Current Service Viewer/ }).count() === 1);
   assert.ok(await page.getByRole("link", { name: /Current Service Workspace/ }).count() === 1);
+  for (const label of ["Text Master", "Overlays", "Lobby Screens", "Credits Editor", "Board moderation", "My Teams", "Teams and Services", "Resources", "Church administration", "Support", "Privacy policy", "Terms of service"]) {
+    assert.equal(await page.getByRole("link", { name: new RegExp(label, "i") }).count(), 1, `More should expose ${label} for the admin fixture`);
+  }
   assert.equal(await page.getByRole("link", { name: "More" }).getAttribute("aria-current"), "page");
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844.png"), animations: "disabled" });
+  await page.getByRole("heading", { name: "Display outputs" }).scrollIntoViewIfNeeded();
+  if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "more-390x844-bottom.png"), animations: "disabled" });
+  const copyOutputLink = page.getByRole("button", { name: "Copy Sanctuary browser source link" });
+  assert.equal(await copyOutputLink.count(), 1, "More should provide a copy action for an enabled output");
+  await copyOutputLink.click();
+  await page.getByRole("button", { name: "Copied Sanctuary browser source link" }).waitFor();
   await page.goBack();
   await page.getByTestId("fixture-schedule").waitFor();
 
@@ -168,7 +186,8 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("home-mobile").waitFor();
   const volunteerNavLabels = await page.getByTestId("primary-navigation").locator("a").allTextContents();
-  assert.deepEqual(volunteerNavLabels.map((label) => label.trim()), ["Home", "Songs", "Schedule", "More"], "restricted volunteers should see only permitted primary destinations");
+  assert.deepEqual(volunteerNavLabels.map((label) => label.trim()), ["Home", "Schedule", "More"], "restricted volunteers should see only permitted primary destinations");
+  assert.equal(await page.getByRole("link", { name: "Songs" }).count(), 0, "route authorization remains authoritative for Song Library visibility");
   assert.equal(await page.getByRole("link", { name: "Plans" }).count(), 0);
   if (screenshotDirectory) await page.screenshot({ path: join(screenshotDirectory, "home-volunteer-390x844.png"), animations: "disabled" });
 

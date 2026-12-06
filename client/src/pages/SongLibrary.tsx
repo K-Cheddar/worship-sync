@@ -23,6 +23,8 @@ import {
   type CreateItemDraftOwner,
 } from "../utils/createItemDraftPersistence";
 import { canEditSongContent } from "../utils/accessTiers";
+import { cn } from "../utils/cnHelper";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../components/PrimaryNavigation/primaryNavigationShell";
 
 const SongLibrary = () => {
   const location = useLocation();
@@ -35,6 +37,7 @@ const SongLibrary = () => {
     songId: string;
     requestId: number;
   } | null>(null);
+  const [songDetailsOpen, setSongDetailsOpen] = useState(false);
   const [creationNotice, setCreationNotice] = useState("");
   const [hasSuspendedDraft, setHasSuspendedDraft] = useState(false);
   const [draftCleanupWarning, setDraftCleanupWarning] = useState(false);
@@ -70,7 +73,7 @@ const SongLibrary = () => {
   const hasPersistedDraft = Boolean(readCreateItemDraft(draftOwner));
   const canResumeDraft = hasPersistedDraft || hasSuspendedDraft;
   const canEditSongs = canEditSongContent(globalInfo?.access);
-  const showPrimaryNavigation = !isCreating && !discardDraftConfirmationOpen && !songToOpen;
+  const showPrimaryNavigation = !isCreating && !songDetailsOpen;
 
   useEffect(() => {
     setHasSuspendedDraft(false);
@@ -166,7 +169,7 @@ const SongLibrary = () => {
   };
 
   return (
-    <main className={`flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white ${showPrimaryNavigation ? "pb-[calc(64px_+_env(safe-area-inset-bottom))]" : ""}`}>
+    <main className={cn("flex h-dvh flex-col overflow-hidden bg-homepage-canvas text-white", showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS)}>
       <header className="flex h-12 shrink-0 items-center gap-3 border-b border-gray-700 px-2 sm:px-4">
         <HomeToolbarMenu />
         <h1 className="min-w-0 flex-1 truncate text-center text-base font-semibold sm:text-lg">
@@ -208,6 +211,7 @@ const SongLibrary = () => {
           <Songs
             usageContext="standalone-song-library"
             songToOpen={songToOpen}
+            onSongDetailsVisibilityChange={setSongDetailsOpen}
             onCreateNew={() => navigate("/song-library/create")}
             onCreateFromExternal={() => navigate("/song-library/create")}
           />

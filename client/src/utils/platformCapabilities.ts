@@ -124,6 +124,13 @@ export const getRequiredCapabilityForPath = (
   ) {
     return "servicePlans";
   }
+  if (
+    path === "/teams-and-services/services" ||
+    path.startsWith("/teams-and-services/services/")
+  ) {
+    return "servicePlans";
+  }
+  if (path === "/current-service/view") return "servicePlans";
   if (path === "/current-service" || path.startsWith("/current-service/")) {
     return "currentServiceWorkspace";
   }

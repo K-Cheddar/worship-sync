@@ -7,11 +7,13 @@ const Songs = ({
   onCreateNew,
   onCreateFromExternal,
   songToOpen,
+  onSongDetailsVisibilityChange,
 }: {
   usageContext?: Exclude<LibraryUsageContext, "selection">;
   onCreateNew?: () => void;
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
   songToOpen?: { songId: string; requestId: number } | null;
+  onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
 } = {}) => (
   <ItemLibrary
     usageContext={usageContext}
@@ -19,6 +21,7 @@ const Songs = ({
     onCreateNew={onCreateNew}
     onCreateFromExternal={onCreateFromExternal}
     songToOpen={songToOpen}
+    onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
   />
 );
 

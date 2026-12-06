@@ -1,7 +1,7 @@
 /* eslint-disable testing-library/no-node-access -- Compare the launcher SVG path data to verify shared icon identity. */
-import { act, fireEvent, render as rtlRender, screen, within } from "@testing-library/react";
+import { act, fireEvent, render as rtlRender, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { Provider } from "react-redux";
 import { configureStore } from "@reduxjs/toolkit";
 import { createElement, type ReactElement } from "react";
@@ -17,6 +17,7 @@ import {
 import { usePwaInstallPrompt } from "../../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../../utils/platform";
 import { isCapacitorNative } from "../../utils/environment";
+import * as authApi from "../../api/auth";
 import {
   controllerProfilesSlice,
   reorderControllerProfiles,
@@ -48,6 +49,11 @@ jest.mock("../pageAppearances", () => {
 jest.mock("../../containers/Toolbar/ToolbarElements/UserSection", () => () => (
   <div>User</div>
 ));
+
+jest.mock("../../context/churchServiceTimeZone", () => ({
+  ...jest.requireActual<typeof import("../../context/churchServiceTimeZone")>("../../context/churchServiceTimeZone"),
+  useChurchServiceTimeZone: () => ({ timeZone: "UTC" }),
+}));
 
 jest.mock("../../utils/environment", () => ({
   ...jest.requireActual("../../utils/environment"),
@@ -85,6 +91,26 @@ const mockGetPlatformCapabilities = jest.spyOn(
   "getPlatformCapabilities",
 );
 const originalUserAgent = window.navigator.userAgent;
+const originalInnerWidth = window.innerWidth;
+const originalMatchMedia = window.matchMedia;
+
+const setHomeViewport = (width: number) => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: jest.fn((query: string) => ({
+      matches: query === "(max-width: 1023px)" && width <= 1023,
+      media: query,
+      onchange: null,
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+      addEventListener: jest.fn(),
+      removeEventListener: jest.fn(),
+      dispatchEvent: jest.fn(),
+    })),
+  });
+};
 
 type HomeStoreOptions = {
   profiles?: ReturnType<typeof getDefaultControllerProfiles>;
@@ -129,16 +155,24 @@ const render = (
   };
 };
 
+const HomeLocationProbe = () => {
+  const location = useLocation();
+  return <output data-testid="home-location-state">{JSON.stringify(location.state)}</output>;
+};
+
+const homeWithGlobalContext = (globalInfo: unknown) => (
+  <MemoryRouter initialEntries={["/home"]}>
+    <GlobalInfoContext.Provider value={globalInfo as any}>
+      <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+        <Home />
+        <HomeLocationProbe />
+      </ControllerInfoContext.Provider>
+    </GlobalInfoContext.Provider>
+  </MemoryRouter>
+);
+
 const renderHomeWithGlobalOverrides = (overrides: Record<string, unknown> = {}) =>
-  render(
-    <MemoryRouter initialEntries={["/home"]}>
-      <GlobalInfoContext.Provider value={createMockGlobalContext(overrides) as any}>
-        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
-          <Home />
-        </ControllerInfoContext.Provider>
-      </GlobalInfoContext.Provider>
-    </MemoryRouter>,
-  );
+  render(homeWithGlobalContext(createMockGlobalContext(overrides)));
 
 const openHomeHubMenu = async (user: ReturnType<typeof userEvent.setup>) => {
   await user.click(screen.getByRole("button", { name: /open menu/i }));
@@ -179,6 +213,91 @@ describe("Home", () => {
     );
   });
 
+  afterEach(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+    Object.defineProperty(window, "matchMedia", { configurable: true, writable: true, value: originalMatchMedia });
+  });
+
+  it("does not request optional service cards on desktop layouts", async () => {
+    setHomeViewport(1440);
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({ success: true, servicePlans: [] });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({ success: true, member: null, occurrences: [] });
+    try {
+      renderHomeWithGlobalOverrides();
+      await act(async () => { await Promise.resolve(); });
+      expect(plansRequest).not.toHaveBeenCalled();
+      expect(assignmentsRequest).not.toHaveBeenCalled();
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
+  it("shows the nearest plan and the user's own assignment, then removes the plan card after service access is reduced", async () => {
+    setHomeViewport(390);
+    const serviceStartsAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const assignmentStartsAt = new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString();
+    const planKey = `sabbath@${serviceStartsAt}`;
+    const plansRequest = jest.spyOn(authApi, "listServicePlans").mockResolvedValue({
+      success: true,
+      servicePlans: [{ planKey, serviceId: "sabbath", date: serviceStartsAt.slice(0, 10), startsAt: serviceStartsAt, name: "Next Sabbath" }],
+    });
+    const assignmentsRequest = jest.spyOn(authApi, "getMyTeamAssignments").mockResolvedValue({
+      success: true,
+      member: null,
+      serviceTimeZone: "America/New_York",
+      occurrences: [
+        {
+          occurrenceId: "others-first",
+          name: "Someone Else's Service",
+          serviceIds: ["sabbath"],
+          date: assignmentStartsAt.slice(0, 10),
+          startsAt: new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString(),
+          serving: [{ isMe: false, positionName: "Singer" }],
+        },
+        {
+          occurrenceId: "my-next-service",
+          name: "My Assigned Service",
+          serviceIds: ["sabbath"],
+          date: assignmentStartsAt.slice(0, 10),
+          startsAt: assignmentStartsAt,
+          serving: [{ isMe: true, positionName: "Keys" }],
+        },
+      ] as never,
+    });
+    const currentContext = createMockGlobalContext({
+      permissions: { teams: "edit", services: "view", teamScopes: {} },
+      canViewServices: true,
+    });
+
+    try {
+      const view = render(homeWithGlobalContext(currentContext));
+      expect(await screen.findByRole("heading", { name: "Upcoming service" })).toBeInTheDocument();
+      expect(screen.getByText("Next Sabbath")).toBeInTheDocument();
+      expect(screen.getByText("My Assigned Service")).toBeInTheDocument();
+      expect(screen.queryByText("Someone Else's Service")).not.toBeInTheDocument();
+      expect(screen.getByText("Keys")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("link", { name: /Open this service plan/i }));
+      expect(await screen.findByTestId("home-location-state")).toHaveTextContent(
+        JSON.stringify({ openServicePlan: { churchId: "church-1", planKey } }),
+      );
+
+      view.rerender(homeWithGlobalContext(createMockGlobalContext({
+        role: "member",
+        permissions: { teams: "none", services: "none", teamScopes: {} },
+        canViewTeams: false,
+        canViewServices: false,
+      })));
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Upcoming service" })).not.toBeInTheDocument());
+      expect(plansRequest).toHaveBeenCalledTimes(1);
+      expect(assignmentsRequest).toHaveBeenCalledTimes(2);
+    } finally {
+      plansRequest.mockRestore();
+      assignmentsRequest.mockRestore();
+    }
+  });
+
   it("keeps supported controller navigation on native while hiding display outputs", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
@@ -214,7 +333,7 @@ describe("Home", () => {
     expect(screen.queryByRole("link", { name: /Cached Projector/ })).not.toBeInTheDocument();
 
     expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
-    expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/plans");
+    expect(screen.getByRole("link", { name: /^Service Plans/ })).toHaveAttribute("href", "/teams-and-services/services");
     expect(screen.getByRole("link", { name: /^Board moderation/ })).toHaveAttribute("href", "/boards/controller");
     expect(screen.getByRole("link", { name: /^Credits Editor/ })).toHaveAttribute("href", "/credits-editor");
     expect(screen.getByRole("switch", { name: "Show what each page does" })).toBeInTheDocument();
@@ -258,7 +377,7 @@ describe("Home", () => {
     expect(screen.getByRole("menuitem", { name: /Preferences/ })).toBeInTheDocument();
   });
 
-  it("keeps controller and service cards behind their existing permissions while exposing read-only songs", () => {
+  it("keeps controller, service, and song routes behind their existing access rules", () => {
     mockIsCapacitorNative.mockReturnValue(true);
     mockGetPlatformCapabilities.mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
@@ -285,7 +404,7 @@ describe("Home", () => {
 
     expect(screen.queryByRole("region", { name: "Controllers" })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Management" })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /^Song Library/ })).toHaveAttribute("href", "/song-library");
+    expect(screen.queryByRole("link", { name: /^Song Library/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Service Plans/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Credits Editor/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /^Board moderation/ })).not.toBeInTheDocument();
@@ -340,6 +459,8 @@ describe("Home", () => {
     renderHomeWithGlobalOverrides({
       role: "member",
       canViewTeams: false,
+      canViewServices: false,
+      permissions: { teams: "none", services: "none", teamScopes: {} },
     });
     expect(
       screen.queryByRole("link", { name: /^Teams and Services\b/ }),

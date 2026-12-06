@@ -2,7 +2,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { configureStore } from "@reduxjs/toolkit";
 import { Provider } from "react-redux";
-import { HashRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { HashRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import Home from "../src/pages/Home";
 import More from "../src/pages/More";
 import AppEntry from "../src/pages/AppEntry";
@@ -100,6 +100,7 @@ const AppFixture = () => {
         <Route path="/login" element={<Login />} />
         <Route path="/home" element={<Home />} />
         <Route path="/more" element={<More />} />
+        <Route path="/teams-and-services/services" element={<ServicePlanFixture />} />
         <Route path="/teams-and-services/plans" element={<FixtureRoute testId="fixture-plans" title="Service Plans" />} />
         <Route path="/song-library" element={<FixtureRoute testId="fixture-songs" title="Song Library" />} />
         <Route path="/my-schedule" element={<FixtureRoute testId="fixture-schedule" title="My Schedule" />} />
@@ -109,6 +110,18 @@ const AppFixture = () => {
         <Route path="/current-service/view" element={<main>Current service viewer route</main>} />
       </Routes>
     </GlobalInfoContext.Provider>
+  );
+};
+
+const ServicePlanFixture = () => {
+  const location = useLocation();
+  const planKey = (location.state as { openServicePlan?: { planKey?: string } } | null)?.openServicePlan?.planKey;
+  return (
+    <main data-testid="fixture-plans" className="min-h-dvh bg-homepage-canvas p-4 text-white">
+      <h1>Service Plans</h1>
+      <p data-testid="opened-service-plan">{planKey || "No specific plan selected"}</p>
+      <PrimaryNavigation />
+    </main>
   );
 };
 
