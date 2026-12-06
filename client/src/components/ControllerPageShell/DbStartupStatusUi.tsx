@@ -113,7 +113,9 @@ export function DbStartupLoadingDetails({
         </p>
         <p>
           Progress: {" "}
-          {startupInfo.stage === "processing-content-locally" ? (
+          {startupInfo.stage === "recovering-local-storage" ? (
+            <span data-testid="startup-details-progress">Recovering local database access</span>
+          ) : startupInfo.stage === "processing-content-locally" ? (
             <span data-testid="startup-details-progress">Processing content locally</span>
           ) : dbProgress === null ? (
             <span data-testid="startup-details-progress">Not yet measurable</span>

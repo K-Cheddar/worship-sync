@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
 import { chromium } from "playwright";
 import { build } from "esbuild";
 
@@ -178,6 +179,23 @@ const revisionSource = await readFile(revisionEntry, "utf8");
 const revisionBundle = (await build({ stdin: { contents: revisionSource, resolveDir: dirname(revisionEntry),
   sourcefile: "revisionReplication.ts", loader: "ts" }, bundle: true, write: false,
   platform: "browser", format: "iife", globalName: "RevisionReplication" })).outputFiles[0].text;
+const revisionPlanningContext = {};
+runInNewContext(revisionBundle, revisionPlanningContext);
+const revisionPlanningApi = revisionPlanningContext.RevisionReplication;
+const abortPlan = revisionPlanningApi.planRevisionWrites(docs);
+const abortPlanWriteCount = abortPlan.boundedDocuments.length === 0
+  ? docs.length > 0 ? 1 : 0
+  : (abortPlan.ordinaryDocuments.length > 0 ? 1 : 0) + abortPlan.boundedDocuments.reduce(
+    (total, group) => total + Math.ceil(group.documents.length / interruptWriteLimit),
+    0,
+  );
+const abortReplicationBatchCount = Math.ceil(ids.length / 150);
+const abortRecoveryCompatible = Math.max(abortPlanWriteCount, abortReplicationBatchCount) >= 2;
+if (process.env.BENCH_ONLY_LOCAL_ABORT === "1") {
+  assert.ok(localFixtureMode, "BENCH_ONLY_LOCAL_ABORT requires BENCH_LOCAL_FIXTURE=1.");
+  assert.ok(abortRecoveryCompatible,
+    "The selected fixture and writer plan cannot produce a second target IndexedDB transaction; choose a multi-write fixture before launching Chromium.");
+}
 
 // Outside the measured interval, compare all leaf application bodies and ancestry with the fixture.
 function canonical(value) {
@@ -596,15 +614,24 @@ try {
       reportRepeatedRuns(`interrupted-resume-write-limit-${interruptWriteLimit}`, results);
 
       const indexedDbRecoveryResults = [];
-      for (let repeat = 1; repeat <= repeats; repeat += 1) {
-        if (browser) await browser.close();
-        browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-        indexedDbRecoveryResults.push(await measure(browser,
-          `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}-run-${repeat}`,
-          interruptWriteLimit, false, true));
+      if (!abortRecoveryCompatible) {
+        console.log(JSON.stringify({
+          label: `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`,
+          workload,
+          status: "skipped",
+          reason: "fixture plan cannot produce the second target IndexedDB transaction required by this injection",
+        }));
+      } else {
+        for (let repeat = 1; repeat <= repeats; repeat += 1) {
+          if (browser) await browser.close();
+          browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
+          indexedDbRecoveryResults.push(await measure(browser,
+            `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}-run-${repeat}`,
+            interruptWriteLimit, false, true));
+        }
+        reportRepeatedRuns(`indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`,
+          indexedDbRecoveryResults);
       }
-      reportRepeatedRuns(`indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`,
-        indexedDbRecoveryResults);
     }
     }
   } else {

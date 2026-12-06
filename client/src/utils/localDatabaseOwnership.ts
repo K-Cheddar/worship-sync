@@ -7,18 +7,38 @@ export type PendingLocalDatabaseCleanup = {
   startedAt: number;
 };
 
+export class LocalDatabaseOwnershipError extends Error {
+  constructor(
+    message: string,
+    readonly reason: "unsupported" | "timeout" | "cleanup-pending" | "storage",
+  ) {
+    super(message);
+    this.name = "LocalDatabaseOwnershipError";
+  }
+}
+
 export type LocalDatabaseUseLease = {
-  crossTabSafe: boolean;
+  crossTabSafe: true;
   release: () => void;
 };
 
 const CLEANUP_KEY_PREFIX = "worship-sync:local-db-cleanup:v1:";
 const LOCK_KEY_PREFIX = "worship-sync:local-db-owner:v1:";
+const COORDINATION_LOCK_KEY_PREFIX = "worship-sync:local-db-coordination:v1:";
+const COORDINATION_TIMEOUT_MS = 5_000;
+const USE_LEASE_ACQUISITION_TIMEOUT_MS = 10_000;
+
+const localBlocks = new Map<string, string>();
+
+/** Reset runtime-only blocks between isolated unit tests; application code must not call this. */
+export const resetLocalDatabaseOwnershipBlocksForTests = () => localBlocks.clear();
 
 const cleanupKey = (databaseName: string) =>
   `${CLEANUP_KEY_PREFIX}${encodeURIComponent(databaseName)}`;
 const lockKey = (databaseName: string) =>
   `${LOCK_KEY_PREFIX}${encodeURIComponent(databaseName)}`;
+const coordinationLockKey = (databaseName: string) =>
+  `${COORDINATION_LOCK_KEY_PREFIX}${encodeURIComponent(databaseName)}`;
 
 const createCleanupToken = () => {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -32,29 +52,198 @@ const getLockManager = (): LockManager | null =>
     ? navigator.locks
     : null;
 
-export const getPendingLocalDatabaseCleanup = (
+const ownershipError = (databaseName: string, message: string, reason: LocalDatabaseOwnershipError["reason"]) => {
+  const error = new LocalDatabaseOwnershipError(message, reason);
+  localBlocks.set(databaseName, message);
+  return error;
+};
+
+const parseCleanupRecord = (
+  raw: string | null,
   databaseName: string,
 ): PendingLocalDatabaseCleanup | null => {
-  const raw = localStorage.getItem(cleanupKey(databaseName));
   if (!raw) return null;
   const parsed: unknown = JSON.parse(raw);
   if (
     !parsed ||
     typeof parsed !== "object" ||
     (parsed as PendingLocalDatabaseCleanup).databaseName !== databaseName ||
-    typeof (parsed as PendingLocalDatabaseCleanup).token !== "string"
+    typeof (parsed as PendingLocalDatabaseCleanup).token !== "string" ||
+    !["pending", "ready-to-destroy"].includes(
+      String((parsed as PendingLocalDatabaseCleanup).status),
+    ) ||
+    !["session-change", "logout", "permission-change"].includes(
+      String((parsed as PendingLocalDatabaseCleanup).reason),
+    ) ||
+    typeof (parsed as PendingLocalDatabaseCleanup).ownerKey !== "string"
   ) {
     throw new Error("The local database cleanup record is invalid.");
   }
   return parsed as PendingLocalDatabaseCleanup;
 };
 
-export const beginLocalDatabaseCleanup = (
+const readStoredCleanupRecord = (databaseName: string) => {
+  try {
+    return parseCleanupRecord(localStorage.getItem(cleanupKey(databaseName)), databaseName);
+  } catch (error) {
+    throw ownershipError(
+      databaseName,
+      "WorshipSync couldn't read the local database cleanup record. Keep this database closed and contact support before switching accounts.",
+      "storage",
+    );
+  }
+};
+
+const readCleanupRecord = (databaseName: string) => {
+  const blocked = localBlocks.get(databaseName);
+  if (blocked) {
+    throw new LocalDatabaseOwnershipError(blocked, "storage");
+  }
+  return readStoredCleanupRecord(databaseName);
+};
+
+/** Read the durable per-database barrier; malformed or unreadable state fails closed. */
+export const getPendingLocalDatabaseCleanup = (
+  databaseName: string,
+): PendingLocalDatabaseCleanup | null => readCleanupRecord(databaseName);
+
+/**
+ * Lock ordering: admission acquires the short coordination lock before a
+ * shared database lock. Cleanup never upgrades a shared lease to exclusive.
+ * Cleanup may remove its token while holding the exclusive database lock only
+ * after destruction completes. That removal must not acquire the coordination
+ * lock: an opener that checked the barrier just before removal can hold
+ * coordination while queued for a shared lock, and cleanup must be able to
+ * release exclusive ownership without waiting on coordination.
+ */
+const withCoordinationLock = async <T>(
+  databaseName: string,
+  operation: () => Promise<T> | T,
+): Promise<T> => {
+  const locks = getLockManager();
+  if (!locks) {
+    throw new LocalDatabaseOwnershipError(
+      "This browser can't coordinate local database access safely. Use a supported browser or contact support before continuing.",
+      "unsupported",
+    );
+  }
+
+  const abortController = new AbortController();
+  let acquired = false;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    if (acquired) return;
+    timedOut = true;
+    abortController.abort();
+  }, COORDINATION_TIMEOUT_MS);
+  try {
+    return await locks.request(
+      coordinationLockKey(databaseName),
+      { mode: "exclusive", signal: abortController.signal },
+      async (lock) => {
+        if (!lock || abortController.signal.aborted) {
+          throw new LocalDatabaseOwnershipError(
+            "WorshipSync couldn't acquire the local database coordination lock. Reload and try again.",
+            "timeout",
+          );
+        }
+        acquired = true;
+        clearTimeout(timeout);
+        return operation();
+      },
+    );
+  } catch (error) {
+    if (timedOut || abortController.signal.aborted) {
+      throw new LocalDatabaseOwnershipError(
+        "WorshipSync couldn't coordinate local database access within five seconds. Keep this database closed and retry.",
+        "timeout",
+      );
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
+
+const acquireSharedDatabaseLock = async (databaseName: string) => {
+  const locks = getLockManager();
+  if (!locks) {
+    throw new LocalDatabaseOwnershipError(
+      "This browser can't coordinate local database access safely. Use a supported browser or contact support before continuing.",
+      "unsupported",
+    );
+  }
+
+  const abortController = new AbortController();
+  let acquired = false;
+  let timedOut = false;
+  let releaseLock!: () => void;
+  const hold = new Promise<void>((resolve) => { releaseLock = resolve; });
+  let resolveAcquired!: () => void;
+  let rejectAcquired!: (error: unknown) => void;
+  const acquiredPromise = new Promise<void>((resolve, reject) => {
+    resolveAcquired = resolve;
+    rejectAcquired = reject;
+  });
+  const timeout = setTimeout(() => {
+    if (acquired) return;
+    timedOut = true;
+    abortController.abort();
+    rejectAcquired(new LocalDatabaseOwnershipError(
+      "WorshipSync couldn't open this local database because another tab still owns it. Return to that tab or wait for it to finish, then retry.",
+      "timeout",
+    ));
+  }, USE_LEASE_ACQUISITION_TIMEOUT_MS);
+  const lockRequest = locks.request(
+    lockKey(databaseName),
+    { mode: "shared", signal: abortController.signal },
+    async (lock) => {
+      if (!lock || abortController.signal.aborted) {
+        throw new LocalDatabaseOwnershipError(
+          "WorshipSync couldn't acquire local database ownership.",
+          "timeout",
+        );
+      }
+      acquired = true;
+      clearTimeout(timeout);
+      resolveAcquired();
+      await hold;
+    },
+  );
+  void lockRequest.catch((error) => {
+    if (!acquired && !timedOut) rejectAcquired(error);
+  });
+
+  try {
+    await acquiredPromise;
+  } catch (error) {
+    clearTimeout(timeout);
+    throw error;
+  }
+
+  let released = false;
+  return {
+    crossTabSafe: true as const,
+    release: () => {
+      if (released) return;
+      released = true;
+      releaseLock();
+      void lockRequest.catch(() => undefined);
+    },
+  } satisfies LocalDatabaseUseLease;
+};
+
+/**
+ * Create and persist a cleanup barrier atomically with startup admission.
+ * Concurrent cleanup calls for one database reuse the same token. A failed
+ * write permanently blocks this runtime from adopting that database.
+ */
+export const beginLocalDatabaseCleanup = async (
   databaseName: string,
   reason: PendingLocalDatabaseCleanup["reason"],
   ownerKey: string,
-): PendingLocalDatabaseCleanup => {
-  const existing = getPendingLocalDatabaseCleanup(databaseName);
+): Promise<PendingLocalDatabaseCleanup> => withCoordinationLock(databaseName, () => {
+  const existing = readStoredCleanupRecord(databaseName);
   if (existing) return existing;
   const record: PendingLocalDatabaseCleanup = {
     token: createCleanupToken(),
@@ -64,47 +253,115 @@ export const beginLocalDatabaseCleanup = (
     status: "pending",
     startedAt: Date.now(),
   };
-  localStorage.setItem(cleanupKey(databaseName), JSON.stringify(record));
+  try {
+    localStorage.setItem(cleanupKey(databaseName), JSON.stringify(record));
+    const persisted = parseCleanupRecord(localStorage.getItem(cleanupKey(databaseName)), databaseName);
+    if (persisted?.token !== record.token) throw new Error("The cleanup record couldn't be verified.");
+    localBlocks.delete(databaseName);
+  } catch (error) {
+    throw ownershipError(
+      databaseName,
+      "WorshipSync couldn't secure local database cleanup. The database remains closed in this tab. Keep its data in place and contact support before switching accounts or reloading.",
+      "storage",
+    );
+  }
   return record;
-};
+});
 
-export const markLocalDatabaseCleanupReady = (
+export const markLocalDatabaseCleanupReady = async (
+  cleanup: PendingLocalDatabaseCleanup,
+) => withCoordinationLock(cleanup.databaseName, () => {
+  const current = readStoredCleanupRecord(cleanup.databaseName);
+  if (current?.token !== cleanup.token) return false;
+  if (current.status === "ready-to-destroy") {
+    localBlocks.delete(cleanup.databaseName);
+    return true;
+  }
+  try {
+    localStorage.setItem(
+      cleanupKey(cleanup.databaseName),
+      JSON.stringify({ ...current, status: "ready-to-destroy" }),
+    );
+    const persisted = parseCleanupRecord(localStorage.getItem(cleanupKey(cleanup.databaseName)), cleanup.databaseName);
+    if (persisted?.token !== cleanup.token || persisted.status !== "ready-to-destroy") {
+      throw new Error("The cleanup readiness update couldn't be verified.");
+    }
+    localBlocks.delete(cleanup.databaseName);
+    return true;
+  } catch {
+    throw ownershipError(
+      cleanup.databaseName,
+      "WorshipSync couldn't confirm that local writes are safely settled. Keep the database closed and contact support before continuing.",
+      "storage",
+    );
+  }
+});
+
+export const finishLocalDatabaseCleanup = async (
+  cleanup: PendingLocalDatabaseCleanup,
+) => withCoordinationLock(cleanup.databaseName, () => {
+  const current = readStoredCleanupRecord(cleanup.databaseName);
+  if (current?.token !== cleanup.token) return false;
+  try {
+    localStorage.removeItem(cleanupKey(cleanup.databaseName));
+    if (localStorage.getItem(cleanupKey(cleanup.databaseName)) !== null) {
+      throw new Error("The cleanup record couldn't be removed.");
+    }
+    localBlocks.delete(cleanup.databaseName);
+    return true;
+  } catch {
+    throw ownershipError(
+      cleanup.databaseName,
+      "WorshipSync couldn't clear the completed cleanup record. Keep this database closed and contact support before continuing.",
+      "storage",
+    );
+  }
+});
+
+/**
+ * Finish a token while the caller holds the exclusive database lock, without
+ * taking the coordination lock and creating a lock-order cycle with an opener
+ * that already passed the durable barrier check.
+ */
+export const finishLocalDatabaseCleanupUnderExclusiveLock = (
   cleanup: PendingLocalDatabaseCleanup,
 ) => {
-  const current = getPendingLocalDatabaseCleanup(cleanup.databaseName);
+  const current = readStoredCleanupRecord(cleanup.databaseName);
   if (current?.token !== cleanup.token) return false;
-  localStorage.setItem(
-    cleanupKey(cleanup.databaseName),
-    JSON.stringify({ ...current, status: "ready-to-destroy" }),
-  );
-  return true;
-};
-
-export const finishLocalDatabaseCleanup = (
-  cleanup: PendingLocalDatabaseCleanup,
-) => {
-  const current = getPendingLocalDatabaseCleanup(cleanup.databaseName);
-  if (current?.token !== cleanup.token) return false;
-  localStorage.removeItem(cleanupKey(cleanup.databaseName));
-  return true;
+  try {
+    localStorage.removeItem(cleanupKey(cleanup.databaseName));
+    if (localStorage.getItem(cleanupKey(cleanup.databaseName)) !== null) {
+      throw new Error("The cleanup record couldn't be removed.");
+    }
+    localBlocks.delete(cleanup.databaseName);
+    return true;
+  } catch {
+    throw ownershipError(
+      cleanup.databaseName,
+      "WorshipSync couldn't clear the completed cleanup record. Keep this database closed and contact support before continuing.",
+      "storage",
+    );
+  }
 };
 
 export const subscribeToLocalDatabaseCleanup = (
-  listener: (cleanup: PendingLocalDatabaseCleanup | null, databaseName: string) => void,
+  listener: (
+    cleanup: PendingLocalDatabaseCleanup | null,
+    databaseName: string,
+    error?: unknown,
+  ) => void,
 ) => {
   const onStorage = (event: StorageEvent) => {
     if (!event.key?.startsWith(CLEANUP_KEY_PREFIX)) return;
     const encodedName = event.key.slice(CLEANUP_KEY_PREFIX.length);
-    let databaseName: string;
     try {
-      databaseName = decodeURIComponent(encodedName);
-      listener(getPendingLocalDatabaseCleanup(databaseName), databaseName);
-    } catch {
-      // A malformed record is handled fail-closed by the next database open.
+      const databaseName = decodeURIComponent(encodedName);
+      listener(parseCleanupRecord(event.newValue, databaseName), databaseName);
+    } catch (error) {
       try {
-        listener(null, decodeURIComponent(encodedName));
+        listener(null, decodeURIComponent(encodedName), error);
       } catch {
-        // The key itself was malformed, so there is no safe database name to report.
+        // The key itself was malformed, so there is no safe database name.
       }
     }
   };
@@ -112,47 +369,19 @@ export const subscribeToLocalDatabaseCleanup = (
   return () => window.removeEventListener("storage", onStorage);
 };
 
-/** Hold a shared browser lock for the lifetime of an adopted local database. */
+/** Acquire the short coordination lock before admitting a shared database lease. */
 export const acquireLocalDatabaseUseLease = async (
   databaseName: string,
-): Promise<LocalDatabaseUseLease> => {
-  const locks = getLockManager();
-  if (!locks) return { crossTabSafe: false, release: () => undefined };
-
-  let signalAcquired!: () => void;
-  let releaseLock!: () => void;
-  let didAcquire = false;
-  const acquired = new Promise<void>((resolve) => { signalAcquired = resolve; });
-  const hold = new Promise<void>((resolve) => { releaseLock = resolve; });
-  const lockRequest = locks.request(
-    lockKey(databaseName),
-    { mode: "shared" },
-    async () => {
-      didAcquire = true;
-      signalAcquired();
-      await hold;
-    },
-  );
-  void lockRequest.catch(() => {
-    if (!didAcquire) signalAcquired();
-  });
-  await acquired;
-  if (!didAcquire) {
-    await lockRequest;
-    throw new Error("Could not acquire local database ownership.");
+): Promise<LocalDatabaseUseLease> => withCoordinationLock(databaseName, async () => {
+  const pending = readCleanupRecord(databaseName);
+  if (pending) {
+    throw new LocalDatabaseOwnershipError(
+      "This local database is closed while earlier cleanup is unresolved. Return to the previous tab and let it finish, or contact support if that tab is gone.",
+      "cleanup-pending",
+    );
   }
-
-  let released = false;
-  return {
-    crossTabSafe: true,
-    release: () => {
-      if (released) return;
-      released = true;
-      releaseLock();
-      void lockRequest.catch(() => undefined);
-    },
-  };
-};
+  return acquireSharedDatabaseLock(databaseName);
+});
 
 export type ExclusiveDatabaseLockResult<T> =
   | { acquired: true; value: T }
@@ -168,8 +397,10 @@ export const withExclusiveLocalDatabaseLock = async <T>(
   if (!locks) return { acquired: false, reason: "unsupported" };
 
   const abortController = new AbortController();
+  let acquired = false;
   let timedOut = false;
   const timeout = setTimeout(() => {
+    if (acquired) return;
     timedOut = true;
     abortController.abort();
   }, timeoutMs);
@@ -177,7 +408,14 @@ export const withExclusiveLocalDatabaseLock = async <T>(
     const value = await locks.request(
       lockKey(databaseName),
       { mode: "exclusive", signal: abortController.signal },
-      operation,
+      async (lock) => {
+        if (!lock || abortController.signal.aborted) {
+          throw new DOMException("Lock acquisition aborted", "AbortError");
+        }
+        acquired = true;
+        clearTimeout(timeout);
+        return operation();
+      },
     );
     return { acquired: true, value };
   } catch (error) {

@@ -68,4 +68,62 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(interactionLayer).not.toHaveAttribute("inert");
     expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
   });
+
+  it("keeps hydrated local content visible during an incomplete pull without enabling editing", () => {
+    render(
+      <ControllerPageShell
+        dbProgress={42}
+        savedContentAvailable
+        startupInfo={{
+          stage: "synchronizing-database-content",
+          startedAt: Date.now(),
+          lastMeaningfulActivityAt: Date.now(),
+          failure: null,
+        }}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      >
+        <div data-testid="saved-controller-content">Saved local content</div>
+      </ControllerPageShell>,
+    );
+
+    expect(screen.getByTestId("saved-controller-content")).toBeInTheDocument();
+    expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
+    expect(screen.getByTestId("saved-content-startup-status")).toHaveTextContent(
+      "Saved content is available while WorshipSync finishes startup.",
+    );
+    expect(screen.getByTestId("saved-content-startup-status")).toHaveTextContent(
+      "Database sync: 42%",
+    );
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+  });
+
+  it("keeps saved content visible but read-only when local startup verification fails", () => {
+    render(
+      <ControllerPageShell
+        dbProgress={100}
+        connectionStatus={{
+          status: "failed",
+          retryCount: 0,
+          failureReason: "replication",
+          message: "Startup verification is incomplete.",
+        }}
+        startupInfo={{
+          stage: "failed",
+          startedAt: Date.now(),
+          lastMeaningfulActivityAt: Date.now(),
+          failure: {
+            kind: "local-storage",
+            message: "Saved local content remains available. Reload to retry verification.",
+            savedContentAvailable: true,
+          },
+        }}
+      >
+        <div data-testid="saved-controller-content">Saved local content</div>
+      </ControllerPageShell>,
+    );
+
+    expect(screen.getByTestId("saved-controller-content")).toBeInTheDocument();
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+    expect(screen.getByRole("alert")).toHaveTextContent("Startup verification is incomplete.");
+  });
 });

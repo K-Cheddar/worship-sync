@@ -184,6 +184,18 @@ type BulkDocsMethod = BulkDocsDatabase["bulkDocs"];
 const revisionWriteWrapperPredecessors = new WeakMap<BulkDocsMethod, BulkDocsMethod>();
 const restoredRevisionWriteWrappers = new WeakSet<BulkDocsMethod>();
 
+const resolveActiveBulkDocsMethod = (method: BulkDocsMethod): BulkDocsMethod => {
+  let current = method;
+  const visited = new Set<BulkDocsMethod>();
+  while (restoredRevisionWriteWrappers.has(current) && !visited.has(current)) {
+    visited.add(current);
+    const predecessor = revisionWriteWrapperPredecessors.get(current);
+    if (!predecessor) break;
+    current = predecessor;
+  }
+  return current;
+};
+
 export type RevisionWriteTransaction = {
   id: number;
   documentCount: number;
@@ -270,7 +282,7 @@ export const waitForRevisionWritesIdle = (
       timeout = undefined;
     }
     if (foregroundStartedAt !== null) {
-      remainingMs = Math.max(0, remainingMs - (Date.now() - foregroundStartedAt));
+      remainingMs = Math.max(0, remainingMs - (performance.now() - foregroundStartedAt));
       foregroundStartedAt = null;
     }
   };
@@ -285,7 +297,7 @@ export const waitForRevisionWritesIdle = (
   };
   const startForegroundTimer = () => {
     if (foregroundStartedAt !== null) return;
-    foregroundStartedAt = Date.now();
+    foregroundStartedAt = performance.now();
     timeout = setTimeout(() => finish(false), remainingMs);
   };
   const onVisibilityChange = () => {
@@ -312,6 +324,7 @@ export const waitForRevisionTransaction = (
 ) => new Promise<boolean>((resolve) => {
   let remainingMs = Math.max(0, foregroundTimeoutMs);
   let foregroundStartedAt: number | null = null;
+  let wallClockStartedAt: number | null = null;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let finished = false;
   const stopForegroundTimer = () => {
@@ -320,8 +333,9 @@ export const waitForRevisionTransaction = (
       timeout = undefined;
     }
     if (foregroundStartedAt !== null) {
-      remainingMs = Math.max(0, remainingMs - (Date.now() - foregroundStartedAt));
+      remainingMs = Math.max(0, remainingMs - (performance.now() - foregroundStartedAt));
       foregroundStartedAt = null;
+      wallClockStartedAt = null;
     }
   };
   const finish = (stalled: boolean) => {
@@ -335,11 +349,12 @@ export const waitForRevisionTransaction = (
   };
   const startForegroundTimer = () => {
     if (foregroundStartedAt !== null || finished) return;
-    foregroundStartedAt = Date.now();
+    foregroundStartedAt = performance.now();
+    wallClockStartedAt = Date.now();
     const scheduledFor = remainingMs;
     timeout = setTimeout(() => {
       const now = Date.now();
-      const elapsed = now - (foregroundStartedAt ?? now);
+      const elapsed = now - (wallClockStartedAt ?? now);
       const lateBy = Math.max(0, elapsed - scheduledFor);
       if (typeof document !== "undefined" && document.visibilityState !== "visible") {
         stopForegroundTimer();
@@ -348,8 +363,8 @@ export const waitForRevisionTransaction = (
       if (lateBy > 1_000) {
         // A heavily delayed timer can be a suspended page resuming. Grant the
         // transaction a fresh foreground window instead of inferring abort.
-        remainingMs = foregroundTimeoutMs;
         stopForegroundTimer();
+        remainingMs = foregroundTimeoutMs;
         startForegroundTimer();
         return;
       }
@@ -424,6 +439,8 @@ export const installBoundedRevisionWrites = (
   };
 
   const wrappedBulkDocs = async (...args: unknown[]) => {
+    const dispatchPredecessor = (writeArgs: unknown[]) =>
+      resolveActiveBulkDocsMethod(originalBulkDocs).apply(database, writeArgs);
     const payload = args[0];
     const bulkOptions = args[1] as { new_edits?: unknown } | undefined;
     const bulkRequest = !Array.isArray(payload) && payload && typeof payload === "object"
@@ -436,7 +453,7 @@ export const installBoundedRevisionWrites = (
       ? bulkRequest?.new_edits === false
       : bulkOptions.new_edits === false;
     if (!newEditsFalse || !incomingDocuments) {
-      return originalBulkDocs.apply(database, args);
+      return dispatchPredecessor(args);
     }
 
     inFlightWriteCount += 1;
@@ -534,7 +551,7 @@ export const installBoundedRevisionWrites = (
           : { ...bulkRequest, docs: writeDocuments };
         let rows: unknown[];
         try {
-          rows = await originalBulkDocs.apply(database, [request, ...args.slice(1)]);
+          rows = await dispatchPredecessor([request, ...args.slice(1)]);
         } catch (error) {
           recordTransaction(transaction.id, transactionStartedAt, writeDocuments, bounded, "failed");
           notify(() => options.onWriteFailure?.(error));
@@ -575,7 +592,7 @@ export const installBoundedRevisionWrites = (
           notify(() => options.onTransactionStart?.(documents.length, false, transaction));
           let rows: unknown[];
           try {
-            rows = await originalBulkDocs.apply(database, args);
+            rows = await dispatchPredecessor(args);
           } catch (error) {
             recordTransaction(transaction.id, transactionStartedAt, documents, false, "failed");
             notify(() => options.onWriteFailure?.(error));
@@ -594,6 +611,11 @@ export const installBoundedRevisionWrites = (
             errors.length > 0 ? "failed" : "committed",
             errors,
           );
+          const retryableFailure = errors.find((row) => !isPermissionDeniedRow(row));
+          if (retryableFailure) {
+            notify(() => options.onWriteFailure?.(retryableFailure));
+            throw retryableFailure;
+          }
           metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
           if (isCancelled()) throw cancelledError();
           notify(() => options.onBatchFinish?.(token, plan.summary, metrics, "complete"));

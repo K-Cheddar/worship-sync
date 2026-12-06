@@ -80,6 +80,22 @@ describe("ControllerLoadingOverlay", () => {
     );
   });
 
+  it("shows nonblocking sync status after local content has hydrated", () => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={42}
+        savedContentAvailable
+        startupInfo={makeStartupInfo({ stage: "synchronizing-database-content" })}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      />,
+    );
+
+    expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
+    expect(screen.getByTestId("saved-content-startup-status")).toHaveTextContent(
+      "Database sync: 42%",
+    );
+  });
+
   it("shows local processing instead of a misleading near-complete percentage", () => {
     render(
       <ControllerLoadingOverlay
@@ -97,6 +113,26 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.queryByText("Database sync: 99%")).toBeNull();
     expect(screen.getByTestId("startup-details-progress")).toHaveTextContent(
       "Processing content locally",
+    );
+  });
+
+  it("replaces stale replication progress with the local database recovery stage", () => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={99}
+        startupInfo={makeStartupInfo({ stage: "recovering-local-storage" })}
+        connectionStatus={{ status: "retrying", retryCount: 1 }}
+      />,
+    );
+
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent(
+      "Recovering local database access",
+    );
+    expect(screen.getByText("Recovering local database access.")).toBeInTheDocument();
+    expect(screen.queryByText("Database sync: 99%")).toBeNull();
+    fireEvent.click(screen.getByTestId("startup-details-summary"));
+    expect(screen.getByTestId("startup-details-progress")).toHaveTextContent(
+      "Recovering local database access",
     );
   });
 

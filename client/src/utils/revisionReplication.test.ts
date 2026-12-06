@@ -314,7 +314,29 @@ describe("bounded incoming revision writes", () => {
     jest.useRealTimers();
   });
 
-  it("grants a fresh window when a foreground timer fires very late", async () => {
+  it("gives an unresolved write a full replacement window after a late timer", async () => {
+    jest.useFakeTimers();
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>(() => undefined),
+    };
+    let stalled: boolean | undefined;
+    const waiting = waitForRevisionTransaction(transaction, 100).then((value) => { stalled = value; });
+
+    // The original watchdog deadline has passed while the page was suspended.
+    jest.setSystemTime(new Date(Date.now() + 1_500));
+    jest.advanceTimersByTime(100);
+    expect(jest.getTimerCount()).toBe(1);
+    jest.advanceTimersByTime(99);
+    expect(stalled).toBeUndefined();
+    jest.advanceTimersByTime(1);
+    await expect(waiting).resolves.toBeUndefined();
+    expect(stalled).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
+  });
+
+  it("does not report a transaction stalled when it settles inside the replacement window", async () => {
     jest.useFakeTimers();
     let settle!: () => void;
     const transaction = {
@@ -324,11 +346,46 @@ describe("bounded incoming revision writes", () => {
     const waiting = waitForRevisionTransaction(transaction, 100);
 
     jest.setSystemTime(new Date(Date.now() + 1_500));
-    jest.advanceTimersByTime(0);
-    expect(jest.getTimerCount()).toBe(1);
+    jest.advanceTimersByTime(100);
+    jest.advanceTimersByTime(99);
     settle();
     await expect(waiting).resolves.toBe(false);
     expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
+  });
+
+  it("accounts foreground time monotonically when the system clock changes", async () => {
+    jest.useFakeTimers();
+    const originalVisibility = document.visibilityState;
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    let settle!: () => void;
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>((resolve) => { settle = resolve; }),
+    };
+    const waiting = waitForRevisionTransaction(transaction, 100);
+
+    jest.advanceTimersByTime(40);
+    jest.setSystemTime(new Date(Date.now() - 60_000));
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(1_000);
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(59);
+    expect(jest.getTimerCount()).toBe(1);
+    jest.advanceTimersByTime(1);
+    await expect(waiting).resolves.toBe(true);
+
+    settle();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: originalVisibility,
+    });
     jest.useRealTimers();
   });
 
@@ -526,6 +583,80 @@ describe("bounded incoming revision writes", () => {
 
     expect(database.bulkDocs).toBe(bulkDocs);
     expect(database.bulkDocs).not.toBe(firstWrapper);
+  });
+
+  it("skips a restored predecessor when a newer wrapper dispatches a write", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const predecessor = installBoundedRevisionWrites(database, {
+      writeLimit: 4,
+      minMetadataComplexity: 8_000,
+    });
+    const activeWrapper = installBoundedRevisionWrites(database, {
+      minMetadataComplexity: 100_000,
+    });
+    predecessor.restore();
+    const docs = Array.from({ length: 8 }, (_, index) => revision("nested", `nested-${index}`, 1000));
+
+    await database.bulkDocs({ docs, new_edits: false });
+
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+    activeWrapper.restore();
+    expect(database.bulkDocs).toBe(bulkDocs);
+  });
+
+  it("keeps an already-entered write alive when its wrapper is restored", async () => {
+    const { database, bulkDocs } = createDatabase();
+    let finish!: (rows: unknown[]) => void;
+    bulkDocs.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const processor = installBoundedRevisionWrites(database, {
+      writeLimit: 4,
+      minMetadataComplexity: 8_000,
+    });
+    const docs = Array.from({ length: 8 }, (_, index) => revision("in-flight", `in-flight-${index}`, 1000));
+    const write = database.bulkDocs({ docs, new_edits: false });
+    await Promise.resolve();
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+
+    processor.restore();
+    finish([]);
+    await expect(write).resolves.toEqual([]);
+    expect(bulkDocs).toHaveBeenCalledTimes(2);
+    expect((bulkDocs.mock.calls[1][0] as { docs: unknown[] }).docs).toHaveLength(4);
+  });
+
+  it("propagates native-path error rows and reports non-permission failures", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const errorRow = { id: "ordinary-doc", error: "timeout" };
+    bulkDocs.mockResolvedValueOnce([errorRow]);
+    const onWriteFailure = jest.fn();
+    const onBatchFinish = jest.fn();
+    const processor = installBoundedRevisionWrites(database, { onWriteFailure, onBatchFinish });
+
+    await expect(database.bulkDocs({ docs: [revision("ordinary-doc", "r1", 5)], new_edits: false }))
+      .rejects.toEqual(errorRow);
+
+    expect(onWriteFailure).toHaveBeenCalledWith(errorRow);
+    expect(onBatchFinish).toHaveBeenLastCalledWith(
+      undefined,
+      expect.anything(),
+      expect.objectContaining({ failedWriteTransactionCount: 1 }),
+      "failure",
+    );
+    processor.restore();
+  });
+
+  it("keeps native permission-denied row handling intact", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const deniedRow = { id: "denied-doc", error: "unauthorized", status: 401 };
+    bulkDocs.mockResolvedValueOnce([deniedRow]);
+    const onWriteFailure = jest.fn();
+    const processor = installBoundedRevisionWrites(database, { onWriteFailure });
+
+    await expect(database.bulkDocs({ docs: [revision("denied-doc", "r1", 5)], new_edits: false }))
+      .resolves.toEqual([deniedRow]);
+
+    expect(onWriteFailure).not.toHaveBeenCalled();
+    processor.restore();
   });
 
   it("uses the bulk options new_edits value before the request body value", async () => {

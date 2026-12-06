@@ -77,7 +77,7 @@ const AuxControllerBody = () => {
   // that drives nothing, so the page works but cannot reach a screen yet.
   const isProfileKnown = isKnownControllerProfile(profiles, profile);
 
-  const { dbProgress, connectionStatus, startupInfo, subscribeToStartupActivity } =
+  const { dbProgress, savedContentAvailable, connectionStatus, startupInfo, subscribeToStartupActivity } =
     useContext(ControllerInfoContext) || {};
   const { user, churchName, access } = useContext(GlobalInfoContext) || {};
   const scrollbarWidth = useSelector(
@@ -118,6 +118,7 @@ const AuxControllerBody = () => {
       user={user}
       churchName={churchName}
       dbProgress={dbProgress}
+      savedContentAvailable={savedContentAvailable}
       connectionStatus={connectionStatus}
       startupInfo={startupInfo}
       subscribeToStartupActivity={subscribeToStartupActivity}

@@ -4,101 +4,22 @@ import {
   finishLocalDatabaseCleanup,
   getPendingLocalDatabaseCleanup,
   markLocalDatabaseCleanupReady,
+  resetLocalDatabaseOwnershipBlocksForTests,
   subscribeToLocalDatabaseCleanup,
   withExclusiveLocalDatabaseLock,
 } from "./localDatabaseOwnership";
-
-type LockRequest = {
-  name: string;
-  mode: "shared" | "exclusive";
-  callback: (lock: Lock | null) => unknown;
-  signal?: AbortSignal;
-  resolve: (value: unknown) => void;
-  reject: (error: unknown) => void;
-  removeAbort?: () => void;
-};
-
-class TestLockManager {
-  private active = new Map<string, { mode: "shared" | "exclusive"; count: number }>();
-  private queue: LockRequest[] = [];
-
-  request = (name: string, options: LockOptions, callback: (lock: Lock | null) => unknown) =>
-    new Promise((resolve, reject) => {
-      const request: LockRequest = {
-        name,
-        mode: options.mode ?? "exclusive",
-        callback,
-        signal: options.signal,
-        resolve,
-        reject,
-      };
-      if (request.signal?.aborted) {
-        reject(new DOMException("Aborted", "AbortError"));
-        return;
-      }
-      if (request.signal) {
-        const abort = () => {
-          this.queue = this.queue.filter((queued) => queued !== request);
-          reject(new DOMException("Aborted", "AbortError"));
-        };
-        request.signal.addEventListener("abort", abort, { once: true });
-        request.removeAbort = () => request.signal?.removeEventListener("abort", abort);
-      }
-      this.queue.push(request);
-      this.pump();
-    });
-
-  private pump() {
-    for (let index = 0; index < this.queue.length;) {
-      const request = this.queue[index];
-      const active = this.active.get(request.name);
-      const canGrant = !active || (
-        active.mode === "shared" && request.mode === "shared" &&
-        !this.queue.slice(0, index).some((earlier) => earlier.name === request.name && earlier.mode === "exclusive")
-      );
-      if (!canGrant) {
-        index += 1;
-        continue;
-      }
-      this.queue.splice(index, 1);
-      request.removeAbort?.();
-      if (active) active.count += 1;
-      else this.active.set(request.name, { mode: request.mode, count: 1 });
-      let callbackResult: unknown;
-      try {
-        callbackResult = request.callback(null);
-      } catch (error) {
-        callbackResult = Promise.reject(error);
-      }
-      Promise.resolve(callbackResult).then(request.resolve, request.reject).finally(() => {
-        const granted = this.active.get(request.name);
-        if (!granted) return;
-        granted.count -= 1;
-        if (granted.count === 0) this.active.delete(request.name);
-        this.pump();
-      });
-      if (request.mode === "exclusive") return;
-    }
-  }
-}
+import { setTestLockManager, TestLockManager } from "../test/mocks/lockManager";
 
 describe("local database ownership", () => {
   let previousLocksDescriptor: PropertyDescriptor | undefined;
 
-  const setLockManager = (locks: LockManager | undefined) => {
-    if (locks) {
-      Object.defineProperty(navigator, "locks", {
-        configurable: true,
-        value: locks,
-      });
-    } else {
-      delete (navigator as unknown as Record<string, unknown>).locks;
-    }
-  };
+  const setLockManager = setTestLockManager;
 
   beforeEach(() => {
     localStorage.clear();
+    resetLocalDatabaseOwnershipBlocksForTests();
     previousLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+    setLockManager(new TestLockManager() as unknown as LockManager);
   });
 
   afterEach(() => {
@@ -108,41 +29,71 @@ describe("local database ownership", () => {
       delete (navigator as unknown as Record<string, unknown>).locks;
     }
     localStorage.clear();
+    resetLocalDatabaseOwnershipBlocksForTests();
     jest.useRealTimers();
   });
 
-  it("persists a pending cleanup barrier until the exact token completes", () => {
-    const cleanup = beginLocalDatabaseCleanup("worship-sync-church/one", "logout", "old-owner");
+  it("persists a pending cleanup barrier until the exact token completes", async () => {
+    const cleanup = await beginLocalDatabaseCleanup("worship-sync-church/one", "logout", "old-owner");
 
     expect(getPendingLocalDatabaseCleanup(cleanup.databaseName)).toEqual(cleanup);
-    expect(markLocalDatabaseCleanupReady(cleanup)).toBe(true);
+    await expect(markLocalDatabaseCleanupReady(cleanup)).resolves.toBe(true);
     expect(getPendingLocalDatabaseCleanup(cleanup.databaseName)).toMatchObject({
       token: cleanup.token,
       status: "ready-to-destroy",
     });
-    expect(finishLocalDatabaseCleanup({ ...cleanup, token: "stale-token" })).toBe(false);
+    await expect(finishLocalDatabaseCleanup({ ...cleanup, token: "stale-token" })).resolves.toBe(false);
     expect(getPendingLocalDatabaseCleanup(cleanup.databaseName)).not.toBeNull();
-    expect(finishLocalDatabaseCleanup(cleanup)).toBe(true);
+    await expect(finishLocalDatabaseCleanup(cleanup)).resolves.toBe(true);
     expect(getPendingLocalDatabaseCleanup(cleanup.databaseName)).toBeNull();
   });
 
-  it("retains an existing barrier instead of replacing its cleanup owner or token", () => {
-    const first = beginLocalDatabaseCleanup("worship-sync-church", "session-change", "owner-a");
-    const second = beginLocalDatabaseCleanup("worship-sync-church", "permission-change", "owner-b");
+  it("retains an existing barrier instead of replacing its cleanup owner or token", async () => {
+    const first = await beginLocalDatabaseCleanup("worship-sync-church", "session-change", "owner-a");
+    const second = await beginLocalDatabaseCleanup("worship-sync-church", "permission-change", "owner-b");
 
     expect(second).toEqual(first);
     expect(getPendingLocalDatabaseCleanup(first.databaseName)).toEqual(first);
   });
 
-  it("announces cross-tab cleanup record writes and clears", () => {
+  it("converges simultaneous cleanup registrations on one durable token", async () => {
+    const lockManager = new TestLockManager();
+    setLockManager(lockManager as unknown as LockManager);
+    const registrations = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+      beginLocalDatabaseCleanup(
+        "worship-sync-concurrent-cleanup",
+        index % 2 ? "logout" : "permission-change",
+        `owner-${index}`,
+      ),
+    ));
+
+    expect(new Set(registrations.map(({ token }) => token)).size).toBe(1);
+    expect(new Set(registrations.map(({ ownerKey }) => ownerKey)).size).toBe(1);
+    expect(getPendingLocalDatabaseCleanup("worship-sync-concurrent-cleanup"))
+      .toEqual(registrations[0]);
+  });
+
+  it("does not let a stale readiness or finish transition touch a newer token", async () => {
+    const databaseName = "worship-sync-stale-cleanup-transition";
+    const first = await beginLocalDatabaseCleanup(databaseName, "logout", "owner-a");
+    await expect(markLocalDatabaseCleanupReady(first)).resolves.toBe(true);
+    await expect(finishLocalDatabaseCleanup(first)).resolves.toBe(true);
+    const replacement = await beginLocalDatabaseCleanup(databaseName, "logout", "owner-b");
+
+    await expect(markLocalDatabaseCleanupReady(first)).resolves.toBe(false);
+    await expect(finishLocalDatabaseCleanup(first)).resolves.toBe(false);
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toEqual(replacement);
+  });
+
+  it("announces cross-tab cleanup record writes and clears", async () => {
     const listener = jest.fn();
     const unsubscribe = subscribeToLocalDatabaseCleanup(listener);
-    const cleanup = beginLocalDatabaseCleanup("worship-sync-church", "logout", "owner");
+    const cleanup = await beginLocalDatabaseCleanup("worship-sync-church", "logout", "owner");
     window.dispatchEvent(new StorageEvent("storage", {
       key: "worship-sync:local-db-cleanup:v1:worship-sync-church",
       newValue: JSON.stringify(cleanup),
     }));
-    finishLocalDatabaseCleanup(cleanup);
+    await finishLocalDatabaseCleanup(cleanup);
     window.dispatchEvent(new StorageEvent("storage", {
       key: "worship-sync:local-db-cleanup:v1:worship-sync-church",
       newValue: null,
@@ -174,12 +125,58 @@ describe("local database ownership", () => {
   it("fails closed when browser locks are unavailable", async () => {
     setLockManager(undefined);
 
-    await expect(acquireLocalDatabaseUseLease("worship-sync-church")).resolves.toMatchObject({
-      crossTabSafe: false,
-    });
+    await expect(acquireLocalDatabaseUseLease("worship-sync-church"))
+      .rejects.toMatchObject({ reason: "unsupported" });
     await expect(
       withExclusiveLocalDatabaseLock("worship-sync-church", 100, async () => "destroyed"),
     ).resolves.toEqual({ acquired: false, reason: "unsupported" });
+  });
+
+  it("bounds shared lease acquisition without adopting a late lock", async () => {
+    jest.useFakeTimers();
+    const request = jest.fn((name: string, options: LockOptions, callback: (lock: Lock | null) => unknown) => {
+      if (name.includes("coordination")) return Promise.resolve(callback({
+        name,
+        mode: "exclusive",
+        clientId: "test",
+      } as Lock));
+      return new Promise((_resolve, reject) => {
+        options.signal?.addEventListener("abort", () =>
+          reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+    });
+    setLockManager({ request } as unknown as LockManager);
+    const acquisition = acquireLocalDatabaseUseLease("worship-sync-shared-timeout");
+    const outcome = acquisition.then(
+      () => { throw new Error("The lock acquisition unexpectedly succeeded."); },
+      (error: unknown) => error,
+    );
+
+    await jest.advanceTimersByTimeAsync(10_000);
+    await expect(outcome).resolves.toMatchObject({ reason: "timeout" });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0][0]).toContain("coordination");
+    expect(request.mock.calls[1][0]).toContain("local-db-owner");
+  });
+
+  it("keeps the database blocked after barrier persistence fails, then retries durably", async () => {
+    setLockManager(new TestLockManager() as unknown as LockManager);
+    const databaseName = "worship-sync-barrier-write-failure";
+    const setItem = jest.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+
+    await expect(beginLocalDatabaseCleanup(databaseName, "logout", "owner-a"))
+      .rejects.toMatchObject({ reason: "storage" });
+    expect(() => getPendingLocalDatabaseCleanup(databaseName)).toThrow(/remains closed|couldn't read/i);
+    await expect(acquireLocalDatabaseUseLease(databaseName)).rejects.toMatchObject({ reason: "storage" });
+
+    setItem.mockRestore();
+    const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", "owner-a");
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toEqual(cleanup);
+    const lease = await acquireLocalDatabaseUseLease("worship-sync-unrelated-db");
+    expect(lease.crossTabSafe).toBe(true);
+    lease.release();
   });
 
   it("reports an exclusive lock timeout without running database destruction", async () => {
