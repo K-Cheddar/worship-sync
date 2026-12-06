@@ -59,7 +59,7 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   assert.doesNotMatch(workflow, /inputs:\s*\n\s+coverage:|coverage:\s*\n|test:coverage|coverage-artifact|coverageDirectory|COVERAGE_REQUIRED/);
   assert.match(workflow, /shard:\s*\[1, 2, 3, 4\]/);
   assert.match(workflow, /npm test --prefix client/);
-  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts"/);
+  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts\|mobile-poc\/"/);
   assert.match(workflow, /name: npm run checks/);
   assert.doesNotMatch(workflow, /github\.base_ref\s*==\s*'master'/);
   const aggregate = workflow.split("  checks:\n")[1];
