@@ -249,7 +249,17 @@ test("durable human credential survives an independent server restart and shared
   const concurrentRenewalOperations = await requestJson(instanceB, "/__test/operation-counts");
   assert.equal(concurrentRenewalOperations.body.transactionCalls, 2);
   const concurrentActivityRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
-  assert.ok(Date.parse(concurrentActivityRecord.get("lastActivityAt")) >= Math.max(...concurrentActivityAt));
+  const persistedActivityAt = concurrentActivityRecord.get("lastActivityAt");
+  const persistedActivityAtMs = typeof persistedActivityAt?.toMillis === "function"
+    ? persistedActivityAt.toMillis()
+    : typeof persistedActivityAt === "number"
+      ? persistedActivityAt
+      : Date.parse(persistedActivityAt);
+  const newestConcurrentActivityAt = Math.max(...concurrentActivityAt);
+  assert.ok(
+    Number.isFinite(persistedActivityAtMs) && persistedActivityAtMs >= newestConcurrentActivityAt,
+    `Concurrent renewal must persist the newest activity without moving backward (stored=${JSON.stringify(persistedActivityAt)}, parsedMs=${persistedActivityAtMs}, expectedAtLeastMs=${newestConcurrentActivityAt})`,
+  );
 
   await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenCId).update({
     lastActivityAt: oldActivityAt,
