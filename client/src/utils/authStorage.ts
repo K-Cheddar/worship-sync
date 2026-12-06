@@ -8,7 +8,7 @@ import {
 } from "./secureNativeStorage";
 
 const isNativeStorageDiagnosticsEnabled =
-  import.meta.env.DEV || import.meta.env.MODE === "capacitor-development";
+  import.meta.env?.DEV || import.meta.env?.MODE === "capacitor-development";
 
 const DEVICE_ID_KEY = "worshipsync_device_id";
 const WORKSTATION_TOKEN_KEY = "worshipsync_workstation_token";
