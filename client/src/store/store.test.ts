@@ -5,7 +5,7 @@ import PouchDB from "pouchdb-browser";
 import { Cloudinary } from "@cloudinary/url-gen";
 import React from "react";
 import { Provider } from "react-redux";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Undo from "../containers/Toolbar/ToolbarElements/Undo";
 import { loadSongV2Snapshot } from "../utils/songPersistence";
 import { createSongV2 } from "../utils/songV2Writer";
@@ -834,7 +834,13 @@ describe("v2 remote refresh and pending-input boundaries", () => {
         owner,
         sessionToken: contentSession.token,
       }]));
-      await new Promise(resolve => setTimeout(resolve, 70));
+      await waitFor(() => {
+        const pending = env!.store.getState().undoable.present.item;
+        expect(pending).toEqual(expect.objectContaining({
+          hasRemoteUpdate: true,
+          pendingRemoteItem: expect.objectContaining({ name: "Remote title" }),
+        }));
+      }, { timeout: 5000, interval: 25 });
       await flushListenerEffects();
 
       const buffered = env.store.getState().undoable.present.item;

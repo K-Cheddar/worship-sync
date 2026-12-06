@@ -3,7 +3,7 @@ import { isCapacitorNative } from "./environment";
 
 const STORAGE_PREFIX = "worshipsync_";
 const isNativeStorageDiagnosticsEnabled =
-  import.meta.env.DEV || import.meta.env.MODE === "capacitor-development";
+  import.meta.env?.DEV || import.meta.env?.MODE === "capacitor-development";
 type SecureStorageMethods = Pick<
   typeof import("@aparajita/capacitor-secure-storage").SecureStorage,
   "getItem" | "setItem" | "remove"
