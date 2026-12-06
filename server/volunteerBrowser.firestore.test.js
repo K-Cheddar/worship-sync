@@ -28,8 +28,25 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   application.use(express.json());
   const requestPaths = [];
   const requestResults = [];
+  const authBootstrapSummaries = [];
   application.use((req, res, next) => {
     requestPaths.push(req.originalUrl);
+    const sendJson = res.json;
+    res.json = function sendJsonWithSafeTestDiagnostics(payload) {
+      if (req.path === "/api/auth/me") {
+        authBootstrapSummaries.push({
+          authenticated: payload?.authenticated === true,
+          sessionKind: payload?.sessionKind || null,
+          role: payload?.role || null,
+          hasChurch: Boolean(payload?.churchId),
+          teamsPermission: payload?.permissions?.teams || null,
+          servicesPermission: payload?.permissions?.services || null,
+          teamScopeCount: Object.keys(payload?.permissions?.teamScopes || {}).length,
+          errorCode: payload?.code || null,
+        });
+      }
+      return sendJson.call(this, payload);
+    };
     res.on("finish", () => requestResults.push({
       method: req.method,
       path: req.originalUrl,
@@ -148,6 +165,7 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       console.error("Synthetic operator entry:", await adminPage.locator("body").innerText());
       console.error("Synthetic operator paths:", requestPaths);
       console.error("Synthetic operator responses:", requestResults);
+      console.error("Synthetic operator auth bootstrap:", authBootstrapSummaries);
       console.error("Synthetic operator browser errors:", adminBrowserErrors);
       throw error;
     });
