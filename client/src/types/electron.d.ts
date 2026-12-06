@@ -146,9 +146,9 @@ export interface ElectronAPI {
   getPlatform: () => Promise<string>;
   isElectron: () => Promise<boolean>;
   isDev: () => Promise<boolean>;
-  getHumanApiCredential: () => Promise<string>;
-  setHumanApiCredential: (credential: string) => Promise<boolean>;
-  clearHumanApiCredential: () => Promise<boolean>;
+  getHumanApiCredential: () => Promise<import("./humanCredentialStorage").HumanCredentialSnapshot>;
+  setHumanApiCredential: (credential: string, expectedRevision: number) => Promise<import("./humanCredentialStorage").HumanCredentialWriteResult>;
+  clearHumanApiCredential: () => Promise<number>;
   openExternalUrl: (
     url: string,
     options?: { allowArbitraryHttps?: boolean },

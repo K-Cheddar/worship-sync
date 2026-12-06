@@ -75,7 +75,7 @@ test("Realtime Database emulator coverage runs once as a required isolated demo-
   assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
   const job = workflow.slice(jobStart, jobEnd);
   assert.match(job, /name: Setup Java for Firebase emulators/);
-  assert.match(job, /java-version: "17"/);
+  assert.match(job, /java-version: "21"/);
   assert.match(job, /working-directory: client/);
   assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
   assert.match(job, /emulators:exec/);
@@ -96,6 +96,21 @@ test("Realtime Database emulator coverage runs once as a required isolated demo-
   const failure = runChecker(results);
   assert.equal(failure.status, 1, failure.stdout);
   assert.match(failure.stderr, /monitor_settings_emulator: failure/);
+});
+
+test("Firestore emulator coverage pins the supported Node, Java, and Firebase CLI contract", () => {
+  const serverJobStart = workflow.indexOf("  server_tests:\n");
+  const serverJobEnd = workflow.indexOf("\n  lint_typecheck:", serverJobStart);
+  assert.ok(serverJobStart >= 0 && serverJobEnd > serverJobStart, "the required Firestore emulator job must be present");
+  const job = workflow.slice(serverJobStart, serverJobEnd);
+  assert.match(job, /java-version: "21"/);
+  assert.match(job, /node-version: "24"/);
+  assert.match(job, /FIRESTORE_EMULATOR_REQUIRED: "true"/);
+  assert.match(job, /firebase-tools@14\.4\.0 emulators:exec/);
+  assert.match(job, /--only firestore/);
+  assert.match(job, /--project demo-worshipsync/);
+  assert.match(job, /server\/adminTransactions\.firestore\.test\.js/);
+  assert.match(job, /npm run test:server/);
 });
 
 test("concurrency groups isolate PRs, manual runs, workflows, and repositories", () => {

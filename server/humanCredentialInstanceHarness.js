@@ -16,7 +16,39 @@ const firebaseApp = initializeApp(
   { projectId: "demo-worshipsync" },
   `human-credential-harness-${process.pid}`,
 );
-auth.setServerFirestoreForTests(getFirestore(firebaseApp));
+const firestore = getFirestore(firebaseApp);
+let transactionCalls = 0;
+let revokeBeforeNextTransaction = null;
+let transactionBarrier = null;
+const firestoreForAuth = new Proxy(firestore, {
+  get(target, property) {
+    if (property === "runTransaction") {
+      return async (callback, options) => {
+        transactionCalls += 1;
+        if (transactionBarrier) {
+          const barrier = transactionBarrier;
+          barrier.arrived += 1;
+          if (barrier.arrived >= barrier.expected) {
+            transactionBarrier = null;
+            barrier.release();
+          }
+          await barrier.promise;
+        }
+        if (revokeBeforeNextTransaction) {
+          const credentialId = revokeBeforeNextTransaction;
+          revokeBeforeNextTransaction = null;
+          await target.collection(auth.COLLECTIONS.humanApiCredentials)
+            .doc(credentialId)
+            .update({ revokedAt: new Date().toISOString() });
+        }
+        return target.runTransaction(callback, options);
+      };
+    }
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+});
+auth.setServerFirestoreForTests(firestoreForAuth);
 
 const app = express();
 app.use(express.json());
@@ -28,6 +60,14 @@ app.use(session({
 app.use("/api", auth.createHumanCredentialHttpLifecycle());
 app.get("/api/auth/me", auth.authHandlers.getAuthMe);
 app.post("/api/auth/logout", auth.authHandlers.logout);
+app.get("/api/test/authenticated", async (req, res) => {
+  try {
+    const bootstrap = await auth.resolveRequestBootstrap(req);
+    return res.json({ authenticated: bootstrap?.authenticated === true });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ error: error.message });
+  }
+});
 app.post("/api/test/csrf-mutation", async (req, res) => {
   try {
     await auth.assertServerCsrf(req);
@@ -63,6 +103,14 @@ app.post("/__test/sign-in", async (req, res) => {
   }
 });
 
+app.post("/__test/legacy-session", (req, res) => {
+  const userId = String(req.body?.userId || "");
+  const churchId = String(req.body?.churchId || "");
+  if (!userId || !churchId) return res.status(400).json({ error: "Identity required." });
+  req.session.auth = { sessionKind: "human", userId, churchId, issuedAt: Date.now() };
+  return res.json({ success: true });
+});
+
 app.post("/__test/rotate", async (req, res) => {
   const parentToken = String(req.body?.parentToken || "");
   const userId = String(req.body?.userId || "");
@@ -88,6 +136,29 @@ app.post("/__test/rotate", async (req, res) => {
   } catch (error) {
     return res.status(error.statusCode || 500).json({ error: error.message || "Credential rotation failed." });
   }
+});
+
+app.post("/__test/operation-counts/reset", (_req, res) => {
+  transactionCalls = 0;
+  return res.json({ success: true });
+});
+
+app.get("/__test/operation-counts", (_req, res) =>
+  res.json({ transactionCalls }),
+);
+
+app.post("/__test/renewal-concurrency-barrier", (_req, res) => {
+  let release;
+  const promise = new Promise((resolve) => { release = resolve; });
+  transactionBarrier = { expected: 2, arrived: 0, promise, release };
+  return res.json({ success: true });
+});
+
+app.post("/__test/revoke-before-next-transaction", (req, res) => {
+  const credentialId = String(req.body?.credentialId || "");
+  if (!credentialId) return res.status(400).json({ error: "Credential id required." });
+  revokeBeforeNextTransaction = credentialId;
+  return res.json({ success: true });
 });
 
 const server = app.listen(0, "127.0.0.1", () => {

@@ -1219,6 +1219,7 @@ const linkHumanCredentialHandover = async ({
         parent.revokedAt ||
         parent.credentialHash !== hashValue(parentToken) ||
         parent.userId !== userId ||
+        parent.churchId !== churchId ||
         !humanApiCredentialWithinTtl(parent, now)
       ) return false;
       if (
@@ -1240,6 +1241,7 @@ const linkHumanCredentialHandover = async ({
     !parent || parent.revokedAt ||
     parent.credentialHash !== hashValue(parentToken) ||
     parent.userId !== userId ||
+    parent.churchId !== churchId ||
     !humanApiCredentialWithinTtl(parent, now) ||
     (parent.pendingReplacementId &&
       Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) > now) ||
@@ -1282,6 +1284,7 @@ const confirmHumanCredentialHandover = async ({
         parent.pendingReplacementId !== child.id ||
         Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= now ||
         parent.userId !== child.userId ||
+        parent.churchId !== child.churchId ||
         (parent.deviceId || null) !== (child.deviceId || null)
       ) return { status: "denied" };
       transaction.update(parentRef, {
@@ -1316,6 +1319,7 @@ const confirmHumanCredentialHandover = async ({
     parent.revokedAt || parent.pendingReplacementId !== child.id ||
     Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= now ||
     parent.userId !== child.userId ||
+    parent.churchId !== child.churchId ||
     (parent.deviceId || null) !== (child.deviceId || null)
   ) return { status: "denied" };
   const nowIsoValue = new Date(now).toISOString();
@@ -1349,6 +1353,7 @@ export const appendHumanApiToken = async (req, res, payload, { user, church, dev
     previousCredential && previousRecord && !previousRecord.revokedAt &&
     humanApiCredentialWithinTtl(previousRecord) &&
     previousRecord.userId === user.uid &&
+    previousRecord.churchId === church.churchId &&
     (previousRecord.deviceId || null) === (device?.deviceId || null),
   );
   const issuedCreatedAt = canHandover
@@ -6471,6 +6476,7 @@ const resolveBearerHumanBootstrap = async (req) => {
       Number(new Date(credential.handoverExpiresAt || "").getTime()) <= Date.now() ||
       Number(new Date(parent.pendingReplacementExpiresAt || "").getTime()) <= Date.now() ||
       parent.userId !== credential.userId ||
+      parent.churchId !== credential.churchId ||
       (parent.deviceId || null) !== (credential.deviceId || null)
     ) return null;
   }
@@ -6641,8 +6647,10 @@ export const createHumanCredentialHttpLifecycle = ({ clock = Date.now } = {}) =>
     try {
       bootstrap = await resolveHumanBootstrap(req);
     } catch (error) {
-      if (hasLegacyHumanSession) await destroySession(req);
       const failure = authorizationHttpFailure(error);
+      if (hasLegacyHumanSession && failure.statusCode === 401) {
+        await destroySession(req);
+      }
       return res.status(failure.statusCode).json({
         error: failure.message,
         code: failure.code,
@@ -6650,9 +6658,10 @@ export const createHumanCredentialHttpLifecycle = ({ clock = Date.now } = {}) =>
     }
 
     if (!bootstrap || bootstrap.sessionKind !== SESSION_KIND_HUMAN) {
-      if (hasLegacyHumanSession && sessionExpired(authSession)) {
-        await destroySession(req);
-      }
+      // A null bootstrap from a legacy human session is a confirmed invalid
+      // identity, revoked device, or expired session. Infrastructure failures
+      // throw above and must leave the session intact for recovery.
+      if (hasLegacyHumanSession) await destroySession(req);
       return next();
     }
 
@@ -6700,7 +6709,7 @@ export const createHumanCredentialHttpLifecycle = ({ clock = Date.now } = {}) =>
     }
 
     const activityAt = recentHumanActivityAt(req, currentTime);
-    const resolution = req[HUMAN_CREDENTIAL_RESOLUTION];
+    let resolution = req[HUMAN_CREDENTIAL_RESOLUTION];
     if (!resolution) return next();
     if (resolution.credential?.pendingHandover) {
       let confirmed;
@@ -6723,12 +6732,27 @@ export const createHumanCredentialHttpLifecycle = ({ clock = Date.now } = {}) =>
           code: "AUTHENTICATION_REQUIRED",
         });
       }
-      req[HUMAN_CREDENTIAL_RESOLUTION] = {
+      resolution = {
         ...resolution,
         credential: confirmed.credential,
       };
+      req[HUMAN_CREDENTIAL_RESOLUTION] = resolution;
     }
     if (!activityAt) return next();
+    const potentialRenewal = nextHumanCredentialActivity(resolution.credential, {
+      now: currentTime,
+      activityAt,
+      idleTtlMs: SESSION_IDLE_TTL_MS,
+      absoluteTtlMs: SESSION_ABSOLUTE_TTL_MS,
+      renewalIntervalMs: HUMAN_CREDENTIAL_ACTIVITY_RENEWAL_INTERVAL_MS,
+    });
+    if (!potentialRenewal.lifetime.valid) {
+      return res.status(401).json({
+        error: "Authentication required.",
+        code: "AUTHENTICATION_REQUIRED",
+      });
+    }
+    if (!potentialRenewal.shouldWrite) return next();
     let activity;
     try {
       activity = await renewHumanApiCredentialActivity({

@@ -141,24 +141,35 @@ describe("authStorage workstation session operator", () => {
 describe("authStorage packaged Electron human credential", () => {
   let packagedElectronSpy: jest.SpyInstance<boolean, []>;
   let secureToken = "";
+  let secureRevision = 0;
   const credentialKey = "worshipsync_human_api_token";
 
-  beforeEach(() => {
+  beforeEach(async () => {
     packagedElectronSpy = jest.spyOn(environment, "isPackagedElectronRenderer").mockReturnValue(true);
     window.__ELECTRON__ = true;
     secureToken = "";
+    secureRevision = 0;
     window.electronAPI = {
-      getHumanApiCredential: jest.fn(async () => secureToken),
-      setHumanApiCredential: jest.fn(async (token: string) => {
+      getHumanApiCredential: jest.fn(async () => ({
+        revision: secureRevision,
+        result: secureToken
+          ? { status: "present" as const, credential: secureToken }
+          : { status: "missing" as const },
+      })),
+      setHumanApiCredential: jest.fn(async (token: string, expectedRevision: number) => {
+        if (expectedRevision !== secureRevision) return { status: "stale" as const, revision: secureRevision };
         secureToken = token;
-        return true;
+        secureRevision += 1;
+        return { status: "saved" as const, revision: secureRevision };
       }),
       clearHumanApiCredential: jest.fn(async () => {
         secureToken = "";
-        return true;
+        secureRevision += 1;
+        return secureRevision;
       }),
     } as unknown as ElectronAPI;
     window.localStorage.removeItem(credentialKey);
+    await clearHumanApiToken();
   });
 
   afterEach(() => {
@@ -175,6 +186,7 @@ describe("authStorage packaged Electron human credential", () => {
 
     expect(window.electronAPI?.setHumanApiCredential).toHaveBeenCalledWith(
       "wsh_legacy_token_123",
+      1,
     );
     expect(window.localStorage.getItem(credentialKey)).toBeNull();
   });
@@ -186,6 +198,72 @@ describe("authStorage packaged Electron human credential", () => {
     expect(window.localStorage.getItem(credentialKey)).toBeNull();
     await clearHumanApiToken();
     expect(secureToken).toBe("");
+  });
+
+  it("keeps secure-store read failures retryable and reports when no credential can be read", async () => {
+    const getCredential = jest.fn()
+      .mockRejectedValueOnce(Object.assign(new Error("main process storage IPC unavailable"), { code: "EIPC" }))
+      .mockResolvedValueOnce({ revision: 4, result: { status: "unavailable", reason: "encryption" } })
+      .mockResolvedValueOnce({ revision: 4, result: { status: "present", credential: "wsh_recovered_token" } });
+    window.electronAPI!.getHumanApiCredential = getCredential;
+
+    await expect(loadHumanApiToken()).rejects.toMatchObject({
+      code: "EIPC",
+    });
+    await expect(loadHumanApiToken()).rejects.toMatchObject({
+      code: "HUMAN_CREDENTIAL_STORAGE_UNAVAILABLE",
+      message: expect.stringContaining("OS keychain"),
+    });
+    await expect(loadHumanApiToken()).resolves.toBe("wsh_recovered_token");
+    expect(getCredential).toHaveBeenCalledTimes(3);
+  });
+
+  it("preserves legacy plaintext until a secure migration write succeeds", async () => {
+    window.localStorage.setItem(credentialKey, "wsh_legacy_token_456");
+    const setCredential = jest.fn()
+      .mockRejectedValueOnce(Object.assign(new Error("keychain unavailable"), {
+        code: "HUMAN_CREDENTIAL_STORAGE_UNAVAILABLE",
+      }))
+      .mockImplementation(async (token: string, expectedRevision: number) => {
+        if (expectedRevision !== secureRevision) return { status: "stale" as const, revision: secureRevision };
+        secureToken = token;
+        secureRevision += 1;
+        return { status: "saved" as const, revision: secureRevision };
+      });
+    window.electronAPI!.setHumanApiCredential = setCredential;
+
+    await expect(loadHumanApiToken()).resolves.toBe("wsh_legacy_token_456");
+    expect(window.localStorage.getItem(credentialKey)).toBe("wsh_legacy_token_456");
+    await expect(loadHumanApiToken()).resolves.toBe("wsh_legacy_token_456");
+    expect(secureToken).toBe("wsh_legacy_token_456");
+    expect(window.localStorage.getItem(credentialKey)).toBeNull();
+  });
+
+  it("serializes logout and a following account switch after an older pending write", async () => {
+    await loadHumanApiToken();
+    let finishOldWrite!: (result: { status: "saved"; revision: number }) => void;
+    const originalSet = window.electronAPI!.setHumanApiCredential as jest.Mock;
+    originalSet.mockImplementationOnce((token: string, expectedRevision: number) => new Promise((resolve) => {
+      finishOldWrite = (result) => {
+        if (expectedRevision === secureRevision) {
+          secureToken = token;
+          secureRevision += 1;
+          resolve({ status: "saved", revision: secureRevision });
+        } else resolve({ status: "stale", revision: secureRevision });
+      };
+    }));
+
+    const oldSignIn = setHumanApiToken("wsh_old_account_token");
+    await Promise.resolve();
+    const logout = clearHumanApiToken();
+    finishOldWrite({ status: "saved", revision: secureRevision });
+    await Promise.all([oldSignIn, logout]);
+    expect(secureToken).toBe("");
+    expect(getHumanApiToken()).toBe("");
+
+    await setHumanApiToken("wsh_new_account_token");
+    expect(secureToken).toBe("wsh_new_account_token");
+    expect(getHumanApiToken()).toBe("wsh_new_account_token");
   });
 });
 

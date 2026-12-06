@@ -1,4 +1,5 @@
 import { isPackagedElectronRenderer } from "./environment";
+import type { HumanCredentialReadResult, HumanCredentialSnapshot, HumanCredentialWriteResult } from "../types/humanCredentialStorage";
 
 const DEVICE_ID_KEY = "worshipsync_device_id";
 const WORKSTATION_TOKEN_KEY = "worshipsync_workstation_token";
@@ -33,10 +34,22 @@ let humanApiTokenLoaded = false;
 let humanApiTokenLoadPromise: Promise<string> | null = null;
 let humanApiTokenMutationQueue: Promise<void> = Promise.resolve();
 let humanApiTokenGeneration = 0;
+let humanApiTokenRevision: number | null = null;
 
-const queueHumanApiTokenMutation = (mutation: () => Promise<void>) => {
+const isHumanApiCredential = (value: unknown): value is string =>
+  typeof value === "string" && /^wsh_[A-Za-z0-9_-]{1,200}$/.test(value.trim());
+
+const secureCredentialUnavailable = () => Object.assign(
+  new Error("WorshipSync could not read secure sign-in storage. Check your OS keychain, then retry or restart the app."),
+  { code: "HUMAN_CREDENTIAL_STORAGE_UNAVAILABLE" },
+);
+
+const isStaleCredentialOperation = (error: unknown) =>
+  Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === "HUMAN_CREDENTIAL_STALE_OPERATION");
+
+const queueHumanApiTokenMutation = <T>(mutation: () => Promise<T>): Promise<T> => {
   const next = humanApiTokenMutationQueue.then(mutation, mutation);
-  humanApiTokenMutationQueue = next.catch(() => undefined);
+  humanApiTokenMutationQueue = next.then(() => undefined, () => undefined);
   return next;
 };
 
@@ -275,6 +288,7 @@ export const loadHumanApiToken = (): Promise<string> => {
     humanApiTokenGeneration += 1;
     cachedHumanApiToken = "";
     humanApiTokenLoaded = true;
+    humanApiTokenRevision = null;
     return Promise.resolve("");
   }
   if (humanApiTokenLoaded) return Promise.resolve(cachedHumanApiToken);
@@ -283,40 +297,99 @@ export const loadHumanApiToken = (): Promise<string> => {
   humanApiTokenLoadPromise = (async () => {
     const generation = humanApiTokenGeneration;
     await humanApiTokenMutationQueue;
-    let secureToken = "";
+    const legacyTokenValue = readStorage(HUMAN_API_TOKEN_KEY).trim();
+    const legacyToken = isHumanApiCredential(legacyTokenValue) ? legacyTokenValue : "";
+    let snapshot: HumanCredentialSnapshot | null = null;
     try {
-      secureToken = await window.electronAPI?.getHumanApiCredential?.() || "";
-    } catch {
-      // A previous installation may not have this preload method. Keep its
-      // legacy bearer usable until a later successful native-store migration.
+      const readResult = await window.electronAPI?.getHumanApiCredential?.() as
+        HumanCredentialSnapshot | string | undefined;
+      if (typeof readResult === "string") {
+        // Previous packaged preload versions returned a string. Accept it during
+        // upgrade, but use revision-aware IPC as soon as it is available.
+        if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
+        if (isHumanApiCredential(readResult)) {
+          cachedHumanApiToken = readResult.trim();
+          humanApiTokenLoaded = true;
+          humanApiTokenRevision = null;
+          writeStorage(HUMAN_API_TOKEN_KEY, "");
+          return cachedHumanApiToken;
+        }
+        snapshot = { revision: 0, result: { status: "missing" } };
+      } else if (readResult && typeof readResult === "object" &&
+        Number.isSafeInteger((readResult as HumanCredentialSnapshot).revision) &&
+        (readResult as HumanCredentialSnapshot).result) {
+        snapshot = readResult as HumanCredentialSnapshot;
+      } else {
+        throw secureCredentialUnavailable();
+      }
+    } catch (error) {
+      if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
+      humanApiTokenLoaded = false;
+      humanApiTokenRevision = null;
+      const preservedToken = isHumanApiCredential(cachedHumanApiToken)
+        ? cachedHumanApiToken
+        : legacyToken;
+      if (preservedToken) return preservedToken;
+      throw error instanceof Error ? error : secureCredentialUnavailable();
     }
     if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
-    if (secureToken) {
-      cachedHumanApiToken = secureToken;
+    if (!snapshot) throw secureCredentialUnavailable();
+    humanApiTokenRevision = snapshot.revision;
+    const secureResult: HumanCredentialReadResult = snapshot.result;
+    if (secureResult.status === "unavailable") {
+      humanApiTokenLoaded = false;
+      humanApiTokenRevision = null;
+      const preservedToken = isHumanApiCredential(cachedHumanApiToken)
+        ? cachedHumanApiToken
+        : legacyToken;
+      if (preservedToken) return preservedToken;
+      throw secureCredentialUnavailable();
+    }
+    if (secureResult.status === "present" && isHumanApiCredential(secureResult.credential)) {
+      cachedHumanApiToken = secureResult.credential.trim();
       writeStorage(HUMAN_API_TOKEN_KEY, "");
       humanApiTokenLoaded = true;
-      return secureToken;
+      return cachedHumanApiToken;
     }
 
-    const legacyToken = readStorage(HUMAN_API_TOKEN_KEY);
     if (legacyToken && window.electronAPI?.setHumanApiCredential) {
       try {
-        await queueHumanApiTokenMutation(async () => {
-          await window.electronAPI!.setHumanApiCredential!(legacyToken);
-        });
+        const writeResult = await queueHumanApiTokenMutation(() =>
+          window.electronAPI!.setHumanApiCredential!(legacyToken, snapshot!.revision),
+        ) as HumanCredentialWriteResult | number | boolean;
         if (generation !== humanApiTokenGeneration) return cachedHumanApiToken;
+        if (typeof writeResult === "object" && writeResult.status === "stale") {
+          humanApiTokenRevision = writeResult.revision;
+          cachedHumanApiToken = "";
+          humanApiTokenLoaded = false;
+          throw Object.assign(
+            new Error("Credential storage changed in another WorshipSync window. Sign in again to save this session."),
+            { code: "HUMAN_CREDENTIAL_STALE_OPERATION" },
+          );
+        }
+        if (typeof writeResult === "object") humanApiTokenRevision = writeResult.revision;
+        else if (typeof writeResult === "number") humanApiTokenRevision = writeResult;
         writeStorage(HUMAN_API_TOKEN_KEY, "");
         cachedHumanApiToken = legacyToken;
         humanApiTokenLoaded = true;
         return legacyToken;
-      } catch {
+      } catch (error) {
         // Preserve the pre-existing credential when OS encryption is
         // temporarily unavailable; never replace it with plaintext storage.
+        humanApiTokenLoaded = false;
+        if (isStaleCredentialOperation(error)) {
+          cachedHumanApiToken = "";
+          throw error;
+        }
+        cachedHumanApiToken = legacyToken;
+        return legacyToken;
       }
     }
     cachedHumanApiToken = legacyToken;
+    humanApiTokenLoaded = !legacyToken;
+    if (legacyToken) return legacyToken;
     humanApiTokenLoaded = true;
-    return legacyToken;
+    return "";
   })().finally(() => {
     humanApiTokenLoadPromise = null;
   });
@@ -325,8 +398,9 @@ export const loadHumanApiToken = (): Promise<string> => {
 
 /** Synchronous in-memory accessor for UI diagnostics and legacy request helpers. */
 export const getHumanApiToken = () => {
+  if (!isPackagedElectronRenderer()) return "";
   if (humanApiTokenLoaded) return cachedHumanApiToken;
-  return isPackagedElectronRenderer() ? readStorage(HUMAN_API_TOKEN_KEY) : "";
+  return readStorage(HUMAN_API_TOKEN_KEY);
 };
 
 /** Persists Electron bearer credentials through the main process safeStorage bridge. */
@@ -339,11 +413,26 @@ export const setHumanApiToken = async (value: string) => {
   if (!isPackagedElectronRenderer() || !window.electronAPI?.setHumanApiCredential) {
     throw new Error("Secure human credential storage is unavailable.");
   }
+  if (humanApiTokenRevision === null) await loadHumanApiToken();
+  if (humanApiTokenRevision === null) {
+    throw secureCredentialUnavailable();
+  }
   const generation = ++humanApiTokenGeneration;
-  await queueHumanApiTokenMutation(async () => {
-    await window.electronAPI!.setHumanApiCredential!(token);
-  });
+  const writeResult = await queueHumanApiTokenMutation(() =>
+    window.electronAPI!.setHumanApiCredential!(token, humanApiTokenRevision!),
+  ) as HumanCredentialWriteResult | number | boolean;
   if (generation !== humanApiTokenGeneration) return;
+  if (typeof writeResult === "object" && writeResult.status === "stale") {
+    humanApiTokenRevision = writeResult.revision;
+    cachedHumanApiToken = "";
+    humanApiTokenLoaded = false;
+    throw Object.assign(
+      new Error("Credential storage changed in another WorshipSync window. Sign in again to save this session."),
+      { code: "HUMAN_CREDENTIAL_STALE_OPERATION" },
+    );
+  }
+  if (typeof writeResult === "object") humanApiTokenRevision = writeResult.revision;
+  else if (typeof writeResult === "number") humanApiTokenRevision = writeResult;
   cachedHumanApiToken = token;
   humanApiTokenLoaded = true;
   writeStorage(HUMAN_API_TOKEN_KEY, "");
@@ -351,14 +440,24 @@ export const setHumanApiToken = async (value: string) => {
 
 /** Clears secure and legacy Electron credential material, serialized after pending writes. */
 export const clearHumanApiToken = () => {
-  humanApiTokenGeneration += 1;
+  const generation = ++humanApiTokenGeneration;
   cachedHumanApiToken = "";
   humanApiTokenLoaded = true;
   if (typeof window === "undefined") return Promise.resolve();
   writeStorage(HUMAN_API_TOKEN_KEY, "");
   if (isPackagedElectronRenderer() && window.electronAPI?.clearHumanApiCredential) {
     return queueHumanApiTokenMutation(async () => {
-      await window.electronAPI!.clearHumanApiCredential!();
+      const nextRevision = await window.electronAPI!.clearHumanApiCredential!();
+      humanApiTokenRevision = typeof nextRevision === "number" ? nextRevision : null;
+      // Keep the synchronous accessor empty immediately after logout. Once the
+      // main process confirms deletion, allow the next async load to observe
+      // the authoritative missing state (and its new revision).
+      if (generation === humanApiTokenGeneration) humanApiTokenLoaded = false;
+    }).catch((error) => {
+      // If deletion failed, do not reload a still-present old credential into
+      // the renderer after logout.
+      humanApiTokenLoaded = true;
+      throw error;
     });
   }
   return Promise.resolve();

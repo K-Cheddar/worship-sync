@@ -1440,11 +1440,13 @@ ipcMain.handle("is-dev", () => {
 
 ipcMain.handle("get-human-api-credential", async (event) => {
   assertControllerIpcSender(event.sender);
-  if (!humanCredentialStore) return "";
+  if (!humanCredentialStore) {
+    return { revision: 0, result: { status: "unavailable", reason: "store" } };
+  }
   return humanCredentialStore.get();
 });
 
-ipcMain.handle("set-human-api-credential", async (event, value: unknown) => {
+ipcMain.handle("set-human-api-credential", async (event, value: unknown, expectedRevision: unknown) => {
   assertControllerIpcSender(event.sender);
   if (!humanCredentialStore) {
     throw new Error("Human credential storage is unavailable.");
@@ -1452,14 +1454,15 @@ ipcMain.handle("set-human-api-credential", async (event, value: unknown) => {
   if (typeof value !== "string") {
     throw new Error("Human credential must be a string.");
   }
-  await humanCredentialStore.set(value);
-  return true;
+  if (!Number.isSafeInteger(expectedRevision) || (expectedRevision as number) < 0) {
+    throw new Error("Human credential storage revision is invalid.");
+  }
+  return humanCredentialStore.set(value, expectedRevision as number);
 });
 
 ipcMain.handle("clear-human-api-credential", async (event) => {
   assertControllerIpcSender(event.sender);
-  await humanCredentialStore?.clear();
-  return true;
+  return humanCredentialStore?.clear() ?? 0;
 });
 
 ipcMain.handle("get-prepared-video-metrics", (event) => {

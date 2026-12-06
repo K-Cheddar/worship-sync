@@ -65,9 +65,11 @@ const stopInstance = async (instance) => {
   if (instance.child.exitCode === null) instance.child.kill();
 };
 
-const requestJson = async (instance, route, { method = "GET", token, csrfToken, activityAt, body } = {}) => {
+const requestJson = async (instance, route, { method = "GET", token, csrfToken, activityAt, sessionCookie, body } = {}) => {
   const headers = {};
-  if (token) headers.cookie = `worshipsync_human_auth=${encodeURIComponent(token)}`;
+  if (token) {
+    headers.cookie = `${sessionCookie ? `${sessionCookie}; ` : ""}worshipsync_human_auth=${encodeURIComponent(token)}`;
+  } else if (sessionCookie) headers.cookie = sessionCookie;
   if (csrfToken) headers["x-csrf-token"] = csrfToken;
   if (activityAt) headers["x-worshipsync-human-activity"] = String(activityAt);
   if (body) headers["content-type"] = "application/json";
@@ -185,6 +187,15 @@ test("durable human credential survives an independent server restart and shared
   const tokenBId = `hac_${createHash("sha256").update(tokenB).digest("hex")}`;
   credentialIds.push(tokenBId);
 
+  const thirdSignIn = await requestJson(instanceA, "/__test/sign-in", {
+    method: "POST",
+    body: { userId, churchId },
+  });
+  assert.equal(thirdSignIn.status, 200);
+  const tokenC = thirdSignIn.body.humanApiToken;
+  const tokenCId = `hac_${createHash("sha256").update(tokenC).digest("hex")}`;
+  credentialIds.push(tokenCId);
+
   await stopInstance(instanceA);
   instanceA = null;
   const instanceB = await startInstance();
@@ -194,8 +205,19 @@ test("durable human credential survives an independent server restart and shared
   assert.equal(recovered.body.authenticated, true);
   assert.equal(recovered.body.churchId, churchId);
 
+  // Before the snapshot gate, each of these ten already-authorized requests
+  // entered a renewal transaction. With ordinary activity, none is due.
+  await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
+  const ordinaryRequests = await Promise.all(Array.from({ length: 10 }, () =>
+    requestJson(instanceB, "/api/test/authenticated", { token: tokenA, activityAt: Date.now() }),
+  ));
+  assert.ok(ordinaryRequests.every((result) => result.status === 200 && result.body.authenticated));
+  const ordinaryOperations = await requestJson(instanceB, "/__test/operation-counts");
+  assert.equal(ordinaryOperations.body.transactionCalls, 0);
+
   const oldActivityAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
   await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).update({ lastActivityAt: oldActivityAt });
+  await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
   const mutation = await requestJson(instanceB, "/api/test/csrf-mutation", {
     method: "POST",
     token: tokenA,
@@ -206,6 +228,37 @@ test("durable human credential survives an independent server restart and shared
   assert.equal(mutation.status, 200);
   const renewedRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
   assert.notEqual(renewedRecord.get("lastActivityAt"), oldActivityAt);
+  const dueRenewalOperations = await requestJson(instanceB, "/__test/operation-counts");
+  assert.equal(dueRenewalOperations.body.transactionCalls, 1);
+
+  await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).update({ lastActivityAt: oldActivityAt });
+  await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
+  await requestJson(instanceB, "/__test/renewal-concurrency-barrier", { method: "POST", body: {} });
+  const concurrentActivityAt = [Date.now() - 2_000, Date.now() - 1_000];
+  const concurrentRenewals = await Promise.all(concurrentActivityAt.map((activityAt) =>
+    requestJson(instanceB, "/api/test/authenticated", { token: tokenA, activityAt }),
+  ));
+  assert.ok(concurrentRenewals.every((result) => result.status === 200 && result.body.authenticated));
+  const concurrentRenewalOperations = await requestJson(instanceB, "/__test/operation-counts");
+  assert.equal(concurrentRenewalOperations.body.transactionCalls, 2);
+  const concurrentActivityRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
+  assert.ok(Date.parse(concurrentActivityRecord.get("lastActivityAt")) >= Math.max(...concurrentActivityAt));
+
+  await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenCId).update({
+    lastActivityAt: oldActivityAt,
+  });
+  await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
+  await requestJson(instanceB, "/__test/revoke-before-next-transaction", {
+    method: "POST",
+    body: { credentialId: tokenCId },
+  });
+  const revokedDuringRenewal = await requestJson(instanceB, "/api/test/authenticated", {
+    token: tokenC,
+    activityAt: Date.now(),
+  });
+  assert.equal(revokedDuringRenewal.status, 401);
+  const revocationRaceOperations = await requestJson(instanceB, "/__test/operation-counts");
+  assert.equal(revocationRaceOperations.body.transactionCalls, 1);
 
   const logout = await requestJson(instanceB, "/api/auth/logout", {
     method: "POST",
@@ -217,7 +270,24 @@ test("durable human credential survives an independent server restart and shared
   assert.ok((await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get()).get("revokedAt"));
   assert.ok((await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(replacementId).get()).get("revokedAt"));
   const independent = await requestJson(instanceB, "/api/auth/me", { token: tokenB });
-  assert.equal(independent.body.authenticated, true);
+  assert.equal(independent.body.authenticated, true, "logout leaves the independent session valid");
+
+  const legacySession = await fetch(`${instanceB.baseUrl}/__test/legacy-session`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ userId, churchId }),
+  });
+  assert.equal(legacySession.status, 200);
+  const legacySessionCookie = legacySession.headers.getSetCookie()
+    .find((cookie) => cookie.startsWith("connect.sid="))
+    ?.split(";", 1)[0];
+  assert.ok(legacySessionCookie);
+  const staleCredentialWithSession = await requestJson(instanceB, "/api/auth/me", {
+    token: tokenA,
+    sessionCookie: legacySessionCookie,
+  });
+  assert.equal(staleCredentialWithSession.body.authenticated, false);
+  assert.equal((await requestJson(instanceB, "/api/auth/me", { token: tokenB })).body.authenticated, true);
 
   const instanceAAfterRestart = await startInstance();
   servers.push(instanceAAfterRestart);
@@ -226,9 +296,31 @@ test("durable human credential survives an independent server restart and shared
   const stillValidOnA = await requestJson(instanceAAfterRestart, "/api/auth/me", { token: tokenB });
   assert.equal(stillValidOnA.body.authenticated, true);
 
+  // The idle boundary is server-authoritative and cannot renew after expiry.
   await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenBId).update({
     lastActivityAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
   });
   const idleExpiredOnB = await requestJson(instanceB, "/api/auth/me", { token: tokenB });
   assert.equal(idleExpiredOnB.body.authenticated, false);
+
+  const absoluteBoundarySignIn = await requestJson(instanceB, "/__test/sign-in", {
+    method: "POST",
+    body: { userId, churchId },
+  });
+  assert.equal(absoluteBoundarySignIn.status, 200);
+  const tokenD = absoluteBoundarySignIn.body.humanApiToken;
+  const tokenDId = `hac_${createHash("sha256").update(tokenD).digest("hex")}`;
+  credentialIds.push(tokenDId);
+  const absoluteBoundary = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenDId).update({
+    createdAt: new Date(absoluteBoundary).toISOString(),
+    lastActivityAt: new Date(Date.now()).toISOString(),
+  });
+  await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
+  const absoluteExpired = await requestJson(instanceB, "/api/test/authenticated", {
+    token: tokenD,
+    activityAt: Date.now(),
+  });
+  assert.equal(absoluteExpired.body.authenticated, false);
+  assert.equal((await requestJson(instanceB, "/__test/operation-counts")).body.transactionCalls, 0);
 });

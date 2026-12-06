@@ -822,6 +822,7 @@ test("Electron credential replacement uses a bounded handover confirmed by an au
   assert.ok(Date.parse(childBeforeConfirmation.handoverExpiresAt) <= Date.parse(
     new Date(Date.parse(parentBeforeConfirmation.createdAt) + 30 * 24 * 60 * 60 * 1000).toISOString(),
   ));
+  assert.ok(Date.parse(childBeforeConfirmation.handoverExpiresAt) <= Date.now() + 7 * 24 * 60 * 60 * 1000);
 
   const app = express();
   app.use(session({ secret: "test-auth-session", resave: false, saveUninitialized: false }));
@@ -846,6 +847,74 @@ test("Electron credential replacement uses a bounded handover confirmed by an au
   assert.equal((await response.json()).authenticated, true);
   assert.ok((await getDoc(COLLECTIONS.humanApiCredentials, parentId)).revokedAt);
   assert.equal((await getDoc(COLLECTIONS.humanApiCredentials, childId)).pendingHandover, false);
+});
+
+test("expired or revoked parent handovers cannot be confirmed", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const suffix = Date.now();
+  const issueReplacement = async (label) => {
+    const parentReq = createReq();
+    const { humanApiToken, userId, churchId } = await seedActiveHumanBearerForServerTests({
+      req: parentReq,
+      userId: `human_handover_invalid_${label}_${suffix}`,
+      email: `human-handover-invalid-${label}-${suffix}@example.com`,
+      churchId: `human_handover_invalid_${label}_church_${suffix}`,
+    });
+    const parentId = `hac_${crypto.createHash("sha256").update(humanApiToken).digest("hex")}`;
+    const replacement = await appendHumanApiToken(createReq({
+      headers: {
+        authorization: `Bearer ${humanApiToken}`,
+        origin: "null",
+        "x-worshipsync-client": "electron",
+      },
+      session: parentReq.session,
+    }), createRes(), { success: true }, { user: { uid: userId }, church: { churchId }, device: null });
+    return {
+      parentId,
+      parentToken: humanApiToken,
+      childId: `hac_${crypto.createHash("sha256").update(replacement.humanApiToken).digest("hex")}`,
+      childToken: replacement.humanApiToken,
+    };
+  };
+  const expired = await issueReplacement("expired");
+  const expiry = new Date(0).toISOString();
+  await setDoc(COLLECTIONS.humanApiCredentials, expired.parentId, {
+    pendingReplacementExpiresAt: expiry,
+  }, { merge: true });
+  await setDoc(COLLECTIONS.humanApiCredentials, expired.childId, {
+    handoverExpiresAt: expiry,
+  }, { merge: true });
+
+  const revoked = await issueReplacement("revoked");
+  await setDoc(COLLECTIONS.humanApiCredentials, revoked.parentId, {
+    revokedAt: new Date().toISOString(),
+  }, { merge: true });
+
+  const app = express();
+  app.use(session({ secret: "test-auth-session", resave: false, saveUninitialized: false }));
+  app.use("/api", createHumanCredentialHttpLifecycle());
+  app.get("/api/auth/me", authHandlers.getAuthMe);
+  const server = await new Promise((resolve) => {
+    const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+  });
+  t.after(() => new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  for (const replacement of [expired, revoked]) {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/auth/me`, {
+      headers: {
+        authorization: `Bearer ${replacement.childToken}`,
+        origin: "null",
+        "x-worshipsync-client": "electron",
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).authenticated, false);
+    assert.equal((await getDoc(COLLECTIONS.humanApiCredentials, replacement.childId)).pendingHandover, true);
+  }
+  assert.equal((await getDoc(COLLECTIONS.humanApiCredentials, expired.parentId)).revokedAt, null);
 });
 
 test("an account switch cannot claim and retire the prior account credential", async (t) => {
@@ -885,6 +954,65 @@ test("an account switch cannot claim and retire the prior account credential", a
   assert.equal(child.userId, `human_handover_other_${suffix}`);
   assert.equal(child.pendingHandover, undefined);
   assert.equal(child.parentCredentialId, undefined);
+});
+
+test("a church switch starts an independent credential without retiring the prior church session", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const suffix = Date.now();
+  const parentReq = createReq();
+  const { humanApiToken: parentToken, userId, churchId } = await seedActiveHumanBearerForServerTests({
+    req: parentReq,
+    userId: `human_handover_church_switch_${suffix}`,
+    email: `human-handover-church-switch-${suffix}@example.com`,
+    churchId: `human_handover_church_a_${suffix}`,
+  });
+  const otherChurchId = `human_handover_church_b_${suffix}`;
+  await setDoc(COLLECTIONS.churches, otherChurchId, {
+    churchId: otherChurchId,
+    name: "Second synthetic church",
+    status: "active",
+    adminCount: 0,
+    contentDatabaseKey: `db_${otherChurchId}`,
+  });
+  await setDoc(COLLECTIONS.memberships, `${otherChurchId}_${userId}`, {
+    membershipId: `${otherChurchId}_${userId}`,
+    churchId: otherChurchId,
+    userId,
+    role: "member",
+    status: "active",
+    controllerAccess: "full",
+    appAccess: "full",
+    permissions: { teams: "none", services: "none", teamScopes: {} },
+  });
+
+  const parentId = `hac_${crypto.createHash("sha256").update(parentToken).digest("hex")}`;
+  const replacement = await appendHumanApiToken(createReq({
+    headers: {
+      authorization: `Bearer ${parentToken}`,
+      origin: "null",
+      "x-worshipsync-client": "electron",
+    },
+    session: parentReq.session,
+  }), createRes(), { success: true }, {
+    user: { uid: userId },
+    church: { churchId: otherChurchId },
+    device: null,
+  });
+  const childId = `hac_${crypto.createHash("sha256").update(replacement.humanApiToken).digest("hex")}`;
+  const parent = await getDoc(COLLECTIONS.humanApiCredentials, parentId);
+  const child = await getDoc(COLLECTIONS.humanApiCredentials, childId);
+  assert.equal(parent.revokedAt, null);
+  assert.equal(parent.pendingReplacementId, undefined);
+  assert.equal(child.churchId, otherChurchId);
+  assert.equal(child.pendingHandover, undefined);
+  assert.equal(child.parentCredentialId, undefined);
+
+  const originalBootstrap = createRes();
+  await authHandlers.getAuthMe(createReq({ headers: { authorization: `Bearer ${parentToken}` } }), originalBootstrap);
+  const switchedBootstrap = createRes();
+  await authHandlers.getAuthMe(createReq({ headers: { authorization: `Bearer ${replacement.humanApiToken}` } }), switchedBootstrap);
+  assert.equal(originalBootstrap.payload.churchId, churchId);
+  assert.equal(switchedBootstrap.payload.churchId, otherChurchId);
 });
 
 test("logout during a pending credential handover revokes both linked credentials", async (t) => {
@@ -1003,6 +1131,80 @@ test("legacy Express session migration can happen at SSE admission only", async 
   });
   assert.equal(bootstrapResponse.status, 200);
   assert.equal((await bootstrapResponse.json()).authenticated, true);
+});
+
+test("temporary legacy-session lookup failures preserve the session for recovery", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const suffix = Date.now();
+  const { userId, churchId } = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: `human_legacy_outage_${suffix}`,
+    email: `human-legacy-outage-${suffix}@example.com`,
+    churchId: `human_legacy_outage_church_${suffix}`,
+  });
+  const app = express();
+  app.use(session({ secret: "test-auth-session", resave: false, saveUninitialized: false }));
+  app.post("/__test/legacy-session", (req, res) => {
+    req.session.auth = { sessionKind: "human", userId, churchId, issuedAt: Date.now() };
+    return res.json({ success: true });
+  });
+  app.use("/api", createHumanCredentialHttpLifecycle());
+  app.get("/api/auth/me", authHandlers.getAuthMe);
+  const server = await new Promise((resolve) => {
+    const listener = app.listen(0, "127.0.0.1", () => resolve(listener));
+  });
+  t.after(() => new Promise((resolve) => {
+    setServerFirestoreForTests(null);
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  const address = server.address();
+  const started = await fetch(`http://127.0.0.1:${address.port}/__test/legacy-session`, {
+    method: "POST",
+  });
+  const sessionCookie = started.headers.getSetCookie()
+    .find((cookie) => cookie.startsWith("connect.sid="))
+    ?.split(";", 1)[0];
+  assert.ok(sessionCookie, "the fixture establishes a persisted Express session");
+  const readMe = () => fetch(`http://127.0.0.1:${address.port}/api/auth/me`, {
+    headers: { cookie: sessionCookie },
+  });
+  const failingFirestore = (failure) => ({
+    collection: () => ({
+      where() { return this; },
+      limit() { return this; },
+      async get() { throw failure; },
+    }),
+  });
+
+  setServerFirestoreForTests(failingFirestore(
+    Object.assign(new Error("Firestore lookup deadline exceeded"), { code: "deadline-exceeded" }),
+  ));
+  const firestoreOutage = await readMe();
+  assert.equal(firestoreOutage.status, 503);
+  assert.equal((await firestoreOutage.json()).code, "AUTHORIZATION_UNAVAILABLE");
+
+  setServerFirestoreForTests(null);
+  const recovered = await readMe();
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).authenticated, true);
+
+  await setDoc(COLLECTIONS.memberships, `${churchId}_${userId}`, { status: "revoked" }, { merge: true });
+  const permissionLoss = await readMe();
+  assert.equal(permissionLoss.status, 403);
+  await setDoc(COLLECTIONS.memberships, `${churchId}_${userId}`, { status: "active" }, { merge: true });
+
+  setServerFirestoreForTests(failingFirestore(
+    Object.assign(new Error("Network connection reset"), { code: "ECONNRESET" }),
+  ));
+  const networkInterruption = await readMe();
+  assert.equal(networkInterruption.status, 503);
+  assert.equal((await networkInterruption.json()).code, "AUTHORIZATION_UNAVAILABLE");
+
+  setServerFirestoreForTests(null);
+  const recoveredAgain = await readMe();
+  assert.equal(recoveredAgain.status, 200);
+  assert.equal((await recoveredAgain.json()).authenticated, true);
 });
 
 test("revoked durable cookie does not fall back to a legacy in-memory human session", async (t) => {

@@ -82,7 +82,7 @@ const adminContext = async (churchId, userId) => {
   const context = {
     churchId,
     session: {
-      auth: { sessionKind: "human", userId, churchId },
+      auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() },
       destroy(callback) { callback?.(); },
       regenerate(callback) { delete this.auth; callback?.(); },
     },
