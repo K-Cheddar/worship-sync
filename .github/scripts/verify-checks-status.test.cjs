@@ -110,6 +110,8 @@ test("Firestore emulator coverage pins the supported Node, Java, and Firebase CL
   assert.match(job, /--only firestore/);
   assert.match(job, /--project demo-worshipsync/);
   assert.match(job, /server\/adminTransactions\.firestore\.test\.js/);
+  assert.match(job, /server\/humanCredentialRestart\.firestore\.test\.js/);
+  assert.match(job, /server\/volunteerBrowser\.firestore\.test\.js/);
   assert.match(job, /npm run test:server/);
 });
 

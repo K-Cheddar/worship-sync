@@ -146,6 +146,9 @@ export const createDigestFirestore = (seed = {}) => {
             set(ref, data, options) {
               writes.push({ type: "set", ref, data, options });
             },
+            create(ref, data) {
+              writes.push({ type: "create", ref, data });
+            },
             update(ref, data) {
               writes.push({ type: "update", ref, data });
             },
@@ -160,7 +163,16 @@ export const createDigestFirestore = (seed = {}) => {
         }
         const { result, writes } = pending;
         for (const write of writes) {
+          if (write.type === "create" && getStore(write.ref.collection).has(write.ref.id)) {
+            throw new Error("document already exists");
+          }
+        }
+        for (const write of writes) {
           const store = getStore(write.ref.collection);
+          if (write.type === "create") {
+            store.set(write.ref.id, clone(write.data));
+            continue;
+          }
           if (write.type === "update") {
             store.set(write.ref.id, {
               ...store.get(write.ref.id),

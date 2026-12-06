@@ -78,7 +78,7 @@ test("legacy Board-only policy never becomes Controller or church admin authorit
     controllerAccess: "none",
     permissions: { teams: "none", services: "none", boards: { moderate: true } },
   });
-  assert.deepEqual(legacy.grants.map((grant) => grant.capability), ["boards.moderate"]);
+  assert.deepEqual(legacy.grants.map((grant) => grant.capability), ["boards.view", "boards.moderate"]);
 });
 
 test("shadow diagnostics are redacted, deduplicated, and mismatch-only", () => {

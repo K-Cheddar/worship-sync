@@ -81,12 +81,15 @@ const concurrentAccessFixture = async (firestore) => {
   }
   const admins = [];
   for (const userId of ["adminA", "adminB"]) {
-    const context = { churchId, session: { ...session(), auth: { sessionKind: "human", userId, churchId } }, headers: {} };
+    const context = { churchId, session: { ...session(), auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() } }, headers: {} };
     context.headers["x-csrf-token"] = (await call(authHandlers.getAuthMe, context)).payload.csrfToken;
     admins.push(context);
   }
-  const readTarget = async (context) => (await call(authHandlers.listChurchMembers, context))
-    .payload.members.find((member) => member.userId === "target");
+  const readTarget = async (context) => {
+    const result = await call(authHandlers.listChurchMembers, context);
+    assert.equal(result.statusCode, 200, JSON.stringify(result.payload));
+    return result.payload.members.find((member) => member.userId === "target");
+  };
   const save = (context, loaded, nextPermissions, controllerAccess = "full") =>
     call(authHandlers.updateMemberAccess, context, { params: { userId: "target" }, body: {
       accessRevision: loaded.accessRevision, controllerAccess, permissions: nextPermissions,
@@ -115,7 +118,7 @@ test("bootstrap batches Firestore scope reads, retains memory reads, and skips e
     auth.setAuthReadObserverForServerTests((read) => {
       if (read.type === "getDoc" && read.collectionName === C.teams) reads.push(read.id);
     });
-    const target = { churchId, session: { ...session(), auth: { sessionKind: "human", userId: "target", churchId } }, headers: {} };
+    const target = { churchId, session: { ...session(), auth: { sessionKind: "human", userId: "target", churchId, issuedAt: Date.now() } }, headers: {} };
     const me = await call(authHandlers.getAuthMe, target);
     assert.equal(me.statusCode, 200);
     assert.deepEqual(me.payload.permissions, {
@@ -146,7 +149,8 @@ test("two administrators cannot erase a Team Lead with a stale access snapshot",
     const aLoaded = await readTarget(adminA);
     const bLoaded = await readTarget(adminB);
     const assigned = { ...bLoaded.permissions, teamScopes: { praise: "view", media: "edit" } };
-    assert.equal((await save(adminB, bLoaded, assigned)).statusCode, 200);
+    const firstSave = await save(adminB, bLoaded, assigned);
+    assert.equal(firstSave.statusCode, 200, JSON.stringify(firstSave.payload));
     const stale = await save(adminA, aLoaded, aLoaded.permissions, "music");
     assert.equal(stale.statusCode, 409, "stale full permission maps must never erase the other admin's grant");
     assert.equal(stale.payload.code, "MEMBER_ACCESS_CONFLICT");
@@ -186,8 +190,10 @@ test("a second admin's commit between request parsing and the access transaction
 test("legacy access patches merge fresh scopes but cannot replace them without a revision", async () => {
   for (const firestore of [false, true]) {
     const { churchId, admins: [adminA, adminB], readTarget, save } = await concurrentAccessFixture(firestore);
+    const targetId = `${churchId}_target`;
+    const current = await getDoc(C.memberships, targetId);
     await setDoc(C.memberships, `${churchId}_target`, {
-      permissions: { boards: { moderate: true } },
+      permissions: { ...current.permissions, boards: { moderate: true } },
     }, { merge: true });
     const stale = await readTarget(adminA);
     const assigned = { ...stale.permissions, teamScopes: { praise: "view", media: "edit" } };
@@ -195,9 +201,15 @@ test("legacy access patches merge fresh scopes but cannot replace them without a
     const withoutRevision = { ...stale, accessRevision: undefined };
     assert.equal((await save(adminA, withoutRevision, stale.permissions, "music")).statusCode, 409);
     assert.equal((await save(adminA, withoutRevision, { services: "view" }, "music")).statusCode, 200);
-    assert.deepEqual((await readTarget(adminA)).permissions, { ...assigned, services: "view" });
+    const finalTarget = await readTarget(adminA);
+    assert.deepEqual(finalTarget.permissions, { ...assigned, services: "view" });
     const events = await queryDocs(C.securityEvents, [{ field: "churchId", value: adminA.churchId }]);
-    assert.deepEqual(events.find((event) => event.userId === "adminA").permissions, { ...assigned, services: "view" });
+    const auditEvent = events.find((event) => event.userId === "adminA");
+    assert.equal(auditEvent.type, "member_access_updated");
+    assert.equal(auditEvent.controllerAccess, "music");
+    assert.equal(auditEvent.permissionsRevision, finalTarget.permissionsRevision);
+    assert.equal(auditEvent.resultingAccessRevision, finalTarget.accessRevision);
+    assert.equal(Object.hasOwn(auditEvent, "permissions"), false);
     auth.setServerFirestoreForTests(null);
   }
 });
@@ -420,7 +432,7 @@ test("pending admin/global-editor invitations preserve leads through edits and u
     const accepted = await call(authHandlers.acceptInvite, acceptContext,
       { body: { token, idToken: "test-token" } });
     assert.equal(accepted.statusCode, 200);
-    acceptContext.session.auth = { sessionKind: "human", userId, churchId };
+    acceptContext.session.auth = { sessionKind: "human", userId, churchId, issuedAt: Date.now() };
     const bootstrap = await call(authHandlers.getAuthMe, acceptContext);
     assert.deepEqual(bootstrap.payload.permissions.teamScopes, { [media]: "edit" });
     assert.deepEqual(bootstrap.payload.permissions.boards, { moderate: true });
@@ -489,7 +501,7 @@ test("Firestore role transactions retain valid scopes and replace privilege maps
   }));
   db.getAll = () => { throw new Error("role transactions must read scopes with transaction.get"); };
   auth.setServerFirestoreForTests(db);
-  const owner = { churchId, session: { ...session(), auth: { sessionKind: "human", userId: "owner", churchId } }, headers: {} };
+  const owner = { churchId, session: { ...session(), auth: { sessionKind: "human", userId: "owner", churchId, issuedAt: Date.now() } }, headers: {} };
   owner.headers["x-csrf-token"] = (await call(authHandlers.getAuthMe, owner)).payload.csrfToken;
   assert.equal((await call(authHandlers.makeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
   assert.deepEqual(db.read(C.memberships, `${churchId}_lead`).permissions,

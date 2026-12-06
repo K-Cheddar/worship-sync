@@ -324,6 +324,10 @@ test("restored paired workstation can reach the Canva imports mutation guard", a
   const restoredSession = {
     auth: { sessionKind: "workstation", deviceId: "stale-device" },
     csrfToken: "stale-csrf-token",
+    destroy(callback) {
+      delete this.auth;
+      callback?.();
+    },
     regenerate(callback) {
       delete this.auth;
       delete this.csrfToken;

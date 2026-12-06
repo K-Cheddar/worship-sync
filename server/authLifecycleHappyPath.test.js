@@ -334,6 +334,7 @@ test("Controller None invite preserves independent permissions through acceptanc
       sessionKind: "human",
       userId: "firebase_uid_accept_1",
       churchId,
+      issuedAt: Date.now(),
     };
     const bootstrapRes = createRes();
     await authHandlers.getAuthMe(createReq({ session }), bootstrapRes);

@@ -235,6 +235,7 @@ const createRes = () => ({
   json(payload) { this.payload = payload; return this; },
   send(payload) { this.body = payload; return this; },
   set() { return this; },
+  setHeader() { return this; },
   clearCookie() { return this; },
 });
 

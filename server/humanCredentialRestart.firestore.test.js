@@ -73,12 +73,19 @@ const requestJson = async (instance, route, { method = "GET", token, csrfToken, 
   if (csrfToken) headers["x-csrf-token"] = csrfToken;
   if (activityAt) headers["x-worshipsync-human-activity"] = String(activityAt);
   if (body) headers["content-type"] = "application/json";
-  const response = await fetch(`${instance.baseUrl}${route}`, {
-    method,
-    headers,
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    signal: AbortSignal.timeout(8_000),
-  });
+  let response;
+  try {
+    response = await fetch(`${instance.baseUrl}${route}`, {
+      method,
+      headers,
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch (error) {
+    throw new Error(`${method} ${route} failed: ${error?.name || "Error"}: ${error?.message || "request failed"}`, {
+      cause: error,
+    });
+  }
   return { status: response.status, body: await response.json() };
 };
 

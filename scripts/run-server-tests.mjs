@@ -15,7 +15,12 @@ async function findTests(directory) {
       return findTests(entryPath);
     }
 
-    return entry.isFile() && entry.name.endsWith(".test.js") ? [entryPath] : [];
+    if (!entry.isFile() || !entry.name.endsWith(".test.js")) return [];
+    // This rules suite owns its baseline/candidate RTDB emulators and is run
+    // through `npm run test:authorization:rtdb`; the Firestore-backed server
+    // suite must not import it without those emulator settings.
+    if (entry.name === "rtdbRulesEmulator.test.js") return [];
+    return [entryPath];
   }));
 
   return discovered.flat();

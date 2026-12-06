@@ -151,7 +151,7 @@ const createRequest = ({ churchId, userId, params = {}, body = {} }) => {
     headers: { "x-csrf-token": csrfToken },
     session: {
       csrfToken,
-      auth: { sessionKind: "human", userId, churchId },
+      auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() },
     },
   };
 };

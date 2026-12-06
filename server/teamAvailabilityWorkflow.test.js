@@ -32,6 +32,7 @@ const createRes = () => ({
   payload: null,
   status(code) { this.statusCode = code; return this; },
   json(payload) { this.payload = payload; return this; },
+  setHeader() { return this; },
 });
 
 const createHumanContext = async (

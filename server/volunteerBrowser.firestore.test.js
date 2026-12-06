@@ -27,7 +27,17 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
   const application = express();
   application.use(express.json());
   const requestPaths = [];
-  application.use((req, _res, next) => { requestPaths.push(req.originalUrl); next(); });
+  const requestResults = [];
+  application.use((req, res, next) => {
+    requestPaths.push(req.originalUrl);
+    res.on("finish", () => requestResults.push({
+      method: req.method,
+      path: req.originalUrl,
+      status: res.statusCode,
+      hasAuthorizationHeader: Boolean(req.headers.authorization),
+    }));
+    next();
+  });
   const server = createServer({ key: readFileSync("client/local.worshipsync.net-key.pem"), cert: readFileSync("client/local.worshipsync.net.pem") }, application);
   await new Promise((yes) => server.listen(0, "127.0.0.1", yes));
   const base = `https://127.0.0.1:${server.address().port}`;
@@ -129,12 +139,16 @@ test("built public My Schedule works on mobile HTTPS with actual routes, Firesto
       permissions: ["clipboard-read", "clipboard-write"], viewport: { width: 1440, height: 1000 } });
     await adminContext.route("**/*", (route) => route.request().url().startsWith(base) ? route.continue() : route.abort());
     const adminPage = await adminContext.newPage();
+    const adminBrowserErrors = [];
+    adminPage.on("pageerror", (error) => adminBrowserErrors.push(error.message));
     adminPage.setDefaultTimeout(15_000);
     await adminPage.goto(`${base}/#/teams-and-services/members`);
     await adminPage.getByRole("button", { name: /Alex Volunteer/ }).click().catch(async (error) => {
       // This is before any credential is prepared; diagnostics contain no link.
       console.error("Synthetic operator entry:", await adminPage.locator("body").innerText());
       console.error("Synthetic operator paths:", requestPaths);
+      console.error("Synthetic operator responses:", requestResults);
+      console.error("Synthetic operator browser errors:", adminBrowserErrors);
       throw error;
     });
     await adminPage.getByText("Personal My Schedule access", { exact: true }).click();
