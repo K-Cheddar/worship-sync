@@ -16,6 +16,7 @@ import {
   type BootstrapFailureStage,
 } from "./utils/bootstrapRecovery";
 import { isVolunteerPortalPath, scrubVolunteerIngress } from "./public/volunteerIngress";
+import { initializeAuthStorage } from "./utils/authStorage";
 
 scrubVolunteerIngress();
 const isVolunteerPortal = isVolunteerPortalPath(window.location.pathname);
@@ -155,6 +156,10 @@ const captureBootstrapFailure = async (
 };
 
 const boot = async () => {
+  // Native bearers and Firebase refresh state must be restored from Keychain /
+  // Keystore before any auth bootstrap or API request is mounted.
+  await initializeAuthStorage();
+
   // Dynamic import so public path URLs do not download the operator HashRouter graph.
   const isPublic = isPublicSharePathname(window.location.pathname);
   const result = await loadSelectedBootstrapModule(

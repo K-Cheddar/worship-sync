@@ -1,5 +1,6 @@
 import type { MyScheduleOperations, PersonalScheduleAccess } from "../pages/myScheduleOperations";
 import { clearVolunteerIngress, readVolunteerIngress } from "../public/volunteerIngress";
+import { getApiUrl } from "../utils/environment";
 
 export type VolunteerSession = { csrfToken: string; churchId: string; memberId: string; expiresAt: number };
 // Personal access failures must not invoke the human-session sign-in toast.
@@ -10,7 +11,7 @@ export class VolunteerApiError extends Error {
   }
 }
 export const volunteerRequest = async <T>(path: string, body?: unknown, csrfToken = "", signal?: AbortSignal): Promise<T> => {
-  const response = await fetch(`/api/volunteer/${path}`, {
+  const response = await fetch(getApiUrl(`api/volunteer/${path}`), {
     method: body === undefined ? "GET" : "POST", credentials: "include", cache: "no-store",
     referrerPolicy: "no-referrer", signal,
     headers: { "Content-Type": "application/json", "x-volunteer-csrf": csrfToken },

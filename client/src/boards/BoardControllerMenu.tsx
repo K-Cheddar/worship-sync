@@ -10,6 +10,7 @@ import { useInterfaceZoom } from "../hooks/useInterfaceZoom";
 import { buildBoardDisplayRoute, buildBoardDisplayUrl } from "./boardUtils";
 import { getDisplayLabel } from "../utils/displayUtils";
 import { isElectronDisplayWindowOpen } from "../utils/isElectronDisplayWindowOpen";
+import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import type { MenuItemType } from "../types";
 import type { WindowType } from "../types/electron";
 
@@ -115,6 +116,43 @@ export const BoardControllerMenu = ({
     })),
   ];
 
+  const displayOutputsAvailable = getPlatformCapabilities().displayOutputs;
+  const boardMenuItem: MenuItemType | null = !displayOutputsAvailable
+    ? null
+    : canOpenBoard || boardWindowOpen
+    ? {
+        text: boardWindowOpen ? "Close Board" : "Open Board",
+        element: (
+          <div className="flex items-center gap-2 max-md:min-h-12">
+            <Icon svg={Presentation} color="#d1d5dc" />
+            {boardWindowOpen ? "Close Board" : "Open Board"}
+          </div>
+        ),
+        ...(boardWindowOpen
+          ? {
+              onClick: async () => {
+                await closeWindow("board");
+              },
+            }
+          : isElectron && displays.length > 0
+            ? { subItems: buildDisplaySubItems("board") }
+            : {
+                onClick: async () => {
+                  await openWindowOnLastUsedDisplay("board");
+                },
+              }),
+      }
+    : {
+        text: "Open Board",
+        element: (
+          <div className="flex items-center gap-2 opacity-60 max-md:min-h-12">
+            <Icon svg={Presentation} color="#d1d5dc" />
+            Open Board
+          </div>
+        ),
+        disabled: true,
+      };
+
   const menuItems: MenuItemType[] = [
     {
       element: (
@@ -125,41 +163,7 @@ export const BoardControllerMenu = ({
       ),
       to: "/",
     },
-    canOpenBoard || boardWindowOpen
-      ? {
-        text: boardWindowOpen ? "Close Board" : "Open Board",
-        element: (
-          <div className="flex items-center gap-2 max-md:min-h-12">
-            <Icon svg={Presentation} color="#d1d5dc" />
-            {boardWindowOpen ? "Close Board" : "Open Board"}
-          </div>
-        ),
-        ...(boardWindowOpen
-          ? {
-            onClick: async () => {
-              await closeWindow("board");
-            },
-          }
-          : isElectron && displays.length > 0
-            ? {
-              subItems: buildDisplaySubItems("board"),
-            }
-            : {
-              onClick: async () => {
-                await openWindowOnLastUsedDisplay("board");
-              },
-            }),
-      }
-      : {
-        text: "Open Board",
-        element: (
-          <div className="flex items-center gap-2 opacity-60 max-md:min-h-12">
-            <Icon svg={Presentation} color="#d1d5dc" />
-            Open Board
-          </div>
-        ),
-        disabled: true,
-      },
+    ...(boardMenuItem ? [boardMenuItem] : []),
     ...aboutChangelogMenuItems,
     interfaceZoomMenuItem,
   ];

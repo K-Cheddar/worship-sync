@@ -20,13 +20,17 @@ import { GlobalInfoContext } from "../context/globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
 import { usePwaInstallPrompt } from "../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../utils/platform";
+import { isCapacitorNative } from "../utils/environment";
+import * as platformCapabilities from "../utils/platformCapabilities";
 
 jest.mock("../utils/devFeatures", () => ({
   isCreateChurchUiEnabled: () => true,
 }));
 
 jest.mock("../utils/environment", () => ({
+  ...jest.requireActual("../utils/environment"),
   isElectron: jest.fn(() => false),
+  isCapacitorNative: jest.fn(() => false),
 }));
 
 jest.mock("../utils/platform", () => ({
@@ -49,6 +53,7 @@ jest.mock("../hooks/usePwaInstallPrompt", () => ({
 
 const mockUsePwaInstallPrompt = jest.mocked(usePwaInstallPrompt);
 const mockGetAppOs = jest.mocked(getAppOs);
+const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
 
 const LoginReturnPathProbe = () => {
   const location = useLocation();
@@ -94,6 +99,7 @@ const ExpireSessionButton = () => {
 
 describe("AppEntry", () => {
   beforeEach(() => {
+    jest.restoreAllMocks();
     localStorage.clear();
     mockUsePwaInstallPrompt.mockReturnValue({
       canShowInstall: false,
@@ -101,6 +107,37 @@ describe("AppEntry", () => {
       isStandalone: false,
     });
     mockGetAppOs.mockReturnValue("windows");
+    mockIsCapacitorNative.mockReturnValue(false);
+  });
+
+  it("uses native preparation messaging and hides code pairing", () => {
+    mockIsCapacitorNative.mockReturnValue(true);
+    jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
+      platformCapabilities.resolvePlatformCapabilities("capacitor"),
+    );
+    render(
+      <GlobalInfoContext.Provider
+        value={
+          createMockGlobalContext({
+            loginState: "idle",
+            sessionKind: null,
+            authServerStatus: "online",
+          }) as any
+        }
+      >
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<AppEntry />} />
+          </Routes>
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Keep every part of worship in sync" })).toBeInTheDocument();
+    expect(screen.getByText("Song library")).toBeInTheDocument();
+    expect(screen.getByText("Service plans and scheduling")).toBeInTheDocument();
+    expect(screen.getByText("Live presentation")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Link with code/i })).not.toBeInTheDocument();
   });
 
   it("shows the product landing with a header Sign in action", async () => {
@@ -133,13 +170,13 @@ describe("AppEntry", () => {
       screen.getByRole("heading", { name: "What you can do" }),
     ).toBeInTheDocument();
     expect(screen.getByText("Live presentation")).toBeInTheDocument();
-    expect(screen.getByText("Teams and scheduling")).toBeInTheDocument();
+    expect(screen.getByText("Service plans and scheduling")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute(
       "href",
       "/login",
     );
     expect(
-      screen.getByRole("button", { name: /Test as guest/i }),
+      screen.getByRole("button", { name: /Explore the demo/i }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /Link with code/i }),
@@ -251,7 +288,7 @@ describe("AppEntry", () => {
     expect(
       screen.getByRole("button", { name: /Link with code/i }),
     ).toBeDisabled();
-    const guestDemo = screen.getByRole("button", { name: /Test as guest/i });
+    const guestDemo = screen.getByRole("button", { name: /Explore the demo/i });
     expect(guestDemo).toBeInTheDocument();
     expect(guestDemo).not.toBeDisabled();
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../components/Button/Button";
 import Checkbox from "../../components/Checkbox/Checkbox";
 import Spinner from "../../components/Spinner/Spinner";
@@ -18,6 +18,7 @@ import {
   normalizeCurrentServiceWorkspace,
 } from "../../utils/currentServiceWorkspace";
 import { formatAccountError } from "../Account/accountUtils";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 
 type CurrentServiceWorkspaceSettingsPanelProps = {
   churchId: string;
@@ -41,8 +42,19 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
   configurationStatus,
 }: CurrentServiceWorkspaceSettingsPanelProps) => {
   const { showToast } = useToast();
+  const capabilities = getPlatformCapabilities();
+  const visibleWorkspaceSectionOptions = useMemo(
+    () =>
+      capabilities.displayOutputs
+        ? workspaceSectionOptions
+        : workspaceSectionOptions.filter((option) => option.key !== "displays"),
+    [capabilities.displayOutputs],
+  );
   const outputs = useSelector(selectDisplayOutputs).filter(
-    (output) => output.enabled && isPushOutputType(output.type),
+    (output) =>
+      capabilities.displayOutputs &&
+      output.enabled &&
+      isPushOutputType(output.type),
   );
   const initialConfiguration = normalizeCurrentServiceWorkspace(configuration);
   const [draft, setDraft] = useState({
@@ -62,7 +74,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
     const currentDraft = draftRef.current;
     const nextDraft = isDirtyRef.current
       ? {
-          sections: workspaceSectionOptions.reduce(
+          sections: visibleWorkspaceSectionOptions.reduce(
             (sections, option) => {
               sections[option.key] =
                 currentDraft.sections[option.key] ===
@@ -85,7 +97,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
             getCurrentServiceWorkspaceOutputPreviewIds(nextConfiguration),
         };
     const nextIsDirty =
-      workspaceSectionOptions.some(
+      visibleWorkspaceSectionOptions.some(
         (option) =>
           nextDraft.sections[option.key] !==
           nextConfiguration.sections[option.key],
@@ -98,7 +110,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
     isDirtyRef.current = nextIsDirty;
     setIsDirty(nextIsDirty);
     setError(null);
-  }, [configuration]);
+  }, [configuration, visibleWorkspaceSectionOptions]);
 
   const updateSection = useCallback(
     (key: CurrentServiceWorkspaceSectionKey, checked: boolean) => {
@@ -107,7 +119,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
         sections: { ...draftRef.current.sections, [key]: checked },
       };
       const nextIsDirty =
-        workspaceSectionOptions.some(
+        visibleWorkspaceSectionOptions.some(
           (option) =>
             nextDraft.sections[option.key] !==
             configurationRef.current.sections[option.key],
@@ -120,7 +132,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
       setIsDirty(nextIsDirty);
       setError(null);
     },
-    [],
+    [visibleWorkspaceSectionOptions],
   );
 
   const updateOutputPreview = useCallback(
@@ -143,7 +155,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
       draftRef.current = nextDraft;
       setDraft(nextDraft);
       const nextIsDirty =
-        workspaceSectionOptions.some(
+        visibleWorkspaceSectionOptions.some(
           (option) =>
             nextDraft.sections[option.key] !==
             configurationRef.current.sections[option.key],
@@ -154,7 +166,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
       setIsDirty(nextIsDirty);
       setError(null);
     },
-    [outputs],
+    [outputs, visibleWorkspaceSectionOptions],
   );
 
   const resetDraft = useCallback(() => {
@@ -174,7 +186,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
     const currentDraft = draftRef.current;
     const currentConfiguration = configurationRef.current;
     const changedSections: CurrentServiceWorkspaceSectionPatch = {};
-    for (const option of workspaceSectionOptions) {
+    for (const option of visibleWorkspaceSectionOptions) {
       if (
         currentDraft.sections[option.key] !==
         currentConfiguration.sections[option.key]
@@ -226,7 +238,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
     } finally {
       setIsSaving(false);
     }
-  }, [churchId, isSaving, showToast]);
+  }, [churchId, isSaving, showToast, visibleWorkspaceSectionOptions]);
 
   if (configurationStatus === "loading") {
     return (
@@ -275,7 +287,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
       </div>
 
       <div className="mt-4 grid gap-2 sm:grid-cols-2">
-        {workspaceSectionOptions.map((option) => (
+        {visibleWorkspaceSectionOptions.map((option) => (
           <Checkbox
             key={option.key}
             id={`current-service-workspace-${option.key}`}
@@ -288,6 +300,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
         ))}
       </div>
 
+      {capabilities.displayOutputs ? (
       <fieldset className="mt-5 border-t border-gray-700 pt-4">
         <legend className="text-sm font-semibold text-gray-100">
           Output previews
@@ -309,6 +322,7 @@ export const CurrentServiceWorkspaceSettingsPanel = ({
           ))}
         </div>
       </fieldset>
+      ) : null}
 
       {error ? (
         <p className="mt-4 text-sm text-red-300" role="alert">

@@ -1,7 +1,8 @@
 import {
-  getApiBasePath,
-  isPackagedElectronRenderer,
+  getApiUrl,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
+import { authenticatedApiFetchWithRecovery } from "../api/auth";
 import {
   BoardDisplayItem,
   DBBoard,
@@ -26,7 +27,7 @@ export const createBoardRequestHeaders = (initHeaders?: HeadersInit) => {
     headers.set("x-workstation-token", workstationToken);
   }
   const humanApiToken = getHumanApiToken();
-  if (isPackagedElectronRenderer() && humanApiToken) {
+  if (usesHumanBearerAuthentication() && humanApiToken) {
     headers.set("Authorization", `Bearer ${humanApiToken}`);
   }
   return headers;
@@ -80,9 +81,9 @@ export const buildRestreamConnectUrl = (
   churchId: string,
   returnTo = "/boards/controller",
 ): string =>
-  `${getApiBasePath()}api/churches/${encodeURIComponent(
+  getApiUrl(`api/churches/${encodeURIComponent(
     churchId,
-  )}/restream/connect?returnTo=${encodeURIComponent(returnTo)}`;
+  )}/restream/connect?returnTo=${encodeURIComponent(returnTo)}`);
 
 const fetchJson = async <T>(
   path: string,
@@ -104,7 +105,7 @@ const fetchJson = async <T>(
   let response: Response;
 
   try {
-    response = await fetch(`${getApiBasePath()}${path}`, {
+    response = await authenticatedApiFetchWithRecovery(path, {
       ...init,
       credentials: "include",
       headers,

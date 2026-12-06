@@ -4,8 +4,13 @@ import {
   getLegacyAccountTabPath,
   getActiveAccountNavGroup,
   getActiveAccountSection,
+  getVisibleAccountNavGroups,
   parseLegacyAccountTab,
 } from "./accountConstants";
+import {
+  isPlatformPathAvailable,
+  resolvePlatformCapabilities,
+} from "../../utils/platformCapabilities";
 
 describe("Account data transfer navigation", () => {
   it("labels the existing account export route Data export", () => {
@@ -32,6 +37,22 @@ describe("Account data transfer navigation", () => {
       "/account/integrations",
       "/account/data-transfer",
     ]);
+  });
+
+  it("shows native controller administration while keeping native display launching unavailable", () => {
+    const capabilities = resolvePlatformCapabilities("capacitor");
+    const groups = getVisibleAccountNavGroups(capabilities);
+    const serviceTools = groups.find((group) => group.id === "service-tools");
+
+    expect(serviceTools?.sections.map((section) => section.id)).toEqual([
+      "controllers",
+      "workspace",
+    ]);
+    expect(serviceTools?.defaultSectionId).toBe("controllers");
+    expect(isPlatformPathAvailable("/account/controllers", capabilities)).toBe(true);
+    expect(capabilities.displayOutputs).toBe(false);
+    expect(isPlatformPathAvailable("/projector", capabilities)).toBe(false);
+    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities("desktop-browser"))).toHaveLength(3);
   });
 
   it.each([

@@ -4,6 +4,7 @@ import type { LucideIcon } from "lucide-react";
 import Icon from "../Icon/Icon";
 import HomeToolbarMenu from "../HomeToolbarMenu/HomeToolbarMenu";
 import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
+import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { ChurchLogoImg } from "../ChurchLogoImg";
 import { cn } from "../../utils/cnHelper";
 import type { MenuItemType } from "../../types";
@@ -24,6 +25,7 @@ type AppWorkspaceShellProps = {
   workspaceNavigation?: (menuItems: MenuItemType[], updateReady: boolean) => ReactNode;
   collapseMobileHeader?: boolean;
   compactMobileToolbar?: boolean;
+  showPrimaryNavigation?: boolean;
   className?: string;
   children: ReactNode;
 };
@@ -274,6 +276,7 @@ const AppWorkspaceShell = ({
   workspaceNavigation,
   collapseMobileHeader = false,
   compactMobileToolbar = false,
+  showPrimaryNavigation = false,
   className,
   children,
 }: AppWorkspaceShellProps) => {
@@ -354,7 +357,7 @@ const AppWorkspaceShell = ({
             "flex min-w-0 flex-nowrap items-center justify-end justify-self-end gap-2 lg:gap-4",
           )}>
             {toolbarActions}
-            <UserSection variant="compact" />
+            <UserSection variant="responsiveCompact" />
           </div>
         </div>
       </div>
@@ -363,7 +366,12 @@ const AppWorkspaceShell = ({
 
   return (
     <main
-      className={cn("flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white", className)}
+      className={cn(
+        "flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white",
+        showPrimaryNavigation && "[--teams-bottom-navigation-height:0px]",
+        showPrimaryNavigation && "max-lg:[--teams-bottom-navigation-height:calc(64px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)]",
+        className,
+      )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       {collapseMobileHeader ? (
@@ -376,6 +384,7 @@ const AppWorkspaceShell = ({
           {children}
         </div>
       )}
+      {showPrimaryNavigation ? <PrimaryNavigation /> : null}
     </main>
   );
 };

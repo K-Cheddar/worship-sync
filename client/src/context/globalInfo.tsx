@@ -146,6 +146,7 @@ import {
   isElectron,
   isPackagedElectronRenderer,
   reloadElectronDisplayWindows,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
 import { getTrustedDeviceLabel } from "../utils/deviceInfo";
 import {
@@ -172,6 +173,7 @@ import {
   setFirebaseDiagnosticContext,
   subscribeWithPermissionRetry,
 } from "../utils/firebaseListeners";
+import { shouldInitializePresentationRuntime } from "../utils/platformCapabilities";
 import { notifyFirebaseWriteSessionChanged } from "../utils/firebaseWriteSession";
 import { getAuthErrorDetails, logAuthDiagnostic } from "../utils/authDiagnostics";
 // import { useRealtimeDatabaseHealthCheck } from "@/hooks/useRealtimeDatabaseHealthCheck";
@@ -761,6 +763,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const churchIntegrationsSlowRecoveryAttemptRef = useRef(0);
   const wasRealtimeConnectedRef = useRef(false);
   const location = useLocation();
+  const startsPresentationRuntime = shouldInitializePresentationRuntime(
+    location.pathname,
+  );
   const presenceSurface = useMemo(
     () => getPresenceSurface(location.pathname),
     [location.pathname]
@@ -1163,8 +1168,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         applyBootstrap(restoredSession.bootstrap);
-        if (isPackagedElectronRenderer() && restoredSession.humanApiToken) {
-          setHumanApiToken(restoredSession.humanApiToken);
+        if (usesHumanBearerAuthentication() && restoredSession.humanApiToken) {
+          await setHumanApiToken(restoredSession.humanApiToken);
         }
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
@@ -1193,7 +1198,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }, [recoverAuthSessionForApi]);
 
   const finalizeHumanSignIn = useCallback(
-    ({
+    async ({
       bootstrap,
       method,
       humanApiToken,
@@ -1210,14 +1215,14 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       applyBootstrap(bootstrap);
-      if (isPackagedElectronRenderer()) {
+      if (usesHumanBearerAuthentication()) {
         if (humanApiToken) {
-          setHumanApiToken(humanApiToken);
+          await setHumanApiToken(humanApiToken);
         } else {
-          clearHumanApiToken();
+          await clearHumanApiToken();
         }
       } else {
-        clearHumanApiToken();
+        await clearHumanApiToken();
       }
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
@@ -1799,10 +1804,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           if (restoredSession.bootstrap) {
             applyBootstrap(restoredSession.bootstrap);
             if (
-              isPackagedElectronRenderer() &&
+              usesHumanBearerAuthentication() &&
               restoredSession.humanApiToken
             ) {
-              setHumanApiToken(restoredSession.humanApiToken);
+              await setHumanApiToken(restoredSession.humanApiToken);
             }
             return Boolean(restoredSession.bootstrap.authenticated);
           }
@@ -2394,7 +2399,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       const keys = Object.keys(onValueRef.current);
       for (const key of keys) {
         const _key = key as keyof typeof onValueRef.current; // Define type
-        // unsubscribe from any previous listeners
+        const shouldListen = key === "serviceTimes" || startsPresentationRuntime;
+        if (!shouldListen) {
+          onValueRef.current[_key]?.();
+          onValueRef.current[_key] = undefined;
+          continue;
+        }
+        // Replace any previous subscription for the active runtime scope.
         onValueRef.current[_key]?.();
 
         const updatePath =
@@ -2519,6 +2530,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     sharedDataSessionScope,
     updateFromRemote,
     clearPresentationFirebaseListeners,
+    startsPresentationRuntime,
   ]);
 
   // Function to set up storage listener
@@ -2530,7 +2542,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
     const applyStorageValue = (key: string | null, newValue: string | null) => {
       if (!key || newValue == null) return;
-      const onValueKeys = Object.keys(onValueRef.current);
+      const onValueKeys = Object.keys(onValueRef.current).filter(
+        (candidate) => candidate === "serviceTimes" || startsPresentationRuntime,
+      );
       if (key === "serviceTimes" && loginState === "success") return;
       if (!onValueKeys.some((e) => e === key)) return;
       try {
@@ -2552,7 +2566,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     // Newly opened same-machine display windows (Electron shared partition) already
     // have the live snapshot in localStorage, but would otherwise wait on Firebase
     // (or the next controller transmit) before painting current content.
-    for (const key of Object.keys(onValueRef.current)) {
+    const listenerKeys = Object.keys(onValueRef.current).filter(
+      (key) => key === "serviceTimes" || startsPresentationRuntime,
+    );
+    for (const key of listenerKeys) {
       applyStorageValue(key, localStorage.getItem(key));
     }
 
@@ -2562,7 +2579,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     };
     storageListenerCleanupRef.current = cleanup;
     return cleanup;
-  }, [loginState, updateFromRemote]);
+  }, [loginState, updateFromRemote, startsPresentationRuntime]);
 
   // Function to refresh both listeners (exposed in context)
   const refreshPresentationListeners = useCallback(() => {
@@ -3026,7 +3043,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       if (response.bootstrap) {
         setPendingProviderRedirectState(null);
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -3103,7 +3120,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           desktopAuthSecret,
           exchangeCode,
         });
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -3257,7 +3274,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const pendingRedirect = getPendingProviderRedirectState();
           setPendingProviderRedirectState(null);
           setPendingDesktopEmailResendState(null);
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3335,7 +3352,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (response.bootstrap) {
           const completedMethod =
             consumePendingEmailCodeSignInMethod() ?? "password";
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3570,6 +3587,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     if (sessionKind === "display") {
       clearDisplayToken();
     }
+    await clearHumanApiToken();
     await signOutFirebaseAuth(getSharedDataAuth());
     setPendingEmailVerificationId(null);
     setPendingEmailVerificationEmail(null);

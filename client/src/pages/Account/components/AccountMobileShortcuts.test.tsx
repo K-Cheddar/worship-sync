@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider, useLocation } from "react-router-dom";
 import AccountMobileShortcuts from "./AccountMobileShortcuts";
@@ -37,22 +37,17 @@ const renderAt = (path: string) => {
 };
 
 describe("Account mobile navigation", () => {
-  it("shows exactly the three primary destinations and selects the active nested group", () => {
+  it("keeps account route tabs and leaves primary navigation to the shared shell", () => {
     renderAt("/account/workspace");
 
-    const primary = within(screen.getByRole("navigation", { name: "Primary navigation" }));
-    expect(primary.getAllByRole("link")).toHaveLength(3);
-    expect(primary.getByRole("link", { name: "Service Tools" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("navigation", { name: "Primary navigation" })).not.toBeInTheDocument();
     expect(screen.getByRole("navigation", { name: "Service Tools pages" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Workspace" })).toHaveAttribute("aria-selected", "true");
   });
 
-  it("opens each group's default page and routes secondary tabs with browser history support", async () => {
+  it("routes secondary tabs with browser history support", async () => {
     const user = userEvent.setup();
-    const utils = renderAt("/account/people");
-
-    await user.click(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Service Tools" }));
-    expect(screen.getByLabelText("Current path")).toHaveTextContent("/account/controllers");
+    const utils = renderAt("/account/controllers");
 
     await user.click(screen.getByRole("tab", { name: "Workspace" }));
     expect(screen.getByLabelText("Current path")).toHaveTextContent("/account/workspace");
@@ -76,7 +71,7 @@ describe("Account mobile navigation", () => {
 
     expect(screen.getByRole("navigation", { name: "Settings pages" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Data export" })).toHaveAttribute("aria-selected", "true");
-    expect(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("link", { name: "Settings" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("navigation", { name: "Primary navigation" })).not.toBeInTheDocument();
   });
 });
 

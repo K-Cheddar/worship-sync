@@ -1,8 +1,8 @@
 import { configureStore } from "@reduxjs/toolkit";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, useLocation } from "react-router-dom";
 import ServicePlanLibraryPicker from "./ServicePlanLibraryPicker";
 import { createNewSong } from "../../utils/itemUtil";
 import {
@@ -20,6 +20,10 @@ import { allDocsSlice } from "../../store/allDocsSlice";
 import { itemListSlice } from "../../store/itemListSlice";
 import { itemSlice } from "../../store/itemSlice";
 import { preferencesSlice } from "../../store/preferencesSlice";
+import {
+  getCreateItemDraftStorageKey,
+  resolveCreateItemDraftOwner,
+} from "../../utils/createItemDraftPersistence";
 
 jest.mock("../../utils/itemUtil", () => {
   const actual = jest.requireActual("../../utils/itemUtil");
@@ -137,21 +141,25 @@ const renderPicker = (
     initialQuery?: string;
     initialLyrics?: string;
     startInCreate?: boolean;
+    onSelectSong?: jest.Mock;
+    onClose?: jest.Mock;
     controllerContext?: ReturnType<typeof createMockControllerContext>;
+    globalContext?: ReturnType<typeof createMockGlobalContext>;
   } = {},
 ) => {
-  const onSelectSong = jest.fn();
-  const onClose = jest.fn();
   const {
+    onSelectSong = jest.fn(),
+    onClose = jest.fn(),
     controllerContext = createMockControllerContext(),
+    globalContext = createMockGlobalContext(),
     ...pickerProps
   } = props;
-  render(
+  const view = render(
     <Provider store={store}>
       <MemoryRouter initialEntries={["/services/plan-123"]}>
         <LocationProbe />
         <ControllerInfoContext.Provider value={controllerContext as never}>
-          <GlobalInfoContext.Provider value={createMockGlobalContext() as never}>
+          <GlobalInfoContext.Provider value={globalContext as never}>
             <ServicePlanLibraryPicker
               isOpen
               onClose={onClose}
@@ -163,13 +171,14 @@ const renderPicker = (
       </MemoryRouter>
     </Provider>,
   );
-  return { onSelectSong, onClose, store };
+  return { onSelectSong, onClose, store, ...view };
 };
 
 describe("ServicePlanLibraryPicker", () => {
   let getBoundingClientRectSpy: jest.SpyInstance;
 
   beforeEach(() => {
+    localStorage.clear();
     jest.clearAllMocks();
     mockCreateNewSong.mockResolvedValue({
       _id: "song-new",
@@ -225,6 +234,27 @@ describe("ServicePlanLibraryPicker", () => {
     });
   });
 
+  it("keeps existing-song attachment available while hiding song creation from view-only users", async () => {
+    const user = userEvent.setup();
+    const { onSelectSong } = renderPicker(createPickerStore(), {
+      globalContext: createMockGlobalContext({ access: "view" }),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
+    });
+    expect(screen.getByText("You can attach existing songs here. Your access does not allow song creation or editing.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Create a new song/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
+
+    await attachSongNamed(user, "Living Hope");
+    expect(onSelectSong).toHaveBeenCalledWith({
+      kind: "library",
+      songId: "song-1",
+      songName: "Living Hope",
+    });
+  });
+
   it("shows songs from allSongDocs before the cache loading flag settles (Teams session)", async () => {
     renderPicker(
       createPickerStore({ isItemCacheLoading: true }),
@@ -262,7 +292,7 @@ describe("ServicePlanLibraryPicker", () => {
 
     expect(screen.getAllByRole("button", { name: /View song details/i }).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Search external lyrics/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeInTheDocument();
     expect(
       screen.queryByRole("link", { name: /Create a new song/i }),
     ).not.toBeInTheDocument();
@@ -278,7 +308,7 @@ describe("ServicePlanLibraryPicker", () => {
       expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
     });
 
-    await user.type(screen.getByLabelText(/^Search/i), "Are You Lord");
+    await user.type(screen.getByRole("textbox", { name: "Search:" }), "Are You Lord");
 
     await waitFor(() => {
       expect(screen.queryByText(songTitleMatcher("Living Hope"))).not.toBeInTheDocument();
@@ -319,6 +349,114 @@ describe("ServicePlanLibraryPicker", () => {
     expect(screen.getByLabelText(/Song name/i)).toHaveValue("Appeal Song");
     expect(screen.getByLabelText(/^Lyrics/i)).toHaveValue("Come as you are");
     expect(screen.queryByText(songTitleMatcher("Living Hope"))).not.toBeInTheDocument();
+  });
+
+  it("preserves typed lyrics when opening props and physical database readiness change", async () => {
+    const user = userEvent.setup();
+    const store = createPickerStore();
+    const globalContext = createMockGlobalContext({ database: "northside_042" });
+    const pickerTree = (initialQuery: string, initialLyrics: string, db?: { name: string }) => (
+      <Provider store={store}>
+        <MemoryRouter initialEntries={["/services/plan-123"]}>
+          <LocationProbe />
+          <ControllerInfoContext.Provider value={createMockControllerContext({ db: db as never }) as never}>
+            <GlobalInfoContext.Provider value={globalContext as never}>
+              <ServicePlanLibraryPicker
+                isOpen
+                onClose={jest.fn()}
+                onSelectSong={jest.fn()}
+                startInCreate
+                initialQuery={initialQuery}
+                initialLyrics={initialLyrics}
+              />
+            </GlobalInfoContext.Provider>
+          </ControllerInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>
+    );
+    const view = render(pickerTree("New song", "Seed lyrics"));
+    const lyrics = screen.getByLabelText(/^Lyrics/i);
+    await user.clear(lyrics);
+    await user.type(lyrics, "Typed lyrics to preserve");
+
+    view.rerender(pickerTree(
+      "Changed prop",
+      "Changed seed",
+      { name: "worship-sync-northside_042" },
+    ));
+
+    expect(screen.getByLabelText(/Song name/i)).toHaveValue("New song");
+    expect(screen.getByLabelText(/^Lyrics/i)).toHaveValue("Typed lyrics to preserve");
+    expect(store.getState().createItem.text).toBe("Typed lyrics to preserve");
+  });
+
+  it("keeps the picker open while an attachment is pending and reports failure", async () => {
+    const user = userEvent.setup();
+    let finishAttach!: (value?: void) => void;
+    const onSelectSong = jest.fn(() => new Promise<void>((resolve) => { finishAttach = resolve; }));
+    const onClose = jest.fn();
+    const view = renderPicker(createPickerStore(), { onSelectSong, onClose });
+
+    await attachSongNamed(user, "Living Hope");
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Close modal" })).toBeDisabled();
+
+    await act(async () => finishAttach());
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    view.unmount();
+
+    const rejectedSelect = jest.fn().mockRejectedValue(new Error("plan save failed"));
+    const utils = renderPicker(createPickerStore(), { onSelectSong: rejectedSelect });
+    await attachSongNamed(user, "Living Hope");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not attach this song. Try again.");
+    expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
+    utils.unmount();
+  });
+
+  it("protects a current draft when browser back tries to close the picker", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({ idx: 0 }, "", "/services");
+    window.history.pushState({ idx: 1 }, "", "/services/plan-123");
+    const globalContext = createMockGlobalContext({
+      churchId: "northside-church",
+      userId: "operator-42",
+      database: "northside_042",
+    });
+    const owner = resolveCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      databaseKey: globalContext.database,
+      context: "service-plan-song:/services/plan-123",
+    });
+    const store = createPickerStore();
+    store.dispatch(createItemSlice.actions.setCreateItem({
+      ...initialCreateItemState,
+      name: "Unfinished song",
+      text: "Lyrics to keep",
+      draftOwnerKey: getCreateItemDraftStorageKey(owner),
+    }));
+    const onClose = jest.fn();
+    render(
+      <Provider store={store}>
+        <BrowserRouter>
+          <LocationProbe />
+          <ControllerInfoContext.Provider value={createMockControllerContext() as never}>
+            <GlobalInfoContext.Provider value={globalContext as never}>
+              <ServicePlanLibraryPicker isOpen onClose={onClose} onSelectSong={jest.fn()} />
+            </GlobalInfoContext.Provider>
+          </ControllerInfoContext.Provider>
+        </BrowserRouter>
+      </Provider>,
+    );
+
+    await act(async () => window.history.back());
+    expect(await screen.findByRole("dialog", { name: "Unfinished song draft" })).toBeInTheDocument();
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
+    await user.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
+    window.history.replaceState(null, "", "/");
   });
 
   it("creates a new library song through CreateItem and attaches it", async () => {
@@ -377,7 +515,7 @@ describe("ServicePlanLibraryPicker", () => {
     expect(store.getState().createItem).toEqual(draftBefore);
     expect(onSelectSong).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Create and attach" }));
-    await user.click(screen.getByRole("button", { name: "Attach Living Hope" }));
+    await user.click(screen.getByRole("button", { name: "Attach existing song Living Hope" }));
     expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
     expect(onSelectSong).toHaveBeenCalledTimes(1);
     expect(onSelectSong).toHaveBeenCalledWith({ kind: "library", songId: "song-1", songName: "Living Hope", key: "F" });

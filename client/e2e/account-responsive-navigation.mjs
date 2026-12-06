@@ -116,16 +116,19 @@ try {
   await page.getByRole('heading', { name: 'People' }).waitFor();
   const mobilePrimary = page.getByRole('navigation', { name: 'Primary navigation' });
   assert.equal(await mobilePrimary.getByRole('link').count(), 3, 'mobile bottom bar must have exactly three destinations');
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Access' }).getAttribute('aria-current'), 'page');
+  for (const label of ['Home', 'Songs', 'More']) assert.equal(await mobilePrimary.getByRole('link', { name: label, exact: true }).count(), 1);
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page');
   const pendingToolbar = page.locator('[data-app-toolbar]');
-  await mobilePrimary.getByRole('link', { name: 'Service Tools' }).click();
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Controllers' }).click();
   await page.getByRole('navigation', { name: 'Service Tools pages' }).getByRole('tab', { name: 'Controllers' }).waitFor();
   await page.getByRole('status', { name: 'Loading controllers' }).waitFor();
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Service Tools' }).getAttribute('aria-current'), 'page', 'group selection should update before the controller import resolves');
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page', 'secondary navigation should retain the More destination');
   assert.equal(await page.getByRole('tab', { name: 'Controllers' }).getAttribute('aria-selected'), 'true', 'secondary selection should update before the controller import resolves');
-  await mobilePrimary.getByRole('link', { name: 'Settings' }).click();
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Branding' }).click();
   await page.getByRole('status', { name: 'Loading branding' }).waitFor();
-  assert.equal(await mobilePrimary.getByRole('link', { name: 'Settings' }).getAttribute('aria-current'), 'page', 'latest group selection should win while imports are pending');
+  assert.equal(await mobilePrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await page.getByRole('tab', { name: 'Branding' }).getAttribute('aria-selected'), 'true');
   await page.request.get('http://127.0.0.1:3108/__e2e/release-controllers');
   await page.getByRole('status', { name: 'Loading branding' }).waitFor();
@@ -152,7 +155,8 @@ try {
   assert.equal(await page.getByRole('dialog', { name: 'Menu' }).count(), 0, 'the mobile menu should close after navigation is accepted');
   await page.request.get('http://127.0.0.1:3108/__e2e/release-setup');
   await page.getByRole('heading', { name: 'Devices & security' }).waitFor();
-  await mobilePrimary.getByRole('link', { name: 'Service Tools' }).click();
+  await page.getByRole('button', { name: 'Open menu' }).click();
+  await page.getByRole('dialog', { name: 'Menu' }).getByRole('link', { name: 'Controllers' }).click();
   await page.getByRole('heading', { name: 'Controllers' }).waitFor();
   assert.equal(await page.getByRole('status', { name: 'Loading controllers' }).count(), 0, 'a warm route should render without a lingering skeleton');
   assert.equal(await page.locator('[data-app-toolbar]').getByRole('heading').count(), 0, 'mobile toolbar should omit the redundant page title');
@@ -228,7 +232,9 @@ try {
 
   await page.goto('http://127.0.0.1:3108/account-navigation#/account/workspace?denied=1');
   await page.getByText('You need admin access to manage this church.').waitFor();
-  assert.equal(await page.getByRole('navigation', { name: 'Primary navigation' }).count(), 0, 'restricted users must not receive the new shortcuts');
+  const restrictedPrimary = page.getByRole('navigation', { name: 'Primary navigation' });
+  for (const label of ['Home', 'Songs', 'More']) assert.equal(await restrictedPrimary.getByRole('link', { name: label, exact: true }).count(), 1, 'the shared app destinations remain available outside the restricted administration section');
+  assert.equal(await restrictedPrimary.getByRole('link', { name: 'More', exact: true }).getAttribute('aria-current'), 'page');
   assert.equal(await page.getByRole('navigation', { name: 'Church administration sections' }).count(), 0, 'restricted users must not receive administration links');
 
   for (const [width, height] of [[375, 812], [390, 844], [768, 1024], [844, 600], [1024, 768], [1440, 900]]) {

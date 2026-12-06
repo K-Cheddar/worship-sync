@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { isStandaloneDisplayMode } from "../utils/platform";
 
 type BeforeInstallPromptEvent = Event & {
   prompt: () => Promise<void>;
@@ -11,17 +12,6 @@ type BeforeInstallPromptEvent = Event & {
  * and the option would not return when navigating back without a full reload.
  */
 let cachedBeforeInstallPrompt: BeforeInstallPromptEvent | null = null;
-
-const isStandaloneDisplayMode = (): boolean => {
-  if (typeof window === "undefined") return false;
-  if (typeof window.matchMedia === "function") {
-    if (window.matchMedia("(display-mode: standalone)").matches) {
-      return true;
-    }
-  }
-  const nav = window.navigator as Navigator & { standalone?: boolean };
-  return nav.standalone === true;
-};
 
 /** Safari < 14 use addListener/removeListener; modern browsers use addEventListener. */
 const subscribeMediaQueryChange = (
@@ -43,12 +33,13 @@ const subscribeMediaQueryChange = (
  * Captures Chromium's beforeinstallprompt for adding the site as an installed PWA.
  * iOS Safari does not fire this event; users add to the home screen from the share menu.
  */
-export const usePwaInstallPrompt = () => {
+export const usePwaInstallPrompt = (enabled = true) => {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(() => cachedBeforeInstallPrompt);
   const [isStandalone, setIsStandalone] = useState(isStandaloneDisplayMode);
 
   useEffect(() => {
+    if (!enabled) return undefined;
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
       const event = e as BeforeInstallPromptEvent;
@@ -61,25 +52,26 @@ export const usePwaInstallPrompt = () => {
     }
     return () =>
       window.removeEventListener("beforeinstallprompt", onBeforeInstall);
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
+    if (!enabled || typeof window.matchMedia !== "function") return undefined;
     const mq = window.matchMedia("(display-mode: standalone)");
     const onChange = () => setIsStandalone(isStandaloneDisplayMode());
     return subscribeMediaQueryChange(mq, onChange);
-  }, []);
+  }, [enabled]);
 
   const installPwa = useCallback(async () => {
+    if (!enabled) return;
     const prompt = cachedBeforeInstallPrompt;
     if (!prompt) return;
     await prompt.prompt();
     await prompt.userChoice;
     cachedBeforeInstallPrompt = null;
     setDeferredPrompt(null);
-  }, []);
+  }, [enabled]);
 
-  const canShowInstall = !isStandalone && deferredPrompt !== null;
+  const canShowInstall = enabled && !isStandalone && deferredPrompt !== null;
 
   return { canShowInstall, installPwa, isStandalone };
 };

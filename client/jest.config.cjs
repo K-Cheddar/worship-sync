@@ -2,6 +2,7 @@ module.exports = {
   preset: "ts-jest",
   testEnvironment: "jsdom",
   setupFiles: ["<rootDir>/jest.domPolyfills.cjs"],
+  testPathIgnorePatterns: ["/node_modules/", "<rootDir>/mobile-poc/"],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/src/$1",
     "\\.(css|less|scss|sass)$": "identity-obj-proxy",

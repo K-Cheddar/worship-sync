@@ -35,6 +35,8 @@ type ViewSongSectionsDrawerProps = {
   searchHighlight?: string;
   /** Opens the shared details sheet directly in edit mode for controller entry points. */
   initialMode?: "view" | "edit";
+  /** Hides the drawer's editing actions when embedded in a selection-only workflow. */
+  allowEditing?: boolean;
   /** Override persistence when the caller owns the active editor state. */
   onSave?: (payload: ItemDetailsSavePayload) => void | Promise<void>;
   /** Override the default successful-save transition back to read-only details. */
@@ -50,6 +52,7 @@ const ViewSongSectionsDrawer = ({
   isOpen,
   searchHighlight,
   initialMode = "view",
+  allowEditing = true,
   onSave,
   onSaveSuccess,
   onUploadSongAudio: onUploadSongAudioOverride,
@@ -71,7 +74,7 @@ const ViewSongSectionsDrawer = ({
   const [isEditing, setIsEditing] = useState(false);
   const [isEditingLyrics, setIsEditingLyrics] = useState(false);
   const previousSongIdRef = useRef<string | null>(null);
-  const canEdit = Boolean(db && (access === "full" || access === "music"));
+  const canEdit = allowEditing && Boolean(db && (access === "full" || access === "music"));
 
   useEffect(() => {
     if (!song) {
@@ -89,8 +92,8 @@ const ViewSongSectionsDrawer = ({
   }, [song]);
 
   useEffect(() => {
-    setIsEditing(isOpen && initialMode === "edit");
-  }, [initialMode, isOpen, song?._id]);
+    setIsEditing(isOpen && allowEditing && initialMode === "edit");
+  }, [allowEditing, initialMode, isOpen, song?._id]);
 
   useEffect(() => {
     if (!isOpen) {

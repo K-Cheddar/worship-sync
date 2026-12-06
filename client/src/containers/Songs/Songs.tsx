@@ -1,5 +1,25 @@
+import type { NormalizedLrclibTrack } from "../../utils/lrclib";
+import type { LibraryUsageContext } from "../../types";
 import ItemLibrary from "../ItemLibrary/ItemLibrary";
 
-const Songs = () => <ItemLibrary routeFilter="song" />;
+const Songs = ({
+  usageContext = "controller-item-library",
+  onCreateNew,
+  onCreateFromExternal,
+  songToOpen,
+}: {
+  usageContext?: Exclude<LibraryUsageContext, "selection">;
+  onCreateNew?: () => void;
+  onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  songToOpen?: { songId: string; requestId: number } | null;
+} = {}) => (
+  <ItemLibrary
+    usageContext={usageContext}
+    routeFilter="song"
+    onCreateNew={onCreateNew}
+    onCreateFromExternal={onCreateFromExternal}
+    songToOpen={songToOpen}
+  />
+);
 
 export default Songs;

@@ -1,5 +1,5 @@
 import Modal from "../../components/Modal/Modal";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { getChurchResource, getChurchResourceUrl, listChurchResources } from "../../api/auth";
@@ -9,6 +9,7 @@ import type { ServicePlanElement } from "../../types/servicePlan";
 
 let mockSongDocs: Array<Record<string, unknown>> = [];
 let mockAllFreeFormDocs: Array<{ _id: string; name: string; type: string; slides: unknown[] }> = [];
+let mockPickerProps: Record<string, any> | null = null;
 const mockGetChurchResource = jest.mocked(getChurchResource);
 const mockGetChurchResourceUrl = jest.mocked(getChurchResourceUrl);
 const mockListChurchResources = jest.mocked(listChurchResources);
@@ -26,7 +27,10 @@ jest.mock("../../api/auth", () => ({
 
 jest.mock("./ServicePlanLibraryPicker", () => ({
   __esModule: true,
-  default: () => null,
+  default: (props: Record<string, any>) => {
+    mockPickerProps = props;
+    return null;
+  },
 }));
 
 jest.mock("./ServicePlanCustomDocumentPicker", () => ({
@@ -73,11 +77,113 @@ const element = (overrides: Partial<ServicePlanElement> = {}): ServicePlanElemen
 
 describe("ServicePlanContentPanel resources", () => {
   beforeEach(() => {
+    mockPickerProps = null;
     mockSongDocs = [];
     mockAllFreeFormDocs = [];
     mockGetChurchResource.mockReset();
     mockGetChurchResourceUrl.mockReset();
     mockListChurchResources.mockReset();
+  });
+
+  it("keeps a pending song picker open and rejects attachment to a changed plan element", async () => {
+    const user = userEvent.setup();
+    const onUpdate = jest.fn();
+    const { rerender } = render(
+      <ServicePlanContentPanel element={element()} allowEdit onUpdate={onUpdate} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Add song" }));
+    expect(mockPickerProps?.isOpen).toBe(true);
+
+    act(() => mockPickerProps?.onBusyChange(true));
+    rerender(
+      <ServicePlanContentPanel element={element({ id: "element-2" })} allowEdit onUpdate={onUpdate} />,
+    );
+
+    expect(mockPickerProps?.isOpen).toBe(true);
+    await expect(mockPickerProps?.onSelectSong({
+      kind: "library",
+      songId: "song-new",
+      songName: "New song",
+    })).rejects.toThrow("The selected plan item or account changed while the song was being created.");
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it("attaches a newly saved song to the latest element song list through the latest update callback", async () => {
+    const user = userEvent.setup();
+    const staleUpdate = jest.fn();
+    const latestUpdate = jest.fn();
+    const existingSong = { id: "ref-existing", kind: "library" as const, songId: "song-existing", songName: "Existing song" };
+    const concurrentlyAddedSong = { id: "ref-concurrent", kind: "library" as const, songId: "song-concurrent", songName: "Concurrent song" };
+    const createdSong = { kind: "library" as const, songId: "song-created", songName: "Created song" };
+    const { rerender } = render(
+      <ServicePlanContentPanel
+        element={element({ songRefs: [existingSong] })}
+        allowEdit
+        onUpdate={staleUpdate}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Add song" }));
+    const callbackCapturedBeforeConcurrentChange = mockPickerProps?.onSelectSong;
+    expect(callbackCapturedBeforeConcurrentChange).toEqual(expect.any(Function));
+
+    rerender(
+      <ServicePlanContentPanel
+        element={element({ songRefs: [existingSong, concurrentlyAddedSong] })}
+        allowEdit
+        onUpdate={latestUpdate}
+      />,
+    );
+
+    await act(async () => callbackCapturedBeforeConcurrentChange?.(createdSong));
+
+    expect(staleUpdate).not.toHaveBeenCalled();
+    expect(latestUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      songRefs: [
+        existingSong,
+        concurrentlyAddedSong,
+        expect.objectContaining({ songId: "song-created", songName: "Created song" }),
+      ],
+    }));
+  });
+
+  it.each([
+    { label: "church", ownerChanges: { churchId: "church-b" } },
+    { label: "account", ownerChanges: { userId: "user-b", database: "database-b" } },
+  ])("rejects a deferred song attachment after the $label changes", async ({ ownerChanges }) => {
+    const user = userEvent.setup();
+    const onUpdate = jest.fn();
+    const owner = {
+      churchId: "church-a",
+      database: "database-a",
+      userId: "user-a",
+      hostId: "host-a",
+      sessionKind: "human",
+      loginState: "success",
+    };
+    const renderPanel = (currentOwner: typeof owner) => (
+      <GlobalInfoContext.Provider value={currentOwner as never}>
+        <ServicePlanContentPanel
+          element={element()}
+          attachmentScopeKey="service-plan-a"
+          allowEdit
+          onUpdate={onUpdate}
+        />
+      </GlobalInfoContext.Provider>
+    );
+    const view = render(renderPanel(owner));
+
+    await user.click(screen.getByRole("button", { name: "Add song" }));
+    const callbackCapturedBeforeOwnerChange = mockPickerProps?.onSelectSong;
+    expect(callbackCapturedBeforeOwnerChange).toEqual(expect.any(Function));
+    view.rerender(renderPanel({ ...owner, ...ownerChanges }));
+
+    await expect(callbackCapturedBeforeOwnerChange!({
+      kind: "library",
+      songId: "song-created",
+      songName: "Created song",
+    })).rejects.toThrow("The selected plan item or account changed while the song was being created.");
+    expect(onUpdate).not.toHaveBeenCalled();
   });
 
   it("saves and clears an event-label override without requiring opt-in", async () => {

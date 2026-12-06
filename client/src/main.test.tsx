@@ -36,6 +36,7 @@ const expectEmpty = () => {
 
 beforeEach(() => {
   jest.resetModules();
+  jest.dontMock("./utils/authStorage");
   jest.useFakeTimers();
   jest.clearAllMocks();
   sessionStorage.clear();
@@ -128,6 +129,24 @@ it("stays empty at terminal post-reload failure, reports diagnostics, and stops 
   expect(mockScope.setTag).toHaveBeenCalledWith("recovery_outcome", "exhausted");
   await act(async () => { jest.advanceTimersByTime(60_000); });
   expect(mockOperator).toHaveBeenCalledTimes(2);
+});
+
+it("shows startup recovery when native auth storage initialization fails", async () => {
+  jest.doMock("./utils/authStorage", () => ({
+    initializeAuthStorage: jest.fn().mockRejectedValue(
+      new Error("Native secure storage initialization failed"),
+    ),
+  }));
+
+  await start("/#/home");
+
+  expect(screen.getByRole("alert")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Reload page" })).toBeInTheDocument();
+  expect(screen.queryByText("Getting WorshipSync ready")).not.toBeInTheDocument();
+  expect(mockOperator).not.toHaveBeenCalled();
+  expect(mockCapture).toHaveBeenCalledWith(
+    expect.objectContaining({ message: "Native secure storage initialization failed" }),
+  );
 });
 
 it("reports non-module startup failures without painting recovery UI on a display", async () => {

@@ -1,4 +1,4 @@
-import { getApiBasePath } from "../../utils/environment";
+import { getApiUrl } from "../../utils/environment";
 
 export interface EventData {
   elementType: string;
@@ -109,7 +109,7 @@ export interface ServicePlanningImportData {
 
 export const getNamesFromUrl = async (url: string): Promise<EventData[]> => {
   const response = await fetch(
-    `${getApiBasePath()}api/getEventDetails?url=${encodeURIComponent(url)}`,
+    getApiUrl(`api/getEventDetails?url=${encodeURIComponent(url)}`),
   );
   const textHtml = await response.text();
 
@@ -127,7 +127,7 @@ export const getServicePlanningImportDataFromUrl = async (
   url: string,
 ): Promise<ServicePlanningImportData> => {
   const response = await fetch(
-    `${getApiBasePath()}api/getEventDetails?url=${encodeURIComponent(url)}`,
+    getApiUrl(`api/getEventDetails?url=${encodeURIComponent(url)}`),
   );
   const textHtml = await response.text();
   return parseServicePlanningImportFromHtml(textHtml);

@@ -1,6 +1,7 @@
 import {
-  getApiBasePath,
+  getApiUrl,
   isPackagedElectronRenderer,
+  usesHumanBearerAuthentication,
 } from "../utils/environment";
 import type { VolunteerAvailabilityRequest, VolunteerBulkResult } from "../pages/myScheduleOperations";
 import {
@@ -206,7 +207,7 @@ export const authenticatedApiFetch = (
   setHeader("Content-Type", "application/json");
   mergeHeaders(options.headers);
   mergeHeaders(extraHeaders);
-  if (isPackagedElectronRenderer() && humanToken) {
+  if (usesHumanBearerAuthentication() && humanToken) {
     setHeader("Authorization", `Bearer ${humanToken}`);
   }
   if (workstationToken) setHeader("x-workstation-token", workstationToken);
@@ -214,11 +215,25 @@ export const authenticatedApiFetch = (
     setHeader("x-csrf-token", csrfToken);
   }
 
-  return fetch(`${getApiBasePath()}${path}`, {
+  return fetch(getApiUrl(path), {
     credentials: "include",
     ...options,
     headers,
   });
+};
+
+/** Retry a direct authenticated API request after refreshing a native bearer. */
+export const authenticatedApiFetchWithRecovery = async (
+  path: string,
+  options: RequestInit = {},
+  extraHeaders?: Record<string, string>,
+): Promise<Response> => {
+  const response = await authenticatedApiFetch(path, options, extraHeaders);
+  if (response.status !== 401 || !usesHumanBearerAuthentication()) {
+    return response;
+  }
+  if (!(await requestAuthRecovery())) return response;
+  return authenticatedApiFetch(path, options, extraHeaders);
 };
 
 const performApiRequest = async <T>(

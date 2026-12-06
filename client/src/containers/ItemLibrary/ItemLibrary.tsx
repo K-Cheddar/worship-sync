@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useContext, useEffect, useMemo } from "react";
 import { useLocation } from "react-router-dom";
 import { useDispatch, useSelector } from "../../hooks";
 import FilteredItems from "../../components/FilteredItems/FilteredItems";
@@ -10,7 +10,10 @@ import { selectUnifiedItemLibrary } from "../../store/itemLibrarySelectors";
 import { RootState } from "../../store/store";
 import { NEXT_SERVICE_UPCOMING_REFRESH_GRACE_MS, SERVICE_TIME_COUNTDOWN_ID } from "../../constants/nextServiceTimer";
 import useDisplayedUpcomingService from "../../hooks/useDisplayedUpcomingService";
-import type { DBItem } from "../../types";
+import type { DBItem, LibraryUsageContext } from "../../types";
+import type { NormalizedLrclibTrack } from "../../utils/lrclib";
+import { ControllerInfoContext } from "../../context/controllerInfo";
+import { useControllerBasePath } from "../../context/activeController";
 
 const routeFilterBySegment: Record<string, LibraryFilter> = {
   songs: "song",
@@ -31,15 +34,28 @@ const filterLabel: Record<LibraryFilter, string> = {
 };
 
 type ItemLibraryProps = {
+  usageContext?: Exclude<LibraryUsageContext, "selection">;
   /** Keeps directly rendered legacy containers aligned with their route. */
   routeFilter?: LibraryFilter;
+  onCreateNew?: () => void;
+  onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  songToOpen?: { songId: string; requestId: number } | null;
 };
 
-const ItemLibrary = ({ routeFilter }: ItemLibraryProps) => {
+const ItemLibrary = ({
+  usageContext = "controller-item-library",
+  routeFilter,
+  onCreateNew,
+  onCreateFromExternal,
+  songToOpen,
+}: ItemLibraryProps) => {
   const dispatch = useDispatch();
   const location = useLocation();
+  const controllerInfo = useContext(ControllerInfoContext);
+  const controllerBasePath = useControllerBasePath();
   const library = useSelector(selectUnifiedItemLibrary);
   const isItemCacheLoading = useSelector((state) => !state.allDocs.isInitialized);
+  const libraryError = useSelector((state) => state.allDocs.error);
   const {
     libraryFilter,
     librarySearchValue,
@@ -56,10 +72,37 @@ const ItemLibrary = ({ routeFilter }: ItemLibraryProps) => {
   const routeFilterFromLocation =
     routeFilterBySegment[pathSegments[pathSegments.length - 1] ?? ""];
   const routeFilterForPage = routeFilterFromLocation ?? routeFilter;
+  const isStandaloneSongLibrary = usageContext === "standalone-song-library";
+  const effectiveLibraryFilter = isStandaloneSongLibrary ? "song" : libraryFilter;
+  const initialSyncStages = new Set([
+    "preparing-local-database",
+    "preparing-local-database-and-connecting",
+    "preparing-local-database-and-reconnecting",
+    "connecting-to-server",
+    "preparing-database-sync",
+    "synchronizing-database-content",
+    "finalizing-initialization",
+  ]);
+  const isInitialContentSyncing = Boolean(
+    controllerInfo && !controllerInfo.bootstrapReady &&
+    initialSyncStages.has(controllerInfo.startupInfo.stage),
+  );
+  const libraryLoadFailed = Boolean(libraryError || controllerInfo?.startupInfo.failure);
+  const isLibraryLoading = !libraryLoadFailed &&
+    (isItemCacheLoading || (library.length === 0 && isInitialContentSyncing)) &&
+    library.length === 0;
+  const isBackgroundSyncing = library.length > 0 && Boolean(
+    controllerInfo && (
+      controllerInfo.connectionStatus.status === "retrying" ||
+      controllerInfo.startupInfo.stage === "synchronizing-database-content"
+    ),
+  );
 
   useEffect(() => {
-    if (routeFilterForPage) dispatch(setLibraryFilter(routeFilterForPage));
-  }, [dispatch, location.pathname, routeFilterForPage]);
+    if (!isStandaloneSongLibrary && routeFilterForPage) {
+      dispatch(setLibraryFilter(routeFilterForPage));
+    }
+  }, [dispatch, isStandaloneSongLibrary, location.pathname, routeFilterForPage]);
 
   const services = useSelector(
     (state: RootState) => state.undoable.present.serviceTimes.list,
@@ -95,15 +138,28 @@ const ItemLibrary = ({ routeFilter }: ItemLibraryProps) => {
       <FilteredItems
         list={library}
         type="all"
-        heading={filterHeading[libraryFilter]}
-        label={filterLabel[libraryFilter]}
-        isLoading={isItemCacheLoading && library.length === 0}
+        heading={filterHeading[effectiveLibraryFilter]}
+        label={filterLabel[effectiveLibraryFilter]}
+        isLoading={isLibraryLoading}
+        libraryError={libraryError || (controllerInfo?.startupInfo.failure ? "startup-failure" : null)}
+        isBackgroundSyncing={isBackgroundSyncing}
+        onRetryLibrarySync={controllerInfo?.pullFromRemote}
         allDocs={allDocs}
         searchValue={librarySearchValue}
         setSearchValue={(value) => dispatch(setLibrarySearchValue(value))}
-        libraryFilter={libraryFilter}
-        onLibraryFilterChange={(filter) => dispatch(setLibraryFilter(filter))}
-        pinnedTopContent={libraryFilter === "timer" ? pinnedTopContent : undefined}
+        libraryFilter={effectiveLibraryFilter}
+        onLibraryFilterChange={isStandaloneSongLibrary
+          ? undefined
+          : (filter) => dispatch(setLibraryFilter(filter))}
+        usageContext={usageContext}
+        hideHeading={isStandaloneSongLibrary}
+        onCreateNew={onCreateNew}
+        onCreateFromExternal={onCreateFromExternal}
+        songToOpen={songToOpen}
+        draftContext={isStandaloneSongLibrary
+          ? "song-library"
+          : `controller:${controllerBasePath}`}
+        pinnedTopContent={effectiveLibraryFilter === "timer" ? pinnedTopContent : undefined}
       />
     </ErrorBoundary>
   );
