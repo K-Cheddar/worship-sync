@@ -1,8 +1,9 @@
 import { canAuthorizeHistoricalEmail } from "../../../../../shared/schedulingAutomationPolicy";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
-import Modal from "../../../components/Modal/Modal";
 import Select from "../../../components/Select/Select";
+import TeamsNavigationLink from "./TeamsNavigationLink";
+import ChurchMessagingStatusPanel from "./ChurchMessagingStatusPanel";
 import { Link } from "react-router-dom";
 import {
   getSchedulingCycle,
@@ -40,6 +41,38 @@ type PlannedCycle = {
   requestTiming?: { eligible: boolean; status: string; reason: string | null } | null;
 };
 
+const channelLabel = (channel: string | null | undefined) => channel === "email" ? "Email"
+  : channel === "sms" ? "Text message"
+    : channel === "both" ? "Email and text messages" : "Off";
+
+const isNotificationAction = (action: SchedulingCycleAction) => [
+  "availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification",
+  "assignment_confirmation_follow_up", "upcoming_service_reminder",
+].includes(action.actionType);
+
+const getTimelineActionStatus = (action: SchedulingCycleAction) => {
+  if (action.requiresPreparationAuthorization || (action.requiresCatchUpAuthorization && canAuthorizeHistoricalEmail(action))) return "Needs attention";
+  if (action.state === "manual") return "Waiting for leader review";
+  if (["skipped", "canceled"].includes(action.state)) return "Skipped";
+  if (["review_required", "permanent_failure"].includes(action.state)) return "Needs attention";
+  if (action.state === "retryable_failure") return "Waiting to retry";
+  if (action.state === "claimed") return "In progress";
+  if (action.state === "completed") {
+    const result = action.result || {};
+    const needsReview = Number(result.failedCount || 0) + Number(result.emailFailedCount || 0) +
+      Number(result.smsFailedCount || 0) + Number(result.uncertainCount || 0) +
+      Number(result.emailUncertainCount || 0) + Number(result.emailReviewRequiredCount || 0) +
+      Number(result.smsUncertainCount || 0) + Number(result.smsReviewRequiredCount || 0);
+    if (isNotificationAction(action) && needsReview) return "Needs attention";
+    if (action.actionType === "prepare_schedule_draft") return "Waiting for leader review";
+    return "Completed";
+  }
+  if (!action.enabled) return "Disabled";
+  if (["planned", "pending"].includes(action.state)) return "Scheduled";
+  return "Needs attention";
+};
+type SchedulingAutomationPresentation = "summary" | "page";
+
 const actionTitles: Record<string, string> = {
   availability_request: "Request availability",
   availability_email_delivery: "Deliver initial availability requests",
@@ -49,6 +82,9 @@ const actionTitles: Record<string, string> = {
   prepare_schedule_draft: "Prepare the schedule draft",
   draft_ready_notification: "Notify leaders the draft is ready",
   manual_review_and_publish: "Review and publish",
+  assignment_confirmation_follow_up: "Follow up on unanswered assignments",
+  upcoming_service_reminder: "Remind volunteers before service",
+  published_schedule_assignment_notification: "Notify volunteers after publication",
 };
 
 const formatPlainDate = (date: string, includeYear = false) => {
@@ -76,6 +112,32 @@ const cycleFromSaved = (cycle: SchedulingCycleRecord, actions: SchedulingCycleAc
 
 const cloneSettings = (settings: SchedulingAutomationSettings): SchedulingAutomationSettings => ({ ...settings });
 
+const validateSchedulingTiming = (settings: SchedulingAutomationSettings | null | undefined) => {
+  if (!settings) return "";
+  const values: Array<[number, number, number, string]> = [
+    [settings.preparationDay, 1, 31, "Preparation day"],
+    [settings.availabilityRequestLeadDays, 1, 60, "Availability request timing"],
+    [settings.followUpAfterDays, 1, 14, "Availability follow-up timing"],
+    [settings.leaderSummaryAfterDays, 1, 14, "Leader summary timing"],
+    [settings.availabilityResponseLeadDays, 1, 14, "Availability response deadline"],
+  ];
+  const outOfRange = values.find(([value, min, max]) => !Number.isInteger(value) || value < min || value > max);
+  if (outOfRange) return `${outOfRange[3]} must be between ${outOfRange[1]} and ${outOfRange[2]} days.`;
+  for (const [value, label] of [
+    [settings.assignmentConfirmationFollowUpAfterDays, "Assignment confirmation follow-up timing"],
+    [settings.upcomingServiceReminderAfterDays, "Upcoming service reminder timing"],
+  ] as const) {
+    if (value !== undefined && (!Number.isInteger(value) || value < 1 || value > 14)) {
+      return `${label} must be between 1 and 14 days.`;
+    }
+  }
+  const requiredLead = settings.followUpAfterDays + settings.leaderSummaryAfterDays + settings.availabilityResponseLeadDays;
+  if (settings.availabilityRequestLeadDays <= requiredLead) {
+    return `Request availability at least ${requiredLead + 1} days before preparation so follow-up, leader summary, and the response deadline fit.`;
+  }
+  return "";
+};
+
 const channelIncludes = (channel: NotificationChannel | null | undefined, selected: "email" | "sms") =>
   channel === selected || channel === "both";
 
@@ -89,10 +151,12 @@ const SettingsFields = ({
   settings,
   disabled,
   onChange,
+  validationError,
 }: {
   settings: SchedulingAutomationSettings;
   disabled: boolean;
   onChange: (next: SchedulingAutomationSettings) => void;
+  validationError?: string;
 }) => (
   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
     <label className="flex flex-col gap-1 text-sm text-gray-200">
@@ -124,7 +188,8 @@ const SettingsFields = ({
         />
         <span>days before preparation</span>
       </span>
-      <span className="text-xs text-gray-400">Follow-up and leader summary are calculated from this date.</span>
+      <span className="text-xs text-gray-400">Requests open {settings.availabilityRequestLeadDays} days before preparation; follow-up follows after {settings.followUpAfterDays} days, then the leader summary after {settings.leaderSummaryAfterDays} more days. Replies close {settings.availabilityResponseLeadDays} days before preparation.</span>
+      {validationError ? <span role="alert" className="text-xs text-amber-200">{validationError}</span> : null}
     </label>
     <label className="flex flex-col gap-1 text-sm text-gray-200">
       <span>Follow-up nonresponders</span>
@@ -190,27 +255,40 @@ const SettingsFields = ({
   </div>
 );
 
-const UpcomingServiceReminderSummary = ({ summary }: {
-  summary?: NonNullable<SchedulingAutomationResponse["upcomingServiceReminderSummary"]>;
-}) => summary ? (
-  <p className="mt-3 text-xs leading-5 text-gray-400" aria-label="Upcoming service reminder activity">
-    Past and next {summary.windowDays} days: {summary.queuedMessageCount} queued messages for {summary.queuedRecipientCount} recipients
-    ({summary.queuedAssignmentCount} positions); provider accepted {summary.providerAcceptedMessageCount} messages
-    ({summary.providerAcceptedAssignmentCount} positions); {summary.suppressedMessageCount} suppressed or skipped messages
-    ({summary.suppressedAssignmentCount} positions); {summary.retryableMessageCount} retryable; {summary.uncertainMessageCount} need review.
-    {summary.nextDueAt ? ` Next due ${new Date(summary.nextDueAt).toLocaleString()}.` : " No reminders are queued."}
-    {summary.commonReasons.length ? ` Common reasons: ${summary.commonReasons.map((row) => `${row.reason} (${row.count})`).join("; ")}.` : ""}
-    {summary.truncated ? " Activity is capped at 500 actions." : " Provider acceptance does not confirm inbox delivery."}
-  </p>
-) : null;
-
-const PublishedScheduleSmsReadiness = ({ data }: { data: SchedulingAutomationResponse }) => (
-  <div className="mt-2 text-xs leading-5 text-gray-400" aria-label="Automatic SMS readiness">
-    <p>Church authorization: {data.defaults.automaticSmsDeliveryEnabled && data.defaults.automaticSmsDeliveryAuthorizedBy ? "Authorized" : "Not authorized."}</p>
-    <p>Church SMS messaging: {data.smsMessagingReady ? "Ready" : data.smsMessagingReadinessMessage || "Not ready."}</p>
-    <p>Automatic SMS delivery: {data.smsServerGateEnabled ? "Server gate enabled" : data.smsServerGateReadinessMessage || "Server gate off."}</p>
-  </div>
-);
+const PublishedScheduleSmsReadiness = ({ data, canManageDefaults }: {
+  data: SchedulingAutomationResponse;
+  canManageDefaults: boolean;
+}) => {
+  const authorized = data.defaults.automaticSmsDeliveryEnabled === true &&
+    Boolean(data.defaults.automaticSmsDeliveryAuthorizedBy);
+  const readinessStates = [
+    ...(!authorized ? ["administrator authorization required"] : []),
+    ...(data.smsMessagingReady === false ? ["text message setup required"]
+      : data.smsMessagingReady !== true ? ["readiness could not be confirmed"] : []),
+    ...(data.smsServerGateEnabled === false ? ["automatic texting temporarily unavailable"]
+      : data.smsServerGateEnabled !== true ? ["delivery availability could not be confirmed"] : []),
+    ...(authorized && data.smsMessagingReady === true && data.smsServerGateEnabled === true
+      ? ["ready to send text messages"] : []),
+  ];
+  const smsReadiness = readinessStates.join("; ");
+  return (
+    <section aria-label="Notification readiness" className="rounded-lg border border-gray-700 bg-gray-950/30 p-3">
+      <h3 className="text-sm font-semibold text-gray-100">Messaging readiness</h3>
+      <p className="mt-1 text-sm text-gray-300">Automatic email: {data.defaults.availabilityEmailDeliveryEnabled ? "Enabled" : "Off"}. Email preferences are checked for each volunteer.</p>
+      <p className="mt-1 text-sm text-gray-300">Text messages: {smsReadiness}.</p>
+      <p className="mt-1 text-xs text-gray-400">Selecting text messages does not authorize delivery. Volunteers need current text consent; email and text eligibility are checked in the background.</p>
+      {canManageDefaults && !authorized ? (
+        <a className="mt-2 inline-block min-h-11 content-center text-sm font-medium text-cyan-300 underline underline-offset-2" href="#automatic-sms-authorization">Review automatic texting authorization</a>
+      ) : null}
+      {canManageDefaults && authorized && data.smsMessagingReady === false ? (
+        <a className="mt-2 inline-block min-h-11 content-center text-sm font-medium text-cyan-300 underline underline-offset-2" href="#text-message-setup-details">Review text message setup</a>
+      ) : null}
+      {!canManageDefaults && (!authorized || data.smsMessagingReady === false) ? (
+        <p className="mt-1 text-xs text-gray-400">Ask a church administrator to review text message setup or authorization.</p>
+      ) : null}
+    </section>
+  );
+};
 
 const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePreparation, catchUpActionId = "" }: {
   plan: PlannedCycle;
@@ -246,7 +324,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
               ...(action.selectedChannels?.email !== false
                 ? [`Email: ${emailAccepted} accepted, ${emailPending} pending, ${Number(result.emailFailedCount || 0)} failed, ${Number(result.emailUncertainCount || result.emailReviewRequiredCount || 0)} need review`] : []),
               ...(action.selectedChannels?.sms === true
-                ? [`SMS: ${smsAccepted} accepted, ${smsPending} pending, ${Number(result.smsFailedCount || 0)} failed, ${Number(result.smsUncertainCount || result.smsReviewRequiredCount || 0)} need review`] : []),
+                ? [`Text messages: ${smsAccepted} accepted, ${smsPending} pending, ${Number(result.smsFailedCount || 0)} failed, ${Number(result.smsUncertainCount || result.smsReviewRequiredCount || 0)} need review`] : []),
               ...(Number(result.suppressedAssignmentCount || 0)
                 ? [`${Number(result.suppressedAssignmentCount)} positions skipped after recheck`] : []),
             ];
@@ -272,8 +350,8 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
               ...(Number(result.preferenceSkippedCount || 0)
                 ? [`${Number(result.preferenceSkippedCount)} skipped by preference or account status`] : []),
               ...(Number(result.smsEligibleCount || 0) || Number(result.smsAcceptedCount || 0)
-                ? [`SMS: ${Number(result.smsAcceptedCount || 0)} accepted, ${Number(result.smsPendingCount || 0)} pending, ${Number(result.smsRetryableFailureCount || 0)} retrying, ${Number(result.smsUncertainCount || 0) + Number(result.smsReviewRequiredCount || 0)} need review`] : []),
-              ...(Number(result.smsExcludedCount || 0) ? [`${Number(result.smsExcludedCount)} SMS recipients excluded`] : []),
+                ? [`Text messages: ${Number(result.smsAcceptedCount || 0)} accepted, ${Number(result.smsPendingCount || 0)} pending, ${Number(result.smsRetryableFailureCount || 0)} retrying, ${Number(result.smsUncertainCount || 0) + Number(result.smsReviewRequiredCount || 0)} need review`] : []),
+              ...(Number(result.smsExcludedCount || 0) ? [`${Number(result.smsExcludedCount)} text recipients excluded`] : []),
             ];
             if (details.length) return <p className="mt-1 text-xs text-gray-400">{details.join(", ")}</p>;
             return action.lastError ? <p className="mt-1 text-xs text-amber-200">{action.lastError}</p> : null;
@@ -314,23 +392,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
           })() : null}
         </div>
         <span className="shrink-0 rounded-full bg-gray-800 px-2 py-1 text-xs text-gray-300">
-          {action.requiresPreparationAuthorization || (action.requiresCatchUpAuthorization && canAuthorizeHistoricalEmail(action)) ? "Waiting for authorization" : action.state === "manual" ? "Manual" : action.state === "completed"
-            ? ["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification",
-              "assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(action.actionType)
-              ? Number(action.result?.uncertainCount || 0) + Number(action.result?.emailUncertainCount || 0) + Number(action.result?.emailReviewRequiredCount || 0) + Number(action.result?.smsUncertainCount || 0) + Number(action.result?.smsReviewRequiredCount || 0) > 0 ? "Needs review"
-                : Number(action.result?.failedCount || 0) + Number(action.result?.smsFailedCount || 0) + Number(action.result?.emailFailedCount || 0) > 0 ? "Completed with failures"
-                  : Number(action.result?.acceptedCount || 0) + Number(action.result?.smsAcceptedCount || 0) > 0 ? "Accepted by provider" : "Completed"
-              : action.actionType === "prepare_schedule_draft"
-                ? Number(action.result?.unfilledPositions || 0) > 0 ? "Draft ready · review" : "Draft ready"
-                : "Completed"
-            : action.state === "skipped" ? "Skipped"
-              : action.state === "review_required" ? "Needs attention"
-                : action.state === "retryable_failure" ? "Retry pending"
-                  : action.state === "claimed" ? "In progress"
-                    : ["availability_email_delivery", "availability_follow_up", "leader_summary", "draft_ready_notification"].includes(action.actionType)
-                      ? action.enabled ? "Pending delivery" : "Waiting"
-                      : action.state === "planned" ? "Upcoming"
-                        : !action.enabled ? "Waiting" : "Upcoming"}
+          {getTimelineActionStatus(action)}
         </span>
       </li>
     ))}
@@ -346,6 +408,10 @@ export const SchedulingAutomationPanel = ({
   serviceTimeZone,
   canManageTeam,
   canManageDefaults,
+  presentation = "page",
+  onUnsavedChangesChange,
+  onSavingChange,
+  onRequestDiscard,
 }: {
   churchId: string;
   teamId: string;
@@ -355,6 +421,10 @@ export const SchedulingAutomationPanel = ({
   serviceTimeZone: string;
   canManageTeam: boolean;
   canManageDefaults: boolean;
+  presentation?: SchedulingAutomationPresentation;
+  onUnsavedChangesChange?: (isDirty: boolean) => void;
+  onSavingChange?: (isSaving: boolean) => void;
+  onRequestDiscard?: (action: () => void) => void;
 }) => {
   const [data, setData] = useState<SchedulingAutomationResponse | null>(null);
   const [dataOwnerKey, setDataOwnerKey] = useState("");
@@ -377,7 +447,6 @@ export const SchedulingAutomationPanel = ({
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
   const [loading, setLoading] = useState(false);
-  const [cycleLoading, setCycleLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [activationSaving, setActivationSaving] = useState(false);
   const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
@@ -388,11 +457,17 @@ export const SchedulingAutomationPanel = ({
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
-  const [isOpen, setIsOpen] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState("");
+  const [textSetupExpanded, setTextSetupExpanded] = useState(false);
+  const isOpen = presentation === "page";
   const [scope, setScope] = useState<SettingsScope>(canManageDefaults ? "church" : "team");
   const [snapshot, setSnapshot] = useState<SchedulingCycleRecord | null>(null);
   const [savedActions, setSavedActions] = useState<SchedulingCycleAction[]>([]);
-  const ownerKey = JSON.stringify([churchId, teamId]);
+  const [summaryPlan, setSummaryPlan] = useState<PlannedCycle | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState(false);
+  const [summaryRetryCount, setSummaryRetryCount] = useState(0);
+  const ownerKey = JSON.stringify([churchId, teamId, periodId]);
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
   const settingsRequestRef = useRef(0);
@@ -401,14 +476,17 @@ export const SchedulingAutomationPanel = ({
 
   const load = useCallback(async () => {
     const requestId = ++settingsRequestRef.current;
-    const requestedOwner = JSON.stringify([churchId, teamId]);
+    const requestedOwner = JSON.stringify([churchId, teamId, periodId]);
     setLoading(true);
     setSaveError("");
+    setSaveSuccess("");
     try {
-      const result = await getSchedulingAutomation(churchId, { teamId });
+      const result = await getSchedulingAutomation(churchId, { teamId, periodId, includeActivity: false });
       if (requestId !== settingsRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
       setData(result);
       setDataOwnerKey(requestedOwner);
+      setSnapshot(result.savedCycle || null);
+      setSavedActions(result.savedActions || []);
       if (result.defaults.settings) setDefaultsDraft(cloneSettings(result.defaults.settings));
       const mode = result.override?.mode || "inherit";
       setOverrideMode(mode);
@@ -446,7 +524,7 @@ export const SchedulingAutomationPanel = ({
     } finally {
       if (requestId === settingsRequestRef.current && ownerKeyRef.current === requestedOwner) setLoading(false);
     }
-  }, [churchId, teamId]);
+  }, [churchId, periodId, teamId]);
 
   useEffect(() => {
     setData(null);
@@ -472,6 +550,7 @@ export const SchedulingAutomationPanel = ({
     setSavedActions([]);
     setPreview(null);
     setSaveError("");
+    setSaveSuccess("");
     setPreviewError("");
     setCatchUpActionId("");
     settingsRequestRef.current += 1;
@@ -487,26 +566,24 @@ export const SchedulingAutomationPanel = ({
   }, [dataOwnerKey, isOpen, load, ownerKey, teamId]);
 
   useEffect(() => {
-    if (!isOpen || !teamId) return undefined;
-    const requestId = ++cycleRequestRef.current;
-    const requestedOwner = ownerKey;
-    setCycleLoading(true);
-    setCatchUpActionId("");
-    setSnapshot(null);
-    setSavedActions([]);
-    void getSchedulingCycle(churchId, teamId, periodId).then((result) => {
-      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
-      setSnapshot(result.savedCycle || null);
-      setSavedActions(result.savedActions || []);
-    }).catch((error: unknown) => {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not load this scheduling cycle.");
+    if (presentation !== "summary" || !teamId) return undefined;
+    let active = true;
+    setSummaryPlan(null);
+    setSummaryError(false);
+    setSummaryLoading(true);
+    void getSchedulingAutomation(churchId, { teamId, periodId, includeActivity: false }).then((result) => {
+      if (!active) return;
+      setSummaryPlan(result.savedCycle ? cycleFromSaved(result.savedCycle, result.savedActions || []) : null);
+    }).catch(() => {
+      if (active) {
+        setSummaryPlan(null);
+        setSummaryError(true);
       }
     }).finally(() => {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) setCycleLoading(false);
+      if (active) setSummaryLoading(false);
     });
-    return () => { cycleRequestRef.current += 1; };
-  }, [churchId, isOpen, ownerKey, periodId, teamId]);
+    return () => { active = false; };
+  }, [churchId, periodId, presentation, summaryRetryCount, teamId]);
 
   const currentData = dataOwnerKey === ownerKey ? data : null;
 
@@ -567,7 +644,23 @@ export const SchedulingAutomationPanel = ({
     upcomingServiceRemindersMode]);
 
   useEffect(() => {
+    onUnsavedChangesChange?.(isDirty);
+  }, [isDirty, onUnsavedChangesChange]);
+
+  useEffect(() => {
+    onSavingChange?.(saving || activationSaving || emailDeliverySaving || draftPreparationSaving ||
+      publishedNotificationsSaving || confirmationFollowUpsSaving || upcomingServiceRemindersSaving || Boolean(catchUpActionId));
+  }, [activationSaving, catchUpActionId, confirmationFollowUpsSaving, draftPreparationSaving,
+    emailDeliverySaving, onSavingChange, publishedNotificationsSaving, saving, upcomingServiceRemindersSaving]);
+
+  useEffect(() => {
     if (!isOpen || !currentData || !effectiveForDraft) return undefined;
+    const validationError = validateSchedulingTiming(effectiveForDraft);
+    if (validationError) {
+      setPreview(null);
+      setPreviewError("");
+      return undefined;
+    }
     const requestId = ++previewRequestRef.current;
     setPreview(null);
     let active = true;
@@ -576,7 +669,7 @@ export const SchedulingAutomationPanel = ({
       const body = {
         teamId,
         periodId,
-        ...(canManageDefaults && defaultsDraft
+        ...(scope === "church" && canManageDefaults && defaultsDraft
           ? { draftDefaults: defaultsDraft }
           : {}),
         ...(scope === "team" ? { draftOverride: {
@@ -603,6 +696,7 @@ export const SchedulingAutomationPanel = ({
   const savedView = useMemo(() => snapshot
     ? cycleFromSaved(snapshot, savedActions)
     : null, [savedActions, snapshot]);
+  const timingValidationError = validateSchedulingTiming(effectiveForDraft);
 
   const authorizeCatchUp = async (action: SchedulingCycleAction) => {
     if (!canManageDefaults || action.requiresCatchUpAuthorization !== true || !canAuthorizeHistoricalEmail(action)) return;
@@ -654,6 +748,7 @@ export const SchedulingAutomationPanel = ({
 
   const save = async () => {
     if (!currentData) return;
+    if (timingValidationError) return;
     const selectsSms = (value: PublishedChannelSetting) => value === "sms" || value === "both";
     const currentRequestChannel = scope === "church"
       ? currentData.defaults.availabilityRequestNotificationChannel ||
@@ -685,15 +780,16 @@ export const SchedulingAutomationPanel = ({
         (selectsSms(selectedConfirmationChannel) && !selectsSms(currentConfirmationChannel)) ||
         (selectsSms(selectedReminderChannel) && !selectsSms(currentReminderChannel));
     if (willSelectSms && !window.confirm(
-      "Select SMS for eligible scheduling notifications? This does not authorize SMS or send a message. Church administrator authorization, current consent, messaging readiness, and the server gate are still required. Existing accepted communication is not replayed.",
+      "Select text messages for eligible scheduling notifications? This does not authorize delivery or send a message. Church administrator authorization, current consent, and messaging readiness are still required. Existing accepted communication is not replayed.",
     )) return;
     const requestedOwner = ownerKey;
     setSaving(true);
     setSaveError("");
+    setSaveSuccess("");
     try {
       if (scope === "church") {
         if (!canManageDefaults || !defaultsDraft) return;
-        await saveChurchSchedulingDefaults(churchId, {
+        const result = await saveChurchSchedulingDefaults(churchId, {
           settings: defaultsDraft,
           revision: currentData.defaults.revision,
           availabilityRequestNotificationChannel: requestChannelDefaultDraft,
@@ -701,8 +797,19 @@ export const SchedulingAutomationPanel = ({
           assignmentConfirmationFollowUpNotificationChannel: confirmationFollowUpChannelDefaultDraft,
           upcomingServiceReminderNotificationChannel: upcomingServiceReminderChannelDefaultDraft,
         });
+        if (ownerKeyRef.current === requestedOwner) {
+          setData((previous) => previous && dataOwnerKey === requestedOwner
+            ? { ...previous, defaults: result.defaults }
+            : previous);
+          if (result.defaults.settings) setDefaultsDraft(cloneSettings(result.defaults.settings));
+          setRequestChannelDefaultDraft((result.defaults.availabilityRequestNotificationChannel || "off") as NotificationChannel);
+          setFollowUpChannelDefaultDraft((result.defaults.availabilityFollowUpNotificationChannel || "off") as NotificationChannel);
+          setConfirmationFollowUpChannelDefaultDraft((result.defaults.assignmentConfirmationFollowUpNotificationChannel || "off") as NotificationChannel);
+          setUpcomingServiceReminderChannelDefaultDraft((result.defaults.upcomingServiceReminderNotificationChannel || "off") as NotificationChannel);
+          setSaveSuccess("Changes saved.");
+        }
       } else {
-        await saveTeamSchedulingOverride(churchId, teamId, {
+        const result = await saveTeamSchedulingOverride(churchId, teamId, {
           mode: overrideMode,
           settings: overrideMode === "customize" ? overrideDraft : null,
           automaticDraftPreparationMode: draftPreparationMode,
@@ -724,10 +831,48 @@ export const SchedulingAutomationPanel = ({
             ? upcomingServiceReminderAfterDays : null,
           revision: currentData.override?.revision || 0,
         });
+        if (ownerKeyRef.current === requestedOwner) {
+          setData((previous) => previous && dataOwnerKey === requestedOwner ? {
+            ...previous,
+            override: result.override,
+            availabilityNotificationChannels: {
+              ...previous.availabilityNotificationChannels,
+              availabilityRequest: requestTeamChannelSetting === "inherit" ? churchRequestChannel : requestTeamChannelSetting,
+              availabilityFollowUp: followUpTeamChannelSetting === "inherit" ? churchFollowUpChannel : followUpTeamChannelSetting,
+            },
+            assignmentNotificationChannels: {
+              ...previous.assignmentNotificationChannels,
+              assignmentConfirmationFollowUp: confirmationFollowUpTeamChannelSetting === "inherit"
+                ? churchConfirmationFollowUpChannel : confirmationFollowUpTeamChannelSetting,
+              upcomingServiceReminder: upcomingServiceReminderTeamChannelSetting === "inherit"
+                ? churchUpcomingReminderChannel : upcomingServiceReminderTeamChannelSetting,
+            },
+          } : previous);
+          setOverrideMode(result.override.mode || "inherit");
+          setDraftPreparationMode(result.override.automaticDraftPreparationMode || "inherit");
+          setPublishedChannelSetting(result.override.publishedScheduleNotificationChannelMode === "override"
+            ? result.override.publishedScheduleNotificationChannel || "off"
+            : result.override.automaticPublishedScheduleNotificationsMode === "disabled" ? "off" : "inherit");
+          setRequestTeamChannelSetting(result.override.availabilityRequestNotificationChannelMode === "override"
+            ? result.override.availabilityRequestNotificationChannel || "off" : "inherit");
+          setFollowUpTeamChannelSetting(result.override.availabilityFollowUpNotificationChannelMode === "override"
+            ? result.override.availabilityFollowUpNotificationChannel || "off" : "inherit");
+          setConfirmationFollowUpsMode(result.override.automaticAssignmentConfirmationFollowUpsMode || "inherit");
+          setConfirmationFollowUpTeamChannelSetting(result.override.assignmentConfirmationFollowUpNotificationChannelMode === "override"
+            ? result.override.assignmentConfirmationFollowUpNotificationChannel || "off" : "inherit");
+          setUpcomingServiceRemindersMode(result.override.automaticUpcomingServiceRemindersMode || "inherit");
+          setUpcomingServiceReminderTeamChannelSetting(result.override.upcomingServiceReminderNotificationChannelMode === "override"
+            ? result.override.upcomingServiceReminderNotificationChannel || "off" : "inherit");
+          setConfirmationFollowUpAfterDays(Number(result.override.automaticAssignmentConfirmationFollowUpAfterDays || currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3));
+          setUpcomingServiceReminderAfterDays(Number(result.override.automaticUpcomingServiceReminderAfterDays || currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7));
+          setOverrideDraft(cloneSettings(result.override.settings || currentData.defaults.settings!));
+          setSaveSuccess("Changes saved.");
+        }
       }
-      if (ownerKeyRef.current === requestedOwner) await load();
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : "Could not save scheduling settings. Your changes are still here.");
+      if (ownerKeyRef.current === requestedOwner) {
+        setSaveError(error instanceof Error ? error.message : "Could not save scheduling settings. Your changes are still here.");
+      }
     } finally {
       setSaving(false);
     }
@@ -862,7 +1007,7 @@ export const SchedulingAutomationPanel = ({
     if (!currentData || !canManageDefaults) return;
     const enabled = currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true;
     if (enabled && !window.confirm(
-      `Enable one assignment confirmation follow-up ${Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} calendar days after an eligible initial schedule email or SMS is accepted? The selected channel applies to new eligible deliveries only. Existing deliveries are not caught up. Continue?`,
+      `Enable one assignment confirmation follow-up ${Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} calendar days after an eligible initial schedule message is accepted? The selected channel applies to new eligible deliveries only. Existing deliveries are not caught up. Continue?`,
     )) return;
     const requestedOwner = ownerKey;
     setConfirmationFollowUpsSaving(true);
@@ -919,7 +1064,7 @@ export const SchedulingAutomationPanel = ({
   const changePublishedScheduleChannel = async (channel: "off" | "email" | "sms" | "both") => {
     if (!currentData || !canManageDefaults) return;
     if (channel !== "off" && !window.confirm(
-      "Use " + (channel === "both" ? "email and SMS" : channel) +
+      "Use " + (channel === "both" ? "email and text messages" : channel === "sms" ? "text messages" : "email") +
       " for eligible volunteers when a leader publishes a schedule? This applies to new publications only and does not catch up schedules already published.",
     )) return;
     const requestedOwner = ownerKey;
@@ -949,7 +1094,7 @@ export const SchedulingAutomationPanel = ({
     if (!currentData || !canManageDefaults) return;
     const enabled = currentData.defaults.automaticSmsDeliveryEnabled !== true;
     if (enabled && !window.confirm(
-      "Authorize automatic SMS for selected published schedule notifications and availability requests or follow-ups when all current consent, messaging, and server checks pass? This does not select SMS for any purpose or send catch-up messages.",
+      "Authorize automatic texting for purposes where a leader has selected text messages and all current consent and messaging checks pass? This does not select a channel or send catch-up messages.",
     )) return;
     const requestedOwner = ownerKey;
     setPublishedNotificationsSaving(true);
@@ -981,14 +1126,10 @@ export const SchedulingAutomationPanel = ({
     (currentData?.defaults.automaticPublishedScheduleNotificationsEnabled ? "email" : "off");
   const effectivePublishedChannel = publishedChannelSetting === "inherit"
     ? churchPublishedChannel : publishedChannelSetting;
-  const effectiveAvailabilityRequestChannel = scope === "church"
-    ? requestChannelDefaultDraft
-    : requestTeamChannelSetting === "inherit"
-      ? currentData?.availabilityNotificationChannels?.availabilityRequest || "off" : requestTeamChannelSetting;
-  const effectiveAvailabilityFollowUpChannel = scope === "church"
-    ? followUpChannelDefaultDraft
-    : followUpTeamChannelSetting === "inherit"
-      ? currentData?.availabilityNotificationChannels?.availabilityFollowUp || "off" : followUpTeamChannelSetting;
+  const churchRequestChannel = currentData?.defaults.availabilityRequestNotificationChannel ||
+    (currentData?.defaults.availabilityEmailDeliveryEnabled ? "email" : "off");
+  const churchFollowUpChannel = currentData?.defaults.availabilityFollowUpNotificationChannel ||
+    (currentData?.defaults.availabilityEmailDeliveryEnabled ? "email" : "off");
   const churchConfirmationFollowUpChannel = currentData?.defaults.assignmentConfirmationFollowUpNotificationChannel ||
     (currentData?.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "email" : "off");
   const effectiveConfirmationFollowUpChannel = scope === "church"
@@ -1004,33 +1145,21 @@ export const SchedulingAutomationPanel = ({
       ? currentData?.assignmentNotificationChannels?.upcomingServiceReminder || churchUpcomingReminderChannel
       : upcomingServiceReminderTeamChannelSetting;
   const selectionValue = scope;
-  if (!teamId) return null;
-
-  return (
-    <section aria-labelledby="scheduling-automation-title" className="mt-3 rounded-xl border border-gray-700 bg-gray-900/60 p-3 sm:p-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <h2 id="scheduling-automation-title" className="text-sm font-semibold text-gray-100">Scheduling timeline</h2>
-          <p className="mt-1 text-sm text-gray-300">{periodName(periodId)} schedule for {teamName || "this team"}</p>
-          <p className="mt-1 text-xs text-gray-400">{existingScheduleStatus}</p>
-        </div>
-        <Button variant="secondary" onClick={() => setIsOpen(true)}>
-          Configure and preview
-        </Button>
-      </div>
-      {saveError && !isOpen ? <p role="alert" className="mt-2 text-sm text-red-300">{saveError}</p> : null}
-      {saveError && !isOpen && !data ? (
-        <Button variant="tertiary" className="mt-2" onClick={() => void load()}>Retry settings</Button>
-      ) : null}
-
-      <Modal
-        isOpen={isOpen}
-        onClose={() => setIsOpen(false)}
-        title={`Scheduling timeline · ${periodName(periodId)}`}
-        description={`Review schedule preparation and availability collection for ${teamName || "this team"}.`}
-        size="lg"
-        busy={saving}
-      >
+  const changeScope = (nextScope: SettingsScope) => {
+    if (nextScope === scope) return;
+    const applyScopeChange = () => {
+      setScope(nextScope);
+      if (isDirty) void load();
+    };
+    if (isDirty) {
+      if (onRequestDiscard) onRequestDiscard(applyScopeChange);
+      else if (window.confirm("Discard unsaved scheduling changes and switch settings scopes?")) applyScopeChange();
+      return;
+    }
+    applyScopeChange();
+  };
+  const settingsContent = (
+        <>
         {loading || !currentData ? <div>
           {loading ? <p role="status" className="text-sm text-gray-300">Loading scheduling settings…</p> : null}
           {saveError ? <p role="alert" className="mt-2 text-sm text-red-300">{saveError}</p> : null}
@@ -1043,7 +1172,7 @@ export const SchedulingAutomationPanel = ({
                   <Select
                     label="Settings"
                     value={selectionValue}
-                    onChange={(value) => setScope(value === "church" ? "church" : "team")}
+                    onChange={(value) => changeScope(value === "church" ? "church" : "team")}
                     options={[
                       { label: "Church defaults", value: "church" },
                       { label: "This team", value: "team" },
@@ -1058,11 +1187,14 @@ export const SchedulingAutomationPanel = ({
                     value={overrideMode}
                     onChange={(value) => setOverrideMode(value as OverrideMode)}
                     options={[
-                      { label: "Inherit church defaults", value: "inherit" },
+  { label: `Use church default (prepare by day ${currentData?.defaults.settings?.preparationDay || 24})`, value: "inherit" },
                       { label: "Customize for this team", value: "customize" },
                       { label: "Disable cycle planning", value: "disabled" },
                     ]}
                   />
+                  {overrideMode === "inherit" && currentData?.defaults.settings ? (
+                    <p className="mt-1 text-xs text-gray-400">Church timing: prepare by day {currentData.defaults.settings.preparationDay}; request availability {currentData.defaults.settings.availabilityRequestLeadDays} days before preparation.</p>
+                  ) : null}
                 </div>
               ) : null}
               {scope === "team" && canManageTeam ? (
@@ -1072,33 +1204,28 @@ export const SchedulingAutomationPanel = ({
                     value={draftPreparationMode}
                     onChange={(value) => setDraftPreparationMode(value as DraftPreparationMode)}
                     options={[
-                      { label: "Inherit church setting", value: "inherit" },
+                      { label: `Use church default (${currentData?.defaults.automaticDraftPreparationEnabled ? "On" : "Off"})`, value: "inherit" },
                       { label: "Disable for this team", value: "disabled" },
                     ]}
                   />
-                </div>
-              ) : null}
-              {scope === "team" && canManageTeam ? (
-                <div className="w-full sm:max-w-sm">
-                  <Select
-                    label="Published schedule notifications"
-                    value={publishedChannelSetting}
-                    onChange={(value) => setPublishedChannelSetting(value as PublishedChannelSetting)}
-                    options={[
-                      { label: "Inherit church channel", value: "inherit" },
-                      { label: "Off", value: "off" },
-                      { label: "Email", value: "email" },
-                      { label: "SMS", value: "sms" },
-                      { label: "Both", value: "both" },
-                    ]}
-                  />
-                  <p className="mt-1 text-xs text-gray-400">Effective for this team: {effectivePublishedChannel}.</p>
-                  {["sms", "both"].includes(effectivePublishedChannel) ? (
-                    <PublishedScheduleSmsReadiness data={currentData} />
-                  ) : null}
+                  <p className="mt-1 text-xs text-gray-400">{draftPreparationMode === "inherit"
+                    ? `This team uses the church setting${currentData?.defaults.automaticDraftPreparationEnabled ? ", which is on." : ", which is off."}`
+                    : "Draft preparation is turned off for this team."}</p>
                 </div>
               ) : null}
             </div>
+
+            <section id="schedule-automation" aria-labelledby="schedule-automation-heading" className="scroll-mt-20 space-y-2">
+              <h2 id="schedule-automation-heading" className="text-base font-semibold text-gray-100">Scheduling automation</h2>
+              <p className="text-sm text-gray-300">Choose when availability is collected and draft schedules are prepared. WorshipSync never publishes a schedule automatically.</p>
+              {scope === "team" ? (
+                <p className="text-sm text-gray-300">
+                  {overrideMode === "inherit" ? `${teamName || "This team"} uses church defaults for cycle planning.`
+                    : overrideMode === "disabled" ? `Cycle planning is disabled for ${teamName || "this team"}.`
+                      : `Cycle timing is customized for ${teamName || "this team"}.`}
+                </p>
+              ) : null}
+            </section>
 
             {scope === "church" && canManageDefaults ? (
               <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
@@ -1110,7 +1237,7 @@ export const SchedulingAutomationPanel = ({
                         ? "Enabled church-wide. Team overrides can narrow this scope, but cannot bypass it."
                         : "Disabled church-wide. Timing settings and previews do not activate processing."}
                     </p>
-                    <p className="mt-1 text-xs text-gray-400">Form creation, email delivery, and SMS authorization have separate controls.</p>
+                    <p className="mt-1 text-xs text-gray-400">Form creation, email delivery, and automatic texting authorization have separate controls.</p>
                   </div>
                   <Button
                     variant={currentData.defaults.availabilityAutomationEnabled ? "tertiary" : "primary"}
@@ -1123,6 +1250,40 @@ export const SchedulingAutomationPanel = ({
                 </div>
               </div>
             ) : null}
+
+            <section id="notification-settings" aria-labelledby="notification-settings-heading" className="scroll-mt-20 space-y-3 border-t border-gray-700 pt-4">
+              <div>
+                <h2 id="notification-settings-heading" className="text-base font-semibold text-gray-100">Notifications</h2>
+                <p className="mt-1 text-sm text-gray-300">Choose which updates volunteers and leaders receive. Recipient eligibility is checked when delivery work runs.</p>
+                <p className="mt-1 text-xs text-gray-400">Channel and timing edits save together with Save changes. Turning a notification purpose on or off, and automatic texting authorization, are separate confirmed actions.</p>
+              </div>
+            </section>
+            <PublishedScheduleSmsReadiness data={currentData} canManageDefaults={canManageDefaults} />
+            {canManageDefaults ? (
+              <details id="text-message-setup-details" className="rounded-lg border border-gray-700 px-3 py-2" onToggle={(event) => setTextSetupExpanded(event.currentTarget.open)}>
+                <summary className="min-h-11 cursor-pointer py-2 text-sm font-medium text-gray-200">Text message setup details</summary>
+                {textSetupExpanded ? <ChurchMessagingStatusPanel churchId={churchId} /> : null}
+              </details>
+            ) : null}
+
+            {scope === "team" && canManageTeam ? (
+              <div className="w-full sm:max-w-md">
+                <Select
+                  label="Published schedule notifications"
+                  value={publishedChannelSetting}
+                  onChange={(value) => setPublishedChannelSetting(value as PublishedChannelSetting)}
+                  options={[
+                    { label: `Use church default (${channelLabel(churchPublishedChannel)})`, value: "inherit" },
+                    { label: "Off", value: "off" },
+                    { label: "Email", value: "email" },
+                    { label: "Text message", value: "sms" },
+                    { label: "Email and text messages", value: "both" },
+                  ]}
+                />
+                <p className="mt-1 text-sm text-gray-300">This team sends {effectivePublishedChannel === "off" ? "no automatic published schedule messages" : channelLabel(effectivePublishedChannel).toLowerCase()}.</p>
+              </div>
+            ) : null}
+
             {scope === "team" && canManageTeam ? (
               <div className="w-full sm:max-w-sm">
                 <Select
@@ -1130,7 +1291,7 @@ export const SchedulingAutomationPanel = ({
                   value={confirmationFollowUpsMode}
                   onChange={(value) => setConfirmationFollowUpsMode(value as ConfirmationFollowUpsMode)}
                   options={[
-                    { label: "Inherit church setting", value: "inherit" },
+                    { label: `Use church default (${currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "On" : "Off"})`, value: "inherit" },
                     { label: "Customize timing", value: "customize" },
                     { label: "Disable for this team", value: "disabled" },
                   ]}
@@ -1141,17 +1302,15 @@ export const SchedulingAutomationPanel = ({
                   onChange={(value) => setConfirmationFollowUpTeamChannelSetting(value as PublishedChannelSetting)}
                   disabled={saving}
                   options={[
-                    { label: "Inherit church channel", value: "inherit" },
+                    { label: `Use church default (${channelLabel(churchConfirmationFollowUpChannel)})`, value: "inherit" },
                     { label: "Off", value: "off" },
                     { label: "Email", value: "email" },
-                    { label: "SMS", value: "sms" },
-                    { label: "Both", value: "both" },
+                    { label: "Text message", value: "sms" },
+                    { label: "Email and text messages", value: "both" },
                   ]}
                 />
-                <p className="mt-1 text-xs text-gray-400">Effective for this team: {effectiveConfirmationFollowUpChannel}.</p>
-                {["sms", "both"].includes(effectiveConfirmationFollowUpChannel) ? (
-                  <PublishedScheduleSmsReadiness data={currentData} />
-                ) : null}
+                <p className="mt-1 text-xs text-gray-400">This team sends {effectiveConfirmationFollowUpChannel === "off" ? "no assignment follow-up messages" : channelLabel(effectiveConfirmationFollowUpChannel).toLowerCase()}.</p>
+                {confirmationFollowUpsMode === "inherit" ? <p className="text-xs text-gray-400">Using the church timing: {Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} days after the initial assignment message.</p> : null}
                 {confirmationFollowUpsMode === "customize" ? (
                   <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
                     <span>Follow up after</span>
@@ -1162,7 +1321,6 @@ export const SchedulingAutomationPanel = ({
                     <span>calendar days</span>
                   </label>
                 ) : null}
-                <UpcomingServiceReminderSummary summary={currentData.upcomingServiceReminderSummary} />
               </div>
             ) : null}
             {scope === "team" && canManageTeam ? (
@@ -1172,7 +1330,7 @@ export const SchedulingAutomationPanel = ({
                   value={upcomingServiceRemindersMode}
                   onChange={(value) => setUpcomingServiceRemindersMode(value as UpcomingServiceRemindersMode)}
                   options={[
-                    { label: "Inherit church setting", value: "inherit" },
+                    { label: `Use church default (${currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "On" : "Off"})`, value: "inherit" },
                     { label: "Customize timing", value: "customize" },
                     { label: "Disable for this team", value: "disabled" },
                   ]}
@@ -1183,17 +1341,15 @@ export const SchedulingAutomationPanel = ({
                   onChange={(value) => setUpcomingServiceReminderTeamChannelSetting(value as PublishedChannelSetting)}
                   disabled={saving}
                   options={[
-                    { label: "Inherit church channel", value: "inherit" },
+                    { label: `Use church default (${channelLabel(churchUpcomingReminderChannel)})`, value: "inherit" },
                     { label: "Off", value: "off" },
                     { label: "Email", value: "email" },
-                    { label: "SMS", value: "sms" },
-                    { label: "Both", value: "both" },
+                    { label: "Text message", value: "sms" },
+                    { label: "Email and text messages", value: "both" },
                   ]}
                 />
-                <p className="mt-1 text-xs text-gray-400">Effective for this team: {effectiveUpcomingReminderChannel}.</p>
-                {["sms", "both"].includes(effectiveUpcomingReminderChannel) ? (
-                  <PublishedScheduleSmsReadiness data={currentData} />
-                ) : null}
+                <p className="mt-1 text-xs text-gray-400">This team sends {effectiveUpcomingReminderChannel === "off" ? "no upcoming service reminders" : channelLabel(effectiveUpcomingReminderChannel).toLowerCase()}.</p>
+                {upcomingServiceRemindersMode === "inherit" ? <p className="text-xs text-gray-400">Using the church timing: {Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)} days before each service.</p> : null}
                 {upcomingServiceRemindersMode === "customize" ? (
                   <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
                     <span>Remind volunteers</span>
@@ -1226,28 +1382,27 @@ export const SchedulingAutomationPanel = ({
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
-                        { label: "SMS", value: "sms" },
-                        { label: "Both", value: "both" },
+                        { label: "Text message", value: "sms" },
+                        { label: "Email and text messages", value: "both" },
                       ]}
                     />
-                    <p className="mt-1 text-xs text-gray-400">Applies to eligible assignments and future actions. SMS needs separate church authorization, current consent, messaging readiness, and the server gate.</p>
-                    {["sms", "both"].includes(upcomingServiceReminderChannelDefaultDraft) ? (
-                      <PublishedScheduleSmsReadiness data={currentData} />
-                    ) : null}
-                    <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
-                      <span>Remind volunteers</span>
+                    <p className="mt-1 text-xs text-gray-400">Remind volunteers about upcoming services they are scheduled to serve at. Text messages need church authorization, current volunteer consent, and available messaging setup.</p>
+                    <label className={`mt-2 flex items-center gap-2 text-sm ${currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "text-gray-300" : "text-gray-400"}`}>
+                      <span>Send</span>
                       <input aria-label="Upcoming service reminder lead days" type="number" min={1} max={14}
                         value={defaultsDraft?.upcomingServiceReminderAfterDays ?? 7}
                         disabled={!defaultsDraft || saving || upcomingServiceRemindersSaving}
                         onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
                           upcomingServiceReminderAfterDays: Number(event.target.value) })}
                         className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
-                      <span>calendar days before service · default 7</span>
+                      <span>days before each service</span>
                     </label>
+                    {!currentData.defaults.automaticUpcomingServiceRemindersEnabled ? (
+                      <p className="mt-1 text-xs text-gray-400">Saved timing is preserved while reminders are off.</p>
+                    ) : null}
                     {currentData.defaults.automaticUpcomingServiceRemindersActivatedAt ? (
                       <p className="mt-1 text-xs text-gray-400">Active since {new Date(currentData.defaults.automaticUpcomingServiceRemindersActivatedAt).toLocaleString()}.</p>
                     ) : null}
-                    <UpcomingServiceReminderSummary summary={currentData.upcomingServiceReminderSummary} />
                   </div>
                   <Button
                     variant={currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "tertiary" : "primary"}
@@ -1294,7 +1449,7 @@ export const SchedulingAutomationPanel = ({
                         ? "Enabled for eligible new initial assignment receipts. Each unanswered assignment can receive one follow-up."
                         : "Disabled. Volunteers will not receive automatic confirmation follow-ups."}
                     </p>
-                    <p className="mt-1 text-xs text-gray-400">Eligible after an initial email or SMS is accepted by the provider, using the church calendar and timezone. Existing deliveries are not caught up.</p>
+                    <p className="mt-1 text-xs text-gray-400">One reminder for volunteers who have not accepted or declined, scheduled after the initial assignment message is accepted. Existing deliveries are not caught up.</p>
                     <Select
                       label="Church assignment confirmation follow-up channel"
                       value={confirmationFollowUpChannelDefaultDraft}
@@ -1303,24 +1458,24 @@ export const SchedulingAutomationPanel = ({
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
-                        { label: "SMS", value: "sms" },
-                        { label: "Both", value: "both" },
+                        { label: "Text message", value: "sms" },
+                        { label: "Email and text messages", value: "both" },
                       ]}
                     />
-                    <p className="mt-1 text-xs text-gray-400">SMS needs separate church authorization, current consent, messaging readiness, and the server gate. Channel changes do not replay accepted communication.</p>
-                    {["sms", "both"].includes(confirmationFollowUpChannelDefaultDraft) ? (
-                      <PublishedScheduleSmsReadiness data={currentData} />
-                    ) : null}
-                    <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
-                      <span>Follow up after</span>
+                    <p className="mt-1 text-xs text-gray-400">Remind volunteers who have not accepted or declined an assignment. Text messages need church authorization and current volunteer consent; channel changes never resend accepted communication.</p>
+                    <label className={`mt-2 flex items-center gap-2 text-sm ${currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "text-gray-300" : "text-gray-400"}`}>
+                      <span>Send</span>
                       <input aria-label="Assignment confirmation follow-up days" type="number" min={1} max={14}
                         value={defaultsDraft?.assignmentConfirmationFollowUpAfterDays ?? 3}
                         disabled={!defaultsDraft || saving || confirmationFollowUpsSaving}
                         onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
                           assignmentConfirmationFollowUpAfterDays: Number(event.target.value) })}
                         className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
-                      <span>calendar days · default 3</span>
+                      <span>days after the initial message is accepted</span>
                     </label>
+                    {!currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? (
+                      <p className="mt-1 text-xs text-gray-400">Saved timing is preserved while follow-ups are off.</p>
+                    ) : null}
                     {currentData.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt ? (
                       <p className="mt-1 text-xs text-gray-400">Active since {new Date(currentData.defaults.automaticAssignmentConfirmationFollowUpsActivatedAt).toLocaleString()}.</p>
                     ) : null}
@@ -1353,23 +1508,20 @@ export const SchedulingAutomationPanel = ({
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
-                        { label: "SMS", value: "sms" },
-                        { label: "Both", value: "both" },
+                        { label: "Text message", value: "sms" },
+                        { label: "Email and text messages", value: "both" },
                       ]}
                     />
-                    <p className="mt-2 text-xs text-gray-400">Applies to new leader publications only. Email requires church automation and email delivery authorization. SMS also requires separate church administrator authorization, consent, messaging readiness, and the server gate.</p>
-                    {["sms", "both"].includes(currentData.defaults.publishedScheduleNotificationChannel ||
-                      (currentData.defaults.automaticPublishedScheduleNotificationsEnabled ? "email" : "off")) ? (
-                      <PublishedScheduleSmsReadiness data={currentData} />
-                    ) : null}
+                    <p className="mt-2 text-xs text-gray-400">Notify volunteers after a leader publishes a schedule. This applies to new publications only. Text messages need separate church authorization, current volunteer consent, and available messaging setup.</p>
                   </div>
                   <Button
+                    id="automatic-sms-authorization"
                     variant={currentData.defaults.automaticSmsDeliveryEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeAutomaticSmsAuthorization()}
                     isLoading={publishedNotificationsSaving}
                     disabled={saving || publishedNotificationsSaving}
                   >
-                    {currentData.defaults.automaticSmsDeliveryEnabled ? "Revoke SMS authorization" : "Authorize SMS"}
+                    {currentData.defaults.automaticSmsDeliveryEnabled ? "Revoke automatic texting authorization" : "Authorize automatic texting"}
                   </Button>
                 </div>
               </div>
@@ -1405,10 +1557,10 @@ export const SchedulingAutomationPanel = ({
                     <h3 className="font-semibold text-gray-100">Automatic availability email</h3>
                     <p className="mt-1 text-sm text-gray-300">
                       {currentData.defaults.availabilityEmailDeliveryEnabled
-                        ? "Enabled for eligible volunteers. The processor also requires its server safety gate."
+                        ? "Enabled for eligible volunteers. Messaging setup and current delivery availability are checked before sending."
                         : "Disabled. Forms and personalized links can be prepared without sending email."}
                     </p>
-                    <p className="mt-1 text-xs text-gray-400">Each volunteer's account email preference applies to email. SMS uses separate church consent and automatic authorization.</p>
+                    <p className="mt-1 text-xs text-gray-400">Initial availability requests, follow-ups, leader summaries, and draft-ready notices use email preferences and are checked again before delivery.</p>
                   </div>
                   <Button
                     variant={currentData.defaults.availabilityEmailDeliveryEnabled ? "tertiary" : "primary"}
@@ -1435,11 +1587,11 @@ export const SchedulingAutomationPanel = ({
                       : setRequestTeamChannelSetting(value as PublishedChannelSetting)}
                     disabled={saving}
                     options={[
-                      ...(scope === "team" ? [{ label: "Inherit church default", value: "inherit" }] : []),
+                      ...(scope === "team" ? [{ label: `Use church default (${channelLabel(churchRequestChannel)})`, value: "inherit" }] : []),
                       { label: "Off", value: "off" },
                       { label: "Email", value: "email" },
-                      { label: "SMS", value: "sms" },
-                      { label: "Both", value: "both" },
+                      { label: "Text message", value: "sms" },
+                      { label: "Email and text messages", value: "both" },
                     ]}
                   />
                   <Select
@@ -1450,19 +1602,15 @@ export const SchedulingAutomationPanel = ({
                       : setFollowUpTeamChannelSetting(value as PublishedChannelSetting)}
                     disabled={saving}
                     options={[
-                      ...(scope === "team" ? [{ label: "Inherit church default", value: "inherit" }] : []),
+                      ...(scope === "team" ? [{ label: `Use church default (${channelLabel(churchFollowUpChannel)})`, value: "inherit" }] : []),
                       { label: "Off", value: "off" },
                       { label: "Email", value: "email" },
-                      { label: "SMS", value: "sms" },
-                      { label: "Both", value: "both" },
+                      { label: "Text message", value: "sms" },
+                      { label: "Email and text messages", value: "both" },
                     ]}
                   />
                 </div>
-                <p className="mt-2 text-xs text-gray-400">SMS is off for legacy settings unless email delivery was already enabled. Selecting SMS does not authorize it; church administrator authorization, current consent, messaging readiness, and the server gate are still required. Existing accepted communication is not replayed when channels change.</p>
-                {([effectiveAvailabilityRequestChannel, effectiveAvailabilityFollowUpChannel]
-                  .some((channel) => channel === "sms" || channel === "both")) ? (
-                    <PublishedScheduleSmsReadiness data={currentData} />
-                  ) : null}
+                <p className="mt-2 text-xs text-gray-400">Initial requests ask volunteers which upcoming services they can serve at. Follow-ups remind people who have not responded; each message checks current eligibility. Selecting text messages does not authorize delivery. Existing accepted communication is not replayed when channels change. Leader summaries and draft-ready notices are email-only.</p>
               </div>
             ) : null}
 
@@ -1486,6 +1634,7 @@ export const SchedulingAutomationPanel = ({
                 onChange={(settings) => scope === "church"
                   ? setDefaultsDraft(settings)
                   : setOverrideDraft(settings)}
+                validationError={timingValidationError}
               />
             ) : null}
 
@@ -1500,40 +1649,118 @@ export const SchedulingAutomationPanel = ({
             {saveError ? <p role="alert" className="text-sm text-red-300">{saveError}</p> : null}
             {saveError && !data ? <Button variant="tertiary" onClick={() => void load()}>Retry settings</Button> : null}
 
-            <div className="space-y-2">
+            <section id="scheduling-timeline" aria-labelledby="scheduling-timeline-heading" className="scroll-mt-20 space-y-3 border-t border-gray-700 pt-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h3 className="font-semibold text-gray-100">{savedView ? "Saved cycle timeline" : "Future settings preview"}</h3>
+                <h2 id="scheduling-timeline-heading" className="text-base font-semibold text-gray-100">Scheduling timeline · {periodName(periodId)}</h2>
                 <p className="text-xs text-gray-400">{serviceTimeZone || "Church timezone unavailable"} · {effectiveForDraft?.localExecutionTime || "09:00"}</p>
               </div>
-              {savedView ? <Timeline plan={savedView} serviceTimeZone={serviceTimeZone}
-                onAuthorizeCatchUp={canManageDefaults ? (action) => void authorizeCatchUp(action) : undefined}
-                onAuthorizePreparation={canManageDefaults ? (action) => void authorizePreparation(action) : undefined}
-                catchUpActionId={catchUpActionId} /> : preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
-                <p role="status" className="text-sm text-gray-400">{cycleLoading ? "Loading saved cycle…" : "Calculating timeline…"}</p>
-              )}
               {savedView ? (
-                <p className="text-xs text-gray-400">This timeline is saved with its original settings. Changes apply to future cycles.</p>
+                <div className="space-y-2">
+                  <h3 className="font-semibold text-gray-100">Current saved cycle</h3>
+                  <Timeline plan={savedView} serviceTimeZone={serviceTimeZone}
+                    onAuthorizeCatchUp={canManageDefaults ? (action) => void authorizeCatchUp(action) : undefined}
+                    onAuthorizePreparation={canManageDefaults ? (action) => void authorizePreparation(action) : undefined}
+                    catchUpActionId={catchUpActionId} />
+                  <p className="text-xs text-gray-400">This cycle keeps its original settings and actions. Timing changes do not recalculate it. Delivery readiness and authorization are checked again for work that has not finished.</p>
+                </div>
               ) : null}
-              {savedView ? <div className="mt-4 space-y-2 border-t border-gray-700 pt-3">
-                <h4 className="font-semibold text-gray-100">Future settings preview</h4>
+              <div className="space-y-2 border-t border-gray-700 pt-3">
+                <h3 className="font-semibold text-gray-100">{isDirty ? "Unsaved settings preview" : "Settings preview"}</h3>
+                <p className="text-sm text-gray-300">Preview only · nothing is scheduled or changed until the cycle is created. Timing changes apply when a future cycle is created; they do not rewrite the saved cycle above.</p>
                 {preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
-                  <p role="status" className="text-sm text-gray-400">Calculating preview with current settings…</p>
+                  <p role="status" className="text-sm text-gray-400">{loading ? "Loading the saved cycle…"
+                    : timingValidationError ? "Fix the timing above to preview these settings."
+                      : "Calculating preview…"}</p>
                 )}
-              </div> : null}
-            </div>
+              </div>
+            </section>
 
             <div className="flex flex-wrap justify-end gap-2 border-t border-gray-700 pt-3">
-              <Button variant="tertiary" onClick={() => setIsOpen(false)} disabled={saving}>Close</Button>
+              <TeamsNavigationLink
+                path="/teams-and-services/schedules"
+                className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium text-gray-300 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
+              >
+                Back to schedules
+              </TeamsNavigationLink>
+              <p aria-live="polite" className="mr-auto self-center text-sm text-gray-300">
+                {isDirty ? "Unsaved changes" : saveSuccess || (currentData ? "All changes saved" : "")}
+              </p>
               {canSaveCurrentSettings && isDirty ? (
-                <Button variant="primary" onClick={() => void save()} isLoading={saving}>
-                  Save {scope === "church" ? "church defaults" : "team settings"}
+                <Button variant="primary" onClick={() => void save()} isLoading={saving} disabled={saving || Boolean(timingValidationError)}>
+                  Save changes
                 </Button>
               ) : null}
             </div>
           </div>
         )}
-      </Modal>
-    </section>
+        </>
+      );
+
+  if (!teamId) return null;
+
+  if (presentation === "summary") {
+    const settingsPath = `/teams-and-services/scheduling?teamId=${encodeURIComponent(teamId)}&period=${encodeURIComponent(periodId)}`;
+    const nextAction = summaryPlan?.actions.find((action) =>
+      action.state === "manual" || (action.enabled && ["planned", "pending", "retryable_failure", "claimed", "review_required"].includes(action.state)));
+    const actionDate = nextAction?.localDate
+      ? `${formatPlainDate(nextAction.localDate)}${nextAction.localTime ? ` at ${nextAction.localTime}` : ""}`
+      : "";
+    const needsAttention = summaryPlan?.actions.some((action) => getTimelineActionStatus(action) === "Needs attention");
+    return (
+      <section aria-labelledby="scheduling-automation-summary-title" className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-y border-gray-700 py-2">
+        <div className="min-w-0">
+          <h2 id="scheduling-automation-summary-title" className="text-sm font-semibold text-gray-100">Scheduling automation</h2>
+          <p className="text-xs text-gray-400">{periodName(periodId)} · {existingScheduleStatus}</p>
+          {summaryLoading ? <p role="status" className="text-xs text-gray-400">Checking this cycle…</p> : null}
+          {!summaryLoading && summaryError ? (
+            <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-amber-200">
+              <span>Could not load this cycle. Retry to check upcoming actions.</span>
+              <Button variant="tertiary" onClick={() => setSummaryRetryCount((count) => count + 1)}>Retry</Button>
+            </div>
+          ) : null}
+          {!summaryLoading && summaryPlan && nextAction ? (
+            <p className={`text-xs ${needsAttention ? "text-amber-200" : "text-gray-300"}`}>
+              {needsAttention ? "An automation action needs attention." : nextAction.state === "manual"
+                ? "Leader review and publication are next."
+                : `Next: ${actionTitles[nextAction.actionType] || "automation action"}${actionDate ? ` · ${actionDate}` : ""} · ${getTimelineActionStatus(nextAction).toLowerCase()}.`}
+            </p>
+          ) : null}
+          {!summaryLoading && summaryPlan && !nextAction ? <p className="text-xs text-gray-400">No upcoming automatic actions. A leader still reviews and publishes.</p> : null}
+          {!summaryLoading && !summaryError && !summaryPlan ? <p className="text-xs text-gray-400">No saved automation cycle for this period.</p> : null}
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <TeamsNavigationLink path={`${settingsPath}#scheduling-timeline`} className="text-sm font-medium text-cyan-300 underline underline-offset-2">
+            Open timeline
+          </TeamsNavigationLink>
+          <TeamsNavigationLink path={`${settingsPath}#schedule-automation`} className="text-sm font-medium text-cyan-300 underline underline-offset-2">
+            Settings
+          </TeamsNavigationLink>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className="flex w-full flex-col gap-5 text-gray-100">
+      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-700 pb-4">
+        <div className="min-w-0">
+          <p className="text-xs font-medium uppercase tracking-wide text-cyan-200">Teams and Services · {teamName || "Team"}</p>
+          <h1 className="mt-1 text-xl font-semibold text-white sm:text-2xl">Scheduling automation</h1>
+          <p className="mt-1 max-w-3xl text-sm leading-6 text-gray-300">Set when WorshipSync prepares availability requests and draft schedules, choose notification channels, and review this cycle. All dates use {serviceTimeZone || "the church timezone"}; publication always needs a leader.</p>
+        </div>
+        <TeamsNavigationLink path="/teams-and-services/schedules" className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium text-cyan-200 underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">
+          Back to schedules
+        </TeamsNavigationLink>
+      </header>
+
+      <nav aria-label="Scheduling settings sections" className="flex flex-wrap gap-2 border-b border-gray-700 pb-3">
+        <a href="#schedule-automation" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling automation</a>
+        <a href="#notification-settings" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Notifications</a>
+        <a href="#scheduling-timeline" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling timeline</a>
+      </nav>
+
+      {settingsContent}
+    </div>
   );
 };
 

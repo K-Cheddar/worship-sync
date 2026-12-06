@@ -80,7 +80,6 @@ import {
 import { useScheduleWorkspacePeriod } from "./useScheduleWorkspacePeriod";
 import ScheduleStaffingSummary from "./ScheduleStaffingSummary";
 import SchedulingAutomationPanel from "../components/SchedulingAutomationPanel";
-import ChurchMessagingStatusPanel from "../components/ChurchMessagingStatusPanel";
 import ScheduleWorkspaceToolbar, {
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
@@ -200,6 +199,7 @@ import type {
 import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import {
   buildTeamSchedulePublicUrl,
+  countDistinctScheduledPeople,
   countScheduleAssignmentsForMember,
   getMemberServingHistories,
   getCellMemberIds,
@@ -328,6 +328,7 @@ import {
   toSchedulePositionColumnMinCh,
 } from "./scheduleUtils";
 import type { TeamSchedulePayload } from "../../../api/auth";
+import { getPublicationFeedback, getPublishedNotificationBanner } from "./schedulePublicationFeedback";
 
 // Temporarily hidden. The "Paste from Excel" row-import flow is built, tested, and
 // wired, but held back from operators for now. Flip to true to re-enable the
@@ -342,156 +343,6 @@ const isScheduleReviewConflict = (error: unknown) => {
   const status = (error as { status?: unknown; statusCode?: unknown }).status ??
     (error as { statusCode?: unknown }).statusCode;
   return Number(status) === 409;
-};
-
-const scheduleNotificationChannelIncludes = (
-  channel: PublishedScheduleNotificationStatus["effectiveChannel"],
-  target: "email" | "sms",
-) => channel === target || channel === "both";
-
-const hasSelectedChannelNotQueued = (
-  effectiveChannel: PublishedScheduleNotificationStatus["effectiveChannel"],
-  queuedChannels: { email?: boolean; sms?: boolean } | undefined,
-) => Boolean(
-  (scheduleNotificationChannelIncludes(effectiveChannel, "email") && !queuedChannels?.email) ||
-  (scheduleNotificationChannelIncludes(effectiveChannel, "sms") && !queuedChannels?.sms),
-);
-
-const getPublicationFeedback = (
-  status: PublishedScheduleNotificationStatus | null,
-  outcome?: TeamSchedulePublicationOutcome | null,
-) => {
-  if (outcome?.queued) {
-    const channels = [outcome.channels.email ? "email" : "", outcome.channels.sms ? "text" : ""]
-      .filter(Boolean).join(" and ");
-    const selectedNotQueued = hasSelectedChannelNotQueued(outcome.effectiveChannel, outcome.channels);
-    const selectedChannelUnavailable =
-      (scheduleNotificationChannelIncludes(outcome.effectiveChannel, "email") &&
-        (status?.emailServerGateEnabled === false || status?.emailProviderReady === false)) ||
-      (scheduleNotificationChannelIncludes(outcome.effectiveChannel, "sms") &&
-        (status?.smsServerGateEnabled === false || status?.smsMessagingReady === false));
-    return {
-      message: `Schedule published. Automatic ${channels || "notification"} notifications were queued.${selectedNotQueued || selectedChannelUnavailable ? " A selected channel was not queued or is currently unavailable." : ""} Review Schedule messages for provider acceptance and delivery status.`,
-      tone: selectedNotQueued || selectedChannelUnavailable ? "warning" as const : "success" as const,
-    };
-  }
-  if (outcome?.existing) {
-    return {
-      message: "Schedule published. An existing automatic notification action was found, so no duplicate was created.",
-      tone: "warning" as const,
-    };
-  }
-  if (outcome?.reason === "off") {
-    return {
-      message: "Schedule published. No automatic notifications were queued because the effective setting is Off.",
-      tone: "success" as const,
-    };
-  }
-  if (outcome?.reason === "unavailable") {
-    return {
-      message: "Schedule published. No automatic notifications were queued because the selected channel is not currently authorized and active.",
-      tone: "warning" as const,
-    };
-  }
-  if (!status) {
-    return {
-      message: "Schedule published. Volunteers can now view it. Review Schedule messages to confirm notification status.",
-      tone: "warning" as const,
-    };
-  }
-  if (["pending", "retryable_failure"].includes(status.actionState)) {
-    const selectedNotQueued = hasSelectedChannelNotQueued(status.effectiveChannel, status.channels);
-    const channelUnavailable =
-      (scheduleNotificationChannelIncludes(status.effectiveChannel, "email") &&
-        (status.emailServerGateEnabled === false || status.emailProviderReady === false)) ||
-      (scheduleNotificationChannelIncludes(status.effectiveChannel, "sms") &&
-        (status.smsServerGateEnabled === false || status.smsMessagingReady === false));
-    const needsAttention = Boolean(channelUnavailable || selectedNotQueued || status.actionState === "retryable_failure");
-    return {
-      message: needsAttention
-        ? `Schedule published. Notifications are queued, but ${selectedNotQueued ? "a selected channel was not queued" : "a selected channel is unavailable"}. Review Schedule messages.`
-        : "Schedule published. Volunteers can now view it. Notifications have been queued.",
-      tone: needsAttention ? "warning" as const : "success" as const,
-    };
-  }
-  if (status.actionState === "claimed") {
-    return {
-      message: "Schedule published. Volunteers can now view it. Notification work is in progress.",
-      tone: "success" as const,
-    };
-  }
-  if (status.actionState === "review_required") {
-    return {
-      message: "Schedule published. Some volunteers may not receive a message. Review Schedule messages.",
-      tone: "warning" as const,
-    };
-  }
-  if (status.actionState === "completed") {
-    const result = status.result || {};
-    const excluded = Number(result.noEmailContactCount || 0) + Number(result.preferenceSkippedCount || 0) +
-      Number(result.suppressedCount || 0) + Number(result.smsExcludedCount || 0);
-    const issues = Number(result.failedCount || 0) + Number(result.uncertainCount || 0) +
-      Number(result.smsFailedCount || 0) + Number(result.smsUncertainCount || 0) +
-      Number(result.smsReviewRequiredCount || 0);
-    return excluded || issues
-      ? {
-        message: "Schedule published. Some volunteers may not receive a message. Review recipients and delivery status.",
-        tone: "warning" as const,
-      }
-      : {
-        message: "Schedule published. Notification processing is complete. Check provider status in Schedule messages.",
-        tone: "success" as const,
-      };
-  }
-  if (status.actionState === "skipped") {
-    return {
-      message: "Schedule published. No automatic notifications were queued.",
-      tone: "warning" as const,
-    };
-  }
-  return {
-    message: "Schedule published. Volunteers can now view it. No automatic notifications were queued.",
-    tone: "success" as const,
-  };
-};
-
-const getPublishedNotificationBanner = (
-  status: PublishedScheduleNotificationStatus | null,
-  loading: boolean,
-) => {
-  if (loading && !status) return { message: "Checking notification status…", needsAttention: false };
-  if (!status) return { message: "Notification status unavailable. Review messages.", needsAttention: true };
-  if (status.actionState === "pending" || status.actionState === "retryable_failure") {
-    const selectedNotQueued = hasSelectedChannelNotQueued(status.effectiveChannel, status.channels);
-    const unavailable =
-      (scheduleNotificationChannelIncludes(status.effectiveChannel, "email") &&
-        (status.emailServerGateEnabled === false || status.emailProviderReady === false)) ||
-      (scheduleNotificationChannelIncludes(status.effectiveChannel, "sms") &&
-        (status.smsServerGateEnabled === false || status.smsMessagingReady === false));
-    const needsAttention = Boolean(unavailable || selectedNotQueued || status.actionState === "retryable_failure");
-    return {
-      message: needsAttention
-        ? `Notifications are queued, but ${selectedNotQueued ? "a selected channel was not queued" : "a selected channel is unavailable"}.`
-        : "Notifications are queued.",
-      needsAttention,
-    };
-  }
-  if (status.actionState === "claimed") return { message: "Notifications are in progress.", needsAttention: false };
-  if (["review_required", "skipped"].includes(status.actionState)) {
-    return { message: "Notification issues need attention.", needsAttention: true };
-  }
-  if (status.actionState === "completed") {
-    const result = status.result || {};
-    const excluded = Number(result.noEmailContactCount || 0) + Number(result.preferenceSkippedCount || 0) +
-      Number(result.suppressedCount || 0) + Number(result.smsExcludedCount || 0);
-    const issues = Number(result.failedCount || 0) + Number(result.uncertainCount || 0) +
-      Number(result.smsFailedCount || 0) + Number(result.smsUncertainCount || 0) +
-      Number(result.smsReviewRequiredCount || 0);
-    return excluded || issues
-      ? { message: "Some volunteers may not receive a message. Review recipients.", needsAttention: true }
-      : { message: "Notification processing is complete.", needsAttention: false };
-  }
-  return { message: "No automatic notifications were queued for this publication.", needsAttention: false };
 };
 
 type ScheduleAssignmentSwapPlan = ScheduleAssignmentSwapRecommendation & {
@@ -3425,6 +3276,10 @@ const ScheduleTab = ({
     });
     return holders.size;
   }, [selectedSchedule?.assignments]);
+  const scheduledPeopleCount = useMemo(
+    () => countDistinctScheduledPeople(selectedSchedule?.assignments),
+    [selectedSchedule?.assignments],
+  );
 
   const flushPendingScheduleSaves = useCallback(async (
     schedule: TeamSchedule,
@@ -7659,8 +7514,6 @@ const ScheduleTab = ({
             {scheduleWorkflowActions}
           </header>
 
-          {isChurchAdmin && churchId ? <ChurchMessagingStatusPanel churchId={churchId} /> : null}
-
           {workspaceTeamId && scheduleTeamFilter !== "" && (isChurchAdmin || editableTeamIds?.has(workspaceTeamId)) ? (
             <SchedulingAutomationPanel
               churchId={churchId}
@@ -7671,6 +7524,7 @@ const ScheduleTab = ({
               serviceTimeZone={serviceTimeZone}
               canManageTeam={isChurchAdmin || Boolean(editableTeamIds?.has(workspaceTeamId))}
               canManageDefaults={isChurchAdmin}
+              presentation="summary"
             />
           ) : null}
 
@@ -8624,7 +8478,7 @@ const ScheduleTab = ({
                 serviceDates={scheduleOccurrences.map((occurrence) => getOccurrenceDate(occurrence, serviceTimeZone))}
                 filledPositions={staffingProgress.filled}
                 requiredPositions={staffingProgress.required}
-                scheduledVolunteerCount={sendRecipientCount}
+                scheduledVolunteerCount={scheduledPeopleCount}
                 notificationStatus={publicationReviewStatus}
                 publicationOutcome={publicationReviewOutcome || undefined}
                 loading={publicationReviewLoading}

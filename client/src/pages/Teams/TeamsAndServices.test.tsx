@@ -33,6 +33,7 @@ import {
   ensureTeamScheduleForPeriod,
   getNotificationIntents,
   getTeamsBootstrap,
+  getSchedulingAutomation,
   listServicePlans,
   sendTeamSchedule,
   publishTeamSchedule,
@@ -184,6 +185,7 @@ jest.mock("../../api/auth", () => ({
   manageVolunteerPersonalAccess: jest.fn().mockResolvedValue({ enabled: false }),
   searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [] }),
   getTeamsBootstrap: jest.fn(),
+  getSchedulingAutomation: jest.fn().mockResolvedValue({ success: true, savedCycle: null, savedActions: [] }),
   getChurchMessagingStatus: jest.fn().mockResolvedValue({
     success: true,
     messaging: {
@@ -1207,6 +1209,34 @@ describe("Teams", () => {
     expect(within(drawer).queryByRole("link", { name: "Forms" })).not.toBeInTheDocument();
     expect(within(drawer).queryByRole("link", { name: "Messages" })).not.toBeInTheDocument();
     expect(within(drawer).queryByRole("link", { name: "Services" })).not.toBeInTheDocument();
+  });
+
+  it("redirects read-only users away from scheduling settings, including direct URLs", async () => {
+    renderTeams("/teams-and-services/scheduling", {
+      permissions: { teams: "view", services: "none", teamScopes: {} },
+      canEditTeams: false,
+      canEditTeam: jest.fn(() => false),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    await waitForTeamsBootstrap();
+    await waitFor(() => expect(screen.getByTestId("teams-location")).toHaveTextContent(
+      '"pathname":"/teams-and-services/schedules"',
+    ));
+    expect(jest.mocked(getSchedulingAutomation)).not.toHaveBeenCalled();
+  });
+
+  it("does not silently substitute another team for a scoped leader's unavailable team link", async () => {
+    renderTeams("/teams-and-services/scheduling?teamId=team-hidden", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => teamId === "team-main"),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team’s scheduling settings/);
+    expect(jest.mocked(getSchedulingAutomation)).not.toHaveBeenCalled();
   });
 
   it(

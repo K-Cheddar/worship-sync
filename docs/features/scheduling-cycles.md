@@ -12,7 +12,7 @@
 
 **Phase 7A.3B approval:** Product-owner request, “WorshipSync — Phase 7A.3B: Automated Assignment Confirmation and Upcoming Service Reminder SMS,” supplied 2026-12-03.
 
-**Last reviewed:** 2026-12-03
+**Last reviewed:** 2026-12-05
 
 ## Purpose
 
@@ -20,7 +20,17 @@ A scheduling cycle coordinates the existing availability and team-schedule workf
 
 ## Operator workflow
 
-Church administrators configure monthly church-wide defaults in the existing Teams and Services settings area. A team leader may inherit those defaults, customize the team’s timing, or disable cycle planning for a team they manage. A chronological preview shows the target period, calculated local dates and times, future planned actions, and the manual publication step. The existing Teams schedule workspace may show a compact summary for its selected period.
+Church administrators and authorized team leaders configure scheduling in the dedicated Scheduling page under Teams and Services. Church administrators set monthly defaults; a team leader may review inherited values, customize permitted team settings, or disable cycle planning for a team they manage. A chronological preview shows calculated local dates and times, future planned actions, and the manual publication step. The schedule workspace shows a compact summary and links to settings and the timeline for its selected period.
+
+## Phase 2 settings experience
+
+**Approval source:** Product-owner request, “WorshipSync — Scheduling & Notifications UX Refinement, Phase 2,” supplied 2026-12-05. Read-only users continue to have no Scheduling settings route; the page is exposed only to users who already have church-wide or team-scoped edit access. It does not grant new permissions.
+
+The settings page separates Scheduling automation, Notifications, and the operational timeline, with church/team scope and monthly period selection kept visible. Inherited team channels and timings show their church-default values; individual settings can return to the church default without discarding other team overrides. Timing and ordinary channel edits save together through the existing revision-checked church-default or team-override operation. Activation choices, published-schedule channel confirmation, automatic-texting authorization, and one-time catch-up authorization retain their existing separate confirmation and revision boundaries.
+
+The timeline labels the saved cycle separately from the settings preview. Unsaved changes recalculate only the temporary preview. A saved cycle retains its original settings and actions; delivery readiness and authorization are still rechecked for unfinished work. The schedule workspace's compact summary reads the selected period's saved cycle without loading the bounded 30-day reminder activity summary or recipient eligibility.
+
+The settings read returns church defaults, the selected team's override and effective values, and that period's saved cycle in one request. The workspace summary uses `includeActivity=false`, which skips the optional reminder-history query; other callers retain the default summary response. Preview calls remain debounced and do not persist a cycle or send messages.
 
 Availability request and nonresponder follow-up channels are selected independently at church and team scope as Off, Email, SMS, or Both. Legacy availability email activation continues to resolve to Email when no explicit channel is saved; otherwise the channel defaults Off. Selecting SMS requires the separate revisioned church-admin SMS authorization and the server gate; authorization and purpose selection remain independent. Selecting an availability SMS channel does not select or activate any other SMS purpose. Channel changes apply to future cycles/actions only and never backfill an existing form or cycle.
 

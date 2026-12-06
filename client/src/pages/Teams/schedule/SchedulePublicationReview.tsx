@@ -3,6 +3,7 @@ import type { RefObject } from "react";
 import Button from "../../../components/Button/Button";
 import Modal from "../../../components/Modal/Modal";
 import type { PublishedScheduleNotificationStatus, TeamSchedulePublicationOutcome } from "../../../api/authTypes";
+import { getPublicationFeedback } from "./schedulePublicationFeedback";
 
 export type SchedulePublicationReviewMode = "publish" | "continue" | "copy-link" | "unpublish";
 
@@ -58,23 +59,25 @@ const formatServiceDate = (value: string) => {
 const emailAvailability = (status: PublishedScheduleNotificationStatus, selected: boolean) => {
   if (!selected) return "Not selected";
   if (status.publicationReviewRevision?.hasExistingAction) return "This schedule already has automatic notification history; no duplicate will be queued";
-  if (status.emailServerGateEnabled === false) return "Automatic email is unavailable right now";
-  if (status.emailProviderReady === false) return "Email delivery is not configured on this server";
-  if (status.publicationReviewRevision?.willQueueChannels.email === true) return "Available to queue";
-  return status.emailServerGateEnabled === undefined || status.emailProviderReady === undefined
-    ? "Availability could not be confirmed"
-    : "Automatic email isn't currently authorized for this church or team";
+  const willQueue = status.publicationReviewRevision?.willQueueChannels.email === true;
+  if (status.emailServerGateEnabled === false) return `Temporarily unavailable${willQueue ? "; queued work will remain saved" : ""}`;
+  if (status.emailProviderReady === false) return `Email setup is needed${willQueue ? "; queued work will remain saved" : ""}`;
+  if (status.emailServerGateEnabled === undefined || status.emailProviderReady === undefined) {
+    return "Current delivery readiness could not be confirmed";
+  }
+  return willQueue ? "Ready for delivery" : "Authorization is not active; no work will be queued";
 };
 
 const smsAvailability = (status: PublishedScheduleNotificationStatus, selected: boolean) => {
   if (!selected) return "Not selected";
   if (status.publicationReviewRevision?.hasExistingAction) return "This schedule already has automatic notification history; no duplicate will be queued";
-  if (status.smsServerGateEnabled === false) return "Automatic texting is unavailable right now";
-  if (status.smsMessagingReady === false) return "Church texting setup is not ready";
-  if (status.publicationReviewRevision?.willQueueChannels.sms === true) return "Available to queue";
-  return status.smsServerGateEnabled === undefined || status.smsMessagingReady === undefined
-    ? "Availability could not be confirmed"
-    : "Automatic texting isn't currently authorized for this church or team";
+  const willQueue = status.publicationReviewRevision?.willQueueChannels.sms === true;
+  if (status.smsServerGateEnabled === false) return `Temporarily unavailable${willQueue ? "; queued work will remain saved" : ""}`;
+  if (status.smsMessagingReady === false) return `Text message setup is needed${willQueue ? "; queued work will remain saved" : ""}`;
+  if (status.smsServerGateEnabled === undefined || status.smsMessagingReady === undefined) {
+    return "Current delivery readiness could not be confirmed";
+  }
+  return willQueue ? "Ready for delivery" : "Authorization is not active; no work will be queued";
 };
 
 const getConfirmationLabel = (
@@ -93,11 +96,10 @@ const getConfirmationLabel = (
   return "Publish schedule";
 };
 
-const channelList = (channels: { email: boolean; sms: boolean }) => {
-  const names = [channels.email ? "email" : "", channels.sms ? "text message" : ""].filter(Boolean);
-  return names.length === 2 ? "email and text message notifications"
-    : names[0] === "email" ? "email notifications"
-      : names[0] === "text message" ? "text message notifications" : "notifications";
+const configuredChannelList = (channels?: { email?: boolean; sms?: boolean } | null) => {
+  if (!channels) return "not determined";
+  const names = [channels.email ? "email" : "", channels.sms ? "text messages" : ""].filter(Boolean);
+  return names.length ? names.join(" and ") : "none";
 };
 
 const publishedNotificationSummary = (status: PublishedScheduleNotificationStatus | null) => {
@@ -152,14 +154,6 @@ const SchedulePublicationReview = ({
   const emailSelected = channelIncludes(channel, "email");
   const smsSelected = channelIncludes(channel, "sms");
   const hasStatusRevision = Boolean(notificationStatus?.publicationReviewRevision);
-  const selectedChannelNotQueued = Boolean(publicationOutcome && (
-    (channelIncludes(publicationOutcome.effectiveChannel, "email") && !publicationOutcome.channels.email) ||
-    (channelIncludes(publicationOutcome.effectiveChannel, "sms") && !publicationOutcome.channels.sms)
-  ));
-  const selectedChannelUnavailable = Boolean(notificationStatus && (
-    (emailSelected && (notificationStatus.emailServerGateEnabled === false || notificationStatus.emailProviderReady === false)) ||
-    (smsSelected && (notificationStatus.smsServerGateEnabled === false || notificationStatus.smsMessagingReady === false))
-  ));
   const availabilityUnknown = Boolean(notificationStatus && (
     !hasStatusRevision ||
     (emailSelected && (notificationStatus.emailServerGateEnabled === undefined || notificationStatus.emailProviderReady === undefined)) ||
@@ -293,6 +287,9 @@ const SchedulePublicationReview = ({
                       ? `${channelLabel(channel)} selected · ${notificationStatus.effectiveChannelSource === "team" ? "Set for this team" : "Inherited from church defaults"}`
                       : `No automatic notifications selected · ${notificationStatus.effectiveChannelSource === "team" ? "Set for this team" : "Inherited from church defaults"}`}
                   </p>
+                  <p className="text-sm text-gray-300">
+                    Configured channels: {channelLabel(channel)}. Durable notification work queued on publication: {configuredChannelList(notificationStatus.publicationReviewRevision?.willQueueChannels)}.
+                  </p>
                   {emailSelected ? (
                     <p className="flex items-start gap-2 text-sm text-gray-300">
                       <Mail className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
@@ -323,16 +320,22 @@ const SchedulePublicationReview = ({
                   )}
                 </>
               ) : notificationStatus ? (
-                <p role="alert" className="text-sm text-amber-200">Notification availability couldn't be confirmed. Retry the settings check before publishing.</p>
+                <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+                  <p className="text-sm text-amber-200">Notification availability couldn't be confirmed. Refresh the settings check before publishing.</p>
+                  {onRetry ? <Button variant="tertiary" className="!min-h-[44px]" onClick={onRetry}>Retry settings check</Button> : null}
+                </div>
               ) : (
-                <p role="alert" className="text-sm text-amber-200">Current notification settings couldn't be loaded. Retry the settings check before publishing.</p>
+                <div className="flex flex-wrap items-center justify-between gap-2" role="alert">
+                  <p className="text-sm text-amber-200">Current notification settings couldn't be loaded. Refresh the settings check before publishing.</p>
+                  {onRetry ? <Button variant="tertiary" className="!min-h-[44px]" onClick={onRetry}>Retry settings check</Button> : null}
+                </div>
               )}
             </div>
 
             {!loading && !error && notificationStatus && !availabilityUnknown && (
               <details className="text-xs text-gray-400">
                 <summary className="min-h-11 cursor-pointer py-3 font-medium text-gray-300">How recipient checks work</summary>
-                <p className="pb-2">The schedule is published before background delivery starts. A queued notification isn't proof that a message was accepted by a provider or delivered to a volunteer. Review Schedule messages for the latest counts and results.</p>
+                <p className="pb-2">Delivery readiness is separate from queueing: authorized work is saved even when a provider is temporarily unavailable. Recipient eligibility is checked during background processing. A queued notification isn't proof that a message was accepted by a provider or delivered to a volunteer. Review Schedule messages for the latest counts and results.</p>
               </details>
             )}
           </section>
@@ -340,23 +343,10 @@ const SchedulePublicationReview = ({
 
         {published && !unpublishing && publicationOutcome ? (
           <section aria-label="Publication result" role="status" className="space-y-2 rounded-md border border-gray-700 bg-gray-900/70 p-3 text-sm text-gray-200">
+            <p className="font-medium text-white">{getPublicationFeedback(notificationStatus, publicationOutcome).message}</p>
             {publicationOutcome.queued ? (
-              <>
-                <p className="font-medium text-white">
-                  Automatic {channelList(publicationOutcome.channels)} were queued.
-                  {selectedChannelNotQueued || selectedChannelUnavailable
-                    ? " A selected channel was not queued or is currently unavailable; review its status before expecting delivery."
-                    : ""}
-                </p>
-                <p className="text-xs text-gray-400">Recipient checks happen in the background. Queued does not mean provider accepted or delivered.</p>
-              </>
-            ) : publicationOutcome.existing ? (
-              <p>An existing automatic notification action is present. No duplicate action was created.</p>
-            ) : publicationOutcome.reason === "off" ? (
-              <p>No automatic notifications were queued because the effective church and team setting is Off.</p>
-            ) : (
-              <p>No automatic notifications were queued because a selected channel is not currently available for this church or team.</p>
-            )}
+              <p className="text-xs text-gray-400">Recipient checks happen in the background. Queued does not mean provider accepted or delivered.</p>
+            ) : null}
             {onReviewMessages ? (
               <Button variant="tertiary" className="min-h-11" onClick={onReviewMessages}>Review messages</Button>
             ) : null}

@@ -2781,11 +2781,12 @@ export const getChurchMessagingStatus = async (churchId: string) =>
 
 export const getSchedulingAutomation = async (
   churchId: string,
-  { teamId, periodId }: { teamId?: string; periodId?: string } = {},
+  { teamId, periodId, includeActivity }: { teamId?: string; periodId?: string; includeActivity?: boolean } = {},
 ) => {
   const query = new URLSearchParams();
   if (teamId) query.set("teamId", teamId);
   if (periodId) query.set("period", periodId);
+  if (includeActivity !== undefined) query.set("includeActivity", String(includeActivity));
   const suffix = query.toString();
   return apiFetch<SchedulingAutomationResponse>(
     `api/churches/${encodeURIComponent(churchId)}/scheduling-automation${suffix ? `?${suffix}` : ""}`,

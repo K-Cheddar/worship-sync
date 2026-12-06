@@ -277,6 +277,12 @@ test("scheduling automation settings are scoped, revisioned, preview-only, and c
   assert.equal(teamSettings.payload.effective.source, "team");
   assert.equal(teamSettings.payload.effective.settings.preparationDay, 20);
   assert.equal(teamSettings.payload.effective.settings.availabilityResponseLeadDays, 5);
+  const compactTeamSettings = await callHandler(authHandlers.getSchedulingAutomation, {
+    context: manager,
+    query: { teamId, period: "2099-12", includeActivity: "false" },
+  });
+  assert.equal(compactTeamSettings.statusCode, 200, JSON.stringify(compactTeamSettings.payload));
+  assert.equal(Object.hasOwn(compactTeamSettings.payload, "upcomingServiceReminderSummary"), false);
   const resetOverride = await callHandler(authHandlers.saveTeamSchedulingOverride, {
     context: manager,
     params: { teamId },

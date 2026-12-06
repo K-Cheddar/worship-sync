@@ -36,6 +36,17 @@ export const getCellMemberIds = (cell?: TeamScheduleCellAssignment | null) => {
   ].filter(Boolean);
 };
 
+/** Counts distinct people on a schedule, including shadow and reverse-shadow training assignments. */
+export const countDistinctScheduledPeople = (assignments: TeamSchedule["assignments"] | undefined) => {
+  const people = new Set<string>();
+  Object.values(assignments || {}).forEach((row) => {
+    Object.values(row || {}).forEach((cell) => {
+      getCellMemberIds(cell).forEach((memberId) => people.add(memberId));
+    });
+  });
+  return people.size;
+};
+
 export const countScheduleAssignmentsForMember = (
   assignments: TeamSchedule["assignments"] | undefined,
   memberId: string,

@@ -2,6 +2,6 @@
   "id": "2026-11-24-scheduling-automation",
   "date": "2026-11-24",
   "type": "improved",
-  "title": "Automatic availability collection",
-  "description": "Churches can prepare availability forms and, when enabled, send initial requests, nonresponder reminders, and leader summaries while tracking each result; email remains opt-in, and initial requests and follow-ups can use separately authorized SMS."
+  "title": "Scheduling automation settings",
+  "description": "Churches can configure monthly scheduling, notification channels, and timing on a dedicated page; authorized team leaders can review inherited settings, customize permitted team overrides, and inspect saved cycles and previews."
 }

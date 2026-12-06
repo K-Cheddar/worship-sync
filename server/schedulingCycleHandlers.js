@@ -291,7 +291,8 @@ export const createSchedulingCycleHandlers = ({
       const savedActions = savedCycle?.plannedActionIds?.length
         ? (await Promise.all(savedCycle.plannedActionIds.map((id) => getDoc(COLLECTIONS.teamSchedulingActions, id)))).filter(Boolean)
         : [];
-      const db = requireFirestore?.();
+      const includeActivity = String(req.query?.includeActivity || "true") !== "false";
+      const db = includeActivity ? requireFirestore?.() : null;
       const summaryNow = Date.parse(nowIso());
       const summaryStart = new Date(summaryNow - 30 * 24 * 60 * 60 * 1000).toISOString();
       const summaryEnd = new Date(summaryNow + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -354,7 +355,7 @@ export const createSchedulingCycleHandlers = ({
         ...smsDeliveryReadiness,
         savedCycle,
         savedActions,
-        upcomingServiceReminderSummary,
+        ...(includeActivity ? { upcomingServiceReminderSummary } : {}),
       });
     } catch (error) {
       return sendError(res, error, "Could not load scheduling settings.");

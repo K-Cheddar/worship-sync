@@ -42,6 +42,8 @@ export const getPageTitle = (pathname: string): string => {
       return title("Messages");
     if (pathname.startsWith("/teams-and-services/schedules"))
       return title("Schedules");
+    if (pathname.startsWith("/teams-and-services/scheduling"))
+      return title("Scheduling automation");
     if (pathname.startsWith("/teams-and-services/members"))
       return title("Members");
     if (pathname.startsWith("/teams-and-services/positions"))

@@ -65,7 +65,8 @@ describe("SchedulePublicationReview", () => {
     expect(screen.getByText("1")).toBeInTheDocument();
     expect(screen.getByText("6")).toBeInTheDocument();
     expect(screen.getByText(/Email selected · Inherited from church defaults/)).toBeInTheDocument();
-    expect(screen.getByText("Email: Available to queue")).toBeInTheDocument();
+    expect(screen.getByText(/Configured channels: Email\. Durable notification work queued on publication: email/i)).toBeInTheDocument();
+    expect(screen.getByText("Email: Ready for delivery")).toBeInTheDocument();
     expect(screen.getByText(/Missing contact details, account preferences, or text consent can exclude people/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Publish & queue email" })).toBeEnabled();
     expect(screen.getByText(/A queued notification isn't proof that a message was accepted by a provider or delivered/)).toBeInTheDocument();
@@ -96,7 +97,8 @@ describe("SchedulePublicationReview", () => {
     render(<SchedulePublicationReview {...makeProps({ notificationStatus: status })} />);
 
     expect(screen.getByText(/Text message selected · Inherited from church defaults/)).toBeInTheDocument();
-    expect(screen.getByText("Text message: Automatic texting is unavailable right now")).toBeInTheDocument();
+    expect(screen.getByText("Text message: Temporarily unavailable")).toBeInTheDocument();
+    expect(screen.getByText(/Durable notification work queued on publication: none/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Publish schedule" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: /queue text/i })).not.toBeInTheDocument();
   });
@@ -152,7 +154,63 @@ describe("SchedulePublicationReview", () => {
     })} />);
 
     expect(screen.getByRole("status", { name: "Publication result" })).toHaveTextContent(/Automatic email notifications were queued/);
-    expect(screen.getByRole("status", { name: "Publication result" })).toHaveTextContent(/A selected channel was not queued or is currently unavailable/);
+    expect(screen.getByRole("status", { name: "Publication result" })).toHaveTextContent(/A selected channel was not queued/);
+  });
+
+  it("keeps queued work separate from temporary provider readiness", () => {
+    const status = reviewStatus({
+      emailProviderReady: false,
+      publicationReviewRevision: {
+        ...reviewStatus().publicationReviewRevision!,
+        willQueueChannels: { email: true, sms: false },
+      },
+    });
+    render(<SchedulePublicationReview {...makeProps({ notificationStatus: status })} />);
+
+    expect(screen.getByText(/Configured channels: Email\. Durable notification work queued on publication: email/i)).toBeInTheDocument();
+    expect(screen.getByText("Email: Email setup is needed; queued work will remain saved")).toBeInTheDocument();
+    expect(screen.getByText(/Recipient eligibility is checked when notification work runs/)).toBeInTheDocument();
+    expect(screen.getByText(/Delivery readiness is separate from queueing/)).toBeInTheDocument();
+  });
+
+  it("offers a retry control when channel readiness cannot be confirmed", async () => {
+    const user = userEvent.setup();
+    const onRetry = jest.fn();
+    const status = reviewStatus({ emailProviderReady: undefined });
+    delete status.publicationReviewRevision;
+    render(<SchedulePublicationReview {...makeProps({ notificationStatus: status, onRetry })} />);
+
+    await user.click(screen.getByRole("button", { name: "Retry settings check" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers a retry control when notification settings are missing", async () => {
+    const user = userEvent.setup();
+    const onRetry = jest.fn();
+    render(<SchedulePublicationReview {...makeProps({ notificationStatus: null, onRetry })} />);
+
+    await user.click(screen.getByRole("button", { name: "Retry settings check" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a retryable publication action as waiting to retry rather than unavailable", () => {
+    render(<SchedulePublicationReview {...makeProps({
+      published: true,
+      notificationStatus: reviewStatus({ actionState: "retryable_failure", emailProviderReady: false }),
+      publicationOutcome: {
+        queued: true,
+        existing: false,
+        effectiveChannel: "email",
+        source: "church",
+        channels: { email: true, sms: false },
+        actionState: "retryable_failure",
+        reason: "queued",
+      },
+    })} />);
+
+    const result = screen.getByRole("status", { name: "Publication result" });
+    expect(result).toHaveTextContent(/queued and waiting to retry/i);
+    expect(result).not.toHaveTextContent(/channel is currently unavailable/i);
   });
 
   it("keeps a published view-only link selectable for manual copy", () => {

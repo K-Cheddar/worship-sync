@@ -36,6 +36,14 @@ export const teamsNavSections: TeamsNavSection[] = [
     domain: "teams",
   },
   {
+    path: "/teams-and-services/scheduling",
+    routePath: "scheduling",
+    label: "Scheduling automation",
+    description: "Set scheduling defaults and review automation timelines.",
+    icon: CalendarDays,
+    domain: "teams",
+  },
+  {
     path: "/teams-and-services/members",
     routePath: "members",
     label: "Members",
@@ -141,6 +149,7 @@ export type TeamsNavCapabilities = {
   hasBroadTeamsReadAccess: boolean;
   canViewServices: boolean;
   canManageTeamAvailability?: boolean;
+  canManageScheduling?: boolean;
 };
 
 /** One permission model for both navigation layouts and nested route guards. */
@@ -149,11 +158,13 @@ export const getAvailableTeamsNavSections = ({
   hasBroadTeamsReadAccess,
   canViewServices,
   canManageTeamAvailability = false,
+  canManageScheduling = false,
 }: TeamsNavCapabilities): TeamsNavSection[] => {
   if (!hasTeamsWorkspaceAccess && !canViewServices) return [];
 
   const availableTeamsSections = hasTeamsWorkspaceAccess
     ? teamsNavSections
+        .filter((section) => section.routePath !== "scheduling" || canManageScheduling)
         .filter((section) =>
           hasBroadTeamsReadAccess ||
           ((section.routePath !== "messages" && section.routePath !== "forms") ||
@@ -214,7 +225,7 @@ export const homeNavSection: TeamsNavSection = {
 /** Presentation groups do not change the existing permission domains. */
 export const teamsNavGroups = [
   { label: "Services", icon: CalendarRange, routes: ["services", "templates", "microphones", "service-setup"] },
-  { label: "Scheduling", icon: CalendarDays, routes: ["schedules", "forms", "messages"] },
+  { label: "Scheduling", icon: CalendarDays, routes: ["schedules", "scheduling", "forms", "messages"] },
   { label: "Teams", icon: Users, routes: ["groups", "members", "positions", "roles", "qualifications"] },
 ];
 

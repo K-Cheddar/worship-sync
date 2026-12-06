@@ -13,7 +13,7 @@ describe("available Teams and Services sections", () => {
     const groups = getAvailableTeamsNavGroups([...teamsNavSections, ...servicesNavSections]);
     expect(groups.map(({ label, sections }) => [label, sections.map(({ routePath }) => routePath)])).toEqual([
       ["Services", ["services", "templates", "microphones", "service-setup"]],
-      ["Scheduling", ["schedules", "forms", "messages"]],
+      ["Scheduling", ["schedules", "scheduling", "forms", "messages"]],
       ["Teams", ["groups", "members", "positions", "roles", "qualifications"]],
     ]);
     expect(groups[0].sections[2].path).toBe("/teams-and-services/microphones");
@@ -74,6 +74,7 @@ describe("available Teams and Services sections", () => {
       "microphones",
       "service-setup",
     ]);
+    expect(sections.some(({ routePath }) => routePath === "scheduling")).toBe(false);
   });
 
   it("adds Services only when its separate permission is present", () => {
@@ -105,6 +106,7 @@ describe("available Teams and Services sections", () => {
       hasBroadTeamsReadAccess: false,
       canViewServices: false,
       canManageTeamAvailability: true,
+      canManageScheduling: true,
     });
 
     expect(sections.find(({ routePath }) => routePath === "forms")).toMatchObject({
@@ -113,6 +115,18 @@ describe("available Teams and Services sections", () => {
     });
     expect(sections.some(({ routePath }) => routePath === "messages")).toBe(true);
     expect(sections.some(({ routePath }) => routePath === "services")).toBe(false);
+    expect(sections.some(({ routePath }) => routePath === "scheduling")).toBe(true);
+  });
+
+  it("keeps scheduling settings unavailable to read-only users", () => {
+    const sections = getAvailableTeamsNavSections({
+      hasTeamsWorkspaceAccess: true,
+      hasBroadTeamsReadAccess: true,
+      canViewServices: false,
+      canManageScheduling: false,
+    });
+
+    expect(sections.some(({ routePath }) => routePath === "scheduling")).toBe(false);
   });
 
   it("shows only Services when Teams access is not established", () => {

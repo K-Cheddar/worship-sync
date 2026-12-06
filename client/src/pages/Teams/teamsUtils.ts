@@ -52,6 +52,7 @@ export {
   normalizeAssignmentCell,
   getCellPrimaryMemberId,
   getCellMemberIds,
+  countDistinctScheduledPeople,
   countScheduleAssignmentsForMember,
   memberName,
   getDuplicateScheduleFirstNames,
