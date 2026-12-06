@@ -68,6 +68,7 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 | Logical and physical database names differ | One canonical key is used before and after DB initialization; a safe legacy key is migrated, while conflicting copies stay intact | `createItemDraftPersistence.test.ts`; `CreateItem.test.tsx`; `ServicePlanLibraryPicker.test.tsx` |
 | Guest cancellation | Save-and-return stores a guest-only recovery draft | `CreateItem.test.tsx`; `createItemDraftPersistence.test.ts` |
 | Cross-screen or legacy conflict during owner change | Existing copies remain unchanged until a version is explicitly selected | `createItemDraftPersistence.test.ts`; `CreateItem.test.tsx` |
+| Another screen changes the draft while discard confirmation is open | Discard applies only to the exact version shown before confirmation; the newer version remains saved | `SongLibrary.test.tsx` |
 | Song permission is reduced while the form is open | Editing and import stop; the persisted draft remains available | `CreateItem.test.tsx` |
 | Song write fails or is interrupted after commit | Failed writes can be retried with the same ID; committed songs are returned without a duplicate write | `CreateItem.test.tsx`; `itemUtil.test.ts` |
 | Picker props or local DB readiness change while lyrics are typed | Opening seed does not replace current Redux form content | `ServicePlanLibraryPicker.test.tsx` |

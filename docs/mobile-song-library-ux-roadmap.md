@@ -1,7 +1,7 @@
 # Mobile and Song Library UX roadmap
 
 - **Branch:** `in-progress-2`
-- **Phase 1 review date:** December 4, 2026
+- **Phase 1 closeout review date:** December 5, 2026
 **Scope:** Correctness, data safety, shared access, responsive behavior, and capability messaging. Phase 2 and later work is proposed only; do not begin it until Phase 1 has been reviewed.
 
 ## Roadmap
@@ -28,12 +28,19 @@
 | Local library feedback did not distinguish all loading, empty, unavailable, no-result, background-sync, and online-search states. | Confirmed. | `FilteredItems` and `ItemLibrary` now provide distinct states and relevant recovery actions, with copy appropriate to songs, custom items, timers, and read-only access. |
 | Online search wording did not say it searches by title; stale requests could leave obsolete results actionable. | Confirmed. | The action says “Search online by title”; the provider receives `trackName`; local results are listed first; query/session ownership invalidates stale requests and actions. |
 | Native local database errors directed people to browser-storage settings. | Confirmed. | Capacitor now receives app restart guidance; Electron receives desktop-app guidance; browser/PWA surfaces keep browser-storage guidance. The underlying startup/retry behavior is unchanged. |
+| Draft ownership could switch from the logical account database to the prefixed physical PouchDB name. | Confirmed. | All creation, library, picker, recovery, duplicate, import, cancel, and discard flows now use the same logical database owner. Safe old-key recovery migrates only when one copy exists; different copies stay until an explicit choice. |
+| Picker initialization could reseed the shared Redux form after its owner, database readiness, or seed props changed. | Confirmed. | Seed values now apply once per open session. Existing edits survive rerenders and database readiness changes. Picker close paths save or discard against the exact saved draft. |
+| An owner transition or discard confirmation could replace a saved-draft version that changed elsewhere. | Confirmed. | Automatic saves pause while canonical or legacy conflicts remain. Owner transitions and lifecycle flushes compare against the last observed version. Library discard now snapshots the exact version before confirmation and keeps a newer cross-screen version intact. |
+| Guest mode had no church or account key and could not recover a draft. | Confirmed. | Guest drafts now use a reserved local guest identity under the demo database, separate from authenticated users and churches. |
+| Open song forms could remain editable after song-edit permission was reduced. | Confirmed. | Form fields, TXT import, and online lyrics import follow current `canEditSongContent`; the local draft remains stored, and permitted existing-song attachment remains available. |
+| Failed song creation left the pending state locked, and an interrupted committed write could be retried with a new ID. | Confirmed. | Failed requests release the pending state. A persisted per-draft retry ID makes a retry load an already-created song rather than writing a second document. |
+| A parent plan-element change could close the picker during creation or redirect attachment to the newly selected element. | Confirmed. | Parent closure is deferred while work is pending. Attachment checks the plan element where the picker opened and reports a saved-but-unattached result if that target changed. |
 
 ### Findings already handled by existing code
 
 - The shared local search already covered title, artist, and lyric evidence, relevance ranking, conservative typo retrieval, and lyric excerpts. Phase 1 preserved these rules and added current-result/action guards and clearer result counts.
 - TXT import already parses locally, presents an explicit review/apply step, flags ambiguous content, and asks before replacing an existing draft. Phase 1 changed how final reviewed fields are persisted, not the parser or its schema.
-- Song creation already writes through the existing PouchDB path, and service-plan attachment already waits for the saved item. Those durability and attachment contracts remain in place.
+- Song creation already writes through the existing PouchDB path, and service-plan attachment waits for the saved item and completed plan update. The closeout keeps those durability boundaries and makes retry/target-change outcomes explicit.
 - Controller startup already distinguishes local database readiness from initial/background replication and retries server failures. Existing cached-content and authentication recovery paths were preserved; this phase corrected platform-specific local-database error copy only.
 
 ### Findings not reproduced
@@ -42,12 +49,13 @@
 - No premature success was reproduced in the service-plan create-and-attach path: the existing create utility resolves after the database write, and the picker attaches the returned saved item.
 - No evidence required a Song V2 schema change. The patch keeps the current song document shape and does not alter the codec or migrations.
 - Temporary server unavailability was not treated as definitive authorization revocation in the examined startup path. Existing retries and local-cache readiness tests remain authoritative. Song mutations now consistently use the existing access-tier rule; authentication and tenant-isolation boundaries were not changed.
+- No search-ranking, Song V2, or live presentation behavior change was needed for this closeout. The local search and presentation workflows continue through their existing implementations and focused suites.
 
 ### Behavior before and after
 
-**Before:** A meaningful embedded draft could be abandoned without a choice. Manually entered song credits could be omitted from saved metadata. Standalone creation returned to search without opening the new song, and duplicate review could not open an existing song in that context. The library had ambiguous status states, and some native startup messages referenced browser storage.
+**Before:** In addition to the original Phase 1 issues, draft ownership could vary with database readiness, picker rerenders could reseed active lyrics, owner changes could write through unresolved conflicts, guest drafts had no stable local scope, and failed song creation could not be retried safely. A permission reduction or plan-element change could leave stale actions or an ambiguous attachment result.
 
-**After:** Meaningful drafts recover locally within their church, account/session, database, and create context; back/cancel offers explicit save/discard choices. Final metadata edits win while provenance remains. Standalone success opens details, duplicates remain actionable, search and library states are explicit, read-only users can browse and attach existing songs but cannot mutate song content, and platform messaging follows real capabilities.
+**After:** Drafts use one logical owner across create, library, picker, import, recovery, and cancellation surfaces. Safe legacy copies migrate; conflicting versions remain until chosen. Guest recovery is isolated. Picker edits survive rerenders, access drops disable editing while preserving drafts, stale plan targets are guarded, and failed or interrupted writes can be retried without duplicating a saved song. The original Phase 1 outcomes remain: reviewed metadata persists, standalone success opens details, duplicates remain actionable, search states are explicit, and platform copy follows capability.
 
 **Behavior intentionally unchanged:** Existing local search ranking, TXT classification/review, song document schema, Song V2 codec, service-plan attach destination, controller creation destination, access-tier rules, replication and conflict behavior, live presentation, overlay/auxiliary control, and dedicated display-render restrictions.
 
@@ -55,7 +63,9 @@
 
 - Responsive layout is selected from measured library width. `getPlatformCapabilities()` describes supported behavior. Existing access-tier and route/session checks continue to authorize mutations.
 - One shared `FilteredItems` and `CreateItem` implementation serves the Song Library, controller, and service-plan picker. Context is explicit so search/creation behavior is shared while close and success destinations remain correct.
-- Local recovery is a versioned `localStorage` record scoped by church, account/session, database, and workflow. It stores the existing editable form fields, strips transient import results/errors, and adds no song/API schema field.
+- Local recovery is a versioned `localStorage` record scoped by church, account/session, logical database, and workflow. The physical PouchDB name is used only to find a previous key; migration preserves conflicting versions for explicit resolution. Guest mode uses a reserved local identity. Records store the existing editable form fields, strip transient import results/errors, and add no song/API schema field.
+- Saves and clears compare the current record with the last version read by the screen. Visibility, page, native lifecycle, owner transitions, and multi-tab storage events use the same conflict protection. Song creation saves a retry ID with the draft and reuses it until the operator changes song content.
+- The picker seeds once per opening session, awaits service-plan attachment, blocks close during pending work, and checks that the target plan element is still the one where the picker opened.
 - A database write and a local recovery copy are separate states. The UI reports a created song only after persistence resolves; it does not describe draft recovery as an offline database save or a successful sync.
 - Manual artist/album input and imported metadata merge into the existing metadata shape. Reviewed title/artist/album values override their imported values; source, CCLI/license, and provider provenance stay intact.
 
@@ -63,27 +73,28 @@
 
 - Library and discovery: `client/src/pages/Home.tsx`, `client/src/pages/AppEntry.tsx`, `client/src/pages/SongLibrary.tsx`, `client/src/containers/ItemLibrary/ItemLibrary.tsx`, `client/src/containers/Songs/Songs.tsx`.
 - Search and details: `client/src/components/FilteredItems/FilteredItems.tsx`, `client/src/components/FilteredItems/ExternalLyricsResultItem.tsx`, `client/src/components/Input/SearchInput.tsx`, `client/src/components/PlatformCapabilityRouteGuard/PlatformCapabilityRouteGuard.tsx`.
-- Drafts and creation: `client/src/containers/CreateItem/CreateItem.tsx`, `client/src/store/createItemSlice.ts`, `client/src/utils/createItemDraftPersistence.ts`, `client/src/pages/Services/ServicePlanLibraryPicker.tsx`.
+- Drafts and creation: `client/src/containers/CreateItem/CreateItem.tsx`, `client/src/store/createItemSlice.ts`, `client/src/utils/createItemDraftPersistence.ts`, `client/src/pages/Services/ServicePlanLibraryPicker.tsx`, `client/src/pages/Services/ServicePlanContentPanel.tsx`.
 - Startup wording: `client/src/context/controllerInfo.tsx`, `client/src/utils/startupMessages.ts`.
 - Regression coverage: directly associated tests in the same feature areas and `client/e2e/song-library-responsive.mjs` with its synthetic fixture.
 - Product references: [Song Library and song creation safety contract](features/song-library-ux.md), [Song TXT import contract](features/song-txt-import.md), [Feature Contracts registry](features/README.md), and the existing [dedicated Song Library release note](../release-notes/2026-12-03-dedicated-song-library.json).
 
 ### Required verification
 
-Final command results before Phase 1 review:
+Closeout results recorded December 5, 2026:
 
 | Check | Result | Notes |
 | --- | --- | --- |
-| Focused draft, create, search, service-plan, Home, onboarding, and startup tests | Passed | `npm.cmd test -- --runInBand --silent src/components/FilteredItems/FilteredItems.test.tsx src/containers/ItemLibrary/ItemLibrary.test.tsx src/containers/CreateItem/CreateItem.test.tsx src/pages/Services/ServicePlanLibraryPicker.test.tsx src/pages/SongLibrary.test.tsx src/pages/__tests__/Home.test.tsx src/pages/AppEntry.test.tsx src/context/controllerInfo.test.tsx src/utils/startupMessages.test.ts` — 9 suites, 202 tests passed. |
+| Focused draft, create, search, and service-plan tests | Passed | `npm.cmd test -- --runInBand --silent src/utils/createItemDraftPersistence.test.ts src/utils/itemUtil.test.ts src/store/createItemSlice.test.ts src/containers/CreateItem/CreateItem.test.tsx src/pages/Services/ServicePlanLibraryPicker.test.tsx src/pages/Services/ServicePlanContentPanel.test.tsx src/pages/SongLibrary.test.tsx src/components/FilteredItems/FilteredItems.test.tsx` — 8 suites, 253 tests passed. |
 | Client lint and TypeScript | Passed | `npm.cmd run lint:check` and `npm.cmd run type-check` in `client/`. |
-| Full repository checks | Incomplete (environment failure) | `npm.cmd run checks` started the server suite (129 files, sequential). `desktop/start returns handshake and desktop/status validates secret` failed after 642 seconds because Firestore could not connect (`ENETUNREACH`). The remaining server suite was stopped; the aggregate did not reach its client steps. No server files were changed. |
-| Web, Capacitor, and Electron production builds | Passed | `npm.cmd run build`, `npm.cmd run build:capacitor`, and `npm.cmd run build:electron` in `client/`. Vite reported the existing `songV2Writer.ts` static/dynamic import warning and large-chunk warnings. |
-| Browser responsive/interaction suite | Passed | `npm run test:e2e:song-library-responsive`; Chromium verified 320, 360, 390, 430, 768, 1024, and 1440 px; search, details, read-only access, controller behavior, overflow, and 44 px clear target. Screenshots are in `client/node_modules/.cache/song-library-responsive-screenshots/`. |
+| Full repository checks | Incomplete (environment failure) | `npm.cmd run checks` reached the sequential server suite (129 files). `desktop/start returns handshake and desktop/status validates secret` failed after 634415.5144 ms: `Total timeout of API google.firestore.v1.Firestore exceeded 600000 milliseconds retrying error Error: 14 UNAVAILABLE: No connection established. Last error: Error: connect EACCES 192.178.219.95:443. Resolution note: before any response was received.` A prior attempt in this closeout log reported `ENETUNREACH`; this rerun returned `EACCES` as shown. The remaining server suite was stopped after the connection failure, so the aggregate did not reach its client steps; the requested client tests, lint, and TypeScript checks were run separately. No server files or infrastructure were changed. |
+| Web, Capacitor, and Electron production builds | Passed in the Phase 1 implementation run; not repeated for this closeout | `npm.cmd run build`, `npm.cmd run build:capacitor`, and `npm.cmd run build:electron` in `client/`. Vite reported the existing `songV2Writer.ts` static/dynamic import warning and large-chunk warnings. |
+| Browser responsive/interaction suite | Passed | `npm.cmd run test:e2e:song-library-responsive`; Chromium verified 320, 360, 390, 430, 768, 1024, and 1440 px, including search, details, read-only access, controller behavior, overflow, and a 44 px clear target. |
+| Desktop and presentation output tests | Passed | `npm.cmd test -- --runInBand --silent src/components/DisplayWindow/__tests__ src/pages/__tests__/ProjectorFull.test.tsx src/pages/__tests__/Monitor.test.tsx src/containers/FullscreenPresentation.test.tsx src/containers/TransmitHandler/SurfacePresentationPreviews.test.tsx` — 32 suites, 385 tests passed. |
 | Screenshot visual review | Passed | 320 px and 390 px compact rows wrap; 1024 px table reserves width for song names; no page-width overflow. |
 
 ### Device verification and manual follow-up
 
-- ADB is not installed or discoverable in this environment, and neither `ANDROID_HOME` nor `ANDROID_SDK_ROOT` is set. No Android emulator/device verification was possible. This Windows environment also cannot verify iOS behavior.
+- `adb` is available, but `adb devices -l` listed no attached Android emulator/device; neither `ANDROID_HOME` nor `ANDROID_SDK_ROOT` is set. No Android device verification was possible. This Windows environment also cannot verify iOS behavior.
 - Do not claim Android or iOS device verification unless the relevant device test is performed.
 - Manual follow-up should verify mobile Safari, mobile Chrome, installed PWA behavior, native Android back and process recovery, and an Electron renderer at representative sizes. Confirm draft recovery after a force-close, account/church change, duplicate review, TXT import with edited metadata, and a successful create/open-details sequence.
 - Verify native output-control workflows still work on an attached device and that dedicated projector/monitor/stream rendering remains unavailable in Capacitor with the updated explanation.
@@ -93,7 +104,7 @@ Final command results before Phase 1 review:
 
 - The broader permissions initiative remains a dependency for any future fine-grained distinction among view, create, edit, delete, resource management, and service-plan attachment. Phase 1 reuses current `canEditSongContent` and route/session checks; it does not add a permission tier.
 - Ongoing Song V2 work remains a compatibility boundary. Phase 1 adds no persisted song fields and does not modify the V2 writer, codec, or migration.
-- No server API change or migration is required. The full repository check still needs a network-enabled rerun because its sequential server suite could not reach Firestore. Mobile-browser and native device checks also remain outstanding where those environments are unavailable; native behavior must not be described as device-tested until that work is performed.
+- No server API change or migration is required. A network-enabled full repository rerun remains outstanding because the Firestore-backed server test could not establish a connection. No Android device was attached, so Android device verification was not possible; iOS device verification was not available in this Windows environment. These are release verification blockers, not unresolved Phase 1 implementation findings.
 
 ### Phase 2 recommendations
 

@@ -11,11 +11,14 @@ import { useDispatch } from "../hooks";
 import { setLibrarySearchValue } from "../store/itemLibraryUiSlice";
 import { resetCreateItem } from "../store/createItemSlice";
 import type { ItemState, ServiceItem } from "../types";
+import type { CreateItemState } from "../store/createItemSlice";
 import {
   resolveCreateItemDraftOwner,
   clearCreateItemDraft,
   getCreateItemDraftStorageKey,
   readCreateItemDraft,
+  readCreateItemDraftRecovery,
+  type CreateItemDraftOwner,
 } from "../utils/createItemDraftPersistence";
 import { canEditSongContent } from "../utils/accessTiers";
 
@@ -34,6 +37,11 @@ const SongLibrary = () => {
   const [hasSuspendedDraft, setHasSuspendedDraft] = useState(false);
   const [discardDraftConfirmationOpen, setDiscardDraftConfirmationOpen] =
     useState(false);
+  const [pendingDiscardDraft, setPendingDiscardDraft] = useState<{
+    owner: CreateItemDraftOwner;
+    ownerKey: string | null;
+    draft: CreateItemState;
+  } | null>(null);
   const [draftActionError, setDraftActionError] = useState("");
   const openRequestIdRef = useRef(0);
 
@@ -97,13 +105,34 @@ const SongLibrary = () => {
     openSong(song._id);
   };
 
+  const requestDiscardDraft = () => {
+    const recovery = readCreateItemDraftRecovery(draftOwner);
+    if (!recovery.available) {
+      setDraftActionError("Could not read the saved draft on this device. Try again before discarding it.");
+      return;
+    }
+    if (!recovery.draft) {
+      setHasSuspendedDraft(false);
+      setDraftActionError("The saved draft is no longer available.");
+      return;
+    }
+    setDraftActionError("");
+    setPendingDiscardDraft({ owner: draftOwner, ownerKey: draftStorageKey, draft: recovery.draft });
+    setDiscardDraftConfirmationOpen(true);
+  };
+
   const discardSavedDraft = () => {
-    if (!clearCreateItemDraft(draftOwner)) {
-      setDraftActionError("Could not discard the saved draft on this device. Try again.");
+    if (!pendingDiscardDraft || pendingDiscardDraft.ownerKey !== draftStorageKey) {
+      setDraftActionError("Your account or church changed. Review this draft in its original account before discarding it.");
+      return;
+    }
+    if (!clearCreateItemDraft(pendingDiscardDraft.owner, pendingDiscardDraft.draft)) {
+      setDraftActionError("The saved draft changed in another screen. Reopen it and review the latest version before discarding.");
       return;
     }
     dispatch(resetCreateItem());
     setDraftActionError("");
+    setPendingDiscardDraft(null);
     setHasSuspendedDraft(false);
     setDiscardDraftConfirmationOpen(false);
   };
@@ -139,7 +168,7 @@ const SongLibrary = () => {
                   Resume draft
                 </Button>
               ) : null}
-              <Button type="button" variant="tertiary" className="min-h-11" onClick={() => setDiscardDraftConfirmationOpen(true)}>
+              <Button type="button" variant="tertiary" className="min-h-11" onClick={requestDiscardDraft}>
                 Discard draft
               </Button>
             </div>
@@ -170,12 +199,18 @@ const SongLibrary = () => {
       <ConfirmDialog
         open={discardDraftConfirmationOpen}
         title="Discard the unfinished song?"
-        description="This removes the saved song draft from this device."
+        description={draftActionError && discardDraftConfirmationOpen
+          ? draftActionError
+          : "This removes the saved song draft from this device."}
         confirmLabel="Discard draft"
         cancelLabel="Keep draft"
         destructive
         onConfirm={discardSavedDraft}
-        onCancel={() => setDiscardDraftConfirmationOpen(false)}
+        onCancel={() => {
+          setDiscardDraftConfirmationOpen(false);
+          setPendingDiscardDraft(null);
+          setDraftActionError("");
+        }}
       />
     </main>
   );
