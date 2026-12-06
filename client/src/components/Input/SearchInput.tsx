@@ -47,6 +47,11 @@ const SearchInput = ({
     }
   }, [externalInputRef]);
   const showClearButton = clearable && value.length > 0;
+  let trailingAdornmentPaddingClassName: string | undefined;
+  if (showClearButton) {
+    trailingAdornmentPaddingClassName = "pr-[50px] !pr-[50px]";
+    if (endAdornment) trailingAdornmentPaddingClassName = "pr-[80px] !pr-[80px]";
+  }
   const trailingAdornment = (showClearButton || showSearchIconWhenEmpty || endAdornment) ? (
     <div className="flex items-center gap-0.5">
       {endAdornment}
@@ -83,9 +88,7 @@ const SearchInput = ({
       readOnly={readOnly}
       onChange={(next) => onChange(String(next ?? ""))}
       endAdornment={trailingAdornment}
-      trailingAdornmentPaddingClassName={
-        endAdornment && showClearButton ? "pr-20 !pr-20" : undefined
-      }
+      trailingAdornmentPaddingClassName={trailingAdornmentPaddingClassName}
     />
   );
 };

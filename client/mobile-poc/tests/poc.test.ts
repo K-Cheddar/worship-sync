@@ -216,7 +216,11 @@ test("legacy fallback remains available when a v2 activation root is rolled back
   assert.deepEqual(whileV2Incomplete.songs, []);
   assert.equal(whileV2Incomplete.diagnostics.length, 1);
   const afterRootRollback = discoverSongLibrary([legacySong]);
-  assert.deepEqual(afterRootRollback, { songs: [legacySong], diagnostics: [] });
+  assert.deepEqual(afterRootRollback, {
+    songs: [legacySong],
+    diagnostics: [],
+    activatedSongIds: [],
+  });
 });
 
 test("song-v2 deletion tombstone suppresses stale legacy fallback", () => {
@@ -234,7 +238,11 @@ test("song-v2 deletion tombstone suppresses stale legacy fallback", () => {
     v2Documents.root,
     ...v2Documents.arrangements,
   ]);
-  assert.deepEqual(result, { songs: [], diagnostics: [] });
+  assert.deepEqual(result, {
+    songs: [],
+    diagnostics: [],
+    activatedSongIds: [v2Documents.root.songId],
+  });
 });
 
 test("PouchDB leaves concurrent test-document revisions available for conflict inspection", async () => {

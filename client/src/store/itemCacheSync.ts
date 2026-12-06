@@ -498,6 +498,10 @@ export const startItemCacheSync = (
   const recover = (error: unknown) => {
     if (!active) return;
     if (isClosedNativeSqliteDatabaseError(error) && options.onClosedDatabase) {
+      const failedFeed = feed;
+      feed = undefined;
+      failedFeed?.cancel();
+      dispatch(setItemCacheError("The item library could not be loaded. Try again."));
       options.onClosedDatabase(error);
       return;
     }

@@ -131,6 +131,7 @@ describe("item cache lifecycle", () => {
 
     handles[0].emit("change", { seq: 8, id: "doc-063", deleted: true });
     handles[0].emit("change", { seq: 9, id: "after-snapshot", doc: { _id: "after-snapshot", type: "free", name: "Live write" } });
+    await flushItemCacheChanges(db);
     expect(store.getState().allDocs.allFreeFormDocs).toHaveLength(69);
     expect(store.getState().allDocs.allFreeFormDocs.some((doc) => doc._id === "doc-064")).toBe(true);
     expect(store.getState().allDocs.allFreeFormDocs.some((doc) => doc._id === "after-snapshot")).toBe(true);
@@ -341,6 +342,7 @@ describe("item cache lifecycle", () => {
       reason: "database not open",
     };
     handles[0].emit("error", closedError);
+    await settle();
     expect(handles[0].cancel).toHaveBeenCalledTimes(1);
     expect(onClosedDatabase).toHaveBeenCalledWith(closedError);
     expect(store.getState().allDocs.error).toBeTruthy();

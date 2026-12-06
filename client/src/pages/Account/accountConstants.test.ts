@@ -7,7 +7,10 @@ import {
   getVisibleAccountNavGroups,
   parseLegacyAccountTab,
 } from "./accountConstants";
-import { resolvePlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  isPlatformPathAvailable,
+  resolvePlatformCapabilities,
+} from "../../utils/platformCapabilities";
 
 describe("Account data transfer navigation", () => {
   it("labels the existing account export route Data export", () => {
@@ -36,17 +39,19 @@ describe("Account data transfer navigation", () => {
     ]);
   });
 
-  it("hides native controller administration and chooses a supported group default", () => {
-    const groups = getVisibleAccountNavGroups(resolvePlatformCapabilities("capacitor"));
+  it("shows native controller administration while keeping native display launching unavailable", () => {
+    const capabilities = resolvePlatformCapabilities("capacitor");
+    const groups = getVisibleAccountNavGroups(capabilities);
     const serviceTools = groups.find((group) => group.id === "service-tools");
 
     expect(serviceTools?.sections.map((section) => section.id)).toEqual([
+      "controllers",
       "workspace",
     ]);
-    expect(serviceTools?.defaultSectionId).toBe("workspace");
-    expect(getVisibleAccountNavGroups(resolvePlatformCapabilities("capacitor")).flatMap(
-      (group) => group.sections,
-    ).some((section) => section.path === "/account/controllers")).toBe(false);
+    expect(serviceTools?.defaultSectionId).toBe("controllers");
+    expect(isPlatformPathAvailable("/account/controllers", capabilities)).toBe(true);
+    expect(capabilities.displayOutputs).toBe(false);
+    expect(isPlatformPathAvailable("/projector", capabilities)).toBe(false);
     expect(getVisibleAccountNavGroups(resolvePlatformCapabilities("desktop-browser"))).toHaveLength(3);
   });
 
