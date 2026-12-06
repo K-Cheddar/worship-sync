@@ -255,10 +255,16 @@ test("durable human credential survives an independent server restart and shared
     : typeof persistedActivityAt === "number"
       ? persistedActivityAt
       : Date.parse(persistedActivityAt);
+  const oldestConcurrentActivityAt = Math.min(...concurrentActivityAt);
   const newestConcurrentActivityAt = Math.max(...concurrentActivityAt);
+  // Activity writes are throttled hourly. These two concurrent observations
+  // are one second apart, so the transaction that commits first may be the
+  // only write; the later transaction must preserve it without writing again.
   assert.ok(
-    Number.isFinite(persistedActivityAtMs) && persistedActivityAtMs >= newestConcurrentActivityAt,
-    `Concurrent renewal must persist the newest activity without moving backward (stored=${JSON.stringify(persistedActivityAt)}, parsedMs=${persistedActivityAtMs}, expectedAtLeastMs=${newestConcurrentActivityAt})`,
+    Number.isFinite(persistedActivityAtMs) &&
+      persistedActivityAtMs >= oldestConcurrentActivityAt &&
+      persistedActivityAtMs <= newestConcurrentActivityAt,
+    `Concurrent renewal must preserve one observed activity inside the accepted interval (stored=${JSON.stringify(persistedActivityAt)}, parsedMs=${persistedActivityAtMs}, intervalMs=${oldestConcurrentActivityAt}..${newestConcurrentActivityAt})`,
   );
 
   await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenCId).update({
