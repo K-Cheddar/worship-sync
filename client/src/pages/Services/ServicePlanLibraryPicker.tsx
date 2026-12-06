@@ -18,9 +18,11 @@ import { libraryServicePlanSongRef } from "../../integrations/servicePlanning/fo
 import {
   resolveCreateItemDraftOwner,
   clearCreateItemDraft,
+  createItemDraftsMatch,
   getCreateItemDraftStorageKey,
   hasMeaningfulCreateItemDraft,
   readCreateItemDraft,
+  readCreateItemDraftRecovery,
   saveCreateItemDraft,
 } from "../../utils/createItemDraftPersistence";
 import { useServicePlanSongLibrary } from "./useServicePlanSongLibrary";
@@ -73,13 +75,17 @@ const ServicePlanLibraryPicker = ({
   const [songQuery, setSongQuery] = useState(initialQuery.trim());
   const [showCreateSong, setShowCreateSong] = useState(startInCreate);
   const [exitConfirmationTarget, setExitConfirmationTarget] = useState<"close" | null>(null);
-  const [exitPersistenceError, setExitPersistenceError] = useState(false);
+  const [exitPersistenceError, setExitPersistenceError] = useState<boolean | "conflict">(false);
   const [isCreatingSong, setIsCreatingSong] = useState(false);
   const [isAttachingSong, setIsAttachingSong] = useState(false);
   const [attachError, setAttachError] = useState("");
   const createSongSurfaceRef = useRef<HTMLDivElement>(null);
   const hasActiveServicePlanDraftRef = useRef(false);
   const openSessionInitializedRef = useRef(false);
+  const browserHistoryIndexRef = useRef<number | null>(null);
+  const restoringBrowserPopRef = useRef(false);
+  const allowingBrowserPopRef = useRef(false);
+  const pendingBrowserPopDeltaRef = useRef<number | null>(null);
   const openingPropsRef = useRef({ initialQuery, initialLyrics, startInCreate });
   openingPropsRef.current = { initialQuery, initialLyrics, startInCreate };
   const draftContext = `service-plan-song:${location.pathname}`;
@@ -153,6 +159,41 @@ const ServicePlanLibraryPicker = ({
     setShowCreateSong(false);
   }, [createItemDraft, dispatch, draftOwner, isOpen]);
 
+  useEffect(() => {
+    browserHistoryIndexRef.current = typeof window.history.state?.idx === "number"
+      ? window.history.state.idx
+      : null;
+  }, [location.key]);
+
+  useEffect(() => {
+    if (!isOpen || showCreateSong) return undefined;
+    const handlePopState = (event: PopStateEvent) => {
+      if (allowingBrowserPopRef.current) {
+        allowingBrowserPopRef.current = false;
+        return;
+      }
+      if (restoringBrowserPopRef.current) {
+        restoringBrowserPopRef.current = false;
+        return;
+      }
+      const targetIndex = event.state?.idx;
+      const currentIndex = browserHistoryIndexRef.current;
+      if (typeof targetIndex !== "number" || currentIndex === null || targetIndex === currentIndex) return;
+      if (!pickerBusy && !hasCurrentReduxDraft) return;
+
+      const delta = targetIndex - currentIndex;
+      event.stopImmediatePropagation();
+      restoringBrowserPopRef.current = true;
+      window.history.go(-delta);
+      if (pickerBusy) return;
+      pendingBrowserPopDeltaRef.current = delta;
+      setExitPersistenceError(false);
+      setExitConfirmationTarget("close");
+    };
+    window.addEventListener("popstate", handlePopState, true);
+    return () => window.removeEventListener("popstate", handlePopState, true);
+  }, [hasCurrentReduxDraft, isOpen, location.key, pickerBusy, showCreateSong]);
+
   const closePicker = (afterSuccessfulOperation = false) => {
     if (pickerBusy && !afterSuccessfulOperation) return;
     setSongQuery("");
@@ -170,6 +211,20 @@ const ServicePlanLibraryPicker = ({
       return;
     }
     closePicker();
+  };
+  const cancelExitConfirmation = () => {
+    pendingBrowserPopDeltaRef.current = null;
+    setExitConfirmationTarget(null);
+    setExitPersistenceError(false);
+  };
+
+  const showExitPersistenceFailure = () => {
+    const recovery = readCreateItemDraftRecovery(draftOwner);
+    const savedDraftChanged = Boolean(
+      hasCurrentReduxDraft && recovery.draft &&
+      !createItemDraftsMatch(recovery.draft, createItemDraft),
+    );
+    setExitPersistenceError(recovery.hasConflict || savedDraftChanged ? "conflict" : true);
   };
   const requestCloseRef = useRef(requestClose);
   requestCloseRef.current = requestClose;
@@ -281,19 +336,30 @@ const ServicePlanLibraryPicker = ({
         draftOwner,
         hasCurrentReduxDraft ? createItemDraft : null,
       )) {
-        setExitPersistenceError(true);
+        showExitPersistenceFailure();
         return;
       }
       if (hasCurrentReduxDraft) dispatch(resetCreateItem());
       hasActiveServicePlanDraftRef.current = false;
     } else if (!hasCurrentReduxDraft || !saveCreateItemDraft(draftOwner, createItemDraft)) {
-      setExitPersistenceError(true);
+      showExitPersistenceFailure();
       return;
     }
+    const pendingBrowserPopDelta = pendingBrowserPopDeltaRef.current;
+    pendingBrowserPopDeltaRef.current = null;
+    if (pendingBrowserPopDelta !== null) allowingBrowserPopRef.current = true;
     setExitConfirmationTarget(null);
     setExitPersistenceError(false);
     closePicker();
+    if (pendingBrowserPopDelta !== null) window.history.go(pendingBrowserPopDelta);
   };
+
+  let exitMessage = "Save this song to resume it later, or discard the unfinished draft.";
+  if (exitPersistenceError === "conflict") {
+    exitMessage = "A saved draft changed in another screen. Reopen it and choose which version to keep before leaving.";
+  } else if (exitPersistenceError) {
+    exitMessage = "This device could not save a recovery copy. Keep editing or discard the draft before leaving.";
+  }
 
   return (
     <Modal
@@ -312,19 +378,17 @@ const ServicePlanLibraryPicker = ({
       >
         <Modal
           isOpen={exitConfirmationTarget !== null}
-          onClose={() => setExitConfirmationTarget(null)}
+          onClose={cancelExitConfirmation}
           title="Unfinished song draft"
           size="sm"
           showCloseButton={false}
           zIndexLevel={2}
         >
           <p className="mb-5 text-sm text-gray-200" role={exitPersistenceError ? "alert" : undefined}>
-            {exitPersistenceError
-              ? "This device could not save a recovery copy. Keep editing or discard the draft before leaving."
-              : "Save this song to resume it later, or discard the unfinished draft."}
+            {exitMessage}
           </p>
           <div className="flex flex-col gap-2">
-            <Button type="button" variant="secondary" className="min-h-11" onClick={() => setExitConfirmationTarget(null)}>
+            <Button type="button" variant="secondary" className="min-h-11" onClick={cancelExitConfirmation}>
               Keep editing
             </Button>
             <Button type="button" variant="primary" className="min-h-11" onClick={() => exitAndClosePicker(false)}>

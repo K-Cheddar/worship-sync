@@ -95,7 +95,7 @@ export const getCreateItemDraftStorageKey = (
   }
 };
 
-const getDraftStorageKeys = (
+export const getCreateItemDraftStorageKeys = (
   owner: CreateItemDraftOwner | null | undefined,
 ): string[] => {
   if (!owner) return [];
@@ -209,7 +209,7 @@ export const readCreateItemDraftRecovery = (
   owner: CreateItemDraftOwner | null | undefined,
 ): CreateItemDraftRecovery => {
   const storage = getStorage();
-  const keys = getDraftStorageKeys(owner);
+  const keys = getCreateItemDraftStorageKeys(owner);
   if (!storage || !keys.length) {
     return { draft: null, canonicalDraft: null, legacyDraft: null, hasConflict: false, available: !keys.length };
   }
@@ -251,7 +251,7 @@ export const migrateCreateItemDraftToCanonical = (
     return { status: "conflict", draft: recovery.canonicalDraft };
   }
   const canonicalKey = getCreateItemDraftStorageKey(owner);
-  const legacyKey = getDraftStorageKeys(owner)[1];
+  const legacyKey = getCreateItemDraftStorageKeys(owner)[1];
   const storage = getStorage();
   if (!canonicalKey || !legacyKey || !storage) return { status: "unavailable", draft: null };
 
@@ -274,7 +274,7 @@ export const resolveCreateItemDraftConflict = (
   expected: Pick<CreateItemDraftRecovery, "canonicalDraft" | "legacyDraft">,
   keep: "canonical" | "legacy",
 ): CreateItemDraftWriteResult => {
-  const keys = getDraftStorageKeys(owner);
+  const keys = getCreateItemDraftStorageKeys(owner);
   const storage = getStorage();
   if (keys.length < 2 || !storage) return { status: "unavailable", draft: null };
   const current = readCreateItemDraftRecovery(owner);
@@ -332,7 +332,7 @@ export const saveCreateItemDraftIfUnchanged = (
     }
 
     if (!hasMeaningfulCreateItemDraft(draft)) {
-      for (const candidateKey of getDraftStorageKeys(owner)) storage.removeItem(candidateKey);
+      for (const candidateKey of getCreateItemDraftStorageKeys(owner)) storage.removeItem(candidateKey);
       return { status: "saved", draft: null };
     }
     const value: PersistedCreateItemDraft = {
@@ -342,7 +342,7 @@ export const saveCreateItemDraftIfUnchanged = (
     };
     storage.setItem(key, JSON.stringify(value));
     // Remove the old physical key only after the canonical copy is durable.
-    for (const candidateKey of getDraftStorageKeys(owner).slice(1)) {
+    for (const candidateKey of getCreateItemDraftStorageKeys(owner).slice(1)) {
       storage.removeItem(candidateKey);
     }
     return { status: "saved", draft };
@@ -381,7 +381,7 @@ export const replaceCreateItemDraft = (
       savedAt: Date.now(),
       draft: getPersistableDraft(draft),
     } satisfies PersistedCreateItemDraft));
-    for (const candidateKey of getDraftStorageKeys(owner).slice(1)) {
+    for (const candidateKey of getCreateItemDraftStorageKeys(owner).slice(1)) {
       storage.removeItem(candidateKey);
     }
     return { status: "saved", draft };
@@ -395,7 +395,7 @@ export const clearCreateItemDraft = (
   expectedDraft?: CreateItemState | null,
 ): boolean => {
   const storage = getStorage();
-  const keys = getDraftStorageKeys(owner);
+  const keys = getCreateItemDraftStorageKeys(owner);
   if (!keys.length) return true;
   if (!storage) return false;
   try {

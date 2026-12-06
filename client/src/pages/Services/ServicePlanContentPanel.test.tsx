@@ -1,5 +1,5 @@
 import Modal from "../../components/Modal/Modal";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { getChurchResource, getChurchResourceUrl, listChurchResources } from "../../api/auth";
@@ -9,6 +9,7 @@ import type { ServicePlanElement } from "../../types/servicePlan";
 
 let mockSongDocs: Array<Record<string, unknown>> = [];
 let mockAllFreeFormDocs: Array<{ _id: string; name: string; type: string; slides: unknown[] }> = [];
+let mockPickerProps: Record<string, any> | null = null;
 const mockGetChurchResource = jest.mocked(getChurchResource);
 const mockGetChurchResourceUrl = jest.mocked(getChurchResourceUrl);
 const mockListChurchResources = jest.mocked(listChurchResources);
@@ -26,7 +27,10 @@ jest.mock("../../api/auth", () => ({
 
 jest.mock("./ServicePlanLibraryPicker", () => ({
   __esModule: true,
-  default: () => null,
+  default: (props: Record<string, any>) => {
+    mockPickerProps = props;
+    return null;
+  },
 }));
 
 jest.mock("./ServicePlanCustomDocumentPicker", () => ({
@@ -73,11 +77,35 @@ const element = (overrides: Partial<ServicePlanElement> = {}): ServicePlanElemen
 
 describe("ServicePlanContentPanel resources", () => {
   beforeEach(() => {
+    mockPickerProps = null;
     mockSongDocs = [];
     mockAllFreeFormDocs = [];
     mockGetChurchResource.mockReset();
     mockGetChurchResourceUrl.mockReset();
     mockListChurchResources.mockReset();
+  });
+
+  it("keeps a pending song picker open and rejects attachment to a changed plan element", async () => {
+    const user = userEvent.setup();
+    const onUpdate = jest.fn();
+    const { rerender } = render(
+      <ServicePlanContentPanel element={element()} allowEdit onUpdate={onUpdate} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Add song" }));
+    expect(mockPickerProps?.isOpen).toBe(true);
+
+    act(() => mockPickerProps?.onBusyChange(true));
+    rerender(
+      <ServicePlanContentPanel element={element({ id: "element-2" })} allowEdit onUpdate={onUpdate} />,
+    );
+
+    expect(mockPickerProps?.isOpen).toBe(true);
+    await expect(mockPickerProps?.onSelectSong({
+      kind: "library",
+      songId: "song-new",
+      songName: "New song",
+    })).rejects.toThrow("The selected plan item changed while the song was being created.");
+    expect(onUpdate).not.toHaveBeenCalled();
   });
 
   it("saves and clears an event-label override without requiring opt-in", async () => {

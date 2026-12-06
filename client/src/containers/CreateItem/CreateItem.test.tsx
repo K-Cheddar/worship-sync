@@ -41,6 +41,7 @@ import {
   readCreateItemDraft,
   resolveCreateItemDraftOwner,
   saveCreateItemDraft,
+  saveCreateItemDraftIfUnchanged,
 } from "../../utils/createItemDraftPersistence";
 import {
   createNewFreeForm,
@@ -776,6 +777,37 @@ describe("CreateItem", () => {
     expect(readCreateItemDraft(firstOwner)).toMatchObject({ name: "Current draft" });
     expect(readCreateItemDraft(legacyOwner)).toMatchObject({ name: "Earlier draft" });
     expect(readCreateItemDraft(ownerFor(nextGlobalContext, nextDb))).toBeNull();
+  });
+
+  it("pauses autosave when another tab changes the current draft", async () => {
+    const globalContext = createMockGlobalContext({
+      churchId: "northside-church",
+      userId: "operator-42",
+      database: "northside_042",
+    });
+    const owner = resolveCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      databaseKey: globalContext.database,
+      context: "controller:/controller",
+    });
+    const currentDraft = { ...initialCreateItemState, name: "Current tab", text: "My lyrics" };
+    const store = createTestStore({ createItem: currentDraft });
+    renderCreateItem({ store, globalContext });
+    await waitFor(() => expect(readCreateItemDraft(owner)).toMatchObject({ text: "My lyrics" }));
+    const baseline = readCreateItemDraft(owner);
+    const otherTabDraft = { ...currentDraft, text: "Other tab lyrics" };
+    expect(saveCreateItemDraftIfUnchanged(owner, otherTabDraft, baseline).status).toBe("saved");
+    const key = getCreateItemDraftStorageKey(owner)!;
+    window.dispatchEvent(new StorageEvent("storage", {
+      key,
+      storageArea: window.localStorage,
+      newValue: window.localStorage.getItem(key),
+    }));
+
+    expect(await screen.findByRole("region", { name: "Unfinished song draft" })).toBeInTheDocument();
+    expect(store.getState().createItem.text).toBe("My lyrics");
+    expect(readCreateItemDraft(owner)).toMatchObject({ text: "Other tab lyrics" });
   });
 
   it("disables an open song draft when song-edit access is removed without deleting it", async () => {

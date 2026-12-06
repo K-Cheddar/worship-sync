@@ -86,8 +86,8 @@ import {
   clearCreateItemDraft,
   createItemDraftsMatch,
   getCreateItemDraftStorageKey,
+  getCreateItemDraftStorageKeys,
   hasMeaningfulCreateItemDraft,
-  readCreateItemDraft,
   saveCreateItemDraft,
   saveCreateItemDraftIfUnchanged,
   replaceCreateItemDraft,
@@ -476,18 +476,29 @@ const CreateItem = ({
     };
     const handleStorage = (event: StorageEvent) => {
       const ownerKey = draftStorageKeyRef.current;
-      if (!ownerKey || event.storageArea !== window.localStorage || event.key !== ownerKey) return;
+      const owner = draftOwnerRef.current?.owner;
+      const storageKeys = getCreateItemDraftStorageKeys(owner);
+      if (!ownerKey || event.storageArea !== window.localStorage ||
+        (event.key !== null && !storageKeys.includes(event.key))) return;
       const currentDraft = createItemDraftRef.current;
       const baseline = persistedDraftBaselineRef.current;
-      const latest = readCreateItemDraftRecovery(draftOwnerRef.current?.owner);
+      const latest = readCreateItemDraftRecovery(owner);
       if (!latest.available) {
         setDraftPersistenceError(true);
         setDraftPersistenceMessage("This device could not read the latest saved song draft. Copy your changes before leaving.");
         return;
       }
+      const canonicalMatchesBaseline = baseline.ownerKey === ownerKey &&
+        createItemDraftsMatch(latest.canonicalDraft, baseline.draft);
+      const legacyMatchesBaseline = !latest.legacyDraft ||
+        createItemDraftsMatch(latest.legacyDraft, baseline.draft);
+      if (canonicalMatchesBaseline && legacyMatchesBaseline && !latest.hasConflict) {
+        setLegacyDraftConflict(null);
+        return;
+      }
       const externallyChanged = latest.hasConflict || (
         baseline.ownerKey === ownerKey &&
-        !createItemDraftsMatch(latest.canonicalDraft, baseline.draft)
+        (!canonicalMatchesBaseline || !legacyMatchesBaseline)
       );
       if (externallyChanged && hasMeaningfulCreateItemDraft(currentDraft)) {
         setSavedDraftConflict(latest.canonicalDraft || latest.legacyDraft);
@@ -557,11 +568,7 @@ const CreateItem = ({
       const delta = targetIndex - currentIndex;
       event.stopImmediatePropagation();
       restoringPopRef.current = true;
-      if (isCreatingItemRef.current) {
-        setPendingNativeBack(null);
-      } else {
-        setPendingBackDelta(delta);
-      }
+      if (!isCreatingItemRef.current) setPendingBackDelta(delta);
       window.history.go(-delta);
     };
     window.addEventListener("popstate", handlePopState, true);
@@ -575,10 +582,7 @@ const CreateItem = ({
     void import("@capacitor/app")
       .then(({ App }) => App.addListener("backButton", ({ canGoBack }) => {
         if (disposed) return;
-        if (isCreatingItemRef.current) {
-          setPendingNativeBack(canGoBack);
-          return;
-        }
+        if (isCreatingItemRef.current) return;
         if (draftHasMeaningfulChanges) {
           setPendingNativeBack(canGoBack);
           return;
@@ -1427,6 +1431,7 @@ const CreateItem = ({
   };
 
   const continueBackNavigation = () => {
+    if (isCreatingItemRef.current) return;
     const backDelta = pendingBackDelta;
     const nativeCanGoBack = pendingNativeBack;
     setPendingBackDelta(null);
@@ -1445,6 +1450,7 @@ const CreateItem = ({
   };
 
   const leaveWithDraft = () => {
+    if (isCreatingItemRef.current) return;
     if (savedDraftConflict || legacyDraftConflict) return;
     if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey ||
       !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current,
@@ -1462,6 +1468,7 @@ const CreateItem = ({
   };
 
   const discardDraftAndLeave = () => {
+    if (isCreatingItemRef.current) return;
     if (!savedDraftConflict && !legacyDraftConflict && !clearCreateItemDraft(
       draftOwner,
       persistedDraftBaselineRef.current.ownerKey === draftStorageKey

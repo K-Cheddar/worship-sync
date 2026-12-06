@@ -2,7 +2,7 @@ import { configureStore } from "@reduxjs/toolkit";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, useLocation } from "react-router-dom";
 import ServicePlanLibraryPicker from "./ServicePlanLibraryPicker";
 import { createNewSong } from "../../utils/itemUtil";
 import {
@@ -20,6 +20,10 @@ import { allDocsSlice } from "../../store/allDocsSlice";
 import { itemListSlice } from "../../store/itemListSlice";
 import { itemSlice } from "../../store/itemSlice";
 import { preferencesSlice } from "../../store/preferencesSlice";
+import {
+  getCreateItemDraftStorageKey,
+  resolveCreateItemDraftOwner,
+} from "../../utils/createItemDraftPersistence";
 
 jest.mock("../../utils/itemUtil", () => {
   const actual = jest.requireActual("../../utils/itemUtil");
@@ -391,7 +395,7 @@ describe("ServicePlanLibraryPicker", () => {
     let finishAttach!: (value?: void) => void;
     const onSelectSong = jest.fn(() => new Promise<void>((resolve) => { finishAttach = resolve; }));
     const onClose = jest.fn();
-    const firstView = renderPicker(createPickerStore(), { onSelectSong, onClose });
+    const view = renderPicker(createPickerStore(), { onSelectSong, onClose });
 
     await attachSongNamed(user, "Living Hope");
     await user.keyboard("{Escape}");
@@ -400,14 +404,59 @@ describe("ServicePlanLibraryPicker", () => {
 
     await act(async () => finishAttach());
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-    firstView.unmount();
+    view.unmount();
 
     const rejectedSelect = jest.fn().mockRejectedValue(new Error("plan save failed"));
-    const failedView = renderPicker(createPickerStore(), { onSelectSong: rejectedSelect });
+    const utils = renderPicker(createPickerStore(), { onSelectSong: rejectedSelect });
     await attachSongNamed(user, "Living Hope");
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not attach this song. Try again.");
     expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
-    failedView.unmount();
+    utils.unmount();
+  });
+
+  it("protects a current draft when browser back tries to close the picker", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState({ idx: 0 }, "", "/services");
+    window.history.pushState({ idx: 1 }, "", "/services/plan-123");
+    const globalContext = createMockGlobalContext({
+      churchId: "northside-church",
+      userId: "operator-42",
+      database: "northside_042",
+    });
+    const owner = resolveCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      databaseKey: globalContext.database,
+      context: "service-plan-song:/services/plan-123",
+    });
+    const store = createPickerStore();
+    store.dispatch(createItemSlice.actions.setCreateItem({
+      ...initialCreateItemState,
+      name: "Unfinished song",
+      text: "Lyrics to keep",
+      draftOwnerKey: getCreateItemDraftStorageKey(owner),
+    }));
+    const onClose = jest.fn();
+    render(
+      <Provider store={store}>
+        <BrowserRouter>
+          <LocationProbe />
+          <ControllerInfoContext.Provider value={createMockControllerContext() as never}>
+            <GlobalInfoContext.Provider value={globalContext as never}>
+              <ServicePlanLibraryPicker isOpen onClose={onClose} onSelectSong={jest.fn()} />
+            </GlobalInfoContext.Provider>
+          </ControllerInfoContext.Provider>
+        </BrowserRouter>
+      </Provider>,
+    );
+
+    await act(async () => window.history.back());
+    expect(await screen.findByRole("dialog", { name: "Unfinished song draft" })).toBeInTheDocument();
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
+    await user.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/services/plan-123");
+    window.history.replaceState(null, "", "/");
   });
 
   it("creates a new library song through CreateItem and attaches it", async () => {
