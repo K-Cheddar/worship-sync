@@ -11,6 +11,7 @@ import {
   type TeamsReturnTo,
 } from "../teamsReturnNavigation";
 import { getTeamAvailabilityManagementData } from "../../../api/auth";
+import { useTeamsNavigationGuard } from "../TeamsNavigationGuardContext";
 
 const TeamsSchedulesPage = () => {
   const navigate = useNavigate();
@@ -32,13 +33,21 @@ const TeamsSchedulesPage = () => {
     editableMemberIds,
     refresh,
     serviceTimeZone,
+    availableNavSections,
   } = useTeamsPage();
+  const { requestNavigation } = useTeamsNavigationGuard();
   const selectedSchedule = pageData.schedules.find(
     (schedule) => schedule.scheduleId === selectedScheduleId,
   );
   const canEditSelectedSchedule = selectedSchedule
     ? canEditTeam(selectedSchedule.teamId)
     : canEditAnyTeam;
+  const canOpenMessagesWorkspace = availableNavSections.some((section) => section.routePath === "messages");
+  const notificationPermissionScope = JSON.stringify([
+    canEditTeams ? "church-edit" : "team-scoped",
+    selectedSchedule?.teamId || "",
+    canEditSelectedSchedule ? "edit" : "read",
+  ]);
   const editableTeamIds = useMemo(
     () =>
       new Set(
@@ -155,6 +164,9 @@ const TeamsSchedulesPage = () => {
       onScheduleDraftClear={clearScheduleDraft}
       trackTeamsSave={trackTeamsSave}
       onImported={() => refresh()}
+      canOpenMessagesWorkspace={canOpenMessagesWorkspace}
+      onOpenMessagesWorkspace={() => requestNavigation("/teams-and-services/messages")}
+      notificationPermissionScope={notificationPermissionScope}
     />
   );
 };

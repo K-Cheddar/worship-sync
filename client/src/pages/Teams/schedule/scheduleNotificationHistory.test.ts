@@ -11,7 +11,7 @@ describe("schedule notification history scope", () => {
     expect(isPersistedScheduleId("virtual:team:2026-11-01:2026-11-30")).toBe(false);
     expect(isPersistedScheduleId("local-schedule-new")).toBe(false);
     expect(scheduleNotificationHistoryScope("church-1", "schedule-1", true)).toBe(
-      JSON.stringify(["church-1", "schedule-1"]),
+      JSON.stringify(["church-1", "schedule-1", "edit"]),
     );
     expect(scheduleNotificationHistoryScope("church-1", "virtual:team:period", true)).toBe("");
     expect(scheduleNotificationHistoryScope("church-1", "schedule-1", false)).toBe("");

@@ -63,6 +63,7 @@ const createHarness = ({
   const hashValue = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
   let nextId = 0;
   let providerCalls = 0;
+  const queryCalls = [];
   const nowIso = () => new Date().toISOString();
   const responseDeadline = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const churchId = "church_a";
@@ -189,6 +190,7 @@ const createHarness = ({
     httpError: (statusCode, message) => Object.assign(new Error(message), { statusCode }),
     nowIso,
     queryDocs: async (collection, filters = [], options = {}) => {
+      queryCalls.push({ collection, filters, limit: options.limit || 0 });
       const rows = firestoreDb
         ? (await firestoreDb.collection(collection).get()).docs.map((snapshot) => ({ id: snapshot.id, ...snapshot.data() }))
         : [...storeFor(collection).values()];
@@ -354,7 +356,7 @@ const createHarness = ({
       for (const [id, data] of rows) await firestoreDb.collection(collection).doc(id).set(data);
     }
   };
-  return { collections, storeFor, getDoc, db, handler, makeResponse, preview, send, dispatch, abandon, seedFirestore, schedule, form, recipient, member, phoneNumber, churchId, get providerCalls() { return providerCalls; } };
+  return { collections, storeFor, getDoc, db, handler, makeResponse, preview, send, dispatch, abandon, seedFirestore, schedule, form, recipient, member, phoneNumber, churchId, queryCalls, get providerCalls() { return providerCalls; } };
 };
 
 const seedAutomaticScheduleSmsHarness = ({ serverGate = false, providerSend, logger, firestoreDb,
@@ -3179,7 +3181,8 @@ test("schedule communication coverage uses current assignment generation and onl
     occurrence: `occ_1#position::0#${currentGeneration}`, status: "sent",
     assignmentGeneration: currentGeneration, recipientId: h.member.memberId,
     acceptedMembers: [h.member.memberId], acceptedChannels: ["email"],
-    acceptedReceipts: [{ acceptedAt: "2026-12-02T12:00:00.000Z" }],
+    acceptedReceipts: [{ memberId: h.member.memberId, channel: "email", providerMessageId: "mail-1",
+      acceptedAt: "2026-12-02T12:00:00.000Z" }],
   });
   ledger.set("current-failure", {
     churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
@@ -3194,20 +3197,156 @@ test("schedule communication coverage uses current assignment generation and onl
   });
 
   const response = h.makeResponse();
-  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId } }, response);
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
 
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.payload.scheduleCoverage, {
     complete: true,
+    issuesComplete: true,
     rows: [
-      { memberId: h.member.memberId, occurrenceId: "occ_1", cellKey: "position::0", coverageState: "covered",
-        acceptedChannels: ["email"], acceptedAt: "2026-12-02T12:00:00.000Z", deliveryStates: [] },
-      { memberId: "member_b", occurrenceId: "occ_1", cellKey: "position::1", coverageState: "failed",
-        acceptedChannels: [], acceptedAt: "", deliveryStates: ["failed"] },
-      { memberId: "member_c", occurrenceId: "occ_1", cellKey: "position::2", coverageState: "not_contacted",
-        acceptedChannels: [], acceptedAt: "", deliveryStates: [] },
+      { memberId: h.member.memberId, occurrenceId: "occ_1", cellKey: "position::0", assignmentCreatedAt: createdAt,
+        coverageState: "covered", acceptedChannels: ["email"], acceptedAt: "2026-12-02T12:00:00.000Z", deliveryStates: [], communicationIssues: [] },
+      { memberId: "member_b", occurrenceId: "occ_1", cellKey: "position::1", assignmentCreatedAt: createdAt,
+        coverageState: "failed", acceptedChannels: [], acceptedAt: "", deliveryStates: ["failed"], communicationIssues: [] },
+      { memberId: "member_c", occurrenceId: "occ_1", cellKey: "position::2", assignmentCreatedAt: createdAt,
+        coverageState: "not_contacted", acceptedChannels: [], acceptedAt: "", deliveryStates: [], communicationIssues: [] },
     ],
   });
+  assert.deepEqual(h.queryCalls.filter(({ collection }) => collection === "notificationDeliveries").map(({ limit }) => limit), [1001]);
+  assert.deepEqual(h.queryCalls.filter(({ collection, limit }) => collection === "notificationIntents" && limit === 1001).map(({ limit }) => limit), [1001]);
+});
+
+test("schedule coverage never attributes a grouped provider receipt to another recipient", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  const createdAt = "2026-12-01T12:00:00.000Z";
+  const generation = `h_${Buffer.from(JSON.stringify([h.member.memberId, createdAt])).toString("hex")}`;
+  h.schedule.assignments = { occ_1: { "position::0": h.member.memberId } };
+  h.schedule.primaryAssignmentCreatedAt = { occ_1: { "position::0": createdAt } };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  h.storeFor("notificationDeliveries").set("receipt-for-another-member", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#position::0#${generation}`, assignmentGeneration: generation,
+    status: "sent", recipientId: h.member.memberId, acceptedMembers: [h.member.memberId, "member_b"],
+    acceptedReceipts: [{ memberId: "member_b", channel: "email", providerMessageId: "mail-b",
+      acceptedAt: "2026-12-02T12:00:00.000Z" }],
+  });
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  const row = response.payload.scheduleCoverage.rows[0];
+  assert.deepEqual(row.acceptedChannels, []);
+  assert.equal(row.coverageState, "unknown", "ambiguous grouped evidence must stay unknown");
+});
+
+test("schedule coverage stops after 400 current assignments without querying delivery history", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  h.schedule.assignments = { occ_1: Object.fromEntries(Array.from({ length: 401 }, (_, index) =>
+    [`position-${index}::0`, h.member.memberId])) };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  assert.equal(response.payload.scheduleCoverage.complete, false);
+  assert.equal(response.payload.scheduleCoverage.reason, "too_many_assignments");
+  assert.equal(response.payload.scheduleCoverage.rows.length, 0);
+  assert.equal(h.queryCalls.some(({ collection }) => collection === "notificationDeliveries"), false);
+});
+
+test("schedule coverage reports incomplete when delivery history exceeds its read bound", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  h.schedule.assignments = { occ_1: { "position::0": h.member.memberId } };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  const ledger = h.storeFor("notificationDeliveries");
+  for (let index = 0; index < 1001; index += 1) {
+    ledger.set(`old-delivery-${index}`, {
+      churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+      occurrence: `old-occurrence-${index}#position::0`, status: "sent", recipientId: "old-member",
+    });
+  }
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  assert.equal(response.payload.scheduleCoverage.complete, false);
+  assert.equal(response.payload.scheduleCoverage.reason, "too_many_delivery_records");
+  assert.equal(response.payload.scheduleCoverage.rows[0].coverageState, "unknown");
+  assert.deepEqual(h.queryCalls.filter(({ collection }) => collection === "notificationDeliveries").map(({ limit }) => limit), [1001]);
+});
+
+test("schedule attention groups current issues by channel and keeps unresolved review evidence", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  const createdAt = "2026-12-01T12:00:00.000Z";
+  const generation = `h_${Buffer.from(JSON.stringify([h.member.memberId, createdAt])).toString("hex")}`;
+  h.schedule.assignments = { occ_1: { "position::0": h.member.memberId } };
+  h.schedule.primaryAssignmentCreatedAt = { occ_1: { "position::0": createdAt } };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  h.storeFor("notificationDeliveries").set("accepted-email", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#position::0#${generation}`, assignmentGeneration: generation,
+    recipientId: h.member.memberId, acceptedMembers: [h.member.memberId], acceptedChannels: ["email"],
+    acceptedReceipts: [{ memberId: h.member.memberId, channel: "email", providerMessageId: "mail-accepted",
+      acceptedAt: "2026-12-02T12:00:00.000Z" }],
+  });
+  const seedIntent = (intentId, channel, status, updatedAt, attemptId = "") => h.storeFor("notificationIntents").set(intentId, {
+    intentId, churchId: h.churchId, intentType: "assignment_confirmation_follow_up", channel, status,
+    sourceType: "team_schedule", sourceId: scheduleId, sourceVersion: "", memberId: h.member.memberId,
+    occurrenceId: "occ_1", cellKey: "position::0", assignmentGeneration: generation,
+    assignmentCreatedAt: createdAt, updatedAt, createdAt: updatedAt, ...(attemptId ? { attemptId } : {}),
+  });
+  seedIntent("sms-undelivered", "sms", "sent", "2026-12-05T12:00:00.000Z", "attempt-undelivered");
+  seedIntent("email-retry-failed", "email", "retryable_failure", "2026-12-03T12:00:00.000Z");
+  seedIntent("email-retry-accepted", "email", "sent", "2026-12-04T12:00:00.000Z");
+  seedIntent("email-needs-review", "email", "unknown", "2026-12-04T12:30:00.000Z");
+  h.storeFor("smsDeliveryAttempts").set("attempt-undelivered", {
+    attemptId: "attempt-undelivered", churchId: h.churchId, notificationIntentId: "sms-undelivered",
+    status: "failed", outcome: "failed", updatedAt: "2026-12-05T12:00:00.000Z",
+    createdAt: "2026-12-05T12:00:00.000Z",
+  });
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  const row = response.payload.scheduleCoverage.rows[0];
+  assert.deepEqual(row.acceptedChannels, ["email"]);
+  assert.deepEqual(row.communicationIssues.map(({ category, channel, intentType }) => ({ category, channel, intentType })), [
+    { category: "delivery_failed", channel: "sms", intentType: "assignment_confirmation_follow_up" },
+    { category: "needs_review", channel: "email", intentType: "assignment_confirmation_follow_up" },
+  ]);
+});
+
+test("schedule attention remains incomplete when SMS attempt history exceeds its bound", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  const createdAt = "2026-12-01T12:00:00.000Z";
+  h.schedule.assignments = { occ_1: { "position::0": h.member.memberId } };
+  h.schedule.primaryAssignmentCreatedAt = { occ_1: { "position::0": createdAt } };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  h.storeFor("notificationIntents").set("many-attempts", {
+    intentId: "many-attempts", churchId: h.churchId, intentType: "assignment_notification", channel: "sms",
+    status: "unknown", sourceType: "team_schedule", sourceId: scheduleId, memberId: h.member.memberId,
+    occurrenceId: "occ_1", cellKey: "position::0", attemptId: "attempt-300",
+    updatedAt: "2026-12-03T12:00:00.000Z", createdAt: "2026-12-03T12:00:00.000Z",
+  });
+  for (let index = 0; index < 301; index += 1) {
+    h.storeFor("smsDeliveryAttempts").set(`attempt-${index}`, {
+      churchId: h.churchId, notificationIntentId: "many-attempts", status: "unknown",
+      createdAt: `2026-12-${String(1 + (index % 5)).padStart(2, "0")}T12:00:00.000Z`,
+    });
+  }
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  assert.equal(response.payload.scheduleCoverage.issuesComplete, false);
+  assert.equal(response.payload.scheduleCoverage.issuesReason, "too_many_history_records");
 });
 
 test("schedule history can narrowly page replacement invitations for Needs Attention", async () => {
@@ -3235,6 +3374,13 @@ test("schedule history can narrowly page replacement invitations for Needs Atten
   assert.equal(response.statusCode, 200);
   assert.deepEqual(response.payload.intents.map((intent) => intent.intentId), ["replacement-history"]);
   assert.equal(response.payload.intents[0].status, "unknown");
+
+  h.queryCalls.length = 0;
+  const scheduleHistory = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId: h.schedule.scheduleId, limit: "10" } }, scheduleHistory);
+  assert.equal(scheduleHistory.statusCode, 200);
+  assert.equal(scheduleHistory.payload.scheduleCoverage, undefined);
+  assert.equal(h.queryCalls.some(({ collection }) => collection === "notificationDeliveries"), false);
 
   const memberHistory = h.makeResponse();
   await h.handler.listIntents({

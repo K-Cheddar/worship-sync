@@ -1500,6 +1500,8 @@ export const getNotificationIntents = async (
     intentType?: "replacement_request";
     limit?: number;
     cursor?: string;
+    includeCoverage?: boolean;
+    includeReplacementClaims?: boolean;
   } = {},
 ) => {
   const query = new URLSearchParams();
@@ -1509,6 +1511,8 @@ export const getNotificationIntents = async (
   if (filter.intentType) query.set("intentType", filter.intentType);
   if (filter.limit) query.set("limit", String(filter.limit));
   if (filter.cursor) query.set("cursor", filter.cursor);
+  if (filter.includeCoverage) query.set("includeCoverage", "true");
+  if (filter.includeReplacementClaims === false) query.set("includeReplacementClaims", "false");
   return apiFetch<{
     success: boolean;
     intents: NotificationIntent[];

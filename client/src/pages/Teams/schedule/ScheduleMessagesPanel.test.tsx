@@ -24,12 +24,33 @@ const intent = (overrides: Partial<NotificationIntent>): NotificationIntent => (
   ...overrides,
 });
 
+const currentRecipient = (memberId: string, name: string): ScheduleCommunicationRecipient => {
+  const assignment = {
+    occurrenceId: "occurrence-1", cellKey: `${memberId}::0`, dateLabel: "Dec 6, 2026",
+    occurrenceName: "Sunday service", positionName: "Worship", response: "pending" as const,
+    coverage: null, shadowKind: null,
+  };
+  return {
+    memberId, name, guest: false, assignments: [assignment], primaryAssignments: [assignment],
+    responseCounts: { accepted: 0, pending: 1, declined: 0 }, acceptedEveryAssignment: false,
+    hasPendingResponse: true, hasDeclinedResponse: false, contacted: false, notContacted: false,
+    coverageUnclear: true, attention: false, attentionInformationIncomplete: true,
+    communicationIssues: [], intents: [],
+  };
+};
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+
 describe("ScheduleMessagesPanel", () => {
   it("filters current people and loads one recipient's recent history only when expanded", async () => {
     const user = userEvent.setup();
     const coveredAssignment: ScheduleCommunicationRecipient["assignments"][number] = {
       occurrenceId: "occurrence-1", cellKey: "position-1::0", dateLabel: "Dec 6, 2026",
-      occurrenceName: "Sunday service", positionName: "Worship", response: "accepted", shadow: false,
+      occurrenceName: "Sunday service", positionName: "Worship", response: "accepted", shadowKind: null,
       coverage: { memberId: "member-1", occurrenceId: "occurrence-1", cellKey: "position-1::0",
         coverageState: "covered", acceptedChannels: ["sms"], acceptedAt: "2026-12-01T12:00:00.000Z", deliveryStates: [] },
     };
@@ -37,13 +58,22 @@ describe("ScheduleMessagesPanel", () => {
       ...coveredAssignment, occurrenceId: "occurrence-2", response: "pending",
       coverage: { ...coveredAssignment.coverage!, occurrenceId: "occurrence-2", coverageState: "not_contacted", acceptedChannels: [], acceptedAt: "" },
     };
+    const declinedAssignment: ScheduleCommunicationRecipient["assignments"][number] = {
+      ...coveredAssignment, occurrenceId: "occurrence-3", response: "declined",
+      coverage: { ...coveredAssignment.coverage!, occurrenceId: "occurrence-3", coverageState: "not_contacted", acceptedChannels: [], acceptedAt: "" },
+    };
     const grace: ScheduleCommunicationRecipient = {
       memberId: "member-1", name: "Grace Rivera", guest: false,
-      assignments: [coveredAssignment, pendingAssignment], primaryAssignments: [coveredAssignment, pendingAssignment], responseState: "awaiting",
-      contacted: true, notContacted: false, coverageUnclear: false, attention: false, intents: [],
+      assignments: [coveredAssignment, pendingAssignment, declinedAssignment],
+      primaryAssignments: [coveredAssignment, pendingAssignment, declinedAssignment],
+      responseCounts: { accepted: 1, pending: 1, declined: 1 }, acceptedEveryAssignment: false,
+      hasPendingResponse: true, hasDeclinedResponse: true, contacted: true, notContacted: false,
+      coverageUnclear: false, attention: true, attentionInformationIncomplete: false, communicationIssues: [], intents: [],
     };
     const jordan: ScheduleCommunicationRecipient = {
-      ...grace, memberId: "member-2", name: "Jordan Lee", responseState: "declined", contacted: false,
+      ...grace, memberId: "member-2", name: "Jordan Lee",
+      responseCounts: { accepted: 0, pending: 0, declined: 1 }, hasPendingResponse: false,
+      hasDeclinedResponse: true, contacted: false,
       notContacted: true, attention: true,
       assignments: [{ ...coveredAssignment, occurrenceId: "occurrence-2", response: "declined",
         coverage: { ...coveredAssignment.coverage!, memberId: "member-2", occurrenceId: "occurrence-2", coverageState: "not_contacted", acceptedChannels: [], acceptedAt: "" } }],
@@ -69,24 +99,167 @@ describe("ScheduleMessagesPanel", () => {
     expect(onOpenEmailReview).not.toHaveBeenCalled();
     expect(onOpenSmsReview).not.toHaveBeenCalled();
     expect(within(screen.getByLabelText("Current schedule people counts")).getByText("2")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Declined 1/ }));
+    await user.click(screen.getByRole("button", { name: /Declined any 2/ }));
+    expect(screen.getByRole("button", { name: /Grace Rivera/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Jordan Lee/ })).toBeInTheDocument();
+    await user.click(within(screen.getByRole("group", { name: "Filter current volunteers" }))
+      .getByRole("button", { name: /Awaiting response 1/ }));
+    expect(screen.getByRole("button", { name: /Grace Rivera/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Jordan Lee/ })).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole("group", { name: "Filter current volunteers" }))
+      .getByRole("button", { name: /Not yet contacted 1/ }));
     expect(screen.getByRole("button", { name: /Jordan Lee/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Grace Rivera/ })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /All 2/ }));
     await user.type(screen.getByRole("textbox", { name: "Search current volunteers" }), "Grace");
     expect(screen.getByRole("button", { name: /Grace Rivera/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Jordan Lee/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Grace Rivera.*1 accepted · 1 pending/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Grace Rivera.*1 accepted · 1 pending · 1 declined/ })).toBeInTheDocument();
     await user.clear(screen.getByRole("textbox", { name: "Search current volunteers" }));
     await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
     expect(await screen.findByText(/Delivered by provider callback/)).toBeInTheDocument();
-    expect(screen.getByText(/Showing the 10 most recent here.*review older messages/)).toBeInTheDocument();
+    expect(screen.getByText(/Showing 1 message for this volunteer/)).toBeInTheDocument();
     expect(loadRecipientHistory).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
     await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
     expect(loadRecipientHistory).toHaveBeenCalledTimes(1);
     expect(onOpenEmailReview).not.toHaveBeenCalled();
     expect(onOpenSmsReview).not.toHaveBeenCalled();
+  });
+
+  it("keeps different recipients' history requests independent when the operator switches rows", async () => {
+    const user = userEvent.setup();
+    const grace = deferred<{ intents: NotificationIntent[]; nextCursor?: string }>();
+    const jordan = deferred<{ intents: NotificationIntent[]; nextCursor?: string }>();
+    const fetchRecipientHistory = jest.fn((memberId: string) => memberId === "grace" ? grace.promise : jordan.promise);
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} recipients={[
+      currentRecipient("grace", "Grace Rivera"), currentRecipient("jordan", "Jordan Lee"),
+    ]} coverage={{ complete: false, issuesComplete: false, rows: [] }} intents={[]} members={[]}
+      publishedScheduleNotification={null} duplicateFirstNames={new Set()}
+      counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
+        optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor=""
+      sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()}
+      onLoadOlder={jest.fn()} fetchRecipientHistory={fetchRecipientHistory} />);
+
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    await user.click(screen.getByRole("button", { name: /Jordan Lee/ }));
+    await act(async () => {
+      grace.resolve({ intents: [intent({ intentId: "grace-history", memberId: "grace", intentType: "upcoming_service_reminder", attemptStatus: "delivered" })] });
+      jordan.resolve({ intents: [intent({ intentId: "jordan-history", memberId: "jordan", status: "failed" })] });
+    });
+    expect(await screen.findByText(/Assignment text.*Failed/)).toBeInTheDocument();
+    expect(screen.queryByText(/Delivered by provider callback/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Jordan Lee/ }));
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(await screen.findByText(/Delivered by provider callback/)).toBeInTheDocument();
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("retires a pending recipient history request when the center closes", async () => {
+    const user = userEvent.setup();
+    const oldRequest = deferred<{ intents: NotificationIntent[]; nextCursor?: string }>();
+    const currentRequest = deferred<{ intents: NotificationIntent[]; nextCursor?: string }>();
+    const fetchRecipientHistory = jest.fn().mockReturnValueOnce(oldRequest.promise).mockReturnValueOnce(currentRequest.promise);
+    const props = {
+      onOpenChange: jest.fn(), recipients: [currentRecipient("grace", "Grace Rivera")],
+      coverage: { complete: false, issuesComplete: false, rows: [] }, intents: [], members: [],
+      publishedScheduleNotification: null, duplicateFirstNames: new Set<string>(),
+      counts: { requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
+        optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }, loading: false, nextCursor: "",
+      sendingIntentId: "", getVolunteerResponse: () => "waiting", onSend: jest.fn(), onCloseInvitation: jest.fn(),
+      onLoadOlder: jest.fn(), fetchRecipientHistory,
+    };
+    const view = render(<ScheduleMessagesPanel open {...props} />);
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(1);
+    view.rerender(<ScheduleMessagesPanel open={false} {...props} />);
+    await act(async () => { oldRequest.resolve({ intents: [intent({ intentId: "stale-history", memberId: "grace", attemptStatus: "delivered" })] }); });
+    view.rerender(<ScheduleMessagesPanel open {...props} />);
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(2);
+    await act(async () => { currentRequest.resolve({ intents: [intent({ intentId: "fresh-history", memberId: "grace", status: "failed" })] }); });
+    expect(await screen.findByText(/Assignment text.*Failed/)).toBeInTheDocument();
+    expect(screen.queryByText(/Delivered by provider callback/)).not.toBeInTheDocument();
+  });
+
+  it("loads older recipient pages and refreshes the expanded person's history", async () => {
+    const user = userEvent.setup();
+    const fetchRecipientHistory = jest.fn()
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "recent-history", intentType: "assignment_notification" })], nextCursor: "older-cursor" })
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "older-history", intentType: "schedule_change" })] })
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "refreshed-history", status: "unknown" })], nextCursor: "older-cursor" });
+    const onRefresh = jest.fn(async () => undefined);
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} churchId="church-1" scheduleId="schedule-1"
+      recipients={[currentRecipient("member-1", "Grace Rivera")]} coverage={{ complete: true, issuesComplete: true, rows: [] }}
+      intents={[]} members={[]} publishedScheduleNotification={null} duplicateFirstNames={new Set()}
+      counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
+        optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor=""
+      sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()}
+      onLoadOlder={jest.fn()} fetchRecipientHistory={fetchRecipientHistory} onRefresh={onRefresh} />);
+
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(await screen.findByText(/Assignment text/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Show older messages" }));
+    expect(fetchRecipientHistory).toHaveBeenNthCalledWith(2, "member-1", "older-cursor");
+    expect(await screen.findByText(/Schedule change/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(3);
+    expect(await screen.findByText(/couldn't confirm whether this text was sent/)).toBeInTheDocument();
+  });
+
+  it("refreshes expanded history after a schedule refresh failure and coalesces duplicate requests", async () => {
+    const user = userEvent.setup();
+    const refreshedHistory = deferred<{ intents: NotificationIntent[]; nextCursor?: string }>();
+    const fetchRecipientHistory = jest.fn()
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "initial-history", status: "sent", attemptStatus: "delivered" })] })
+      .mockReturnValueOnce(refreshedHistory.promise);
+    const onRefresh = jest.fn().mockRejectedValue(new Error("coverage unavailable"));
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} recipients={[currentRecipient("member-1", "Grace Rivera")]}
+      coverage={{ complete: true, issuesComplete: true, rows: [] }} intents={[]} members={[]}
+      publishedScheduleNotification={null} duplicateFirstNames={new Set()}
+      counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
+        optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor=""
+      sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()}
+      onLoadOlder={jest.fn()} fetchRecipientHistory={fetchRecipientHistory} onRefresh={onRefresh} />);
+
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(await screen.findByText(/Delivered by provider callback/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      refreshedHistory.resolve({ intents: [intent({ intentId: "refreshed-history", status: "failed" })] });
+    });
+    expect(await screen.findByText(/Assignment text.*Failed/)).toBeInTheDocument();
+  });
+
+  it("keeps the last recipient messages visible after a failed refresh and retries successfully", async () => {
+    const user = userEvent.setup();
+    const fetchRecipientHistory = jest.fn()
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "last-successful-history", status: "sent", attemptStatus: "delivered" })] })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "retried-history", status: "failed" })] });
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} recipients={[currentRecipient("member-1", "Grace Rivera")]}
+      coverage={{ complete: true, issuesComplete: true, rows: [] }} intents={[]} members={[]}
+      publishedScheduleNotification={null} duplicateFirstNames={new Set()}
+      counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
+        optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor=""
+      sendingIntentId="" getVolunteerResponse={() => "waiting"} onSend={jest.fn()} onCloseInvitation={jest.fn()}
+      onLoadOlder={jest.fn()} fetchRecipientHistory={fetchRecipientHistory} onRefresh={jest.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
+    expect(await screen.findByText(/Delivered by provider callback/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    expect(await screen.findByText(/Message history could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(/Delivered by provider callback/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/Assignment text.*Failed/)).toBeInTheDocument();
+    expect(fetchRecipientHistory).toHaveBeenCalledTimes(3);
   });
 
   it("labels upcoming service reminders separately from assignment notifications and follow-ups", async () => {

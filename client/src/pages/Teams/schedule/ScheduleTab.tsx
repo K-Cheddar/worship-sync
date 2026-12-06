@@ -259,7 +259,7 @@ import {
 } from "./scheduleAutoFill";
 import ScheduleMembersPanel from "./ScheduleMembersPanel";
 import ScheduleMessagesPanel from "./ScheduleMessagesPanel";
-import { buildScheduleCommunicationRecipients, summarizeScheduleCommunicationRecipients } from "./scheduleCommunicationModel";
+import { buildScheduleCommunicationRecipients, scheduleCommunicationAssignmentSnapshotKey } from "./scheduleCommunicationModel";
 import ScheduleNeedsAttention, { type ScheduleNeedsAttentionItem } from "./ScheduleNeedsAttention";
 import { findUpcomingDeclinedPrimarySlots, type ScheduleDeclinedSlot } from "./scheduleDeclines";
 import { readAssignmentResponse, readCellPrimaryMemberId } from "./scheduleResponseState";
@@ -489,6 +489,9 @@ const ScheduleTab = ({
   onScheduleDraftClear,
   trackTeamsSave,
   onImported,
+  canOpenMessagesWorkspace,
+  onOpenMessagesWorkspace,
+  notificationPermissionScope,
 }: {
   data: TeamsData;
   serviceTimeZone: string;
@@ -512,6 +515,9 @@ const ScheduleTab = ({
   // gated until it settles (prevents a bootstrap/SSE from reverting pending edits).
   trackTeamsSave: <T>(run: Promise<T>) => Promise<T>;
   onImported: () => void | Promise<void>;
+  canOpenMessagesWorkspace?: boolean;
+  onOpenMessagesWorkspace?: () => void;
+  notificationPermissionScope?: string;
 }) => {
   const context = useContext(GlobalInfoContext);
   const { showToast, removeToast } = useToast();
@@ -1632,6 +1638,7 @@ const ScheduleTab = ({
     () => new Set(),
   );
   const [autoFilling, setAutoFilling] = useState(false);
+  const [scheduleMessagesOpen, setScheduleMessagesOpen] = useState(false);
   const {
     intents: scheduleNotificationIntents,
     publishedScheduleNotification,
@@ -1640,6 +1647,9 @@ const ScheduleTab = ({
     replacementInvitationsLoaded,
     nextCursor: scheduleNotificationNextCursor,
     loading: loadingScheduleNotifications,
+    refreshing: refreshingScheduleNotifications,
+    coverageRefreshing: refreshingScheduleCoverage,
+    coverageError: scheduleCoverageRefreshError,
     refresh: refreshScheduleNotificationHistory,
     addIntents: addScheduleNotificationIntents,
     loadOlder: loadOlderScheduleNotifications,
@@ -1647,6 +1657,9 @@ const ScheduleTab = ({
     churchId,
     scheduleId: selectedScheduleId,
     canEdit,
+    permissionScope: notificationPermissionScope,
+    communicationCenterOpen: scheduleMessagesOpen,
+    assignmentSnapshotKey: scheduleCommunicationAssignmentSnapshotKey(selectedSchedule),
     showToast,
   });
   const scheduleCommunicationRecipients = useMemo(() => {
@@ -1664,10 +1677,6 @@ const ScheduleTab = ({
       return member ? { ...recipient, name: scheduleMemberName(member, duplicateScheduleFirstNames) } : recipient;
     });
   }, [data.members, duplicateScheduleFirstNames, scheduleCommunicationCoverage, scheduleNotificationIntents, schedulePositions, selectedSchedule, serviceTimeZone]);
-  const scheduleCommunicationSummary = useMemo(
-    () => summarizeScheduleCommunicationRecipients(scheduleCommunicationRecipients),
-    [scheduleCommunicationRecipients],
-  );
   const [sendingNotificationIntentId, setSendingNotificationIntentId] = useState("");
   const [scheduleSmsPreview, setScheduleSmsPreview] = useState<{
     intent: NotificationIntent;
@@ -1699,7 +1708,6 @@ const ScheduleTab = ({
     scheduleId: string;
     schedules: TeamSchedule[];
   } | null>(null);
-  const [scheduleMessagesOpen, setScheduleMessagesOpen] = useState(false);
   const [scheduleInitialSmsOpen, setScheduleInitialSmsOpen] = useState(false);
   const [scheduleInitialSmsOrigin, setScheduleInitialSmsOrigin] = useState<{
     churchId: string;
@@ -7246,17 +7254,7 @@ const ScheduleTab = ({
               <span className="flex items-center gap-2">
                 <MessageSquareText className="h-4 w-4" aria-hidden />
                 Messages
-                {scheduleCommunicationSummary.needsAttention > 0 ? (
-                  <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 py-0.5 text-xs font-semibold text-amber-200">
-                    {scheduleCommunicationSummary.needsAttention}
-                  </span>
-                ) : null}
               </span>
-              {scheduleCommunicationSummary.people > 0 ? (
-                <span className="pl-6 text-xs text-gray-400">
-                  {scheduleCommunicationSummary.people} assigned people · {scheduleCommunicationSummary.contacted} with accepted contact
-                </span>
-              ) : null}
             </span>
           ),
           onClick: () => {
@@ -8352,9 +8350,16 @@ const ScheduleTab = ({
                   }}
                   historyError={scheduleNotificationHistoryError}
                   onRetryHistory={() => {
-                    void refreshScheduleNotificationHistory(selectedSchedule.scheduleId).catch((error) =>
+                    void refreshScheduleNotificationHistory(selectedSchedule.scheduleId, { includeCoverage: true }).catch((error) =>
                       showApiErrorToast(showToast, error, "Could not reload schedule message history."));
                   }}
+                  onRefresh={() => refreshScheduleNotificationHistory(selectedSchedule.scheduleId, { includeCoverage: true })}
+                  refreshing={refreshingScheduleNotifications}
+                  coverageRefreshing={refreshingScheduleCoverage}
+                  coverageError={scheduleCoverageRefreshError}
+                  permissionScope={notificationPermissionScope}
+                  canOpenMessagesWorkspace={canOpenMessagesWorkspace}
+                  onOpenMessagesWorkspace={onOpenMessagesWorkspace}
                   open={scheduleMessagesOpen}
                   onOpenChange={setScheduleMessagesOpen}
                   intents={scheduleNotificationIntents}

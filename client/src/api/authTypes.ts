@@ -751,6 +751,8 @@ export type TeamSchedule = TeamScheduleSummary & {
   assignments: TeamScheduleAssignments;
   /** Accept/decline state, keyed occurrenceId -> cellKey. */
   responses?: TeamScheduleResponses;
+  /** Authoritative creation time for each current primary assignment generation. */
+  primaryAssignmentCreatedAt?: Record<string, Record<string, string>>;
   microphoneAssignments?: TeamScheduleMicrophoneAssignments;
   iemAssignments?: TeamScheduleIemAssignments;
   additionalPositionSlots?: TeamScheduleAdditionalPositionSlots;
@@ -1051,16 +1053,28 @@ export type NotificationIntent = {
   phoneNumberSnapshot?: string;
 };
 
+export type ScheduleCommunicationIssue = {
+  category: "failed" | "needs_review" | "retry_pending" | "delivery_failed";
+  channel: "email" | "sms";
+  intentType: NotificationIntentType;
+  updatedAt: string;
+};
+
 export type ScheduleCommunicationCoverage = {
   complete: boolean;
+  reason?: "too_many_assignments" | "too_many_delivery_records" | "unavailable";
+  issuesComplete?: boolean;
+  issuesReason?: "too_many_history_records" | "unavailable";
   rows: {
     memberId: string;
     occurrenceId: string;
     cellKey: string;
+    assignmentCreatedAt?: string;
     coverageState: "covered" | "not_contacted" | "sending" | "waiting_to_retry" | "failed" | "needs_review" | "not_sent" | "unknown";
     acceptedChannels: Array<"email" | "sms">;
     acceptedAt: string;
     deliveryStates: string[];
+    communicationIssues?: ScheduleCommunicationIssue[];
   }[];
 };
 

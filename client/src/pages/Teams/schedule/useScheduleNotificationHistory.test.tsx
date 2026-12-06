@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { getNotificationIntents } from "../../../api/auth";
-import type { NotificationIntent } from "../../../api/authTypes";
+import type { NotificationIntent, ScheduleCommunicationCoverage } from "../../../api/authTypes";
 import { useScheduleNotificationHistory } from "./useScheduleNotificationHistory";
 
 jest.mock("../../../api/auth", () => ({
@@ -11,11 +11,12 @@ jest.mock("../../../api/auth", () => ({
 const mockGetNotificationIntents = jest.mocked(getNotificationIntents);
 const showToast = jest.fn();
 const notification = (intentId: string) => ({ intentId } as NotificationIntent);
-const page = (intentIds: string[], nextCursor = "") => ({
+const page = (intentIds: string[], nextCursor = "", scheduleCoverage?: ScheduleCommunicationCoverage) => ({
   success: true,
   intents: intentIds.map(notification),
   nextCursor,
-  limit: 25,
+  limit: 10,
+  scheduleCoverage,
 });
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
@@ -29,107 +30,260 @@ describe("useScheduleNotificationHistory", () => {
     showToast.mockReset();
   });
 
-  it("skips virtual history and loads persisted history, refresh, and older pages", async () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("loads a small first page, pages history without coverage, and requests coverage only on refresh", async () => {
+    const coverage: ScheduleCommunicationCoverage = { complete: true, issuesComplete: true, rows: [] };
     mockGetNotificationIntents
       .mockResolvedValueOnce(page(["first"], "older-cursor"))
-      .mockResolvedValueOnce(page([], "replacement-older-cursor"))
       .mockResolvedValueOnce(page(["older"]))
-      .mockResolvedValueOnce(page(["first", "refreshed"]))
-      .mockResolvedValueOnce(page([]));
+      .mockResolvedValueOnce(page(["refreshed"], "older-cursor", coverage));
     const { result, rerender } = renderHook(
-      ({ scheduleId }) => useScheduleNotificationHistory({
+      ({ scheduleId, communicationCenterOpen }) => useScheduleNotificationHistory({
         churchId: "church-1", scheduleId, canEdit: true, showToast,
+        communicationCenterOpen, assignmentSnapshotKey: "snapshot-a",
       }),
-      { initialProps: { scheduleId: "virtual:team:2026-11-01:2026-11-30" } },
+      { initialProps: { scheduleId: "virtual:team:period", communicationCenterOpen: false } },
     );
 
     expect(mockGetNotificationIntents).not.toHaveBeenCalled();
-    expect(result.current).toMatchObject({ intents: [], nextCursor: "", loading: false });
-    await act(async () => {
-      await result.current.refresh("virtual:team:2026-11-01:2026-11-30");
-      await result.current.loadOlder();
-    });
-    expect(mockGetNotificationIntents).not.toHaveBeenCalled();
-
-    rerender({ scheduleId: "saved-november" });
+    rerender({ scheduleId: "saved-december", communicationCenterOpen: false });
     await waitFor(() => expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["first"]));
-    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(1, "church-1", { scheduleId: "saved-november", limit: 100 });
-    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
-      scheduleId: "saved-november", intentType: "replacement_request", limit: 100,
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(1, "church-1", {
+      scheduleId: "saved-december", limit: 10,
     });
-    expect(result.current.nextCursor).toBe("older-cursor");
-    expect(result.current.replacementInvitationsHaveMore).toBe(true);
+    expect(result.current.scheduleCoverage).toBeNull();
 
     await act(async () => { await result.current.loadOlder(); });
-    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(3, "church-1", {
-      scheduleId: "saved-november", cursor: "older-cursor",
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
+      scheduleId: "saved-december", cursor: "older-cursor", limit: 10, includeReplacementClaims: false,
     });
     expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["older", "first"]);
-    expect(result.current.replacementInvitationsHaveMore).toBe(false);
+    expect(result.current.scheduleCoverage).toBeNull();
 
-    await act(async () => { await result.current.refresh("saved-november"); });
-    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(4, "church-1", { scheduleId: "saved-november", limit: 100 });
-    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(5, "church-1", {
-      scheduleId: "saved-november", intentType: "replacement_request", limit: 100,
+    await act(async () => { await result.current.refresh("saved-december", { includeCoverage: true }); });
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(3, "church-1", {
+      scheduleId: "saved-december", limit: 10, includeCoverage: true,
     });
-    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["first", "refreshed", "older"]);
+    expect(result.current.scheduleCoverage).toBe(coverage);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["refreshed", "older", "first"]);
   });
 
-  it("clears history on schedule changes and ignores a late response from the prior schedule", async () => {
-    const prior = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+  it("refreshes coverage when the center opens and when assignment identity changes while open", async () => {
     mockGetNotificationIntents
-      .mockReturnValueOnce(prior.promise)
-      .mockResolvedValueOnce(page([]))
-      .mockResolvedValueOnce(page(["current"], "current-cursor"))
-      .mockResolvedValueOnce(page([]));
+      .mockResolvedValueOnce(page(["first"], "older"))
+      .mockResolvedValueOnce(page(["open"], "older", { complete: true, issuesComplete: true, rows: [] }))
+      .mockResolvedValueOnce(page(["changed"], "older", { complete: false, issuesComplete: false, rows: [] }));
     const { result, rerender } = renderHook(
-      ({ scheduleId }) => useScheduleNotificationHistory({
-        churchId: "church-1", scheduleId, canEdit: true, showToast,
+      ({ open, snapshot }) => useScheduleNotificationHistory({
+        churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+        communicationCenterOpen: open, assignmentSnapshotKey: snapshot,
       }),
-      { initialProps: { scheduleId: "saved-october" } },
+      { initialProps: { open: false, snapshot: "snapshot-a" } },
     );
-    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2));
-
-    rerender({ scheduleId: "saved-november" });
-    expect(result.current).toMatchObject({ intents: [], nextCursor: "", loading: true });
-    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(4));
-    await act(async () => { prior.resolve(page(["stale"], "stale-cursor")); });
-    await waitFor(() => expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["current"]));
-    expect(result.current.nextCursor).toBe("current-cursor");
-
-    rerender({ scheduleId: "virtual:team:2026-11-01:2026-11-30" });
-    expect(result.current).toMatchObject({ intents: [], nextCursor: "", loading: false });
-    await act(async () => {
-      await result.current.refresh("saved-november");
-      await result.current.loadOlder();
+    await waitFor(() => expect(result.current.intents).toHaveLength(1));
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(1);
+    rerender({ open: true, snapshot: "snapshot-a" });
+    await waitFor(() => expect(result.current.scheduleCoverage?.complete).toBe(true));
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
+      scheduleId: "saved-december", limit: 10, includeCoverage: true,
     });
-    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(4);
+    rerender({ open: true, snapshot: "snapshot-b" });
+    await waitFor(() => expect(result.current.scheduleCoverage?.complete).toBe(false));
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3);
+    rerender({ open: false, snapshot: "snapshot-b" });
+    expect(result.current.scheduleCoverage).toMatchObject({ complete: false });
   });
 
-  it("ignores an older-page response after switching away from its schedule", async () => {
-    const olderPage = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+  it("polls accepted SMS attempts and refreshes coverage only while the center is open", async () => {
+    jest.useFakeTimers();
+    const activeSms = { intentId: "active-sms", channel: "sms", status: "sent", attemptStatus: "accepted" } as NotificationIntent;
+    const activePage = { ...page([]), intents: [activeSms] };
+    mockGetNotificationIntents.mockResolvedValue(activePage);
+    const { result, rerender, unmount } = renderHook(
+      ({ open }) => useScheduleNotificationHistory({
+        churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+        communicationCenterOpen: open, assignmentSnapshotKey: "snapshot",
+      }),
+      { initialProps: { open: false } },
+    );
+
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(result.current.loading).toBe(false);
+    await act(async () => { jest.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2);
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
+      scheduleId: "saved-december", limit: 10, includeCoverage: false,
+    });
+
+    rerender({ open: true });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3);
+    await act(async () => { jest.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(4);
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(4, "church-1", {
+      scheduleId: "saved-december", limit: 10, includeCoverage: true,
+    });
+    unmount();
+    jest.useRealTimers();
+  });
+
+  it("ignores an older page after a refresh and ignores results from a prior schedule", async () => {
+    const oldPage = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
     mockGetNotificationIntents
-      .mockResolvedValueOnce(page(["current"], "older-cursor"))
-      .mockResolvedValueOnce(page([]))
-      .mockReturnValueOnce(olderPage.promise);
+      .mockResolvedValueOnce(page(["first"], "older-cursor"))
+      .mockReturnValueOnce(oldPage.promise)
+      .mockResolvedValueOnce(page(["fresh"], "fresh-cursor", { complete: true, rows: [] }))
+      .mockResolvedValueOnce(page(["new-schedule"], "next"));
     const { result, rerender } = renderHook(
       ({ scheduleId }) => useScheduleNotificationHistory({
-        churchId: "church-1", scheduleId, canEdit: true, showToast,
+        churchId: "church-1", scheduleId, canEdit: true, showToast, assignmentSnapshotKey: "snapshot",
       }),
-      { initialProps: { scheduleId: "saved-november" } },
+      { initialProps: { scheduleId: "saved-december" } },
     );
     await waitFor(() => expect(result.current.nextCursor).toBe("older-cursor"));
+    let older: Promise<void> = Promise.resolve();
+    act(() => { older = result.current.loadOlder(); });
+    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2));
+    await act(async () => { await result.current.refresh("saved-december", { includeCoverage: true }); });
+    await act(async () => { oldPage.resolve(page(["late-older"], "late-cursor")); await older; });
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("fresh");
+    expect(result.current.intents.map(({ intentId }) => intentId)).not.toContain("late-older");
+    expect(result.current.nextCursor).toBe("fresh-cursor");
 
-    let loadPromise: Promise<void> = Promise.resolve();
-    act(() => { loadPromise = result.current.loadOlder(); });
-    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3));
-    rerender({ scheduleId: "virtual:team:2026-11-01:2026-11-30" });
-    expect(result.current).toMatchObject({ intents: [], nextCursor: "", loading: false });
+    rerender({ scheduleId: "saved-january" });
+    await waitFor(() => expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["new-schedule"]));
+    expect(result.current.scheduleCoverage).toBeNull();
+  });
+
+  it("preserves the last successful coverage when a later refresh fails", async () => {
+    const coverage: ScheduleCommunicationCoverage = { complete: true, issuesComplete: true, rows: [] };
+    mockGetNotificationIntents
+      .mockResolvedValueOnce(page(["first"]))
+      .mockResolvedValueOnce(page(["covered"], "", coverage))
+      .mockRejectedValueOnce(new Error("offline"));
+    const { result } = renderHook(() => useScheduleNotificationHistory({
+      churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+      assignmentSnapshotKey: "snapshot",
+    }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => { await result.current.refresh("saved-december", { includeCoverage: true }); });
+    expect(result.current.scheduleCoverage).toBe(coverage);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("covered");
+
+    let failedRefresh: Promise<unknown> = Promise.resolve();
+    act(() => { failedRefresh = result.current.refresh("saved-december", { includeCoverage: true }); });
+    await act(async () => { await expect(failedRefresh).rejects.toThrow("offline"); });
+    expect(result.current.scheduleCoverage).toBe(coverage);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("covered");
+    expect(result.current.coverageError).toBe(true);
+    expect(result.current.coverageRefreshing).toBe(false);
+  });
+
+  it("does not start older-page pagination during refresh", async () => {
+    const refreshResponse = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    mockGetNotificationIntents.mockResolvedValueOnce(page(["first"], "older-cursor"))
+      .mockReturnValueOnce(refreshResponse.promise)
+      .mockResolvedValueOnce(page(["older"]));
+    const { result } = renderHook(() => useScheduleNotificationHistory({
+      churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+      assignmentSnapshotKey: "snapshot",
+    }));
+    await waitFor(() => expect(result.current.nextCursor).toBe("older-cursor"));
+
+    let refresh: Promise<unknown> = Promise.resolve();
+    act(() => { refresh = result.current.refresh("saved-december"); });
+    await waitFor(() => expect(result.current.refreshing).toBe(true));
+    await act(async () => { await result.current.loadOlder(); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2);
 
     await act(async () => {
-      olderPage.resolve(page(["late-older"], "late-cursor"));
-      await loadPromise;
+      refreshResponse.resolve(page(["fresh"], "fresh-cursor"));
+      await refresh;
     });
-    expect(result.current).toMatchObject({ intents: [], nextCursor: "", loading: false });
+    await act(async () => { await result.current.loadOlder(); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("older");
+  });
+
+  it("deduplicates equivalent refreshes and lets a coverage refresh supersede a history-only refresh", async () => {
+    const historyResponse = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    const coverageResponse = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    mockGetNotificationIntents.mockResolvedValueOnce(page([]));
+    const { result } = renderHook(() => useScheduleNotificationHistory({
+      churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+      assignmentSnapshotKey: "snapshot",
+    }));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    mockGetNotificationIntents.mockReturnValueOnce(historyResponse.promise);
+    let first: Promise<unknown> = Promise.resolve();
+    let same: Promise<unknown> = Promise.resolve();
+    act(() => {
+      first = result.current.refresh("saved-december");
+      same = result.current.refresh("saved-december");
+    });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2);
+    expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
+      scheduleId: "saved-december", limit: 10, includeCoverage: false,
+    });
+    mockGetNotificationIntents.mockReturnValueOnce(coverageResponse.promise);
+    let coverageRefresh: Promise<unknown> = Promise.resolve();
+    act(() => { coverageRefresh = result.current.refresh("saved-december", { includeCoverage: true }); });
+    expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      historyResponse.resolve(page(["stale-history"]));
+      await first;
+      coverageResponse.resolve(page(["current-history"], "", { complete: true, issuesComplete: true, rows: [] }));
+      await Promise.all([same, coverageRefresh]);
+    });
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("current-history");
+    expect(result.current.intents.map(({ intentId }) => intentId)).not.toContain("stale-history");
+    expect(result.current.scheduleCoverage?.complete).toBe(true);
+  });
+
+  it("retires schedule history when its permission scope changes", async () => {
+    const prior = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    mockGetNotificationIntents.mockReturnValueOnce(prior.promise).mockResolvedValueOnce(page(["team-current"]));
+    const { result, rerender } = renderHook(
+      ({ permissionScope }) => useScheduleNotificationHistory({
+        churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+        permissionScope,
+      }),
+      { initialProps: { permissionScope: "team:one:edit" } },
+    );
+    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(1));
+    rerender({ permissionScope: "team:two:edit" });
+    await waitFor(() => expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["team-current"]));
+    await act(async () => { prior.resolve(page(["stale-team"])); });
+    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["team-current"]);
+    expect(result.current.scheduleCoverage).toBeNull();
+  });
+
+  it("does not reuse coverage requested for an earlier assignment snapshot", async () => {
+    const oldCoverage = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    const currentCoverage = deferred<Awaited<ReturnType<typeof getNotificationIntents>>>();
+    mockGetNotificationIntents.mockResolvedValueOnce(page(["first"]))
+      .mockReturnValueOnce(oldCoverage.promise)
+      .mockReturnValueOnce(currentCoverage.promise);
+    const { result, rerender } = renderHook(
+      ({ snapshot }) => useScheduleNotificationHistory({
+        churchId: "church-1", scheduleId: "saved-december", canEdit: true, showToast,
+        communicationCenterOpen: true, assignmentSnapshotKey: snapshot,
+      }),
+      { initialProps: { snapshot: "generation-one" } },
+    );
+    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(2));
+    rerender({ snapshot: "generation-two" });
+    await waitFor(() => expect(mockGetNotificationIntents).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      currentCoverage.resolve(page(["current"], "", { complete: false, issuesComplete: false, rows: [] }));
+    });
+    expect(result.current.scheduleCoverage).toMatchObject({ complete: false });
+    await act(async () => { oldCoverage.resolve(page(["old"], "", { complete: true, rows: [] })); });
+    expect(result.current.scheduleCoverage).toMatchObject({ complete: false });
+    expect(result.current.intents.map(({ intentId }) => intentId)).toContain("current");
+    expect(result.current.intents.map(({ intentId }) => intentId)).not.toContain("old");
   });
 });

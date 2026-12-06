@@ -119,6 +119,8 @@ const Fixture = () => {
         reviewAvailable
         recipients={recipients}
         coverage={coverage}
+        canOpenMessagesWorkspace
+        onOpenMessagesWorkspace={() => undefined}
         onOpenEmailReview={() => setEmailReviewCount((current) => current + 1)}
         onOpenSmsReview={() => setSmsReviewCount((current) => current + 1)}
         fetchRecipientHistory={async (memberId) => {

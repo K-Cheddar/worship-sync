@@ -9,8 +9,9 @@ export const scheduleNotificationHistoryScope = (
   churchId: string,
   scheduleId: string,
   canEdit: boolean,
+  permissionScope = canEdit ? "edit" : "read",
 ) => churchId && canEdit && isPersistedScheduleId(scheduleId)
-  ? JSON.stringify([churchId, scheduleId])
+  ? JSON.stringify([churchId, scheduleId, permissionScope])
   : "";
 
 /** Prefer refreshed copies while retaining older pages already loaded by the operator. */

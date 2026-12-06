@@ -46,7 +46,7 @@ try {
   assert.match(await dialog.innerText(), /December 2026/);
   assert.match(await dialog.innerText(), /Worship Team/);
   assert.match(await dialog.innerText(), /Responses, accepted schedule contacts, and message delivery have separate statuses/);
-  assert.ok(await dialog.getByRole("link", { name: "Open Messages workspace" }).isVisible());
+  assert.ok(await dialog.getByRole("button", { name: "Open Messages workspace" }).isVisible());
   assert.equal(await page.getByTestId("fixture-actions").innerText(), JSON.stringify({ emailReviewCount: 0, smsReviewCount: 0, historyFetches: [] }));
   await page.waitForTimeout(500);
 
@@ -79,12 +79,13 @@ try {
     await page.screenshot({ path: resolve(screenshotDirectory, `schedule-communication-${width}.png`) });
   }
 
-  await dialog.getByRole("button", { name: /Declined 1/ }).click();
+  await dialog.getByRole("button", { name: /Declined any 1/ }).click();
   assert.ok(await dialog.getByRole("button", { name: /Casey Morgan/ }).isVisible());
   assert.equal(await dialog.getByRole("button", { name: /Jordan Lee/ }).count(), 0);
   await dialog.getByRole("button", { name: /All 5/ }).click();
   await dialog.getByRole("button", { name: /Jordan Lee/ }).click();
   await dialog.getByText("Delivered by provider callback").waitFor();
+  await dialog.getByText("Delivered by provider callback").scrollIntoViewIfNeeded();
   await page.waitForFunction(() => {
     const output = document.querySelector("[data-testid='fixture-actions']");
     return output?.textContent?.includes("member-jordan");
@@ -94,6 +95,7 @@ try {
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: width === 390 ? 780 : 900 });
     await page.waitForTimeout(500);
+    await dialog.getByText("Delivered by provider callback").scrollIntoViewIfNeeded();
     const expandedLayout = await page.evaluate(() => {
       const panel = document.querySelector("[role='dialog']");
       const content = panel?.querySelector(".overflow-y-auto");
