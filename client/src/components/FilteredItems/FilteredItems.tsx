@@ -71,8 +71,9 @@ import { removeFirebaseTimerWithTransaction } from "../../utils/firebaseTimerDel
 import { usePresentationControllerMode } from "../../context/presentationControllerMode";
 import { getPlatformCapabilities } from "../../utils/platformCapabilities";
 import {
-  buildCreateItemDraftOwner,
+  resolveCreateItemDraftOwner,
   getCreateItemDraftStorageKey,
+  hasMeaningfulCreateItemDraft,
 } from "../../utils/createItemDraftPersistence";
 import type { LibraryFilter } from "../../store/itemLibraryUiSlice";
 import {
@@ -229,19 +230,22 @@ const FilteredItems = ({
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const [libraryScrollbarGutterWidth, setLibraryScrollbarGutterWidth] = useState(0);
   const [libraryWidth, setLibraryWidth] = useState(0);
+  const [draftSeedError, setDraftSeedError] = useState("");
   const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
-  const { access, churchId, userId, hostId, sessionKind, database: accountDatabase } = useContext(GlobalInfoContext) || {};
+  const { access, churchId, userId, hostId, sessionKind, loginState, database: accountDatabase } = useContext(GlobalInfoContext) || {};
   const librarySession = useSelector((state) => state.allDocs.session);
   const isStandaloneSongLibrary = usageContext === "standalone-song-library";
   const resolvedDraftContext = draftContext ?? (isStandaloneSongLibrary
     ? "song-library"
     : `controller:${controllerBasePath}`);
-  const seededDraftOwnerKey = getCreateItemDraftStorageKey(buildCreateItemDraftOwner({
+  const seededDraftOwnerKey = getCreateItemDraftStorageKey(resolveCreateItemDraftOwner({
     churchId,
     userId,
     hostId,
     sessionKind,
-    databaseKey: accountDatabase || db?.name,
+    loginState,
+    databaseKey: accountDatabase,
+    physicalDatabaseKey: db?.name,
     context: resolvedDraftContext,
   }));
 
@@ -1054,7 +1058,14 @@ const FilteredItems = ({
   };
 
   const createSongFromExternalResult = (candidate: NormalizedLrclibTrack) => {
+    if (!canMutateLibrary) return;
     if (externalSearchResultsOwnerKey !== externalSearchOwnerKeyRef.current) return;
+    const currentDraft = store.getState().createItem;
+    if (hasMeaningfulCreateItemDraft(currentDraft)) {
+      setDraftSeedError("Your current draft is open. Finish or close it before importing another song.");
+      return;
+    }
+    setDraftSeedError("");
     dispatch(
       setCreateItem({
         ...initialCreateItemState,
@@ -1398,6 +1409,11 @@ const FilteredItems = ({
         className,
       )}
     >
+      {draftSeedError ? (
+        <p className="mx-2 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
+          {draftSeedError}
+        </p>
+      ) : null}
       <DeleteModal
         isOpen={!!deleteConfirmation}
         onClose={() => setDeleteConfirmation(null)}

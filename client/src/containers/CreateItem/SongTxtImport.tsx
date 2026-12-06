@@ -11,9 +11,11 @@ import {
 export default function SongTxtImport({
   hasDraft,
   onApply,
+  disabled = false,
 }: {
   hasDraft: boolean;
   onApply: (draft: TxtDraft) => void;
+  disabled?: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const active = useRef(false);
@@ -47,7 +49,7 @@ export default function SongTxtImport({
     setError("");
   };
   return (
-    <div className="space-y-2">
+    <fieldset disabled={disabled} className="space-y-2 disabled:opacity-60">
       <input
         ref={input}
         type="file"
@@ -206,6 +208,6 @@ export default function SongTxtImport({
           </div>
         </section>
       )}
-    </div>
+    </fieldset>
   );
 }

@@ -4,7 +4,7 @@
 
 **Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026. This contract covers Phase 1 behavior only; it does not authorize the later redesign phases.
 
-**Last reviewed:** 2026-12-04
+**Last reviewed:** 2026-12-05
 
 ## Purpose and operator workflow
 
@@ -20,7 +20,13 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 - Song details can be opened and closed without losing the library search. Background library updates do not reset the user's list position; a new search or filter change may bring the list to its start.
 - An unfinished creation draft is isolated by church, account or session, database, and creation context. Standalone library, controller, and service-plan creation do not expose one another's drafts.
 - Meaningful draft text, metadata, type, and timer values are preserved locally during navigation and supported lifecycle interruptions. Browser back and native Android back offer a choice to stay, leave with a saved draft, or explicitly discard. A truly empty form does not prompt.
+- Draft ownership uses the logical account database identity, church, account or session, and workflow. The physical PouchDB name does not change the owner when a database initializes. Earlier physical-name drafts are recovered and migrated only when there is no conflicting logical draft; conflicting versions remain until the user chooses which to keep.
+- Guest drafts use a reserved local guest identity with the demo database and workflow. They remain separate from authenticated church and account drafts.
+- Saves and clears compare the persisted draft with the version the screen last read. A change from another tab or workflow pauses automatic replacement and requires an explicit choice. Account or church changes preserve the previous owner's draft before activating the next scope.
 - Drafts are removed after successful creation or explicit discard. Failed persistence is reported without claiming that a recovery copy was saved. Local form recovery does not claim that a song was written to the church database or synchronized.
+- The service-plan picker seeds a form once when an intentional opening session begins. Database readiness, parent rerenders, connectivity changes, and changed seed props do not replace typed content. Close requests protect an active draft, and the picker stays open while creation or attachment is pending.
+- Current song-edit access is checked while the form is open. If access is reduced, song fields and import actions become read-only while the local draft remains available. Attaching existing songs remains governed by service-plan access.
+- Song creation keeps a stable local retry identity until song content changes. If a write succeeds before an interruption, retrying loads that same song instead of creating a duplicate. A failed write releases the pending state so the operator can retry.
 - Imported title, artist, and album values remain editable. Final reviewed form values are written to the existing `songMetadata` shape while source, licensing, and provider provenance fields are retained. Manually entered artist or album values are persisted using the existing manual metadata source.
 - Duplicate review identifies available artist, album, CCLI, and arrangement information. Users can inspect or select an existing song and return to the preserved draft, or explicitly create a separate song. Alternate versions are not prohibited.
 - Standalone song creation clears the previous search, reports success only after the song persistence operation resolves, and opens the new song's details. Controller creation continues to open the created item in its controller flow. Service-plan creation continues to attach the saved song and close back to the plan.
@@ -37,6 +43,10 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 ## Product decisions
 
 - **Unfinished creation:** A meaningful draft is saved/recoverable across supported interruptions and requires an explicit discard choice. Empty forms do not prompt. Scope recovery by church, account/session, database, and context. This protects operator work without allowing a global or cross-church draft. Approval: Phase 1 request, December 4, 2026.
+- **Canonical draft ownership:** The logical account database name is the stable owner key across the creator, library, picker, and import surfaces. The physical PouchDB name is used only to locate a former key for safe recovery. Migration never merges or replaces differing copies without a user choice. Guest drafts use a reserved local identity. Approval: Phase 1 closeout request, December 5, 2026.
+- **Concurrent draft changes:** Automatic writes and clears apply only to the exact snapshot last read. If another screen changes the saved copy, the current form remains intact until the user resumes, replaces, or discards a version. Approval: Phase 1 closeout request, December 5, 2026.
+- **Picker opening and pending work:** Initial search/form values are applied once per intentional opening. A pending create or attach blocks close requests; if attachment fails after creation, the saved song remains searchable and the picker explains how to retry attachment. Approval: Phase 1 closeout request, December 5, 2026.
+- **Permission changes during creation:** A live loss of song-edit access disables song editing and import without deleting local recovery data. Existing-song attachment continues under its existing service-plan permission. Approval: Phase 1 closeout request, December 5, 2026.
 - **Imported metadata edits:** Final reviewed title, artist, and album win over imported values while provenance remains. This preserves explicit user corrections and attribution. Approval: Phase 1 request, December 4, 2026.
 - **View versus mutation access:** Library browsing and details do not require presentation-operator access. Existing songs remain attachable in a service plan, while song creation/import/edit/delete uses the existing `canEditSongContent` access rule, including when a create route is opened directly. This makes the library discoverable without creating a new permission model. Approval: Phase 1 request, December 4, 2026.
 - **Create destinations:** Standalone success opens the created song's details; service-plan success attaches the persisted song and returns to the plan; controller success keeps its existing controller destination. This provides a useful next step within each user's active workflow. Approval: Phase 1 request, December 4, 2026.
@@ -55,6 +65,13 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 | Local search and online search race | Local rows stay first; a stale response cannot appear or be acted upon | `FilteredItems.test.tsx`; responsive browser suite |
 | Read-only library | Songs and details remain available without edit, delete, or create actions | Home, FilteredItems, and responsive browser tests |
 | Read-only service-plan picker | Existing songs can be attached; song creation and import remain unavailable | `ServicePlanLibraryPicker.test.tsx`; `CreateItem.test.tsx` |
+| Logical and physical database names differ | One canonical key is used before and after DB initialization; a safe legacy key is migrated, while conflicting copies stay intact | `createItemDraftPersistence.test.ts`; `CreateItem.test.tsx`; `ServicePlanLibraryPicker.test.tsx` |
+| Guest cancellation | Save-and-return stores a guest-only recovery draft | `CreateItem.test.tsx`; `createItemDraftPersistence.test.ts` |
+| Cross-screen or legacy conflict during owner change | Existing copies remain unchanged until a version is explicitly selected | `createItemDraftPersistence.test.ts`; `CreateItem.test.tsx` |
+| Song permission is reduced while the form is open | Editing and import stop; the persisted draft remains available | `CreateItem.test.tsx` |
+| Song write fails or is interrupted after commit | Failed writes can be retried with the same ID; committed songs are returned without a duplicate write | `CreateItem.test.tsx`; `itemUtil.test.ts` |
+| Picker props or local DB readiness change while lyrics are typed | Opening seed does not replace current Redux form content | `ServicePlanLibraryPicker.test.tsx` |
+| Attachment is pending or fails | Close is blocked during the request; failure keeps the picker open with actionable feedback | `ServicePlanLibraryPicker.test.tsx`; `ServicePlanContentPanel.test.tsx` |
 | Responsive library | Wrapped rows and touch targets work without horizontal overflow | `test:e2e:song-library-responsive` at required viewport widths |
 
 ## Implementation references

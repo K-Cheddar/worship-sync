@@ -5,8 +5,13 @@ import {
   buildCreateItemDraftOwner,
   clearCreateItemDraft,
   getCreateItemDraftStorageKey,
+  migrateCreateItemDraftToCanonical,
   readCreateItemDraft,
+  readCreateItemDraftRecovery,
+  resolveCreateItemDraftConflict,
+  resolveCreateItemDraftOwner,
   saveCreateItemDraft,
+  saveCreateItemDraftIfUnchanged,
 } from "./createItemDraftPersistence";
 
 const owner = (overrides: Partial<{
@@ -103,6 +108,135 @@ describe("create item draft persistence", () => {
 
     expect(clearCreateItemDraft(draftOwner)).toBe(true);
     expect(readCreateItemDraft(draftOwner)).toBeNull();
+  });
+
+  it("refuses to replace or clear a newer draft saved by another screen", () => {
+    const draftOwner = owner();
+    const original = { ...initialCreateItemState, name: "Original draft", text: "Original words" };
+    expect(saveCreateItemDraftIfUnchanged(draftOwner, original, null).status).toBe("saved");
+    const baseline = readCreateItemDraft(draftOwner);
+    expect(baseline).not.toBeNull();
+
+    const newer = { ...original, text: "Newer words" };
+    expect(saveCreateItemDraftIfUnchanged(draftOwner, newer, baseline).status).toBe("saved");
+
+    const staleWrite = saveCreateItemDraftIfUnchanged(
+      draftOwner,
+      { ...original, text: "Stale tab words" },
+      baseline,
+    );
+    expect(staleWrite.status).toBe("conflict");
+    expect(clearCreateItemDraft(draftOwner, baseline)).toBe(false);
+    expect(readCreateItemDraft(draftOwner)).toMatchObject({ text: "Newer words" });
+  });
+
+  it("reports unavailable storage reads instead of treating them as an empty draft", () => {
+    const draftOwner = owner();
+    const getItem = jest.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("Storage blocked", "SecurityError");
+    });
+    try {
+      expect(readCreateItemDraftRecovery(draftOwner)).toMatchObject({ available: false });
+      expect(saveCreateItemDraftIfUnchanged(draftOwner, {
+        ...initialCreateItemState,
+        name: "Song draft",
+      }).status).toBe("unavailable");
+    } finally {
+      getItem.mockRestore();
+    }
+  });
+
+  it("uses the logical database key before and after the physical database initializes", () => {
+    const beforeDatabaseReady = resolveCreateItemDraftOwner({
+      churchId: "northside-church",
+      userId: "operator-42",
+      databaseKey: "Northside_042",
+      context: "song-library",
+    });
+    const afterDatabaseReady = resolveCreateItemDraftOwner({
+      churchId: "northside-church",
+      userId: "operator-42",
+      databaseKey: "Northside_042",
+      physicalDatabaseKey: "worship-sync-northside_042",
+      context: "song-library",
+    });
+
+    expect(getCreateItemDraftStorageKey(beforeDatabaseReady)).toBe(
+      getCreateItemDraftStorageKey(afterDatabaseReady),
+    );
+    expect(afterDatabaseReady).toMatchObject({
+      databaseKey: "northside_042",
+      legacyDatabaseKey: "worship-sync-northside_042",
+    });
+  });
+
+  it("migrates a prior prefixed physical database draft to its logical owner", () => {
+    const previousOwner = owner({ databaseKey: "worship-sync-northside_042" });
+    const currentOwner = resolveCreateItemDraftOwner({
+      churchId: "church-a",
+      userId: "user-a",
+      databaseKey: "northside_042",
+      physicalDatabaseKey: "worship-sync-northside_042",
+      context: "song-library",
+    });
+    const draft = { ...initialCreateItemState, name: "Recovered song", text: "Saved lyrics" };
+
+    expect(saveCreateItemDraft(previousOwner, draft)).toBe(true);
+    expect(readCreateItemDraft(currentOwner)).toMatchObject({ name: "Recovered song" });
+    expect(migrateCreateItemDraftToCanonical(currentOwner).status).toBe("saved");
+    expect(localStorage.getItem(getCreateItemDraftStorageKey(previousOwner)!)).toBeNull();
+    expect(readCreateItemDraft(currentOwner)).toMatchObject({
+      name: "Recovered song",
+      text: "Saved lyrics",
+    });
+  });
+
+  it("preserves both drafts until an explicit choice resolves a migration conflict", () => {
+    const previousOwner = owner({ databaseKey: "worship-sync-northside_042" });
+    const currentOwner = resolveCreateItemDraftOwner({
+      churchId: "church-a",
+      userId: "user-a",
+      databaseKey: "northside_042",
+      physicalDatabaseKey: "worship-sync-northside_042",
+      context: "song-library",
+    });
+    const canonicalDraft = { ...initialCreateItemState, name: "Current draft" };
+    const legacyDraft = { ...initialCreateItemState, name: "Earlier draft" };
+    expect(saveCreateItemDraft(currentOwner, canonicalDraft)).toBe(true);
+    expect(saveCreateItemDraft(previousOwner, legacyDraft)).toBe(true);
+
+    const recovery = readCreateItemDraftRecovery(currentOwner);
+    expect(recovery.hasConflict).toBe(true);
+    expect(migrateCreateItemDraftToCanonical(currentOwner).status).toBe("conflict");
+    expect(localStorage.getItem(getCreateItemDraftStorageKey(currentOwner)!)).not.toBeNull();
+    expect(localStorage.getItem(getCreateItemDraftStorageKey(previousOwner)!)).not.toBeNull();
+
+    expect(resolveCreateItemDraftConflict(currentOwner, recovery, "legacy").status).toBe("saved");
+    expect(readCreateItemDraft(currentOwner)).toMatchObject({ name: "Earlier draft" });
+    expect(localStorage.getItem(getCreateItemDraftStorageKey(previousOwner)!)).toBeNull();
+  });
+
+  it("keeps guest drafts separate from authenticated church drafts", () => {
+    const guestOwner = resolveCreateItemDraftOwner({
+      loginState: "guest",
+      databaseKey: "demo",
+      context: "service-plan-song:/services/demo",
+    });
+    const authenticatedOwner = resolveCreateItemDraftOwner({
+      loginState: "success",
+      churchId: "demo-church",
+      userId: "guest",
+      databaseKey: "demo",
+      context: "service-plan-song:/services/demo",
+    });
+    const draft = { ...initialCreateItemState, name: "Guest song" };
+
+    expect(saveCreateItemDraft(guestOwner, draft)).toBe(true);
+    expect(getCreateItemDraftStorageKey(guestOwner)).not.toBe(
+      getCreateItemDraftStorageKey(authenticatedOwner),
+    );
+    expect(readCreateItemDraft(guestOwner)).toMatchObject({ name: "Guest song" });
+    expect(readCreateItemDraft(authenticatedOwner)).toBeNull();
   });
 
   it("requires an account identifier before writing local draft data", () => {

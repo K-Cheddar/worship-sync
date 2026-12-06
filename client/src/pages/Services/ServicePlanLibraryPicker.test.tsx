@@ -1,5 +1,5 @@
 import { configureStore } from "@reduxjs/toolkit";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -137,18 +137,20 @@ const renderPicker = (
     initialQuery?: string;
     initialLyrics?: string;
     startInCreate?: boolean;
+    onSelectSong?: jest.Mock;
+    onClose?: jest.Mock;
     controllerContext?: ReturnType<typeof createMockControllerContext>;
     globalContext?: ReturnType<typeof createMockGlobalContext>;
   } = {},
 ) => {
-  const onSelectSong = jest.fn();
-  const onClose = jest.fn();
   const {
+    onSelectSong = jest.fn(),
+    onClose = jest.fn(),
     controllerContext = createMockControllerContext(),
     globalContext = createMockGlobalContext(),
     ...pickerProps
   } = props;
-  render(
+  const view = render(
     <Provider store={store}>
       <MemoryRouter initialEntries={["/services/plan-123"]}>
         <LocationProbe />
@@ -165,7 +167,7 @@ const renderPicker = (
       </MemoryRouter>
     </Provider>,
   );
-  return { onSelectSong, onClose, store };
+  return { onSelectSong, onClose, store, ...view };
 };
 
 describe("ServicePlanLibraryPicker", () => {
@@ -343,6 +345,69 @@ describe("ServicePlanLibraryPicker", () => {
     expect(screen.getByLabelText(/Song name/i)).toHaveValue("Appeal Song");
     expect(screen.getByLabelText(/^Lyrics/i)).toHaveValue("Come as you are");
     expect(screen.queryByText(songTitleMatcher("Living Hope"))).not.toBeInTheDocument();
+  });
+
+  it("preserves typed lyrics when opening props and physical database readiness change", async () => {
+    const user = userEvent.setup();
+    const store = createPickerStore();
+    const globalContext = createMockGlobalContext({ database: "northside_042" });
+    const pickerTree = (initialQuery: string, initialLyrics: string, db?: { name: string }) => (
+      <Provider store={store}>
+        <MemoryRouter initialEntries={["/services/plan-123"]}>
+          <LocationProbe />
+          <ControllerInfoContext.Provider value={createMockControllerContext({ db: db as never }) as never}>
+            <GlobalInfoContext.Provider value={globalContext as never}>
+              <ServicePlanLibraryPicker
+                isOpen
+                onClose={jest.fn()}
+                onSelectSong={jest.fn()}
+                startInCreate
+                initialQuery={initialQuery}
+                initialLyrics={initialLyrics}
+              />
+            </GlobalInfoContext.Provider>
+          </ControllerInfoContext.Provider>
+        </MemoryRouter>
+      </Provider>
+    );
+    const view = render(pickerTree("New song", "Seed lyrics"));
+    const lyrics = screen.getByLabelText(/^Lyrics/i);
+    await user.clear(lyrics);
+    await user.type(lyrics, "Typed lyrics to preserve");
+
+    view.rerender(pickerTree(
+      "Changed prop",
+      "Changed seed",
+      { name: "worship-sync-northside_042" },
+    ));
+
+    expect(screen.getByLabelText(/Song name/i)).toHaveValue("New song");
+    expect(screen.getByLabelText(/^Lyrics/i)).toHaveValue("Typed lyrics to preserve");
+    expect(store.getState().createItem.text).toBe("Typed lyrics to preserve");
+  });
+
+  it("keeps the picker open while an attachment is pending and reports failure", async () => {
+    const user = userEvent.setup();
+    let finishAttach!: (value?: void) => void;
+    const onSelectSong = jest.fn(() => new Promise<void>((resolve) => { finishAttach = resolve; }));
+    const onClose = jest.fn();
+    const firstView = renderPicker(createPickerStore(), { onSelectSong, onClose });
+
+    await attachSongNamed(user, "Living Hope");
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Close modal" })).toBeDisabled();
+
+    await act(async () => finishAttach());
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    firstView.unmount();
+
+    const rejectedSelect = jest.fn().mockRejectedValue(new Error("plan save failed"));
+    const failedView = renderPicker(createPickerStore(), { onSelectSong: rejectedSelect });
+    await attachSongNamed(user, "Living Hope");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not attach this song. Try again.");
+    expect(screen.getByText(songTitleMatcher("Living Hope"))).toBeInTheDocument();
+    failedView.unmount();
   });
 
   it("creates a new library song through CreateItem and attaches it", async () => {

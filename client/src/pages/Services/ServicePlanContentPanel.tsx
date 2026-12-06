@@ -150,6 +150,8 @@ const ServicePlanContentPanel = ({
   const allSongDocs = useSelector((state) => state.allDocs.allSongDocs);
   const allFreeFormDocs = useSelector((state) => state.allDocs.allFreeFormDocs);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const pickerElementIdRef = useRef(element.id);
   const [customDocumentPickerOpen, setCustomDocumentPickerOpen] = useState(false);
   const [previewCustomDocument, setPreviewCustomDocument] = useState<DBItem | null>(null);
   const [scriptureEditIndex, setScriptureEditIndex] = useState<number | null>(null);
@@ -176,6 +178,7 @@ const ServicePlanContentPanel = ({
   const churchResourceCacheChurchIdRef = useRef<string | undefined>(churchId);
 
   useEffect(() => {
+    if (pickerBusy) return;
     setPickerOpen(false);
     setCustomDocumentPickerOpen(false);
     setScriptureEditIndex(null);
@@ -747,7 +750,7 @@ const ServicePlanContentPanel = ({
             </div>
           );
         }) : <p className="text-sm text-gray-500">No song attached.</p>}
-        {allowEdit ? <Button type="button" variant="primary" svg={Music} color="#67e8f9" iconSize="sm" className="max-md:min-h-0" onClick={() => setPickerOpen(true)}>Add song</Button> : null}
+        {allowEdit ? <Button type="button" variant="primary" svg={Music} color="#67e8f9" iconSize="sm" className="max-md:min-h-0" onClick={() => { pickerElementIdRef.current = element.id; setPickerOpen(true); }}>Add song</Button> : null}
       </section>
 
       <section className="space-y-2">
@@ -848,7 +851,19 @@ const ServicePlanContentPanel = ({
         ) : null}
       </section>
 
-      {pickerOpen ? <ServicePlanLibraryPicker isOpen onClose={() => setPickerOpen(false)} onSelectSong={(song) => { updateSongs([...songs, song]); setPickerOpen(false); }} /> : null}
+      {pickerOpen ? <ServicePlanLibraryPicker
+        isOpen
+        onClose={() => { if (!pickerBusy) setPickerOpen(false); }}
+        onBusyChange={setPickerBusy}
+        onSelectSong={async (song) => {
+          if (pickerElementIdRef.current !== element.id) {
+            throw new Error("The selected plan item changed while the song was being created.");
+          }
+          await updateSongs([...songs, song]);
+          setPickerBusy(false);
+          setPickerOpen(false);
+        }}
+      /> : null}
       {customDocumentPickerOpen ? (
         <ServicePlanCustomDocumentPicker
           isOpen

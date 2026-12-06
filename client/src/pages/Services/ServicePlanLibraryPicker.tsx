@@ -16,7 +16,7 @@ import type { ItemState } from "../../types";
 import type { ServicePlanSongReference } from "../../types/servicePlan";
 import { libraryServicePlanSongRef } from "../../integrations/servicePlanning/formatSongTitleWithKey";
 import {
-  buildCreateItemDraftOwner,
+  resolveCreateItemDraftOwner,
   clearCreateItemDraft,
   getCreateItemDraftStorageKey,
   hasMeaningfulCreateItemDraft,
@@ -25,6 +25,7 @@ import {
 } from "../../utils/createItemDraftPersistence";
 import { useServicePlanSongLibrary } from "./useServicePlanSongLibrary";
 import { canEditSongContent } from "../../utils/accessTiers";
+import { isCapacitorNative } from "../../utils/environment";
 
 /** Modal surface is dark and often portaled outside Teams `text-white` wrappers. */
 const FIELD_LABEL_CLASS = "text-neutral-100";
@@ -33,7 +34,8 @@ const FIELD_INPUT_CLASS = "text-neutral-100";
 type ServicePlanLibraryPickerProps = {
   isOpen: boolean;
   onClose: () => void;
-  onSelectSong: (songRef: ServicePlanSongReference) => void;
+  onSelectSong: (songRef: ServicePlanSongReference) => void | Promise<void>;
+  onBusyChange?: (isBusy: boolean) => void;
   /** Seeds the song search, e.g. the title of an import that found no match. */
   initialQuery?: string;
   /** Opens on the Create song form with the query (and optional lyrics) seeded. */
@@ -52,6 +54,7 @@ const ServicePlanLibraryPicker = ({
   isOpen,
   onClose,
   onSelectSong,
+  onBusyChange,
   initialQuery = "",
   startInCreate = false,
   initialLyrics = "",
@@ -71,35 +74,76 @@ const ServicePlanLibraryPicker = ({
   const [showCreateSong, setShowCreateSong] = useState(startInCreate);
   const [exitConfirmationTarget, setExitConfirmationTarget] = useState<"close" | null>(null);
   const [exitPersistenceError, setExitPersistenceError] = useState(false);
+  const [isCreatingSong, setIsCreatingSong] = useState(false);
+  const [isAttachingSong, setIsAttachingSong] = useState(false);
+  const [attachError, setAttachError] = useState("");
   const createSongSurfaceRef = useRef<HTMLDivElement>(null);
   const hasActiveServicePlanDraftRef = useRef(false);
+  const openSessionInitializedRef = useRef(false);
+  const openingPropsRef = useRef({ initialQuery, initialLyrics, startInCreate });
+  openingPropsRef.current = { initialQuery, initialLyrics, startInCreate };
   const draftContext = `service-plan-song:${location.pathname}`;
-  const draftOwner = useMemo(() => buildCreateItemDraftOwner({
+  const draftOwner = useMemo(() => resolveCreateItemDraftOwner({
     churchId: globalInfo?.churchId,
     userId: globalInfo?.userId,
     hostId: globalInfo?.hostId,
     sessionKind: globalInfo?.sessionKind,
-    databaseKey: db?.name || globalInfo?.database,
+    loginState: globalInfo?.loginState,
+    databaseKey: globalInfo?.database,
+    physicalDatabaseKey: db?.name,
     context: draftContext,
-  }), [db?.name, draftContext, globalInfo?.churchId, globalInfo?.database, globalInfo?.hostId, globalInfo?.sessionKind, globalInfo?.userId]);
+  }), [db?.name, draftContext, globalInfo?.churchId, globalInfo?.database, globalInfo?.hostId, globalInfo?.loginState, globalInfo?.sessionKind, globalInfo?.userId]);
   const persistedDraft = readCreateItemDraft(draftOwner);
   const hasCurrentReduxDraft = createItemDraft.draftOwnerKey === getCreateItemDraftStorageKey(draftOwner) &&
     hasMeaningfulCreateItemDraft(createItemDraft);
   const hasUnfinishedDraft = hasCurrentReduxDraft || Boolean(persistedDraft);
+  const pickerBusy = isCreatingSong || isAttachingSong;
 
   useEffect(() => {
-    if (!isOpen) return;
-    const seededName = initialQuery.trim();
+    onBusyChange?.(pickerBusy);
+  }, [onBusyChange, pickerBusy]);
+
+  useEffect(() => {
+    if (!isOpen) {
+      openSessionInitializedRef.current = false;
+      hasActiveServicePlanDraftRef.current = false;
+      return;
+    }
+    if (openSessionInitializedRef.current) return;
+    openSessionInitializedRef.current = true;
+
+    const { initialQuery: queryOnOpen, initialLyrics: lyricsOnOpen, startInCreate: createOnOpen } =
+      openingPropsRef.current;
+    const seededName = queryOnOpen.trim();
+    const ownerKey = getCreateItemDraftStorageKey(draftOwner);
+    const hasForeignDraft = Boolean(
+      createItemDraft.draftOwnerKey &&
+      createItemDraft.draftOwnerKey !== ownerKey &&
+      hasMeaningfulCreateItemDraft(createItemDraft),
+    );
+    if (hasForeignDraft) {
+      setSongQuery(seededName);
+      setShowCreateSong(false);
+      return;
+    }
+
+    if (createOnOpen && createItemDraft.draftOwnerKey === ownerKey &&
+      hasMeaningfulCreateItemDraft(createItemDraft)) {
+      hasActiveServicePlanDraftRef.current = true;
+      setShowCreateSong(true);
+      return;
+    }
+
     setSongQuery(seededName);
-    if (startInCreate) {
+    if (createOnOpen) {
       dispatch(
         setCreateItem({
           ...initialCreateItemState,
           name: seededName,
           type: "song",
           hasUserSelectedType: true,
-          text: initialLyrics,
-          draftOwnerKey: getCreateItemDraftStorageKey(draftOwner),
+          text: lyricsOnOpen,
+          draftOwnerKey: ownerKey,
         }),
       );
       hasActiveServicePlanDraftRef.current = true;
@@ -107,37 +151,91 @@ const ServicePlanLibraryPicker = ({
       return;
     }
     setShowCreateSong(false);
-  }, [dispatch, draftOwner, initialLyrics, initialQuery, isOpen, startInCreate]);
+  }, [createItemDraft, dispatch, draftOwner, isOpen]);
 
-  const closePicker = () => {
+  const closePicker = (afterSuccessfulOperation = false) => {
+    if (pickerBusy && !afterSuccessfulOperation) return;
     setSongQuery("");
     setShowCreateSong(false);
+    hasActiveServicePlanDraftRef.current = false;
     setExitConfirmationTarget(null);
     onClose();
   };
 
   const requestClose = () => {
-    if (showCreateSong && hasCurrentReduxDraft) {
+    if (pickerBusy) return;
+    if (hasCurrentReduxDraft) {
       setExitPersistenceError(false);
       setExitConfirmationTarget("close");
       return;
     }
     closePicker();
   };
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
+
+  useEffect(() => {
+    if (!isOpen || showCreateSong || !isCapacitorNative()) return undefined;
+    let disposed = false;
+    let removeListener: (() => void) | undefined;
+    void import("@capacitor/app")
+      .then(({ App }) => App.addListener("backButton", () => {
+        if (!pickerBusy) requestCloseRef.current();
+      }))
+      .then((handle) => {
+        if (disposed) void handle.remove();
+        else removeListener = () => void handle.remove();
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      removeListener?.();
+    };
+  }, [isOpen, pickerBusy, showCreateSong]);
+
+  const attachSong = async (
+    item: Parameters<typeof libraryServicePlanSongRef>[0],
+    createdSong = false,
+  ) => {
+    if (pickerBusy) return;
+    setAttachError("");
+    setIsAttachingSong(true);
+    try {
+      await onSelectSong(libraryServicePlanSongRef(item));
+      setIsCreatingSong(false);
+      setSongQuery("");
+      setShowCreateSong(false);
+      setExitConfirmationTarget(null);
+      hasActiveServicePlanDraftRef.current = false;
+      closePicker(true);
+    } catch {
+      if (createdSong) {
+        setSongQuery(item.name);
+        setShowCreateSong(false);
+        setAttachError("The song was saved, but could not be attached. Search for it and try again.");
+      } else {
+        setAttachError("Could not attach this song. Try again.");
+      }
+    } finally {
+      setIsAttachingSong(false);
+    }
+  };
 
   const handleAttachSong = (item: Parameters<typeof libraryServicePlanSongRef>[0]) => {
-    onSelectSong(libraryServicePlanSongRef(item));
-    closePicker();
+    void attachSong(item);
   };
 
   const handleOpenDuplicateSong = (item: Parameters<typeof libraryServicePlanSongRef>[0]) => {
     // The current song draft remains available after inspecting or attaching a
     // possible duplicate; successful song creation is the other clear point.
-    onSelectSong(libraryServicePlanSongRef(item));
-    closePicker();
+    void attachSong(item);
   };
 
   const openCreateSong = () => {
+    if (pickerBusy) return;
+    if (createItemDraft.draftOwnerKey &&
+      createItemDraft.draftOwnerKey !== getCreateItemDraftStorageKey(draftOwner) &&
+      hasMeaningfulCreateItemDraft(createItemDraft)) return;
     const resumableDraft = readCreateItemDraft(draftOwner);
     if (hasActiveServicePlanDraftRef.current && hasCurrentReduxDraft) {
       setShowCreateSong(true);
@@ -173,14 +271,16 @@ const ServicePlanLibraryPicker = ({
   };
 
   const handleCreated = (item: ItemState) => {
-    hasActiveServicePlanDraftRef.current = false;
-    onSelectSong(libraryServicePlanSongRef(item));
-    closePicker();
+    return attachSong(item, true);
   };
 
   const exitAndClosePicker = (discard: boolean) => {
+    if (pickerBusy) return;
     if (discard) {
-      if (!clearCreateItemDraft(draftOwner)) {
+      if (!clearCreateItemDraft(
+        draftOwner,
+        hasCurrentReduxDraft ? createItemDraft : null,
+      )) {
         setExitPersistenceError(true);
         return;
       }
@@ -199,6 +299,7 @@ const ServicePlanLibraryPicker = ({
     <Modal
       isOpen={isOpen}
       onClose={requestClose}
+      busy={pickerBusy}
       title={showCreateSong ? "Create song" : "Add song"}
       size={showCreateSong ? "full" : "2xl"}
       contentPadding="p-4 pt-0"
@@ -234,6 +335,11 @@ const ServicePlanLibraryPicker = ({
             </Button>
           </div>
         </Modal>
+        {attachError ? (
+          <p className="mx-2 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
+            {attachError}
+          </p>
+        ) : null}
         {showCreateSong ? (
           <div ref={createSongSurfaceRef} className="min-h-0 flex-1 overflow-hidden">
             <CreateItem
@@ -245,6 +351,7 @@ const ServicePlanLibraryPicker = ({
                 setShowCreateSong(false);
               }}
               onCreated={handleCreated}
+              onCreatingChange={setIsCreatingSong}
               onSelectExistingSong={(song) => handleOpenDuplicateSong(
                 allSongDocs.find((doc) => doc._id === song._id) ?? song,
               )}
@@ -256,10 +363,16 @@ const ServicePlanLibraryPicker = ({
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-gray-700 bg-gray-950/40">
             {hasUnfinishedDraft ? (
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-300/20 bg-amber-500/5 px-3 py-2">
-                <p className="text-sm text-amber-100">An unfinished song draft is available.</p>
-                <Button type="button" variant="secondary" className="min-h-11" onClick={openCreateSong}>
-                  Resume draft
-                </Button>
+                <p className="text-sm text-amber-100">
+                  {canCreateSongs
+                    ? "An unfinished song draft is available."
+                    : "An unfinished song draft remains saved on this device. Your current access does not allow editing it."}
+                </p>
+                {canCreateSongs ? (
+                  <Button type="button" variant="secondary" className="min-h-11" onClick={openCreateSong}>
+                    Resume draft
+                  </Button>
+                ) : null}
               </div>
             ) : null}
             {!canCreateSongs ? (

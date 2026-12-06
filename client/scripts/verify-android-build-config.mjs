@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY } from "./capacitor-build-staging.mjs";
 import { resolveAndroidDevelopmentEnvironment } from "./android-development-api.mjs";
+import { verifyAndroidBuildManifest } from "./android-build-manifest.mjs";
 
 const requiredFirebaseKeys = [
   "VITE_FIREBASE_API_KEY",
@@ -141,6 +142,10 @@ export function verifyAndroidDevelopmentAssets(directory, apiBaseUrl) {
       `Android development assets do not contain the validated API endpoint (${new URL(apiBaseUrl).origin}). Rebuild before syncing or installing.`,
     );
   }
+  verifyAndroidBuildManifest(root, {
+    buildEnvironment: "development",
+    apiEndpoint: apiBaseUrl,
+  });
   return { javascriptFileCount: javascriptFiles.length };
 }
 
@@ -187,6 +192,7 @@ export async function verifyAndroidBackendAuthMode(env, fetchImpl = fetch) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const developmentBuild = process.argv.includes("--development");
   const beforeBuild = process.argv.includes("--before-build");
+  const verifySyncedAssets = process.argv.includes("--verify-synced-assets");
   const mode = developmentBuild ? "capacitor-development" : "capacitor";
   const modeEnv = loadEnv(mode, process.cwd(), "");
   const resolvedEnv = { ...modeEnv, ...process.env };
@@ -209,6 +215,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         const assets = verifyAndroidDevelopmentAssets(CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY, config.apiBaseUrl);
         console.log(`Android development API environment: Development (${config.apiBaseUrl}).`);
         console.log(`Android development assets verified (${assets.javascriptFileCount} JavaScript files in ${CAPACITOR_DEVELOPMENT_ASSET_DIRECTORY}).`);
+        if (verifySyncedAssets) {
+          const androidPublicAssets = path.resolve("android/app/src/main/assets/public");
+          const syncedAssets = verifyAndroidDevelopmentAssets(androidPublicAssets, config.apiBaseUrl);
+          console.log(`Synchronized Android development assets verified (${syncedAssets.javascriptFileCount} JavaScript files in ${androidPublicAssets}).`);
+        }
       } else {
         console.log(`Android development build API environment: Development (${config.apiBaseUrl}).`);
       }

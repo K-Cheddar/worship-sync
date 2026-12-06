@@ -82,18 +82,24 @@ import {
   type NormalizedLrclibTrack,
 } from "../../utils/lrclib";
 import {
-  buildCreateItemDraftOwner,
+  resolveCreateItemDraftOwner,
   clearCreateItemDraft,
   createItemDraftsMatch,
   getCreateItemDraftStorageKey,
   hasMeaningfulCreateItemDraft,
   readCreateItemDraft,
   saveCreateItemDraft,
+  saveCreateItemDraftIfUnchanged,
+  replaceCreateItemDraft,
+  readCreateItemDraftRecovery,
+  migrateCreateItemDraftToCanonical,
+  resolveCreateItemDraftConflict,
   type CreateItemDraftContext,
   type CreateItemDraftOwner,
 } from "../../utils/createItemDraftPersistence";
 import { isCapacitorNative } from "../../utils/environment";
 import { canEditSongContent } from "../../utils/accessTiers";
+import generateRandomId from "../../utils/generateRandomId";
 import { cn } from "@/utils/cnHelper";
 import CollapsibleSectionTrigger from "../../components/CollapsibleSectionTrigger/CollapsibleSectionTrigger";
 import {
@@ -121,6 +127,15 @@ const buildCreateItemOverrideState = (
 
 type MobileSongTab = "create" | "import";
 
+type LyricsImportOwner = {
+  requestId: number;
+  draftId: number;
+  name: string;
+  songArtist: string;
+  songAlbum: string;
+  text: string;
+};
+
 const getLyricsImportCandidateKey = (candidate: NormalizedLrclibTrack): string =>
   `${candidate.source}:${candidate.geniusId ?? candidate.lrclibId ?? candidate.lyricsOvhKey ?? candidate.trackName}-${candidate.artistName}`;
 
@@ -140,7 +155,7 @@ export type CreateItemProps = {
    * Embedded: called after a successful create instead of opening the item editor.
    * The item is still written to the library (PouchDB item document).
    */
-  onCreated?: (item: ItemState) => void;
+  onCreated?: (item: ItemState) => void | Promise<void>;
   /** Embedded: select a library duplicate in the caller's context. Never creates a song. */
   onSelectExistingSong?: (song: ServiceItem) => void;
   /** Label for the existing-song action in duplicate review. */
@@ -173,10 +188,18 @@ const CreateItem = ({
   const { songs: songLibrary, documents: songDocuments } = useSelector(selectSongLibrary);
   const [duplicateReview, setDuplicateReview] = useState(false);
   const [savedDraftConflict, setSavedDraftConflict] = useState<CreateItemState | null>(null);
+  const [legacyDraftConflict, setLegacyDraftConflict] = useState<CreateItemState | null>(null);
   const [showReplaceSavedDraftConfirmation, setShowReplaceSavedDraftConfirmation] = useState(false);
   const [showCancelDraftDialog, setShowCancelDraftDialog] = useState(false);
   const [restoredDraftNotice, setRestoredDraftNotice] = useState(false);
-  const [draftPersistenceError, setDraftPersistenceError] = useState(false);
+  const [draftPersistenceError, setDraftPersistenceErrorState] = useState(false);
+  const [draftPersistenceMessage, setDraftPersistenceMessage] = useState("");
+  const setDraftPersistenceError = (error: boolean) => {
+    setDraftPersistenceErrorState(error);
+    setDraftPersistenceMessage(error
+      ? "This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving."
+      : "");
+  };
   const [draftSavedOnDevice, setDraftSavedOnDevice] = useState(false);
   const [pendingBackDelta, setPendingBackDelta] = useState<number | null>(null);
   const [pendingNativeBack, setPendingNativeBack] = useState<boolean | null>(null);
@@ -198,6 +221,7 @@ const CreateItem = ({
     userId,
     churchId,
     sessionKind,
+    loginState,
     database: accountDatabase,
   } = useContext(GlobalInfoContext) || {};
 
@@ -224,6 +248,10 @@ const CreateItem = ({
   const [removeParentheticals, setRemoveParentheticals] = useState(false);
   const [viewLyricsCandidate, setViewLyricsCandidate] =
     useState<NormalizedLrclibTrack | null>(null);
+  const [pendingLyricsImport, setPendingLyricsImport] = useState<{
+    candidate: NormalizedLrclibTrack;
+    owner: LyricsImportOwner;
+  } | null>(null);
   const [geniusHydrationFailures, setGeniusHydrationFailures] = useState<
     Set<string>
   >(() => new Set());
@@ -249,16 +277,25 @@ const CreateItem = ({
   const resolvedDraftContext = draftContext ?? (isEmbedded
     ? `embedded-${embeddedType}:${location.pathname}`
     : `controller:${controllerBasePath}`);
-  const draftOwner = useMemo<CreateItemDraftOwner>(() => buildCreateItemDraftOwner({
+  const draftOwner = useMemo<CreateItemDraftOwner>(() => resolveCreateItemDraftOwner({
     churchId,
     userId,
     hostId,
     sessionKind,
-    databaseKey: accountDatabase || db?.name,
+    loginState,
+    databaseKey: accountDatabase,
+    physicalDatabaseKey: db?.name,
     context: resolvedDraftContext,
-  }), [accountDatabase, churchId, db?.name, hostId, resolvedDraftContext, sessionKind, userId]);
+  }), [accountDatabase, churchId, db?.name, hostId, loginState, resolvedDraftContext, sessionKind, userId]);
   const draftStorageKey = getCreateItemDraftStorageKey(draftOwner);
   const draftOwnerRef = useRef<{ owner: CreateItemDraftOwner; key: string } | null>(null);
+  const persistedDraftBaselineRef = useRef<{ ownerKey: string | null; draft: CreateItemState | null }>({ ownerKey: null, draft: null });
+  const savedDraftConflictRef = useRef(savedDraftConflict);
+  const legacyDraftConflictRef = useRef(legacyDraftConflict);
+  const draftStorageKeyRef = useRef(draftStorageKey);
+  savedDraftConflictRef.current = savedDraftConflict;
+  legacyDraftConflictRef.current = legacyDraftConflict;
+  draftStorageKeyRef.current = draftStorageKey;
   const [initializedDraftStorageKey, setInitializedDraftStorageKey] =
     useState<string | null | undefined>(undefined);
   const historyIndexRef = useRef<number | null>(null);
@@ -269,31 +306,60 @@ const CreateItem = ({
   const draftScopeReady = initializedDraftStorageKey === draftStorageKey;
 
   useLayoutEffect(() => {
+    let persistenceIssue = "";
     const previousOwner = draftOwnerRef.current;
-    if (previousOwner?.key === draftStorageKey) return;
+    const ownerChanged = Boolean(previousOwner && previousOwner.key !== draftStorageKey);
+    if (previousOwner && !ownerChanged && previousOwner.owner.legacyDatabaseKey === draftOwner.legacyDatabaseKey) return;
 
     if (previousOwner && createItemDraftRef.current.draftOwnerKey === previousOwner.key) {
-      saveCreateItemDraft(previousOwner.owner, createItemDraftRef.current);
+      if (!savedDraftConflictRef.current && !legacyDraftConflictRef.current) {
+        const baseline = persistedDraftBaselineRef.current.ownerKey === previousOwner.key
+          ? persistedDraftBaselineRef.current.draft
+          : undefined;
+        const saved = saveCreateItemDraftIfUnchanged(
+          previousOwner.owner,
+          createItemDraftRef.current,
+          baseline,
+        );
+        if (saved.status === "saved") {
+          persistedDraftBaselineRef.current = { ownerKey: previousOwner.key, draft: saved.draft };
+        } else {
+          persistenceIssue = saved.status === "conflict"
+            ? "Your previous draft changed in another open screen before the account or church switch. Those changes were not overwritten."
+            : "This device could not save your previous draft before the account or church switch. The copy may only remain in the screen you left.";
+        }
+      }
     }
 
     if (!draftStorageKey) {
       draftOwnerRef.current = null;
+      persistedDraftBaselineRef.current = { ownerKey: null, draft: null };
       setSavedDraftConflict(null);
+      setLegacyDraftConflict(null);
       setRestoredDraftNotice(false);
       setDraftSavedOnDevice(false);
       setInitializedDraftStorageKey(null);
       return;
     }
 
-    const savedDraft = readCreateItemDraft(draftOwner);
+    const migration = migrateCreateItemDraftToCanonical(draftOwner);
+    const recovery = readCreateItemDraftRecovery(draftOwner);
+    const savedDraft = recovery.available
+      ? recovery.canonicalDraft || recovery.legacyDraft
+      : null;
+    if (!recovery.available || migration.status === "unavailable") {
+      persistenceIssue ||= "This device could not read the saved song draft. Keep this screen open and copy your lyrics before leaving.";
+    }
     draftOwnerRef.current = { owner: draftOwner, key: draftStorageKey };
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: savedDraft };
+    setLegacyDraftConflict(recovery.hasConflict ? recovery.legacyDraft : null);
 
     const currentDraftOwnerKey = createItemDraftRef.current.draftOwnerKey;
     const currentDraftBelongsToAnotherScope = Boolean(
       currentDraftOwnerKey && currentDraftOwnerKey !== draftStorageKey,
     );
 
-    if (previousOwner || currentDraftBelongsToAnotherScope) {
+    if (ownerChanged || currentDraftBelongsToAnotherScope) {
       if (savedDraft) {
         const { draftId: _draftId, ...restored } = savedDraft;
         dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
@@ -324,48 +390,143 @@ const CreateItem = ({
       }
     }
 
-    setDraftPersistenceError(false);
+    if (persistenceIssue) {
+      setDraftPersistenceError(true);
+      setDraftPersistenceMessage(persistenceIssue);
+    } else {
+      setDraftPersistenceError(false);
+      setDraftPersistenceMessage("");
+    }
     setInitializedDraftStorageKey(draftStorageKey);
   }, [dispatch, draftOwner, draftStorageKey]);
 
   useEffect(() => {
-    if (!draftScopeReady || !draftOwner || savedDraftConflict) return undefined;
+    if (!draftScopeReady || !draftOwner || savedDraftConflict || legacyDraftConflict) return undefined;
     const timer = window.setTimeout(() => {
       if (createItemDraftRef.current.draftOwnerKey !== draftStorageKey) return;
-      const saved = saveCreateItemDraft(draftOwner, createItemDraftRef.current);
-      setDraftPersistenceError(draftHasMeaningfulChanges && !saved);
-      setDraftSavedOnDevice(draftHasMeaningfulChanges && saved);
+      const baseline = persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+        ? persistedDraftBaselineRef.current.draft
+        : undefined;
+      const result = saveCreateItemDraftIfUnchanged(draftOwner, createItemDraftRef.current, baseline);
+      if (result.status === "saved") {
+        persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: result.draft };
+        if (result.draft) {
+          setDraftPersistenceError(false);
+          setDraftPersistenceMessage("");
+        }
+        setDraftSavedOnDevice(Boolean(result.draft));
+      } else {
+        if (result.status === "conflict" && result.draft) {
+          setSavedDraftConflict(result.draft);
+          setDraftPersistenceError(false);
+          setDraftPersistenceMessage("");
+        } else {
+          setDraftPersistenceError(true);
+          setDraftPersistenceMessage(result.status === "conflict"
+            ? "Another open screen changed or cleared this draft. Your current work was not written over it. Copy your changes before leaving."
+            : "This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving.");
+        }
+      }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [draftHasMeaningfulChanges, draftOwner, draftScopeReady, draftStorageKey, savedDraftConflict, createItemDraft]);
+  }, [draftHasMeaningfulChanges, draftOwner, draftScopeReady, draftStorageKey, savedDraftConflict, legacyDraftConflict, createItemDraft]);
+
+  const flushDraftRef = useRef<() => boolean>(() => false);
+  flushDraftRef.current = () => {
+    const currentDraft = createItemDraftRef.current;
+    const owner = draftOwnerRef.current;
+    const ownerKey = draftStorageKeyRef.current;
+    if (!hasMeaningfulCreateItemDraft(currentDraft)) return true;
+    if (!owner || owner.key !== ownerKey || currentDraft.draftOwnerKey !== ownerKey ||
+      savedDraftConflictRef.current || legacyDraftConflictRef.current) return false;
+    const baseline = persistedDraftBaselineRef.current.ownerKey === ownerKey
+      ? persistedDraftBaselineRef.current.draft
+      : undefined;
+    const result = saveCreateItemDraftIfUnchanged(owner.owner, currentDraft, baseline);
+    if (result.status === "saved") {
+      persistedDraftBaselineRef.current = { ownerKey, draft: result.draft };
+      setDraftPersistenceError(false);
+      setDraftPersistenceMessage("");
+      setDraftSavedOnDevice(Boolean(result.draft));
+      return true;
+    }
+    if (result.status === "conflict" && result.draft) {
+      setSavedDraftConflict(result.draft);
+      setDraftPersistenceError(false);
+      setDraftPersistenceMessage("");
+    } else {
+      setDraftPersistenceError(true);
+      setDraftPersistenceMessage(result.status === "conflict"
+        ? "Another open screen changed or cleared this draft. Your current work was not written over it. Copy your changes before leaving."
+        : "This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving.");
+    }
+    return false;
+  };
 
   useEffect(() => {
-    if (!draftScopeReady || !draftOwner || savedDraftConflict) return undefined;
-    const ownerKey = draftStorageKey;
-    const flushDraft = () => draftOwnerRef.current?.key === ownerKey &&
-      createItemDraftRef.current.draftOwnerKey === ownerKey
-      ? saveCreateItemDraft(draftOwnerRef.current.owner, createItemDraftRef.current)
-      : false;
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") flushDraft();
+      if (document.visibilityState === "hidden") flushDraftRef.current();
     };
-    const handlePageHide = () => flushDraft();
+    const handlePageHide = () => flushDraftRef.current();
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       if (!hasMeaningfulCreateItemDraft(createItemDraftRef.current)) return;
-      if (flushDraft()) return;
+      if (flushDraftRef.current()) return;
       event.preventDefault();
       event.returnValue = "";
+    };
+    const handleStorage = (event: StorageEvent) => {
+      const ownerKey = draftStorageKeyRef.current;
+      if (!ownerKey || event.storageArea !== window.localStorage || event.key !== ownerKey) return;
+      const currentDraft = createItemDraftRef.current;
+      const baseline = persistedDraftBaselineRef.current;
+      const latest = readCreateItemDraftRecovery(draftOwnerRef.current?.owner);
+      if (!latest.available) {
+        setDraftPersistenceError(true);
+        setDraftPersistenceMessage("This device could not read the latest saved song draft. Copy your changes before leaving.");
+        return;
+      }
+      const externallyChanged = latest.hasConflict || (
+        baseline.ownerKey === ownerKey &&
+        !createItemDraftsMatch(latest.canonicalDraft, baseline.draft)
+      );
+      if (externallyChanged && hasMeaningfulCreateItemDraft(currentDraft)) {
+        setSavedDraftConflict(latest.canonicalDraft || latest.legacyDraft);
+        setDraftPersistenceError(!latest.canonicalDraft && !latest.legacyDraft);
+        setDraftPersistenceMessage(!latest.canonicalDraft && !latest.legacyDraft
+          ? "Another open screen cleared this draft. Your current work was not written over it. Copy your changes before leaving."
+          : "");
+      }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("pagehide", handlePageHide);
     window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("storage", handleStorage);
+    let disposed = false;
+    let removeAppStateListener: (() => void) | undefined;
+    if (isCapacitorNative()) {
+      void import("@capacitor/app")
+        .then(({ App }) => App.addListener("appStateChange", ({ isActive }) => {
+          if (!isActive) flushDraftRef.current();
+        }))
+        .then((handle) => {
+          if (disposed) void handle.remove();
+          else removeAppStateListener = () => void handle.remove();
+        })
+        .catch(() => undefined);
+    }
     return () => {
-      flushDraft();
+      disposed = true;
+      removeAppStateListener?.();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("pagehide", handlePageHide);
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("storage", handleStorage);
     };
-  }, [draftOwner, draftScopeReady, draftStorageKey, savedDraftConflict]);
+  }, []);
+
+  useEffect(() => () => {
+    flushDraftRef.current();
+  }, []);
 
   useEffect(() => {
     historyIndexRef.current = typeof window.history.state?.idx === "number"
@@ -449,6 +610,8 @@ const CreateItem = ({
   const currentDatabaseRef = useRef(db);
   currentDatabaseRef.current = db;
   const canCreateSongContent = canEditSongContent(access);
+  const canCreateSongContentRef = useRef(canCreateSongContent);
+  canCreateSongContentRef.current = canCreateSongContent;
   const canCreateEmbeddedItem = Boolean(
     db && isItemCacheInitialized &&
     (embeddedType !== "song" || canCreateSongContent),
@@ -504,6 +667,7 @@ const CreateItem = ({
   }) => {
     const draft = reduxStore.getState().createItem ?? createItemDraftRef.current;
     return lyricsImportMountedRef.current
+      && canCreateSongContentRef.current
       && lyricsImportRequestRef.current === owner.requestId
       && draft.draftId === owner.draftId
       && draft.type === "song"
@@ -533,12 +697,21 @@ const CreateItem = ({
     if (!options.fromLyricsImport && changedImportIdentity) {
       lyricsImportRequestRef.current += 1;
       lyricsCandidatesOwnerRef.current = null;
+      setPendingLyricsImport(null);
       setIsImportingLyrics(false);
       updates = {
         ...updates,
         lyricsImportCandidates: [],
         lyricsImportError: "",
       };
+    }
+    const changesSongContent = ["name", "text", "songArtist", "songAlbum", "songMetadata"]
+      .some((key) => key in updates && !Object.is(
+        createItemDraftRef.current[key as keyof CreateItemState],
+        updates[key as keyof typeof updates],
+      ));
+    if (changesSongContent && !("songCreateId" in updates)) {
+      updates = { ...updates, songCreateId: null };
     }
     const nextDraft = {
       ...previousDraft,
@@ -642,14 +815,8 @@ const CreateItem = ({
 
   const applyLrclibImport = async (
     candidate: NormalizedLrclibTrack,
-    importOwner: {
-      requestId: number;
-      draftId: number;
-      name: string;
-      songArtist: string;
-      songAlbum: string;
-      text: string;
-    },
+    importOwner: LyricsImportOwner,
+    replaceExistingContent = false,
   ) => {
     if (!isLyricsImportOwnerCurrent(importOwner)) return;
     let resolvedCandidate = candidate;
@@ -675,6 +842,19 @@ const CreateItem = ({
         lyricsImportError:
           "Lyrics were found, but there was no importable text.",
       }, { fromLyricsImport: true });
+      return;
+    }
+
+    const currentDraft = reduxStore.getState().createItem;
+    const importWouldReplaceEnteredContent = Boolean(
+      currentDraft.text.trim() ||
+      currentDraft.songArtist.trim() ||
+      currentDraft.songAlbum.trim() ||
+      currentDraft.songMetadata,
+    );
+    if (importWouldReplaceEnteredContent && !replaceExistingContent) {
+      setPendingLyricsImport({ candidate: resolvedCandidate, owner: importOwner });
+      setIsImportingLyrics(false);
       return;
     }
 
@@ -705,7 +885,7 @@ const CreateItem = ({
     const requestId = lyricsImportRequestRef.current + 1;
     lyricsImportRequestRef.current = requestId;
     const draftAtStart = createItemDraftRef.current;
-    const importOwner = {
+    const importOwner: LyricsImportOwner = {
       requestId,
       draftId: draftAtStart.draftId,
       name: draftAtStart.name,
@@ -830,7 +1010,7 @@ const CreateItem = ({
     navigate(controllerBasePath);
   };
 
-  const dispatchNewItem = (item: ItemState) => {
+  const dispatchNewItem = (item: ItemState): void | Promise<void> => {
     const listItem = {
       name: item.name,
       type: item.type,
@@ -840,8 +1020,7 @@ const CreateItem = ({
     };
 
     if (isEmbedded) {
-      onCreated?.(item);
-      return;
+      return onCreated?.(item);
     }
 
     const addedAction = dispatch(addItemToItemList(listItem));
@@ -876,7 +1055,38 @@ const CreateItem = ({
       setDuplicateReview(false);
       isCreatingItemRef.current = true;
       setIsCreatingItem(true);
-      const draftAtStart = reduxStore.getState().createItem;
+      onCreatingChange?.(true);
+      const finishSongCreation = () => {
+        isCreatingItemRef.current = false;
+        setIsCreatingItem(false);
+        onCreatingChange?.(false);
+      };
+      let draftAtStart = reduxStore.getState().createItem;
+      if (!draftAtStart.songCreateId) {
+        dispatch(patchCreateItemDraft({ songCreateId: generateRandomId() }));
+        draftAtStart = reduxStore.getState().createItem;
+        createItemDraftRef.current = draftAtStart;
+      }
+      const baseline = persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+        ? persistedDraftBaselineRef.current.draft
+        : undefined;
+      const operationDraftSave = saveCreateItemDraftIfUnchanged(
+        draftOwner,
+        draftAtStart,
+        baseline,
+      );
+      if (operationDraftSave.status !== "saved") {
+        isCreatingItemRef.current = false;
+        setIsCreatingItem(false);
+        onCreatingChange?.(false);
+        setDraftPersistenceError(true);
+        if (operationDraftSave.status === "conflict" && operationDraftSave.draft) {
+          setSavedDraftConflict(operationDraftSave.draft);
+        }
+        setCreateError("Could not safely save this song's retry information on this device. Keep the form open and try again.");
+        return;
+      }
+      persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: operationDraftSave.draft };
       const isCurrentSongCreate = () => {
         const currentDraft = reduxStore.getState().createItem;
         const ownerMatches = draftStorageKey
@@ -898,6 +1108,7 @@ const CreateItem = ({
         songOrder: _songOrder,
       });
 
+      let newItem: ItemState;
       try {
         const reviewedSongMetadata = songMetadata
           ? {
@@ -913,12 +1124,13 @@ const CreateItem = ({
                 albumName: songAlbum,
               })
             : undefined;
-        const newItem = await createNewSong({
+        newItem = await createNewSong({
           name: itemName,
           formattedLyrics,
           songOrder,
           list,
           db,
+          songId: `song-${draftAtStart.songCreateId}`,
           background: defaultSongBackground.background,
           mediaInfo: defaultSongBackground.mediaInfo,
           brightness: defaultSongBackgroundBrightness,
@@ -926,20 +1138,34 @@ const CreateItem = ({
           shouldSendTo,
         });
 
-        // The write belongs to its original database. A closed picker or a newer
-        // draft must not be reset, navigated away from, or attached on completion.
-        if (!isCurrentSongCreate()) return;
-        if (!clearCreateItemDraft(draftOwner)) setDraftPersistenceError(true);
-        setJustCreated(true);
-        dispatch(resetCreateItem());
-        dispatchNewItem(newItem);
       } catch {
         if (isCurrentSongCreate()) {
           setCreateError("Could not create the song. Check your connection and try again.");
         }
+        finishSongCreation();
+        return;
+      }
+
+      // Creation is durable now. Keep attachment failures separate so the UI
+      // never tells the operator the song write itself failed.
+      if (!isCurrentSongCreate()) {
+        finishSongCreation();
+        return;
+      }
+      const recoveryCopyCleared = clearCreateItemDraft(draftOwner, draftAtStart);
+      if (recoveryCopyCleared) {
+        persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: null };
+      } else {
+        setDraftPersistenceError(true);
+      }
+      setJustCreated(true);
+      dispatch(resetCreateItem());
+      try {
+        await dispatchNewItem(newItem);
+      } catch {
+        setCreateError("The song was saved, but could not be attached. Search the library and try attaching it again.");
       } finally {
-        isCreatingItemRef.current = false;
-        setIsCreatingItem(false);
+        finishSongCreation();
       }
       return;
     }
@@ -1125,6 +1351,7 @@ const CreateItem = ({
                       variant="cta"
                       className="min-w-0 flex-1 justify-center"
                       svg={Import}
+                      disabled={!canCreateSongContent}
                       onClick={() => {
                         const importOwner = lyricsCandidatesOwnerRef.current;
                         if (importOwner) {
@@ -1148,6 +1375,7 @@ const CreateItem = ({
     if (!savedDraftConflict) return;
     const { draftId: _draftId, ...restored } = savedDraftConflict;
     dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: savedDraftConflict };
     setSavedDraftConflict(null);
     setRestoredDraftNotice(true);
     setDraftSavedOnDevice(true);
@@ -1155,14 +1383,46 @@ const CreateItem = ({
   };
 
   const replaceSavedDraft = () => {
-    if (!clearCreateItemDraft(draftOwner)) {
+    if (!savedDraftConflict) return;
+    if (legacyDraftConflict) {
       setDraftPersistenceError(true);
       return;
     }
+    const currentDraft = createItemDraftRef.current;
+    const replaced = replaceCreateItemDraft(draftOwner, currentDraft, savedDraftConflict);
+    if (replaced.status !== "saved") {
+      setDraftPersistenceError(true);
+      if (replaced.status === "conflict" && replaced.draft) setSavedDraftConflict(replaced.draft);
+      return;
+    }
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: currentDraft };
     dispatch(patchCreateItemDraft({ draftOwnerKey: draftStorageKey }));
     setSavedDraftConflict(null);
     setShowReplaceSavedDraftConfirmation(false);
     setRestoredDraftNotice(false);
+    setDraftPersistenceError(false);
+  };
+
+  const resolveLegacyConflict = (keep: "canonical" | "legacy") => {
+    if (savedDraftConflict) return;
+    const expectedRecovery = {
+      canonicalDraft: persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+        ? persistedDraftBaselineRef.current.draft
+        : null,
+      legacyDraft: legacyDraftConflict,
+    };
+    const resolved = resolveCreateItemDraftConflict(draftOwner, expectedRecovery, keep);
+    if (resolved.status !== "saved" || !resolved.draft) {
+      setDraftPersistenceError(true);
+      return;
+    }
+    const { draftId: _draftId, ...restored } = resolved.draft;
+    dispatch(setCreateItem({ ...restored, draftOwnerKey: draftStorageKey }));
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: resolved.draft };
+    setLegacyDraftConflict(null);
+    setSavedDraftConflict(null);
+    setRestoredDraftNotice(true);
+    setDraftSavedOnDevice(true);
     setDraftPersistenceError(false);
   };
 
@@ -1185,20 +1445,29 @@ const CreateItem = ({
   };
 
   const leaveWithDraft = () => {
-    if (savedDraftConflict) return;
+    if (savedDraftConflict || legacyDraftConflict) return;
     if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey ||
-      !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+      !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current,
+        persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+          ? persistedDraftBaselineRef.current.draft
+          : undefined)) {
       setDraftPersistenceError(true);
       setDraftSavedOnDevice(false);
       return;
     }
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: createItemDraftRef.current };
     setDraftPersistenceError(false);
     setDraftSavedOnDevice(true);
     continueBackNavigation();
   };
 
   const discardDraftAndLeave = () => {
-    if (!clearCreateItemDraft(draftOwner)) {
+    if (!savedDraftConflict && !legacyDraftConflict && !clearCreateItemDraft(
+      draftOwner,
+      persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+        ? persistedDraftBaselineRef.current.draft
+        : createItemDraftRef.current,
+    )) {
       setDraftPersistenceError(true);
       return;
     }
@@ -1212,10 +1481,6 @@ const CreateItem = ({
   const requestCancelCreateItem = () => {
     if (isCreatingItemRef.current) return;
     if (!draftHasMeaningfulChanges) {
-      if (!clearCreateItemDraft(draftOwner)) {
-        setDraftPersistenceError(true);
-        return;
-      }
       dispatch(resetCreateItem());
       onCancel?.();
       return;
@@ -1224,11 +1489,16 @@ const CreateItem = ({
   };
 
   const saveDraftAndCancel = () => {
-    if (!draftScopeReady || createItemDraftRef.current.draftOwnerKey !== draftStorageKey ||
-      !draftOwner || !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+    if (savedDraftConflict || legacyDraftConflict || !draftScopeReady ||
+      createItemDraftRef.current.draftOwnerKey !== draftStorageKey || !draftOwner ||
+      !saveCreateItemDraft(draftOwner, createItemDraftRef.current,
+        persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+          ? persistedDraftBaselineRef.current.draft
+          : undefined)) {
       setDraftPersistenceError(true);
       return;
     }
+    persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: createItemDraftRef.current };
     setDraftPersistenceError(false);
     setDraftSavedOnDevice(true);
     setShowCancelDraftDialog(false);
@@ -1236,7 +1506,12 @@ const CreateItem = ({
   };
 
   const discardDraftAndCancel = () => {
-    if (!savedDraftConflict && !clearCreateItemDraft(draftOwner)) {
+    if (!savedDraftConflict && !legacyDraftConflict && !clearCreateItemDraft(
+      draftOwner,
+      persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+        ? persistedDraftBaselineRef.current.draft
+        : createItemDraftRef.current,
+    )) {
       setDraftPersistenceError(true);
       return;
     }
@@ -1258,10 +1533,16 @@ const CreateItem = ({
       return;
     }
     if (hasMeaningfulCreateItemDraft(createItemDraftRef.current) &&
-      !saveCreateItemDraft(draftOwner, createItemDraftRef.current)) {
+      !saveCreateItemDraft(draftOwner, createItemDraftRef.current,
+        persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+          ? persistedDraftBaselineRef.current.draft
+          : undefined)) {
       setDraftPersistenceError(true);
       setDraftSavedOnDevice(false);
       return;
+    }
+    if (hasMeaningfulCreateItemDraft(createItemDraftRef.current)) {
+      persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: createItemDraftRef.current };
     }
     setDraftPersistenceError(false);
     setDraftSavedOnDevice(hasMeaningfulCreateItemDraft(createItemDraftRef.current));
@@ -1301,7 +1582,7 @@ const CreateItem = ({
         ) : (
           <p className="mb-6 text-sm text-gray-200">
             {draftPersistenceError
-              ? "A recovery copy could not be saved on this device. Stay here to keep working, or discard the draft before leaving."
+              ? draftPersistenceMessage || "A recovery copy could not be saved on this device. Stay here to keep working, or discard the draft before leaving."
               : "Your unfinished song draft will be saved on this device so you can resume it later."}
           </p>
         )}
@@ -1337,6 +1618,20 @@ const CreateItem = ({
           </Button>
         </div>
       </Modal>
+      <ConfirmDialog
+        open={Boolean(pendingLyricsImport)}
+        title="Replace song draft content?"
+        description="The imported lyrics and song details will replace the content already entered in this draft."
+        confirmLabel="Replace draft content"
+        cancelLabel="Keep editing"
+        destructive
+        onConfirm={() => {
+          const pending = pendingLyricsImport;
+          setPendingLyricsImport(null);
+          if (pending) void applyLrclibImport(pending.candidate, pending.owner, true);
+        }}
+        onCancel={() => setPendingLyricsImport(null)}
+      />
       <ConfirmDialog
         open={showReplaceSavedDraftConfirmation}
         title="Replace the saved song draft?"
@@ -1397,15 +1692,36 @@ const CreateItem = ({
             Unfinished song draft restored.
           </p>
         ) : null}
-        {draftHasMeaningfulChanges && draftSavedOnDevice && !draftPersistenceError && !savedDraftConflict ? (
+        {draftHasMeaningfulChanges && draftSavedOnDevice && !draftPersistenceError && !savedDraftConflict && !legacyDraftConflict ? (
           <p className="sr-only" role="status" aria-live="polite">
             Draft saved on this device.
           </p>
         ) : null}
         {draftPersistenceError ? (
           <p className="mx-4 mt-2 rounded-md border border-amber-300/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
-            This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving.
+            {savedDraftConflict || legacyDraftConflict
+              ? "Another saved draft changed in this workflow. Persistence is paused until you choose which saved version to keep."
+              : draftPersistenceMessage || "This device could not save a recovery copy. Keep this page open until the song is created or copy your lyrics before leaving."}
           </p>
+        ) : null}
+        {legacyDraftConflict ? (
+          <section className="mx-4 mt-2 space-y-2 rounded-md border border-amber-300/40 bg-amber-500/10 p-3" aria-label="Multiple saved song drafts">
+            <p className="text-sm text-amber-100">
+              Two different drafts are saved for this workflow. Choose one to keep. The other will be removed only after your choice is saved.
+            </p>
+            {savedDraftConflict ? (
+              <p className="text-sm text-amber-200">Resolve the draft shown below before choosing between the saved copies.</p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" variant="secondary" className="min-h-11" onClick={() => resolveLegacyConflict("canonical")}>
+                  Keep current saved draft
+                </Button>
+                <Button type="button" variant="destructive" className="min-h-11" onClick={() => resolveLegacyConflict("legacy")}>
+                  Use earlier saved draft
+                </Button>
+              </div>
+            )}
+          </section>
         ) : null}
         {savedDraftConflict ? (
           <section className="mx-4 mt-2 space-y-2 rounded-md border border-amber-300/40 bg-amber-500/10 p-3" aria-label="Unfinished song draft">
@@ -1486,6 +1802,7 @@ const CreateItem = ({
                 onChange={(val) => updateCreateItemDraft({ name: val as string })}
                 label={selectedType === "song" ? "Song name" : "Item Name"}
                 className="text-base"
+                disabled={selectedType === "song" && !canCreateSongContent}
                 data-ignore-undo="true"
               />
               {existingItem && !isEmbedded && (
@@ -1557,6 +1874,7 @@ const CreateItem = ({
                       }
                       label="Artist"
                       className="text-base"
+                      disabled={!canCreateSongContent}
                       data-ignore-undo="true"
                     />
                     <Input
@@ -1566,6 +1884,7 @@ const CreateItem = ({
                       }
                       label="Album"
                       className="text-base"
+                      disabled={!canCreateSongContent}
                       data-ignore-undo="true"
                     />
                   </div>
@@ -1574,6 +1893,7 @@ const CreateItem = ({
                   <SongTxtImport
                     key={`${createItemDraft.draftId}:${db?.name ?? "local"}`}
                     hasDraft={Boolean(itemName.trim() || text.trim() || songArtist.trim() || songAlbum.trim() || songMetadata)}
+                    disabled={!canCreateSongContent}
                     onApply={imported => {
                       updateCreateItemDraft({
                         name: imported.title, text: imported.lyrics,
@@ -1590,7 +1910,7 @@ const CreateItem = ({
                     svg={Import}
                     color="#22d3ee"
                     onClick={importLyricsFromLrclib}
-                    disabled={!itemName.trim() || isImportingLyrics}
+                    disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
                   >
                     {isImportingLyrics ? "Searching..." : "Import Lyrics"}
                   </Button>
@@ -1631,6 +1951,7 @@ const CreateItem = ({
                 autoResize={isCompactCustomText}
                 value={text}
                 onChange={(val) => updateCreateItemDraft({ text: val as string })}
+                disabled={selectedType === "song" && !canCreateSongContent}
                 data-ignore-undo="true"
               />
             )}
@@ -1801,6 +2122,7 @@ const CreateItem = ({
                   justCreated ||
                   isCreatingItem ||
                   Boolean(savedDraftConflict) ||
+                  Boolean(legacyDraftConflict) ||
                   (selectedType === "song" && !canCreateSongContent) ||
                   (isEmbedded && !canCreateEmbeddedItem)
                 }

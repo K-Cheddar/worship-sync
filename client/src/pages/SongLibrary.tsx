@@ -12,11 +12,12 @@ import { setLibrarySearchValue } from "../store/itemLibraryUiSlice";
 import { resetCreateItem } from "../store/createItemSlice";
 import type { ItemState, ServiceItem } from "../types";
 import {
-  buildCreateItemDraftOwner,
+  resolveCreateItemDraftOwner,
   clearCreateItemDraft,
   getCreateItemDraftStorageKey,
   readCreateItemDraft,
 } from "../utils/createItemDraftPersistence";
+import { canEditSongContent } from "../utils/accessTiers";
 
 const SongLibrary = () => {
   const location = useLocation();
@@ -36,24 +37,28 @@ const SongLibrary = () => {
   const [draftActionError, setDraftActionError] = useState("");
   const openRequestIdRef = useRef(0);
 
-  const draftOwner = useMemo(() => buildCreateItemDraftOwner({
+  const draftOwner = useMemo(() => resolveCreateItemDraftOwner({
     churchId: globalInfo?.churchId,
     userId: globalInfo?.userId,
     hostId: globalInfo?.hostId,
     sessionKind: globalInfo?.sessionKind,
-    databaseKey: controllerInfo?.db?.name || globalInfo?.database,
+    loginState: globalInfo?.loginState,
+    databaseKey: globalInfo?.database,
+    physicalDatabaseKey: controllerInfo?.db?.name,
     context: "song-library",
   }), [
     controllerInfo?.db?.name,
     globalInfo?.churchId,
     globalInfo?.database,
     globalInfo?.hostId,
+    globalInfo?.loginState,
     globalInfo?.sessionKind,
     globalInfo?.userId,
   ]);
   const draftStorageKey = getCreateItemDraftStorageKey(draftOwner);
   const hasPersistedDraft = Boolean(readCreateItemDraft(draftOwner));
   const canResumeDraft = hasPersistedDraft || hasSuspendedDraft;
+  const canEditSongs = canEditSongContent(globalInfo?.access);
 
   useEffect(() => {
     setHasSuspendedDraft(false);
@@ -124,12 +129,16 @@ const SongLibrary = () => {
         {!isCreating && canResumeDraft ? (
           <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2" aria-label="Unfinished song draft">
             <p className="min-w-0 flex-1 text-sm text-amber-100">
-              An unfinished song draft is saved on this device.
+              {canEditSongs
+                ? "An unfinished song draft is saved on this device."
+                : "An unfinished song draft remains saved on this device. Your current access does not allow editing it."}
             </p>
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="primary" className="min-h-11" onClick={() => navigate("/song-library/create")}>
-                Resume draft
-              </Button>
+              {canEditSongs ? (
+                <Button type="button" variant="primary" className="min-h-11" onClick={() => navigate("/song-library/create")}>
+                  Resume draft
+                </Button>
+              ) : null}
               <Button type="button" variant="tertiary" className="min-h-11" onClick={() => setDiscardDraftConfirmationOpen(true)}>
                 Discard draft
               </Button>

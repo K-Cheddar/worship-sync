@@ -10,7 +10,7 @@ const requestedSerial = argIndex >= 0 ? process.argv[argIndex + 1] || "" : "";
 
 const validation = spawnSync(
   process.execPath,
-  [path.join(scriptDir, "verify-android-build-config.mjs"), "--development"],
+  [path.join(scriptDir, "verify-android-build-config.mjs"), "--development", "--verify-synced-assets"],
   { cwd: clientDir, stdio: "inherit", env: process.env },
 );
 if (validation.error) throw validation.error;

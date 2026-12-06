@@ -9,6 +9,7 @@ import {
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createAndroidBuildManifest, writeAndroidBuildManifest } from "./android-build-manifest.mjs";
 
 const validConfig = {
   VITE_FIREBASE_API_KEY: "public-firebase-api-key",
@@ -77,6 +78,10 @@ test("requires the development bundle to contain the validated API endpoint", ()
     const scriptDirectory = path.join(temporaryRoot, "assets");
     mkdirSync(scriptDirectory, { recursive: true });
     writeFileSync(path.join(scriptDirectory, "index.js"), 'const api="https://local.worshipsync.net:5000/";', "utf8");
+    writeAndroidBuildManifest(scriptDirectory, createAndroidBuildManifest({
+      buildEnvironment: "development",
+      apiEndpoint: "https://local.worshipsync.net:5000/",
+    }));
     assert.deepEqual(
       verifyAndroidDevelopmentAssets(scriptDirectory, "https://local.worshipsync.net:5000/"),
       { javascriptFileCount: 1 },
@@ -84,6 +89,32 @@ test("requires the development bundle to contain the validated API endpoint", ()
     assert.throws(
       () => verifyAndroidDevelopmentAssets(scriptDirectory, "https://test.example.com/"),
       /do not contain the validated API endpoint/,
+    );
+  } finally {
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("verifies synchronized Android assets and rejects stale production assets", () => {
+  const temporaryRoot = mkdtempSync(path.join(os.tmpdir(), "worshipsync-android-synced-assets-"));
+  try {
+    writeFileSync(path.join(temporaryRoot, "index.js"), 'const api="https://local.worshipsync.net:5000/";', "utf8");
+    writeAndroidBuildManifest(temporaryRoot, createAndroidBuildManifest({
+      buildEnvironment: "development",
+      apiEndpoint: "https://local.worshipsync.net:5000/",
+    }));
+    assert.deepEqual(
+      verifyAndroidDevelopmentAssets(temporaryRoot, "https://local.worshipsync.net:5000/"),
+      { javascriptFileCount: 1 },
+    );
+
+    writeAndroidBuildManifest(temporaryRoot, createAndroidBuildManifest({
+      buildEnvironment: "production",
+      apiEndpoint: "https://local.worshipsync.net:5000/",
+    }));
+    assert.throws(
+      () => verifyAndroidDevelopmentAssets(temporaryRoot, "https://local.worshipsync.net:5000/"),
+      /assets are production/,
     );
   } finally {
     rmSync(temporaryRoot, { recursive: true, force: true });
