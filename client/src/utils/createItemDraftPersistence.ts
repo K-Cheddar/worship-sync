@@ -390,33 +390,45 @@ export const replaceCreateItemDraft = (
   }
 };
 
-export const clearCreateItemDraft = (
+export type CreateItemDraftClearStatus = "cleared" | "conflict" | "unavailable";
+
+export type CreateItemDraftClearResult = {
+  status: CreateItemDraftClearStatus;
+  draft?: CreateItemState | null;
+};
+
+export const clearCreateItemDraftIfUnchanged = (
   owner: CreateItemDraftOwner | null | undefined,
   expectedDraft?: CreateItemState | null,
-): boolean => {
+): CreateItemDraftClearResult => {
   const storage = getStorage();
   const keys = getCreateItemDraftStorageKeys(owner);
-  if (!keys.length) return true;
-  if (!storage) return false;
+  if (!keys.length) return { status: "cleared" };
+  if (!storage) return { status: "unavailable" };
   try {
     if (expectedDraft !== undefined) {
       const recovery = readCreateItemDraftRecovery(owner);
-      if (!recovery.available) return false;
+      if (!recovery.available) return { status: "unavailable" };
       const existingDrafts = [recovery.canonicalDraft, recovery.legacyDraft].filter(
         (candidate): candidate is CreateItemState => Boolean(candidate),
       );
       if (recovery.hasConflict || (expectedDraft === null
         ? existingDrafts.length > 0
         : existingDrafts.some((candidate) => !createItemDraftsMatch(candidate, expectedDraft)))) {
-        return false;
+        return { status: "conflict", draft: recovery.canonicalDraft || recovery.legacyDraft };
       }
     }
     for (const key of keys) storage.removeItem(key);
-    return true;
+    return { status: "cleared" };
   } catch {
-    return false;
+    return { status: "unavailable" };
   }
 };
+
+export const clearCreateItemDraft = (
+  owner: CreateItemDraftOwner | null | undefined,
+  expectedDraft?: CreateItemState | null,
+): boolean => clearCreateItemDraftIfUnchanged(owner, expectedDraft).status === "cleared";
 
 export const createItemDraftsMatch = (
   left: CreateItemState | null | undefined,

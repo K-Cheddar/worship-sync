@@ -4,6 +4,7 @@ import {
 import {
   buildCreateItemDraftOwner,
   clearCreateItemDraft,
+  clearCreateItemDraftIfUnchanged,
   getCreateItemDraftStorageKey,
   migrateCreateItemDraftToCanonical,
   readCreateItemDraft,
@@ -128,6 +129,31 @@ describe("create item draft persistence", () => {
     expect(staleWrite.status).toBe("conflict");
     expect(clearCreateItemDraft(draftOwner, baseline)).toBe(false);
     expect(readCreateItemDraft(draftOwner)).toMatchObject({ text: "Newer words" });
+  });
+
+  it("distinguishes a changed draft from storage failure when clearing", () => {
+    const draftOwner = owner();
+    const original = { ...initialCreateItemState, name: "Original draft" };
+    const newer = { ...initialCreateItemState, name: "Newer draft" };
+    expect(saveCreateItemDraftIfUnchanged(draftOwner, original, null).status).toBe("saved");
+
+    expect(saveCreateItemDraftIfUnchanged(draftOwner, newer, original).status).toBe("saved");
+    expect(clearCreateItemDraftIfUnchanged(draftOwner, original)).toMatchObject({
+      status: "conflict",
+      draft: expect.objectContaining({ name: "Newer draft" }),
+    });
+
+    const key = getCreateItemDraftStorageKey(draftOwner)!;
+    const removeItem = jest.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new DOMException("Storage unavailable", "SecurityError");
+    });
+    try {
+      expect(clearCreateItemDraftIfUnchanged(draftOwner, newer).status).toBe("unavailable");
+      expect(localStorage.getItem(key)).not.toBeNull();
+      expect(clearCreateItemDraft(draftOwner, newer)).toBe(false);
+    } finally {
+      removeItem.mockRestore();
+    }
   });
 
   it("reports unavailable storage reads instead of treating them as an empty draft", () => {

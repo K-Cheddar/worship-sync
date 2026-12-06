@@ -14,10 +14,11 @@ import type { ItemState, ServiceItem } from "../types";
 import type { CreateItemState } from "../store/createItemSlice";
 import {
   resolveCreateItemDraftOwner,
-  clearCreateItemDraft,
+  clearCreateItemDraftIfUnchanged,
   getCreateItemDraftStorageKey,
   readCreateItemDraft,
   readCreateItemDraftRecovery,
+  type CreateItemDraftClearStatus,
   type CreateItemDraftOwner,
 } from "../utils/createItemDraftPersistence";
 import { canEditSongContent } from "../utils/accessTiers";
@@ -35,6 +36,7 @@ const SongLibrary = () => {
   } | null>(null);
   const [creationNotice, setCreationNotice] = useState("");
   const [hasSuspendedDraft, setHasSuspendedDraft] = useState(false);
+  const [draftCleanupWarning, setDraftCleanupWarning] = useState(false);
   const [discardDraftConfirmationOpen, setDiscardDraftConfirmationOpen] =
     useState(false);
   const [pendingDiscardDraft, setPendingDiscardDraft] = useState<{
@@ -70,6 +72,7 @@ const SongLibrary = () => {
 
   useEffect(() => {
     setHasSuspendedDraft(false);
+    setDraftCleanupWarning(false);
   }, [draftStorageKey]);
 
   useEffect(() => {
@@ -88,14 +91,30 @@ const SongLibrary = () => {
 
   const handleCancelCreate = () => {
     setCreationNotice("");
-    setHasSuspendedDraft(Boolean(readCreateItemDraft(draftOwner)));
+    const draftRemains = Boolean(readCreateItemDraft(draftOwner));
+    setHasSuspendedDraft(draftRemains);
+    if (!draftRemains) setDraftCleanupWarning(false);
     navigate("/song-library", { replace: true });
   };
 
-  const handleCreated = (item: ItemState) => {
+  const handleCreated = (
+    item: ItemState,
+    result?: { draftCleanupStatus: CreateItemDraftClearStatus },
+  ) => {
     dispatch(setLibrarySearchValue(""));
-    setCreationNotice("Song created. Review its lyrics and arrangements.");
-    setHasSuspendedDraft(false);
+    if (result?.draftCleanupStatus === "conflict") {
+      setCreationNotice("Song created. A newer saved draft was left untouched; review it before creating another song.");
+      setDraftCleanupWarning(true);
+    } else if (result?.draftCleanupStatus === "unavailable") {
+      setCreationNotice("Song created, but this device could not remove the saved recovery draft. Review it before creating another song.");
+      setDraftCleanupWarning(true);
+    } else {
+      setCreationNotice("Song created. Review its lyrics and arrangements.");
+      setDraftCleanupWarning(false);
+    }
+    setHasSuspendedDraft(Boolean(
+      result?.draftCleanupStatus && result.draftCleanupStatus !== "cleared" && readCreateItemDraft(draftOwner),
+    ));
     openSong(item._id);
   };
 
@@ -126,14 +145,21 @@ const SongLibrary = () => {
       setDraftActionError("Your account or church changed. Review this draft in its original account before discarding it.");
       return;
     }
-    if (!clearCreateItemDraft(pendingDiscardDraft.owner, pendingDiscardDraft.draft)) {
-      setDraftActionError("The saved draft changed in another screen. Reopen it and review the latest version before discarding.");
+    const clearResult = clearCreateItemDraftIfUnchanged(
+      pendingDiscardDraft.owner,
+      pendingDiscardDraft.draft,
+    );
+    if (clearResult.status !== "cleared") {
+      setDraftActionError(clearResult.status === "conflict"
+        ? "The saved draft changed or was cleared in another screen. Reopen it and review the latest version before discarding."
+        : "This device could not remove the saved draft. It remains on this device; try again when storage is available.");
       return;
     }
     dispatch(resetCreateItem());
     setDraftActionError("");
     setPendingDiscardDraft(null);
     setHasSuspendedDraft(false);
+    setDraftCleanupWarning(false);
     setDiscardDraftConfirmationOpen(false);
   };
 
@@ -159,13 +185,15 @@ const SongLibrary = () => {
           <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2" aria-label="Unfinished song draft">
             <p className="min-w-0 flex-1 text-sm text-amber-100">
               {canEditSongs
-                ? "An unfinished song draft is saved on this device."
+                ? draftCleanupWarning
+                  ? "A saved recovery draft remains after song creation. Review it before creating another song."
+                  : "An unfinished song draft is saved on this device."
                 : "An unfinished song draft remains saved on this device. Your current access does not allow editing it."}
             </p>
             <div className="flex flex-wrap gap-2">
               {canEditSongs ? (
                 <Button type="button" variant="primary" className="min-h-11" onClick={() => navigate("/song-library/create")}>
-                  Resume draft
+                  {draftCleanupWarning ? "Review saved draft" : "Resume draft"}
                 </Button>
               ) : null}
               <Button type="button" variant="tertiary" className="min-h-11" onClick={requestDiscardDraft}>

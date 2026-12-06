@@ -83,7 +83,7 @@ import {
 } from "../../utils/lrclib";
 import {
   resolveCreateItemDraftOwner,
-  clearCreateItemDraft,
+  clearCreateItemDraftIfUnchanged,
   createItemDraftsMatch,
   getCreateItemDraftStorageKey,
   getCreateItemDraftStorageKeys,
@@ -95,6 +95,7 @@ import {
   migrateCreateItemDraftToCanonical,
   resolveCreateItemDraftConflict,
   type CreateItemDraftContext,
+  type CreateItemDraftClearStatus,
   type CreateItemDraftOwner,
 } from "../../utils/createItemDraftPersistence";
 import { isCapacitorNative } from "../../utils/environment";
@@ -155,7 +156,10 @@ export type CreateItemProps = {
    * Embedded: called after a successful create instead of opening the item editor.
    * The item is still written to the library (PouchDB item document).
    */
-  onCreated?: (item: ItemState) => void | Promise<void>;
+  onCreated?: (
+    item: ItemState,
+    result?: { draftCleanupStatus: CreateItemDraftClearStatus },
+  ) => void | Promise<void>;
   /** Embedded: select a library duplicate in the caller's context. Never creates a song. */
   onSelectExistingSong?: (song: ServiceItem) => void;
   /** Label for the existing-song action in duplicate review. */
@@ -1014,7 +1018,10 @@ const CreateItem = ({
     navigate(controllerBasePath);
   };
 
-  const dispatchNewItem = (item: ItemState): void | Promise<void> => {
+  const dispatchNewItem = (
+    item: ItemState,
+    result?: { draftCleanupStatus: CreateItemDraftClearStatus },
+  ): void | Promise<void> => {
     const listItem = {
       name: item.name,
       type: item.type,
@@ -1024,7 +1031,7 @@ const CreateItem = ({
     };
 
     if (isEmbedded) {
-      return onCreated?.(item);
+      return result ? onCreated?.(item, result) : onCreated?.(item);
     }
 
     const addedAction = dispatch(addItemToItemList(listItem));
@@ -1156,16 +1163,19 @@ const CreateItem = ({
         finishSongCreation();
         return;
       }
-      const recoveryCopyCleared = clearCreateItemDraft(draftOwner, draftAtStart);
-      if (recoveryCopyCleared) {
+      const draftClearResult = clearCreateItemDraftIfUnchanged(draftOwner, draftAtStart);
+      if (draftClearResult.status === "cleared") {
         persistedDraftBaselineRef.current = { ownerKey: draftStorageKey, draft: null };
       } else {
         setDraftPersistenceError(true);
+        setDraftPersistenceMessage(draftClearResult.status === "conflict"
+          ? "Song created. A newer saved draft was left untouched; review it before creating another song."
+          : "Song created, but this device could not remove the saved recovery draft. Review it before creating another song.");
       }
       setJustCreated(true);
       dispatch(resetCreateItem());
       try {
-        await dispatchNewItem(newItem);
+        await dispatchNewItem(newItem, { draftCleanupStatus: draftClearResult.status });
       } catch {
         setCreateError("The song was saved, but could not be attached. Search the library and try attaching it again.");
       } finally {
@@ -1469,13 +1479,20 @@ const CreateItem = ({
 
   const discardDraftAndLeave = () => {
     if (isCreatingItemRef.current) return;
-    if (!savedDraftConflict && !legacyDraftConflict && !clearCreateItemDraft(
-      draftOwner,
-      persistedDraftBaselineRef.current.ownerKey === draftStorageKey
-        ? persistedDraftBaselineRef.current.draft
-        : createItemDraftRef.current,
-    )) {
+    const clearResult = !savedDraftConflict && !legacyDraftConflict
+      ? clearCreateItemDraftIfUnchanged(
+          draftOwner,
+          persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+            ? persistedDraftBaselineRef.current.draft
+            : createItemDraftRef.current,
+      )
+      : { status: "cleared" as const };
+    if (clearResult.status !== "cleared") {
       setDraftPersistenceError(true);
+      setDraftPersistenceMessage(clearResult.status === "conflict"
+        ? "Another open screen changed or cleared this draft. The saved copy was left untouched; review it before discarding."
+        : "This device could not remove the saved draft. It remains available on this device; keep editing and try again.");
+      if (clearResult.status === "conflict" && clearResult.draft) setSavedDraftConflict(clearResult.draft);
       return;
     }
     dispatch(resetCreateItem());
@@ -1513,13 +1530,20 @@ const CreateItem = ({
   };
 
   const discardDraftAndCancel = () => {
-    if (!savedDraftConflict && !legacyDraftConflict && !clearCreateItemDraft(
-      draftOwner,
-      persistedDraftBaselineRef.current.ownerKey === draftStorageKey
-        ? persistedDraftBaselineRef.current.draft
-        : createItemDraftRef.current,
-    )) {
+    const clearResult = !savedDraftConflict && !legacyDraftConflict
+      ? clearCreateItemDraftIfUnchanged(
+          draftOwner,
+          persistedDraftBaselineRef.current.ownerKey === draftStorageKey
+            ? persistedDraftBaselineRef.current.draft
+            : createItemDraftRef.current,
+      )
+      : { status: "cleared" as const };
+    if (clearResult.status !== "cleared") {
       setDraftPersistenceError(true);
+      setDraftPersistenceMessage(clearResult.status === "conflict"
+        ? "Another open screen changed or cleared this draft. The saved copy was left untouched; review it before discarding."
+        : "This device could not remove the saved draft. It remains available on this device; keep editing and try again.");
+      if (clearResult.status === "conflict" && clearResult.draft) setSavedDraftConflict(clearResult.draft);
       return;
     }
     dispatch(resetCreateItem());

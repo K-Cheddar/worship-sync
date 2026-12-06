@@ -15,6 +15,7 @@ import {
   resolveCreateItemDraftOwner,
   saveCreateItemDraft,
   saveCreateItemDraftIfUnchanged,
+  getCreateItemDraftStorageKey,
 } from "../utils/createItemDraftPersistence";
 
 jest.mock("../components/HomeToolbarMenu/HomeToolbarMenu", () => ({
@@ -41,17 +42,32 @@ jest.mock("../containers/Songs/Songs", () => ({
 
 jest.mock("../containers/CreateItem/CreateItem", () => ({
   __esModule: true,
-  default: (props: { onCreated?: (item: { _id: string; name: string }) => void }) => (
-    <button
-      type="button"
-      onClick={() => props.onCreated?.({ _id: "created-song-42", name: "New Song" })}
-    >
-      Simulate successful song save
-    </button>
+  default: (props: {
+    onCreated?: (
+      item: { _id: string; name: string },
+      result?: { draftCleanupStatus: "cleared" | "conflict" | "unavailable" },
+    ) => void;
+  }) => (
+    <>
+      <button
+        type="button"
+        onClick={() => props.onCreated?.({ _id: "created-song-42", name: "New Song" }, { draftCleanupStatus: "cleared" })}
+      >
+        Simulate successful song save
+      </button>
+      <button
+        type="button"
+        onClick={() => props.onCreated?.({ _id: "created-song-43", name: "Saved Song" }, { draftCleanupStatus: "unavailable" })}
+      >
+        Simulate song save with draft cleanup failure
+      </button>
+    </>
   ),
 }));
 
 describe("SongLibrary", () => {
+  beforeEach(() => localStorage.clear());
+
   it("clears the old search and opens the newly saved song details", async () => {
     const store = configureStore({
       reducer: {
@@ -80,6 +96,56 @@ describe("SongLibrary", () => {
     expect(await screen.findByText("Song created. Review its lyrics and arrangements.")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("opened-song")).toHaveTextContent("created-song-42:1"));
     expect(store.getState().itemLibraryUi.librarySearchValue).toBe("");
+  });
+
+  it("warns when a successful create leaves its recovery draft on the device", async () => {
+    localStorage.clear();
+    const globalContext = createMockGlobalContext();
+    const owner = resolveCreateItemDraftOwner({
+      churchId: globalContext.churchId,
+      userId: globalContext.userId,
+      hostId: globalContext.hostId,
+      sessionKind: globalContext.sessionKind,
+      loginState: globalContext.loginState,
+      databaseKey: globalContext.database,
+      context: "song-library",
+    });
+    expect(saveCreateItemDraft(owner, {
+      ...initialCreateItemState,
+      name: "Saved Song",
+      text: "Lyrics",
+    })).toBe(true);
+
+    const store = configureStore({
+      reducer: {
+        itemLibraryUi: itemLibraryUiSlice.reducer,
+        createItem: createItemSlice.reducer,
+      } as any,
+    } as any);
+
+    render(
+      <Provider store={store}>
+        <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+          <GlobalInfoContext.Provider value={globalContext as any}>
+            <MemoryRouter initialEntries={["/song-library/create"]}>
+              <SongLibrary />
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </ControllerInfoContext.Provider>
+      </Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Simulate song save with draft cleanup failure" }));
+
+    expect(await screen.findByText(
+      "Song created, but this device could not remove the saved recovery draft. Review it before creating another song.",
+    )).toBeInTheDocument();
+    expect(screen.getByText(
+      "A saved recovery draft remains after song creation. Review it before creating another song.",
+    )).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review saved draft" })).toBeInTheDocument();
+    expect(readCreateItemDraft(owner)).toMatchObject({ name: "Saved Song", text: "Lyrics" });
+    expect(getCreateItemDraftStorageKey(owner)).not.toBeNull();
   });
 
   it("keeps a newer draft when another screen changes it during discard confirmation", async () => {
@@ -125,9 +191,61 @@ describe("SongLibrary", () => {
 
     expect(
       await within(dialog).findAllByText(
-        "The saved draft changed in another screen. Reopen it and review the latest version before discarding.",
+        "The saved draft changed or was cleared in another screen. Reopen it and review the latest version before discarding.",
       ),
     ).not.toHaveLength(0);
     expect(readCreateItemDraft(owner)).toMatchObject({ name: "Updated title", text: "Updated lyrics" });
+  });
+
+  it("reports a storage failure accurately when discarding a saved draft", async () => {
+    const owner = resolveCreateItemDraftOwner({
+      churchId: "church-1",
+      userId: "test-user-id",
+      hostId: "test-host",
+      sessionKind: "human",
+      loginState: "success",
+      databaseKey: "test",
+      context: "song-library",
+    });
+    const draft = { ...initialCreateItemState, name: "Keep this draft", text: "Words" };
+    expect(saveCreateItemDraft(owner, draft)).toBe(true);
+    const key = getCreateItemDraftStorageKey(owner)!;
+    const originalRemoveItem = Storage.prototype.removeItem;
+    const removeItem = jest.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, storageKey: string) {
+      if (storageKey === key) throw new DOMException("Storage blocked", "SecurityError");
+      return originalRemoveItem.call(this, storageKey);
+    });
+
+    const store = configureStore({
+      reducer: {
+        itemLibraryUi: itemLibraryUiSlice.reducer,
+        createItem: createItemSlice.reducer,
+      } as any,
+    } as any);
+
+    try {
+      render(
+        <Provider store={store}>
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+              <MemoryRouter initialEntries={["/song-library"]}>
+                <SongLibrary />
+              </MemoryRouter>
+            </GlobalInfoContext.Provider>
+          </ControllerInfoContext.Provider>
+        </Provider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Discard draft" }));
+
+      expect(dialog).toHaveTextContent(
+        "This device could not remove the saved draft. It remains on this device; try again when storage is available.",
+      );
+      expect(readCreateItemDraft(owner)).toMatchObject({ name: "Keep this draft", text: "Words" });
+    } finally {
+      removeItem.mockRestore();
+    }
   });
 });
