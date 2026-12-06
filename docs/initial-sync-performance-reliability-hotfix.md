@@ -66,6 +66,8 @@ The existing `scripts/experiments/credits-replication.mjs` harness was extended 
 
 Warm runs wrote zero revisions and kept the final sequence unchanged. The abort harness captured the rejected replication as a generic `Error` with an empty message, so it validates the recovery mechanics only, not the production Sentry error identity.
 
+After the final lifecycle corrections, the three-run Chromium replay repeated the ordinary, moderate, and exact 175-leaf cases. The interrupted/resume and IndexedDB-abort/reopen/resume cases also passed three runs each. Exact medians, ranges, and the throughput trade-off are recorded in Section 6. These runs validate the local replication fixture, not complete application startup.
+
 The full church startup workload (including live app cache processing, Bible, Song V2, and route readiness) was not run. Fixture timing is not a substitute for time-to-usable-app measurement.
 
 ## 6. Comparative benchmark results
@@ -93,13 +95,32 @@ The 50,000 cutoff sits above the 40,000-complexity exploratory workload, where l
 | Limit 8 | 26.219 s (25.825–26.655) | 378.84 MiB (371.1–383.3) | 22 | 3.538 s | 168 / 22.114 s / 283 ms |
 | Limit 16 | 25.668 s (25.286–26.455) | 593.21 MiB (538.97–671.42) | 11 | 6.827 s | 169 / 21.363 s / 280 ms |
 
-Limit 4 reduced sampled peak heap by about 64% versus native, at about 9.4% more elapsed time. Limit 8 reduced it about 67%, and limit 16 about 49%. Long-task count and total duration remained similar; bounded writes primarily improve peak memory, not main-thread scheduling. All four modes passed revision-tree/body verification. The selected limit remains 4 to retain the strongest measured memory protection.
+Limit 4 reduced sampled peak heap by about 64% versus native, at about 9.4% more elapsed time. Limit 8 reduced it about 67%, and limit 16 about 49%. Long-task count and total duration remained similar; bounded writes primarily improve peak memory, not main-thread scheduling. All four modes passed revision-tree/body verification. Limit 8 had the lowest sampled peak in this run. Limit 4 remains selected because it completed faster overall and limits individual writes to four; this policy does not claim the lowest measured peak heap.
 
 The previous benchmark report's native/limit-4 results were 22.12 s/24.45 s and 1,117.8/427.3 MiB. The new run is close in direction and magnitude, but browser-run variability means these are not a full-app or device guarantee.
 
+### Repeated verification after final lifecycle corrections (December 6)
+
+Each strategy ran three times in fresh Chromium processes against synthetic ordinary/moderate fixtures or the saved, sanitized 175-leaf local export. All runs used IndexedDB, verified every source leaf body and complete revision path, compared the winning revisions, and confirmed zero writes on the warm pull. Bracketed values are min–max across the three runs.
+
+| Workload and policy | Duration median [range] | Peak heap median [range] | Target write transactions | Result |
+| --- | ---: | ---: | ---: | --- |
+| 150 ordinary docs, native | 51.1 ms [40.0–73.1] | 5.62 MiB [5.61–5.99] | 1 | All 150 revisions verified; warm writes 0. |
+| 150 ordinary docs, selective writer installed (limit 4) | 43.4 ms [37.6–45.8] | 5.73 MiB [5.71–5.74] | 1 | No bounded writes; all revisions verified; warm writes 0. |
+| 28-leaf/15,339-complexity mixed workload, native | 149.9 ms [142.9–166.0] | 16.03 MiB [14.19–17.13] | 1 | The single write contained all 102 incoming revisions. |
+| Same moderate workload, selective writer installed at the 50,000 cutoff | 120.8 ms [118.1–127.6] | 14.68 MiB [13.97–14.68] | 1 | No bounded writes; all 102 revisions verified; warm writes 0. |
+| Exact 175-leaf fixture, native | 24.459 s [23.904–26.543] | 1,148.10 MiB [1,135.07–1,155.64] | 1 | All 175 revisions verified; warm writes 0. |
+| Exact 175-leaf fixture, limit 4 | 30.332 s [27.702–34.223] | 313.42 MiB [312.46–368.21] | 44 | All 175 revisions verified; warm writes 0. |
+| Exact fixture, interrupted then resumed at limit 4 | 25.547 s [24.473–25.664] | 354.48 MiB [327.39–392.82] | 44 | Injected failure and resume; all revisions verified; warm writes 0. |
+| Exact fixture, injected IndexedDB abort/reopen/resume at limit 4 | 24.781 s [23.774–25.315] | 430.60 MiB [392.66–432.40] | 45 | Rejected transaction, committed data reused after reopen, all revisions verified, warm writes 0. |
+
+The 28-leaf workload remained on the native single-write path, and the 175-leaf fixture remained bounded to four revisions per transaction. In these final runs, ordinary and moderate workloads showed no measured duration regression from installing the selective writer. On the exact extreme fixture, the final limit-4 median was 24% slower than the native median while sampling 73% less peak heap; its duration also exceeded the earlier limit-4 median of 25.363 seconds. The timing is materially different from that earlier run and should be rechecked under controlled staging hardware before making a throughput claim. The memory reduction and correctness checks held across all three runs; the 175-leaf timing is not claimed to have remained unchanged.
+
+To isolate the final lifecycle edits from run variability, the same harness and fixture were also run three times with the checked-out pre-follow-up writer from commit `17798ff254b70a8589155db1422e96ec4f885ee5`. Its limit-4 median was **26.621 s [25.941–28.871]**, compared with **30.332 s [27.702–34.223]** for the final writer. The ranges overlap, and this small sample does not establish that the lifecycle edits caused a slowdown. The final writer sampled less peak heap (**313.42 MiB [312.46–368.21]**) than the pre-follow-up replay (**383.99 MiB [318.21–384.15]**); heap sampling and timing both vary across fresh Chromium processes. The broader staging run should repeat this comparison on fixed hardware.
+
 ## 7. Memory and throughput trade-offs
 
-The measured benefit is selective: ordinary and moderate batches avoid transaction splitting, while the 175-leaf graph remains split into four-revision writes. This retains the large memory reduction where it is useful without paying that transaction overhead for the 28-leaf case. Limits 8 and 16 did not provide a better balance: they used more memory than limit 4 and had similar or longer elapsed time.
+The measured benefit is selective: ordinary and moderate batches avoid transaction splitting, while the 175-leaf graph remains split into four-revision writes. This retains the large memory reduction where it is useful without paying that transaction overhead for the 28-leaf case. Limit 8 sampled a lower peak than limit 4 in the extreme fixture, while limit 4 completed sooner and used shorter individual transactions. Limit 16 used more memory than limit 4 and had similar elapsed time.
 
 The wrapper still summarizes incoming revision metadata before choosing a path. Ordinary workload measurements put that overhead near the 10% provisional boundary in a short 150-document test. Longer production-like ordinary startup measurements are required before calling the overall startup target achieved.
 
@@ -107,21 +128,21 @@ The wrapper still summarizes incoming revision metadata before choosing a path. 
 
 In v2.54.0, cancellation restored `bulkDocs` without calling the wrapper's `cancel()`. A currently executing wrapper could therefore continue its bounded loop after the replication had been retired. The hotfix now cancels first, allows the entered IDB write to settle against the database instance it started with, and checks cancellation before each following transaction.
 
-Replacement initial pulls wait up to 120 seconds of foreground time for a retired writer. A timeout is treated as “still pending,” never as an abort. The replacement pull does not start while that old writer is pending. Teardown also stays finite: after the same foreground wait it avoids flushing or destroying the database while the write is still active, and defers existing logout cleanup until the old writer settles. If a newer session has already opened a handle with the same database name, deferred cleanup skips destruction rather than deleting the replacement's database. That rare edge can leave logout cleanup incomplete and needs explicit same-church account-switch validation. Wrapper restoration skips already-restored predecessors so an older wrapper cannot replace a newer one.
+Replacement initial pulls wait up to 120 seconds of foreground time for a retired writer. A timeout is treated as “still pending,” never as an abort. The replacement pull does not start while that old writer is pending. Teardown records a persistent cleanup barrier before asynchronous cancellation, cache flushing, or destruction. Each open tab holds a shared Web Lock for its local database; cleanup releases its lease only after replication is cancelled and the writer/cache state is settled, then requires an exclusive lock before destroying the database. A new owner cannot adopt a database while its cleanup barrier is pending. If the browser cannot coordinate locks, cleanup stays fail-closed and local data is preserved. Wrapper restoration skips already-restored predecessors so an older wrapper cannot replace a newer one.
 
 Focused provider tests cover cancellation between transactions, cancellation during an outstanding write, account/church replacement, deferred database teardown, stale checkpoint isolation, and resumed local writes. A transaction that remains unresolved indefinitely cannot be forcibly repaired in JavaScript; the UI reports the pending write and asks for a reload, which is the safe terminal action available without risking overlapping writes.
 
 ## 9. IndexedDB failure and recovery findings
 
-The new recovery path distinguishes recognized local IndexedDB failures (`indexed_db_went_bad`, status-500 `UnknownError`, `InvalidStateError`, and `TransactionInactiveError`) from network and authentication failures. If the replication surfaces one, it retires the pull, prevents further bounded writes, waits for the active write to settle, closes the old Pouch handle, waits one second, and opens the same local database name. It does not destroy the database. Pouch resumes using its existing valid checkpoint; readiness still requires successful completion.
+The new recovery path distinguishes recognized local IndexedDB failures (`indexed_db_went_bad`, status-500 `UnknownError`, `InvalidStateError`, and `TransactionInactiveError`) from network and authentication failures. It handles classified errors from terminal replication errors and `paused(error)`, including an IndexedDB error associated with the just-failed local write when PouchDB later pauses without an error payload. It retires the pull, prevents further bounded writes, waits for the active write to settle, closes the old Pouch handles, waits one second, reopens the same local database name, and verifies the reopened handle with `info()`. It does not destroy the database. Pouch resumes from its existing valid checkpoint; startup readiness also requires the local verified-checkpoint write to succeed.
 
-There is one automatic reopen attempt per database session. A repeated storage error, failed reopen, or still-pending transaction produces a clear terminal status and reload/support instructions. A foreground-only two-minute per-write monitor reports a local write that never settles, cancels further replication work, and does not race a replacement transaction. Its timer pauses while the document is hidden.
+There is one automatic reopen attempt per database session. A repeated storage error, failed close/open/verification, failed checkpoint write, or still-pending transaction produces a clear terminal status and reload/support instructions. The app removes the affected database from the active controller state while preserving the underlying local database, checkpoint, and write lease. A foreground-only two-minute per-write monitor reports a local write that never settles and does not race a replacement transaction. Its timer pauses while the document is hidden; a late transaction settlement does not grant readiness automatically.
 
 The browser abort/resume fixture confirmed that committed partial revisions remain readable and are reused after reopen. It did not reproduce the exact iPhone exception, nor does an emitted-error handler catch a browser-level exception that bypasses PouchDB's replication callbacks. Those are remaining limits.
 
 ## 10. Authentication and database reuse findings
 
-Normal reload/restart can reuse the church content database and its checkpoints. Explicit logout already destroys content and Bible databases in both the November 20 baseline and v2.54.0; normal teardown still does this. The unresolved-write edge described above may skip deferred destruction if a new owner has opened the same database name, to avoid deleting the replacement's database. Session identity continues to include church, user, and broadcast-database identity, and stale callbacks remain guarded by the current session.
+Normal reload/restart can reuse the church content database and its checkpoints. Explicit logout and session/permission changes still destroy the affected private content and Bible databases after their owner releases them and the exclusive lock is acquired. If a prior owner cannot confirm a safe flush, cleanup remains pending and the next owner receives an actionable fail-closed startup state. Session identity includes church, user, broadcast-database, session kind, device/operator, access, role, and permission state; stale recovery callbacks cannot adopt a reopened handle after an owner change.
 
 The hotfix does not retain private church data across explicit logout or permission changes and does not remove existing database destruction. It also does not claim to eliminate every full pull after authentication recovery; that behavior needs staging validation across session expiry, refresh failure, account switch, church switch, shared workstation, and permission revocation.
 
@@ -133,12 +154,14 @@ The hotfix does not retain private church data across explicit logout or permiss
 - Cancel retired writer wrappers before restoration; track in-flight operations, expose an idle wait, and preserve correct nested-wrapper unwind behavior.
 - Add finite foreground waits and a safe pending-write failure state. No timeout calls `Promise.race`, aborts IDB, or starts a parallel write.
 - Add one local IDB recovery attempt with a one-second backoff and same-name reopen; keep all existing local documents and checkpoints.
+- Add persistent per-database cleanup barriers and shared/exclusive browser locks so logout, account, permission, and cross-tab transitions cannot delete a database another tab still owns.
+- Require bounded completion for remote/local close, reopen verification, checkpoint writing, and item-cache drain before readiness; keep the affected database unavailable after a terminal local-storage failure.
 - Report bounded local processing and recovery as distinct startup stages without showing a misleading 99% number during the bounded transaction.
 - Extend the existing Chromium benchmark with abort/reopen/resume coverage; no second diagnostics system was added.
 
 ## 12. Automated regression and build results
 
-The complete server suite passed: **1,499 passed, 89 skipped, 0 failed** (1,588 tests across 114 files). The complete client run finished with **10,210 passed, 28 failed, and 3 skipped**; all 28 failures were in `outlineSwitch.integration.test.tsx` after one test exceeded its 20-second timeout. That file passed alone (**31/31**, 166.8 seconds), and the hotfix-focused suites passed again (**61/61**). The isolated pass suggests a resource-sensitive timeout, but the complete client run remains a failed verification result. TypeScript and the complete zero-warning lint check passed. Final web and Electron Vite production builds passed; they emitted the existing dynamic-import and large-chunk warnings. The Windows Electron package passed with `--publish never` and produced `WorshipSync-Setup-2.54.0.exe` locally. No Sentry upload token was present, and no source maps were uploaded.
+The complete server suite passed: **1,499 passed, 89 skipped, 0 failed** (1,588 tests across 114 files). The final four-worker client suite passed: **848 suites passed, 1 skipped; 10,267 passed, 2 skipped, 0 failed**. The final hotfix-focused provider, ownership, and transaction suites passed **79/79**. An earlier four-worker run had one unrelated preferences-projection convergence failure; that file passed alone (**14/14**), and neither fresh full run reproduced it. TypeScript and the zero-warning client lint check passed. Web, Heroku, and Electron Vite builds passed. The Windows installer was produced by running the already-successful Electron Vite bundle, the Windows video-tool preparation step, and `electron-builder --win --publish never`; the combined `electron:build:win` command hit an access-denied config-resolution error on its redundant second Electron Vite invocation. No Sentry upload token was present, and no source maps were uploaded.
 
 ## 13. Before-and-after startup performance
 
@@ -153,7 +176,7 @@ On measured fixtures, the moderate path moved from 176.8 ms/26.04 MiB with the o
 - Desktop Chromium results do not prove T65 memory safety or iPhone WebKit recovery.
 - If a local IDB error escapes PouchDB's replication callback, this targeted recovery path cannot safely intercept it.
 - A permanently pending browser storage operation cannot be aborted from the web page; recovery requires the user to reload or restart the application after the app has stopped starting new writes.
-- Explicit logout normally requires a fresh content pull by existing policy; the rare unresolved-write/same-name replacement edge needs security review because safe deferred destruction is skipped.
+- Explicit logout normally requires a fresh content pull by existing policy. Device validation must confirm that deferred cleanup barriers and Web Locks behave as expected on iOS WebKit, Android Chromium, and the packaged Electron runtime.
 
 ## 15. Physical-device validation plan
 
@@ -173,14 +196,28 @@ Desktop Chromium and Windows Electron can verify desktop IndexedDB and app behav
 
 ## 16. Release recommendation and status
 
-**Recommendation:** proceed to staging validation only. Do not mark this release production-ready until the full client suite passes without timeout, the physical Android, T65, and iPhone checks pass, the same-name account-switch teardown edge is validated, and a representative full-church startup is measured. The code is isolated on a production-based branch; the logout behavior exception during an unresolved same-name database writer needs specific security review.
+**Recommendation:** proceed to staging validation only. Do not mark this release production-ready until the physical Android, T65, and iPhone checks pass, Web Lock cleanup is confirmed in the target browser/app versions, and a representative full-church startup is measured. The code is isolated on a production-based branch. The full client and server suites pass in this follow-up run.
 
 | Area | Status |
 | --- | --- |
-| Regression root cause | **Confirmed for unnecessary bounding of the 28-leaf workload; Android stall cause unconfirmed.** |
-| Performance improvement | **Measured on browser fixtures; full startup and device target not yet confirmed.** |
-| Replication lifecycle correctness | **Targeted fixes and tests pass; same-name teardown edge and device behavior need staging validation.** |
-| IndexedDB recovery | **Controlled abort/reopen/resume works; exact iOS failure path remains unconfirmed.** |
-| Automated verification | **Server, focused client, isolated flaky file, TypeScript, lint, production builds, and Windows package pass; full client invocation failed on one timed-out suite.** |
-| Physical-device acceptance | **Not run.** |
+| Database ownership and security | **Ownership barriers and cross-tab lock behavior pass focused tests; browser-specific lock behavior remains for staging.** |
+| Replication lifecycle correctness | **Focused lifecycle regressions and the full client suite pass; target-browser behavior remains for staging.** |
+| IndexedDB recovery | **Injected abort/reopen/resume passes three runs; exact iPhone failure remains unconfirmed.** |
+| Stall detection | **Transaction-specific foreground watchdog tests pass; physical suspension behavior remains unverified.** |
+| Performance regression protection | **Ordinary and 28-leaf fixtures retain one-write behavior. The final extreme limit-4 run retains the memory reduction. A same-harness comparison to the pre-follow-up writer measured 26.621 s [25.941–28.871] versus 30.332 s [27.702–34.223] after corrections; the ranges overlap, so the added lifecycle cost is inconclusive and needs staging confirmation.** |
+| Complete automated verification | **Client/server suites, focused suites, type check, strict lint, web/Heroku/Electron Vite builds, and Windows installer artifact pass. The combined Windows script's redundant Vite step failed on access denial; direct packaging succeeded.** |
+| Staging readiness | **Candidate is built; validate the extreme-fixture timing and cross-tab cleanup in staging before broader staging acceptance.** |
+| Physical-device acceptance | **Not run. Android, T65, and iPhone remain required before production.** |
 | Production readiness | **Incomplete; staging-only recommendation.** |
+
+## 17. Final reliability and security follow-up (December 6, 2026)
+
+The final pass closes the same-name ownership gap that was previously left as a staging follow-up. Session identity now includes account, church, workstation/device, access, role, and permissions. Before teardown yields, it writes a durable per-database cleanup barrier and retires content/Bible references and Redux cache state. Each open tab holds a shared Web Lock; teardown waits for replication cancellation, remote-client close, active revision writes, and the item-cache flush before marking cleanup ready. It releases its shared lease and requires an exclusive lock before destroying the exact database. A new owner cannot open the database while an earlier barrier is unresolved. Browsers without Web Locks fail closed and retain the local database.
+
+Local IndexedDB recovery now routes classified errors from both `error` and `paused(error)` through one per-replication recovery attempt. It also handles PouchDB's pause-without-payload case when the immediately preceding local write established the failure class. Recovery cancels the retired pull, closes remote/local handles, waits for the affected write, backs off, reopens the same database, and verifies it before adoption. A second error, rejected/late close, failed `info()` verification, failed verified-checkpoint write, or failed item-cache drain leaves local data in place and removes the database from active controller state. A late transaction or recovery completion cannot grant readiness after the owner changes. The transaction watchdog reports only a single unresolved foreground transaction; time spent hidden does not count, and it never aborts or overlaps the underlying write.
+
+New focused regressions exercise tokenized cleanup barriers, shared/exclusive browser locks, fail-closed unsupported-lock behavior, transaction deadlines and visibility handling, error/pause recovery, local/remote close failures, non-settling close and verification stages, checkpoint persistence, stale recovery completion including provider unmount, permission change, same/different-account transitions, different-church sign-in, reload with pending cleanup, pending-write logout, and data preservation. The final focused set passed **79/79**. The final four-worker client suite passed **10,267 tests**; the server suite passed **1,499 tests**. TypeScript and zero-warning lint passed. The default web build, Heroku-mode web build, and Electron Vite build passed. The Windows installer was produced at `client/dist/WorshipSync-Setup-2.54.0.exe` with `--publish never`. The scripted `electron:build:win` invocation itself failed on a second Vite config-resolution attempt (`Cannot read directory "../../../..": Access is denied`); its video-tool preparation step had completed, and direct `electron-builder --win --publish never` completed successfully using the fresh Electron bundle.
+
+The final repeated benchmark retained native single-write behavior for ordinary and 28-leaf workloads and bounded the 175-leaf workload, verifying all revision bodies, IDs, ancestry, winners, interruption resume, and warm zero-write behavior. The current limit-4 extreme result sampled a lower peak than native, with a longer duration. Compared with the same-harness pre-follow-up writer replay, the duration ranges overlap, so these runs do not establish a lifecycle-induced slowdown; controlled staging timing remains necessary. Historical limit-8 results are retained accurately: limit 8 sampled lower peak heap than limit 4 in the prior matrix, while limit 4 remained selected for prior validation, shorter transactions, and slightly better prior completion time. The 50,000 threshold, eight-leaf minimum, four-write limit, replication settings, and data policies were unchanged.
+
+Full church startup, physical-device behavior, exact iOS WebKit error reproduction, and validation of Web Locks on target mobile versions remain unverified. The full startup run needs a representative staging database and test account; no staging credentials or isolated full dataset were available here. No production database was accessed or mutated.

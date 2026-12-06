@@ -171,7 +171,9 @@ for (const codec of ["safeJsonParse", "safeJsonStringify"]) {
 const bundle = (await build({ entryPoints: [entry], absWorkingDir: clientDirectory, bundle: true, write: false,
   platform: "browser", globalName: "PouchDB", define: {global: "globalThis"},
   plugins: [resolveClientModules] })).outputFiles[0].text;
-const revisionEntry = fileURLToPath(new URL("../../client/src/utils/revisionReplication.ts", import.meta.url));
+const revisionEntry = process.env.BENCH_REVISION_SOURCE
+  ? resolve(process.env.BENCH_REVISION_SOURCE)
+  : fileURLToPath(new URL("../../client/src/utils/revisionReplication.ts", import.meta.url));
 const revisionSource = await readFile(revisionEntry, "utf8");
 const revisionBundle = (await build({ stdin: { contents: revisionSource, resolveDir: dirname(revisionEntry),
   sourcefile: "revisionReplication.ts", loader: "ts" }, bundle: true, write: false,

@@ -185,10 +185,16 @@ const revisionWriteWrapperPredecessors = new WeakMap<BulkDocsMethod, BulkDocsMet
 const restoredRevisionWriteWrappers = new WeakSet<BulkDocsMethod>();
 
 export type RevisionWriteTransaction = {
+  id: number;
   documentCount: number;
   durationMs: number;
   bounded: boolean;
   outcome: "committed" | "failed";
+};
+
+export type RevisionWriteTransactionLifecycle = {
+  id: number;
+  settled: Promise<void>;
 };
 
 export type RevisionWriteMetrics = {
@@ -296,11 +302,83 @@ export const waitForRevisionWritesIdle = (
   }
 });
 
+/**
+ * Wait for one concrete PouchDB bulk write. A false result means that write is
+ * still unresolved; it is never evidence that IndexedDB aborted it.
+ */
+export const waitForRevisionTransaction = (
+  transaction: RevisionWriteTransactionLifecycle,
+  foregroundTimeoutMs: number,
+) => new Promise<boolean>((resolve) => {
+  let remainingMs = Math.max(0, foregroundTimeoutMs);
+  let foregroundStartedAt: number | null = null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let finished = false;
+  const stopForegroundTimer = () => {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+      timeout = undefined;
+    }
+    if (foregroundStartedAt !== null) {
+      remainingMs = Math.max(0, remainingMs - (Date.now() - foregroundStartedAt));
+      foregroundStartedAt = null;
+    }
+  };
+  const finish = (stalled: boolean) => {
+    if (finished) return;
+    finished = true;
+    stopForegroundTimer();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    resolve(stalled);
+  };
+  const startForegroundTimer = () => {
+    if (foregroundStartedAt !== null || finished) return;
+    foregroundStartedAt = Date.now();
+    const scheduledFor = remainingMs;
+    timeout = setTimeout(() => {
+      const now = Date.now();
+      const elapsed = now - (foregroundStartedAt ?? now);
+      const lateBy = Math.max(0, elapsed - scheduledFor);
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        stopForegroundTimer();
+        return;
+      }
+      if (lateBy > 1_000) {
+        // A heavily delayed timer can be a suspended page resuming. Grant the
+        // transaction a fresh foreground window instead of inferring abort.
+        remainingMs = foregroundTimeoutMs;
+        stopForegroundTimer();
+        startForegroundTimer();
+        return;
+      }
+      finish(true);
+    }, remainingMs);
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") startForegroundTimer();
+    else stopForegroundTimer();
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  void transaction.settled.then(() => finish(false));
+  if (typeof document === "undefined" || document.visibilityState === "visible") {
+    startForegroundTimer();
+  }
+});
+
 export const installBoundedRevisionWrites = (
   database: BulkDocsDatabase,
   options: {
     onBatchStart?: (summary: RevisionBatchComplexity, bounded: boolean) => unknown;
-    onTransactionStart?: (documentCount: number, bounded: boolean) => void;
+    onTransactionStart?: (
+      documentCount: number,
+      bounded: boolean,
+      transaction: RevisionWriteTransactionLifecycle,
+    ) => void;
     onTransaction?: (token: unknown, transaction: RevisionWriteTransaction) => void;
     onWriteFailure?: (error: unknown) => void;
     onBatchFinish?: (
@@ -319,6 +397,7 @@ export const installBoundedRevisionWrites = (
   let cancelled = false;
   let restored = false;
   let inFlightWriteCount = 0;
+  let nextTransactionId = 0;
   const idleWaiters = new Set<() => void>();
   const writeLimit = Number.isSafeInteger(options.writeLimit) && (options.writeLimit ?? 0) > 0
     ? options.writeLimit!
@@ -391,6 +470,7 @@ export const installBoundedRevisionWrites = (
         maxWriteDurationMs: 0,
       };
       const recordTransaction = (
+        id: number,
         transactionStartedAt: number,
         writeDocuments: IncomingRevisionDocument[],
         bounded: boolean,
@@ -424,6 +504,7 @@ export const installBoundedRevisionWrites = (
           plannedWriteTransactionCount - metrics.committedWriteTransactionCount - metrics.failedWriteTransactionCount,
         );
         notify(() => options.onTransaction?.(token, {
+          id,
           documentCount: writeDocuments.length,
           durationMs,
           bounded,
@@ -442,7 +523,12 @@ export const installBoundedRevisionWrites = (
         if (isCancelled()) throw cancelledError();
 
         const transactionStartedAt = performance.now();
-        notify(() => options.onTransactionStart?.(writeDocuments.length, bounded));
+        let settleTransaction!: () => void;
+        const transaction: RevisionWriteTransactionLifecycle = {
+          id: ++nextTransactionId,
+          settled: new Promise<void>((resolve) => { settleTransaction = resolve; }),
+        };
+        notify(() => options.onTransactionStart?.(writeDocuments.length, bounded, transaction));
         const request = Array.isArray(payload)
           ? writeDocuments
           : { ...bulkRequest, docs: writeDocuments };
@@ -450,15 +536,18 @@ export const installBoundedRevisionWrites = (
         try {
           rows = await originalBulkDocs.apply(database, [request, ...args.slice(1)]);
         } catch (error) {
-          recordTransaction(transactionStartedAt, writeDocuments, bounded, "failed");
+          recordTransaction(transaction.id, transactionStartedAt, writeDocuments, bounded, "failed");
           notify(() => options.onWriteFailure?.(error));
           throw error;
+        } finally {
+          settleTransaction();
         }
 
         const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
           row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
         ));
         recordTransaction(
+          transaction.id,
           transactionStartedAt,
           writeDocuments,
           bounded,
@@ -478,19 +567,27 @@ export const installBoundedRevisionWrites = (
         if (plan.boundedDocuments.length === 0) {
           if (isCancelled()) throw cancelledError();
           const transactionStartedAt = performance.now();
-          notify(() => options.onTransactionStart?.(documents.length, false));
+          let settleTransaction!: () => void;
+          const transaction: RevisionWriteTransactionLifecycle = {
+            id: ++nextTransactionId,
+            settled: new Promise<void>((resolve) => { settleTransaction = resolve; }),
+          };
+          notify(() => options.onTransactionStart?.(documents.length, false, transaction));
           let rows: unknown[];
           try {
             rows = await originalBulkDocs.apply(database, args);
           } catch (error) {
-            recordTransaction(transactionStartedAt, documents, false, "failed");
+            recordTransaction(transaction.id, transactionStartedAt, documents, false, "failed");
             notify(() => options.onWriteFailure?.(error));
             throw error;
+          } finally {
+            settleTransaction();
           }
           const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
             row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
           ));
           recordTransaction(
+            transaction.id,
             transactionStartedAt,
             documents,
             false,

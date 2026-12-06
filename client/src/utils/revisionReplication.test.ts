@@ -6,6 +6,7 @@ import {
   installBoundedRevisionWrites,
   planRevisionWrites,
   summarizeIncomingRevisions,
+  waitForRevisionTransaction,
   waitForRevisionWritesIdle,
   type IncomingRevisionDocument,
 } from "./revisionReplication";
@@ -169,6 +170,166 @@ describe("bounded incoming revision writes", () => {
     expect(bulkDocs).toHaveBeenCalledWith(request);
     processor.restore();
     expect(bulkDocs).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives each successful transaction its own stall window across a long batch", async () => {
+    jest.useFakeTimers();
+    const { database, bulkDocs } = createDatabase();
+    bulkDocs.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      return [];
+    });
+    const transactionWaits: Promise<boolean>[] = [];
+    const processor = installBoundedRevisionWrites(database, {
+      writeLimit: 4,
+      minLeaves: 8,
+      minMetadataComplexity: 8_000,
+      onTransactionStart: (_count, _bounded, transaction) => {
+        transactionWaits.push(waitForRevisionTransaction(transaction, 100));
+      },
+    });
+    const documents = Array.from({ length: 12 }, (_, index) =>
+      revision("complex", `long-${index}`, 1000));
+
+    const write = database.bulkDocs({ docs: documents, new_edits: false });
+    await jest.advanceTimersByTimeAsync(240);
+    await expect(write).resolves.toEqual([]);
+    await expect(Promise.all(transactionWaits)).resolves.toEqual([false, false, false]);
+    expect(bulkDocs).toHaveBeenCalledTimes(3);
+    processor.restore();
+    jest.useRealTimers();
+  });
+
+  it("reports one unresolved transaction as stalled without aborting or overlapping it", async () => {
+    jest.useFakeTimers();
+    const { database, bulkDocs } = createDatabase();
+    let finish!: (rows: unknown[]) => void;
+    bulkDocs.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    let transactionWait!: Promise<boolean>;
+    const processor = installBoundedRevisionWrites(database, {
+      onTransactionStart: (_count, _bounded, transaction) => {
+        transactionWait = waitForRevisionTransaction(transaction, 100);
+      },
+    });
+    const write = database.bulkDocs({ docs: [revision("one", "one", 1)], new_edits: false });
+
+    await jest.advanceTimersByTimeAsync(100);
+    await expect(transactionWait).resolves.toBe(true);
+    expect(bulkDocs).toHaveBeenCalledTimes(1);
+    finish([]);
+    await expect(write).resolves.toEqual([]);
+    processor.restore();
+    jest.useRealTimers();
+  });
+
+  it("treats a transaction settling just before its timeout as progress", async () => {
+    jest.useFakeTimers();
+    let settle!: () => void;
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>((resolve) => { settle = resolve; }),
+    };
+    const waiting = waitForRevisionTransaction(transaction, 100);
+    jest.advanceTimersByTime(99);
+    settle();
+    await expect(waiting).resolves.toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
+  });
+
+  it("does not start a watchdog for a transaction that is already settled", async () => {
+    jest.useFakeTimers();
+    const transaction = { id: 1, settled: Promise.resolve() };
+
+    await expect(waitForRevisionTransaction(transaction, 100)).resolves.toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
+  });
+
+  it("pauses a transaction watchdog in the background and allows a fresh foreground window", async () => {
+    jest.useFakeTimers();
+    let settle!: () => void;
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>((resolve) => { settle = resolve; }),
+    };
+    const originalVisibility = document.visibilityState;
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    const waiting = waitForRevisionTransaction(transaction, 100);
+
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(500);
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(99);
+    expect(jest.getTimerCount()).toBe(1);
+    settle();
+    await expect(waiting).resolves.toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: originalVisibility,
+    });
+    jest.useRealTimers();
+  });
+
+  it("counts only foreground time after backgrounding before reporting a stall", async () => {
+    jest.useFakeTimers();
+    let settle!: () => void;
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>((resolve) => { settle = resolve; }),
+    };
+    const originalVisibility = document.visibilityState;
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    let stalled: boolean | undefined;
+    const waiting = waitForRevisionTransaction(transaction, 100).then((value) => { stalled = value; });
+
+    jest.advanceTimersByTime(40);
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(1_000);
+    expect(stalled).toBeUndefined();
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.advanceTimersByTime(59);
+    expect(stalled).toBeUndefined();
+    jest.advanceTimersByTime(1);
+    await expect(waiting).resolves.toBeUndefined();
+    expect(stalled).toBe(true);
+    settle();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: originalVisibility,
+    });
+    jest.useRealTimers();
+  });
+
+  it("grants a fresh window when a foreground timer fires very late", async () => {
+    jest.useFakeTimers();
+    let settle!: () => void;
+    const transaction = {
+      id: 1,
+      settled: new Promise<void>((resolve) => { settle = resolve; }),
+    };
+    const waiting = waitForRevisionTransaction(transaction, 100);
+
+    jest.setSystemTime(new Date(Date.now() + 1_500));
+    jest.advanceTimersByTime(0);
+    expect(jest.getTimerCount()).toBe(1);
+    settle();
+    await expect(waiting).resolves.toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
   });
 
   it("chunks only the complex document while keeping ordinary documents in one write", async () => {
