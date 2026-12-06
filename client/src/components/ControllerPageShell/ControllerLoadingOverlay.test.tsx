@@ -80,6 +80,26 @@ describe("ControllerLoadingOverlay", () => {
     );
   });
 
+  it("shows local processing instead of a misleading near-complete percentage", () => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={99}
+        startupInfo={makeStartupInfo({ stage: "processing-content-locally" })}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      />,
+    );
+
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent(
+      "Processing content locally",
+    );
+    expect(screen.getByText("Processing incoming database content locally."))
+      .toBeInTheDocument();
+    expect(screen.queryByText("Database sync: 99%")).toBeNull();
+    expect(screen.getByTestId("startup-details-progress")).toHaveTextContent(
+      "Processing content locally",
+    );
+  });
+
   it("clears the slow-startup note when delayed initialization succeeds", () => {
     const connectionStatus = { status: "connected" as const, retryCount: 0 };
     const { rerender } = render(

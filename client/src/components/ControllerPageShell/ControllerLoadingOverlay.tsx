@@ -100,7 +100,14 @@ const ControllerLoadingOverlay = ({
                 Reconnecting to the server… WorshipSync will automatically try again.
               </p>
             )}
-            {dbProgress !== null && dbProgress < 100 && (
+            {dbProgress !== null && dbProgress < 100 &&
+              currentStartupInfo.stage === "processing-content-locally" && (
+              <p role="status" className="text-xs text-gray-300">
+                Processing incoming database content locally.
+              </p>
+            )}
+            {dbProgress !== null && dbProgress < 100 &&
+              currentStartupInfo.stage !== "processing-content-locally" && (
               <p className="text-xs text-gray-400">
                 Database sync: {dbProgress}%
               </p>
