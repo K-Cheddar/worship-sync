@@ -26,3 +26,7 @@ From `client/`, run `npm run test:e2e:unavailable-source-thumbnail`. It mounts t
 # Public service viewer efficiency check
 
 From `client/`, run `npm run test:e2e:service-public-efficiency`. It mounts the real `ServicePublicView` with a generated 120-item demo snapshot, advances its one-second clock, opens and closes a resource preview, and repeats viewer/home route transitions. It reports optional JS heap data when Chromium exposes it, DOM node counts, loaded resource counts, and rendered item counts. Samples are observational; the check enforces stable rendered content and a clean browser console without imposing a memory threshold. It uses the existing root Playwright dependency and Chromium and does not require a church account or credentials.
+
+# Scheduling settings responsive visual review
+
+From `client/`, run `npm run test:e2e:scheduling-settings-review`. The isolated Chromium fixture mounts the real scheduling settings route and components with local API and permission fixtures. It checks the three settings sections, church defaults, one- and multi-team leader views, inherited and disabled notification summaries, saved and preview timelines, no-team defaults, save/discard/failure/pending states, and authorization confirmation. It captures the six requested viewport widths plus representative mobile states under `artifacts/scheduling-settings-review/`. It does not use church credentials or send messages. Playwright Chromium must already be installed.

@@ -2,9 +2,13 @@ import { canAuthorizeHistoricalEmail } from "../../../../../shared/schedulingAut
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
 import Select from "../../../components/Select/Select";
+import ConfirmDialog from "../../../components/Modal/ConfirmDialog";
+import SchedulingSettingsActionBar from "./SchedulingSettingsActionBar";
+import NotificationPurposeSummary from "./NotificationPurposeSummary";
+import ChurchSchedulingPreparationControls from "./ChurchSchedulingPreparationControls";
 import TeamsNavigationLink from "./TeamsNavigationLink";
 import ChurchMessagingStatusPanel from "./ChurchMessagingStatusPanel";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import {
   getSchedulingCycle,
   getSchedulingAutomation,
@@ -35,6 +39,18 @@ type NotificationChannel = Exclude<PublishedChannelSetting, "inherit">;
 type ConfirmationFollowUpsMode = "inherit" | "customize" | "disabled";
 type UpcomingServiceRemindersMode = "inherit" | "customize" | "disabled";
 type SettingsScope = "church" | "team";
+type MutationKind = "routine-save" | "activation" | "form-creation" | "email-delivery" |
+  "draft-preparation" | "published-channel" | "sms-authorization" |
+  "assignment-follow-ups" | "upcoming-reminders" | "catch-up" | "preparation";
+type SettingsMutation = { id: number; ownerKey: string; kind: MutationKind; requiredPermission: "defaults" | "team" };
+type PendingConfirmation = {
+  ownerKey: string;
+  title: string;
+  description: string;
+  confirmLabel: string;
+  destructive?: boolean;
+  onConfirm: () => void;
+};
 type PlannedCycle = {
   cycle: SchedulingCycleRecord;
   actions: SchedulingCycleAction[];
@@ -50,9 +66,9 @@ const isNotificationAction = (action: SchedulingCycleAction) => [
   "assignment_confirmation_follow_up", "upcoming_service_reminder",
 ].includes(action.actionType);
 
-const getTimelineActionStatus = (action: SchedulingCycleAction) => {
+const getTimelineActionStatus = (action: SchedulingCycleAction, isSavedCycle = false) => {
   if (action.requiresPreparationAuthorization || (action.requiresCatchUpAuthorization && canAuthorizeHistoricalEmail(action))) return "Needs attention";
-  if (action.state === "manual") return "Waiting for leader review";
+  if (action.state === "manual") return isSavedCycle ? "Publication status not tracked" : "Leader review required";
   if (["skipped", "canceled"].includes(action.state)) return "Skipped";
   if (["review_required", "permanent_failure"].includes(action.state)) return "Needs attention";
   if (action.state === "retryable_failure") return "Waiting to retry";
@@ -64,7 +80,7 @@ const getTimelineActionStatus = (action: SchedulingCycleAction) => {
       Number(result.emailUncertainCount || 0) + Number(result.emailReviewRequiredCount || 0) +
       Number(result.smsUncertainCount || 0) + Number(result.smsReviewRequiredCount || 0);
     if (isNotificationAction(action) && needsReview) return "Needs attention";
-    if (action.actionType === "prepare_schedule_draft") return "Waiting for leader review";
+    if (action.actionType === "prepare_schedule_draft") return "Preparation complete";
     return "Completed";
   }
   if (!action.enabled) return "Disabled";
@@ -146,6 +162,27 @@ const hasAuthorizedAssignmentChannel = (channel: NotificationChannel | null | un
 ) => (channelIncludes(channel, "email") && defaults.availabilityEmailDeliveryEnabled === true) ||
   (channelIncludes(channel, "sms") && defaults.automaticSmsDeliveryEnabled === true &&
     Boolean(defaults.automaticSmsDeliveryAuthorizedBy));
+
+const describeChannelDelivery = (channel: NotificationChannel, data: SchedulingAutomationResponse) => {
+  if (channel === "off") return "No delivery channel is selected.";
+  const requirements: string[] = [];
+  if (data.defaults.availabilityAutomationEnabled !== true) requirements.push("church scheduling automation is off");
+  if (channelIncludes(channel, "email")) {
+    if (data.defaults.availabilityEmailDeliveryEnabled !== true) requirements.push("automatic email is off");
+    else requirements.push("email preferences and provider availability are checked when sending");
+  }
+  if (channelIncludes(channel, "sms")) {
+    if (data.defaults.automaticSmsDeliveryEnabled !== true || !data.defaults.automaticSmsDeliveryAuthorizedBy) {
+      requirements.push("church texting authorization is missing");
+    }
+    if (data.smsMessagingReady === false) requirements.push("text message setup is unavailable");
+    else if (data.smsMessagingReady !== true) requirements.push("text message setup could not be confirmed");
+    if (data.smsServerGateEnabled === false) requirements.push("automatic texting is unavailable");
+    else if (data.smsServerGateEnabled !== true) requirements.push("automatic texting availability could not be confirmed");
+    requirements.push("current volunteer consent and eligibility are checked before sending");
+  }
+  return requirements.join("; ") + ".";
+};
 
 const SettingsFields = ({
   settings,
@@ -290,12 +327,14 @@ const PublishedScheduleSmsReadiness = ({ data, canManageDefaults }: {
   );
 };
 
-const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePreparation, catchUpActionId = "" }: {
+const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePreparation, catchUpActionId = "", isSavedCycle = false, mutationsDisabled = false }: {
   plan: PlannedCycle;
   serviceTimeZone: string | null;
   onAuthorizeCatchUp?: (action: SchedulingCycleAction) => void;
   onAuthorizePreparation?: (action: SchedulingCycleAction) => void;
   catchUpActionId?: string;
+  isSavedCycle?: boolean;
+  mutationsDisabled?: boolean;
 }) => (
   <ol aria-label="Scheduling timeline" className="space-y-2">
     {plan.actions.map((action) => (
@@ -311,7 +350,17 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
                 : `${formatPlainDate(action.localDate, true)} at ${action.localTime || "09:00"} ${serviceTimeZone || "church time"}`}
             </p>
           ) : (
-            <p className="text-sm text-gray-300">Leader decision; publication is never automatic.</p>
+            <div className="text-sm text-gray-300">
+              {isSavedCycle
+                ? <p>Publication status is not included in this cycle record. Check the schedule workspace.</p>
+                : <p>Leader decision; publication is never automatic.</p>}
+              {isSavedCycle ? (
+                <Link className="mt-1 inline-block font-medium text-cyan-300 underline"
+                  to={`/teams-and-services/schedules?teamId=${encodeURIComponent(action.teamId)}&period=${encodeURIComponent(action.periodId)}`}>
+                  Check schedule workspace
+                </Link>
+              ) : null}
+            </div>
           )}
           {["assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(action.actionType) && action.result ? (() => {
             const result = action.result || {};
@@ -361,7 +410,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
               <p className="text-xs text-amber-200">This notification predates email activation and needs one-time administrator authorization.</p>
               {onAuthorizeCatchUp ? (
                 <Button variant="tertiary" isLoading={catchUpActionId === action.actionId}
-                  disabled={Boolean(catchUpActionId)} onClick={() => onAuthorizeCatchUp(action)}>
+                  disabled={Boolean(catchUpActionId) || mutationsDisabled} onClick={() => onAuthorizeCatchUp(action)}>
                   Authorize catch-up
                 </Button>
               ) : null}
@@ -372,7 +421,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
               <p className="text-xs text-amber-200">This cycle predates the current preparation setting or has already started. An administrator must authorize this cycle once.</p>
               {onAuthorizePreparation ? (
                 <Button variant="tertiary" isLoading={catchUpActionId === action.actionId}
-                  disabled={Boolean(catchUpActionId)} onClick={() => onAuthorizePreparation(action)}>
+                  disabled={Boolean(catchUpActionId) || mutationsDisabled} onClick={() => onAuthorizePreparation(action)}>
                   Authorize preparation
                 </Button>
               ) : null}
@@ -392,7 +441,7 @@ const Timeline = ({ plan, serviceTimeZone, onAuthorizeCatchUp, onAuthorizePrepar
           })() : null}
         </div>
         <span className="shrink-0 rounded-full bg-gray-800 px-2 py-1 text-xs text-gray-300">
-          {getTimelineActionStatus(action)}
+          {getTimelineActionStatus(action, isSavedCycle)}
         </span>
       </li>
     ))}
@@ -411,7 +460,6 @@ export const SchedulingAutomationPanel = ({
   presentation = "page",
   onUnsavedChangesChange,
   onSavingChange,
-  onRequestDiscard,
 }: {
   churchId: string;
   teamId: string;
@@ -424,7 +472,6 @@ export const SchedulingAutomationPanel = ({
   presentation?: SchedulingAutomationPresentation;
   onUnsavedChangesChange?: (isDirty: boolean) => void;
   onSavingChange?: (isSaving: boolean) => void;
-  onRequestDiscard?: (action: () => void) => void;
 }) => {
   const [data, setData] = useState<SchedulingAutomationResponse | null>(null);
   const [dataOwnerKey, setDataOwnerKey] = useState("");
@@ -446,14 +493,13 @@ export const SchedulingAutomationPanel = ({
   const [upcomingServiceReminderAfterDays, setUpcomingServiceReminderAfterDays] = useState(7);
   const [overrideDraft, setOverrideDraft] = useState<SchedulingAutomationSettings | null>(null);
   const [preview, setPreview] = useState<PlannedCycle | null>(null);
+  const [previewState, setPreviewState] = useState<"idle" | "calculating" | "ready" | "failed">("idle");
+  const [previewRetryCount, setPreviewRetryCount] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [activationSaving, setActivationSaving] = useState(false);
-  const [emailDeliverySaving, setEmailDeliverySaving] = useState(false);
-  const [draftPreparationSaving, setDraftPreparationSaving] = useState(false);
-  const [publishedNotificationsSaving, setPublishedNotificationsSaving] = useState(false);
-  const [confirmationFollowUpsSaving, setConfirmationFollowUpsSaving] = useState(false);
-  const [upcomingServiceRemindersSaving, setUpcomingServiceRemindersSaving] = useState(false);
+  const [activeMutation, setActiveMutation] = useState<SettingsMutation | null>(null);
+  const activeMutationRef = useRef<SettingsMutation | null>(null);
+  const mutationSequenceRef = useRef(0);
+  const [pendingConfirmation, setPendingConfirmation] = useState<PendingConfirmation | null>(null);
   const [catchUpActionId, setCatchUpActionId] = useState("");
   const [previewError, setPreviewError] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -467,9 +513,48 @@ export const SchedulingAutomationPanel = ({
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState(false);
   const [summaryRetryCount, setSummaryRetryCount] = useState(0);
+  const location = useLocation();
   const ownerKey = JSON.stringify([churchId, teamId, periodId]);
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  const permissionsRef = useRef({ canManageDefaults, canManageTeam });
+  permissionsRef.current = { canManageDefaults, canManageTeam };
+  const mutationPending = activeMutation !== null;
+  const mutationForCurrentScope = activeMutation?.ownerKey === ownerKey ? activeMutation : null;
+  const saving = mutationForCurrentScope?.kind === "routine-save";
+  const activationSaving = mutationForCurrentScope?.kind === "activation" || mutationForCurrentScope?.kind === "form-creation";
+  const emailDeliverySaving = mutationForCurrentScope?.kind === "email-delivery";
+  const draftPreparationSaving = mutationForCurrentScope?.kind === "draft-preparation";
+  const publishedNotificationsSaving = mutationForCurrentScope?.kind === "published-channel" || mutationForCurrentScope?.kind === "sms-authorization";
+  const confirmationFollowUpsSaving = mutationForCurrentScope?.kind === "assignment-follow-ups";
+  const upcomingServiceRemindersSaving = mutationForCurrentScope?.kind === "upcoming-reminders";
+  const requestMutation = (kind: MutationKind, requiredPermission: "defaults" | "team" = scope === "church" ? "defaults" : "team"): SettingsMutation | null => {
+    if (activeMutationRef.current) return null;
+    if ((requiredPermission === "defaults" && !permissionsRef.current.canManageDefaults) ||
+        (requiredPermission === "team" && !permissionsRef.current.canManageTeam)) {
+      setSaveError("Your scheduling settings access changed. Reload the page before making another change.");
+      return null;
+    }
+    const mutation = { id: ++mutationSequenceRef.current, ownerKey, kind, requiredPermission };
+    activeMutationRef.current = mutation;
+    setActiveMutation(mutation);
+    onSavingChange?.(true);
+    return mutation;
+  };
+  const requestConfirmation = (confirmation: Omit<PendingConfirmation, "ownerKey">) => {
+    setPendingConfirmation({ ...confirmation, ownerKey });
+  };
+  const isCurrentMutation = (mutation: SettingsMutation) =>
+    activeMutationRef.current?.id === mutation.id && ownerKeyRef.current === mutation.ownerKey &&
+    (mutation.requiredPermission === "defaults"
+      ? permissionsRef.current.canManageDefaults
+      : permissionsRef.current.canManageTeam);
+  const finishMutation = (mutation: SettingsMutation) => {
+    if (activeMutationRef.current?.id !== mutation.id) return;
+    activeMutationRef.current = null;
+    setActiveMutation(null);
+    onSavingChange?.(false);
+  };
   const settingsRequestRef = useRef(0);
   const cycleRequestRef = useRef(0);
   const previewRequestRef = useRef(0);
@@ -527,6 +612,7 @@ export const SchedulingAutomationPanel = ({
   }, [churchId, periodId, teamId]);
 
   useEffect(() => {
+    setPendingConfirmation(null);
     setData(null);
     setDataOwnerKey("");
     setDefaultsDraft(null);
@@ -549,6 +635,7 @@ export const SchedulingAutomationPanel = ({
     setSnapshot(null);
     setSavedActions([]);
     setPreview(null);
+    setPreviewState("idle");
     setSaveError("");
     setSaveSuccess("");
     setPreviewError("");
@@ -560,10 +647,10 @@ export const SchedulingAutomationPanel = ({
   }, [ownerKey]);
 
   useEffect(() => {
-    if (!isOpen || !teamId || dataOwnerKey === ownerKey) return undefined;
+    if (!isOpen || (!teamId && !canManageDefaults) || dataOwnerKey === ownerKey) return undefined;
     void load();
     return () => { settingsRequestRef.current += 1; };
-  }, [dataOwnerKey, isOpen, load, ownerKey, teamId]);
+  }, [canManageDefaults, dataOwnerKey, isOpen, load, ownerKey, teamId]);
 
   useEffect(() => {
     if (presentation !== "summary" || !teamId) return undefined;
@@ -586,6 +673,15 @@ export const SchedulingAutomationPanel = ({
   }, [churchId, periodId, presentation, summaryRetryCount, teamId]);
 
   const currentData = dataOwnerKey === ownerKey ? data : null;
+
+  useEffect(() => {
+    const sectionId = location.hash.slice(1);
+    if (!isOpen || !currentData || !["schedule-automation", "notification-settings", "scheduling-timeline"].includes(sectionId)) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [currentData, isOpen, location.hash, ownerKey]);
 
   const effectiveForDraft = useMemo(() => {
     if (scope === "church" && defaultsDraft) return defaultsDraft;
@@ -648,24 +744,31 @@ export const SchedulingAutomationPanel = ({
   }, [isDirty, onUnsavedChangesChange]);
 
   useEffect(() => {
-    onSavingChange?.(saving || activationSaving || emailDeliverySaving || draftPreparationSaving ||
-      publishedNotificationsSaving || confirmationFollowUpsSaving || upcomingServiceRemindersSaving || Boolean(catchUpActionId));
-  }, [activationSaving, catchUpActionId, confirmationFollowUpsSaving, draftPreparationSaving,
-    emailDeliverySaving, onSavingChange, publishedNotificationsSaving, saving, upcomingServiceRemindersSaving]);
+    if (!saveSuccess) return undefined;
+    const timeout = window.setTimeout(() => setSaveSuccess(""), 4000);
+    return () => window.clearTimeout(timeout);
+  }, [saveSuccess]);
 
   useEffect(() => {
-    if (!isOpen || !currentData || !effectiveForDraft) return undefined;
+    if (!isOpen || !teamId || !currentData || !effectiveForDraft) {
+      setPreview(null);
+      setPreviewState("idle");
+      return undefined;
+    }
     const validationError = validateSchedulingTiming(effectiveForDraft);
     if (validationError) {
       setPreview(null);
       setPreviewError("");
+      setPreviewState("idle");
       return undefined;
     }
     const requestId = ++previewRequestRef.current;
     setPreview(null);
+    setPreviewState("idle");
     let active = true;
     const timeout = window.setTimeout(() => {
       setPreviewError("");
+      setPreviewState("calculating");
       const body = {
         teamId,
         periodId,
@@ -678,75 +781,99 @@ export const SchedulingAutomationPanel = ({
         } } : {}),
       };
       void previewSchedulingCycle(churchId, body).then((result) => {
-        if (active && requestId === previewRequestRef.current) setPreview({
-          cycle: result.preview.cycle,
-          actions: result.preview.actions,
-          requestTiming: result.preview.requestTiming,
-        });
+        if (active && requestId === previewRequestRef.current) {
+          setPreview({
+            cycle: result.preview.cycle,
+            actions: result.preview.actions,
+            requestTiming: result.preview.requestTiming,
+          });
+          setPreviewState("ready");
+        }
       }).catch((error: unknown) => {
-        if (active && requestId === previewRequestRef.current) setPreviewError(error instanceof Error ? error.message : "Could not calculate this timeline.");
+        if (active && requestId === previewRequestRef.current) {
+          setPreviewError(error instanceof Error ? error.message : "Could not calculate this timeline.");
+          setPreviewState("failed");
+        }
       });
     }, 200);
     return () => {
       active = false;
       window.clearTimeout(timeout);
     };
-  }, [canManageDefaults, churchId, currentData, defaultsDraft, effectiveForDraft, isOpen, overrideDraft, overrideMode, periodId, scope, teamId]);
+  }, [canManageDefaults, churchId, currentData, defaultsDraft, effectiveForDraft, isOpen, overrideDraft, overrideMode, periodId, previewRetryCount, scope, teamId]);
 
   const savedView = useMemo(() => snapshot
     ? cycleFromSaved(snapshot, savedActions)
     : null, [savedActions, snapshot]);
   const timingValidationError = validateSchedulingTiming(effectiveForDraft);
 
-  const authorizeCatchUp = async (action: SchedulingCycleAction) => {
-    if (!canManageDefaults || action.requiresCatchUpAuthorization !== true || !canAuthorizeHistoricalEmail(action)) return;
-    const requestedOwner = ownerKey;
-    const label = actionTitles[action.actionType] || "availability notification";
-    if (!window.confirm(`Authorize one catch-up email for “${label}”? It will be sent only if the form, recipient, and current settings still pass their checks.`)) return;
-    const requestId = ++cycleRequestRef.current;
+  const runCatchUpAuthorization = async (action: SchedulingCycleAction) => {
+    const mutation = requestMutation("catch-up", "defaults");
+    if (!mutation) return;
     setCatchUpActionId(action.actionId);
     setSaveError("");
     try {
       await authorizeSchedulingEmailCatchUp(churchId, teamId, action.actionId);
-      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      if (!isCurrentMutation(mutation)) return;
       const result = await getSchedulingCycle(churchId, teamId, periodId);
-      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      if (!isCurrentMutation(mutation)) return;
       setSnapshot(result.savedCycle || null);
       setSavedActions(result.savedActions || []);
     } catch (error) {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) {
+      if (isCurrentMutation(mutation)) {
         setSaveError(error instanceof Error ? error.message : "Could not authorize this catch-up notification.");
       }
     } finally {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) setCatchUpActionId("");
+      if (activeMutationRef.current?.id === mutation.id) setCatchUpActionId("");
+      finishMutation(mutation);
     }
   };
 
-  const authorizePreparation = async (action: SchedulingCycleAction) => {
-    if (!canManageDefaults || action.actionType !== "prepare_schedule_draft" ||
-        action.requiresPreparationAuthorization !== true) return;
-    const requestedOwner = ownerKey;
-    if (!window.confirm(`Authorize preparation for the ${periodName(action.periodId)} ${teamName || "team"} schedule? This may create or update a draft. It will not publish the schedule or send email.`)) return;
-    const requestId = ++cycleRequestRef.current;
+  const authorizeCatchUp = (action: SchedulingCycleAction) => {
+    if (mutationPending || !canManageDefaults || action.requiresCatchUpAuthorization !== true || !canAuthorizeHistoricalEmail(action)) return;
+    const label = actionTitles[action.actionType] || "availability notification";
+    requestConfirmation({
+      title: "Authorize one catch-up email?",
+      description: `This can send one overdue ${label.toLowerCase()} for ${teamName || "this team"} in ${periodName(action.periodId)} if the form, recipients, and current settings still qualify. No other past notifications will be sent.`,
+      confirmLabel: "Authorize catch-up",
+      onConfirm: () => { void runCatchUpAuthorization(action); },
+    });
+  };
+
+  const runPreparationAuthorization = async (action: SchedulingCycleAction) => {
+    const mutation = requestMutation("preparation", "defaults");
+    if (!mutation) return;
     setCatchUpActionId(action.actionId);
     setSaveError("");
     try {
       await authorizeSchedulingDraftPreparation(churchId, teamId, action.actionId);
-      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      if (!isCurrentMutation(mutation)) return;
       const result = await getSchedulingCycle(churchId, teamId, periodId);
-      if (requestId !== cycleRequestRef.current || ownerKeyRef.current !== requestedOwner) return;
+      if (!isCurrentMutation(mutation)) return;
       setSnapshot(result.savedCycle || null);
       setSavedActions(result.savedActions || []);
     } catch (error) {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) {
+      if (isCurrentMutation(mutation)) {
         setSaveError(error instanceof Error ? error.message : "Could not authorize this schedule preparation.");
       }
     } finally {
-      if (requestId === cycleRequestRef.current && ownerKeyRef.current === requestedOwner) setCatchUpActionId("");
+      if (activeMutationRef.current?.id === mutation.id) setCatchUpActionId("");
+      finishMutation(mutation);
     }
   };
 
-  const save = async () => {
+  const authorizePreparation = (action: SchedulingCycleAction) => {
+    if (mutationPending || !canManageDefaults || action.actionType !== "prepare_schedule_draft" ||
+        action.requiresPreparationAuthorization !== true) return;
+    requestConfirmation({
+      title: "Authorize this schedule preparation?",
+      description: `Allow a one-time preparation attempt for ${teamName || "this team"}'s ${periodName(action.periodId)} schedule? Existing assignments stay in place. Leaders still review and publish the schedule, and this action does not send email.`,
+      confirmLabel: "Authorize preparation",
+      onConfirm: () => { void runPreparationAuthorization(action); },
+    });
+  };
+
+  const save = async (smsConfirmed = false) => {
     if (!currentData) return;
     if (timingValidationError) return;
     const selectsSms = (value: PublishedChannelSetting) => value === "sms" || value === "both";
@@ -761,29 +888,41 @@ export const SchedulingAutomationPanel = ({
     const currentConfirmationChannel = scope === "church"
       ? currentData.defaults.assignmentConfirmationFollowUpNotificationChannel ||
         (currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "email" : "off")
-      : currentData.assignmentNotificationChannels?.assignmentConfirmationFollowUp || "off";
+      : currentData.assignmentNotificationChannels?.assignmentConfirmationFollowUp ||
+        currentData.defaults.assignmentConfirmationFollowUpNotificationChannel || "off";
     const currentReminderChannel = scope === "church"
       ? currentData.defaults.upcomingServiceReminderNotificationChannel ||
         (currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "email" : "off")
-      : currentData.assignmentNotificationChannels?.upcomingServiceReminder || "off";
+      : currentData.assignmentNotificationChannels?.upcomingServiceReminder ||
+        currentData.defaults.upcomingServiceReminderNotificationChannel || "off";
     const selectedConfirmationChannel = scope === "church" ? confirmationFollowUpChannelDefaultDraft
       : confirmationFollowUpTeamChannelSetting === "inherit" ? currentConfirmationChannel : confirmationFollowUpTeamChannelSetting;
     const selectedReminderChannel = scope === "church" ? upcomingServiceReminderChannelDefaultDraft
       : upcomingServiceReminderTeamChannelSetting === "inherit" ? currentReminderChannel : upcomingServiceReminderTeamChannelSetting;
-    const willSelectSms = scope === "church"
-      ? (selectsSms(requestChannelDefaultDraft) && requestChannelDefaultDraft !== currentRequestChannel) ||
-        (selectsSms(followUpChannelDefaultDraft) && followUpChannelDefaultDraft !== currentFollowUpChannel) ||
-        (selectsSms(selectedConfirmationChannel) && !selectsSms(currentConfirmationChannel)) ||
-        (selectsSms(selectedReminderChannel) && !selectsSms(currentReminderChannel))
-      : (selectsSms(requestTeamChannelSetting) && requestTeamChannelSetting !== currentData.override?.availabilityRequestNotificationChannel) ||
-        (selectsSms(followUpTeamChannelSetting) && followUpTeamChannelSetting !== currentData.override?.availabilityFollowUpNotificationChannel) ||
-        (selectsSms(selectedConfirmationChannel) && !selectsSms(currentConfirmationChannel)) ||
-        (selectsSms(selectedReminderChannel) && !selectsSms(currentReminderChannel));
-    if (willSelectSms && !window.confirm(
-      "Select text messages for eligible scheduling notifications? This does not authorize delivery or send a message. Church administrator authorization, current consent, and messaging readiness are still required. Existing accepted communication is not replayed.",
-    )) return;
-    const requestedOwner = ownerKey;
-    setSaving(true);
+    const selectedRequestChannel = scope === "church" ? requestChannelDefaultDraft
+      : requestTeamChannelSetting === "inherit" ? churchRequestChannel : requestTeamChannelSetting;
+    const selectedFollowUpChannel = scope === "church" ? followUpChannelDefaultDraft
+      : followUpTeamChannelSetting === "inherit" ? churchFollowUpChannel : followUpTeamChannelSetting;
+    const willSelectSms = [
+      [selectedRequestChannel, currentRequestChannel],
+      [selectedFollowUpChannel, currentFollowUpChannel],
+      [selectedConfirmationChannel, currentConfirmationChannel],
+      [selectedReminderChannel, currentReminderChannel],
+    ].some(([selected, current]) => selectsSms(selected as PublishedChannelSetting) &&
+      !selectsSms(current as PublishedChannelSetting));
+    if (willSelectSms && !smsConfirmed) {
+      requestConfirmation({
+        title: "Select text message channels?",
+        description: `Use text messages for eligible scheduling notifications${scope === "team"
+          ? ` for ${teamName || "this team"}` : " covered by your church defaults"}? This does not authorize delivery or send a message. Church authorization, current consent, and messaging readiness are still required. Changing channels does not resend accepted messages.`,
+        confirmLabel: "Select channels",
+        onConfirm: () => { void save(true); },
+      });
+      return;
+    }
+    const mutation = requestMutation("routine-save");
+    if (!mutation) return;
+    const requestedOwner = mutation.ownerKey;
     setSaveError("");
     setSaveSuccess("");
     try {
@@ -797,7 +936,7 @@ export const SchedulingAutomationPanel = ({
           assignmentConfirmationFollowUpNotificationChannel: confirmationFollowUpChannelDefaultDraft,
           upcomingServiceReminderNotificationChannel: upcomingServiceReminderChannelDefaultDraft,
         });
-        if (ownerKeyRef.current === requestedOwner) {
+        if (isCurrentMutation(mutation)) {
           setData((previous) => previous && dataOwnerKey === requestedOwner
             ? { ...previous, defaults: result.defaults }
             : previous);
@@ -831,7 +970,7 @@ export const SchedulingAutomationPanel = ({
             ? upcomingServiceReminderAfterDays : null,
           revision: currentData.override?.revision || 0,
         });
-        if (ownerKeyRef.current === requestedOwner) {
+        if (isCurrentMutation(mutation)) {
           setData((previous) => previous && dataOwnerKey === requestedOwner ? {
             ...previous,
             override: result.override,
@@ -870,251 +1009,298 @@ export const SchedulingAutomationPanel = ({
         }
       }
     } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
+      if (isCurrentMutation(mutation)) {
         setSaveError(error instanceof Error ? error.message : "Could not save scheduling settings. Your changes are still here.");
       }
     } finally {
-      setSaving(false);
+      finishMutation(mutation);
     }
   };
 
-  const changeAutomationActivation = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const runDefaultMutation = async (
+    kind: MutationKind,
+    operation: () => Promise<{ defaults: SchedulingAutomationResponse["defaults"] }>,
+    fallbackMessage: string,
+  ) => {
+    const mutation = requestMutation(kind, "defaults");
+    if (!mutation) return;
+    setSaveError("");
+    setSaveSuccess("");
+    try {
+      const result = await operation();
+      if (isCurrentMutation(mutation)) {
+        setData((previous) => previous && dataOwnerKey === mutation.ownerKey
+          ? { ...previous, defaults: result.defaults }
+          : previous);
+        setSaveSuccess("Changes saved.");
+      }
+    } catch (error) {
+      if (isCurrentMutation(mutation)) {
+        setSaveError(error instanceof Error ? error.message : fallbackMessage);
+      }
+    } finally {
+      finishMutation(mutation);
+    }
+  };
+
+  const runAvailabilityAutomation = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("activation", () => setAvailabilityAutomation(churchId, {
+      enabled,
+      formCreationEnabled: currentData.defaults.availabilityFormCreationEnabled === true,
+      revision: currentData.defaults.revision,
+      teamId,
+      periodId,
+      confirmAlreadyStarted: enabled,
+    }), "Could not update church availability automation.");
+  };
+
+  const changeAutomationActivation = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.availabilityAutomationEnabled !== true;
+    if (enabled && !teamId) {
+      setSaveError("Select a team and schedule period before enabling church-wide availability automation.");
+      return;
+    }
     if (enabled) {
-      const confirmed = window.confirm(
-        `Enable church-wide availability automation? The selected cycle timeline above shows the ${teamName || "team"} actions for ${periodName(periodId)}. Automatic form creation and email delivery have separate controls. Continue?`,
-      );
-      if (!confirmed) return;
-    }
-    const requestedOwner = ownerKey;
-    setActivationSaving(true);
-    setSaveError("");
-    try {
-      const result = await setAvailabilityAutomation(churchId, {
-        enabled,
-        formCreationEnabled: currentData.defaults.availabilityFormCreationEnabled === true,
-        revision: currentData.defaults.revision,
-        teamId,
-        periodId,
-        confirmAlreadyStarted: enabled,
+      requestConfirmation({
+        title: "Enable church-wide availability automation?",
+        description: `This applies across your church. The ${teamName || "selected team"} timeline for ${periodName(periodId)} is a review aid; team overrides still apply. Form creation and message delivery have separate controls.`,
+        confirmLabel: "Enable automation",
+        onConfirm: () => runAvailabilityAutomation(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update availability automation.");
-      }
-    } finally {
-      setActivationSaving(false);
+    } else {
+      runAvailabilityAutomation(false);
     }
   };
 
-  const changeFormCreationActivation = async () => {
-    if (!currentData || !canManageDefaults) return;
-    const formCreationEnabled = currentData.defaults.availabilityFormCreationEnabled !== true;
-    const automationEnabled = currentData.defaults.availabilityAutomationEnabled === true;
-    if (formCreationEnabled && automationEnabled && !window.confirm(
-      `Enable automatic availability form creation for future eligible cycles? The selected cycle timeline above shows the ${teamName || "team"} actions for ${periodName(periodId)}. Forms and personalized response links may be created. Email delivery remains separately controlled. Continue?`,
-    )) return;
-    const requestedOwner = ownerKey;
-    setActivationSaving(true);
-    setSaveError("");
-    try {
-      const result = await setAvailabilityAutomation(churchId, {
-        enabled: automationEnabled,
-        formCreationEnabled,
-        revision: currentData.defaults.revision,
-        teamId,
-        periodId,
-        confirmAlreadyStarted: formCreationEnabled,
+  const runFormCreationActivation = (formCreationEnabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("form-creation", () => setAvailabilityAutomation(churchId, {
+      enabled: currentData.defaults.availabilityAutomationEnabled === true,
+      formCreationEnabled,
+      revision: currentData.defaults.revision,
+      teamId,
+      periodId,
+      confirmAlreadyStarted: formCreationEnabled,
+    }), "Could not update automatic form creation.");
+  };
+
+  const changeFormCreationActivation = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
+    const enabled = currentData.defaults.availabilityFormCreationEnabled !== true;
+    if (enabled) {
+      requestConfirmation({
+        title: "Enable automatic form creation?",
+        description: "This lets eligible scheduling cycles across your church create availability forms and private response links. It does not send email or text messages, and previously accepted notifications are not replayed.",
+        confirmLabel: "Enable form creation",
+        onConfirm: () => runFormCreationActivation(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update automatic form creation.");
-      }
-    } finally {
-      setActivationSaving(false);
+    } else {
+      runFormCreationActivation(false);
     }
   };
 
-  const changeEmailDelivery = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const runEmailDelivery = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("email-delivery", () => setAvailabilityEmailDelivery(churchId, {
+      enabled,
+      revision: currentData.defaults.revision,
+      confirmed: enabled,
+    }), "Could not update automatic availability email.");
+  };
+
+  const changeEmailDelivery = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.availabilityEmailDeliveryEnabled !== true;
-    if (enabled && !window.confirm(
-      `Enable automatic availability email for eligible volunteers at ${teamName || "this church"}? Emails will contain personalized request links. Provider acceptance will be recorded; inbox delivery cannot be confirmed. Continue?`,
-    )) return;
-    const requestedOwner = ownerKey;
-    setEmailDeliverySaving(true);
-    setSaveError("");
-    try {
-      const result = await setAvailabilityEmailDelivery(churchId, {
-        enabled,
-        revision: currentData.defaults.revision,
-        confirmed: enabled,
+    if (enabled) {
+      requestConfirmation({
+        title: "Enable automatic availability email?",
+        description: "This applies across your church for eligible recipients. Emails include personalized response links; current preferences and delivery checks still apply. Previously accepted messages are not sent again.",
+        confirmLabel: "Enable email delivery",
+        onConfirm: () => runEmailDelivery(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update automatic availability email.");
-      }
-    } finally {
-      setEmailDeliverySaving(false);
+    } else {
+      runEmailDelivery(false);
     }
   };
 
-  const changeDraftPreparation = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const runDraftPreparation = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("draft-preparation", () => setAutomaticDraftPreparation(churchId, {
+      enabled,
+      revision: currentData.defaults.revision,
+    }), "Could not update automatic draft preparation.");
+  };
+
+  const changeDraftPreparation = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.automaticDraftPreparationEnabled !== true;
-    if (enabled && !window.confirm(
-      `Enable automatic draft preparation for future ${teamName || "team"} schedules? Existing assignments stay in place, and leaders still review and publish. Continue?`,
-    )) return;
-    const requestedOwner = ownerKey;
-    setDraftPreparationSaving(true);
-    setSaveError("");
-    try {
-      const result = await setAutomaticDraftPreparation(churchId, {
-        enabled,
-        revision: currentData.defaults.revision,
+    if (enabled) {
+      requestConfirmation({
+        title: "Enable church-wide draft preparation?",
+        description: "Eligible teams can receive an automatically prepared private draft. Existing assignments stay in place, team overrides continue to apply, and leaders still review and publish every schedule.",
+        confirmLabel: "Enable draft preparation",
+        onConfirm: () => runDraftPreparation(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update automatic draft preparation.");
-      }
-    } finally {
-      setDraftPreparationSaving(false);
+    } else {
+      runDraftPreparation(false);
     }
   };
 
-  const changeAssignmentConfirmationFollowUps = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const runAssignmentConfirmationFollowUps = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("assignment-follow-ups", () => setAssignmentConfirmationFollowUps(churchId, {
+      enabled,
+      revision: currentData.defaults.revision,
+      confirmed: enabled,
+    }), "Could not update assignment confirmation follow-ups.");
+  };
+
+  const changeAssignmentConfirmationFollowUps = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled !== true;
-    if (enabled && !window.confirm(
-      `Enable one assignment confirmation follow-up ${Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} calendar days after an eligible initial schedule message is accepted? The selected channel applies to new eligible deliveries only. Existing deliveries are not caught up. Continue?`,
-    )) return;
-    const requestedOwner = ownerKey;
-    setConfirmationFollowUpsSaving(true);
-    setSaveError("");
-    try {
-      const result = await setAssignmentConfirmationFollowUps(churchId, {
-        enabled,
-        revision: currentData.defaults.revision,
-        confirmed: enabled,
+    if (enabled) {
+      requestConfirmation({
+        title: "Enable church-wide assignment follow-ups?",
+        description: `Send one follow-up for eligible unanswered assignments across your church, ${Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} calendar days after an initial message is accepted? Team overrides can change or disable this purpose. Already due deliveries are not caught up.`,
+        confirmLabel: "Enable follow-ups",
+        onConfirm: () => runAssignmentConfirmationFollowUps(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update assignment confirmation follow-ups.");
-      }
-    } finally {
-      setConfirmationFollowUpsSaving(false);
+    } else {
+      runAssignmentConfirmationFollowUps(false);
     }
   };
 
-  const changeUpcomingServiceReminders = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const runUpcomingServiceReminders = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("upcoming-reminders", () => setUpcomingServiceReminders(churchId, {
+      enabled,
+      revision: currentData.defaults.revision,
+      confirmed: enabled,
+    }), "Could not update upcoming service reminders.");
+  };
+
+  const changeUpcomingServiceReminders = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.automaticUpcomingServiceRemindersEnabled !== true;
-    if (enabled && !window.confirm(
-      `Enable one upcoming service reminder ${Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)} calendar days before each eligible service? The selected channel applies to current eligible assignments only; related automatic messages are spaced by 24 hours when the service window allows. Late schedules are not caught up. Provider acceptance will be recorded; inbox delivery cannot be confirmed. Continue?`,
-    )) return;
-    const requestedOwner = ownerKey;
-    setUpcomingServiceRemindersSaving(true);
-    setSaveError("");
-    try {
-      const result = await setUpcomingServiceReminders(churchId, {
-        enabled,
-        revision: currentData.defaults.revision,
-        confirmed: enabled,
+    if (enabled) {
+      requestConfirmation({
+        title: "Enable church-wide service reminders?",
+        description: `Send one reminder ${Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)} church-local calendar days before each eligible service across your church? Team overrides can change or disable this purpose. Late schedules are not caught up; current assignment, consent, and delivery checks still apply.`,
+        confirmLabel: "Enable reminders",
+        onConfirm: () => runUpcomingServiceReminders(true),
       });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update upcoming service reminders.");
-      }
-    } finally {
-      setUpcomingServiceRemindersSaving(false);
+    } else {
+      runUpcomingServiceReminders(false);
     }
   };
 
-  const changePublishedScheduleChannel = async (channel: "off" | "email" | "sms" | "both") => {
-    if (!currentData || !canManageDefaults) return;
-    if (channel !== "off" && !window.confirm(
-      "Use " + (channel === "both" ? "email and text messages" : channel === "sms" ? "text messages" : "email") +
-      " for eligible volunteers when a leader publishes a schedule? This applies to new publications only and does not catch up schedules already published.",
-    )) return;
-    const requestedOwner = ownerKey;
-    setPublishedNotificationsSaving(true);
-    setSaveError("");
-    try {
-      const result = await setAutomaticPublishedScheduleNotifications(churchId, {
-        channel,
-        revision: currentData.defaults.revision,
-        confirmed: channel !== "off",
-      });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update published schedule channels.");
-      }
-    } finally {
-      setPublishedNotificationsSaving(false);
-    }
+  const runPublishedScheduleChannel = (channel: "off" | "email" | "sms" | "both") => {
+    if (!currentData) return;
+    void runDefaultMutation("published-channel", () => setAutomaticPublishedScheduleNotifications(churchId, {
+      channel,
+      revision: currentData.defaults.revision,
+      confirmed: channel !== "off",
+    }), "Could not update published schedule channels.");
   };
 
-  const changeAutomaticSmsAuthorization = async () => {
-    if (!currentData || !canManageDefaults) return;
+  const changePublishedScheduleChannel = (channel: "off" | "email" | "sms" | "both") => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
+    if (channel === "off") {
+      runPublishedScheduleChannel(channel);
+      return;
+    }
+    const channelName = channel === "both" ? "email and text messages" : channel === "sms" ? "text messages" : "email";
+    requestConfirmation({
+      title: "Change church-wide publication notifications?",
+      description: `Use ${channelName} for eligible volunteers after a leader publishes a schedule for any team in your church? This applies to new publications only. Selecting text messages does not authorize delivery; consent and messaging readiness are checked separately.`,
+      confirmLabel: "Save channel",
+      onConfirm: () => runPublishedScheduleChannel(channel),
+    });
+  };
+
+  const runAutomaticSmsAuthorization = (enabled: boolean) => {
+    if (!currentData) return;
+    void runDefaultMutation("sms-authorization", () => setAutomaticSmsDeliveryAuthorization(churchId, {
+      enabled,
+      revision: currentData.defaults.revision,
+      confirmed: enabled,
+    }), "Could not update automatic texting authorization.");
+  };
+
+  const changeAutomaticSmsAuthorization = () => {
+    if (!currentData || !canManageDefaults || mutationPending) return;
     const enabled = currentData.defaults.automaticSmsDeliveryEnabled !== true;
-    if (enabled && !window.confirm(
-      "Authorize automatic texting for purposes where a leader has selected text messages and all current consent and messaging checks pass? This does not select a channel or send catch-up messages.",
-    )) return;
-    const requestedOwner = ownerKey;
-    setPublishedNotificationsSaving(true);
+    requestConfirmation({
+      title: enabled ? "Authorize automatic texting?" : "Revoke automatic texting authorization?",
+      description: enabled
+        ? "Authorize text delivery across your church for purposes with a saved text channel? This does not select channels or send messages. Consent, provider readiness, and delivery checks still apply."
+        : "Revoke church-wide automatic texting authorization? Saved channel choices remain, but automatic text delivery will stop when authorization is checked again.",
+      confirmLabel: enabled ? "Authorize texting" : "Revoke authorization",
+      destructive: !enabled,
+      onConfirm: () => runAutomaticSmsAuthorization(enabled),
+    });
+  };
+
+  const restoreSavedDrafts = () => {
+    if (!currentData) return;
+    const savedDefaults = currentData.defaults;
+    const savedOverride = currentData.override;
+    if (savedDefaults.settings) setDefaultsDraft(cloneSettings(savedDefaults.settings));
+    setOverrideMode(savedOverride?.mode || "inherit");
+    setDraftPreparationMode(savedOverride?.automaticDraftPreparationMode || "inherit");
+    setPublishedChannelSetting(savedOverride?.publishedScheduleNotificationChannelMode === "override"
+      ? savedOverride.publishedScheduleNotificationChannel || "off"
+      : savedOverride?.automaticPublishedScheduleNotificationsMode === "disabled" ? "off" : "inherit");
+    setRequestChannelDefaultDraft((savedDefaults.availabilityRequestNotificationChannel ||
+      (savedDefaults.availabilityEmailDeliveryEnabled ? "email" : "off")) as NotificationChannel);
+    setFollowUpChannelDefaultDraft((savedDefaults.availabilityFollowUpNotificationChannel ||
+      (savedDefaults.availabilityEmailDeliveryEnabled ? "email" : "off")) as NotificationChannel);
+    setRequestTeamChannelSetting(savedOverride?.availabilityRequestNotificationChannelMode === "override"
+      ? savedOverride.availabilityRequestNotificationChannel || "off" : "inherit");
+    setFollowUpTeamChannelSetting(savedOverride?.availabilityFollowUpNotificationChannelMode === "override"
+      ? savedOverride.availabilityFollowUpNotificationChannel || "off" : "inherit");
+    setConfirmationFollowUpsMode(savedOverride?.automaticAssignmentConfirmationFollowUpsMode || "inherit");
+    setConfirmationFollowUpChannelDefaultDraft((savedDefaults.assignmentConfirmationFollowUpNotificationChannel ||
+      (savedDefaults.automaticAssignmentConfirmationFollowUpsEnabled ? "email" : "off")) as NotificationChannel);
+    setConfirmationFollowUpTeamChannelSetting(savedOverride?.assignmentConfirmationFollowUpNotificationChannelMode === "override"
+      ? savedOverride.assignmentConfirmationFollowUpNotificationChannel || "off" : "inherit");
+    setConfirmationFollowUpAfterDays(Number(savedOverride?.automaticAssignmentConfirmationFollowUpAfterDays ||
+      savedDefaults.settings?.assignmentConfirmationFollowUpAfterDays || 3));
+    setUpcomingServiceRemindersMode(savedOverride?.automaticUpcomingServiceRemindersMode || "inherit");
+    setUpcomingServiceReminderChannelDefaultDraft((savedDefaults.upcomingServiceReminderNotificationChannel ||
+      (savedDefaults.automaticUpcomingServiceRemindersEnabled ? "email" : "off")) as NotificationChannel);
+    setUpcomingServiceReminderTeamChannelSetting(savedOverride?.upcomingServiceReminderNotificationChannelMode === "override"
+      ? savedOverride.upcomingServiceReminderNotificationChannel || "off" : "inherit");
+    setUpcomingServiceReminderAfterDays(Number(savedOverride?.automaticUpcomingServiceReminderAfterDays ||
+      savedDefaults.settings?.upcomingServiceReminderAfterDays || 7));
+    setOverrideDraft(cloneSettings(savedOverride?.settings || savedDefaults.settings!));
+    setPreviewError("");
     setSaveError("");
-    try {
-      const result = await setAutomaticSmsDeliveryAuthorization(churchId, {
-        enabled, revision: currentData.defaults.revision, confirmed: enabled,
-      });
-      if (ownerKeyRef.current === requestedOwner) {
-        setData((previous) => previous && dataOwnerKey === requestedOwner
-          ? { ...previous, defaults: result.defaults }
-          : previous);
-      }
-    } catch (error) {
-      if (ownerKeyRef.current === requestedOwner) {
-        setSaveError(error instanceof Error ? error.message : "Could not update automatic SMS authorization.");
-      }
-    } finally {
-      setPublishedNotificationsSaving(false);
-    }
+    setSaveSuccess("");
+  };
+
+  const discardChanges = () => {
+    if (mutationPending || !isDirty || !currentData) return;
+    requestConfirmation({
+      title: "Discard unsaved changes?",
+      description: "This restores the last saved church defaults or team settings. Confirmed activation and authorization changes are saved separately and will not be reversed.",
+      confirmLabel: "Discard changes",
+      destructive: true,
+      onConfirm: restoreSavedDrafts,
+    });
+  };
+
+  const confirmReloadSavedSettings = () => {
+    if (mutationPending || !isDirty) return;
+    requestConfirmation({
+      title: "Reload saved settings?",
+      description: "Reloading replaces your unsaved edits with the latest saved settings from the server.",
+      confirmLabel: "Reload settings",
+      destructive: true,
+      onConfirm: () => { void load(); },
+    });
   };
 
   const isInherit = overrideMode === "inherit";
@@ -1122,6 +1308,11 @@ export const SchedulingAutomationPanel = ({
   const canEditCurrentSettings = scope === "church" ? canManageDefaults : isTeamSettingsEditable;
   const canSaveCurrentSettings = scope === "church" ? canManageDefaults : canManageTeam;
   const selectedTeamOverride = currentData?.override;
+  const savedEffectiveSettings = currentData
+    ? scope === "team" && currentData.override?.mode === "customize"
+      ? currentData.override.settings || currentData.defaults.settings
+      : currentData.defaults.settings
+    : null;
   const churchPublishedChannel = currentData?.defaults.publishedScheduleNotificationChannel ||
     (currentData?.defaults.automaticPublishedScheduleNotificationsEnabled ? "email" : "off");
   const effectivePublishedChannel = publishedChannelSetting === "inherit"
@@ -1130,33 +1321,105 @@ export const SchedulingAutomationPanel = ({
     (currentData?.defaults.availabilityEmailDeliveryEnabled ? "email" : "off");
   const churchFollowUpChannel = currentData?.defaults.availabilityFollowUpNotificationChannel ||
     (currentData?.defaults.availabilityEmailDeliveryEnabled ? "email" : "off");
+  const effectiveRequestChannel = scope === "church"
+    ? requestChannelDefaultDraft
+    : requestTeamChannelSetting === "inherit" ? churchRequestChannel : requestTeamChannelSetting;
+  const effectiveFollowUpChannel = scope === "church"
+    ? followUpChannelDefaultDraft
+    : followUpTeamChannelSetting === "inherit" ? churchFollowUpChannel : followUpTeamChannelSetting;
   const churchConfirmationFollowUpChannel = currentData?.defaults.assignmentConfirmationFollowUpNotificationChannel ||
     (currentData?.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "email" : "off");
   const effectiveConfirmationFollowUpChannel = scope === "church"
     ? confirmationFollowUpChannelDefaultDraft
     : confirmationFollowUpTeamChannelSetting === "inherit"
-      ? currentData?.assignmentNotificationChannels?.assignmentConfirmationFollowUp || churchConfirmationFollowUpChannel
+      ? churchConfirmationFollowUpChannel
       : confirmationFollowUpTeamChannelSetting;
   const churchUpcomingReminderChannel = currentData?.defaults.upcomingServiceReminderNotificationChannel ||
     (currentData?.defaults.automaticUpcomingServiceRemindersEnabled ? "email" : "off");
   const effectiveUpcomingReminderChannel = scope === "church"
     ? upcomingServiceReminderChannelDefaultDraft
     : upcomingServiceReminderTeamChannelSetting === "inherit"
-      ? currentData?.assignmentNotificationChannels?.upcomingServiceReminder || churchUpcomingReminderChannel
+      ? churchUpcomingReminderChannel
       : upcomingServiceReminderTeamChannelSetting;
+  const savedRequestTeamChannel: PublishedChannelSetting = currentData?.override?.availabilityRequestNotificationChannelMode === "override"
+    ? currentData.override.availabilityRequestNotificationChannel || "off" : "inherit";
+  const savedFollowUpTeamChannel: PublishedChannelSetting = currentData?.override?.availabilityFollowUpNotificationChannelMode === "override"
+    ? currentData.override.availabilityFollowUpNotificationChannel || "off" : "inherit";
+  const savedConfirmationTeamChannel: PublishedChannelSetting = currentData?.override?.assignmentConfirmationFollowUpNotificationChannelMode === "override"
+    ? currentData.override.assignmentConfirmationFollowUpNotificationChannel || "off" : "inherit";
+  const savedReminderTeamChannel: PublishedChannelSetting = currentData?.override?.upcomingServiceReminderNotificationChannelMode === "override"
+    ? currentData.override.upcomingServiceReminderNotificationChannel || "off" : "inherit";
+  const requestChannelUnsaved = scope === "church"
+    ? requestChannelDefaultDraft !== churchRequestChannel
+    : requestTeamChannelSetting !== savedRequestTeamChannel;
+  const followUpChannelUnsaved = scope === "church"
+    ? followUpChannelDefaultDraft !== churchFollowUpChannel
+    : followUpTeamChannelSetting !== savedFollowUpTeamChannel;
+  const confirmationChannelUnsaved = scope === "church"
+    ? confirmationFollowUpChannelDefaultDraft !== churchConfirmationFollowUpChannel
+    : confirmationFollowUpTeamChannelSetting !== savedConfirmationTeamChannel;
+  const reminderChannelUnsaved = scope === "church"
+    ? upcomingServiceReminderChannelDefaultDraft !== churchUpcomingReminderChannel
+    : upcomingServiceReminderTeamChannelSetting !== savedReminderTeamChannel;
+  const selectedConfirmationAfterDays = scope === "team" && confirmationFollowUpsMode === "customize"
+    ? confirmationFollowUpAfterDays
+    : Number((scope === "church" ? defaultsDraft : currentData?.defaults.settings)?.assignmentConfirmationFollowUpAfterDays || 3);
+  const selectedReminderAfterDays = scope === "team" && upcomingServiceRemindersMode === "customize"
+    ? upcomingServiceReminderAfterDays
+    : Number((scope === "church" ? defaultsDraft : currentData?.defaults.settings)?.upcomingServiceReminderAfterDays || 7);
+  const requestChannelSource = scope === "church" ? "church default"
+    : requestTeamChannelSetting === "inherit" ? "inherited church default" : "team override";
+  const followUpChannelSource = scope === "church" ? "church default"
+    : followUpTeamChannelSetting === "inherit" ? "inherited church default" : "team override";
+  const confirmationChannelSource = scope === "church" ? "church default"
+    : confirmationFollowUpTeamChannelSetting === "inherit" ? "inherited church default" : "team override";
+  const reminderChannelSource = scope === "church" ? "church default"
+    : upcomingServiceReminderTeamChannelSetting === "inherit" ? "inherited church default" : "team override";
+  const savedPublishedChannelSetting: PublishedChannelSetting = currentData?.override?.publishedScheduleNotificationChannelMode === "override"
+    ? currentData.override.publishedScheduleNotificationChannel || "off"
+    : currentData?.override?.automaticPublishedScheduleNotificationsMode === "disabled" ? "off" : "inherit";
+  const publishedChannelUnsaved = scope === "team" && publishedChannelSetting !== savedPublishedChannelSetting;
+  const cycleAutomationStatus = !currentData?.defaults.availabilityAutomationEnabled
+    ? "Paused because church-wide automation is off"
+    : scope === "team" && overrideMode === "disabled"
+      ? "Cycle planning is disabled for this team"
+      : !currentData?.defaults.availabilityFormCreationEnabled
+        ? "Eligible cycles can run, but automatic form creation is off"
+        : "Available for eligible cycles";
+  const effectiveDraftPreparationEnabled = Boolean(currentData?.defaults.automaticDraftPreparationEnabled) &&
+    !(scope === "team" && draftPreparationMode === "disabled");
+  const confirmationPurposeStatus = scope === "team" && confirmationFollowUpsMode === "disabled"
+    ? "Disabled for this team"
+    : !currentData?.defaults.automaticAssignmentConfirmationFollowUpsEnabled
+      ? "Disabled church-wide"
+      : !currentData?.defaults.availabilityAutomationEnabled
+        ? "Paused because church-wide automation is off" : "Enabled for eligible assignments";
+  const reminderPurposeStatus = scope === "team" && upcomingServiceRemindersMode === "disabled"
+    ? "Disabled for this team"
+    : !currentData?.defaults.automaticUpcomingServiceRemindersEnabled
+      ? "Disabled church-wide"
+      : !currentData?.defaults.availabilityAutomationEnabled
+        ? "Paused because church-wide automation is off" : "Enabled for eligible services";
   const selectionValue = scope;
+  const settingsControlsDisabled = loading || mutationPending || Boolean(pendingConfirmation);
   const changeScope = (nextScope: SettingsScope) => {
-    if (nextScope === scope) return;
-    const applyScopeChange = () => {
-      setScope(nextScope);
-      if (isDirty) void load();
-    };
+    if (nextScope === scope || (nextScope === "team" && !teamId) || mutationPending) return;
     if (isDirty) {
-      if (onRequestDiscard) onRequestDiscard(applyScopeChange);
-      else if (window.confirm("Discard unsaved scheduling changes and switch settings scopes?")) applyScopeChange();
+      const requestedOwner = ownerKey;
+      requestConfirmation({
+        title: "Discard changes and switch settings?",
+        description: "Your unsaved changes will be discarded before showing the other settings scope. Confirmed activation and authorization changes remain saved.",
+        confirmLabel: "Discard and switch",
+        destructive: true,
+        onConfirm: () => {
+          if (ownerKeyRef.current !== requestedOwner) return;
+          restoreSavedDrafts();
+          setScope(nextScope);
+        },
+      });
       return;
     }
-    applyScopeChange();
+    setScope(nextScope);
   };
   const settingsContent = (
         <>
@@ -1166,16 +1429,33 @@ export const SchedulingAutomationPanel = ({
           {!loading && saveError ? <Button variant="tertiary" className="mt-2" onClick={() => void load()}>Retry settings</Button> : null}
         </div> : (
           <div className="space-y-4">
+            <section id="schedule-automation" aria-labelledby="schedule-automation-heading" className="scroll-mt-20 space-y-3">
+              <div>
+                <h2 id="schedule-automation-heading" className="text-base font-semibold text-gray-100">Scheduling automation</h2>
+                <p className="mt-1 text-sm text-gray-300">Choose when availability is collected and draft schedules are prepared. Automatic preparation never publishes a schedule.</p>
+                {scope === "church" && canManageDefaults ? (
+                <p className="mt-1 text-xs text-gray-400">{teamId
+                  ? "Church defaults apply across your church. The selected team and period provide context for the timeline only."
+                  : "Church defaults apply across your church. Cycle timing previews need a team, but these settings are still available without one."}</p>
+                ) : scope === "team" ? (
+                  <p className="mt-1 text-sm text-gray-300">
+                    {overrideMode === "inherit" ? `${teamName || "This team"} uses church defaults for cycle planning.`
+                      : overrideMode === "disabled" ? `Cycle planning is disabled for ${teamName || "this team"}.`
+                        : `Cycle timing is customized for ${teamName || "this team"}.`}
+                  </p>
+                ) : null}
+              </div>
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
               {canManageDefaults ? (
                 <div className="w-full sm:max-w-sm">
                   <Select
-                    label="Settings"
+                    label="Settings scope"
                     value={selectionValue}
                     onChange={(value) => changeScope(value === "church" ? "church" : "team")}
+                    disabled={settingsControlsDisabled}
                     options={[
                       { label: "Church defaults", value: "church" },
-                      { label: "This team", value: "team" },
+                      ...(teamId ? [{ label: "Team settings", value: "team" }] : []),
                     ]}
                   />
                 </div>
@@ -1186,6 +1466,7 @@ export const SchedulingAutomationPanel = ({
                     label="Team scheduling settings"
                     value={overrideMode}
                     onChange={(value) => setOverrideMode(value as OverrideMode)}
+                    disabled={settingsControlsDisabled}
                     options={[
   { label: `Use church default (prepare by day ${currentData?.defaults.settings?.preparationDay || 24})`, value: "inherit" },
                       { label: "Customize for this team", value: "customize" },
@@ -1203,6 +1484,7 @@ export const SchedulingAutomationPanel = ({
                     label="Automatic draft preparation"
                     value={draftPreparationMode}
                     onChange={(value) => setDraftPreparationMode(value as DraftPreparationMode)}
+                    disabled={settingsControlsDisabled}
                     options={[
                       { label: `Use church default (${currentData?.defaults.automaticDraftPreparationEnabled ? "On" : "Off"})`, value: "inherit" },
                       { label: "Disable for this team", value: "disabled" },
@@ -1215,17 +1497,7 @@ export const SchedulingAutomationPanel = ({
               ) : null}
             </div>
 
-            <section id="schedule-automation" aria-labelledby="schedule-automation-heading" className="scroll-mt-20 space-y-2">
-              <h2 id="schedule-automation-heading" className="text-base font-semibold text-gray-100">Scheduling automation</h2>
-              <p className="text-sm text-gray-300">Choose when availability is collected and draft schedules are prepared. WorshipSync never publishes a schedule automatically.</p>
-              {scope === "team" ? (
-                <p className="text-sm text-gray-300">
-                  {overrideMode === "inherit" ? `${teamName || "This team"} uses church defaults for cycle planning.`
-                    : overrideMode === "disabled" ? `Cycle planning is disabled for ${teamName || "this team"}.`
-                      : `Cycle timing is customized for ${teamName || "this team"}.`}
-                </p>
-              ) : null}
-            </section>
+
 
             {scope === "church" && canManageDefaults ? (
               <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
@@ -1243,7 +1515,8 @@ export const SchedulingAutomationPanel = ({
                     variant={currentData.defaults.availabilityAutomationEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeAutomationActivation()}
                     isLoading={activationSaving}
-                    disabled={saving || activationSaving}
+                    disabled={settingsControlsDisabled ||
+                      (!currentData.defaults.availabilityAutomationEnabled && !teamId)}
                   >
                     {currentData.defaults.availabilityAutomationEnabled ? "Disable automation" : "Enable automation"}
                   </Button>
@@ -1251,13 +1524,41 @@ export const SchedulingAutomationPanel = ({
               </div>
             ) : null}
 
+            {scope === "church" && canManageDefaults ? (
+              <ChurchSchedulingPreparationControls
+                defaults={currentData.defaults}
+                disabled={settingsControlsDisabled}
+                formCreationSaving={activationSaving}
+                draftPreparationSaving={draftPreparationSaving}
+                onFormCreationChange={() => void changeFormCreationActivation()}
+                onDraftPreparationChange={() => void changeDraftPreparation()}
+              />
+            ) : null}
+
+            {effectiveForDraft ? (
+              <SettingsFields
+                settings={scope === "church" ? defaultsDraft || effectiveForDraft : overrideMode === "customize"
+                  ? overrideDraft || effectiveForDraft
+                  : defaultsDraft || effectiveForDraft}
+                disabled={!canEditCurrentSettings || settingsControlsDisabled}
+                onChange={(settings) => scope === "church"
+                  ? setDefaultsDraft(settings)
+                  : setOverrideDraft(settings)}
+                validationError={timingValidationError}
+              />
+            ) : null}
+            <p className="text-xs text-gray-400">Church timezone: {serviceTimeZone || "unavailable"}. Scheduling dates use this timezone.</p>
+            <div className="rounded-lg border border-amber-700/60 bg-amber-950/20 px-3 py-2 text-sm text-amber-100">
+              Volunteer responses remain open through the response-deadline date in the church timezone. Review and publication remain manual.
+            </div>
+            </section>
+
             <section id="notification-settings" aria-labelledby="notification-settings-heading" className="scroll-mt-20 space-y-3 border-t border-gray-700 pt-4">
               <div>
                 <h2 id="notification-settings-heading" className="text-base font-semibold text-gray-100">Notifications</h2>
                 <p className="mt-1 text-sm text-gray-300">Choose which updates volunteers and leaders receive. Recipient eligibility is checked when delivery work runs.</p>
                 <p className="mt-1 text-xs text-gray-400">Channel and timing edits save together with Save changes. Turning a notification purpose on or off, and automatic texting authorization, are separate confirmed actions.</p>
               </div>
-            </section>
             <PublishedScheduleSmsReadiness data={currentData} canManageDefaults={canManageDefaults} />
             {canManageDefaults ? (
               <details id="text-message-setup-details" className="rounded-lg border border-gray-700 px-3 py-2" onToggle={(event) => setTextSetupExpanded(event.currentTarget.open)}>
@@ -1272,6 +1573,7 @@ export const SchedulingAutomationPanel = ({
                   label="Published schedule notifications"
                   value={publishedChannelSetting}
                   onChange={(value) => setPublishedChannelSetting(value as PublishedChannelSetting)}
+                  disabled={settingsControlsDisabled}
                   options={[
                     { label: `Use church default (${channelLabel(churchPublishedChannel)})`, value: "inherit" },
                     { label: "Off", value: "off" },
@@ -1281,6 +1583,13 @@ export const SchedulingAutomationPanel = ({
                   ]}
                 />
                 <p className="mt-1 text-sm text-gray-300">This team sends {effectivePublishedChannel === "off" ? "no automatic published schedule messages" : channelLabel(effectivePublishedChannel).toLowerCase()}.</p>
+                <NotificationPurposeSummary purpose="Published schedule notifications"
+                  purposeStatus={effectivePublishedChannel === "off" ? "Disabled for this team" : "Applied after a leader publishes a schedule"}
+                  channel={effectivePublishedChannel as NotificationChannel}
+                  channelSource={publishedChannelSetting === "inherit" ? "inherited church default" : "team override"}
+                  channelUnsaved={publishedChannelUnsaved}
+                  timing="After publication; no date is implied"
+                  deliveryChecks={describeChannelDelivery(effectivePublishedChannel as NotificationChannel, currentData)} />
               </div>
             ) : null}
 
@@ -1290,6 +1599,7 @@ export const SchedulingAutomationPanel = ({
                   label="Assignment confirmation follow-ups"
                   value={confirmationFollowUpsMode}
                   onChange={(value) => setConfirmationFollowUpsMode(value as ConfirmationFollowUpsMode)}
+                  disabled={settingsControlsDisabled}
                   options={[
                     { label: `Use church default (${currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "On" : "Off"})`, value: "inherit" },
                     { label: "Customize timing", value: "customize" },
@@ -1300,7 +1610,7 @@ export const SchedulingAutomationPanel = ({
                   label="Assignment follow-up channel"
                   value={confirmationFollowUpTeamChannelSetting}
                   onChange={(value) => setConfirmationFollowUpTeamChannelSetting(value as PublishedChannelSetting)}
-                  disabled={saving}
+                  disabled={settingsControlsDisabled}
                   options={[
                     { label: `Use church default (${channelLabel(churchConfirmationFollowUpChannel)})`, value: "inherit" },
                     { label: "Off", value: "off" },
@@ -1309,13 +1619,21 @@ export const SchedulingAutomationPanel = ({
                     { label: "Email and text messages", value: "both" },
                   ]}
                 />
-                <p className="mt-1 text-xs text-gray-400">This team sends {effectiveConfirmationFollowUpChannel === "off" ? "no assignment follow-up messages" : channelLabel(effectiveConfirmationFollowUpChannel).toLowerCase()}.</p>
+                <NotificationPurposeSummary purpose="Assignment confirmation follow-ups"
+                  purposeStatus={confirmationPurposeStatus}
+                  channel={effectiveConfirmationFollowUpChannel as NotificationChannel}
+                  channelSource={confirmationChannelSource}
+                  channelUnsaved={confirmationChannelUnsaved}
+                  timing={`${selectedConfirmationAfterDays} days after an eligible initial assignment message is accepted`}
+                  timingUnsaved={scope === "team" && confirmationFollowUpsMode === "customize" &&
+                    selectedConfirmationAfterDays !== Number(currentData.override?.automaticAssignmentConfirmationFollowUpAfterDays || currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)}
+                  deliveryChecks={describeChannelDelivery(effectiveConfirmationFollowUpChannel as NotificationChannel, currentData)} />
                 {confirmationFollowUpsMode === "inherit" ? <p className="text-xs text-gray-400">Using the church timing: {Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)} days after the initial assignment message.</p> : null}
                 {confirmationFollowUpsMode === "customize" ? (
                   <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
                     <span>Follow up after</span>
                     <input aria-label="Team assignment confirmation follow-up days" type="number" min={1} max={14}
-                      value={confirmationFollowUpAfterDays} disabled={saving}
+                      value={confirmationFollowUpAfterDays} disabled={settingsControlsDisabled}
                       onChange={(event) => setConfirmationFollowUpAfterDays(Number(event.target.value))}
                       className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100" />
                     <span>calendar days</span>
@@ -1329,6 +1647,7 @@ export const SchedulingAutomationPanel = ({
                   label="Upcoming service reminders"
                   value={upcomingServiceRemindersMode}
                   onChange={(value) => setUpcomingServiceRemindersMode(value as UpcomingServiceRemindersMode)}
+                  disabled={settingsControlsDisabled}
                   options={[
                     { label: `Use church default (${currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "On" : "Off"})`, value: "inherit" },
                     { label: "Customize timing", value: "customize" },
@@ -1339,7 +1658,7 @@ export const SchedulingAutomationPanel = ({
                   label="Upcoming reminder channel"
                   value={upcomingServiceReminderTeamChannelSetting}
                   onChange={(value) => setUpcomingServiceReminderTeamChannelSetting(value as PublishedChannelSetting)}
-                  disabled={saving}
+                  disabled={settingsControlsDisabled}
                   options={[
                     { label: `Use church default (${channelLabel(churchUpcomingReminderChannel)})`, value: "inherit" },
                     { label: "Off", value: "off" },
@@ -1348,13 +1667,21 @@ export const SchedulingAutomationPanel = ({
                     { label: "Email and text messages", value: "both" },
                   ]}
                 />
-                <p className="mt-1 text-xs text-gray-400">This team sends {effectiveUpcomingReminderChannel === "off" ? "no upcoming service reminders" : channelLabel(effectiveUpcomingReminderChannel).toLowerCase()}.</p>
+                <NotificationPurposeSummary purpose="Upcoming service reminders"
+                  purposeStatus={reminderPurposeStatus}
+                  channel={effectiveUpcomingReminderChannel as NotificationChannel}
+                  channelSource={reminderChannelSource}
+                  channelUnsaved={reminderChannelUnsaved}
+                  timing={`${selectedReminderAfterDays} days before each eligible service`}
+                  timingUnsaved={scope === "team" && upcomingServiceRemindersMode === "customize" &&
+                    selectedReminderAfterDays !== Number(currentData.override?.automaticUpcomingServiceReminderAfterDays || currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)}
+                  deliveryChecks={describeChannelDelivery(effectiveUpcomingReminderChannel as NotificationChannel, currentData)} />
                 {upcomingServiceRemindersMode === "inherit" ? <p className="text-xs text-gray-400">Using the church timing: {Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)} days before each service.</p> : null}
                 {upcomingServiceRemindersMode === "customize" ? (
                   <label className="mt-2 flex items-center gap-2 text-sm text-gray-300">
                     <span>Remind volunteers</span>
                     <input aria-label="Team upcoming service reminder days" type="number" min={1} max={14}
-                      value={upcomingServiceReminderAfterDays} disabled={saving}
+                      value={upcomingServiceReminderAfterDays} disabled={settingsControlsDisabled}
                       onChange={(event) => setUpcomingServiceReminderAfterDays(Number(event.target.value))}
                       className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100" />
                     <span>days before service</span>
@@ -1378,7 +1705,7 @@ export const SchedulingAutomationPanel = ({
                       label="Church upcoming service reminder channel"
                       value={upcomingServiceReminderChannelDefaultDraft}
                       onChange={(value) => setUpcomingServiceReminderChannelDefaultDraft(value as NotificationChannel)}
-                      disabled={saving || upcomingServiceRemindersSaving}
+                      disabled={settingsControlsDisabled}
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
@@ -1387,11 +1714,19 @@ export const SchedulingAutomationPanel = ({
                       ]}
                     />
                     <p className="mt-1 text-xs text-gray-400">Remind volunteers about upcoming services they are scheduled to serve at. Text messages need church authorization, current volunteer consent, and available messaging setup.</p>
+                    <NotificationPurposeSummary purpose="Upcoming service reminders"
+                      purposeStatus={reminderPurposeStatus}
+                      channel={upcomingServiceReminderChannelDefaultDraft}
+                      channelSource="church default"
+                      channelUnsaved={reminderChannelUnsaved}
+                      timing={`${selectedReminderAfterDays} days before each eligible service`}
+                      timingUnsaved={selectedReminderAfterDays !== Number(currentData.defaults.settings?.upcomingServiceReminderAfterDays || 7)}
+                      deliveryChecks={describeChannelDelivery(upcomingServiceReminderChannelDefaultDraft, currentData)} />
                     <label className={`mt-2 flex items-center gap-2 text-sm ${currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "text-gray-300" : "text-gray-400"}`}>
                       <span>Send</span>
                       <input aria-label="Upcoming service reminder lead days" type="number" min={1} max={14}
                         value={defaultsDraft?.upcomingServiceReminderAfterDays ?? 7}
-                        disabled={!defaultsDraft || saving || upcomingServiceRemindersSaving}
+                        disabled={!defaultsDraft || settingsControlsDisabled}
                         onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
                           upcomingServiceReminderAfterDays: Number(event.target.value) })}
                         className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
@@ -1408,7 +1743,7 @@ export const SchedulingAutomationPanel = ({
                     variant={currentData.defaults.automaticUpcomingServiceRemindersEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeUpcomingServiceReminders()}
                     isLoading={upcomingServiceRemindersSaving}
-                    disabled={saving || upcomingServiceRemindersSaving || (!currentData.defaults.automaticUpcomingServiceRemindersEnabled &&
+                    disabled={settingsControlsDisabled || (!currentData.defaults.automaticUpcomingServiceRemindersEnabled &&
                       (!currentData.defaults.availabilityAutomationEnabled ||
                         !hasAuthorizedAssignmentChannel(churchUpcomingReminderChannel, currentData.defaults)))}
                   >
@@ -1418,26 +1753,7 @@ export const SchedulingAutomationPanel = ({
               </div>
             ) : null}
 
-            {scope === "church" && canManageDefaults ? (
-              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <h3 className="font-semibold text-gray-100">Automatic draft preparation</h3>
-                    <p className="mt-1 text-sm text-gray-300">
-                      {currentData.defaults.automaticDraftPreparationEnabled
-                        ? "Enabled for future eligible cycles. Existing assignments stay in place; publication remains manual."
-                        : "Disabled. Availability collection and manual Auto-fill continue independently."}
-                    </p>
-                    <p className="mt-1 text-xs text-gray-400">Uses the preparation date above and church timezone. Email delivery is separate.</p>
-                  </div>
-                  <Button variant={currentData.defaults.automaticDraftPreparationEnabled ? "tertiary" : "primary"}
-                    onClick={() => void changeDraftPreparation()} isLoading={draftPreparationSaving}
-                    disabled={saving || activationSaving || draftPreparationSaving || !currentData.defaults.availabilityAutomationEnabled}>
-                    {currentData.defaults.automaticDraftPreparationEnabled ? "Disable draft preparation" : "Enable draft preparation"}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
+
 
             {scope === "church" && canManageDefaults ? (
               <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
@@ -1454,7 +1770,7 @@ export const SchedulingAutomationPanel = ({
                       label="Church assignment confirmation follow-up channel"
                       value={confirmationFollowUpChannelDefaultDraft}
                       onChange={(value) => setConfirmationFollowUpChannelDefaultDraft(value as NotificationChannel)}
-                      disabled={saving || confirmationFollowUpsSaving}
+                      disabled={settingsControlsDisabled}
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
@@ -1463,11 +1779,19 @@ export const SchedulingAutomationPanel = ({
                       ]}
                     />
                     <p className="mt-1 text-xs text-gray-400">Remind volunteers who have not accepted or declined an assignment. Text messages need church authorization and current volunteer consent; channel changes never resend accepted communication.</p>
+                    <NotificationPurposeSummary purpose="Assignment confirmation follow-ups"
+                      purposeStatus={confirmationPurposeStatus}
+                      channel={confirmationFollowUpChannelDefaultDraft}
+                      channelSource="church default"
+                      channelUnsaved={confirmationChannelUnsaved}
+                      timing={`${selectedConfirmationAfterDays} days after an eligible initial assignment message is accepted`}
+                      timingUnsaved={selectedConfirmationAfterDays !== Number(currentData.defaults.settings?.assignmentConfirmationFollowUpAfterDays || 3)}
+                      deliveryChecks={describeChannelDelivery(confirmationFollowUpChannelDefaultDraft, currentData)} />
                     <label className={`mt-2 flex items-center gap-2 text-sm ${currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "text-gray-300" : "text-gray-400"}`}>
                       <span>Send</span>
                       <input aria-label="Assignment confirmation follow-up days" type="number" min={1} max={14}
                         value={defaultsDraft?.assignmentConfirmationFollowUpAfterDays ?? 3}
-                        disabled={!defaultsDraft || saving || confirmationFollowUpsSaving}
+                        disabled={!defaultsDraft || settingsControlsDisabled}
                         onChange={(event) => defaultsDraft && setDefaultsDraft({ ...defaultsDraft,
                           assignmentConfirmationFollowUpAfterDays: Number(event.target.value) })}
                         className="h-9 w-20 rounded-md border border-gray-600 bg-gray-900 px-2 text-gray-100 disabled:opacity-60" />
@@ -1484,7 +1808,7 @@ export const SchedulingAutomationPanel = ({
                     variant={currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeAssignmentConfirmationFollowUps()}
                     isLoading={confirmationFollowUpsSaving}
-                    disabled={saving || confirmationFollowUpsSaving || (!currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled &&
+                    disabled={settingsControlsDisabled || (!currentData.defaults.automaticAssignmentConfirmationFollowUpsEnabled &&
                       (!currentData.defaults.availabilityAutomationEnabled ||
                         !hasAuthorizedAssignmentChannel(churchConfirmationFollowUpChannel, currentData.defaults)))}
                   >
@@ -1504,7 +1828,7 @@ export const SchedulingAutomationPanel = ({
                       value={currentData.defaults.publishedScheduleNotificationChannel ||
                         (currentData.defaults.automaticPublishedScheduleNotificationsEnabled ? "email" : "off")}
                       onChange={(value) => void changePublishedScheduleChannel(value as "off" | "email" | "sms" | "both")}
-                      disabled={publishedNotificationsSaving}
+                      disabled={settingsControlsDisabled}
                       options={[
                         { label: "Off", value: "off" },
                         { label: "Email", value: "email" },
@@ -1512,14 +1836,20 @@ export const SchedulingAutomationPanel = ({
                         { label: "Email and text messages", value: "both" },
                       ]}
                     />
-                    <p className="mt-2 text-xs text-gray-400">Notify volunteers after a leader publishes a schedule. This applies to new publications only. Text messages need separate church authorization, current volunteer consent, and available messaging setup.</p>
+                <p className="mt-2 text-xs text-gray-400">Notify volunteers after a leader publishes a schedule. This applies to new publications only. Text messages need separate church authorization, current volunteer consent, and available messaging setup.</p>
+                <NotificationPurposeSummary purpose="Published schedule notifications"
+                  purposeStatus={churchPublishedChannel === "off" ? "Disabled because the channel is off" : "Enabled for new publications"}
+                  channel={churchPublishedChannel as NotificationChannel}
+                  channelSource="church default"
+                  timing="After a leader publishes; no date is implied"
+                  deliveryChecks={describeChannelDelivery(churchPublishedChannel as NotificationChannel, currentData)} />
                   </div>
                   <Button
                     id="automatic-sms-authorization"
                     variant={currentData.defaults.automaticSmsDeliveryEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeAutomaticSmsAuthorization()}
                     isLoading={publishedNotificationsSaving}
-                    disabled={saving || publishedNotificationsSaving}
+                    disabled={settingsControlsDisabled}
                   >
                     {currentData.defaults.automaticSmsDeliveryEnabled ? "Revoke automatic texting authorization" : "Authorize automatic texting"}
                   </Button>
@@ -1527,28 +1857,7 @@ export const SchedulingAutomationPanel = ({
               </div>
             ) : null}
 
-            {scope === "church" && canManageDefaults ? (
-              <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div>
-                    <h3 className="font-semibold text-gray-100">Automatic availability form creation</h3>
-                    <p className="mt-1 text-sm text-gray-300">
-                      {currentData.defaults.availabilityFormCreationEnabled
-                        ? "Enabled. With church-wide automation active, eligible cycles can create forms and personalized response links."
-                        : "Disabled. Existing forms remain available, and no new forms are created automatically."}
-                    </p>
-                  </div>
-                  <Button
-                    variant={currentData.defaults.availabilityFormCreationEnabled ? "tertiary" : "primary"}
-                    onClick={() => void changeFormCreationActivation()}
-                    isLoading={activationSaving}
-                    disabled={saving || activationSaving}
-                  >
-                    {currentData.defaults.availabilityFormCreationEnabled ? "Disable form creation" : "Enable form creation"}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
+
 
             {scope === "church" && canManageDefaults ? (
               <div className="rounded-lg border border-gray-700 bg-gray-950/30 px-3 py-3">
@@ -1566,7 +1875,7 @@ export const SchedulingAutomationPanel = ({
                     variant={currentData.defaults.availabilityEmailDeliveryEnabled ? "tertiary" : "primary"}
                     onClick={() => void changeEmailDelivery()}
                     isLoading={emailDeliverySaving}
-                    disabled={saving || activationSaving || emailDeliverySaving ||
+                    disabled={settingsControlsDisabled ||
                       (!currentData.defaults.availabilityEmailDeliveryEnabled && !currentData.defaults.availabilityAutomationEnabled)}
                   >
                     {currentData.defaults.availabilityEmailDeliveryEnabled ? "Disable email delivery" : "Enable email delivery"}
@@ -1585,7 +1894,7 @@ export const SchedulingAutomationPanel = ({
                     onChange={(value) => scope === "church"
                       ? setRequestChannelDefaultDraft(value as Exclude<PublishedChannelSetting, "inherit">)
                       : setRequestTeamChannelSetting(value as PublishedChannelSetting)}
-                    disabled={saving}
+                    disabled={settingsControlsDisabled}
                     options={[
                       ...(scope === "team" ? [{ label: `Use church default (${channelLabel(churchRequestChannel)})`, value: "inherit" }] : []),
                       { label: "Off", value: "off" },
@@ -1600,7 +1909,7 @@ export const SchedulingAutomationPanel = ({
                     onChange={(value) => scope === "church"
                       ? setFollowUpChannelDefaultDraft(value as Exclude<PublishedChannelSetting, "inherit">)
                       : setFollowUpTeamChannelSetting(value as PublishedChannelSetting)}
-                    disabled={saving}
+                    disabled={settingsControlsDisabled}
                     options={[
                       ...(scope === "team" ? [{ label: `Use church default (${channelLabel(churchFollowUpChannel)})`, value: "inherit" }] : []),
                       { label: "Off", value: "off" },
@@ -1611,6 +1920,43 @@ export const SchedulingAutomationPanel = ({
                   />
                 </div>
                 <p className="mt-2 text-xs text-gray-400">Initial requests ask volunteers which upcoming services they can serve at. Follow-ups remind people who have not responded; each message checks current eligibility. Selecting text messages does not authorize delivery. Existing accepted communication is not replayed when channels change. Leader summaries and draft-ready notices are email-only.</p>
+                <NotificationPurposeSummary purpose="Initial availability requests"
+                  purposeStatus={cycleAutomationStatus}
+                  channel={effectiveRequestChannel as NotificationChannel}
+                  channelSource={requestChannelSource}
+                  channelUnsaved={requestChannelUnsaved}
+                  timing={`${effectiveForDraft?.availabilityRequestLeadDays ?? 14} days before schedule preparation`}
+                  timingUnsaved={effectiveForDraft?.availabilityRequestLeadDays !== savedEffectiveSettings?.availabilityRequestLeadDays}
+                  deliveryChecks={describeChannelDelivery(effectiveRequestChannel as NotificationChannel, currentData)} />
+                <NotificationPurposeSummary purpose="Availability follow-ups for nonresponders"
+                  purposeStatus={cycleAutomationStatus}
+                  channel={effectiveFollowUpChannel as NotificationChannel}
+                  channelSource={followUpChannelSource}
+                  channelUnsaved={followUpChannelUnsaved}
+                  timing={`${effectiveForDraft?.followUpAfterDays ?? 3} days after the initial availability request`}
+                  timingUnsaved={effectiveForDraft?.followUpAfterDays !== savedEffectiveSettings?.followUpAfterDays}
+                  deliveryChecks={describeChannelDelivery(effectiveFollowUpChannel as NotificationChannel, currentData)} />
+                <NotificationPurposeSummary purpose="Leader response summary"
+                  purposeStatus={!currentData.defaults.availabilityAutomationEnabled
+                    ? "Paused because church-wide automation is off"
+                    : currentData.defaults.availabilityEmailDeliveryEnabled
+                      ? "Email enabled for eligible cycles" : "Disabled by the church email delivery setting"}
+                  channel={currentData.defaults.availabilityEmailDeliveryEnabled ? "email" : "off"}
+                  channelSource="shared church email delivery setting"
+                  timing={`After the follow-up window (${effectiveForDraft?.followUpAfterDays ?? 3} days) plus ${effectiveForDraft?.leaderSummaryAfterDays ?? 3} days`}
+                  timingUnsaved={effectiveForDraft?.followUpAfterDays !== savedEffectiveSettings?.followUpAfterDays ||
+                    effectiveForDraft?.leaderSummaryAfterDays !== savedEffectiveSettings?.leaderSummaryAfterDays}
+                  deliveryChecks={describeChannelDelivery("email", currentData)} />
+                <NotificationPurposeSummary purpose="Draft-ready notice for leaders"
+                  purposeStatus={!currentData.defaults.availabilityAutomationEnabled
+                    ? "Paused because church-wide automation is off"
+                    : currentData.defaults.availabilityEmailDeliveryEnabled && effectiveDraftPreparationEnabled
+                      ? "Email enabled when eligible draft preparation completes"
+                      : "Not active with the current automation and email settings"}
+                  channel={currentData.defaults.availabilityEmailDeliveryEnabled ? "email" : "off"}
+                  channelSource="shared church email delivery setting"
+                  timing="When an eligible draft preparation completes; no fixed date is implied"
+                  deliveryChecks={describeChannelDelivery("email", currentData)} />
               </div>
             ) : null}
 
@@ -1625,78 +1971,72 @@ export const SchedulingAutomationPanel = ({
               <p className="text-sm text-gray-300">Customize the schedule timing for {teamName}.</p>
             ) : null}
 
-            {effectiveForDraft ? (
-              <SettingsFields
-                settings={scope === "church" ? defaultsDraft || effectiveForDraft : overrideMode === "customize"
-                  ? overrideDraft || effectiveForDraft
-                  : defaultsDraft || effectiveForDraft}
-                disabled={!canEditCurrentSettings}
-                onChange={(settings) => scope === "church"
-                  ? setDefaultsDraft(settings)
-                  : setOverrideDraft(settings)}
-                validationError={timingValidationError}
-              />
-            ) : null}
 
-            <div className="rounded-lg border border-amber-700/60 bg-amber-950/20 px-3 py-2 text-sm text-amber-100">
-              Volunteer responses remain open through the response-deadline date in the church timezone. Review and publication remain manual.
-            </div>
+
+
+
+
+            {saveError && !data ? <Button variant="tertiary" onClick={() => void load()}>Retry settings</Button> : null}
+
+            </section>
+
             {!savedView && preview?.requestTiming?.eligible === false ? (
               <p role="status" className="text-sm text-amber-200">{preview.requestTiming.reason}</p>
             ) : null}
-
-            {previewError ? <p role="alert" className="text-sm text-red-300">{previewError}</p> : null}
-            {saveError ? <p role="alert" className="text-sm text-red-300">{saveError}</p> : null}
-            {saveError && !data ? <Button variant="tertiary" onClick={() => void load()}>Retry settings</Button> : null}
-
             <section id="scheduling-timeline" aria-labelledby="scheduling-timeline-heading" className="scroll-mt-20 space-y-3 border-t border-gray-700 pt-4">
               <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 id="scheduling-timeline-heading" className="text-base font-semibold text-gray-100">Scheduling timeline · {periodName(periodId)}</h2>
-                <p className="text-xs text-gray-400">{serviceTimeZone || "Church timezone unavailable"} · {effectiveForDraft?.localExecutionTime || "09:00"}</p>
+                <h2 id="scheduling-timeline-heading" className="text-base font-semibold text-gray-100">Scheduling timeline - {periodName(periodId)}</h2>
+                <p className="text-xs text-gray-400">{serviceTimeZone || "Church timezone unavailable"}</p>
               </div>
               {savedView ? (
                 <div className="space-y-2">
                   <h3 className="font-semibold text-gray-100">Current saved cycle</h3>
-                  <Timeline plan={savedView} serviceTimeZone={serviceTimeZone}
+                  <p className="text-sm text-gray-300">Saved execution time: {snapshot?.effectiveConfiguration.localExecutionTime || "not recorded"} - {snapshot?.serviceTimeZone || serviceTimeZone || "church timezone unavailable"}</p>
+                  <Timeline plan={savedView} serviceTimeZone={snapshot?.serviceTimeZone || serviceTimeZone}
                     onAuthorizeCatchUp={canManageDefaults ? (action) => void authorizeCatchUp(action) : undefined}
                     onAuthorizePreparation={canManageDefaults ? (action) => void authorizePreparation(action) : undefined}
-                    catchUpActionId={catchUpActionId} />
+                    catchUpActionId={catchUpActionId} isSavedCycle mutationsDisabled={settingsControlsDisabled} />
                   <p className="text-xs text-gray-400">This cycle keeps its original settings and actions. Timing changes do not recalculate it. Delivery readiness and authorization are checked again for work that has not finished.</p>
                 </div>
               ) : null}
               <div className="space-y-2 border-t border-gray-700 pt-3">
-                <h3 className="font-semibold text-gray-100">{isDirty ? "Unsaved settings preview" : "Settings preview"}</h3>
-                <p className="text-sm text-gray-300">Preview only · nothing is scheduled or changed until the cycle is created. Timing changes apply when a future cycle is created; they do not rewrite the saved cycle above.</p>
-                {preview ? <Timeline plan={preview} serviceTimeZone={serviceTimeZone} /> : (
-                  <p role="status" className="text-sm text-gray-400">{loading ? "Loading the saved cycle…"
-                    : timingValidationError ? "Fix the timing above to preview these settings."
-                      : "Calculating preview…"}</p>
+                <h3 className="font-semibold text-gray-100">Cycle timing preview</h3>
+                <p className="text-sm text-gray-300">This preview reflects scheduling timing and the cycle-planning mode above. Notification channels and service-relative rules are shown separately in Notifications. Nothing is saved or scheduled by this preview; changes apply to a future cycle and never rewrite the saved cycle above.</p>
+                {!teamId ? (
+                  <p role="status" className="text-sm text-amber-200">Select a team to calculate its cycle timing preview. Church defaults can still be reviewed and saved across your church.</p>
+                ) : preview ? <Timeline plan={preview} serviceTimeZone={preview.cycle.serviceTimeZone} /> : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p role="status" className="text-sm text-gray-400">{loading ? "Loading saved scheduling settings..."
+                      : timingValidationError ? "Fix the timing above to preview this cycle."
+                        : previewState === "failed" ? previewError || "The cycle timing preview is unavailable."
+                          : previewState === "ready" ? "No preview data was returned."
+                            : "Calculating cycle timing..."}</p>
+                    {previewState === "failed" ? (
+                      <Button variant="tertiary" onClick={() => setPreviewRetryCount((count) => count + 1)}>Retry preview</Button>
+                    ) : null}
+                  </div>
                 )}
               </div>
             </section>
-
-            <div className="flex flex-wrap justify-end gap-2 border-t border-gray-700 pt-3">
-              <TeamsNavigationLink
-                path="/teams-and-services/schedules"
-                className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium text-gray-300 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
-              >
-                Back to schedules
-              </TeamsNavigationLink>
-              <p aria-live="polite" className="mr-auto self-center text-sm text-gray-300">
-                {isDirty ? "Unsaved changes" : saveSuccess || (currentData ? "All changes saved" : "")}
-              </p>
-              {canSaveCurrentSettings && isDirty ? (
-                <Button variant="primary" onClick={() => void save()} isLoading={saving} disabled={saving || Boolean(timingValidationError)}>
-                  Save changes
-                </Button>
-              ) : null}
-            </div>
+            <SchedulingSettingsActionBar
+              isDirty={isDirty}
+              isSaving={saving}
+              mutationsDisabled={settingsControlsDisabled}
+              canSave={canSaveCurrentSettings}
+              canDiscard={Boolean(currentData)}
+              successMessage={saveSuccess}
+              errorMessage={saveError}
+              timingValidationError={timingValidationError}
+              onSave={() => void save()}
+              onDiscard={discardChanges}
+              onReload={confirmReloadSavedSettings}
+            />
           </div>
         )}
         </>
       );
 
-  if (!teamId) return null;
+  if (presentation === "summary" && !teamId) return null;
 
   if (presentation === "summary") {
     const settingsPath = `/teams-and-services/scheduling?teamId=${encodeURIComponent(teamId)}&period=${encodeURIComponent(periodId)}`;
@@ -1721,11 +2061,11 @@ export const SchedulingAutomationPanel = ({
           {!summaryLoading && summaryPlan && nextAction ? (
             <p className={`text-xs ${needsAttention ? "text-amber-200" : "text-gray-300"}`}>
               {needsAttention ? "An automation action needs attention." : nextAction.state === "manual"
-                ? "Leader review and publication are next."
+                ? "Publication status is not tracked in this cycle. Check the schedule workspace."
                 : `Next: ${actionTitles[nextAction.actionType] || "automation action"}${actionDate ? ` · ${actionDate}` : ""} · ${getTimelineActionStatus(nextAction).toLowerCase()}.`}
             </p>
           ) : null}
-          {!summaryLoading && summaryPlan && !nextAction ? <p className="text-xs text-gray-400">No upcoming automatic actions. A leader still reviews and publishes.</p> : null}
+          {!summaryLoading && summaryPlan && !nextAction ? <p className="text-xs text-gray-400">No upcoming automatic actions are shown. Check the schedules workspace for publication status.</p> : null}
           {!summaryLoading && !summaryError && !summaryPlan ? <p className="text-xs text-gray-400">No saved automation cycle for this period.</p> : null}
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -1734,6 +2074,10 @@ export const SchedulingAutomationPanel = ({
           </TeamsNavigationLink>
           <TeamsNavigationLink path={`${settingsPath}#schedule-automation`} className="text-sm font-medium text-cyan-300 underline underline-offset-2">
             Settings
+          </TeamsNavigationLink>
+          <TeamsNavigationLink path={`/teams-and-services/schedules?teamId=${encodeURIComponent(teamId)}&period=${encodeURIComponent(periodId)}`}
+            className="text-sm font-medium text-cyan-300 underline underline-offset-2">
+            Open schedule workspace
           </TeamsNavigationLink>
         </div>
       </section>
@@ -1744,7 +2088,7 @@ export const SchedulingAutomationPanel = ({
     <div className="flex w-full flex-col gap-5 text-gray-100">
       <header className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-700 pb-4">
         <div className="min-w-0">
-          <p className="text-xs font-medium uppercase tracking-wide text-cyan-200">Teams and Services · {teamName || "Team"}</p>
+          <p className="text-xs font-medium uppercase tracking-wide text-cyan-200">Teams and Services · {canManageDefaults && !teamId ? "Church defaults" : teamName || "Team"}</p>
           <h1 className="mt-1 text-xl font-semibold text-white sm:text-2xl">Scheduling automation</h1>
           <p className="mt-1 max-w-3xl text-sm leading-6 text-gray-300">Set when WorshipSync prepares availability requests and draft schedules, choose notification channels, and review this cycle. All dates use {serviceTimeZone || "the church timezone"}; publication always needs a leader.</p>
         </div>
@@ -1754,12 +2098,27 @@ export const SchedulingAutomationPanel = ({
       </header>
 
       <nav aria-label="Scheduling settings sections" className="flex flex-wrap gap-2 border-b border-gray-700 pb-3">
-        <a href="#schedule-automation" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling automation</a>
-        <a href="#notification-settings" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Notifications</a>
-        <a href="#scheduling-timeline" className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling timeline</a>
+        <Link to={{ pathname: location.pathname, search: location.search, hash: "#schedule-automation" }} className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling automation</Link>
+        <Link to={{ pathname: location.pathname, search: location.search, hash: "#notification-settings" }} className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Notifications</Link>
+        <Link to={{ pathname: location.pathname, search: location.search, hash: "#scheduling-timeline" }} className="rounded-md px-3 py-2 text-sm font-medium text-gray-200 hover:bg-gray-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400">Scheduling timeline</Link>
       </nav>
 
       {settingsContent}
+      <ConfirmDialog
+        open={Boolean(pendingConfirmation && pendingConfirmation.ownerKey === ownerKey)}
+        title={pendingConfirmation?.title}
+        description={pendingConfirmation?.description}
+        confirmLabel={pendingConfirmation?.confirmLabel || "Confirm"}
+        destructive={pendingConfirmation?.destructive}
+        busy={false}
+        onCancel={() => setPendingConfirmation(null)}
+        onConfirm={() => {
+          const confirmation = pendingConfirmation;
+          setPendingConfirmation(null);
+          if (confirmation?.ownerKey !== ownerKeyRef.current) return;
+          confirmation.onConfirm();
+        }}
+      />
     </div>
   );
 };

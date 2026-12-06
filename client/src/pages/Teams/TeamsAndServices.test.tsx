@@ -34,6 +34,7 @@ import {
   getNotificationIntents,
   getTeamsBootstrap,
   getSchedulingAutomation,
+  previewSchedulingCycle,
   listServicePlans,
   sendTeamSchedule,
   publishTeamSchedule,
@@ -186,6 +187,7 @@ jest.mock("../../api/auth", () => ({
   searchTeamRosterCandidates: jest.fn().mockResolvedValue({ candidates: [] }),
   getTeamsBootstrap: jest.fn(),
   getSchedulingAutomation: jest.fn().mockResolvedValue({ success: true, savedCycle: null, savedActions: [] }),
+  previewSchedulingCycle: jest.fn(),
   getChurchMessagingStatus: jest.fn().mockResolvedValue({
     success: true,
     messaging: {
@@ -275,6 +277,8 @@ jest.mock("../../context/churchServiceTimeZone", () => ({
 }));
 
 const mockGetTeamsBootstrap = jest.mocked(getTeamsBootstrap);
+const mockGetSchedulingAutomation = jest.mocked(getSchedulingAutomation);
+const mockPreviewSchedulingCycle = jest.mocked(previewSchedulingCycle);
 const mockGetTeamScheduleDetail = jest.mocked(getTeamScheduleDetail);
 const mockGetTeamSchedulePublicLink = jest.mocked(getTeamSchedulePublicLink);
 const mockEnsureTeamScheduleForPeriod = jest.mocked(ensureTeamScheduleForPeriod);
@@ -465,6 +469,63 @@ const baseBootstrap: TestTeamsBootstrap = {
   services: [],
   schedules: [],
 };
+
+const schedulingSettings = {
+  frequency: "monthly" as const,
+  preparationDay: 24,
+  availabilityRequestLeadDays: 14,
+  followUpAfterDays: 3,
+  leaderSummaryAfterDays: 3,
+  availabilityResponseLeadDays: 3 as const,
+  upcomingServiceReminderAfterDays: 7,
+  localExecutionTime: "09:00",
+  publicationPolicy: "manual" as const,
+};
+
+const schedulingAutomationResponse = (teamId: string | null) => ({
+  success: true,
+  churchId: "church-1",
+  team: teamId ? { teamId, name: teamId === "team-main" ? "Main Team" : "Second Team" } : null,
+  serviceTimeZone: "America/New_York",
+  defaults: {
+    settingsId: "church-defaults",
+    churchId: "church-1",
+    teamId: null,
+    scopeType: "church_defaults",
+    settings: schedulingSettings,
+    revision: 1,
+    availabilityAutomationEnabled: false,
+    availabilityFormCreationEnabled: false,
+    availabilityEmailDeliveryEnabled: false,
+    availabilityRequestNotificationChannel: "off",
+    availabilityFollowUpNotificationChannel: "off",
+    assignmentConfirmationFollowUpNotificationChannel: "off",
+    upcomingServiceReminderNotificationChannel: "off",
+    automaticPublishedScheduleNotificationsEnabled: false,
+    automaticAssignmentConfirmationFollowUpsEnabled: false,
+    automaticUpcomingServiceRemindersEnabled: false,
+    automaticDraftPreparationEnabled: false,
+    automaticSmsDeliveryEnabled: false,
+  },
+  override: teamId ? {
+    settingsId: `override-${teamId}`,
+    churchId: "church-1",
+    teamId,
+    scopeType: "team_override",
+    mode: "inherit",
+    settings: null,
+    revision: 0,
+  } : null,
+  effective: {
+    mode: "inherit",
+    enabled: true,
+    settings: schedulingSettings,
+    configurationRevision: "church:1",
+    source: "church",
+  },
+  savedCycle: null,
+  savedActions: [],
+}) as unknown as Awaited<ReturnType<typeof getSchedulingAutomation>>;
 
 const scheduleBootstrap: TestTeamsBootstrap = {
   success: true,
@@ -791,6 +852,7 @@ describe("Teams", () => {
       import("./pages/TeamsMicrophonesPage"),
       import("./pages/TeamsPlansPage"),
       import("./pages/TeamsSchedulesPage"),
+      import("./pages/SchedulingSettingsPage"),
       import("./pages/TeamsMembersPage"),
       import("./pages/TeamsPositionsPage"),
       import("./pages/TeamsFormsPage"),
@@ -818,6 +880,16 @@ describe("Teams", () => {
     mockGetTeamsBootstrap.mockResolvedValue(
       asTeamsBootstrapResponse(baseBootstrap),
     );
+    mockPreviewSchedulingCycle.mockResolvedValue({
+      success: true,
+      preview: {
+        cycle: { serviceTimeZone: "America/New_York" },
+        actions: [],
+        requestTiming: null,
+      },
+      savedCycle: null,
+      isUnsavedPreview: true,
+    } as unknown as Awaited<ReturnType<typeof previewSchedulingCycle>>);
     mockListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
     mockGetServicePlanMicrophones.mockResolvedValue({
       success: true,
@@ -1235,8 +1307,119 @@ describe("Teams", () => {
       hasBroadTeamsReadAccess: true,
     });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team’s scheduling settings/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team is unavailable or you don’t have edit access/i);
     expect(jest.mocked(getSchedulingAutomation)).not.toHaveBeenCalled();
+  });
+
+  it("lets scoped leaders switch among only the teams they can edit", async () => {
+    const user = userEvent.setup();
+    const secondTeam = { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] };
+    const hiddenTeam = { teamId: "team-hidden", churchId: "church-1", name: "Hidden Team", memberIds: [] };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [...baseBootstrap.teams, secondTeam, hiddenTeam],
+    }));
+    mockGetSchedulingAutomation.mockImplementation(async (_churchId, options) =>
+      schedulingAutomationResponse(options?.teamId || null));
+    renderTeams("/teams-and-services/scheduling?teamId=team-main&period=2026-12", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => ["team-main", "team-second"].includes(teamId)),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    const teamSelect = await screen.findByRole("combobox", { name: /^Team/ });
+    await user.click(teamSelect);
+    expect(await screen.findByRole("option", { name: "Main Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Hidden Team" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Second Team" }));
+    await waitFor(() => expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "team-second", periodId: "2026-12", includeActivity: false,
+    }));
+  });
+
+  it("protects unsaved settings when changing the selected team", async () => {
+    const user = userEvent.setup();
+    const secondTeam = { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] };
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [...baseBootstrap.teams, secondTeam],
+    }));
+    mockGetSchedulingAutomation.mockImplementation(async (_churchId, options) =>
+      schedulingAutomationResponse(options?.teamId || null));
+    renderTeams("/teams-and-services/scheduling?teamId=team-main&period=2026-12", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    const teamSelect = await screen.findByRole("combobox", { name: /^Team/ });
+    const preparationDay = await screen.findByRole("spinbutton", { name: "Prepare the schedule by day" });
+    await user.clear(preparationDay);
+    await user.type(preparationDay, "20");
+    await user.click(teamSelect);
+    await user.click(await screen.findByRole("option", { name: "Second Team" }));
+
+    const confirmSwitch = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(confirmSwitch).toHaveTextContent(/discard them and leave/i);
+    await user.click(within(confirmSwitch).getByRole("button", { name: "Stay" }));
+    expect(mockGetSchedulingAutomation).not.toHaveBeenCalledWith("church-1", {
+      teamId: "team-second", periodId: "2026-12", includeActivity: false,
+    });
+    expect(screen.getByRole("spinbutton", { name: "Prepare the schedule by day" })).toHaveValue(20);
+  });
+
+  it("does not show a team selector to a leader with one editable team", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({
+      ...baseBootstrap,
+      teams: [
+        ...baseBootstrap.teams,
+        { teamId: "team-second", churchId: "church-1", name: "Second Team", memberIds: [] },
+      ],
+    }));
+    mockGetSchedulingAutomation.mockResolvedValue(schedulingAutomationResponse("team-main"));
+    renderTeams("/teams-and-services/scheduling", {
+      canEditTeams: false,
+      canEditTeam: jest.fn((teamId: string) => teamId === "team-main"),
+      canViewServices: false,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    await waitFor(() => expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "team-main", periodId: expect.any(String), includeActivity: false,
+    }));
+    expect(screen.queryByRole("combobox", { name: "Team" })).not.toBeInTheDocument();
+  });
+
+  it("keeps church defaults available to administrators before any teams exist", async () => {
+    mockGetTeamsBootstrap.mockResolvedValue(asTeamsBootstrapResponse({ ...baseBootstrap, teams: [] }));
+    mockGetSchedulingAutomation.mockResolvedValue(schedulingAutomationResponse(null));
+    renderTeams("/teams-and-services/scheduling", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByText("Church defaults · no teams have been created yet")).toBeInTheDocument();
+    expect(mockGetSchedulingAutomation).toHaveBeenCalledWith("church-1", {
+      teamId: "", periodId: expect.any(String), includeActivity: false,
+    });
+    expect(await screen.findByText(/Select a team to calculate its cycle timing preview/)).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "Prepare the schedule by day" })).toBeEnabled();
+  });
+
+  it("rejects an administrator's stale team link instead of loading another team's settings", async () => {
+    renderTeams("/teams-and-services/scheduling?teamId=team-deleted", {
+      canEditTeams: true,
+      canEditTeam: jest.fn(() => true),
+      canViewServices: true,
+      hasBroadTeamsReadAccess: true,
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/requested team is unavailable/i);
+    expect(mockGetSchedulingAutomation).not.toHaveBeenCalled();
   });
 
   it(

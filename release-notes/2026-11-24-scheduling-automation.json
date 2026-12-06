@@ -3,5 +3,5 @@
   "date": "2026-11-24",
   "type": "improved",
   "title": "Scheduling automation settings",
-  "description": "Churches can configure monthly scheduling, notification channels, and timing on a dedicated page; authorized team leaders can review inherited settings, customize permitted team overrides, and inspect saved cycles and previews."
+  "description": "Churches can configure scheduling, notification channels, and timing on a dedicated page. Leaders can switch among authorized teams, review inherited settings and saved cycles, and safely save or discard changes."
 }

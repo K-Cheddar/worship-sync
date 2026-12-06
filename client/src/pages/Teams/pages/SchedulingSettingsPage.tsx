@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import Select from "../../../components/Select/Select";
 import SchedulingAutomationPanel from "../components/SchedulingAutomationPanel";
@@ -42,8 +42,12 @@ const SchedulingSettingsPage = () => {
     [canEditTeam, canEditTeams, pageData.teams],
   );
   const requestedTeamId = searchParams.get("teamId") || "";
-  const selectedTeam = editableTeams.find((team) => team.teamId === requestedTeamId) ||
-    (requestedTeamId && !canEditTeams ? undefined : editableTeams[0]);
+  const [saving, setSavingState] = useState(false);
+  const selectedTeam = requestedTeamId
+    ? editableTeams.find((team) => team.teamId === requestedTeamId)
+    : editableTeams[0];
+  const invalidRequestedTeam = Boolean(requestedTeamId && !selectedTeam);
+  const churchDefaultsWithoutTeams = canEditTeams && editableTeams.length === 0 && !requestedTeamId;
   const teamId = selectedTeam?.teamId || "";
   const periodId = /^\d{4}-(0[1-9]|1[0-2])$/.test(searchParams.get("period") || "")
     ? searchParams.get("period") as string
@@ -65,13 +69,24 @@ const SchedulingSettingsPage = () => {
   };
 
   const setDirty = useCallback((isDirty: boolean) => setDirtySource("scheduling-settings", isDirty), [setDirtySource]);
-  const setSaving = useCallback((isSaving: boolean) => setSavingSource("scheduling-settings", isSaving), [setSavingSource]);
+  const setSaving = useCallback((isSaving: boolean) => {
+    setSavingState(isSaving);
+    setSavingSource("scheduling-settings", isSaving);
+  }, [setSavingSource]);
   useEffect(() => () => {
     setDirtySource("scheduling-settings", false);
     setSavingSource("scheduling-settings", false);
   }, [setDirtySource, setSavingSource]);
 
-  if (!selectedTeam) {
+  if (invalidRequestedTeam) {
+    return (
+      <main className="mx-auto w-full max-w-6xl px-3 py-4 sm:px-6 sm:py-6" role="alert">
+        The requested team is unavailable or you don’t have edit access. Choose a team you can manage from Teams and Services.
+      </main>
+    );
+  }
+
+  if (!selectedTeam && !churchDefaultsWithoutTeams) {
     return (
       <main className="p-4" role="alert">
         {requestedTeamId && !canEditTeams
@@ -83,18 +98,21 @@ const SchedulingSettingsPage = () => {
 
   return (
     <main className="mx-auto w-full max-w-6xl px-3 py-4 sm:px-6 sm:py-6">
-      <div className="mb-4 grid grid-cols-1 gap-3 rounded-lg border border-gray-700 bg-gray-950/30 p-3 sm:grid-cols-[minmax(12rem,1fr)_minmax(10rem,0.65fr)]">
-        {canEditTeams ? (
+      <div className="mb-4 grid grid-cols-1 gap-3 border-b border-gray-700 pb-4 sm:grid-cols-[minmax(12rem,1fr)_minmax(10rem,0.65fr)]">
+        {editableTeams.length > 1 ? (
           <Select
-            label="Configuration scope"
+            label="Team"
             value={teamId}
             onChange={handleTeamChange}
+            disabled={saving}
             options={editableTeams.map((team) => ({ label: team.name, value: team.teamId }))}
           />
-        ) : (
+        ) : selectedTeam ? (
           <div className="self-end pb-2 text-sm text-gray-200">
             Team settings <span className="font-semibold">{selectedTeam.name}</span>
           </div>
+        ) : (
+          <p className="self-end pb-2 text-sm text-gray-300">Church defaults · no teams have been created yet</p>
         )}
         <label className="flex flex-col gap-1 text-sm text-gray-200">
           <span>Schedule period</span>
@@ -102,6 +120,7 @@ const SchedulingSettingsPage = () => {
             type="month"
             aria-label="Schedule period"
             value={periodId}
+            disabled={saving}
             onChange={(event) => handlePeriodChange(event.target.value)}
             className="h-10 rounded-md border border-gray-600 bg-gray-900 px-3 text-gray-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-400"
           />
@@ -110,15 +129,14 @@ const SchedulingSettingsPage = () => {
       <SchedulingAutomationPanel
         churchId={churchId}
         teamId={teamId}
-        teamName={selectedTeam.name}
+        teamName={selectedTeam?.name || ""}
         periodId={periodId}
         existingScheduleStatus="Open the schedules workspace to review saved assignments for this period."
         serviceTimeZone={serviceTimeZone}
-        canManageTeam={canEditTeam(teamId)}
+        canManageTeam={selectedTeam ? canEditTeam(teamId) : false}
         canManageDefaults={canEditTeams}
         onUnsavedChangesChange={setDirty}
         onSavingChange={setSaving}
-        onRequestDiscard={requestDiscardAction}
       />
     </main>
   );
