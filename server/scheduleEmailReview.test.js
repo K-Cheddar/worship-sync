@@ -1,26 +1,44 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import {
   createScheduleEmailReviewToken,
+  legacyScheduleEmailReviewSnapshot,
+  scheduleEmailDestinationFingerprint,
+  scheduleEmailReviewFingerprint,
   scheduleEmailReviewSnapshot,
   verifyScheduleEmailReviewToken,
 } from "./scheduleEmailReview.js";
 
 const secret = "unit-test-only-schedule-review-secret";
 
-test("schedule email review binds an exact audience and expires after five minutes", () => {
+test("schedule email review v2 binds its private review digest and exact audience for five minutes", () => {
   const now = Date.parse("2026-12-06T12:00:00.000Z");
   const token = createScheduleEmailReviewToken({ secret, now, payload: {
     churchId: "church-a", scheduleId: "schedule-a", actorUid: "leader-a",
-    scheduleSnapshot: "snapshot-a", memberIds: ["member-b", "member-a", "member-a"],
+    scheduleSnapshot: "snapshot-a", reviewId: "review-a", reviewFingerprint: "digest-a",
+    memberIds: ["member-b", "member-a", "member-a"],
   } });
-  assert.deepEqual(verifyScheduleEmailReviewToken({ token, secret, now }), {
-    v: 1, churchId: "church-a", scheduleId: "schedule-a", actorUid: "leader-a",
-    scheduleSnapshot: "snapshot-a", memberIds: ["member-a", "member-b"], expiresAt: now + 5 * 60_000,
-  });
+  const payload = verifyScheduleEmailReviewToken({ token, secret, now });
+  assert.deepEqual(payload, { v: 2, churchId: "church-a", scheduleId: "schedule-a", actorUid: "leader-a",
+    scheduleSnapshot: "snapshot-a", reviewId: "review-a", reviewFingerprint: "digest-a", channel: "email",
+    memberIds: ["member-a", "member-b"], expiresAt: now + 5 * 60_000 });
   assert.equal(verifyScheduleEmailReviewToken({ token, secret, now: now + 5 * 60_000 }), null);
   assert.equal(verifyScheduleEmailReviewToken({ token, secret: "other-secret", now }), null);
   assert.equal(verifyScheduleEmailReviewToken({ token: `${token}x`, secret, now }), null);
+  assert.throws(() => createScheduleEmailReviewToken({ secret, now, payload: {
+    churchId: "church-a", scheduleId: "schedule-a", actorUid: "leader-a", scheduleSnapshot: "snapshot-a",
+    reviewId: "review-a", reviewFingerprint: "digest-a", memberIds: Array.from({ length: 201 }, (_, index) => `member-${index}`),
+  } }));
+});
+
+test("legacy v1 schedule email review tokens remain verifiable", () => {
+  const now = Date.parse("2026-12-06T12:00:00.000Z");
+  const payload = { v: 1, churchId: "church-a", scheduleId: "schedule-a", actorUid: "leader-a",
+    scheduleSnapshot: "legacy-snapshot", memberIds: ["member-a"], expiresAt: now + 60_000 };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signature = crypto.createHmac("sha256", secret).update(encoded).digest("base64url");
+  assert.deepEqual(verifyScheduleEmailReviewToken({ token: `${encoded}.${signature}`, secret, now }), payload);
 });
 
 test("schedule email snapshots are stable to object key order and change when a reviewed assignment changes", () => {
@@ -28,4 +46,15 @@ test("schedule email snapshots are stable to object key order and change when a 
   const same = { occurrences: [{ name: "Sunday", occurrenceId: "occurrence" }], assignments: { occurrence: { position: "member" } }, teamId: "t", churchId: "c", scheduleId: "s" };
   assert.equal(scheduleEmailReviewSnapshot(first), scheduleEmailReviewSnapshot(same));
   assert.notEqual(scheduleEmailReviewSnapshot(first), scheduleEmailReviewSnapshot({ ...same, assignments: { occurrence: { position: "other-member" } } }));
+  assert.notEqual(legacyScheduleEmailReviewSnapshot(first), legacyScheduleEmailReviewSnapshot({ ...first, updatedAt: "later" }));
+});
+
+test("schedule email fingerprints bind recipient destinations and message details without exposing them", () => {
+  const first = scheduleEmailDestinationFingerprint({ secret, email: " Leader@Example.org " });
+  assert.equal(first, scheduleEmailDestinationFingerprint({ secret, email: "leader@example.org" }));
+  assert.notEqual(first, scheduleEmailDestinationFingerprint({ secret, email: "other@example.org" }));
+  const digest = scheduleEmailReviewFingerprint({ secret, value: { assignments: [{ position: "Keys", service: "Sunday" }] } });
+  assert.equal(digest, scheduleEmailReviewFingerprint({ secret, value: { assignments: [{ service: "Sunday", position: "Keys" }] } }));
+  assert.notEqual(digest, scheduleEmailReviewFingerprint({ secret, value: { assignments: [{ position: "Keys", service: "Easter" }] } }));
+  assert.equal(first.includes("leader@example.org"), false);
 });

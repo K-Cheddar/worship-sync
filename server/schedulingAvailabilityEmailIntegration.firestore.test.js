@@ -1433,7 +1433,7 @@ test("published schedule email prepares durably, groups private assignments, rec
       subject: scheduleId, occurrence: `first#${positionId}::2`, createdAt: now.toISOString(),
     });
 
-    const run = (mode) => runSchedulingAutomationProcessor({ mode, churchId, teamId, periodId: "2026-12", limit: 10,
+    const run = (mode, limit = 10, periodId = "2026-12") => runSchedulingAutomationProcessor({ mode, churchId, teamId, periodId, limit,
       processorStateNamespace: namespace, now: () => new Date(now) });
     const dryRun = await run("dry-run");
     assert.ok(dryRun.actions.some((row) => row.actionType === "published_schedule_assignment_notification"));
@@ -1687,7 +1687,10 @@ test("published schedule email prepares durably, groups private assignments, rec
       "unpublishing prevents an in-flight accepted notification from being resent");
 
     const routeScheduleId = `${scheduleId}-publication-route`;
+    const routeServiceStart = new Date(Date.now() + 60 * 60_000);
     const routeSchedule = { ...schedule, scheduleId: routeScheduleId, published: false,
+      occurrences: [{ ...schedule.occurrences[0], serviceDate: routeServiceStart.toISOString().slice(0, 10),
+        startsAt: routeServiceStart.toISOString() }],
       source: "generated-period", generatedPeriodKey: "controlled-publication-recovery",
       assignments: { first: { [`${positionId}::1`]: { primaryMemberId: alexId } } } };
     await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).set(routeSchedule);
@@ -1745,6 +1748,19 @@ test("published schedule email prepares durably, groups private assignments, rec
         body: { memberIds }, query: {} }, response);
       return response;
     };
+    const authorizeManualRoute = async (targetScheduleId, reviewToken) => {
+      const response = makeResponse();
+      await authHandlers.authorizeTeamScheduleEmail({ params: { churchId, scheduleId: targetScheduleId },
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
+        body: { reviewToken }, query: {} }, response);
+      return response;
+    };
+    const emailOperationsRoute = async (targetScheduleId) => {
+      const response = makeResponse();
+      await authHandlers.getTeamScheduleEmailOperations({ params: { churchId, scheduleId: targetScheduleId },
+        headers: {}, session: adminSession, body: {}, query: {} }, response);
+      return response;
+    };
 
     const originalSettings = (await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).get()).data();
     await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
@@ -1781,16 +1797,171 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(scopedReview.payload.recipients.some((row) => Object.hasOwn(row, "email")), false,
       "the review projection does not expose email addresses");
     const callsBeforeScopedSend = acceptedProviderCalls.length;
+    const providerCallsBeforeScopedSend = providerCalls.length;
     const tamperedScopedReview = await sendManualRoute(scopedReviewScheduleId, `${scopedReview.payload.reviewToken}x`);
     assert.equal(tamperedScopedReview.statusCode, 409);
     assert.equal(acceptedProviderCalls.length, callsBeforeScopedSend,
-      "a modified review credential cannot dispatch messages");
-    const scopedSend = await sendManualRoute(scopedReviewScheduleId, scopedReview.payload.reviewToken);
-    assert.equal(scopedSend.statusCode, 200, JSON.stringify(scopedSend.payload));
-    assert.equal(scopedSend.payload.notified, 1,
-      "the reviewed recipient scope is enforced even when another person is assigned");
-    assert.equal(acceptedProviderCalls.length, callsBeforeScopedSend + 1);
-    assert.equal(acceptedProviderCalls.at(-1)?.to, "manual-shared@example.com");
+      "the legacy synchronous endpoint rejects the new durable review token without dispatching");
+    const tamperedQueue = await authorizeManualRoute(scopedReviewScheduleId, `${scopedReview.payload.reviewToken}x`);
+    assert.equal(tamperedQueue.statusCode, 409);
+    assert.equal(providerCalls.length, providerCallsBeforeScopedSend,
+      "a modified review credential cannot queue or dispatch messages");
+    const scopedQueue = await authorizeManualRoute(scopedReviewScheduleId, scopedReview.payload.reviewToken);
+    assert.equal(scopedQueue.statusCode, 200, JSON.stringify(scopedQueue.payload));
+    assert.equal(scopedQueue.payload.operation.progress.queued, 1);
+    assert.equal(providerCalls.length, providerCallsBeforeScopedSend,
+      "confirmation creates durable work without calling the provider inline");
+    const durableScopedOperation = await db.collection(COLLECTIONS.teamSchedulingActions)
+      .doc(scopedQueue.payload.operation.operationId).get();
+    assert.equal(durableScopedOperation.exists, true);
+    assert.equal(durableScopedOperation.data().recipientScopes.length, 1,
+      "the durable action preserves the reviewed recipient scope even when another person is assigned");
+    assert.equal(JSON.stringify(durableScopedOperation.data()).includes("manual-shared@example.com"), false,
+      "the durable action stores an HMAC destination fingerprint rather than an email address");
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(durableScopedOperation.id)
+      .update({ dueAt: now.toISOString() });
+    await run("live");
+    const scopedStatus = await emailOperationsRoute(scopedReviewScheduleId);
+    assert.equal(scopedStatus.statusCode, 200, JSON.stringify(scopedStatus.payload));
+    assert.equal(scopedStatus.payload.operations[0].progress.accepted, 1);
+    assert.equal(scopedStatus.payload.operations[0].recipients[0].status, "accepted");
+    assert.equal(JSON.stringify(scopedStatus.payload).includes("manual-shared@example.com"), false,
+      "operation status does not expose recipient email addresses");
+    assert.equal(acceptedProviderCalls.slice(callsBeforeScopedSend).some((call) => call.to === "manual-shared@example.com"), true);
+
+    const adminMembershipRef = db.collection(COLLECTIONS.memberships).doc(`${churchId}_${adminUserId}`);
+    const laterSchedule = (targetScheduleId, name, assignments, assignmentTimes) => ({
+      ...schedule,
+      scheduleId: targetScheduleId,
+      name,
+      startDate: "2099-01-01",
+      endDate: "2099-01-31",
+      occurrences: [{ ...schedule.occurrences[0], serviceDate: "2099-01-04", startsAt: "2099-01-04T15:00:00.000Z" }],
+      assignments: { first: assignments },
+      primaryAssignmentCreatedAt: { first: assignmentTimes },
+      guests: [],
+      responses: {},
+    });
+
+    const permissionReviewScheduleId = `${scheduleId}-durable-permission-recheck`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(permissionReviewScheduleId).set(laterSchedule(
+      permissionReviewScheduleId,
+      "Durable permission recheck",
+      { [`${positionId}::1`]: { primaryMemberId: alexId } },
+      { [`${positionId}::1`]: now.toISOString() },
+    ));
+    const permissionReview = await reviewManualRoute(permissionReviewScheduleId, [alexId]);
+    assert.equal(permissionReview.statusCode, 200, JSON.stringify(permissionReview.payload));
+    const permissionQueue = await authorizeManualRoute(permissionReviewScheduleId, permissionReview.payload.reviewToken);
+    assert.equal(permissionQueue.statusCode, 200, JSON.stringify(permissionQueue.payload));
+    const permissionActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(permissionQueue.payload.operation.operationId);
+    await permissionActionRef.update({ dueAt: now.toISOString() });
+    const beforePermissionRecheck = providerCalls.length;
+    await adminMembershipRef.update({ role: "member", "permissions.teams": "view" });
+    await run("live", 10, "2099-01");
+    await adminMembershipRef.update({ role: "admin", "permissions.teams": "edit" });
+    const permissionStatus = await emailOperationsRoute(permissionReviewScheduleId);
+    assert.equal(permissionStatus.payload.operations[0].recipients[0].status, "suppressed",
+      "durable delivery suppresses a queued recipient after the operator loses send permission");
+    assert.equal(providerCalls.length, beforePermissionRecheck,
+      "a queued operation does not call the provider after permission is revoked");
+
+    const batchMemberIds = Array.from({ length: 14 }, (_, index) => `published-email-batch-${index}-${suffix}`);
+    const batchAssignmentCells = Object.fromEntries(batchMemberIds.map((memberId, index) =>
+      [`${positionId}::${index + 1}`, { primaryMemberId: memberId }]));
+    const batchAssignmentTimes = Object.fromEntries(batchMemberIds.map((memberId, index) =>
+      [`${positionId}::${index + 1}`, now.toISOString()]));
+    const batchScheduleId = `${scheduleId}-durable-batch`;
+    const batchSchedule = laterSchedule(batchScheduleId, "Durable batched email", batchAssignmentCells, batchAssignmentTimes);
+    const currentTeamSnapshot = await db.collection(COLLECTIONS.teams).doc(teamId).get();
+    const currentTeamMemberIds = currentTeamSnapshot.data().memberIds || [];
+    await db.collection(COLLECTIONS.teams).doc(teamId).update({ memberIds: [...new Set([...currentTeamMemberIds, ...batchMemberIds])] });
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(batchScheduleId).set(batchSchedule),
+      ...batchMemberIds.map((memberId, index) => db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({
+        memberId, churchId, firstName: `Batch${index + 1}`, lastName: "Volunteer",
+        email: `manual-batch-${suffix}-${index + 1}@example.com`, archivedAt: null,
+      })),
+    ]);
+    const batchReview = await reviewManualRoute(batchScheduleId, batchMemberIds);
+    assert.equal(batchReview.statusCode, 200, JSON.stringify(batchReview.payload));
+    assert.equal(batchReview.payload.selectedMemberIds.length, 14);
+    const batchQueue = await authorizeManualRoute(batchScheduleId, batchReview.payload.reviewToken);
+    assert.equal(batchQueue.statusCode, 200, JSON.stringify(batchQueue.payload));
+    assert.equal(batchQueue.payload.operation.progress.queued, 14);
+    const batchActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(batchQueue.payload.operation.operationId);
+    await batchActionRef.update({ dueAt: now.toISOString() });
+    const batchRecipients = new Set(batchMemberIds.map((_, index) => `manual-batch-${suffix}-${index + 1}@example.com`));
+    const batchCalls = () => providerCalls.filter((call) => batchRecipients.has(call.to));
+    await run("live", 10, "2099-01");
+    assert.equal(batchCalls().length, 12,
+      "the first worker batch sends the existing per-action maximum and keeps the remaining recipients queued");
+    let batchStatus = await emailOperationsRoute(batchScheduleId);
+    assert.equal(batchStatus.payload.operations[0].state, "retryable_failure",
+      "remaining queued recipients are not picked up in the same processor invocation");
+    assert.equal(batchStatus.payload.operations[0].progress.accepted, 12);
+    assert.equal(batchStatus.payload.operations[0].progress.queued, 2);
+    const queuedRecipientsBeforeNextBatch = batchStatus.payload.operations[0].recipients.filter((row) => row.status === "queued");
+    assert.equal(queuedRecipientsBeforeNextBatch.length, 2);
+    const recipientChangedBeforeNextBatch = queuedRecipientsBeforeNextBatch[0];
+    const assignmentChangedBeforeNextBatch = queuedRecipientsBeforeNextBatch[1];
+    const changedContact = `changed-after-review-${suffix}@example.com`;
+    await db.collection(COLLECTIONS.teamRosterMembers).doc(recipientChangedBeforeNextBatch.memberId)
+      .update({ email: changedContact });
+    const batchScheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(batchScheduleId);
+    const batchScheduleBeforeAssignmentChange = (await batchScheduleRef.get()).data();
+    const changedCellKey = Object.entries(batchScheduleBeforeAssignmentChange.assignments.first)
+      .find(([, cell]) => cell.primaryMemberId === assignmentChangedBeforeNextBatch.memberId)?.[0];
+    assert.ok(changedCellKey);
+    const changedAt = now.toISOString();
+    await batchScheduleRef.update({
+      assignments: { ...batchScheduleBeforeAssignmentChange.assignments, first: {
+        ...batchScheduleBeforeAssignmentChange.assignments.first,
+        [changedCellKey]: { primaryMemberId: samId },
+      } },
+      primaryAssignmentCreatedAt: { ...batchScheduleBeforeAssignmentChange.primaryAssignmentCreatedAt, first: {
+        ...batchScheduleBeforeAssignmentChange.primaryAssignmentCreatedAt.first,
+        [changedCellKey]: changedAt,
+      } },
+    });
+    now = new Date(now.getTime() + 31_000);
+    await run("live", 10, "2099-01");
+    batchStatus = await emailOperationsRoute(batchScheduleId);
+    assert.equal(batchCalls().length, 12,
+      "the next worker batch suppresses recipients whose contact or assignment changed after approval");
+    assert.equal(batchStatus.payload.operations[0].progress.accepted, 12);
+    assert.equal(batchStatus.payload.operations[0].progress.suppressed, 2);
+    assert.equal(providerCalls.some((call) => call.to === changedContact), false,
+      "a changed post-review email address never receives the queued message");
+    assert.equal(batchStatus.payload.operations[0].recipients.find((row) => row.memberId === assignmentChangedBeforeNextBatch.memberId)?.reason,
+      "assignment_changed_before_dispatch");
+    assert.equal(batchStatus.payload.operations[0].state, "completed");
+    await run("live", 10, "2099-01");
+    assert.equal(batchCalls().length, 12, "replaying a completed batch operation does not duplicate provider sends");
+
+    const uncertainScheduleId = `${scheduleId}-durable-uncertain`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(uncertainScheduleId).set(laterSchedule(
+      uncertainScheduleId,
+      "Durable uncertain outcome",
+      { [`${positionId}::1`]: { primaryMemberId: uncertainId } },
+      { [`${positionId}::1`]: now.toISOString() },
+    ));
+    const uncertainReview = await reviewManualRoute(uncertainScheduleId, [uncertainId]);
+    assert.equal(uncertainReview.statusCode, 200, JSON.stringify(uncertainReview.payload));
+    const uncertainQueue = await authorizeManualRoute(uncertainScheduleId, uncertainReview.payload.reviewToken);
+    assert.equal(uncertainQueue.statusCode, 200, JSON.stringify(uncertainQueue.payload));
+    await db.collection(COLLECTIONS.teamSchedulingActions).doc(uncertainQueue.payload.operation.operationId)
+      .update({ dueAt: now.toISOString() });
+    const callsBeforeUncertainOperation = providerCalls.length;
+    await run("live", 10, "2099-01");
+    const uncertainStatus = await emailOperationsRoute(uncertainScheduleId);
+    assert.equal(uncertainStatus.payload.operations[0].state, "review_required");
+    assert.equal(uncertainStatus.payload.operations[0].progress.needsReview, 1,
+      "an uncertain provider outcome is held for review rather than automatically resent");
+    assert.equal(providerCalls.length, callsBeforeUncertainOperation + 1);
+    await run("live", 10, "2099-01");
+    assert.equal(providerCalls.length, callsBeforeUncertainOperation + 1,
+      "a review-needed outcome cannot produce another automatic provider attempt");
     manualProviderEnteredCount = 0;
     manualProviderExpectedCalls = 3;
     const manualProviderEnteredPromise = new Promise((resolve) => { manualProviderEntered = resolve; });
@@ -1804,7 +1975,6 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(overlappingManualSend.statusCode, 200, JSON.stringify(overlappingManualSend.payload));
     assert.equal(providerCalls.length - providerCallsBeforeManual, 3,
       "manual assignment claims serialize overlapping requests across each member slot");
-    const adminMembershipRef = db.collection(COLLECTIONS.memberships).doc(`${churchId}_${adminUserId}`);
     await adminMembershipRef.update({ role: "member", "permissions.teams": "view" });
     const revokedOperatorSend = await sendManualRoute(manualSharedScheduleId);
     assert.equal(revokedOperatorSend.statusCode, 403,
@@ -1936,7 +2106,11 @@ test("published schedule email prepares durably, groups private assignments, rec
       "manual delivery stays deduplicated after the automatic action completes");
 
     const expiredScheduleId = `${scheduleId}-expired-ineligible`;
-    const expiredSchedule = { ...schedule, scheduleId: expiredScheduleId, occurrences: [schedule.occurrences[0]],
+    const expiredServiceStart = new Date(Date.now() + 60 * 60_000);
+    const expiredServiceDate = expiredServiceStart.toISOString().slice(0, 10);
+    const expiredSchedule = { ...schedule, scheduleId: expiredScheduleId, startDate: expiredServiceDate,
+      endDate: expiredServiceDate, occurrences: [{ ...schedule.occurrences[0], serviceDate: expiredServiceDate,
+        startsAt: expiredServiceStart.toISOString() }],
       assignments: { first: { [`${positionId}::2`]: { primaryMemberId: accountlessId } } }, guests: [], responses: {} };
     const expiredAction = makePublishedAction(expiredSchedule);
     await Promise.all([
@@ -1948,15 +2122,16 @@ test("published schedule email prepares durably, groups private assignments, rec
       .where("operationId", "==", expiredAction.actionId).get();
     assert.equal(expiredIntentQuery.size, 1);
     const expiredIntentDoc = expiredIntentQuery.docs[0];
+    const expiredIntentRef = db.collection(COLLECTIONS.notificationIntents).doc(expiredIntentDoc.id);
     const originalClaimToken = `interrupted-${suffix}`;
     const expiredIntentAt = new Date(now.getTime() - 60_000).toISOString();
     const expiredCoverageRefs = expiredIntentDoc.data().assignmentCoverage.map((slot) =>
       db.collection(COLLECTIONS.notificationDeliveries).doc(slot.id));
+    await expiredIntentRef.update({ status: "sending", claimToken: originalClaimToken,
+      sendLeaseExpiresAt: expiredIntentAt, failureClassification: null });
+    await Promise.all(expiredCoverageRefs.map((ref) => ref.set({ status: "sending", claimToken: originalClaimToken,
+        sendLeaseExpiresAt: expiredIntentAt }, { merge: true })));
     await Promise.all([
-      expiredIntentDoc.ref.update({ status: "sending", claimToken: originalClaimToken,
-        sendLeaseExpiresAt: expiredIntentAt, failureClassification: null }),
-      ...expiredCoverageRefs.map((ref) => ref.set({ status: "sending", claimToken: originalClaimToken,
-        sendLeaseExpiresAt: expiredIntentAt }, { merge: true })),
       db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ archivedAt: now.toISOString() }),
       db.collection(COLLECTIONS.teamSchedules).doc(expiredScheduleId).update({ published: false }),
       db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredAction.actionId).update({ state: "claimed",
@@ -1966,19 +2141,19 @@ test("published schedule email prepares durably, groups private assignments, rec
     const expiredRecovery = await run("live");
     assert.ok(expiredRecovery.summary.reviewRequired >= 1);
     assert.equal(providerCalls.length, callsBeforeExpiredRecovery);
-    assert.equal((await expiredIntentDoc.ref.get()).data().status, "unknown",
+    assert.equal((await expiredIntentRef.get()).data().status, "unknown",
       "an expired send is recovered before recipient eligibility and publication reconciliation");
     assert.equal((await expiredCoverageRefs[0].get()).data().status, "unknown");
     assert.equal((await db.collection(COLLECTIONS.teamSchedulingActions).doc(expiredAction.actionId).get()).data().state,
       "review_required", "unpublication does not hide an unresolved provider outcome");
     const expiredCoverageSnapshots = await Promise.all(expiredCoverageRefs.map((ref) => ref.get()));
-    const acceptedLateReceipt = await acceptScheduleAssignmentEmail({ db, ref: expiredIntentDoc.ref,
+    const acceptedLateReceipt = await acceptScheduleAssignmentEmail({ db, ref: expiredIntentRef,
       coverageRows: expiredIntentDoc.data().assignmentCoverage.map((slot, index) => ({ ...slot,
         ref: expiredCoverageRefs[index], deliveryKey: expiredCoverageSnapshots[index].data().deliveryKey,
       })), recipientId: accountlessId, claimToken: originalClaimToken,
       providerMessageId: "late-provider-acceptance", timestamp: () => now.toISOString() });
     assert.equal(acceptedLateReceipt, true);
-    assert.equal((await expiredIntentDoc.ref.get()).data().status, "sent");
+    assert.equal((await expiredIntentRef.get()).data().status, "sent");
     assert.equal((await expiredCoverageRefs[0].get()).data().status, "sent");
     await db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ archivedAt: null });
 
@@ -2040,10 +2215,13 @@ test("published schedule email prepares durably, groups private assignments, rec
       "an expired manual fence parks its durable delivery claim without provider retry");
 
     const pastFutureScheduleId = `${scheduleId}-past-and-future`;
+    const upcomingServiceStart = new Date(Date.now() + 60 * 60_000);
+    const upcomingServiceDate = upcomingServiceStart.toISOString().slice(0, 10);
     const pastFutureSchedule = { ...schedule, scheduleId: pastFutureScheduleId,
+      startDate: upcomingServiceDate, endDate: upcomingServiceDate,
       occurrences: [
         { ...schedule.occurrences[0], occurrenceId: "past", name: "Past Rehearsal", startsAt: "2026-11-20T15:00:00.000Z" },
-        schedule.occurrences[0],
+        { ...schedule.occurrences[0], serviceDate: upcomingServiceDate, startsAt: upcomingServiceStart.toISOString() },
       ], assignments: { past: { [`${positionId}::1`]: { primaryMemberId: alexId } },
         first: { [`${positionId}::1`]: { primaryMemberId: alexId } } }, guests: [], responses: {} };
     const pastFutureAction = makePublishedAction(pastFutureSchedule);

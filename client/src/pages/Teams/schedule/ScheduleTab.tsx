@@ -8222,6 +8222,7 @@ const ScheduleTab = ({
                   coverageError={scheduleCoverageRefreshError}
                   permissionScope={notificationPermissionScope}
                   canOpenMessagesWorkspace={canOpenMessagesWorkspace}
+                  showManualEmailOperationStatus
                   onOpenMessagesWorkspace={onOpenMessagesWorkspace}
                   open={scheduleMessagesOpen}
                   onOpenChange={setScheduleMessagesOpen}

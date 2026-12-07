@@ -107,8 +107,42 @@ try {
           text: `Hi ${recipientName},\n\nYou are scheduled for Sunday service. View your personal response link: [private link].\n\nThank you!`,
           assignmentCount: selectedMemberIds[0] === "member-grace" ? 2 : 1,
         } : null,
-        maxRecipientsPerAction: 12,
+        maxRecipientsPerAction: 200,
+        reviewExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
       }) });
+      return;
+    }
+    if (pathname.includes("/email-operations")) {
+      if (request.method() === "POST") {
+        const selectedIds = emailRows.filter((row) => row.eligible).map((row) => row.memberId);
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+          success: true,
+          operation: {
+            operationId: "fixture-email-operation", state: "pending",
+            authorizedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: "", retryAt: "",
+            progress: { total: selectedIds.length, accepted: 0, alreadyCovered: 0, queued: selectedIds.length,
+              processing: 0, waitingToRetry: 0, suppressed: 0, failed: 0, needsReview: 0 },
+            recipients: emailRows.filter((row) => selectedIds.includes(row.memberId)).map((row) => ({
+              memberId: row.memberId, memberName: row.memberName, status: "queued",
+            })),
+          },
+        }) });
+      } else if (pathname.endsWith("/email-operations")) {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ success: true, operations: [] }) });
+      } else {
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+          success: true,
+          operation: {
+            operationId: "fixture-email-operation", state: "pending",
+            authorizedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: "", retryAt: "",
+            progress: { total: 2, accepted: 0, alreadyCovered: 0, queued: 2, processing: 0,
+              waitingToRetry: 0, suppressed: 0, failed: 0, needsReview: 0 },
+            recipients: emailRows.filter((row) => row.eligible).map((row) => ({
+              memberId: row.memberId, memberName: row.memberName, status: "queued",
+            })),
+          },
+        }) });
+      }
       return;
     }
     if (pathname.endsWith("/initial-sms-recipients")) {
@@ -199,21 +233,30 @@ try {
     await page.screenshot({ path: resolve(screenshotDirectory, `email-recipients-${width}.png`) });
   }
   await dialog.getByRole("button", { name: "Review email" }).click();
-  await dialog.getByRole("button", { name: "Confirm and send email" }).waitFor();
-  assert.match(await dialog.innerText(), /Email provider acceptance is recorded per recipient/);
+  await dialog.getByRole("button", { name: "Confirm and queue email" }).waitFor();
+  assert.match(await dialog.innerText(), /provider acceptance does not confirm inbox delivery/i);
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.waitForTimeout(450);
-    assert.ok(await dialog.getByRole("button", { name: "Confirm and send email" }).isVisible());
+    assert.ok(await dialog.getByRole("button", { name: "Confirm and queue email" }).isVisible());
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `email preview has no horizontal overflow at ${width}px`);
     await page.screenshot({ path: resolve(screenshotDirectory, `email-preview-${width}.png`) });
   }
   await page.setViewportSize({ width: 390, height: 844 });
-  const emailConfirmButton = dialog.getByRole("button", { name: "Confirm and send email" });
+  const emailConfirmButton = dialog.getByRole("button", { name: "Confirm and queue email" });
   await page.waitForTimeout(450);
   const emailConfirmBounds = await emailConfirmButton.boundingBox();
   assert.ok(emailConfirmBounds && emailConfirmBounds.y + emailConfirmBounds.height <= 844, `email confirmation action stays visible on a phone-sized viewport: ${JSON.stringify(emailConfirmBounds)}`);
   await page.screenshot({ path: resolve(screenshotDirectory, "email-confirm-action-390.png") });
+  await emailConfirmButton.click();
+  await dialog.getByRole("status").filter({ hasText: "Schedule email status · Queued" }).waitFor();
+  await dialog.getByText("2 schedule email notifications are queued.").waitFor();
+  assert.equal(apiCalls.filter(({ method, pathname }) => method === "POST" && pathname.endsWith("/email-operations")).length, 1,
+    "explicit confirmation creates a durable operation through the queue endpoint");
+  assert.equal(apiCalls.filter(({ pathname }) => pathname.endsWith("/send")).length, 0,
+    "the browser flow no longer dispatches email synchronously");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "queued status has no horizontal overflow on mobile");
+  await page.screenshot({ path: resolve(screenshotDirectory, "email-queued-390.png") });
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
   assert.equal(await trigger.evaluate((button) => button === document.activeElement), true, "Escape restores focus to the send trigger");
@@ -260,7 +303,7 @@ try {
   assert.equal(apiCalls.filter(({ pathname }) => pathname.endsWith("/send")).length, 0, "email review never sends without confirmation");
   assert.equal(apiCalls.filter(({ pathname }) => pathname.endsWith("/dispatch")).length, 0, "SMS review never dispatches without confirmation");
   assert.deepEqual(errors, []);
-  console.log("PASS unified send workflow: chooser at 360, 390, 768, 1024, 1280, and 1920px; email and SMS selection and review; provider-unavailable status; no horizontal overflow; Escape focus restoration; no sends dispatched");
+  console.log("PASS unified send workflow: chooser at 360, 390, 768, 1024, 1280, and 1920px; durable email queue confirmation; SMS selection and review; provider-unavailable status; no horizontal overflow; Escape focus restoration; no synchronous email send");
   console.log(JSON.stringify({ screenshots: screenshotDirectory, layouts, apiCalls }, null, 2));
 } finally {
   await browser.close();

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { getNotificationIntents } from "../../../api/auth";
+import { getNotificationIntents, getTeamScheduleEmailOperations,
+  type ScheduleEmailOperationStatus } from "../../../api/auth";
 import type { NotificationIntent, PublishedScheduleNotificationStatus, ScheduleCommunicationCoverage, TeamRosterMember } from "../../../api/authTypes";
 import Button from "../../../components/Button/Button";
 import Drawer from "../../../components/Drawer/Drawer";
@@ -74,6 +75,7 @@ type ScheduleMessagesPanelProps = {
   replacementVacancies?: ScheduleReplacementVacancy[];
   onPrepareReplacement?: (vacancy: ScheduleReplacementVacancy, memberId: string, channel: "sms" | "email") => Promise<void>;
   replacementPrefill?: { occurrenceId: string; cellKey: string; memberId: string };
+  showManualEmailOperationStatus?: boolean;
 };
 
 const deliveryStatusLabel = (intent: NotificationIntent) => {
@@ -154,10 +156,13 @@ const ScheduleMessagesPanel = ({
   replacementVacancies = [],
   onPrepareReplacement,
   replacementPrefill,
+  showManualEmailOperationStatus = false,
 }: ScheduleMessagesPanelProps) => {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<"all" | "contacted" | "not_contacted" | "awaiting" | "attention" | "accepted" | "declined">("all");
   const [expandedMemberId, setExpandedMemberId] = useState("");
+  const [manualEmailOperation, setManualEmailOperation] = useState<ScheduleEmailOperationStatus | null>(null);
+  const [manualEmailStatusError, setManualEmailStatusError] = useState("");
   const [recipientHistory, setRecipientHistory] = useState<Record<string, { loading: boolean; loaded: boolean; error: boolean; intents: NotificationIntent[]; nextCursor: string; pageDepth: number; updatedAt: number }>>({});
   const scopeKey = JSON.stringify([churchId, scheduleId, permissionScope]);
   const recipientRequestGeneration = useRef(new Map<string, number>());
@@ -220,6 +225,47 @@ const ScheduleMessagesPanel = ({
     setRecipientHistory({});
     setExpandedMemberId("");
   }, [scopeKey]);
+  useEffect(() => {
+    if (!showManualEmailOperationStatus || !open || !churchId || !scheduleId) return;
+    let stopped = false;
+    let timer: number | undefined;
+    let requestsLeft = 24;
+    let requestInFlight = false;
+    const schedulePoll = () => {
+      if (stopped || requestsLeft <= 0 || document.visibilityState === "hidden" || !navigator.onLine ||
+          !["pending", "claimed", "retryable_failure"].includes(manualEmailOperation?.state || "")) return;
+      timer = window.setTimeout(() => { void refresh(); }, 15_000);
+    };
+    const refresh = async () => {
+      if (stopped || requestInFlight) return;
+      if (document.visibilityState === "hidden" || !navigator.onLine) return;
+      requestInFlight = true;
+      try {
+        const response = await getTeamScheduleEmailOperations(churchId, scheduleId);
+        if (stopped || activeScopeRef.current !== scopeKey) return;
+        const latest = response.operations?.[0] || null;
+        setManualEmailOperation(latest);
+        setManualEmailStatusError("");
+        requestsLeft -= 1;
+      } catch (error) {
+        if (!stopped) setManualEmailStatusError(error instanceof Error ? error.message : "Could not refresh schedule email status.");
+        requestsLeft -= 1;
+      } finally {
+        requestInFlight = false;
+        schedulePoll();
+      }
+    };
+    const resume = () => { if (!stopped) { if (timer) window.clearTimeout(timer); void refresh(); } };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    void refresh();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+    };
+  }, [churchId, open, scheduleId, scopeKey, showManualEmailOperationStatus, manualEmailOperation?.state]);
   const loadRecipientHistory = async (memberId: string, cursor = "", force = false) => {
     const key = historyKey(memberId);
     const cached = recipientHistory[key];
@@ -288,6 +334,16 @@ const ScheduleMessagesPanel = ({
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
   };
+  const refreshManualEmailStatus = async () => {
+    if (!churchId || !scheduleId) return;
+    try {
+      const response = await getTeamScheduleEmailOperations(churchId, scheduleId);
+      setManualEmailOperation(response.operations?.[0] || null);
+      setManualEmailStatusError("");
+    } catch (error) {
+      setManualEmailStatusError(error instanceof Error ? error.message : "Could not refresh schedule email status.");
+    }
+  };
   const summaryCount = (value: number, singular: string, plural = `${singular}s`) => `${value} ${value === 1 ? singular : plural}`;
   const contextDate = startDate && endDate ? `${startDate} – ${endDate}` : startDate || endDate || "Schedule dates not set";
 
@@ -318,6 +374,19 @@ const ScheduleMessagesPanel = ({
         <Button variant="cta" disabled={!reviewAvailable} onClick={onOpenSendSchedule}>Send schedule</Button>
         {canOpenMessagesWorkspace ? <button type="button" onClick={onOpenMessagesWorkspace} className="inline-flex min-h-10 items-center rounded-md px-3 text-sm text-cyan-200 underline underline-offset-4 hover:text-cyan-100">Open Messages workspace</button> : null}
       </div>
+      {showManualEmailOperationStatus && manualEmailOperation ? (
+        <div role="status" aria-live="polite" className="rounded-md border border-cyan-900/70 bg-cyan-950/20 px-3 py-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium text-gray-100">Manual schedule email · {manualEmailOperation.state === "completed" ? "Complete" : manualEmailOperation.state === "review_required" ? "Needs review" : manualEmailOperation.state === "claimed" ? "Sending" : "Queued"}</p>
+            <Button variant="textLink" onClick={() => void refreshManualEmailStatus()}>Refresh email status</Button>
+          </div>
+          <p className="mt-1 text-xs text-gray-300">{manualEmailOperation.progress.accepted} accepted by the email provider · {manualEmailOperation.progress.queued} queued · {manualEmailOperation.progress.processing} in progress · {manualEmailOperation.progress.waitingToRetry} waiting to retry · {manualEmailOperation.progress.suppressed} suppressed · {manualEmailOperation.progress.needsReview} need review. Provider acceptance does not confirm inbox delivery.</p>
+          {manualEmailStatusError ? <p className="mt-2 text-xs text-amber-200">Status could not refresh; the operation remains saved. {manualEmailStatusError}</p> : null}
+          <details className="mt-2"><summary className="cursor-pointer text-xs text-gray-300">Recipient status ({manualEmailOperation.recipients.length})</summary><ul className="mt-2 max-h-48 space-y-1 overflow-y-auto text-xs text-gray-300">{manualEmailOperation.recipients.map((recipient) => <li key={recipient.memberId}>{recipient.memberName} · {recipient.status}{recipient.reason ? ` · ${recipient.reason}` : ""}</li>)}</ul></details>
+        </div>
+      ) : showManualEmailOperationStatus && manualEmailStatusError ? (
+        <p role="status" className="text-xs text-amber-200">Schedule email status could not be refreshed. {manualEmailStatusError}</p>
+      ) : null}
       {!reviewAvailable ? <p className="text-xs text-gray-400">Save this schedule before opening its send review.</p> : null}
       {historyError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-amber-700/60 px-3 py-2 text-sm text-amber-100">

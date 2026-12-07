@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 
+export const SCHEDULE_EMAIL_REVIEW_TTL_MS = 5 * 60_000;
+
 const stableValue = (value) => {
   if (Array.isArray(value)) return value.map(stableValue);
   if (value && typeof value === "object") {
@@ -9,6 +11,19 @@ const stableValue = (value) => {
 };
 
 export const scheduleEmailReviewSnapshot = (schedule = {}) => crypto.createHash("sha256")
+  .update(JSON.stringify(stableValue({
+    scheduleId: schedule.scheduleId || "",
+    churchId: schedule.churchId || "",
+    teamId: schedule.teamId || "",
+    published: schedule.published !== false,
+    assignments: schedule.assignments || {},
+    primaryAssignmentCreatedAt: schedule.primaryAssignmentCreatedAt || {},
+    occurrences: schedule.occurrences || [],
+    guests: schedule.guests || [],
+  })))
+  .digest("base64url");
+
+export const legacyScheduleEmailReviewSnapshot = (schedule = {}) => crypto.createHash("sha256")
   .update(JSON.stringify(stableValue({
     scheduleId: schedule.scheduleId || "",
     churchId: schedule.churchId || "",
@@ -25,23 +40,39 @@ export const scheduleEmailReviewSnapshot = (schedule = {}) => crypto.createHash(
   })))
   .digest("base64url");
 
+export const scheduleEmailReviewFingerprint = ({ secret, value }) => {
+  if (!secret) throw new Error("A schedule email review fingerprint requires a signing secret.");
+  return crypto.createHmac("sha256", secret)
+    .update(JSON.stringify(stableValue(value || {})))
+    .digest("base64url");
+};
+
+export const scheduleEmailDestinationFingerprint = ({ secret, email }) => scheduleEmailReviewFingerprint({
+  secret,
+  value: { destination: String(email || "").trim().toLowerCase() },
+});
+
 const signatureFor = (encodedPayload, secret) => crypto.createHmac("sha256", secret)
   .update(encodedPayload)
   .digest("base64url");
 
 export const createScheduleEmailReviewToken = ({ secret, payload, now = Date.now() }) => {
   if (!secret || !payload?.churchId || !payload?.scheduleId || !payload?.actorUid ||
-      !payload?.scheduleSnapshot || !Array.isArray(payload?.memberIds) || payload.memberIds.length === 0) {
+      !payload?.scheduleSnapshot || !payload?.reviewId || !payload?.reviewFingerprint ||
+      !Array.isArray(payload?.memberIds) || payload.memberIds.length === 0) {
     throw new Error("A schedule email review token requires a complete selected audience.");
   }
   const normalized = {
-    v: 1,
+    v: 2,
     churchId: String(payload.churchId),
     scheduleId: String(payload.scheduleId),
     actorUid: String(payload.actorUid),
     scheduleSnapshot: String(payload.scheduleSnapshot),
+    reviewId: String(payload.reviewId),
+    reviewFingerprint: String(payload.reviewFingerprint),
+    channel: "email",
     memberIds: [...new Set(payload.memberIds.map((value) => String(value || "").trim()).filter(Boolean))].sort(),
-    expiresAt: now + 5 * 60_000,
+    expiresAt: now + SCHEDULE_EMAIL_REVIEW_TTL_MS,
   };
   if (!normalized.memberIds.length || normalized.memberIds.length > 200) {
     throw new Error("The selected schedule email audience is outside the supported limit.");
@@ -60,9 +91,10 @@ export const verifyScheduleEmailReviewToken = ({ token, secret, now = Date.now()
   if (supplied.length !== expected.length || !crypto.timingSafeEqual(supplied, expected)) return null;
   try {
     const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
-    if (payload?.v !== 1 || !payload.churchId || !payload.scheduleId || !payload.actorUid ||
+    if (![1, 2].includes(payload?.v) || !payload.churchId || !payload.scheduleId || !payload.actorUid ||
         !payload.scheduleSnapshot || !Array.isArray(payload.memberIds) || !payload.memberIds.length ||
         payload.memberIds.length > 200 || !Number.isFinite(payload.expiresAt) || payload.expiresAt <= now) return null;
+    if (payload.v === 2 && (!payload.reviewId || !payload.reviewFingerprint || payload.channel !== "email")) return null;
     return payload;
   } catch {
     return null;

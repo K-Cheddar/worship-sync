@@ -1,9 +1,19 @@
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { NotificationIntent } from "../../../api/authTypes";
+import { getNotificationIntents, getTeamScheduleEmailOperations } from "../../../api/auth";
 import ScheduleMessagesPanel from "./ScheduleMessagesPanel";
 import ScheduleReplacementInvitationForm from "./ScheduleReplacementInvitationForm";
 import type { ScheduleCommunicationRecipient } from "./scheduleCommunicationModel";
+
+jest.mock("../../../api/auth", () => ({
+  ...jest.requireActual("../../../api/auth"),
+  getNotificationIntents: jest.fn(),
+  getTeamScheduleEmailOperations: jest.fn(),
+}));
+
+const mockedGetScheduleEmailOperations = jest.mocked(getTeamScheduleEmailOperations);
+const mockedGetNotificationIntents = jest.mocked(getNotificationIntents);
 
 const intent = (overrides: Partial<NotificationIntent>): NotificationIntent => ({
   intentId: "intent-assignment",
@@ -46,6 +56,33 @@ const deferred = <T,>() => {
 };
 
 describe("ScheduleMessagesPanel", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockedGetScheduleEmailOperations.mockResolvedValue({ success: true, operations: [] });
+    mockedGetNotificationIntents.mockResolvedValue({ success: true, intents: [], nextCursor: "", limit: 10 });
+  });
+
+  it("shows durable manual email status in the message center", async () => {
+    mockedGetScheduleEmailOperations.mockResolvedValue({ success: true, operations: [{
+      operationId: "operation-1", state: "pending", authorizedAt: "2026-12-06T12:00:00.000Z",
+      updatedAt: "2026-12-06T12:00:01.000Z", completedAt: "", retryAt: "",
+      progress: { total: 3, accepted: 1, alreadyCovered: 0, queued: 1, processing: 1,
+        waitingToRetry: 0, suppressed: 0, failed: 0, needsReview: 0 },
+      recipients: [{ memberId: "member-1", memberName: "Grace Rivera", status: "accepted" },
+        { memberId: "member-2", memberName: "Jordan Lee", status: "queued" },
+        { memberId: "member-3", memberName: "Casey Morgan", status: "processing" }],
+    }] });
+    render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} churchId="church-1" scheduleId="schedule-1"
+      showManualEmailOperationStatus recipients={[]} intents={[]} members={[]} publishedScheduleNotification={null}
+      duplicateFirstNames={new Set()} counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0,
+        responded: 0, waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
+      loading={false} nextCursor="" sendingIntentId="" getVolunteerResponse={() => "waiting"}
+      onSend={jest.fn()} onCloseInvitation={jest.fn()} onLoadOlder={jest.fn()} />);
+    expect(await screen.findByText(/Manual schedule email · Queued/)).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/1 accepted by the email provider · 1 queued · 1 in progress · 0 waiting to retry/);
+    expect(screen.getByText(/Recipient status \(3\)/)).toBeInTheDocument();
+  });
+
   it("filters current people and loads one recipient's recent history only when expanded", async () => {
     const user = userEvent.setup();
     const coveredAssignment: ScheduleCommunicationRecipient["assignments"][number] = {

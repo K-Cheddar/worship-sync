@@ -918,7 +918,8 @@ describe("Teams", () => {
       reviewToken: memberIds.length ? "review-token" : "",
       preview: memberIds.length ? { recipientMemberId: memberIds[0], recipientName: "Avery",
         subject: "You are scheduled", text: "Schedule details and [personal response links]", assignmentCount: 1 } : null,
-      maxRecipientsPerAction: 12,
+      maxRecipientsPerAction: 200,
+      reviewExpiresAt: memberIds.length ? new Date(Date.now() + 5 * 60_000).toISOString() : "",
     }));
     mockUpdateTeamScheduleAssignmentsBatch.mockImplementation(async (_churchId, _scheduleId, body) => ({
       success: true,

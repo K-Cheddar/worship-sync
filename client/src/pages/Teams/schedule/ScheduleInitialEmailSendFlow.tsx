@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Button from "../../../components/Button/Button";
 import Checkbox from "../../../components/Checkbox/Checkbox";
 import SearchInput from "../../../components/Input/SearchInput";
-import { reviewTeamScheduleEmail, sendTeamSchedule, type ScheduleEmailReview } from "../../../api/auth";
+import { authorizeTeamScheduleEmail, getTeamScheduleEmailOperation, getTeamScheduleEmailOperations,
+  reviewTeamScheduleEmail, type ScheduleEmailOperationStatus, type ScheduleEmailReview } from "../../../api/auth";
 import type { TeamSchedule } from "../../../api/authTypes";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
 import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
@@ -41,15 +42,25 @@ const ScheduleInitialEmailSendFlow = ({
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [reviewExpired, setReviewExpired] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [result, setResult] = useState<Awaited<ReturnType<typeof sendTeamSchedule>> | null>(null);
+  const [operation, setOperation] = useState<ScheduleEmailOperationStatus | null>(null);
+  const [statusError, setStatusError] = useState("");
+  const selectionInitializedRef = useRef(false);
+  const selectionIdentityRef = useRef(identity);
+  const selectedIdsRef = useRef(selectedIds);
+  const operationActiveRef = useRef(false);
+  const pollCountRef = useRef(0);
+  const polledOperationIdRef = useRef("");
   const sequenceRef = useRef(0);
   const currentIdentityRef = useRef(identity);
   const currentSnapshotRef = useRef(snapshotIdentity);
   currentIdentityRef.current = identity;
   currentSnapshotRef.current = snapshotIdentity;
+  selectedIdsRef.current = selectedIds;
+  operationActiveRef.current = Boolean(operation && ["pending", "claimed", "retryable_failure"].includes(operation.state));
 
   const loadRecipients = useCallback(async () => {
     const requestIdentity = identity;
@@ -60,13 +71,31 @@ const ScheduleInitialEmailSendFlow = ({
     setError("");
     setReview(null);
     try {
-      const response = await reviewTeamScheduleEmail(churchId, schedule.scheduleId);
+      const [response, operationResponse] = await Promise.all([
+        reviewTeamScheduleEmail(churchId, schedule.scheduleId),
+        getTeamScheduleEmailOperations(churchId, schedule.scheduleId)
+          .catch(() => ({ success: false, operations: [] })),
+      ]);
       if (sequenceRef.current !== sequence || currentIdentityRef.current !== requestIdentity || currentSnapshotRef.current !== requestSnapshot) return;
       setRows(response.recipients || []);
       setEmailAvailable(response.channelAvailable);
-      setSelectedIds(response.channelAvailable ? response.recipients.filter((row) => row.eligible).slice(0, response.maxRecipientsPerAction).map((row) => row.memberId) : []);
+      if (selectionIdentityRef.current !== requestIdentity) {
+        selectionIdentityRef.current = requestIdentity;
+        selectionInitializedRef.current = false;
+        setOperation(null);
+      }
+      const eligibleIds = response.channelAvailable
+        ? response.recipients.filter((row) => row.eligible).slice(0, response.maxRecipientsPerAction).map((row) => row.memberId) : [];
+      if (!selectionInitializedRef.current) {
+        setSelectedIds(eligibleIds);
+        selectionInitializedRef.current = true;
+      } else {
+        const priorSelection = new Set(selectedIdsRef.current);
+        setSelectedIds(eligibleIds.filter((memberId) => priorSelection.has(memberId)));
+      }
+      setOperation(operationResponse.operations?.[0] || null);
       if (!response.channelAvailable) setNotice(response.unavailableReason || "Email delivery is unavailable right now.");
-      setResult(null);
+      setStatusError(operationResponse.success ? "" : "The latest email status could not be loaded.");
     } catch (caught) {
       if (sequenceRef.current === sequence && currentIdentityRef.current === requestIdentity) {
         setLoadError(caught instanceof Error ? caught.message : "Could not check schedule email eligibility.");
@@ -82,6 +111,68 @@ const ScheduleInitialEmailSendFlow = ({
     return () => { sequenceRef.current += 1; };
   }, [loadRecipients]);
 
+  useEffect(() => {
+    if (!review?.reviewToken) {
+      setReviewExpired(false);
+      return;
+    }
+    const expiry = Date.parse(review.reviewExpiresAt);
+    const checkExpiry = () => setReviewExpired(!Number.isFinite(expiry) || Date.now() >= expiry);
+    checkExpiry();
+    const timer = window.setInterval(checkExpiry, 1000);
+    return () => window.clearInterval(timer);
+  }, [review?.reviewExpiresAt, review?.reviewToken]);
+
+  useEffect(() => {
+    const operationId = operation?.operationId;
+    if (!operationId || !operationActiveRef.current) return;
+    if (polledOperationIdRef.current !== operationId) {
+      polledOperationIdRef.current = operationId;
+      pollCountRef.current = 24;
+    }
+    let stopped = false;
+    let polling = false;
+    let timer: number | undefined;
+    const schedulePoll = () => {
+      if (stopped || pollCountRef.current <= 0 || !operationActiveRef.current ||
+          document.visibilityState === "hidden" || !navigator.onLine) return;
+      timer = window.setTimeout(() => { void poll(); }, 15_000);
+    };
+    const poll = async () => {
+      if (stopped || polling || !operationActiveRef.current) return;
+      if (document.visibilityState === "hidden" || !navigator.onLine) return;
+      polling = true;
+      try {
+        const response = await getTeamScheduleEmailOperation(churchId, schedule.scheduleId, operationId);
+        if (stopped || currentIdentityRef.current !== identity) return;
+        setOperation(response.operation);
+        setStatusError("");
+        pollCountRef.current -= 1;
+        if (!["pending", "claimed", "retryable_failure"].includes(response.operation.state)) stopped = true;
+      } catch (caught) {
+        if (!stopped) setStatusError(caught instanceof Error ? caught.message : "Could not refresh email status.");
+        pollCountRef.current -= 1;
+      } finally {
+        polling = false;
+        schedulePoll();
+      }
+    };
+    const resume = () => {
+      if (stopped) return;
+      if (timer) window.clearTimeout(timer);
+      void poll();
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+    };
+  }, [churchId, identity, operation?.operationId, operation?.state, schedule.scheduleId]);
+
   const query = search.trim().toLocaleLowerCase();
   const visibleRows = rows.filter((row) => !query || row.memberName.toLocaleLowerCase().includes(query));
   const eligibleVisibleIds = visibleRows.filter((row) => row.eligible).map((row) => row.memberId);
@@ -94,7 +185,7 @@ const ScheduleInitialEmailSendFlow = ({
       const next = new Set(current);
       if (checked) {
         for (const memberId of memberIds) {
-          if (next.size >= (review?.maxRecipientsPerAction || 12)) break;
+          if (next.size >= (review?.maxRecipientsPerAction || 200)) break;
           next.add(memberId);
         }
       } else memberIds.forEach((memberId) => next.delete(memberId));
@@ -102,7 +193,6 @@ const ScheduleInitialEmailSendFlow = ({
     });
     setReview(null);
     setError("");
-    setResult(null);
     setNotice("Recipients changed. Review the email again before sending.");
   };
 
@@ -143,6 +233,12 @@ const ScheduleInitialEmailSendFlow = ({
 
   const confirmSend = async () => {
     if (!review?.reviewToken || busy || !selectedIds.length) return;
+    const reviewExpiry = Date.parse(review.reviewExpiresAt || "");
+    if (reviewExpired || !Number.isFinite(reviewExpiry) || reviewExpiry <= Date.now()) {
+      setReviewExpired(true);
+      setError("This review expired. Refresh the review before confirming the email operation.");
+      return;
+    }
     if (canDispatch && !canDispatch()) {
       setReview(null);
       setError("The active schedule changed while you were reviewing. Refresh the schedule before sending.");
@@ -152,15 +248,15 @@ const ScheduleInitialEmailSendFlow = ({
     setError("");
     setNotice("");
     try {
-      const response = await sendTeamSchedule(churchId, schedule.scheduleId, review.reviewToken);
-      setResult(response);
+      const response = await authorizeTeamScheduleEmail(churchId, schedule.scheduleId, review.reviewToken);
+      setOperation(response.operation);
+      pollCountRef.current = 24;
       setReview(null);
-      setNotice(`${response.notified || 0} email${response.notified === 1 ? " was" : "s were"} accepted by the email provider. Provider acceptance does not confirm inbox delivery.`);
+      setNotice(`${response.operation.progress.total} schedule email notification${response.operation.progress.total === 1 ? " is" : "s are"} queued. You can leave this view while the existing scheduling processor works through the queue.`);
       onSent?.();
     } catch (caught) {
-      setReview(null);
       setError(caught instanceof Error ? caught.message : "Could not send schedule email.");
-      setNotice("The review has been closed. Check message status and prepare a fresh review before trying again.");
+      setNotice("No queue confirmation was received. Refresh schedule email status before preparing a new review.");
     } finally {
       setBusy(false);
     }
@@ -168,6 +264,16 @@ const ScheduleInitialEmailSendFlow = ({
 
   const excluded = rows.filter((row) => !row.eligible);
   const scopeNotice = sendScope ? <ScheduleSendScopeNotice scope={sendScope} timeZone={timeZone} /> : null;
+  const refreshOperationStatus = async () => {
+    if (!operation) return;
+    try {
+      const response = await getTeamScheduleEmailOperation(churchId, schedule.scheduleId, operation.operationId);
+      setOperation(response.operation);
+      setStatusError("");
+    } catch (caught) {
+      setStatusError(caught instanceof Error ? caught.message : "Could not refresh email status.");
+    }
+  };
 
   return (
     <section className="space-y-4 p-4 sm:p-5" aria-labelledby="schedule-email-heading">
@@ -179,6 +285,7 @@ const ScheduleInitialEmailSendFlow = ({
       {scopeNotice}
       {notice ? <p role="status" className="text-sm text-sky-200">{notice}</p> : null}
       {error ? <p role="alert" className="text-sm text-red-200">{error}</p> : null}
+      {statusError ? <p role="status" className="text-sm text-amber-200">Email status could not refresh. Your queued operation remains saved; {statusError}</p> : null}
       {loadError ? <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100"><span>{loadError}</span><Button variant="secondary" disabled={loading || busy} isLoading={loading} onClick={() => void loadRecipients()}>Retry eligibility check</Button></div> : null}
       {loading ? <p role="status" className="text-sm text-gray-300">Checking current assignments, email preferences, contact details, and prior email coverage…</p> : null}
       {!loading && !loadError ? <>
@@ -191,12 +298,12 @@ const ScheduleInitialEmailSendFlow = ({
         {!review?.reviewToken ? <>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
             <SearchInput label="Search volunteers" value={search} onChange={(value) => setSearch(String(value))} placeholder="Search by name" disabled={busy} />
-            <p className="pb-2 text-xs text-gray-400">Select up to 12 volunteers per email send. Review remaining volunteers after status refresh.</p>
+            <p className="pb-2 text-xs text-gray-400">Select up to {review?.maxRecipientsPerAction || 200} eligible volunteers. The server sends in bounded batches.</p>
           </div>
           <div className="max-h-80 overflow-y-auto rounded border border-gray-700 bg-gray-950/50">
             <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b border-gray-700 bg-gray-900 px-3 py-3">
               <div className="flex items-center gap-3">
-                <Checkbox aria-label="Select eligible volunteers shown" checked={allVisibleSelected} disabled={busy || !emailAvailable || !eligibleVisibleIds.length || !rows.some((row) => row.eligible)} onCheckedChange={(checked) => updateSelection(checked === true ? eligibleVisibleIds.slice(0, Math.max(0, 12 - selectedIds.length)) : eligibleVisibleIds, checked === true)} />
+                <Checkbox aria-label="Select eligible volunteers shown" checked={allVisibleSelected} disabled={busy || !emailAvailable || !eligibleVisibleIds.length || !rows.some((row) => row.eligible)} onCheckedChange={(checked) => updateSelection(checked === true ? eligibleVisibleIds.filter((id) => !selectedSet.has(id)).slice(0, Math.max(0, (review?.maxRecipientsPerAction || 200) - selectedIds.length)) : eligibleVisibleIds, checked === true)} />
                 <span className="text-sm text-gray-200">Select eligible shown</span><span className="text-xs text-gray-400">{visibleRows.length} shown</span>
               </div>
               <Button variant="textLink" disabled={busy || !selectedIds.length} onClick={() => updateSelection(selectedIds, false)}>Clear selection</Button>
@@ -204,7 +311,7 @@ const ScheduleInitialEmailSendFlow = ({
             <div className="divide-y divide-gray-800" role="list" aria-label="Email schedule recipients">
               {visibleRows.map((row) => (
                 <div key={row.memberId} className="space-y-1 px-3 py-3" role="listitem">
-                  <Checkbox label={<MemberNameWithIndicator name={row.memberName} memberId={row.memberId} />} checked={selectedSet.has(row.memberId)} disabled={busy || !emailAvailable || !row.eligible || (!selectedSet.has(row.memberId) && selectedIds.length >= 12)} onCheckedChange={(checked) => updateSelection([row.memberId], checked === true)} />
+                  <Checkbox label={<MemberNameWithIndicator name={row.memberName} memberId={row.memberId} />} checked={selectedSet.has(row.memberId)} disabled={busy || !emailAvailable || !row.eligible || (!selectedSet.has(row.memberId) && selectedIds.length >= (review?.maxRecipientsPerAction || 200))} onCheckedChange={(checked) => updateSelection([row.memberId], checked === true)} />
                   <p className={`pl-7 text-xs ${row.eligible ? "text-emerald-200" : "text-gray-400"}`}>{row.eligible ? `${row.assignmentCount} uncovered assignment${row.assignmentCount === 1 ? "" : "s"} · email ready` : row.reason}</p>
                   <p className="pl-7 text-xs text-gray-400" aria-label={`${row.memberName} assignment responses`}>{row.responseSummary.accepted} accepted · {row.responseSummary.pending} awaiting · {row.responseSummary.declined} declined</p>
                   {row.eligible ? <details className="pl-7 text-xs text-gray-400"><summary className="cursor-pointer">Assignments ({row.assignmentCount})</summary><ul className="mt-1 space-y-1">{row.assignments.map((assignment, index) => <li key={`${assignment.occurrenceId}:${index}`}>{assignment.serviceName} · {assignment.startsAt ? new Date(assignment.startsAt).toLocaleString(undefined, { timeZone: timeZone || "UTC", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Date TBD"} — {assignment.positionName}</li>)}</ul></details> : null}
@@ -225,27 +332,35 @@ const ScheduleInitialEmailSendFlow = ({
             <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded bg-gray-950 p-3 text-sm leading-6 text-gray-200">{review.preview?.text}</pre>
           </div>
           <div className="rounded border border-amber-800/70 bg-amber-950/20 p-3 text-sm text-amber-100">
-            <p>Send {review.counts.selected} email{review.counts.selected === 1 ? "" : "s"} for {review.counts.selectedAssignments} uncovered assignments. The server rechecks the selected audience, schedule revision, permissions, preferences, contact details, and delivery coverage before sending.</p>
-            <p className="mt-2">Email provider acceptance is recorded per recipient. Manual schedule email runs in this request and is not a background queue. The provider can accept a message without confirming inbox delivery.</p>
+            <p>Queue {review.counts.selected} email{review.counts.selected === 1 ? "" : "s"} for {review.counts.selectedAssignments} uncovered assignments. The server rechecks the selected audience, schedule revision, permissions, preferences, contact details, assignment generations, and delivery coverage before queueing.</p>
+            <p className="mt-2">This creates a durable email operation. The existing scheduling processor sends bounded batches and rechecks current eligibility; provider acceptance does not confirm inbox delivery.</p>
+            {reviewExpired ? <p role="alert" className="mt-2">This review expired. Refresh the review before confirming.</p> : null}
           </div>
           <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap justify-end gap-2 border-t border-gray-700 bg-gray-950/95 px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] backdrop-blur-sm sm:static sm:mx-0 sm:bg-transparent sm:px-0 sm:py-4 sm:pb-0">
             <Button variant="secondary" disabled={busy} onClick={() => { setReview(null); setNotice("Review canceled. Nothing was sent."); }}>Back to recipients</Button>
-            <Button variant="cta" disabled={busy || schedule.published === false} isLoading={busy} onClick={() => void confirmSend()}>Confirm and send email</Button>
+            {reviewExpired ? <Button variant="secondary" disabled={busy} isLoading={busy} onClick={() => { setReview(null); setError(""); void prepareReview(); }}>Refresh review</Button> : null}
+            <Button variant="cta" disabled={busy || reviewExpired || schedule.published === false} isLoading={busy} onClick={() => void confirmSend()}>Confirm and queue email</Button>
           </div>
         </>}
       </> : null}
-      {result ? <div role="status" aria-live="polite" className="rounded border border-gray-700 bg-gray-950/40 p-4 text-sm">
-        <p className="font-medium text-white">{result.notified} email{result.notified === 1 ? " was" : "s were"} accepted by the email provider.</p>
-        <p className="mt-1 text-gray-300">Provider acceptance does not confirm inbox delivery.</p>
-        <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
-          {result.eligibleRecipientCount !== undefined ? <div><dt className="text-xs text-gray-400">Eligible recipients</dt><dd className="text-white">{result.eligibleRecipientCount}</dd></div> : null}
-          {result.alreadyNotifiedRecipientCount !== undefined ? <div><dt className="text-xs text-gray-400">Already covered</dt><dd className="text-white">{result.alreadyNotifiedRecipientCount}</dd></div> : null}
-          {result.pendingCount ? <div><dt className="text-xs text-gray-400">Waiting for a result</dt><dd className="text-white">{result.pendingCount}</dd></div> : null}
-          {result.failedCount ? <div><dt className="text-xs text-gray-400">Failed</dt><dd className="text-white">{result.failedCount}</dd></div> : null}
-          {result.reviewRequiredCount ? <div><dt className="text-xs text-gray-400">Needs status review</dt><dd className="text-white">{result.reviewRequiredCount}</dd></div> : null}
-          {result.unreachableMemberIds.length ? <div><dt className="text-xs text-gray-400">No valid contact</dt><dd className="text-white">{result.unreachableMemberIds.length}</dd></div> : null}
-          {result.preferenceSkippedRecipientCount ? <div><dt className="text-xs text-gray-400">Skipped by preferences</dt><dd className="text-white">{result.preferenceSkippedRecipientCount}</dd></div> : null}
+      {operation ? <div role="status" aria-live="polite" className="rounded border border-gray-700 bg-gray-950/40 p-4 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="font-medium text-white">Schedule email status · {operation.state === "completed" ? "Complete" : operation.state === "review_required" ? "Needs review" : operation.state === "claimed" ? "Sending" : "Queued"}</p>
+          <Button variant="textLink" onClick={() => void refreshOperationStatus()}>Refresh status</Button>
+        </div>
+        <p className="mt-1 text-gray-300">{operation.progress.accepted} accepted by the email provider. Provider acceptance does not confirm inbox delivery.</p>
+        <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div><dt className="text-xs text-gray-400">Already covered</dt><dd className="text-white">{operation.progress.alreadyCovered}</dd></div>
+          <div><dt className="text-xs text-gray-400">Queued</dt><dd className="text-white">{operation.progress.queued}</dd></div>
+          <div><dt className="text-xs text-gray-400">In progress</dt><dd className="text-white">{operation.progress.processing}</dd></div>
+          <div><dt className="text-xs text-gray-400">Waiting to retry</dt><dd className="text-white">{operation.progress.waitingToRetry}</dd></div>
+          <div><dt className="text-xs text-gray-400">Suppressed</dt><dd className="text-white">{operation.progress.suppressed}</dd></div>
+          <div><dt className="text-xs text-gray-400">Failed</dt><dd className="text-white">{operation.progress.failed}</dd></div>
+          <div><dt className="text-xs text-gray-400">Needs review</dt><dd className="text-white">{operation.progress.needsReview}</dd></div>
+          <div><dt className="text-xs text-gray-400">Recipients</dt><dd className="text-white">{operation.progress.total}</dd></div>
         </dl>
+        {operation.message ? <p className="mt-3 text-amber-200">{operation.message}</p> : null}
+        {operation.recipients.length ? <details className="mt-3"><summary className="cursor-pointer text-gray-300">Recipient status ({operation.recipients.length})</summary><ul className="mt-2 max-h-56 space-y-1 overflow-y-auto text-xs text-gray-300">{operation.recipients.map((row) => <li key={row.memberId}>{row.memberName} · {row.status}{row.reason ? ` · ${row.reason}` : ""}</li>)}</ul></details> : null}
       </div> : null}
     </section>
   );

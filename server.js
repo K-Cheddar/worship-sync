@@ -1591,6 +1591,18 @@ app.post(
   authHandlers.reviewTeamScheduleEmail,
 );
 app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/email-operations",
+  authHandlers.authorizeTeamScheduleEmail,
+);
+app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/email-operations",
+  authHandlers.getTeamScheduleEmailOperations,
+);
+app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/email-operations/:operationId",
+  authHandlers.getTeamScheduleEmailOperation,
+);
+app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/send",
   authHandlers.sendTeamSchedule,
 );

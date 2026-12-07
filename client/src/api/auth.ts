@@ -2282,8 +2282,29 @@ export type ScheduleEmailReview = {
   selectedMemberIds: string[];
   counts: { assigned: number; eligible: number; selected: number; selectedAssignments: number; alreadyCovered: number; emailUnavailable: number; excluded: number };
   reviewToken: string;
+  reviewExpiresAt: string;
   preview: { recipientMemberId: string; recipientName: string; subject: string; text: string; assignmentCount: number } | null;
   maxRecipientsPerAction: number;
+};
+
+export type ScheduleEmailOperationRecipientStatus = {
+  memberId: string;
+  memberName: string;
+  status: "accepted" | "alreadyCovered" | "queued" | "processing" | "waitingToRetry" | "suppressed" | "failed" | "needsReview";
+  reason?: string;
+};
+
+export type ScheduleEmailOperationStatus = {
+  operationId: string;
+  state: string;
+  authorizedAt: string;
+  updatedAt: string;
+  completedAt: string;
+  retryAt: string;
+  message?: string;
+  progress: { total: number; accepted: number; alreadyCovered: number; queued: number; processing: number;
+    waitingToRetry: number; suppressed: number; failed: number; needsReview: number };
+  recipients: ScheduleEmailOperationRecipientStatus[];
 };
 
 export const reviewTeamScheduleEmail = async (
@@ -2295,6 +2316,22 @@ export const reviewTeamScheduleEmail = async (
   `api/churches/${churchId}/team-schedules/${scheduleId}/email-review`,
   { method: "POST", body: JSON.stringify({ memberIds, previewMemberId }) },
 );
+
+export const authorizeTeamScheduleEmail = async (churchId: string, scheduleId: string, reviewToken: string) =>
+  apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations`,
+    { method: "POST", body: JSON.stringify({ reviewToken }) },
+  );
+
+export const getTeamScheduleEmailOperations = async (churchId: string, scheduleId: string) =>
+  apiFetch<{ success: boolean; operations: ScheduleEmailOperationStatus[] }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations`,
+  );
+
+export const getTeamScheduleEmailOperation = async (churchId: string, scheduleId: string, operationId: string) =>
+  apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations/${operationId}`,
+  );
 
 export const sendTeamSchedule = async (churchId: string, scheduleId: string, reviewToken?: string) =>
   apiFetch<{

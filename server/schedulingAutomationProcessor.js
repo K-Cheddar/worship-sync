@@ -108,6 +108,7 @@ export const createSchedulingAutomationProcessor = ({
   deliverAvailabilitySms = async () => ({ blocked: true, reason: "SMS delivery is unavailable." }),
   deliverDraftReadyNotification = async () => ({ blocked: true, reason: "Draft notification delivery is unavailable." }),
   deliverPublishedScheduleNotification = async () => ({ blocked: true, reason: "Published schedule notification delivery is unavailable." }),
+  deliverManualScheduleEmailOperation = async () => ({ blocked: true, reason: "Manual schedule email delivery is unavailable." }),
   deliverAssignmentConfirmationFollowUp = async () => ({ blocked: true, reason: "Assignment confirmation follow-up delivery is unavailable." }),
   deliverUpcomingServiceReminder = async () => ({ blocked: true, reason: "Upcoming service reminder delivery is unavailable." }),
   createSmsRunContext = () => ({
@@ -902,6 +903,9 @@ const hasPreparationAuthorization = (action, activationAt) =>
     }
     if (action.actionType === "published_schedule_assignment_notification") {
       return { eligible: true, publishedScheduleNotification: true };
+    }
+    if (action.actionType === "manual_schedule_assignment_email") {
+      return { eligible: true, manualScheduleEmailOperation: true };
     }
     const [church, defaults, team, override, cycle] = await Promise.all([
       getData(collections.churches, action.churchId),
@@ -1840,6 +1844,64 @@ const hasPreparationAuthorization = (action, activationAt) =>
           continue;
         }
         if (action.actionType !== "availability_request") {
+          if (action.actionType === "manual_schedule_assignment_email") {
+            if (mode !== "live") {
+              const finalized = await finalizeAction({ action, claimToken: runClaimToken, state: "pending",
+                enabledOverride: true, error: "Manual email waits for an explicitly live processor run.",
+                result: { ...(action.result || {}), lifecycle: "manual_schedule_email_waiting_for_live_run" },
+                releaseAttempt: true });
+              if (finalized) counts.waitingForDelivery += 1;
+              else counts.staleClaims += 1;
+              continue;
+            }
+            if (!await renewClaim({ action, claimToken: runClaimToken })) {
+              heartbeatLost = true;
+              counts.staleClaims += 1;
+              continue;
+            }
+            const delivery = await deliverManualScheduleEmailOperation({
+              churchId: action.churchId,
+              teamId: action.teamId,
+              action,
+              claimToken: runClaimToken,
+              runId,
+              now,
+            });
+            if (heartbeatLost) {
+              counts.staleClaims += 1;
+              continue;
+            }
+            const pending = !delivery?.completed && !delivery?.reviewRequired;
+            const state = delivery?.reviewRequired ? "review_required" : delivery?.completed ? "completed"
+              : delivery?.retryAt ? "retryable_failure" : "pending";
+            const finalized = await finalizeAction({
+              action,
+              claimToken: runClaimToken,
+              state,
+              enabledOverride: pending,
+              error: delivery?.reason || null,
+              result: {
+                lifecycle: delivery?.lifecycle || (delivery?.completed ? "manual_schedule_email_complete" :
+                  delivery?.reviewRequired ? "manual_schedule_email_review_required" : "manual_schedule_email_pending"),
+                progress: delivery?.progress || action.result?.progress || {},
+                suppressedRecipients: delivery?.suppressedRecipients || action.result?.suppressedRecipients || [],
+                alreadyCoveredRecipientIds: delivery?.alreadyCoveredRecipientIds || action.result?.alreadyCoveredRecipientIds || [],
+                acceptedCount: Number(delivery?.acceptedCount || 0),
+                pendingCount: Number(delivery?.pendingCount || 0),
+                failedCount: Number(delivery?.failedCount || 0),
+                suppressedCount: Number(delivery?.suppressedCount || 0),
+                intentCount: Number(delivery?.intentCount || action.selectedRecipientCount || 0),
+              },
+              retryAt: delivery?.retryAt || null,
+              releaseAttempt: Boolean(delivery?.releaseAttempt || pending),
+            });
+            if (!finalized) counts.staleClaims += 1;
+            else if (delivery?.reviewRequired) counts.reviewRequired += 1;
+            else if (delivery?.completed) counts.completed += 1;
+            else if (delivery?.retryAt) counts.retryableFailures += 1;
+            else counts.waitingForDelivery += 1;
+            continue;
+          }
           if (action.actionType === "published_schedule_assignment_notification") {
             if (!await renewClaim({ action, claimToken: runClaimToken })) {
               heartbeatLost = true;

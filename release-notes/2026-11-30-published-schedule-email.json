@@ -1,7 +1,7 @@
 {
   "id": "published-schedule-email-notifications",
-  "date": "2026-11-30",
+  "date": "2026-12-06",
   "type": "new",
   "title": "Published schedule email",
-  "description": "Churches can opt in to email volunteers after schedules are manually published, with each receiving only their assignments and response links. Leaders can review notification settings before publishing and track provider acceptance separately from delivery."
+  "description": "Churches can opt in to email volunteers after manual publication, while leaders can queue schedule emails for up to 200 selected volunteers, close the dialog, and track provider acceptance, retries, and recipient-level outcomes."
 }
