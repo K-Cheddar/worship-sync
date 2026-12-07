@@ -27,7 +27,7 @@ Implementation progress is separate from security severity. A Critical or High f
 - `830eb1fb` (`fix: preserve restricted caches on auth outages`): adds reusable tri-state authorization and structured temporary-failure classification; separates principal resolution from deterministic capability evaluation; implements the approved 24-hour Teams/Services restricted-cache freshness policy, SSE renewal, expiry hiding, and stale-response fencing; adds regression and isolated performance diagnostics (SEC-009).
 - `fe0f8452` (`test: align closeout client regression fixtures`): updates board-route and account expectations for independent Board Moderation (SEC-003); aligns Teams/Services plan fixtures with the current authorization-scoped summary context and makes Canva cancellation timing deterministic (SEC-009 regression coverage).
 - `d261e0f4` (`docs: record Phase 0 closeout evidence`): records completed local evidence and limitations, the two emulator-required API tests, browser/Electron handoff, owner operations checklist, and the AUTH-001 contract. No AUTH-001 implementation or production configuration was changed.
-- **This tracker follow-up:** Records the AUTH-002B authentication corrections, local regression evidence, Capacitor compatibility investigation and pending required PR #462 Checks. Final CI results will be added after that run.
+- **This tracker follow-up:** Records the AUTH-002B authentication corrections, local regression evidence, Capacitor compatibility investigation, and completed Checks workflow #537 on commit `8cbafd6a`.
 
 ## SEC-001 — CouchDB tenant isolation
 
