@@ -1645,6 +1645,31 @@ describe("GlobalInfoProvider presentation listener contracts", () => {
     expect(isOnlyActiveController(scope, globalHostId)).toBe(false);
   });
 
+  it("uses the server-bound instance ID for active presence after custom-token sign-in", async () => {
+    localStorage.setItem("loggedIn", "true");
+    localStorage.setItem("user", "Test User");
+    localStorage.setItem("database", "main");
+    (authApi.getAuthBootstrap as jest.Mock).mockResolvedValue(loggedInHumanBootstrap);
+    (authApi.getSharedDataToken as jest.Mock).mockResolvedValue({
+      success: true,
+      token: "test-token",
+      database: "main",
+      instanceId: "inst_server_bound_tab",
+    });
+
+    renderProvider();
+
+    await waitFor(() =>
+      expect(refMock).toHaveBeenCalledWith(
+        expect.anything(),
+        "churches/church-1/data/activeInstances/inst_server_bound_tab",
+      ),
+    );
+    expect(authApi.getSharedDataToken).toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: expect.any(String) }),
+    );
+  });
+
   it("reattaches presentation listeners after the realtime database reconnects", async () => {
     localStorage.setItem("loggedIn", "true");
     localStorage.setItem("user", "Test User");

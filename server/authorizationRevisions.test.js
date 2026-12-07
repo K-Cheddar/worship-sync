@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildAuthorizationOutboxEvent,
+  buildApplicationCredentialAuthorizationRecord,
   buildDeviceAuthorizationRecord,
   buildMembershipAuthorizationRecord,
   nextDeviceAuthorizationRevision,
+  nextApplicationCredentialAuthorizationRevision,
   compareAuthorizationRecordRevision,
   membershipPermissionRevision,
   nextMembershipPermissionRevision,
@@ -76,6 +78,40 @@ test("device authorization revisions increment from the legacy baseline", () => 
   assert.throws(() => nextDeviceAuthorizationRevision({ deviceRevision: Number.MAX_SAFE_INTEGER }), RangeError);
 });
 
+test("application credential authorization records isolate sessions and enforce expiry", () => {
+  const credential = {
+    churchId: "church-a",
+    userId: "user-a",
+    deviceId: "trusted-device-a",
+    authorizationRevision: 4,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    lastActivityAt: "2026-12-06T11:00:00.000Z",
+  };
+  const first = buildApplicationCredentialAuthorizationRecord({
+    authorizationId: "opaque-session-1",
+    credential,
+    expiresAt: Date.parse("2026-12-13T11:00:00.000Z"),
+    updatedAt: "2026-12-06T12:00:00.000Z",
+  });
+  const second = buildApplicationCredentialAuthorizationRecord({
+    authorizationId: "opaque-session-2",
+    credential: { ...credential, authorizationRevision: 1 },
+    expiresAt: Date.parse("2026-12-13T11:00:00.000Z"),
+    updatedAt: "2026-12-06T12:00:00.000Z",
+  });
+  assert.notEqual(first.applicationCredentialId, second.applicationCredentialId);
+  assert.equal(first.active, true);
+  assert.equal(first.expiresAt, Date.parse("2026-12-13T11:00:00.000Z"));
+  assert.equal("credentialHash" in first, false);
+  assert.equal(nextApplicationCredentialAuthorizationRevision(credential), 5);
+  assert.throws(() => nextApplicationCredentialAuthorizationRevision({ authorizationRevision: Number.MAX_SAFE_INTEGER }), /exhausted/);
+  assert.equal(buildApplicationCredentialAuthorizationRecord({
+    authorizationId: "pending-session",
+    credential: { ...credential, pendingHandover: true },
+    expiresAt: Date.parse("2026-12-13T11:00:00.000Z"),
+  }).active, false);
+});
+
 test("outbox events are stable per subject revision and separate by church", () => {
   const record = buildMembershipAuthorizationRecord({
     membership: {
@@ -144,4 +180,30 @@ test("out-of-order authorization events cannot replace newer revisions", () => {
     incoming: { ...current, active: true, permissionsRevision: 6 },
     kind: "membership",
   }), { action: "apply" });
+});
+
+test("application credential outbox records are scoped by opaque identity and reject stale events", () => {
+  const record = buildApplicationCredentialAuthorizationRecord({
+    authorizationId: "opaque-session-1",
+    credential: {
+      churchId: "church-a",
+      userId: "user-a",
+      authorizationRevision: 2,
+      revokedAt: "2026-12-06T12:00:00.000Z",
+    },
+    expiresAt: Date.parse("2026-12-13T11:00:00.000Z"),
+  });
+  const event = buildAuthorizationOutboxEvent({
+    kind: "applicationCredential",
+    churchId: "church-a",
+    subjectId: "opaque-session-1",
+    revision: 2,
+    record,
+  });
+  assert.equal(event.path, "churches/church-a/authorization/applicationCredentials/opaque-session-1");
+  assert.deepEqual(compareAuthorizationRecordRevision({
+    current: record,
+    incoming: { ...record, active: true, authorizationRevision: 1 },
+    kind: "applicationCredential",
+  }), { action: "ignore-stale", currentRevision: 2, incomingRevision: 1 });
 });

@@ -1190,16 +1190,19 @@ export const updateHumanNotificationPreferences = async (
 export const getSharedDataToken = async ({
   workstationToken,
   displayToken,
+  instanceId,
 }: {
   workstationToken?: string;
   displayToken?: string;
+  instanceId?: string;
 } = {}) =>
-  apiFetch<{ success: boolean; token: string; database: string }>(
+  apiFetch<{ success: boolean; token: string; database: string; instanceId: string }>(
     "api/auth/shared-data-token",
     { method: "GET" },
     {
       ...(workstationToken ? { "x-workstation-token": workstationToken } : {}),
       ...(displayToken ? { "x-display-token": displayToken } : {}),
+      ...(instanceId ? { "x-worshipsync-instance-id": instanceId } : {}),
     },
   );
 

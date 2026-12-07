@@ -30,6 +30,19 @@ export const nextDeviceAuthorizationRevision = (device) => {
   return current + 1;
 };
 
+export const applicationCredentialAuthorizationRevision = (credential) =>
+  Number.isSafeInteger(credential?.authorizationRevision) && credential.authorizationRevision > 0
+    ? credential.authorizationRevision
+    : 1;
+
+export const nextApplicationCredentialAuthorizationRevision = (credential) => {
+  const current = applicationCredentialAuthorizationRevision(credential);
+  if (current >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError("Application credential authorization revision is exhausted.");
+  }
+  return current + 1;
+};
+
 export const buildMembershipAuthorizationRecord = ({
   membership,
   membershipId = membership?.membershipId || membership?.id,
@@ -75,6 +88,36 @@ export const buildDeviceAuthorizationRecord = ({
   });
 };
 
+export const buildApplicationCredentialAuthorizationRecord = ({
+  authorizationId,
+  credential,
+  revision = applicationCredentialAuthorizationRevision(credential),
+  expiresAt,
+  updatedAt = new Date().toISOString(),
+}) => {
+  const churchId = String(credential?.churchId || "");
+  const userId = String(credential?.userId || "");
+  const expiration = Number(expiresAt);
+  if (!authorizationId || !churchId || !userId || !Number.isSafeInteger(revision) || revision < 1 ||
+      !Number.isSafeInteger(expiration) || expiration < 1) {
+    throw new TypeError("Application credential identity, revision and expiry are required.");
+  }
+  return Object.freeze({
+    schemaVersion: AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    policyVersion: AUTHORIZATION_POLICY_VERSION,
+    applicationCredentialId: String(authorizationId),
+    churchId,
+    userId,
+    active: credential.status === undefined
+      ? !credential.revokedAt && credential.pendingHandover !== true
+      : credential.status === "active" && !credential.revokedAt && credential.pendingHandover !== true,
+    authorizationRevision: revision,
+    expiresAt: expiration,
+    ...(credential.deviceId ? { deviceId: String(credential.deviceId) } : {}),
+    updatedAt: String(updatedAt),
+  });
+};
+
 const outboxDigest = (value) => createHash("sha256").update(value).digest("hex");
 
 export const buildAuthorizationOutboxEvent = ({
@@ -85,11 +128,14 @@ export const buildAuthorizationOutboxEvent = ({
   record,
   createdAt = new Date().toISOString(),
 }) => {
-  if (!new Set(["membership", "device"]).has(kind) || !churchId || !subjectId ||
+  if (!new Set(["membership", "device", "applicationCredential"]).has(kind) || !churchId || !subjectId ||
       !Number.isSafeInteger(revision) || revision < 1 || !record) {
     throw new TypeError("Authorization outbox event is incomplete.");
   }
-  const path = `churches/${churchId}/authorization/${kind === "membership" ? "members" : "devices"}/${subjectId}`;
+  const path = `churches/${churchId}/authorization/${
+    kind === "membership" ? "members" :
+      kind === "applicationCredential" ? "applicationCredentials" : "devices"
+  }/${subjectId}`;
   const eventId = `authz_${outboxDigest(`${path}:${revision}`).slice(0, 48)}`;
   return Object.freeze({
     eventId,
@@ -108,12 +154,15 @@ export const buildAuthorizationOutboxEvent = ({
 };
 
 const authorizationRecordRevision = (record, kind) =>
-  kind === "membership" ? record?.permissionsRevision : record?.revision;
+  kind === "membership" ? record?.permissionsRevision :
+    kind === "applicationCredential" ? record?.authorizationRevision : record?.revision;
 
 const recordsMatch = (left, right, kind) => {
   const fields = kind === "membership"
     ? ["schemaVersion", "policyVersion", "membershipId", "churchId", "userId", "active", "permissionsRevision"]
-    : ["schemaVersion", "policyVersion", "deviceId", "authUid", "churchId", "active", "revision", "outputId"];
+    : kind === "applicationCredential"
+      ? ["schemaVersion", "policyVersion", "applicationCredentialId", "churchId", "userId", "active", "authorizationRevision", "expiresAt", "deviceId"]
+      : ["schemaVersion", "policyVersion", "deviceId", "authUid", "churchId", "active", "revision", "outputId"];
   return fields.every((field) => (left?.[field] ?? null) === (right?.[field] ?? null));
 };
 
@@ -123,7 +172,7 @@ const recordsMatch = (left, right, kind) => {
  * disagreement is surfaced rather than silently selecting an authority.
  */
 export const compareAuthorizationRecordRevision = ({ current, incoming, kind }) => {
-  if (!new Set(["membership", "device"]).has(kind)) {
+  if (!new Set(["membership", "device", "applicationCredential"]).has(kind)) {
     return { action: "conflict", reason: "unknown-record-kind" };
   }
   const currentRevision = authorizationRecordRevision(current, kind);

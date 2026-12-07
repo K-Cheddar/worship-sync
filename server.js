@@ -1021,6 +1021,7 @@ app.use(
       "Accept",
       "x-workstation-token",
       "x-display-token",
+      "x-worshipsync-instance-id",
       "x-support-token",
       "x-csrf-token",
       "x-song-audio-id",

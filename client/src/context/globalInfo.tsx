@@ -617,11 +617,17 @@ const getStableHostId = () => {
   return hostId;
 };
 
-export const globalHostId = getStableHostId();
+export const globalInstanceSeedId = getStableHostId();
+export let globalHostId = globalInstanceSeedId;
+
+const setGlobalHostId = (hostId: string) => {
+  if (hostId) globalHostId = hostId;
+};
 
 const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [firebaseDb, setFirebaseDb] = useState<Database | undefined>();
   const [isSharedDataReady, setIsSharedDataReady] = useState(false);
+  const [runtimeInstanceId, setRuntimeInstanceId] = useState(globalHostId);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [contentHiddenByOutput, setContentHiddenByOutput] = useState<
     Record<string, { hidden: boolean; confirmed: boolean }>
@@ -776,7 +782,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   );
   const isOnHumanPath = presenceSurface === "controller";
 
-  const hostId = useMemo(() => globalHostId, []);
+  const hostId = runtimeInstanceId;
   const firebaseRendererContextRef = useRef<{
     rendererId: string;
     surface: ReturnType<typeof getPresenceSurface>;
@@ -1956,6 +1962,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   useEffect(() => {
     const auth = getSharedDataAuth();
     if (loginState !== "success") {
+      setGlobalHostId(globalInstanceSeedId);
+      setRuntimeInstanceId(globalInstanceSeedId);
       sharedDataAuthRequestIdRef.current += 1;
       updateFirebaseDiagnosticContextRef.current({
         authGeneration: sharedDataAuthRequestIdRef.current,
@@ -2005,11 +2013,15 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     void getSharedDataToken({
       workstationToken: getWorkstationToken(),
       displayToken: getDisplayToken(),
+      instanceId: globalInstanceSeedId,
     })
       .then((response) => {
         if (cancelled || requestId !== sharedDataAuthRequestIdRef.current) {
           return;
         }
+        const authorizedInstanceId = response.instanceId || globalInstanceSeedId;
+        setGlobalHostId(authorizedInstanceId);
+        setRuntimeInstanceId(authorizedInstanceId);
         sharedDataAuthChainRef.current = Promise.resolve(
           sharedDataAuthChainRef.current ?? Promise.resolve()
         )

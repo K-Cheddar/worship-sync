@@ -17,10 +17,16 @@ export const createAuthorizationOutboxWorker = ({
   batchSize = 25,
   pollIntervalMs = 10_000,
   leaseMs = 30_000,
+  deliveryTimeoutMs = 5_000,
+  processingConcurrency = 4,
   maxBackoffMs = 60_000,
 } = {}) => {
+  batchSize = Math.max(1, Math.floor(Number(batchSize) || 25));
+  processingConcurrency = Math.max(1, Math.floor(Number(processingConcurrency) || 1));
+  deliveryTimeoutMs = Math.max(1, Number(deliveryTimeoutMs) || 5_000);
   let timer = null;
   let running = null;
+  let lastChurchId = null;
 
   const collection = () => getFirestore()?.collection("authorizationOutbox") || null;
 
@@ -82,7 +88,11 @@ export const createAuthorizationOutboxWorker = ({
       });
       return "retry";
     }
-    const expectedCollection = event.kind === "membership" ? "members" : "devices";
+    const expectedCollection = event.kind === "membership"
+      ? "members"
+      : event.kind === "applicationCredential"
+        ? "applicationCredentials"
+        : "devices";
     const expectedPath = `churches/${event.churchId}/authorization/${expectedCollection}/${event.subjectId}`;
     if (event.path !== expectedPath || !event.record || event.record.churchId !== event.churchId) {
       await finish(event, "blocked", { blockReason: "invalid_event_binding" });
@@ -93,7 +103,8 @@ export const createAuthorizationOutboxWorker = ({
     let comparison = null;
     try {
       const reference = rtdb.ref(expectedPath);
-      const result = await reference.transaction((current) => {
+      let timeout;
+      const transaction = reference.transaction((current) => {
         comparison = compareAuthorizationRecordRevision({
           current,
           incoming: event.record,
@@ -101,6 +112,17 @@ export const createAuthorizationOutboxWorker = ({
         });
         return comparison.action === "apply" ? event.record : undefined;
       });
+      const result = await Promise.race([
+        transaction,
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => {
+            const error = new Error("authorization_delivery_timeout");
+            error.code = "authorization_delivery_timeout";
+            reject(error);
+          }, deliveryTimeoutMs);
+          timeout.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timeout));
       if (comparison?.action === "conflict") {
         await finish(event, "blocked", { blockReason: comparison.reason });
         logger({ event: "authorization.outbox.blocked", reason: comparison.reason });
@@ -110,10 +132,20 @@ export const createAuthorizationOutboxWorker = ({
         throw new Error("authorization_record_transaction_not_committed");
       }
       const status = comparison?.action === "ignore-stale" ? "superseded" : "delivered";
+      const deliveredAt = now();
+      const propagationLatencyMs = Math.max(0, deliveredAt - asTime(event.createdAt));
       await finish(event, "delivered", {
         deliveryResult: status,
-        deliveredAt: new Date(now()).toISOString(),
+        deliveredAt: new Date(deliveredAt).toISOString(),
+        propagationLatencyMs,
         ...(status === "superseded" ? { supersededByRevision: comparison.currentRevision } : {}),
+      });
+      logger({
+        event: "authorization.outbox.delivered",
+        kind: event.kind,
+        result: status,
+        latencyMs: propagationLatencyMs,
+        attempt: event.attempts,
       });
       return status;
     } catch (error) {
@@ -132,30 +164,100 @@ export const createAuthorizationOutboxWorker = ({
     }
   };
 
+  const interleaveChurches = (documents) => {
+    const byChurch = new Map();
+    for (const document of documents) {
+      const churchId = String(document.data()?.churchId || "");
+      if (!byChurch.has(churchId)) byChurch.set(churchId, []);
+      byChurch.get(churchId).push(document);
+    }
+    const churchIds = [...byChurch.keys()];
+    if (churchIds.length < 2) return documents;
+    const start = lastChurchId ? churchIds.indexOf(lastChurchId) : -1;
+    const orderedChurchIds = churchIds.slice(start + 1).concat(churchIds.slice(0, start + 1));
+    const result = [];
+    while (result.length < documents.length) {
+      let progressed = false;
+      for (const churchId of orderedChurchIds) {
+        const next = byChurch.get(churchId)?.shift();
+        if (!next) continue;
+        result.push(next);
+        lastChurchId = churchId;
+        progressed = true;
+      }
+      if (!progressed) break;
+    }
+    return result;
+  };
+
+  const queryEligibleEvents = async (outbox, status, currentTime) => {
+    const timeField = status === "pending" ? "nextAttemptAt" : "leaseUntil";
+    let cursor = null;
+    const documents = [];
+    for (let page = 0; page < 8; page += 1) {
+      let query = outbox
+        .where("status", "==", status)
+        .where(timeField, "<=", new Date(currentTime).toISOString())
+        .orderBy(timeField, "asc")
+        .orderBy("createdAt", "asc");
+      if (cursor) query = query.startAfter(cursor);
+      const snapshot = await query.limit(batchSize).get();
+      if (snapshot.empty) break;
+      documents.push(...snapshot.docs);
+      cursor = snapshot.docs[snapshot.docs.length - 1];
+      if (snapshot.size < batchSize) break;
+    }
+    return documents;
+  };
+
+  const runBounded = async (documents, metrics) => {
+    const ordered = interleaveChurches(documents);
+    for (let offset = 0; offset < ordered.length; offset += processingConcurrency) {
+      const batch = ordered.slice(offset, offset + processingConcurrency);
+      const results = await Promise.all(batch.map(async (document) => {
+        const result = await processEvent(document.id);
+        metrics.scanned += 1;
+        if (result === "delivered" || result === "superseded") metrics.delivered += 1;
+        else if (result === "retry") metrics.retried += 1;
+        else if (result === "blocked") metrics.blocked += 1;
+        return result;
+      }));
+      metrics.notClaimed += results.filter((result) => result === "not-claimed").length;
+    }
+  };
+
   const runOnce = async () => {
     if (running) return running;
     running = (async () => {
       const outbox = collection();
-      if (!outbox) return { scanned: 0, delivered: 0 };
-      let scanned = 0;
-      let delivered = 0;
-      for (const status of ["pending", "processing"]) {
-        let cursor = null;
-        for (let page = 0; page < 8; page += 1) {
-          let query = outbox.where("status", "==", status);
-          if (cursor) query = query.startAfter(cursor);
-          const snapshot = await query.limit(batchSize).get();
-          if (snapshot.empty) break;
-          for (const document of snapshot.docs) {
-            scanned += 1;
-            const result = await processEvent(document.id);
-            if (result === "delivered" || result === "superseded") delivered += 1;
-          }
-          cursor = snapshot.docs[snapshot.docs.length - 1];
-          if (snapshot.size < batchSize) break;
-        }
-      }
-      return { scanned, delivered };
+      const metrics = {
+        scanned: 0,
+        delivered: 0,
+        retried: 0,
+        blocked: 0,
+        notClaimed: 0,
+        pendingDue: 0,
+        processingLeaseExpired: 0,
+      };
+      if (!outbox) return metrics;
+      const currentTime = now();
+      const [pending, expiredProcessing] = await Promise.all([
+        queryEligibleEvents(outbox, "pending", currentTime),
+        queryEligibleEvents(outbox, "processing", currentTime),
+      ]);
+      metrics.pendingDue = pending.length;
+      metrics.processingLeaseExpired = expiredProcessing.length;
+      await runBounded(pending.concat(expiredProcessing), metrics);
+      const nowValue = now();
+      logger({
+        event: "authorization.outbox.poll",
+        ...metrics,
+        oldestDueAgeMs: [...pending, ...expiredProcessing].reduce((oldest, document) => {
+          const createdAt = asTime(document.data()?.createdAt);
+          return createdAt ? Math.max(oldest, nowValue - createdAt) : oldest;
+        }, 0),
+      });
+      return metrics;
     })();
     try {
       return await running;

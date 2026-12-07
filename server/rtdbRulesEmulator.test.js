@@ -36,6 +36,8 @@ const deviceRows = {
   "display-b": { active: true, revision: 1, churchId: "church-a", deviceId: "display-b", authUid: "display_display-b" },
 };
 
+const applicationCredentialRows = {};
+
 const adminApp = initializeApp({
   projectId,
   databaseURL: `https://${databaseNamespace}.firebaseio.com`,
@@ -66,14 +68,35 @@ const authClaims = {
   sessionKind: "human",
   permissionsRevision: 7,
 };
-const humanToken = (uid, claims = {}) => tokenFor(uid, {
-  ...authClaims,
-  membershipId: `church-a_${uid}`,
-  ...claims,
-});
+const humanToken = (uid, claims = {}) => {
+  const applicationCredentialId = claims.applicationCredentialId || `app-${uid}`;
+  const applicationCredentialRevision = claims.applicationCredentialRevision ?? 1;
+  applicationCredentialRows[applicationCredentialId] = {
+    schemaVersion: 1,
+    policyVersion: "auth-001.1",
+    applicationCredentialId,
+    churchId: "church-a",
+    userId: uid,
+    active: true,
+    authorizationRevision: applicationCredentialRevision,
+    expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    deviceId: claims.deviceId ?? null,
+  };
+  return tokenFor(uid, {
+    ...authClaims,
+    membershipId: `church-a_${uid}`,
+    applicationCredentialId,
+    applicationCredentialRevision,
+    ...claims,
+  });
+};
 const users = {
   admin: humanToken("user-admin", { role: "admin", controllerAccess: "full", servicesAccess: "edit" }),
   full: humanToken("user-full", { role: "member", controllerAccess: "full", servicesAccess: "none", instanceId: "host-full" }),
+  trustedHumanDevice: humanToken("user-full", {
+    role: "member", controllerAccess: "full", servicesAccess: "none",
+    applicationCredentialId: "app-user-full-trusted-device", deviceId: "trusted-human-device-1",
+  }),
   view: humanToken("user-view", { controllerAccess: "view", servicesAccess: "none" }),
   music: humanToken("user-music", { controllerAccess: "music", servicesAccess: "none" }),
   none: humanToken("user-none", { controllerAccess: "none", servicesAccess: "none" }),
@@ -118,6 +141,20 @@ const users = {
     outputId: "projector-a", instanceId: "display-session-a",
   }),
 };
+users.fullSecondCredential = humanToken("user-full", {
+  controllerAccess: "full",
+  applicationCredentialId: "app-user-full-second",
+  instanceId: "host-full-second",
+});
+users.mismatchedCredentialDevice = tokenFor("user-full", {
+  ...authClaims,
+  membershipId: "church-a_user-full",
+  controllerAccess: "full",
+  servicesAccess: "none",
+  applicationCredentialId: "app-user-full-trusted-device",
+  applicationCredentialRevision: 1,
+  deviceId: "another-trusted-device",
+});
 
 const request = async (path, { method = "GET", token, body, headers = {} } = {}) => {
   const url = new URL(`${path.replace(/^\/+|\/+$/g, "")}.json`, baseUrl);
@@ -171,6 +208,7 @@ before(async () => {
   await adminDatabase.ref("churches/church-a/authorization").set({
     members: memberRows,
     devices: deviceRows,
+    applicationCredentials: applicationCredentialRows,
   });
 });
 
@@ -216,6 +254,46 @@ if (ruleset === "baseline") {
     await denied("churches/church-a/data/presentation", { token: users.revokedWorkstation });
     await denied("churches/church-a/data/presentation", { token: users.staleWorkstation });
       await denied("churches/church-a/data/presentation", { token: users.mismatchedDevice });
+  });
+
+  test("candidate: one application credential can be revoked without invalidating another session", async () => {
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.full });
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.fullSecondCredential });
+    await adminDatabase.ref("churches/church-a/authorization/applicationCredentials/app-user-full")
+      .update({ active: false, authorizationRevision: 2 });
+    await denied("churches/church-a/data/presentation/projectorInfo", { token: users.full });
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.fullSecondCredential });
+    await adminDatabase.ref("churches/church-a/authorization/applicationCredentials/app-user-full")
+      .update({ active: true, authorizationRevision: 1 });
+  });
+
+  test("candidate: a human credential remains bound to its recorded trusted device", async () => {
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.trustedHumanDevice });
+    await denied("churches/church-a/data/presentation/projectorInfo", { token: users.mismatchedCredentialDevice });
+  });
+
+  test("candidate: stale and expired application credential authority fails closed", async () => {
+    const staleId = "app-user-full-stale-revision";
+    await adminDatabase.ref(`churches/church-a/authorization/applicationCredentials/${staleId}`).set({
+      ...applicationCredentialRows["app-user-full"],
+      applicationCredentialId: staleId,
+      authorizationRevision: 2,
+    });
+    const staleCredential = humanToken("user-full", {
+      controllerAccess: "full",
+      applicationCredentialId: staleId,
+      applicationCredentialRevision: 1,
+    });
+    await denied("churches/church-a/data/presentation/projectorInfo", { token: staleCredential });
+
+    const expiredId = "app-user-full-expired";
+    const expiredCredential = humanToken("user-full", {
+      controllerAccess: "full",
+      applicationCredentialId: expiredId,
+    });
+    await adminDatabase.ref(`churches/church-a/authorization/applicationCredentials/${expiredId}`)
+      .update({ expiresAt: Date.now() - 1 });
+    await denied("churches/church-a/data/presentation/projectorInfo", { token: expiredCredential });
   });
 
   test("candidate: admin and Full retain controller publication while View stays read-only", async () => {
@@ -291,6 +369,9 @@ if (ruleset === "baseline") {
     await putAllowed("churches/church-a/data/activeInstances/display-session-a", users.display, { lastActive: new Date().toISOString(), hostId: "display-session-a", sessionKind: "display" });
     await putDenied("churches/church-a/data/activeInstances/unrelated-host", users.display, { lastActive: new Date().toISOString() });
     await denied("churches/church-a/data/activeInstances/display-session-a", { method: "DELETE", token: users.otherDisplay });
+    await putAllowed("churches/church-a/data/activeInstances/host-full", users.full, { lastActive: new Date().toISOString(), hostId: "host-full", sessionKind: "human" });
+    await putDenied("churches/church-a/data/activeInstances/host-full-second", users.full, { lastActive: new Date().toISOString(), hostId: "host-full-second", sessionKind: "human" });
+    await putDenied("churches/church-a/data/activeInstances/unbound-instance", users.view, { lastActive: new Date().toISOString() });
   });
 
   test("candidate: output registries, monitor settings, timer transactions and overlays keep supported Full paths", async () => {
@@ -319,6 +400,7 @@ if (ruleset === "baseline") {
     await denied("churches/church-a/authorization", { token: users.full });
     await putDenied("churches/church-a/authorization/members/user-full", users.full, { active: true, permissionsRevision: 99 });
     await putDenied("churches/church-a/authorization/devices/ws-full", users.workstation, { active: true, revision: 99 });
+    await putDenied("churches/church-a/authorization/applicationCredentials/app-user-full", users.full, { active: true, authorizationRevision: 99 });
     await denied("churches/church-a/data", {
       method: "PATCH", token: users.full,
       body: { "presentation/projectorInfo/itemId": "slide-1", "authorization/members/user-board/active": true },

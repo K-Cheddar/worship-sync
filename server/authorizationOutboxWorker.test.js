@@ -16,20 +16,49 @@ const makeFirestore = (initial = {}) => {
       return {
         doc: ref,
         where(field, operator, value) {
-          assert.equal(field, "status");
-          assert.equal(operator, "==");
-          return {
-            startAfter() { return this; },
-            limit(limit) {
-              return { get: async () => {
-                const docs = [...records.entries()]
-                  .filter(([, item]) => item.status === value)
-                  .slice(0, limit)
-                  .map(([id, data]) => ({ id, data: () => data }));
-                return { docs, empty: docs.length === 0, size: docs.length };
-              } };
-            },
-          };
+        const filters = [{ field, operator, value }];
+        const orders = [];
+        let cursor = null;
+        return {
+          where(nextField, nextOperator, nextValue) {
+            filters.push({ field: nextField, operator: nextOperator, value: nextValue });
+            return this;
+          },
+          orderBy(nextField, direction) {
+            orders.push({ field: nextField, direction });
+            return this;
+          },
+          startAfter(document) {
+            cursor = document?.id || null;
+            return this;
+          },
+          limit(limit) {
+            return { get: async () => {
+              const matches = [...records.entries()]
+                .filter(([, item]) => filters.every((filter) => {
+                  const actual = item[filter.field];
+                  if (filter.operator === "==") return actual === filter.value;
+                  if (filter.operator === "<=") return actual <= filter.value;
+                  return false;
+                }))
+                .sort((left, right) => {
+                  for (const order of orders) {
+                    const compared = String(left[1][order.field] || "")
+                      .localeCompare(String(right[1][order.field] || ""));
+                    if (compared) return order.direction === "desc" ? -compared : compared;
+                  }
+                  return left[0].localeCompare(right[0]);
+                });
+              const cursorIndex = cursor
+                ? matches.findIndex(([id]) => id === cursor)
+                : -1;
+              const docs = matches
+                .slice(cursorIndex + 1, cursorIndex + 1 + limit)
+                .map(([id, data]) => ({ id, data: () => data }));
+              return { docs, empty: docs.length === 0, size: docs.length };
+            } };
+          },
+        };
         },
       };
     },
@@ -118,13 +147,78 @@ test("outbox retries failed cross-store delivery without marking it delivered", 
   assert.ok(new Date(db.records.get(event.eventId).nextAttemptAt).getTime() > Date.parse("2026-12-06T00:00:00.000Z"));
 });
 
-test("recovery scan delivers a pending event left by an interrupted process", async () => {
+test("due-event queries deliver work left by an interrupted process", async () => {
   const event = makeEvent(1);
   const db = makeFirestore({ [event.eventId]: event });
   const rtdb = makeRtdb();
   const worker = createAuthorizationOutboxWorker({ getFirestore: () => db, getRealtimeDatabase: () => rtdb });
 
-  assert.deepEqual(await worker.runOnce(), { scanned: 1, delivered: 1 });
+  assert.deepEqual(await worker.runOnce(), {
+    scanned: 1,
+    delivered: 1,
+    retried: 0,
+    blocked: 0,
+    notClaimed: 0,
+    pendingDue: 1,
+    processingLeaseExpired: 0,
+  });
+  assert.equal(db.records.get(event.eventId).status, "delivered");
+  assert.equal(rtdb.records.get(event.path).permissionsRevision, 1);
+});
+
+test("recovery skips future retries and unexpired processing leases", async () => {
+  const due = makeEvent(1);
+  const future = { ...makeEvent(2), eventId: "future-event", nextAttemptAt: "2026-12-07T00:00:00.000Z" };
+  const leased = { ...makeEvent(3), eventId: "leased-event", status: "processing", leaseUntil: "2026-12-07T00:00:00.000Z" };
+  const db = makeFirestore({ [due.eventId]: due, [future.eventId]: future, [leased.eventId]: leased });
+  const rtdb = makeRtdb();
+  const worker = createAuthorizationOutboxWorker({
+    getFirestore: () => db,
+    getRealtimeDatabase: () => rtdb,
+    now: () => Date.parse("2026-12-06T00:00:00.000Z"),
+  });
+
+  const metrics = await worker.runOnce();
+  assert.equal(metrics.scanned, 1);
+  assert.equal(db.records.get(future.eventId).status, "pending");
+  assert.equal(db.records.get(leased.eventId).status, "processing");
+  assert.equal(rtdb.records.has(due.path), true);
+});
+
+test("a timed-out RTDB delivery stays retryable and a later lease owns acknowledgement", async () => {
+  const event = makeEvent(1);
+  const db = makeFirestore({ [event.eventId]: event });
+  let completeDelivery;
+  const rtdb = makeRtdb({}, () => new Promise((resolve) => {
+    completeDelivery = resolve;
+  }));
+  let now = Date.parse("2026-12-06T00:00:00.000Z");
+  const worker = createAuthorizationOutboxWorker({
+    getFirestore: () => db,
+    getRealtimeDatabase: () => rtdb,
+    now: () => now,
+    deliveryTimeoutMs: 5,
+    leaseMs: 10,
+  });
+
+  assert.equal(await worker.processEvent(event.eventId), "retry");
+  const retried = db.records.get(event.eventId);
+  assert.equal(retried.status, "pending");
+  const timedOutLease = retried.leaseToken;
+  assert.equal(timedOutLease, null);
+
+  now += 2_000;
+  rtdb.ref = (path) => ({
+    transaction: async (update) => {
+      const current = rtdb.records.get(path) ?? null;
+      const next = update(current);
+      if (next === undefined) return { committed: false };
+      rtdb.records.set(path, next);
+      return { committed: true };
+    },
+  });
+  assert.equal(await worker.processEvent(event.eventId), "delivered");
+  completeDelivery?.();
   assert.equal(db.records.get(event.eventId).status, "delivered");
   assert.equal(rtdb.records.get(event.path).permissionsRevision, 1);
 });
