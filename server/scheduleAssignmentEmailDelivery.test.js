@@ -8,11 +8,21 @@ import {
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
   isScheduleAssignmentCoverageAccepted,
+  isScheduleAssignmentCoverageAcceptedForChannel,
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentEmailIdentity,
 } from "./scheduleAssignmentEmailDelivery.js";
 
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
+
+test("assignment coverage stays channel-specific while retaining legacy email evidence", () => {
+  const smsAccepted = { status: "sent", recipientId: "member-a", acceptedMembers: ["member-a"], acceptedChannels: ["sms"] };
+  assert.equal(isScheduleAssignmentCoverageAcceptedForChannel(smsAccepted, "member-a", "sms"), true);
+  assert.equal(isScheduleAssignmentCoverageAcceptedForChannel(smsAccepted, "member-a", "email"), false);
+  const bothAccepted = { ...smsAccepted, acceptedChannels: ["sms", "email"] };
+  assert.equal(isScheduleAssignmentCoverageAcceptedForChannel(bothAccepted, "member-a", "email"), true);
+  assert.equal(isScheduleAssignmentCoverageAcceptedForChannel({ status: "sent" }, "legacy-member", "email"), true);
+});
 
 const createMemoryFirestore = () => {
   const documents = new Map();

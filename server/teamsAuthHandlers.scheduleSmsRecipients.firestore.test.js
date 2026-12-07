@@ -8,7 +8,7 @@ import { createVolunteerContactIndex, volunteerContactIndexFields } from "./volu
 import { smsConsentIdForChurchPhone } from "./smsConsent.js";
 import { isNotificationEnabled, normalizeNotificationPreferences } from "./notificationPreferences.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const projectId = "demo-worshipsync";
 const collectionNames = {
   churches: "churches", teams: "teams", teamSchedules: "teamSchedules",

@@ -27,7 +27,7 @@ import { createScheduleSmsRunBudget } from "./scheduleSmsDispatchBudget.js";
 import { createReadyChurchMessagingConfig } from "./testSmsConfiguration.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 
-const firestoreEmulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const firestoreEmulatorAvailable = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const firestoreEmulatorProjectId = "demo-worshipsync";
 
 const createHarness = ({
@@ -3279,6 +3279,109 @@ test("schedule coverage reports incomplete when delivery history exceeds its rea
   assert.equal(response.payload.scheduleCoverage.reason, "too_many_delivery_records");
   assert.equal(response.payload.scheduleCoverage.rows[0].coverageState, "unknown");
   assert.deepEqual(h.queryCalls.filter(({ collection }) => collection === "notificationDeliveries").map(({ limit }) => limit), [1001]);
+});
+
+test("schedule coverage reconciles definitive failures by recipient, generation, purpose and channel", async () => {
+  const h = createHarness();
+  const scheduleId = h.schedule.scheduleId;
+  const createdAt = "2026-12-01T12:00:00.000Z";
+  const priorCreatedAt = "2026-11-01T12:00:00.000Z";
+  const hash = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
+  const rows = [
+    ["intent-retry", "retry-member"],
+    ["receipt-retry", "receipt-member"],
+    ["sms-does-not-clear-email", "channel-member"],
+    ["obsolete-generation", "generation-member"],
+    ["uncertain", "uncertain-member"],
+    ["callback-retry", "callback-member"],
+  ];
+  const assignments = Object.fromEntries(rows.map(([cellKey, memberId]) => [cellKey, memberId]));
+  const assignmentTimes = Object.fromEntries(rows.map(([cellKey]) => [cellKey, createdAt]));
+  h.schedule.assignments = { occ_1: assignments };
+  h.schedule.primaryAssignmentCreatedAt = { occ_1: assignmentTimes };
+  h.storeFor("teamSchedules").set(scheduleId, h.schedule);
+  const generationFor = (memberId, assignmentCreatedAt = createdAt) => hash(JSON.stringify([memberId, assignmentCreatedAt]));
+  const addLedger = (id, cellKey, memberId, channel, status, timestamp, extra = {}) => {
+    const assignmentGeneration = generationFor(memberId);
+    h.storeFor("notificationDeliveries").set(id, {
+      churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+      occurrence: `occ_1#${cellKey}#${assignmentGeneration}`, occurrenceId: "occ_1", cellKey,
+      assignmentGeneration, assignmentCreatedAt: createdAt, recipientId: memberId,
+      channel, purpose: channel === "email" ? "schedule_assignment_email_notification" : "schedule_initial_notification",
+      status, updatedAt: timestamp, ...extra,
+    });
+  };
+  const addIntent = (id, cellKey, memberId, channel, status, timestamp, extra = {}) => {
+    const assignmentGeneration = generationFor(memberId);
+    h.storeFor("notificationIntents").set(id, {
+      intentId: id, churchId: h.churchId, teamId: h.schedule.teamId, sourceType: "team_schedule", sourceId: scheduleId,
+      intentType: channel === "email" ? "schedule_assignment_email_notification" : "schedule_initial_notification",
+      channel, status, memberId, recipientId: memberId, occurrenceId: "occ_1", cellKey,
+      assignmentGeneration, assignmentCreatedAt: createdAt, createdAt: timestamp, updatedAt: timestamp,
+      ...extra,
+    });
+  };
+
+  addLedger("email-intent-failure", "intent-retry", "retry-member", "email", "failed", "2026-12-02T12:00:00.000Z");
+  addIntent("email-intent-success", "intent-retry", "retry-member", "email", "sent", "2026-12-03T12:00:00.000Z",
+    { providerMessageId: "email-retry-accepted" });
+
+  addLedger("email-receipt-failure", "receipt-retry", "receipt-member", "email", "failed", "2026-12-02T12:00:00.000Z");
+  addLedger("email-receipt-success", "receipt-retry", "receipt-member", "email", "sent", "2026-12-04T12:00:00.000Z", {
+    acceptedMembers: ["receipt-member"], acceptedChannels: ["email"],
+    acceptedReceipts: [{ memberId: "receipt-member", channel: "email", purpose: "schedule_assignment_email_notification",
+      event: "schedule.assigned", providerMessageId: "email-ledger-accepted", acceptedAt: "2026-12-04T12:00:00.000Z" }],
+  });
+
+  addLedger("email-channel-failure", "sms-does-not-clear-email", "channel-member", "email", "failed", "2026-12-02T12:00:00.000Z");
+  addLedger("sms-channel-success", "sms-does-not-clear-email", "channel-member", "sms", "sent", "2026-12-04T12:00:00.000Z", {
+    acceptedMembers: ["channel-member"], acceptedChannels: ["sms"],
+    acceptedReceipts: [{ memberId: "channel-member", channel: "sms", purpose: "schedule_initial_notification",
+      event: "schedule.assigned", attemptId: "sms-channel-attempt", providerMessageId: "sms-channel-accepted",
+      acceptedAt: "2026-12-04T12:00:00.000Z" }],
+  });
+
+  const obsoleteGeneration = generationFor("generation-member", priorCreatedAt);
+  h.storeFor("notificationDeliveries").set("obsolete-failure", {
+    churchId: h.churchId, subject: scheduleId, event: "schedule.assigned",
+    occurrence: `occ_1#obsolete-generation#${obsoleteGeneration}`, occurrenceId: "occ_1", cellKey: "obsolete-generation",
+    assignmentGeneration: obsoleteGeneration, assignmentCreatedAt: priorCreatedAt, recipientId: "generation-member",
+    channel: "email", purpose: "schedule_assignment_email_notification", status: "failed",
+    updatedAt: "2026-12-02T12:00:00.000Z",
+  });
+
+  addIntent("uncertain-failure", "uncertain", "uncertain-member", "email", "unknown", "2026-12-02T12:00:00.000Z");
+  addIntent("uncertain-later-acceptance", "uncertain", "uncertain-member", "email", "sent", "2026-12-04T12:00:00.000Z",
+    { providerMessageId: "email-after-uncertain" });
+
+  addIntent("sms-old-delivery-failure", "callback-retry", "callback-member", "sms", "failed", "2026-12-02T12:00:00.000Z",
+    { attemptId: "sms-old-attempt" });
+  addIntent("sms-callback-retry", "callback-retry", "callback-member", "sms", "sent", "2026-12-04T12:00:00.000Z",
+    { attemptId: "sms-retry-attempt", providerMessageId: "sms-retry-accepted" });
+  h.storeFor("smsDeliveryAttempts").set("sms-old-attempt", {
+    attemptId: "sms-old-attempt", churchId: h.churchId, notificationIntentId: "sms-old-delivery-failure",
+    status: "undelivered", outcome: "failed", updatedAt: "2026-12-02T12:00:00.000Z",
+  });
+  h.storeFor("smsDeliveryAttempts").set("sms-retry-attempt", {
+    attemptId: "sms-retry-attempt", churchId: h.churchId, notificationIntentId: "sms-callback-retry",
+    status: "delivered", outcome: "confirmed", updatedAt: "2026-12-04T12:00:00.000Z",
+  });
+
+  const response = h.makeResponse();
+  await h.handler.listIntents({ params: { churchId: h.churchId }, query: { scheduleId, includeCoverage: "true" } }, response);
+
+  assert.equal(response.statusCode, 200, response.payload?.errorMessage);
+  const rowsByCell = new Map(response.payload.scheduleCoverage.rows.map((row) => [row.cellKey, row]));
+  assert.deepEqual(rowsByCell.get("intent-retry").communicationIssues, [], "a later accepted email retry clears its ledger failure");
+  assert.deepEqual(rowsByCell.get("receipt-retry").communicationIssues, [], "an accepted same-channel receipt clears its ledger failure");
+  assert.deepEqual(rowsByCell.get("sms-does-not-clear-email").communicationIssues.map(({ category, channel }) => ({ category, channel })), [
+    { category: "failed", channel: "email" },
+  ], "accepted SMS does not clear an email failure");
+  assert.deepEqual(rowsByCell.get("obsolete-generation").communicationIssues, [], "an obsolete holder generation is not a current issue");
+  assert.deepEqual(rowsByCell.get("uncertain").communicationIssues.map(({ category, channel }) => ({ category, channel })), [
+    { category: "needs_review", channel: "email" },
+  ], "another accepted message does not clear an uncertain outcome");
+  assert.deepEqual(rowsByCell.get("callback-retry").communicationIssues, [], "a later confirmed SMS delivery callback clears a definitive delivery failure");
 });
 
 test("schedule attention groups current issues by channel and keeps unresolved review evidence", async () => {

@@ -56,6 +56,18 @@ export const isScheduleAssignmentCoverageAccepted = (row, recipientId) => {
     row.status !== "failed" && row.status !== "retryable_failure";
 };
 
+/** Assignment coverage is a per-channel fact; an accepted text does not cover an email. */
+export const isScheduleAssignmentCoverageAcceptedForChannel = (row, recipientId, channel) => {
+  if (!isScheduleAssignmentCoverageAccepted(row, recipientId)) return false;
+  if (Array.isArray(row.acceptedChannels)) return row.acceptedChannels.includes(channel);
+  if (Array.isArray(row.acceptedReceipts) && row.acceptedReceipts.length) {
+    return row.acceptedReceipts.some((receipt) => receipt?.channel === channel &&
+      (!receipt.memberId || receipt.memberId === recipientId) &&
+      (!receipt.recipientId || receipt.recipientId === recipientId));
+  }
+  return !row.channel || row.channel === channel;
+};
+
 export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipientId, channel, purpose, event,
   intentId, attemptId = "", providerMessageId, acceptedAt }) => {
   const legacyReceipts = !Array.isArray(current.acceptedReceipts) && current.providerMessageId ? [{
@@ -158,7 +170,7 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
   const sendRows = [];
   for (let index = 0; index < coverageRows.length; index += 1) {
     const row = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
-    if (isScheduleAssignmentCoverageAccepted(row, recipientId)) continue;
+    if (isScheduleAssignmentCoverageAcceptedForChannel(row, recipientId, "email")) continue;
     if (row?.status === "sending") {
       const expiresAt = Date.parse(row.sendLeaseExpiresAt || "");
       if (Number.isFinite(expiresAt) && expiresAt > now().getTime()) {

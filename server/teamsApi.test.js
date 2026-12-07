@@ -11762,7 +11762,7 @@ test("two members may share one contact email", async (t) => {
 
 test("Firestore member revision writes keep ready volunteer contact indexes current", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) {
     t.skip("Requires Firestore emulator for the transactional contact-index path");
     return;
   }
@@ -11952,7 +11952,7 @@ test("Firestore member revision writes keep ready volunteer contact indexes curr
 test("Firestore administrator availability edits replace maps and retain revision-safe member fields", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
-  if (!emulatorHost) {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !emulatorHost) {
     t.skip("Requires Firestore emulator for authoritative availability-map replacement");
     return;
   }
@@ -15333,7 +15333,7 @@ test("identical declines do not rewrite response history or queue duplicate lead
 
 test("Phase 6A replacement preparation rechecks vacancy, eligibility, conflicts, and keeps review advisory", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) {
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) {
     t.skip("Requires the Firestore emulator for replacement vacancy claims and bounded conflict reads.");
     return;
   }
@@ -15571,7 +15571,7 @@ test("Phase 6A replacement preparation rechecks vacancy, eligibility, conflicts,
 
 test("Phase 6B replacement email invitations are leader-approved, accountless, idempotent, and reminder-eligible", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for replacement claims and durable email delivery."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for replacement claims and durable email delivery."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-response-${Date.now().toString(36)}`;
@@ -15757,7 +15757,7 @@ test("Phase 6B replacement email invitations are leader-approved, accountless, i
 
 test("Phase 7A.1 replacement email retries keep the authorized payload and stop changed content", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for durable replacement email retry claims."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for durable replacement email retry claims."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase7a1-email-retry-${Date.now().toString(36)}`;
@@ -15867,7 +15867,7 @@ test("Phase 7A.1 SMS replacement invitations use the shared accountless response
   if (skipUnlessInMemoryAuth(t)) return;
   let app = null;
   let db = null;
-  if (process.env.FIRESTORE_EMULATOR_HOST) {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && process.env.FIRESTORE_EMULATOR_HOST) {
     const { initializeApp, deleteApp } = await import("firebase-admin/app");
     const { getFirestore } = await import("firebase-admin/firestore");
     const projectId = `demo-phase7a1-sms-${Date.now().toString(36)}`;
@@ -16007,7 +16007,7 @@ test("Phase 7A.1 SMS replacement invitations use the shared accountless response
 
 test("public replacement responses require the stored invitation expiry even when the signed token remains valid", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for authoritative invitation-expiry checks."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for authoritative invitation-expiry checks."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { FieldValue, getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase7a1-expiry-${Date.now().toString(36)}`;
@@ -16113,7 +16113,7 @@ test("public replacement responses require the stored invitation expiry even whe
 
 test("Phase 6B concurrent replacement acceptance cannot assign one volunteer to conflicting services", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for concurrent assignment transactions."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for concurrent assignment transactions."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-conflict-${Date.now().toString(36)}`;
@@ -16186,7 +16186,7 @@ test("Phase 6B concurrent replacement acceptance cannot assign one volunteer to 
 
 test("Phase 6B invalidates an invitation when its candidate gains a conflicting assignment", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for transactional candidate revalidation."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for transactional candidate revalidation."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-candidate-conflict-${Date.now().toString(36)}`;
@@ -16273,7 +16273,7 @@ test("Phase 6B invalidates an invitation when its candidate gains a conflicting 
 
 test("Phase 6B cancellation, expiration, reopened vacancies, and unpublication release only the current claim", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for vacancy claim lifecycle."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for vacancy claim lifecycle."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-stale-${Date.now().toString(36)}`;
@@ -16386,7 +16386,7 @@ test("Phase 6B cancellation, expiration, reopened vacancies, and unpublication r
 
 test("Phase 6B late provider acceptance records delivery without reopening an invalidated invitation", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for durable late provider receipts."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for durable late provider receipts."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-late-email-${Date.now().toString(36)}`;
@@ -16456,7 +16456,7 @@ test("Phase 6B late provider acceptance records delivery without reopening an in
 
 test("Phase 6B acceptance and a leader reassignment serialize on the persisted schedule", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for concurrent schedule mutation checks."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for concurrent schedule mutation checks."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-manual-race-${Date.now().toString(36)}`;
@@ -16525,7 +16525,7 @@ test("Phase 6B acceptance and a leader reassignment serialize on the persisted s
 
 test("Phase 6B invalidates a replacement invitation when the original volunteer accepts again", async (t) => {
   if (skipUnlessInMemoryAuth(t)) return;
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for schedule response and vacancy reconciliation."); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for schedule response and vacancy reconciliation."); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-phase6b-original-answer-${Date.now().toString(36)}`;
@@ -16704,7 +16704,7 @@ test("Phase 3C schedule SMS review uses current Team access and never sends", as
   if (skipUnlessInMemoryAuth(t)) return;
   // Initial messages now require actual personal credential persistence. Keep
   // this full authorization/review regression on the real emulator boundary.
-  if (!process.env.FIRESTORE_EMULATOR_HOST) { t.skip("Requires Firestore emulator for personal links"); return; }
+  if ((process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST)) { t.skip("Requires Firestore emulator for personal links"); return; }
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const projectId = `demo-portal-sms-${Date.now().toString(36)}`;

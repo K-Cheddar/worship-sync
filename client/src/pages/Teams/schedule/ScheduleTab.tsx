@@ -85,7 +85,6 @@ import ScheduleWorkspaceToolbar, {
   resolveSchedulePublicationStatus,
 } from "./ScheduleWorkspaceToolbar";
 import SchedulePublicationReview, { type SchedulePublicationReviewMode } from "./SchedulePublicationReview";
-import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
 import { getScheduleSendScope, resolveScheduleWorkspace } from "./scheduleWorkspaceModel";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
 import { getServiceAvailabilityAnswer, hasUnavailableAvailabilityAnswer } from "./serviceAvailability";
@@ -95,7 +94,6 @@ import { shiftRange } from "../rangeSelection";
 import {
   createTeamRosterMember,
   getTeamScheduleDetail,
-  sendTeamSchedule,
   getTeamSchedulePublicLink,
   getServicePlanMicrophones,
   getServiceEquipment,
@@ -259,12 +257,13 @@ import {
 } from "./scheduleAutoFill";
 import ScheduleMembersPanel from "./ScheduleMembersPanel";
 import ScheduleMessagesPanel from "./ScheduleMessagesPanel";
-import { buildScheduleCommunicationRecipients, scheduleCommunicationAssignmentSnapshotKey } from "./scheduleCommunicationModel";
+import { buildScheduleCommunicationRecipients, scheduleCommunicationAssignmentSnapshotKey, summarizeScheduleCommunicationRecipients } from "./scheduleCommunicationModel";
 import ScheduleNeedsAttention, { type ScheduleNeedsAttentionItem } from "./ScheduleNeedsAttention";
 import { findUpcomingDeclinedPrimarySlots, type ScheduleDeclinedSlot } from "./scheduleDeclines";
 import { readAssignmentResponse, readCellPrimaryMemberId } from "./scheduleResponseState";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
-import ScheduleInitialSmsSendFlow from "./ScheduleInitialSmsSendFlow";
+import ScheduleCommunicationSendFlow, { type ScheduleCommunicationChannel } from "./ScheduleCommunicationSendFlow";
+import { captureScheduleSendFocusTarget, restoreScheduleSendFocus } from "./scheduleSendFocus";
 import {
   ScheduleAssignmentProvider,
   type ScheduleAssignmentHandlers,
@@ -1677,6 +1676,16 @@ const ScheduleTab = ({
       return member ? { ...recipient, name: scheduleMemberName(member, duplicateScheduleFirstNames) } : recipient;
     });
   }, [data.members, duplicateScheduleFirstNames, scheduleCommunicationCoverage, scheduleNotificationIntents, schedulePositions, selectedSchedule, serviceTimeZone]);
+  const scheduleCommunicationMenuSummary = useMemo(() => {
+    const summary = summarizeScheduleCommunicationRecipients(scheduleCommunicationRecipients);
+    const contactStatusIsExact = scheduleCommunicationCoverage?.complete === true &&
+      scheduleCommunicationRecipients.every((recipient) =>
+        recipient.primaryAssignments.length === 0 || !recipient.coverageUnclear,
+      );
+    return `${summary.people} assigned ${summary.people === 1 ? "person" : "people"} · ${contactStatusIsExact
+      ? `${summary.contacted} with accepted contact`
+      : "contact status needs refresh"}`;
+  }, [scheduleCommunicationCoverage, scheduleCommunicationRecipients]);
   const [sendingNotificationIntentId, setSendingNotificationIntentId] = useState("");
   const [scheduleSmsPreview, setScheduleSmsPreview] = useState<{
     intent: NotificationIntent;
@@ -1708,7 +1717,10 @@ const ScheduleTab = ({
     scheduleId: string;
     schedules: TeamSchedule[];
   } | null>(null);
-  const [scheduleInitialSmsOpen, setScheduleInitialSmsOpen] = useState(false);
+  const [scheduleSendOpen, setScheduleSendOpen] = useState(false);
+  const [scheduleSendChannel, setScheduleSendChannel] = useState<ScheduleCommunicationChannel>("");
+  const [scheduleSendPublicationNotice, setScheduleSendPublicationNotice] = useState("");
+  const scheduleSendReturnFocusRef = useRef<HTMLElement | null>(null);
   const [scheduleInitialSmsOrigin, setScheduleInitialSmsOrigin] = useState<{
     churchId: string;
     scheduleId: string;
@@ -3233,13 +3245,12 @@ const ScheduleTab = ({
     setScheduleMessagesOpen(true);
   }, [canEdit, isCurrentDeclinedVacancy, selectedSchedule?.scheduleId, showToast]);
 
-  const [isSendingSchedule, setIsSendingSchedule] = useState(false);
   const [isPreparingScheduleSend, setIsPreparingScheduleSend] = useState(false);
   const [isConfirmingSend, setIsConfirmingSend] = useState(false);
   const [isPublicationPending, setIsPublicationPending] = useState(false);
   const scheduleActionPendingRef = useRef(false);
   const isScheduleActionPending = isPublicationPending ||
-    isPreparingScheduleSend || isSendingSchedule || sendingScheduleSms;
+    isPreparingScheduleSend || sendingScheduleSms;
   const sendScopeScheduleId = selectedSchedule?.scheduleId;
   const sendScopeTeamId = selectedSchedule?.teamId;
   const sendScopeStartDate = selectedSchedule?.startDate;
@@ -3542,88 +3553,12 @@ const ScheduleTab = ({
    * skips anyone already told about a service, so this only reaches newly
    * added slots.
    */
-  const handleSendSchedule = useCallback(async () => {
-    if (!selectedSchedule || !churchId || !isPersistedScheduleId(selectedSchedule.scheduleId)) return;
-    if (scheduleActionPendingRef.current) return;
-    const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
-    const scheduleId = selectedSchedule.scheduleId;
-    if (!isCurrentScheduleAction(selectedSchedule, workspaceIdentity)) {
-      showToast("The active schedule changed. Reopen Send schedule for the selected schedule before sending.", "error");
-      return;
-    }
-    scheduleActionPendingRef.current = true;
-    setIsPreparingScheduleSend(true);
-    let sendStarted = false;
-    try {
-      if (!(await flushPendingScheduleSaves(selectedSchedule, "send"))) return;
-      if (!isCurrentScheduleAction(selectedSchedule, workspaceIdentity)) {
-        showToast("The active schedule changed while assignments were saving. Reopen Send schedule before sending.", "error");
-        return;
-      }
-      setIsPreparingScheduleSend(false);
-      setIsSendingSchedule(true);
-      sendStarted = true;
-      const result = await sendTeamSchedule(churchId, scheduleId);
-      await refreshScheduleNotificationHistory(scheduleId);
-      const unreachable = result.unreachableMemberIds?.length || 0;
-      const pendingCount = result.pendingCount || 0;
-      const reviewRequiredCount = result.reviewRequiredCount || 0;
-      const failedCount = result.failedCount || 0;
-      const parts: string[] = [];
-      if (typeof result.eligibleRecipientCount === "number") {
-        parts.push(`${result.eligibleRecipientCount} ${result.eligibleRecipientCount === 1 ? "person was" : "people were"} eligible for email`);
-      }
-      if (result.notified > 0) {
-        parts.push(`${result.notified} ${result.notified === 1 ? "email was" : "emails were"} accepted by the provider`);
-      }
-      if ((result.alreadyNotifiedRecipientCount || 0) > 0) {
-        parts.push(`${result.alreadyNotifiedRecipientCount} ${result.alreadyNotifiedRecipientCount === 1 ? "person already had" : "people already had"} accepted emails for all eligible assignments`);
-      }
-      if (pendingCount > 0) {
-        parts.push(`${pendingCount} ${pendingCount === 1 ? "person is" : "people are"} waiting for a send result`);
-      }
-      if (failedCount > 0) {
-        parts.push(`${failedCount} ${failedCount === 1 ? "email attempt failed" : "email attempts failed"}; review Schedule messages before retrying`);
-      }
-      if (reviewRequiredCount > 0) {
-        parts.push(`${reviewRequiredCount} ${reviewRequiredCount === 1 ? "delivery result needs" : "delivery results need"} a status review before retrying`);
-      } else if (result.manualDeliveryReconciliationRequired) {
-        parts.push("Some delivery outcomes are uncertain or need review before retrying");
-      }
-      if (unreachable > 0) {
-        parts.push(`${unreachable} ${unreachable === 1 ? "person has" : "people have"} no email address`);
-      }
-      if ((result.preferenceSkippedRecipientCount || 0) > 0) {
-        parts.push(`${result.preferenceSkippedRecipientCount} ${result.preferenceSkippedRecipientCount === 1 ? "person was" : "people were"} skipped by email preferences`);
-      }
-      const feedback = parts.length
-        ? `${parts.join(". ")}.`
-        : "No new emails were accepted. Review Schedule messages for recipient and delivery status.";
-      const needsAttention = Boolean(
-        pendingCount || reviewRequiredCount || failedCount || result.manualDeliveryReconciliationRequired || unreachable,
-      );
-      showToast(feedback, needsAttention ? "warning" : "success");
-      setScheduleMessagesOpen(true);
-      const currentSchedule = latestScheduleRef.current?.scheduleId === scheduleId &&
-        latestScheduleRef.current.churchId === churchId
-        ? latestScheduleRef.current
-        : schedulesByOwnerRef.current.get(virtualSchedulePreviewKey(churchId, scheduleId)) || selectedSchedule;
-      onScheduleSaved({ ...currentSchedule, sentAt: result.sentAt });
-    } catch (error) {
-      showApiErrorToast(showToast, error, "Could not send this schedule.");
-    } finally {
-      scheduleActionPendingRef.current = false;
-      setIsPreparingScheduleSend(false);
-      setIsSendingSchedule(false);
-      if (sendStarted) setIsConfirmingSend(false);
-    }
-  }, [churchId, flushPendingScheduleSaves, onScheduleSaved, refreshScheduleNotificationHistory, selectedSchedule, showToast]);
-
-  const handleOpenScheduleSms = useCallback(async () => {
+  const handleOpenScheduleSend = useCallback(async (publicationNotice = "") => {
     if (!selectedSchedule || scheduleActionPendingRef.current) return;
+    scheduleSendReturnFocusRef.current = captureScheduleSendFocusTarget();
     const workspaceIdentity = scheduleWorkspaceActionIdentityRef.current;
     if (!isCurrentScheduleAction(selectedSchedule, workspaceIdentity)) {
-      showToast("The active schedule changed. Reopen the text-message review for the selected schedule.", "error");
+      showToast("The active schedule changed. Reopen Send schedule after refreshing.", "error");
       return;
     }
     scheduleActionPendingRef.current = true;
@@ -3631,22 +3566,19 @@ const ScheduleTab = ({
     try {
       if (!(await flushPendingScheduleSaves(selectedSchedule, "send"))) return;
       if (!isCurrentScheduleAction(selectedSchedule, workspaceIdentity)) {
-        showToast("The active schedule changed while assignments were saving. Reopen the text-message review before continuing.", "error");
+        showToast("The active schedule changed while assignments were saving. Refresh before reviewing notifications.", "error");
         return;
       }
-      setScheduleInitialSmsOrigin({
-        churchId,
-        scheduleId: selectedSchedule.scheduleId,
-        workspaceIdentity,
-      });
+      setScheduleInitialSmsOrigin({ churchId, scheduleId: selectedSchedule.scheduleId, workspaceIdentity });
       setIsConfirmingSend(false);
-      setScheduleInitialSmsOpen(true);
+      setScheduleSendChannel("");
+      setScheduleSendPublicationNotice(publicationNotice);
+      setScheduleSendOpen(true);
     } finally {
       scheduleActionPendingRef.current = false;
       setIsPreparingScheduleSend(false);
     }
   }, [churchId, flushPendingScheduleSaves, selectedSchedule, showToast]);
-
   const commitAssignment = async ({
     serviceId,
     cellKey,
@@ -5376,7 +5308,7 @@ const ScheduleTab = ({
         const feedback = getPublicationFeedback(resultingStatus, resultingOutcome);
         closePublicationReview();
         showToast(feedback.message, feedback.tone);
-        if (isCurrentScheduleAction(publishedSchedule, workspaceIdentity)) setIsConfirmingSend(true);
+        if (isCurrentScheduleAction(publishedSchedule, workspaceIdentity)) void handleOpenScheduleSend(feedback.message);
         return;
       }
 
@@ -5437,6 +5369,7 @@ const ScheduleTab = ({
     churchId,
     closePublicationReview,
     copySchedulePublicUrl,
+    handleOpenScheduleSend,
     getSchedulePublicUrl,
     onScheduleSaved,
     publicationReviewMode,
@@ -7255,6 +7188,7 @@ const ScheduleTab = ({
                 <MessageSquareText className="h-4 w-4" aria-hidden />
                 Messages
               </span>
+                <span className="pl-6 text-xs text-gray-400">{scheduleCommunicationMenuSummary}</span>
             </span>
           ),
           onClick: () => {
@@ -7364,95 +7298,28 @@ const ScheduleTab = ({
       aria-label="Schedule actions"
     >
       {canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
-        <Popover
-          open={isConfirmingSend}
-          onOpenChange={(open) => {
-            if (!open && isSendingSchedule) return;
-            setIsConfirmingSend(open);
-          }}
-        >
-          <PopoverTrigger asChild>
-            <Button
-              variant="cta"
-              svg={Send}
-              iconSize="sm"
-              disabled={isScheduleActionPending || sendRecipientCount === 0}
-            >
-              {isPreparingScheduleSend ? "Preparing…" : "Send schedule"}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent
-            align="end"
-            className="w-[min(20rem,calc(100vw-2rem))] border-gray-700 bg-gray-900 p-3 text-gray-100"
-          >
-            {selectedSchedule.published === false ? (
-              <>
-                <p className="text-sm text-gray-300">
-                  Publish this Draft to make it visible to teammates. You can review email or text messages next.
-                </p>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="cta"
-                    disabled={isScheduleActionPending}
-                    isLoading={isPublicationPending}
-                    onClick={() => void handlePublishAndContinue()}
-                  >
-                    {isPublicationPending ? "Publishing…" : "Publish & Continue"}
-                  </Button>
-                  <Button
-                    variant="tertiary"
-                    disabled={isScheduleActionPending}
-                    onClick={() => setIsConfirmingSend(false)}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </>
-            ) : (
-              <>
-                <ScheduleSendScopeNotice scope={scheduleSendScope} timeZone={serviceTimeZone} />
-                <p className="text-sm text-gray-300">
-                  {sendRecipientCount} currently assigned {sendRecipientCount === 1 ? "person" : "people"}. Contact details and prior delivery are checked before sending.
-                </p>
-                {["pending", "claimed", "retryable_failure"].includes(publishedScheduleNotification?.actionState || "") ? (
-                  <p role="status" className="text-xs text-sky-200">
-                    Automatic schedule notifications are already queued or processing. This email checks the same delivery history before sending.
-                  </p>
-                ) : null}
-                <details className="text-xs text-gray-400">
-                  <summary className="min-h-11 cursor-pointer py-3 font-medium text-gray-300">Delivery checks</summary>
-                  <p className="pb-2">Previously accepted assignments are skipped. An uncertain result is held for review and isn't sent again automatically.</p>
-                </details>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="cta"
-                    svg={Send}
-                    iconSize="sm"
-                    disabled={isScheduleActionPending}
-                    onClick={handleSendSchedule}
-                  >
-                    {isSendingSchedule ? "Sending…" : "Send email"}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    disabled={isScheduleActionPending || !isPersistedScheduleId(selectedSchedule.scheduleId)}
-                    isLoading={isPreparingScheduleSend}
-                    onClick={() => void handleOpenScheduleSms()}
-                  >
-                    Review volunteers for text messages
-                  </Button>
-                  <Button
-                    variant="tertiary"
-                    disabled={isScheduleActionPending}
-                    onClick={() => setIsConfirmingSend(false)}
-                  >
-                    Cancel
-                  </Button>
-                </div>
-              </>
-            )}
-          </PopoverContent>
-        </Popover>
+        selectedSchedule.published === false ? (
+          <Popover open={isConfirmingSend} onOpenChange={setIsConfirmingSend}>
+            <PopoverTrigger asChild>
+              <Button variant="cta" svg={Send} iconSize="sm" disabled={isScheduleActionPending}>
+                Send schedule
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-[min(20rem,calc(100vw-2rem))] border-gray-700 bg-gray-900 p-3 text-gray-100">
+              <p className="text-sm text-gray-300">Publish this draft through the existing publication review before choosing a message channel. Publication can queue automatic notifications according to your current settings.</p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Button variant="cta" disabled={isScheduleActionPending} isLoading={isPublicationPending} onClick={() => void handlePublishAndContinue()}>
+                  {isPublicationPending ? "Publishing…" : "Publish & Continue"}
+                </Button>
+                <Button variant="tertiary" disabled={isScheduleActionPending} onClick={() => setIsConfirmingSend(false)}>Cancel</Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+        ) : (
+          <Button variant="cta" svg={Send} iconSize="sm" disabled={isScheduleActionPending || sendRecipientCount === 0} isLoading={isPreparingScheduleSend} onClick={() => void handleOpenScheduleSend()}>
+            Send schedule
+          </Button>
+        )
       ) : null}
       <Menu
         align="end"
@@ -8340,13 +8207,9 @@ const ScheduleTab = ({
                   reviewAvailable={isPersistedScheduleId(selectedSchedule.scheduleId)}
                   recipients={scheduleCommunicationRecipients}
                   coverage={scheduleCommunicationCoverage}
-                  onOpenEmailReview={() => {
+                  onOpenSendSchedule={() => {
                     setScheduleMessagesOpen(false);
-                    setIsConfirmingSend(true);
-                  }}
-                  onOpenSmsReview={() => {
-                    setScheduleMessagesOpen(false);
-                    void handleOpenScheduleSms();
+                    void handleOpenScheduleSend();
                   }}
                   historyError={scheduleNotificationHistoryError}
                   onRetryHistory={() => {
@@ -8421,28 +8284,36 @@ const ScheduleTab = ({
               ) : null}
               {canEdit && selectedSchedule && isPersistedScheduleId(selectedSchedule.scheduleId) ? (
                 <Drawer
-                  key={`${churchId}:${selectedSchedule.scheduleId}:initial-sms`}
-                  isOpen={scheduleInitialSmsOpen}
+                  key={`${churchId}:${selectedSchedule.scheduleId}:send`}
+                  isOpen={scheduleSendOpen}
                   onClose={() => {
-                    setScheduleInitialSmsOpen(false);
+                    setScheduleSendOpen(false);
+                    setScheduleSendChannel("");
                     setScheduleInitialSmsOrigin(null);
                   }}
-                  title="Send schedule text messages"
+                  title="Send schedule"
                   position="right"
                   size="xl"
                   showBackdrop
+                  onCloseAutoFocus={(event) => restoreScheduleSendFocus(
+                    event,
+                    scheduleSendReturnFocusRef.current,
+                    () => scheduleActionsTriggerRef.current,
+                  )}
                   className="!max-w-[min(46rem,90vw)] max-sm:!max-w-full"
                   contentPadding="p-0"
                   contentClassName="scrollbar-variable min-h-0 flex-1 overflow-y-auto"
                 >
-                  <ScheduleInitialSmsSendFlow
-                    key={`${churchId}:${selectedSchedule.scheduleId}`}
+                  <ScheduleCommunicationSendFlow
                     churchId={churchId}
                     schedule={selectedSchedule}
                     scheduleName={selectedSchedule.name || "Schedule"}
                     teamName={data.teams.find((team) => team.teamId === selectedSchedule.teamId)?.name || "Team"}
                     timeZone={serviceTimeZone}
                     sendScope={scheduleSendScope}
+                    channel={scheduleSendChannel}
+                    publicationNotice={scheduleSendPublicationNotice}
+                    onChannelChange={setScheduleSendChannel}
                     canDispatch={() => Boolean(
                       scheduleInitialSmsOrigin &&
                       scheduleInitialSmsOrigin.churchId === churchId &&
@@ -8455,8 +8326,13 @@ const ScheduleTab = ({
                         scheduleInitialSmsOrigin.workspaceIdentity,
                       )
                     )}
+                    onSent={() => {
+                      void refreshScheduleNotificationHistory(selectedSchedule.scheduleId, { includeCoverage: true }).catch((error) =>
+                        showApiErrorToast(showToast, error, "The email was submitted, but schedule status could not be refreshed."));
+                    }}
                     onClose={() => {
-                      setScheduleInitialSmsOpen(false);
+                      setScheduleSendOpen(false);
+                      setScheduleSendChannel("");
                       setScheduleInitialSmsOrigin(null);
                     }}
                   />

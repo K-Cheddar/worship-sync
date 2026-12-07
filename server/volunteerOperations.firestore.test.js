@@ -1,4 +1,4 @@
-﻿process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
+process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
 process.env.FIREBASE_PROJECT_ID = "";
 process.env.FIREBASE_CLIENT_EMAIL = "";
 process.env.FIREBASE_PRIVATE_KEY = "";
@@ -12,7 +12,7 @@ import { getFirestore } from "firebase-admin/firestore";
 const { authHandlers, COLLECTIONS, seedActiveHumanBearerForServerTests,
   setServerFirestoreForTests, setDoc } = await import("../authService.js");
 import { createVolunteerContactIndex } from "./volunteerContactIndex.js";
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const response = () => ({
   statusCode: 200, payload: null,
   status(code) { this.statusCode = code; return this; },

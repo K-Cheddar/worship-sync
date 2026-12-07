@@ -18,7 +18,7 @@ const {
   setServerFirestoreForTests,
 } = await import("../authService.js");
 
-const emulatorEnabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const emulatorEnabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const response = () => ({
   statusCode: 200,
   payload: null,

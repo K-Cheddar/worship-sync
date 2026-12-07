@@ -19,7 +19,7 @@ const {
   setServerFirestoreForTests,
 } = await import("../authService.js");
 
-const emulatorEnabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const emulatorEnabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const projectId = "demo-worshipsync";
 const createSession = () => ({ destroy(callback) { callback?.(); } });
 const createReq = ({ params = {}, headers = {}, session = createSession(), body = {} } = {}) => ({

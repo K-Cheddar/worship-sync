@@ -784,7 +784,7 @@ test("a Team membership removal during an availability response transaction prev
 });
 
 test("Firestore emulator intake merges explicit form-scoped availability and preserves omitted answers", {
-  skip: !process.env.FIRESTORE_EMULATOR_HOST,
+  skip: (process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST),
 }, async (t) => {
   const { initializeApp, deleteApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");

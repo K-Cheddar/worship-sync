@@ -624,11 +624,13 @@ export const createNotificationIntentHandlers = ({
           if (receiptOwner && receiptOwner !== memberId) return [];
           if (acceptedMembers.length > 1 && receiptOwner !== memberId) return [];
           if (receipt?.event && receipt.event !== "schedule.assigned") return [];
-          if (!isInitialAssignmentPurpose(receipt?.purpose || "")) return [];
           const channel = receipt?.channel || record.channel || "";
           if (channel !== "email" && channel !== "sms") return [];
           if (!receipt?.providerMessageId && !receipt?.attemptId && !receipt?.acceptedAt) return [];
-          return [{ channel, acceptedAt: receipt?.acceptedAt || record.providerAcceptedAt || record.sentAt || "" }];
+          const purpose = receipt?.purpose || record.purpose || record.intentType || "";
+          if (!isInitialAssignmentPurpose(purpose)) return [];
+          return [{ channel, purpose: issueTypeFor({ ...record, purpose }, channel),
+            acceptedAt: receipt?.acceptedAt || record.providerAcceptedAt || record.sentAt || record.updatedAt || "" }];
         });
       }
       if (acceptedMembers.length > 1 || !isScheduleAssignmentCoverageAccepted(record, memberId) ||
@@ -636,9 +638,11 @@ export const createNotificationIntentHandlers = ({
       const channels = Array.isArray(record.acceptedChannels) && record.acceptedChannels.length
         ? record.acceptedChannels : [record.channel || ""];
       return [...new Set(channels.filter((channel) => channel === "email" || channel === "sms"))]
-        .map((channel) => ({ channel, acceptedAt: record.providerAcceptedAt || record.sentAt || "" }));
+        .map((channel) => ({ channel, purpose: issueTypeFor(record, channel),
+          acceptedAt: record.providerAcceptedAt || record.sentAt || record.updatedAt || "" }));
     };
 
+    const issueEvents = [];
     const rows = assignments.map(({ memberId, occurrenceId, cellKey, assignmentCreatedAt }) => {
       const key = `${occurrenceId}#${cellKey}`;
       const assignmentGeneration = assignmentCreatedAt ? hashValue(JSON.stringify([memberId, assignmentCreatedAt])) : "";
@@ -656,6 +660,22 @@ export const createNotificationIntentHandlers = ({
       const acceptedChannels = [...new Set(acceptedEvidence.map((row) => row.channel))];
       const acceptedAt = acceptedEvidence.map((row) => row.acceptedAt)
         .filter((value) => Number.isFinite(Date.parse(value))).sort().at(-1) || "";
+      const currentAssignment = assignmentByCell.get(key);
+      const generation = assignmentGeneration || "legacy";
+      for (const evidence of acceptedEvidence) {
+        const at = Date.parse(evidence.acceptedAt || "");
+        issueEvents.push({
+          key: `${key}|${memberId}|${generation}|${evidence.channel}|${evidence.purpose}`,
+          current: currentAssignment,
+          kind: "success",
+          category: "",
+          channel: evidence.channel,
+          intentType: evidence.purpose,
+          timestamp: evidence.acceptedAt,
+          at,
+          deliveryConfirmed: false,
+        });
+      }
       const deliveryStates = [...new Set(matching.map((record) => record.status).filter((status) =>
         ["sending", "retryable_failure", "failed", "unknown", "review_required", "suppressed"].includes(status)))];
       const ambiguousEvidence = candidates.some((record) => {
@@ -673,10 +693,23 @@ export const createNotificationIntentHandlers = ({
         const channel = record.channel;
         const purpose = record.purpose || record.intentType || "";
         if (!category || (channel !== "email" && channel !== "sms") || !isInitialAssignmentPurpose(purpose)) return [];
-        return [{ category, channel, intentType: issueTypeFor(record, channel), updatedAt: String(record.updatedAt || "") }];
+        const intentType = issueTypeFor(record, channel);
+        const timestamp = String(record.updatedAt || record.providerAcceptedAt || record.sentAt || "");
+        return [{ category, channel, intentType, updatedAt: timestamp, at: Date.parse(timestamp) }];
       });
-      const currentAssignment = assignmentByCell.get(key);
-      if (currentAssignment) currentAssignment.communicationIssues.push(...deliveryIssues);
+      for (const issue of deliveryIssues) {
+        issueEvents.push({
+          key: `${key}|${memberId}|${generation}|${issue.channel}|${issue.intentType}`,
+          current: currentAssignment,
+          kind: "issue",
+          category: issue.category,
+          channel: issue.channel,
+          intentType: issue.intentType,
+          timestamp: issue.updatedAt,
+          at: issue.at,
+          deliveryFailed: false,
+        });
+      }
       const coverageState = acceptedChannels.length ? "covered"
         : deliveryStates.some((status) => ["unknown", "review_required"].includes(status)) ? "needs_review"
           : deliveryStates.includes("sending") ? "sending"
@@ -686,7 +719,7 @@ export const createNotificationIntentHandlers = ({
                 : ambiguousEvidence ? "unknown"
                     : complete && deliveryStates.length === 0 ? "not_contacted" : "unknown";
       return { memberId, occurrenceId, cellKey, assignmentCreatedAt, coverageState, acceptedChannels,
-        acceptedAt, deliveryStates, communicationIssues: deliveryIssues };
+        acceptedAt, deliveryStates, communicationIssues: [] };
     });
 
     const intentRecords = await queryDocs(COLLECTIONS.notificationIntents, [
@@ -705,7 +738,6 @@ export const createNotificationIntentHandlers = ({
       intent.channel === "sms" && intent.attemptId,
     ));
     const issuesComplete = intentRecords.length <= 1000 && smsAttemptsComplete;
-    const issueEvents = [];
     for (const intent of intentRecords) {
       const channel = intent.channel;
       if (channel !== "email" && channel !== "sms") continue;

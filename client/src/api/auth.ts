@@ -2265,7 +2265,38 @@ export const requestAccountFromAssignmentToken = async (token: string) =>
  * mailing on every save would train volunteers to ignore the emails. Idempotent
  * per person per service, so pressing send again only mails newly added slots.
  */
-export const sendTeamSchedule = async (churchId: string, scheduleId: string) =>
+export type ScheduleEmailReview = {
+  success: boolean;
+  channelAvailable: boolean;
+  unavailableReason: string;
+  recipients: Array<{
+    memberId: string;
+    memberName: string;
+    eligible: boolean;
+    reason: string;
+    assignmentCount: number;
+    totalAssignmentCount: number;
+    responseSummary: { accepted: number; pending: number; declined: number };
+    assignments: Array<{ occurrenceId: string; serviceName: string; startsAt: string; positionName: string }>;
+  }>;
+  selectedMemberIds: string[];
+  counts: { assigned: number; eligible: number; selected: number; selectedAssignments: number; alreadyCovered: number; emailUnavailable: number; excluded: number };
+  reviewToken: string;
+  preview: { recipientMemberId: string; recipientName: string; subject: string; text: string; assignmentCount: number } | null;
+  maxRecipientsPerAction: number;
+};
+
+export const reviewTeamScheduleEmail = async (
+  churchId: string,
+  scheduleId: string,
+  memberIds: string[] = [],
+  previewMemberId = "",
+) => apiFetch<ScheduleEmailReview>(
+  `api/churches/${churchId}/team-schedules/${scheduleId}/email-review`,
+  { method: "POST", body: JSON.stringify({ memberIds, previewMemberId }) },
+);
+
+export const sendTeamSchedule = async (churchId: string, scheduleId: string, reviewToken?: string) =>
   apiFetch<{
     success: boolean;
     sentAt: string;
@@ -2283,7 +2314,7 @@ export const sendTeamSchedule = async (churchId: string, scheduleId: string) =>
     unreachableMemberIds: string[];
   }>(`api/churches/${churchId}/team-schedules/${scheduleId}/send`, {
     method: "POST",
-    body: JSON.stringify({}),
+    body: JSON.stringify(reviewToken ? { reviewToken } : {}),
   });
 
 /**

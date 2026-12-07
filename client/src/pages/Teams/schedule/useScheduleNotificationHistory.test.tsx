@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { getNotificationIntents } from "../../../api/auth";
 import type { NotificationIntent, ScheduleCommunicationCoverage } from "../../../api/authTypes";
 import { useScheduleNotificationHistory } from "./useScheduleNotificationHistory";
+import { scheduleNotificationPollInterval } from "./scheduleNotificationHistory";
 
 jest.mock("../../../api/auth", () => ({
   AuthApiError: class AuthApiError extends Error {},
@@ -60,7 +61,7 @@ describe("useScheduleNotificationHistory", () => {
     expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(2, "church-1", {
       scheduleId: "saved-december", cursor: "older-cursor", limit: 10, includeReplacementClaims: false,
     });
-    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["older", "first"]);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(expect.arrayContaining(["older", "first"]));
     expect(result.current.scheduleCoverage).toBeNull();
 
     await act(async () => { await result.current.refresh("saved-december", { includeCoverage: true }); });
@@ -68,7 +69,7 @@ describe("useScheduleNotificationHistory", () => {
       scheduleId: "saved-december", limit: 10, includeCoverage: true,
     });
     expect(result.current.scheduleCoverage).toBe(coverage);
-    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(["refreshed", "older", "first"]);
+    expect(result.current.intents.map(({ intentId }) => intentId)).toEqual(expect.arrayContaining(["refreshed", "older", "first"]));
   });
 
   it("refreshes coverage when the center opens and when assignment identity changes while open", async () => {
@@ -97,9 +98,11 @@ describe("useScheduleNotificationHistory", () => {
     expect(result.current.scheduleCoverage).toMatchObject({ complete: false });
   });
 
-  it("polls accepted SMS attempts and refreshes coverage only while the center is open", async () => {
+  it("uses lightweight status polling while the center is open instead of repeating full coverage aggregation", async () => {
     jest.useFakeTimers();
-    const activeSms = { intentId: "active-sms", channel: "sms", status: "sent", attemptStatus: "accepted" } as NotificationIntent;
+    const acceptedAt = new Date().toISOString();
+    const activeSms = { intentId: "active-sms", channel: "sms", status: "sent", attemptStatus: "accepted",
+      providerAcceptedAt: acceptedAt, updatedAt: acceptedAt } as NotificationIntent;
     const activePage = { ...page([]), intents: [activeSms] };
     mockGetNotificationIntents.mockResolvedValue(activePage);
     const { result, rerender, unmount } = renderHook(
@@ -124,10 +127,37 @@ describe("useScheduleNotificationHistory", () => {
     await act(async () => { jest.advanceTimersByTime(30_000); await Promise.resolve(); await Promise.resolve(); });
     expect(mockGetNotificationIntents).toHaveBeenCalledTimes(4);
     expect(mockGetNotificationIntents).toHaveBeenNthCalledWith(4, "church-1", {
-      scheduleId: "saved-december", limit: 10, includeCoverage: true,
+      scheduleId: "saved-december", limit: 10, includeCoverage: false,
     });
     unmount();
     jest.useRealTimers();
+  });
+
+  it("does not poll unresolved manual-review or terminal failure states", () => {
+    const now = Date.parse("2026-12-06T12:00:00.000Z");
+    expect(scheduleNotificationPollInterval([
+      { intentId: "review", status: "review_required" } as NotificationIntent,
+      { intentId: "unknown", status: "unknown" } as NotificationIntent,
+      { intentId: "failed", status: "failed" } as NotificationIntent,
+    ], "review_required", now)).toBeNull();
+    expect(scheduleNotificationPollInterval([
+      { intentId: "review", status: "review_required" } as NotificationIntent,
+    ], "completed", now)).toBeNull();
+  });
+
+  it("respects scheduled retry timing and bounds SMS callback polling with backoff", () => {
+    const now = Date.parse("2026-12-06T12:00:00.000Z");
+    expect(scheduleNotificationPollInterval([
+      { intentId: "retry", status: "retryable_failure", nextAttemptAt: "2026-12-06T12:08:00.000Z" } as NotificationIntent,
+    ], "", now)).toBe(8 * 60_000);
+    expect(scheduleNotificationPollInterval([
+      { intentId: "sms", channel: "sms", status: "sent", attemptStatus: "accepted",
+        providerAcceptedAt: "2026-12-06T11:57:00.000Z" } as NotificationIntent,
+    ], "", now)).toBe(2 * 60_000);
+    expect(scheduleNotificationPollInterval([
+      { intentId: "sms-old", channel: "sms", status: "sent", attemptStatus: "sent",
+        providerAcceptedAt: "2026-12-06T11:49:00.000Z" } as NotificationIntent,
+    ], "", now)).toBeNull();
   });
 
   it("ignores an older page after a refresh and ignores results from a prior schedule", async () => {

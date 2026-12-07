@@ -5,7 +5,7 @@ import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { createVolunteerContactIndex, volunteerContactIndexFields } from "./volunteerContactIndex.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const secret = "synthetic-contact-index-secret-only";
 const fixture = async (task) => {
   const suffix = randomUUID();

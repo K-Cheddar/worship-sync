@@ -5,7 +5,7 @@ import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { updateChurchMessagingConfiguration } from "./churchMessagingAdmin.js";
 
-const emulatorAvailable = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const emulatorAvailable = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 
 test("Firestore config revisions fence concurrent operator writes and reject duplicate sender ownership", { skip: !emulatorAvailable }, async () => {
   const projectId = "demo-worshipsync";

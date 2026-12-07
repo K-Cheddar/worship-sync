@@ -103,6 +103,7 @@ import {
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
   isScheduleAssignmentCoverageAccepted,
+  isScheduleAssignmentCoverageAcceptedForChannel,
   rearmSuppressedScheduleAssignmentEmailForManual,
   scheduleAssignmentCoverageRows,
   scheduleAssignmentEmailIdentity,
@@ -141,6 +142,7 @@ import {
   resolveTeamIntakeRecipientTokenSecret,
 } from "./teamIntakeRecipientToken.js";
 import { hasPersonalizedIntakeResponseFields } from "./teamIntakeFields.js";
+import { createScheduleEmailReviewToken, scheduleEmailReviewSnapshot, verifyScheduleEmailReviewToken } from "./scheduleEmailReview.js";
 import { encodeCsv, parseCsv } from "./dataTransfer/csv.js";
 import {
   PORTABLE_SCHEMAS,
@@ -636,7 +638,7 @@ export const createTeamsAuthHandlers = ({
       return { candidate, row: rows[0], existing: await getDoc(COLLECTIONS.notificationDeliveries, rows[0].id) };
     });
     const toSend = coverageByCandidate.filter(({ row, existing }) =>
-      !isScheduleAssignmentCoverageAccepted(existing, row.recipientId)).map(({ candidate }) => candidate);
+      !isScheduleAssignmentCoverageAcceptedForChannel(existing, row.recipientId, "email")).map(({ candidate }) => candidate);
     const eligibleRecipientIds = new Set(candidates.map((candidate) => candidate.member.memberId));
     const toSendRecipientIds = new Set(toSend.map((candidate) => candidate.member.memberId));
     const alreadyNotifiedRecipientIds = new Set([...eligibleRecipientIds].filter((memberId) => !toSendRecipientIds.has(memberId)));
@@ -16534,6 +16536,188 @@ export const createTeamsAuthHandlers = ({
     }), responseUrl, when };
   };
 
+  const prepareScheduleEmailReview = async ({ req, churchId, scheduleId, selectedMemberIds = [], previewMemberId = "" }) => {
+    const schedule = await assertTeamEntityInChurch("schedule", scheduleId, churchId, { label: "Schedule", active: false });
+    if (schedule.published === false) throw httpError(409, "Publish this schedule before reviewing email.");
+    const { admin } = await requireTeamScheduleNotificationEdit(req, churchId, schedule);
+    const church = await getChurchById(churchId);
+    if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
+      throw httpError(409, "Set a valid church time zone in Service setup before reviewing this schedule.");
+    }
+    const assignmentSlotCount = Object.values(schedule.assignments || {}).reduce((total, row) => total + Object.keys(row || {}).length, 0);
+    if (assignmentSlotCount > MAX_SCHEDULE_EMAIL_ASSIGNMENT_SLOTS) {
+      throw httpError(409, `This schedule has ${assignmentSlotCount} assignment slots; the safe limit is ${MAX_SCHEDULE_EMAIL_ASSIGNMENT_SLOTS}.`);
+    }
+    const assignedMemberIds = getScheduleAssignedMemberIds(schedule);
+    if (assignedMemberIds.length > MAX_SCHEDULE_EMAIL_RECIPIENTS) {
+      throw httpError(409, `This schedule has ${assignedMemberIds.length} recipients; the safe limit is ${MAX_SCHEDULE_EMAIL_RECIPIENTS}.`);
+    }
+    if (!Array.isArray(selectedMemberIds) || selectedMemberIds.length > MAX_SCHEDULE_EMAIL_RECIPIENTS ||
+        selectedMemberIds.some((id) => typeof id !== "string" || !id.trim())) {
+      throw httpError(400, "Choose up to 200 schedule volunteers to review.");
+    }
+    const selectedIds = [...new Set(selectedMemberIds.map((id) => id.trim()))];
+    const positionIds = [...new Set(Object.values(schedule.assignments || {}).flatMap((row) =>
+      Object.keys(row || {}).map((cellKey) => String(cellKey).split(SCHEDULE_SLOT_KEY_SEPARATOR)[0])))];
+    const db = requireFirestore?.();
+    if (!db) throw httpError(503, "Durable schedule email review is unavailable. Try again when the server connection is restored.");
+    const readSnapshots = async (refs) => {
+      const snapshots = [];
+      for (let offset = 0; offset < refs.length; offset += 300) {
+        snapshots.push(...await db.getAll(...refs.slice(offset, offset + 300)));
+      }
+      return new Map(snapshots.map((snapshot) => [snapshot.ref.path,
+        snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null]));
+    };
+    const readDocsByIds = async (collection, ids) => {
+      const uniqueIds = [...new Set(ids.filter(Boolean))];
+      const refs = uniqueIds.map((id) => db.collection(collection).doc(id));
+      const snapshots = await readSnapshots(refs);
+      return new Map(uniqueIds.map((id) => [id, snapshots.get(db.collection(collection).doc(id).path) || null]));
+    };
+    const [memberById, positionById, team] = await Promise.all([
+      readDocsByIds(COLLECTIONS.teamRosterMembers, assignedMemberIds),
+      readDocsByIds(COLLECTIONS.teamPositions, positionIds),
+      getDoc(COLLECTIONS.teams, schedule.teamId),
+    ]);
+    if (!team || team.churchId !== churchId || team.teamId !== schedule.teamId || team.archivedAt) {
+      throw httpError(409, "This schedule's team is unavailable. Refresh the schedule before reviewing email.");
+    }
+    (schedule.guests || []).forEach((guest) => {
+      if (!guest?.guestId || memberById.get(guest.guestId)) return;
+      const name = String(guest.name || "").trim();
+      memberById.set(guest.guestId, { memberId: guest.guestId, firstName: name.split(/\s+/)[0] || name,
+        lastName: "", isGuest: true, ...(guest.email ? { email: guest.email } : {}) });
+    });
+    for (const [positionId, position] of positionById) {
+      if (position && (position.churchId !== churchId || position.teamId !== schedule.teamId || position.archivedAt)) positionById.set(positionId, null);
+    }
+    const positionNameById = new Map([...positionById].filter(([, row]) => row)
+      .map(([positionId, row]) => [positionId, row.name || row.label || "Volunteer position"]));
+    const occurrenceById = new Map((schedule.occurrences || []).map((row) => [row.occurrenceId, row]));
+    const slotsByMember = new Map();
+    Object.entries(schedule.assignments || {}).forEach(([occurrenceId, row]) => {
+      Object.entries(row || {}).forEach(([cellKey, cell]) => {
+        const memberId = typeof cell === "string" ? cell : cell?.primaryMemberId || "";
+        const member = memberId ? memberById.get(memberId) : null;
+        const occurrence = occurrenceById.get(occurrenceId);
+        if (!member || member.archivedAt || !occurrence) return;
+        const slots = slotsByMember.get(memberId) || [];
+        const positionId = String(cellKey).split(SCHEDULE_SLOT_KEY_SEPARATOR)[0];
+        const response = readAssignmentResponse(schedule.responses?.[occurrenceId]?.[cellKey], memberId).response;
+        slots.push({ member, memberId, occurrenceId, cellKey, positionId,
+          serviceName: occurrence.name || "Service", startsAt: occurrence.startsAt || "",
+          response,
+          positionName: positionNameById.get(String(cellKey).split(SCHEDULE_SLOT_KEY_SEPARATOR)[0]) || "Volunteer position" });
+        slotsByMember.set(memberId, slots);
+      });
+    });
+    const userIds = [...new Set([...slotsByMember.values()].flat().map((slot) => slot.member.userId).filter(Boolean))];
+    const [memberships, users] = await Promise.all([
+      readDocsByIds(COLLECTIONS.memberships, userIds.map((userId) => `${churchId}_${userId}`)),
+      readDocsByIds(COLLECTIONS.users, userIds),
+    ]);
+    const membershipByUserId = new Map(userIds.map((userId) => [userId, memberships.get(`${churchId}_${userId}`) || null]));
+    const userById = users;
+    const preparations = [...slotsByMember.entries()].map(([memberId, slots]) => {
+      const member = slots[0]?.member;
+      const guest = Boolean(member?.isGuest);
+      const membership = member?.userId ? membershipByUserId.get(member.userId) : null;
+      const user = member?.userId ? userById.get(member.userId) : null;
+      let reason = "";
+      if (!member || member.archivedAt || ["inactive", "archived"].includes(member.status)) reason = "Volunteer is inactive";
+      else if (slots.some((slot) => !positionById.get(slot.positionId))) reason = "An assignment position is no longer available";
+      else if (!guest && (!Array.isArray(team.memberIds) || !team.memberIds.includes(memberId) ||
+          (member.teamMemberships?.[team.teamId] && (member.teamMemberships[team.teamId].active === false || member.teamMemberships[team.teamId].status === "inactive")))) reason = "Volunteer is no longer on this team";
+      else if (!guest && member.userId && (!membership || membership.status !== "active" || !user || user.disabled === true || user.disabledAt || user.archivedAt)) reason = "Linked account is inactive";
+      else if (!guest && member.userId && !isNotificationEnabled("scheduleAssignments", normalizeNotificationPreferences(membership.notifications).scheduleAssignments)) reason = "Email notifications are turned off";
+      const address = member ? resolveMemberAddress(member, () => ({ email: user?.primaryEmail || user?.email || "" })) : null;
+      const email = normalizeEmail(address?.email || "");
+      if (!reason && (!address?.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) reason = "No valid email address";
+      const deliveryRows = !reason ? scheduleAssignmentCoverageRows({ churchId, scheduleId, recipientEmail: email,
+        memberId, slots, hashValue, collections: COLLECTIONS, db, schedule }) : [];
+      return { memberId, member, slots, reason, email, deliveryRows };
+    });
+    const deliveryRefs = [...new Map(preparations.flatMap((row) => row.deliveryRows)
+      .map((row) => [row.ref.path, row.ref])).values()];
+    const deliverySnapshots = await readSnapshots(deliveryRefs);
+    const recipientRows = preparations.map(({ memberId, member, slots, reason: initialReason, email, deliveryRows }) => {
+      let reason = initialReason;
+      const coverage = deliveryRows.map((deliveryRow, index) => {
+        const existing = deliverySnapshots.get(deliveryRow.ref.path) || null;
+        const accepted = isScheduleAssignmentCoverageAcceptedForChannel(existing, memberId, "email");
+        const uncertain = !accepted && ["sending", "unknown", "review_required"].includes(existing?.status);
+        return { slot: slots[index], accepted, uncertain };
+      });
+      if (!reason && coverage.some((row) => row.uncertain)) reason = "A previous email outcome needs review";
+      else if (!reason && coverage.length && coverage.every((row) => row.accepted)) reason = "Already notified by email";
+      const uncoveredSlots = coverage.filter((row) => !row.accepted && !row.uncertain).map((row) => row.slot);
+      const eligible = !reason && uncoveredSlots.length > 0;
+      const responseSummary = {
+        accepted: slots.filter((slot) => slot.response === "accepted").length,
+        pending: slots.filter((slot) => slot.response === "pending").length,
+        declined: slots.filter((slot) => slot.response === "declined").length,
+      };
+      return {
+        memberId, memberName: clean(`${member.firstName || ""} ${member.lastName || ""}`) || clean(member.name) || "Volunteer",
+        eligible, reason: eligible ? "" : reason || "No uncovered assignments", assignmentCount: eligible ? uncoveredSlots.length : slots.length,
+        totalAssignmentCount: slots.length, responseSummary,
+        assignments: (eligible ? uncoveredSlots : slots).map((slot) => ({ occurrenceId: slot.occurrenceId, serviceName: slot.serviceName,
+          startsAt: slot.startsAt, positionName: slot.positionName })),
+        email, member, uncoveredSlots,
+      };
+    });
+    const selectedEligible = recipientRows.filter((row) => row.eligible && selectedIds.includes(row.memberId));
+    const selectedMemberIdsExact = selectedEligible.map((row) => row.memberId).sort();
+    const chosenPreview = selectedEligible.find((row) => row.memberId === previewMemberId) || selectedEligible[0];
+    let preview = null;
+    if (chosenPreview) {
+      const assignmentGroups = new Map();
+      for (const slot of chosenPreview.uncoveredSlots) {
+        const group = assignmentGroups.get(slot.occurrenceId) || { serviceName: slot.serviceName, startsAt: slot.startsAt, positionNames: [] };
+        group.positionNames.push(slot.positionName);
+        assignmentGroups.set(slot.occurrenceId, group);
+      }
+      const assignments = [...assignmentGroups.values()].map((group) => ({ ...group,
+        positionName: [...new Set(group.positionNames)].sort().join(", ") }));
+      const rendered = await renderScheduleAssignmentEmail({
+        churchName: clean(church?.name) || "WorshipSync", memberFirstName: chosenPreview.member.firstName || "",
+        scheduleUrl: `${APP_BASE_URL}/#/my-schedule`,
+        acceptUrl: `${APP_BASE_URL}/schedule-response/[personal accept link]`,
+        declineUrl: `${APP_BASE_URL}/schedule-response/[personal decline link]`,
+        assignments: assignments.map((assignment) => ({ serviceName: clean(assignment.serviceName) || "Service",
+          when: formatAssignmentWhen(assignment.startsAt, church.serviceTimeZone), positionName: assignment.positionName,
+          teamName: clean(team.name || "") })),
+      });
+      const subject = assignments.length === 1 ? `You are scheduled for ${clean(assignments[0].serviceName) || "a service"}`
+        : `You are scheduled for ${assignments.length} services`;
+      preview = { recipientMemberId: chosenPreview.memberId, recipientName: chosenPreview.memberName,
+        subject, text: rendered.text, assignmentCount: chosenPreview.assignmentCount };
+    }
+    const reviewToken = emailDeliveryConfigured && selectedMemberIdsExact.length
+      ? createScheduleEmailReviewToken({
+          secret: process.env.AUTH_SESSION_SECRET || "dev-auth-secret",
+          payload: { churchId, scheduleId, actorUid: sessionActorUid(admin),
+            scheduleSnapshot: scheduleEmailReviewSnapshot(schedule), memberIds: selectedMemberIdsExact },
+        }) : "";
+    const counts = {
+      assigned: recipientRows.length,
+      eligible: recipientRows.filter((row) => row.eligible).length,
+      selected: selectedMemberIdsExact.length,
+      selectedAssignments: selectedEligible.reduce((total, row) => total + row.assignmentCount, 0),
+      alreadyCovered: recipientRows.filter((row) => row.reason === "Already notified by email").length,
+      emailUnavailable: emailDeliveryConfigured ? 0 : recipientRows.filter((row) => row.eligible).length,
+      excluded: recipientRows.filter((row) => !row.eligible).length,
+    };
+    return {
+      success: true, channelAvailable: Boolean(emailDeliveryConfigured),
+      unavailableReason: emailDeliveryConfigured ? "" : "Email delivery is unavailable right now.",
+      recipients: recipientRows.map(({ member: _member, email: _email, uncoveredSlots: _uncovered, ...row }) => row),
+      selectedMemberIds: selectedMemberIdsExact, counts, reviewToken, preview,
+      maxRecipientsPerAction: MAX_MANUAL_SCHEDULE_EMAIL_DISPATCHES,
+    };
+  };
+
   return {
     createAutomatedAvailabilityRequest,
     prepareAutomatedDraftSchedule,
@@ -20984,6 +21168,23 @@ export const createTeamsAuthHandlers = ({
      * the rest of the team being told. Only addresses that actually sent are
      * recorded, so a failure retries on the next send rather than going quiet.
      */
+    async reviewTeamScheduleEmail(req, res) {
+      try {
+        await assertCsrf(req);
+        const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+        const review = await prepareScheduleEmailReview({
+          req,
+          churchId: String(req.params.churchId || "").trim(),
+          scheduleId: String(req.params.scheduleId || "").trim(),
+          selectedMemberIds: body.memberIds || [],
+          previewMemberId: String(body.previewMemberId || "").trim(),
+        });
+        return res.json(review);
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not prepare schedule email review.");
+      }
+    },
+
     async sendTeamSchedule(req, res) {
       try {
         await assertCsrf(req);
@@ -21001,6 +21202,22 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           schedule,
         );
+        let reviewedMemberIds = null;
+        if (req.body?.reviewToken !== undefined) {
+          const review = verifyScheduleEmailReviewToken({
+            token: req.body.reviewToken,
+            secret: process.env.AUTH_SESSION_SECRET || "dev-auth-secret",
+          });
+          if (!review || review.churchId !== req.params.churchId || review.scheduleId !== req.params.scheduleId ||
+              review.actorUid !== sessionActorUid(admin) || review.scheduleSnapshot !== scheduleEmailReviewSnapshot(schedule)) {
+            throw httpError(409, "The schedule or recipient review changed. Review the current recipients before sending.");
+          }
+          const currentAssignedIds = new Set(getScheduleAssignedMemberIds(schedule));
+          if (review.memberIds.some((memberId) => !currentAssignedIds.has(memberId))) {
+            throw httpError(409, "A selected volunteer is no longer assigned. Review the current recipients before sending.");
+          }
+          reviewedMemberIds = new Set(review.memberIds);
+        }
         const church = await getChurchById(req.params.churchId);
         if (!isValidPortableTimeZone(church?.serviceTimeZone)) {
           throw httpError(409, "Set a valid church time zone in Service setup before sending this schedule.");
@@ -21064,6 +21281,7 @@ export const createTeamsAuthHandlers = ({
             Object.entries(row || {}).forEach(([cellKey, cell]) => {
               const memberId =
                 typeof cell === "string" ? cell : cell?.primaryMemberId || "";
+              if (reviewedMemberIds && !reviewedMemberIds.has(memberId)) return;
               const member = memberId ? memberById.get(memberId) : null;
               if (!member || member.archivedAt) return;
               const occurrence = (schedule.occurrences || []).find(
@@ -21160,7 +21378,7 @@ export const createTeamsAuthHandlers = ({
                 const address = resolveMemberAddress(member,
                   () => ({ email: user?.primaryEmail || user?.email || "" }));
                 const email = normalizeEmail(address?.email || "");
-                if (!address?.reachable || !email) return { eligible: false, reason: "email_contact_unavailable" };
+                if (!address?.reachable || !email || email.length > 320 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { eligible: false, reason: "email_contact_unavailable" };
                 if (email !== expectedEmail) return { eligible: false, reason: "recipient_contact_changed" };
                 const currentChurch = await getChurchById(req.params.churchId);
                 if (!isValidPortableTimeZone(currentChurch?.serviceTimeZone)) {

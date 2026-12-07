@@ -20,7 +20,7 @@ import { createVolunteerRecovery } from "./volunteerRecovery.js";
 import { setSmsConsentSenderForServerTests, smsConsentIdForChurchPhone } from "./smsConsent.js";
 
 test("built public My Schedule works on mobile HTTPS with actual routes, Firestore and verified recovery", {
-  skip: !process.env.FIRESTORE_EMULATOR_HOST,
+  skip: (process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !process.env.FIRESTORE_EMULATOR_HOST),
   timeout: 180_000,
 }, async () => {
   assert.ok(existsSync(resolve("client/dist/index.html")), "Build the client before running the browser integration test.");

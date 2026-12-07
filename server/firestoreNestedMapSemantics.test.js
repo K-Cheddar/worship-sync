@@ -6,7 +6,7 @@ import { FieldPath, FieldValue, getFirestore } from "firebase-admin/firestore";
 const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
 
 test("Firestore emulator preserves nested-map delete and replacement semantics", async (t) => {
-  if (!emulatorHost) {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator" || !emulatorHost) {
     t.skip("set FIRESTORE_EMULATOR_HOST to run the Firestore integration case");
     return;
   }

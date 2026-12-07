@@ -7,7 +7,7 @@ import { createSchedulingAssignmentConfirmationFollowUpOperation } from "./sched
 import { acceptScheduleAssignmentEmail, scheduleAssignmentCoverageRows,
   scheduleAssignmentEmailIdentity } from "./scheduleAssignmentEmailDelivery.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
 
 test("assignment confirmation follow-up delay uses church-local calendar days across DST", () => {

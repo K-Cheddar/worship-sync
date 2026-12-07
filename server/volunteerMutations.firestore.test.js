@@ -7,7 +7,7 @@ import { createVolunteerOperations } from "./volunteerOperations.js";
 import { createVolunteerMutations } from "./volunteerMutations.js";
 import { createVolunteerPersonalAccess } from "./volunteerPersonalAccess.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 const fixture = async (task) => {
   const app = initializeApp({ projectId: "demo-worshipsync" }, `volunteer-${randomUUID()}`);

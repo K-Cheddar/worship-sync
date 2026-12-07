@@ -2,9 +2,29 @@ import { spawn } from "node:child_process";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildServerTestEnvironment, resolveServerTestMode } from "./server-test-environment.mjs";
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const serverRoot = path.join(repositoryRoot, "server");
+const runnerArgs = process.argv.slice(2);
+const requestedFiles = [];
+const modeArgs = [];
+for (let index = 0; index < runnerArgs.length; index += 1) {
+  if (runnerArgs[index] === "--file") {
+    const file = runnerArgs[index + 1];
+    if (!file) {
+      console.error("--file requires a server test path.");
+      process.exit(2);
+    }
+    requestedFiles.push(file);
+    index += 1;
+  } else modeArgs.push(runnerArgs[index]);
+}
+const testMode = resolveServerTestMode(modeArgs, process.env);
+if (!testMode.ok) {
+  console.error(testMode.error);
+  process.exit(2);
+}
 
 async function findTests(directory) {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -23,9 +43,14 @@ async function findTests(directory) {
 
 let testFiles;
 try {
-  testFiles = (await findTests(serverRoot)).sort();
+  if (requestedFiles.length) {
+    testFiles = requestedFiles.map((file) => path.resolve(repositoryRoot, file));
+    if (testFiles.some((file) => path.relative(serverRoot, file).startsWith("..") || !file.endsWith(".test.js"))) {
+      throw new Error("Focused test paths must be .test.js files inside the server directory.");
+    }
+  } else testFiles = (await findTests(serverRoot)).sort();
 } catch (error) {
-  console.error(`Unable to discover server tests under ${serverRoot}: ${error.message}`);
+  console.error(`Unable to prepare server tests: ${error.message}`);
   process.exitCode = 1;
 }
 
@@ -44,7 +69,7 @@ if (testFiles?.length) {
   const child = spawn(
     process.execPath,
     ["--import", "tsx", "--test", "--test-concurrency=1", "--test-timeout=60000", ...relativeTestFiles],
-    { cwd: repositoryRoot, shell: false, stdio: "inherit" },
+    { cwd: repositoryRoot, shell: false, stdio: "inherit", env: buildServerTestEnvironment(process.env, testMode.mode) },
   );
 
   child.once("error", (error) => {

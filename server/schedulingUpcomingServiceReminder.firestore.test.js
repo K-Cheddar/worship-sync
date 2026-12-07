@@ -15,7 +15,7 @@ import { scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDeliver
 import { primaryAssignmentCreatedAtForChange } from "./schedulingAssignmentTiming.js";
 import { schedulingSettingsIdFor } from "./schedulingCycles.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const COLLECTIONS = {
   churches: "churches", teams: "teams", teamSchedules: "teamSchedules", teamPositions: "teamPositions",
   teamRosterMembers: "teamRosterMembers", memberships: "memberships", users: "users",

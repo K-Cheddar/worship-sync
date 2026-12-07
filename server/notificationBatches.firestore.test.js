@@ -9,7 +9,7 @@ import {
   createScheduleBatchStoreOperations,
 } from "./notificationBatches.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const projectId = "demo-worshipsync";
 const coordinatorId = "internal-schedule-sms-dispatch-coordinator";
 const reservedCoordinatorId = "__schedule_sms_dispatch_coordinator__";

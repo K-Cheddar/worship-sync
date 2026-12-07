@@ -5,6 +5,7 @@ import { showApiErrorToast } from "../../../utils/apiErrorToast";
 import {
   isPersistedScheduleId,
   mergeScheduleNotificationIntents,
+  scheduleNotificationPollInterval,
   scheduleNotificationHistoryScope,
 } from "./scheduleNotificationHistory";
 
@@ -43,7 +44,10 @@ export const useScheduleNotificationHistory = ({
   const historyGenerationRef = useRef(0);
   const coverageGenerationRef = useRef(0);
   const paginationGenerationRef = useRef(0);
+  const statusChangeRevisionRef = useRef(0);
   const requestScopeRef = useRef("");
+  const intentsRef = useRef(intents);
+  intentsRef.current = intents;
   const inFlightRefreshRef = useRef<{ scope: string; includeCoverage: boolean; assignmentSnapshotKey: string; token: symbol; promise: Promise<PublishedScheduleNotificationStatus | null> } | null>(null);
   const currentScope = scheduleNotificationHistoryScope(churchId, scheduleId, canEdit, permissionScope);
   const hasCurrentHistory = Boolean(currentScope) && historyScope === currentScope;
@@ -80,6 +84,15 @@ export const useScheduleNotificationHistory = ({
           includeCoverage,
         });
         if (historyGenerationRef.current !== historyGeneration || requestScopeRef.current !== scope) return null;
+        const currentById = new Map(intentsRef.current.map((intent) => [intent.intentId, intent]));
+        const statusChanged = (response.intents || []).some((incoming) => {
+          const current = currentById.get(incoming.intentId);
+          return !current || current.status !== incoming.status || current.attemptStatus !== incoming.attemptStatus ||
+            current.attemptOutcome !== incoming.attemptOutcome || current.updatedAt !== incoming.updatedAt ||
+            current.providerAcceptedAt !== incoming.providerAcceptedAt;
+        });
+        if (statusChanged && !includeCoverage) statusChangeRevisionRef.current += 1;
+        if (includeCoverage) statusChangeRevisionRef.current = 0;
         setIntents((current) => mergeScheduleNotificationIntents(current, response.intents || []));
         setPublishedScheduleNotification(response.publishedScheduleNotification || null);
         setNextCursor(response.nextCursor || "");
@@ -116,6 +129,7 @@ export const useScheduleNotificationHistory = ({
     const paginationGenerationRefAtStart = paginationGenerationRef;
     ++coverageGenerationRef.current;
     ++paginationGenerationRef.current;
+    statusChangeRevisionRef.current = 0;
     requestScopeRef.current = scope;
     inFlightRefreshRef.current = null;
     setHistoryScope(scope);
@@ -206,17 +220,20 @@ export const useScheduleNotificationHistory = ({
   }, [churchId, currentScope, hasCurrentHistory, loading, nextCursor, refreshing, scheduleId, showToast]);
 
   useEffect(() => {
-    const actionPending = ["pending", "claimed", "retryable_failure"].includes(publishedScheduleNotification?.actionState || "");
-    const messagePending = intents.some((intent) =>
-      ["sending", "unknown", "retryable_failure", "review_required"].includes(intent.status) ||
-      (intent.channel === "sms" && ["accepted", "sent"].includes(intent.attemptStatus || "")),
-    );
-    if (!hasCurrentHistory || (!actionPending && !messagePending)) return undefined;
-    const interval = window.setInterval(() => {
+    const intervalMs = scheduleNotificationPollInterval(intents, publishedScheduleNotification?.actionState || "");
+    if (!hasCurrentHistory || intervalMs === null) return undefined;
+    const interval = window.setInterval(async () => {
       if (document.visibilityState === "hidden" || !navigator.onLine) return;
-      void refresh(scheduleId, { includeCoverage: Boolean(communicationCenterOpen) }).catch((error) =>
-        showApiErrorToast(showToast, error, "Could not refresh schedule message status."));
-    }, 30_000);
+      const before = statusChangeRevisionRef.current;
+      try {
+        await refresh(scheduleId);
+        if (communicationCenterOpen && statusChangeRevisionRef.current > before) {
+          await refresh(scheduleId, { includeCoverage: true });
+        }
+      } catch (error) {
+        showApiErrorToast(showToast, error, "Could not refresh schedule message status.");
+      }
+    }, intervalMs);
     return () => window.clearInterval(interval);
   }, [communicationCenterOpen, hasCurrentHistory, intents, publishedScheduleNotification?.actionState, refresh, scheduleId, showToast]);
 

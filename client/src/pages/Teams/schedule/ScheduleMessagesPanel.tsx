@@ -11,6 +11,7 @@ import { isReplacementInvitationResolved } from "./scheduleDeclines";
 import ScheduleResponseIndicator from "./ScheduleResponseIndicator";
 import type { ScheduleCommunicationRecipient } from "./scheduleCommunicationModel";
 import { shadowKindLabel } from "../teamsUtils";
+import { mergeScheduleNotificationIntents } from "./scheduleNotificationHistory";
 
 type ScheduleMessageCounts = {
   requested: number;
@@ -44,8 +45,7 @@ type ScheduleMessagesPanelProps = {
   reviewAvailable?: boolean;
   recipients?: ScheduleCommunicationRecipient[];
   coverage?: ScheduleCommunicationCoverage | null;
-  onOpenEmailReview?: () => void;
-  onOpenSmsReview?: () => void;
+  onOpenSendSchedule?: () => void;
   historyError?: boolean;
   onRetryHistory?: () => void;
   onRefresh?: () => Promise<unknown> | unknown;
@@ -125,8 +125,7 @@ const ScheduleMessagesPanel = ({
   reviewAvailable = true,
   recipients = [],
   coverage = null,
-  onOpenEmailReview = () => undefined,
-  onOpenSmsReview = () => undefined,
+  onOpenSendSchedule = () => undefined,
   historyError = false,
   onRetryHistory = () => undefined,
   onRefresh,
@@ -244,23 +243,21 @@ const ScheduleMessagesPanel = ({
           : await getNotificationIntents(churchId, { scheduleId, memberId, cursor: cursor || undefined, limit: 10, includeReplacementClaims: false });
         if (!openRef.current || activeScopeRef.current !== scopeKey || recipientRequestGeneration.current.get(key) !== generation) return;
         const incoming = Array.isArray(response) ? response : response.intents || [];
-        const preservePages = Boolean(cursor || (force && (cached?.pageDepth || 0) > 1));
-        const historyItems = [...(preservePages ? cached?.intents || [] : []), ...incoming]
-          .reduce<NotificationIntent[]>((items, item) => {
-            if (!items.some(({ intentId }) => intentId === item.intentId)) items.push(item);
-            return items;
-          }, [])
-          .sort((left, right) => String(right.createdAt || "").localeCompare(String(left.createdAt || "")));
-        setRecipientHistory((current) => ({ ...current, [key]: {
-          loading: false, loaded: true, error: false, intents: historyItems,
-          nextCursor: cursor && !Array.isArray(response)
-            ? response.nextCursor || ""
-            : force && (cached?.pageDepth || 0) > 1
-              ? cached?.nextCursor || ""
-              : Array.isArray(response) ? "" : response.nextCursor || "",
-          pageDepth: cursor ? (cached?.pageDepth || 1) + 1 : cached?.pageDepth || 1,
-          updatedAt: Date.now(),
-        } }));
+        setRecipientHistory((current) => {
+          const latest = current[key];
+          const preservePages = Boolean(cursor || (force && (latest?.pageDepth || 0) > 1));
+          return { ...current, [key]: {
+            loading: false, loaded: true, error: false,
+            intents: mergeScheduleNotificationIntents(preservePages ? latest?.intents || [] : [], incoming),
+            nextCursor: cursor && !Array.isArray(response)
+              ? response.nextCursor || ""
+              : force && (latest?.pageDepth || 0) > 1
+                ? latest?.nextCursor || ""
+                : Array.isArray(response) ? "" : response.nextCursor || "",
+            pageDepth: cursor ? (latest?.pageDepth || 1) + 1 : latest?.pageDepth || 1,
+            updatedAt: Date.now(),
+          } };
+        });
       } catch {
         if (!openRef.current || activeScopeRef.current !== scopeKey || recipientRequestGeneration.current.get(key) !== generation) return;
         setRecipientHistory((current) => ({ ...current, [key]: {
@@ -318,11 +315,10 @@ const ScheduleMessagesPanel = ({
         <Button variant="secondary" disabled={!onRefresh || refreshing} isLoading={refreshing} onClick={() => void refreshCenter().catch(() => undefined)}>
           Refresh status
         </Button>
-        <Button variant="cta" disabled={!reviewAvailable} onClick={onOpenEmailReview}>Review schedule email</Button>
-        <Button variant="secondary" disabled={!reviewAvailable} onClick={onOpenSmsReview}>Review schedule texts</Button>
+        <Button variant="cta" disabled={!reviewAvailable} onClick={onOpenSendSchedule}>Send schedule</Button>
         {canOpenMessagesWorkspace ? <button type="button" onClick={onOpenMessagesWorkspace} className="inline-flex min-h-10 items-center rounded-md px-3 text-sm text-cyan-200 underline underline-offset-4 hover:text-cyan-100">Open Messages workspace</button> : null}
       </div>
-      {!reviewAvailable ? <p className="text-xs text-gray-400">Save this schedule before opening its email or text review.</p> : null}
+      {!reviewAvailable ? <p className="text-xs text-gray-400">Save this schedule before opening its send review.</p> : null}
       {historyError ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md border border-amber-700/60 px-3 py-2 text-sm text-amber-100">
           <span>Schedule message history could not be loaded.</span>
@@ -476,7 +472,7 @@ const ScheduleMessagesPanel = ({
                       {history?.intents.length ? <ul className="mt-1 space-y-1">{history.intents.map((intent) => <li key={intent.intentId} className="text-sm text-gray-300">{historyIntentLabel(intent)} · {deliveryStatusLabel(intent)} · {new Date(intent.createdAt).toLocaleString()}</li>)}</ul>
                         : history?.loaded && !history.error ? <p className="mt-1 text-sm text-gray-400">No message history for this volunteer on this schedule.</p>
                           : !history?.error && !history?.loading ? <p className="mt-1 text-sm text-gray-400">Open this section to load message history for this volunteer.</p> : null}
-                      {history?.nextCursor ? <div className="mt-2 flex flex-wrap items-center gap-2"><span className="text-xs text-gray-400">Showing {summaryCount(history.intents.length, "message")} for this volunteer.</span><Button variant="tertiary" disabled={history.loading} isLoading={history.loading && Boolean(history.intents.length)} onClick={() => void loadRecipientHistory(recipient.memberId, history.nextCursor)}>{history.loading ? "Loading older…" : "Show older messages"}</Button></div> : null}
+                      {history && (history.nextCursor || history.pageDepth > 1) ? <div className="mt-2 flex flex-wrap items-center gap-2"><span className="text-xs text-gray-400">Showing {summaryCount(history.intents.length, "message")} for this volunteer.</span>{history.nextCursor ? <Button variant="tertiary" disabled={history.loading} isLoading={history.loading && Boolean(history.intents.length)} onClick={() => void loadRecipientHistory(recipient.memberId, history.nextCursor)}>{history.loading ? "Loading older…" : "Show older messages"}</Button> : null}</div> : null}
                     </div>
                   </div>
                 ) : null}

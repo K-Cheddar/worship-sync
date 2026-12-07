@@ -43,7 +43,7 @@ try {
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /Email and text message selected/);
   assert.match(await dialog.innerText(), /Inherited from church defaults|Set for this team/);
-  assert.match(await dialog.innerText(), /Automatic texting is unavailable right now|Church texting setup is not ready/);
+  assert.match(await dialog.innerText(), /Text message: Text message setup is needed; queued work will remain saved/);
 
   const widths = [360, 390, 768, 1024, 1280, 1920];
   const layouts = [];

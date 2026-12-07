@@ -1047,6 +1047,7 @@ export type NotificationIntent = {
   failureClassification?: string;
   providerAcceptedAt?: string;
   sendLeaseExpiresAt?: string;
+  nextAttemptAt?: string | null;
   approvalVersion?: string;
   segmentCount?: number;
   maskedPhoneNumber?: string;

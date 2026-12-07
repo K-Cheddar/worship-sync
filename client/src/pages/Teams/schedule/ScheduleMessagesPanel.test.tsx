@@ -84,11 +84,10 @@ describe("ScheduleMessagesPanel", () => {
       intents: [intent({ intentId: "delivered-history", status: "sent", attemptStatus: "delivered" })],
       nextCursor: "older-history-cursor",
     }));
-    const onOpenEmailReview = jest.fn();
-    const onOpenSmsReview = jest.fn();
+    const onOpenSendSchedule = jest.fn();
     render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} churchId="church-1" scheduleId="schedule-1"
       scheduleName="December schedule" teamName="Worship" published recipients={[grace, jordan]}
-      coverage={{ complete: true, rows: [] }} onOpenEmailReview={onOpenEmailReview} onOpenSmsReview={onOpenSmsReview}
+      coverage={{ complete: true, rows: [] }} onOpenSendSchedule={onOpenSendSchedule}
       intents={[]} members={[]} publishedScheduleNotification={null} duplicateFirstNames={new Set()}
       counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0, waiting: 0,
         optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }} loading={false} nextCursor=""
@@ -96,8 +95,9 @@ describe("ScheduleMessagesPanel", () => {
       onLoadOlder={jest.fn()} fetchRecipientHistory={loadRecipientHistory} />);
 
     expect(loadRecipientHistory).not.toHaveBeenCalled();
-    expect(onOpenEmailReview).not.toHaveBeenCalled();
-    expect(onOpenSmsReview).not.toHaveBeenCalled();
+    expect(onOpenSendSchedule).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Send schedule" }));
+    expect(onOpenSendSchedule).toHaveBeenCalledTimes(1);
     expect(within(screen.getByLabelText("Current schedule people counts")).getByText("2")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: /Declined any 2/ }));
     expect(screen.getByRole("button", { name: /Grace Rivera/ })).toBeInTheDocument();
@@ -123,8 +123,7 @@ describe("ScheduleMessagesPanel", () => {
     await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
     await user.click(screen.getByRole("button", { name: /Grace Rivera/ }));
     expect(loadRecipientHistory).toHaveBeenCalledTimes(1);
-    expect(onOpenEmailReview).not.toHaveBeenCalled();
-    expect(onOpenSmsReview).not.toHaveBeenCalled();
+    expect(onOpenSendSchedule).toHaveBeenCalledTimes(1);
   });
 
   it("keeps different recipients' history requests independent when the operator switches rows", async () => {
@@ -187,9 +186,13 @@ describe("ScheduleMessagesPanel", () => {
   it("loads older recipient pages and refreshes the expanded person's history", async () => {
     const user = userEvent.setup();
     const fetchRecipientHistory = jest.fn()
-      .mockResolvedValueOnce({ intents: [intent({ intentId: "recent-history", intentType: "assignment_notification" })], nextCursor: "older-cursor" })
-      .mockResolvedValueOnce({ intents: [intent({ intentId: "older-history", intentType: "schedule_change" })] })
-      .mockResolvedValueOnce({ intents: [intent({ intentId: "refreshed-history", status: "unknown" })], nextCursor: "older-cursor" });
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "recent-history", intentType: "assignment_notification",
+        status: "sent", attemptStatus: "accepted", createdAt: "2026-12-06T12:00:00.000Z",
+        updatedAt: "2026-12-06T12:00:00.000Z" })], nextCursor: "older-cursor" })
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "older-history", intentType: "schedule_change",
+        createdAt: "2026-12-01T12:00:00.000Z", updatedAt: "2026-12-01T12:00:00.000Z" })] })
+      .mockResolvedValueOnce({ intents: [intent({ intentId: "recent-history", status: "sent", attemptStatus: "delivered",
+        createdAt: "2026-12-06T12:00:00.000Z", updatedAt: "2026-12-06T12:00:00.000Z" })], nextCursor: "ignored-new-page-cursor" });
     const onRefresh = jest.fn(async () => undefined);
     render(<ScheduleMessagesPanel open onOpenChange={jest.fn()} churchId="church-1" scheduleId="schedule-1"
       recipients={[currentRecipient("member-1", "Grace Rivera")]} coverage={{ complete: true, issuesComplete: true, rows: [] }}
@@ -207,7 +210,9 @@ describe("ScheduleMessagesPanel", () => {
     await user.click(screen.getByRole("button", { name: "Refresh status" }));
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(fetchRecipientHistory).toHaveBeenCalledTimes(3);
-    expect(await screen.findByText(/couldn't confirm whether this text was sent/)).toBeInTheDocument();
+    expect(await screen.findByText(/Delivered by provider callback/)).toBeInTheDocument();
+    expect(screen.getByText(/Schedule change/)).toBeInTheDocument();
+    expect(screen.getByText(/Showing 2 messages for this volunteer/)).toBeInTheDocument();
   });
 
   it("refreshes expanded history after a schedule refresh failure and coalesces duplicate requests", async () => {

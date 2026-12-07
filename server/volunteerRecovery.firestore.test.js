@@ -7,7 +7,7 @@ import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
 import { smsConsentIdForChurchPhone } from "./smsConsent.js";
 import { createVolunteerContactIndex, volunteerContactIndexFields } from "./volunteerContactIndex.js";
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const key = () => crypto.randomBytes(24).toString("base64url");
 const fixture = async (task) => {
   const suffix = crypto.randomUUID();

@@ -24,6 +24,29 @@ export const getFirebaseAdminRuntime = ({ onInvalidCredentials } = {}) => {
   if (runtimeLoaded) return runtime;
   runtimeLoaded = true;
 
+  const testMode = process.env.WORSHIPSYNC_SERVER_TEST_MODE;
+  if (testMode === "offline") {
+    runtime = null;
+    return runtime;
+  }
+  if (testMode === "emulator") {
+    const host = process.env.FIRESTORE_EMULATOR_HOST || "";
+    let localEmulator = false;
+    try {
+      const parsed = new URL(`http://${host}`);
+      localEmulator = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname) && Boolean(parsed.port);
+    } catch { /* The emulator mode must fail closed below. */ }
+    const projectId = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT;
+    if (!localEmulator || projectId !== "demo-worshipsync") {
+      throw new Error("Server tests require the local Firestore emulator and demo-worshipsync project.");
+    }
+    const app = getApps()[0] || initializeApp({ projectId });
+    const db = getFirestore(app);
+    db.settings({ ignoreUndefinedProperties: true });
+    runtime = { auth: getAuth(app), db, rtdb: null };
+    return runtime;
+  }
+
   const projectId = process.env.FIREBASE_PROJECT_ID;
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const privateKey = normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY);

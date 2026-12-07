@@ -1587,6 +1587,10 @@ app.post("/api/churches/:churchId/my-assignments/accept-pending", authHandlers.a
 // Public and unauthenticated by design: volunteers often have no account, so a
 // signed single-purpose token is the only way they can answer at all.
 app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/email-review",
+  authHandlers.reviewTeamScheduleEmail,
+);
+app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/send",
   authHandlers.sendTeamSchedule,
 );

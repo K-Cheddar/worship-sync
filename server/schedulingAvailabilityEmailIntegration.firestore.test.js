@@ -13,7 +13,7 @@ import {
   isScheduleAssignmentCoverageAccepted,
 } from "./scheduleAssignmentEmailDelivery.js";
 
-const enabled = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 
 const deleteChurchRows = async (db, collection, churchId) => {
   const rows = await db.collection(collection).where("churchId", "==", churchId).limit(1000).get();
@@ -1731,10 +1731,18 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(providerCalls.length, callsBeforeRecoveredPublication + 1,
       "live delivery resumes from the durable publication operation");
 
-    const sendManualRoute = async (targetScheduleId) => {
+    const sendManualRoute = async (targetScheduleId, reviewToken = "") => {
       const response = makeResponse();
       await authHandlers.sendTeamSchedule({ params: { churchId, scheduleId: targetScheduleId },
-        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, response);
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
+        body: reviewToken ? { reviewToken } : {}, query: {} }, response);
+      return response;
+    };
+    const reviewManualRoute = async (targetScheduleId, memberIds = []) => {
+      const response = makeResponse();
+      await authHandlers.reviewTeamScheduleEmail({ params: { churchId, scheduleId: targetScheduleId },
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
+        body: { memberIds }, query: {} }, response);
       return response;
     };
 
@@ -1754,6 +1762,35 @@ test("published schedule email prepares durably, groups private assignments, rec
       db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).update({ email: "manual-shared@example.com" }),
       db.collection(COLLECTIONS.teamRosterMembers).doc(accountlessId).update({ email: "manual-shared@example.com" }),
     ]);
+    const scopedReviewScheduleId = `${scheduleId}-scoped-review`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(scopedReviewScheduleId).set({
+      ...manualSharedSchedule,
+      scheduleId: scopedReviewScheduleId,
+      assignments: { first: {
+        [`${positionId}::1`]: { primaryMemberId: alexId },
+        [`${positionId}::2`]: { primaryMemberId: accountlessId },
+      } },
+      guests: [],
+    });
+    const scopedReview = await reviewManualRoute(scopedReviewScheduleId, [alexId]);
+    assert.equal(scopedReview.statusCode, 200, JSON.stringify(scopedReview.payload));
+    assert.deepEqual(scopedReview.payload.selectedMemberIds, [alexId]);
+    assert.equal(scopedReview.payload.channelAvailable, true);
+    assert.ok(scopedReview.payload.reviewToken);
+    assert.equal(scopedReview.payload.recipients.find((row) => row.memberId === alexId).eligible, true);
+    assert.equal(scopedReview.payload.recipients.some((row) => Object.hasOwn(row, "email")), false,
+      "the review projection does not expose email addresses");
+    const callsBeforeScopedSend = acceptedProviderCalls.length;
+    const tamperedScopedReview = await sendManualRoute(scopedReviewScheduleId, `${scopedReview.payload.reviewToken}x`);
+    assert.equal(tamperedScopedReview.statusCode, 409);
+    assert.equal(acceptedProviderCalls.length, callsBeforeScopedSend,
+      "a modified review credential cannot dispatch messages");
+    const scopedSend = await sendManualRoute(scopedReviewScheduleId, scopedReview.payload.reviewToken);
+    assert.equal(scopedSend.statusCode, 200, JSON.stringify(scopedSend.payload));
+    assert.equal(scopedSend.payload.notified, 1,
+      "the reviewed recipient scope is enforced even when another person is assigned");
+    assert.equal(acceptedProviderCalls.length, callsBeforeScopedSend + 1);
+    assert.equal(acceptedProviderCalls.at(-1)?.to, "manual-shared@example.com");
     manualProviderEnteredCount = 0;
     manualProviderExpectedCalls = 3;
     const manualProviderEnteredPromise = new Promise((resolve) => { manualProviderEntered = resolve; });
