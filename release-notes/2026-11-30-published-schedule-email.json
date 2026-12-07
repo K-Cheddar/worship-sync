@@ -3,5 +3,5 @@
   "date": "2026-12-06",
   "type": "new",
   "title": "Published schedule email",
-  "description": "Churches can opt in to email volunteers after manual publication, while leaders can queue schedule emails for up to 200 selected volunteers, close the dialog, and track provider acceptance, retries, and recipient-level outcomes."
+  "description": "Churches can enable email after manual publication; leaders can queue up to 200 selected volunteers, recover interrupted confirmations, and track delivery progress after leaving the dialog."
 }

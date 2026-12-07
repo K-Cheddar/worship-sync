@@ -22,7 +22,7 @@ const response = () => ({
 
 test("Firestore church registration resumes owner-bound CouchDB work and protects committed membership", { skip: !enabled }, async (t) => {
   const suffix = randomUUID();
-  const projectId = `demo-worshipsync-church-create-${suffix}`;
+  const projectId = "demo-worshipsync";
   const app = initializeApp({ projectId }, `church-create-${suffix}`);
   const db = getFirestore(app);
   const [host, port] = process.env.FIRESTORE_EMULATOR_HOST.split(":");
@@ -85,26 +85,34 @@ test("Firestore church registration resumes owner-bound CouchDB work and protect
   const failed = await responseFor();
   assert.equal(failed.statusCode, 500);
   assert.match(failed.payload.errorMessage, /response lost after the outline was created/);
-  const attempt = (await db.collection(auth.COLLECTIONS.churchCreationAttempts).get()).docs[0];
+  const attempts = await db.collection(auth.COLLECTIONS.churchCreationAttempts)
+    .where("uid", "==", uid).limit(2).get();
+  assert.equal(attempts.size, 1, "the test owner has exactly one durable registration attempt");
+  const attempt = attempts.docs[0];
+  const churchId = attempt.id;
+  const ownChurches = () => db.collection(auth.COLLECTIONS.churches)
+    .where("createdByUid", "==", uid).get();
+  const ownMemberships = () => db.collection(auth.COLLECTIONS.memberships)
+    .where("userId", "==", uid).get();
   assert.equal(attempt.get("status"), "provisioning");
-  assert.equal((await db.collection(auth.COLLECTIONS.churches).get()).size, 0);
-  assert.equal((await db.collection(auth.COLLECTIONS.memberships).get()).size, 0);
+  assert.equal((await db.collection(auth.COLLECTIONS.churches).doc(churchId).get()).exists, false);
+  assert.equal((await ownMemberships()).size, 0);
 
   const recovered = await responseFor();
   assert.equal(recovered.statusCode, 200, JSON.stringify(recovered.payload));
   assert.equal(recovered.payload.success, true);
   assert.equal(databaseCreates, 1);
   assert.equal(outlineCreates, 1);
-  assert.equal((await db.collection(auth.COLLECTIONS.churches).get()).size, 1);
-  assert.equal((await db.collection(auth.COLLECTIONS.memberships).get()).size, 1);
+  assert.equal((await ownChurches()).size, 1);
+  assert.equal((await ownMemberships()).size, 1);
   assert.equal((await db.collection(auth.COLLECTIONS.churchCreationAttempts).doc(attempt.id).get()).get("status"), "committed");
 
   const repeated = await responseFor();
   assert.equal(repeated.statusCode, 200, JSON.stringify(repeated.payload));
   assert.equal(databaseCreates, 1);
   assert.equal(outlineCreates, 1);
-  assert.equal((await db.collection(auth.COLLECTIONS.churches).get()).size, 1);
-  assert.equal((await db.collection(auth.COLLECTIONS.memberships).get()).size, 1);
+  assert.equal((await ownChurches()).size, 1);
+  assert.equal((await ownMemberships()).size, 1);
   assert.equal(emails.length, 2);
 
   auth.setVerifyIdTokenForServerTests(async () => ({
@@ -112,6 +120,6 @@ test("Firestore church registration resumes owner-bound CouchDB work and protect
   }));
   const otherOwner = await responseFor({ churchName: "Other Church", adminName: "Other Admin" });
   assert.equal(otherOwner.statusCode, 409);
-  assert.equal((await db.collection(auth.COLLECTIONS.churches).get()).size, 1);
-  assert.equal((await db.collection(auth.COLLECTIONS.memberships).get()).size, 1);
+  assert.equal((await ownChurches()).size, 1);
+  assert.equal((await ownMemberships()).size, 1);
 });

@@ -609,6 +609,33 @@ export const authRuntimeInfo = {
   hasResend: Boolean(resendClient),
 };
 
+// Test fixtures may use the real Firestore SDK only when the server test runner
+// has explicitly selected its isolated loopback emulator project. This keeps
+// the auth/provider test seams closed for real Firebase configurations while
+// allowing emulator integration tests to seed their own demo-project records.
+const isIsolatedFirestoreServerTestMode = () => {
+  if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1" ||
+      process.env.WORSHIPSYNC_SERVER_TEST_MODE !== "emulator") return false;
+  let host = "";
+  try {
+    const parsed = new URL(`http://${String(process.env.FIRESTORE_EMULATOR_HOST || "")}`);
+    const port = Number(parsed.port);
+    if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsed.hostname) &&
+        Number.isInteger(port) && port > 0 && port <= 65535) host = parsed.hostname;
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  const configuredProject = process.env.GCLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.FIREBASE_PROJECT_ID;
+  if (configuredProject === "demo-worshipsync") return true;
+  try {
+    return JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId === "demo-worshipsync";
+  } catch {
+    return false;
+  }
+};
+
 /** Logo URL for public board attendee / presentation views (RTDB branding by church id). */
 export const readChurchPublicBoardHeaderLogoUrl = async (churchId) => {
   const chrome = await readChurchPublicBrandingChrome(churchId);
@@ -3756,7 +3783,7 @@ const redeemDevicePairingRequestFirestore = async ({
   });
 };
 
-/** Test-only override for Firebase Auth verifyIdToken (invite accept happy paths). */
+/** Test-only override for Firebase Auth verifyIdToken (in-memory and isolated emulator suites). */
 let verifyIdTokenForServerTests = null;
 
 const verifyIdToken = async (idToken) => {
@@ -3771,8 +3798,8 @@ const verifyIdToken = async (idToken) => {
 };
 
 /**
- * Injects a verifyIdToken stand-in for in-memory server tests.
- * Pass null to clear. Refuses when Firestore is configured.
+ * Injects a verifyIdToken stand-in for server tests.
+ * Pass null to clear. Firestore-backed use is limited to the isolated local demo emulator.
  */
 export const setVerifyIdTokenForServerTests = (fn) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
@@ -3780,7 +3807,7 @@ export const setVerifyIdTokenForServerTests = (fn) => {
       "setVerifyIdTokenForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setVerifyIdTokenForServerTests refuses to run while Firestore is configured",
     );
@@ -3792,7 +3819,7 @@ export const setFirebaseAuthForServerTests = (auth) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error("setFirebaseAuthForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
   }
-  if (authRuntimeInfo.hasFirebaseAdmin) {
+  if (authRuntimeInfo.hasFirebaseAdmin && !isIsolatedFirestoreServerTestMode()) {
     throw new Error("setFirebaseAuthForServerTests refuses to run with Firebase Admin configured");
   }
   if (auth !== null && auth !== undefined && typeof auth !== "object") {
@@ -3805,7 +3832,7 @@ export const setChurchContentDatabaseProvisionersForServerTests = (provisioners)
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
     throw new Error("setChurchContentDatabaseProvisionersForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1");
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error("setChurchContentDatabaseProvisionersForServerTests refuses to run with Firebase configured");
   }
   if (provisioners !== null && provisioners !== undefined &&
@@ -3817,8 +3844,8 @@ export const setChurchContentDatabaseProvisionersForServerTests = (provisioners)
 };
 
 /**
- * Injects a sendEmail stand-in for in-memory server tests.
- * Pass null to clear. Refuses when Firestore is configured.
+ * Injects a sendEmail stand-in for server tests.
+ * Pass null to clear. Firestore-backed use is limited to the isolated local demo emulator.
  */
 export const setSendEmailForServerTests = (fn) => {
   if (process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT !== "1") {
@@ -3826,7 +3853,7 @@ export const setSendEmailForServerTests = (fn) => {
       "setSendEmailForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore && !process.env.FIRESTORE_EMULATOR_HOST) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setSendEmailForServerTests refuses to run against production Firestore",
     );
@@ -3850,7 +3877,7 @@ export const setIntakeNotifyRecipientsForServerTests = (recipients) => {
       "setIntakeNotifyRecipientsForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setIntakeNotifyRecipientsForServerTests refuses to run while Firestore is configured",
     );
@@ -5887,15 +5914,16 @@ export const requireTeamsEditForTeamActor = async ({ actorUid, churchId, teamId 
   return actor;
 };
 
-export const authorizeScheduleInitialSmsActor = async ({ actorUid, churchId, scheduleId }) => {
+export const authorizeScheduleInitialSmsActor = async ({ actorUid, churchId, scheduleId, cellKeys = [] }) => {
   const schedule = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
   if (!schedule || schedule.churchId !== churchId) throw httpError(404, "Schedule not found.");
   const admin = await requireTeamsEditForTeamActor({ actorUid, churchId, teamId: schedule.teamId });
   const scoped = admin.role !== "admin" && admin.permissions?.teams !== "edit";
   if (scoped) {
-    const positionIds = new Set(Object.values(schedule.assignments || {}).flatMap((cells) =>
-      Object.keys(cells || {}).map((key) => String(key).split("::")[0]),
-    ));
+    const scopedCellKeys = Array.isArray(cellKeys) && cellKeys.length
+      ? cellKeys
+      : Object.values(schedule.assignments || {}).flatMap((cells) => Object.keys(cells || {}));
+    const positionIds = new Set(scopedCellKeys.map((key) => String(key).split("::")[0]));
     for (const positionId of positionIds) {
       const position = await getDoc(COLLECTIONS.teamPositions, positionId);
       if (!position || position.churchId !== churchId || position.teamId !== schedule.teamId) {
@@ -5966,18 +5994,12 @@ const resolveAuthenticatedWorkstation = async (req) => {
   return { deviceId: workstation.id, ...workstation };
 };
 
-/**
- * True when server tests may seed human API credentials into the in-memory Maps.
- * Refuses Firestore-backed mode so automated tests never write auth docs to a real project.
- */
+/** True when server tests may seed human bearer auth into the in-memory store. */
 export const canSeedHumanBearerAuthForServerTests = () =>
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" &&
   !authRuntimeInfo.hasFirestore;
 
-/**
- * Seeds churches/users/memberships in the dev in-memory store and issues a human API token.
- * Only for server/humanApiBearerAuth.test.js (set WORSHIPSYNC_SERVER_TEST_SUPPORT=1 before importing authService).
- */
+/** Seeds test churches/users/memberships and issues a human API token in test storage. */
 export const seedActiveHumanBearerForServerTests = async ({
   req,
   userId,
@@ -5995,7 +6017,7 @@ export const seedActiveHumanBearerForServerTests = async ({
       "seedActiveHumanBearerForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedActiveHumanBearerForServerTests refuses to run while Firestore is configured",
     );
@@ -6113,7 +6135,7 @@ export const seedPendingInviteForServerTests = async ({
       "seedPendingInviteForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedPendingInviteForServerTests refuses to run while Firestore is configured",
     );
@@ -6171,7 +6193,7 @@ export const seedRosterMemberForServerTests = async ({
       "seedRosterMemberForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedRosterMemberForServerTests refuses to run while Firestore is configured",
     );
@@ -6204,7 +6226,7 @@ export const getSmsConsentForServerTests = async (churchId, phoneNumber) => {
       "getSmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "getSmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6226,7 +6248,7 @@ export const seedSmsConsentForServerTests = async ({
       "seedSmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedSmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6260,7 +6282,7 @@ export const seedLegacySmsConsentForServerTests = async ({
       "seedLegacySmsConsentForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedLegacySmsConsentForServerTests refuses to run while Firestore is configured",
     );
@@ -6298,7 +6320,7 @@ export const seedEmailCodeChallengeForServerTests = async ({
       "seedEmailCodeChallengeForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "seedEmailCodeChallengeForServerTests refuses to run while Firestore is configured",
     );
@@ -7456,7 +7478,7 @@ export const setScheduleAssignmentResponseDigestForServerTests = (handler = null
       "setScheduleAssignmentResponseDigestForServerTests requires WORSHIPSYNC_SERVER_TEST_SUPPORT=1",
     );
   }
-  if (authRuntimeInfo.hasFirestore) {
+  if (authRuntimeInfo.hasFirestore && !isIsolatedFirestoreServerTestMode()) {
     throw new Error(
       "setScheduleAssignmentResponseDigestForServerTests refuses to run while Firestore is configured",
     );

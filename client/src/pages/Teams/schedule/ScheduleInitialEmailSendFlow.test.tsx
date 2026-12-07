@@ -75,6 +75,14 @@ describe("ScheduleInitialEmailSendFlow", () => {
   it("reviews the selected audience and durably queues only after a separate explicit confirmation", async () => {
     const user = userEvent.setup();
     const { onSent } = renderFlow();
+    const queuedOperation = makeOperation({ state: "pending", completedAt: "",
+      progress: { total: 2, accepted: 0, alreadyCovered: 0, queued: 2, processing: 0, waitingToRetry: 0,
+        suppressed: 0, failed: 0, needsReview: 0 },
+      recipients: [{ memberId: "alice", memberName: "Alice Able", status: "queued" },
+        { memberId: "bob", memberName: "Bob Baker", status: "queued" }] });
+    mockedAuthorize.mockResolvedValue({ success: true, operation: queuedOperation });
+    mockedGetOperations.mockResolvedValue({ success: true, operations: [queuedOperation] });
+    mockedGetOperation.mockResolvedValue({ success: true, operation: queuedOperation });
     expect(await screen.findByRole("checkbox", { name: "Alice Able" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Bob Baker" })).toBeChecked();
     expect(screen.getByLabelText("Alice Able assignment responses")).toHaveTextContent("0 accepted · 1 awaiting · 0 declined");
@@ -97,7 +105,9 @@ describe("ScheduleInitialEmailSendFlow", () => {
     await waitFor(() => expect(mockedAuthorize).toHaveBeenCalledWith("church-1", "schedule-1", "short-lived-review-token"));
     expect(onSent).toHaveBeenCalledTimes(1);
     const emailFlow = screen.getByRole("region", { name: "Review schedule email" });
-    expect(emailFlow).toHaveTextContent(/2 accepted by the email provider/);
+    expect(emailFlow).toHaveTextContent(/Schedule email status.*Queued/);
+    expect(emailFlow).toHaveTextContent(/0 accepted by the email provider/);
+    expect(emailFlow).toHaveTextContent(/Queued\s*2/);
     expect(emailFlow).toHaveTextContent(/Recipients\s*2/);
   });
 

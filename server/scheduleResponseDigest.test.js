@@ -214,7 +214,11 @@ test("restart recovery waits for an active lease then resumes the frozen batch a
   }
 });
 
-test("failed durable sends retry after a bounded delay without a busy loop", async (t) => {
+test("failed durable sends retry after a bounded delay without a busy loop", {
+  skip: process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator"
+    ? "uses an in-memory timer fixture; retry timing is verified in the offline suite"
+    : false,
+}, async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const { id } = await fixture();
   const attempts = [];

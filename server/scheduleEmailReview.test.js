@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import {
   createScheduleEmailReviewToken,
+  canonicalScheduleEmailAssignments,
+  canonicalScheduleEmailSlots,
+  isScheduleEmailRosterMemberOwned,
   legacyScheduleEmailReviewSnapshot,
   scheduleEmailDestinationFingerprint,
   scheduleEmailReviewFingerprint,
   scheduleEmailReviewSnapshot,
+  scheduleEmailMessageFingerprint,
   verifyScheduleEmailReviewToken,
 } from "./scheduleEmailReview.js";
 
@@ -24,6 +28,8 @@ test("schedule email review v2 binds its private review digest and exact audienc
     scheduleSnapshot: "snapshot-a", reviewId: "review-a", reviewFingerprint: "digest-a", channel: "email",
     memberIds: ["member-a", "member-b"], expiresAt: now + 5 * 60_000 });
   assert.equal(verifyScheduleEmailReviewToken({ token, secret, now: now + 5 * 60_000 }), null);
+  assert.equal(verifyScheduleEmailReviewToken({ token, secret, now: now + 5 * 60_000, allowExpired: true })?.reviewId,
+    "review-a", "expired signed reviews can be checked for recovery without authorizing new work");
   assert.equal(verifyScheduleEmailReviewToken({ token, secret: "other-secret", now }), null);
   assert.equal(verifyScheduleEmailReviewToken({ token: `${token}x`, secret, now }), null);
   assert.throws(() => createScheduleEmailReviewToken({ secret, now, payload: {
@@ -57,4 +63,30 @@ test("schedule email fingerprints bind recipient destinations and message detail
   assert.equal(digest, scheduleEmailReviewFingerprint({ secret, value: { assignments: [{ service: "Sunday", position: "Keys" }] } }));
   assert.notEqual(digest, scheduleEmailReviewFingerprint({ secret, value: { assignments: [{ position: "Keys", service: "Easter" }] } }));
   assert.equal(first.includes("leader@example.org"), false);
+});
+
+test("schedule email content canonicalization is stable across assignment and object ordering", () => {
+  const first = [
+    { occurrenceId: "late", cellKey: "z::late", assignmentGeneration: "g2", serviceName: "Later", startsAt: "2027-01-02T10:00:00Z", positionName: "Worship" },
+    { occurrenceId: "same-b", cellKey: "p2::b", assignmentGeneration: "g1", serviceName: "Same", startsAt: "2027-01-01T10:00:00Z", positionName: "Keys" },
+    { occurrenceId: "same-b", cellKey: "p1::b", assignmentGeneration: "g0", serviceName: "Same", startsAt: "2027-01-01T10:00:00Z", positionName: "Vocals" },
+    { occurrenceId: "same-a", cellKey: "p3::a", assignmentGeneration: "g3", serviceName: "Same", startsAt: "2027-01-01T10:00:00Z", positionName: "Drums" },
+  ];
+  const reordered = first.slice().reverse().map((slot) => Object.fromEntries(Object.entries(slot).reverse()));
+  assert.deepEqual(canonicalScheduleEmailSlots(first), canonicalScheduleEmailSlots(reordered));
+  assert.deepEqual(canonicalScheduleEmailAssignments(first), canonicalScheduleEmailAssignments(reordered));
+  assert.equal(scheduleEmailMessageFingerprint({ secret, templateVersion: "v1", churchName: "Church",
+    teamName: "Team", memberFirstName: "James", timeZone: "UTC", slots: first }),
+  scheduleEmailMessageFingerprint({ secret, templateVersion: "v1", churchName: "Church",
+    teamName: "Team", memberFirstName: "James", timeZone: "UTC", slots: reordered }));
+  assert.notEqual(scheduleEmailMessageFingerprint({ secret, templateVersion: "v1", churchName: "Church",
+    teamName: "Team", memberFirstName: "James", timeZone: "UTC", slots: first }),
+  scheduleEmailMessageFingerprint({ secret, templateVersion: "v1", churchName: "Church",
+    teamName: "Team", memberFirstName: "James", timeZone: "UTC", slots: first.slice(1) }));
+});
+
+test("schedule email roster validation requires tenant ownership and active status", () => {
+  assert.equal(isScheduleEmailRosterMemberOwned({ churchId: "church-a", memberId: "member-a" }, "church-a"), true);
+  assert.equal(isScheduleEmailRosterMemberOwned({ churchId: "church-b", memberId: "member-a" }, "church-a"), false);
+  assert.equal(isScheduleEmailRosterMemberOwned({ churchId: "church-a", status: "inactive" }, "church-a"), false);
 });

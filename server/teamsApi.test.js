@@ -27772,9 +27772,13 @@ test("intake defaults persist per church and purpose with conflict protection an
     save("team_availability", { ...availabilityDefaults, welcomeMessage: "Competing edit" }),
   ]);
   assert.deepEqual(results.map((r) => r.statusCode).sort(), [200, 409]);
+  const winningEdit = results.find((result) => result.statusCode === 200);
   const general = await save("general_intake", generalDefaults);
   assert.equal(general.statusCode, 200);
-  assert.equal(general.payload.defaults.team_availability.welcomeMessage, "Welcome");
+  assert.equal(
+    general.payload.defaults.team_availability.welcomeMessage,
+    winningEdit.payload.defaults.team_availability.welcomeMessage,
+  );
   const reloaded = await callHandler(authHandlers.getIntakeFormDefaults, { context });
   assert.deepEqual(reloaded.payload.defaults, general.payload.defaults);
   assert.notEqual(reloaded.payload.revisions.team_availability, "legacy");

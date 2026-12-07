@@ -2292,6 +2292,12 @@ export type ScheduleEmailOperationRecipientStatus = {
   memberName: string;
   status: "accepted" | "alreadyCovered" | "queued" | "processing" | "waitingToRetry" | "suppressed" | "failed" | "needsReview";
   reason?: string;
+  approvedAssignmentCount?: number;
+  alreadyCoveredAssignmentCount?: number;
+  deliveryAssignmentCount?: number;
+  acceptedAssignmentCount?: number;
+  suppressedAssignmentCount?: number;
+  uncertainAssignmentCount?: number;
 };
 
 export type ScheduleEmailOperationStatus = {
@@ -2306,6 +2312,25 @@ export type ScheduleEmailOperationStatus = {
     waitingToRetry: number; suppressed: number; failed: number; needsReview: number };
   recipients: ScheduleEmailOperationRecipientStatus[];
 };
+
+export type ScheduleEmailOperationPage = {
+  group: "active" | "review" | "completed";
+  hasMore: boolean;
+  nextCursor: string;
+};
+
+export type ScheduleCommunicationReadiness = {
+  email: { status: "available" | "temporarily_unavailable"; message: string;
+    processorMode: "live-required"; automaticSettingsRequired: false };
+  sms: { status: "available" | "requires_setup" | "temporarily_unavailable"; message: string;
+    automaticSettingsRequired: false };
+};
+
+export const getTeamScheduleCommunicationReadiness = async (churchId: string, scheduleId: string) =>
+  apiFetch<{ success: boolean; scheduleId: string; email: ScheduleCommunicationReadiness["email"];
+    sms: ScheduleCommunicationReadiness["sms"] }>(
+    `api/churches/${churchId}/team-schedules/${encodeURIComponent(scheduleId)}/communication-readiness`,
+  );
 
 export const reviewTeamScheduleEmail = async (
   churchId: string,
@@ -2323,14 +2348,27 @@ export const authorizeTeamScheduleEmail = async (churchId: string, scheduleId: s
     { method: "POST", body: JSON.stringify({ reviewToken }) },
   );
 
-export const getTeamScheduleEmailOperations = async (churchId: string, scheduleId: string) =>
-  apiFetch<{ success: boolean; operations: ScheduleEmailOperationStatus[] }>(
-    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations`,
+export const recoverTeamScheduleEmailOperation = async (churchId: string, scheduleId: string, reviewToken: string) =>
+  apiFetch<{ success: boolean; found: boolean; operation?: ScheduleEmailOperationStatus }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations/recover`,
+    { method: "POST", body: JSON.stringify({ reviewToken }) },
   );
 
-export const getTeamScheduleEmailOperation = async (churchId: string, scheduleId: string, operationId: string) =>
-  apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
-    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations/${operationId}`,
+export const getTeamScheduleEmailOperations = async (churchId: string, scheduleId: string,
+  options: { group?: ScheduleEmailOperationPage["group"]; cursor?: string } = {}) => {
+  const params = new URLSearchParams();
+  if (options.group) params.set("group", options.group);
+  if (options.cursor) params.set("cursor", options.cursor);
+  const query = params.toString();
+  return apiFetch<{ success: boolean; operations: ScheduleEmailOperationStatus[];
+    pages?: Partial<Record<ScheduleEmailOperationPage["group"], Omit<ScheduleEmailOperationPage, "group">>> }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations${query ? `?${query}` : ""}`,
+  );
+};
+
+export const getTeamScheduleEmailOperation = async (churchId: string, scheduleId: string, operationId: string,
+  refresh = false) => apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
+    `api/churches/${churchId}/team-schedules/${scheduleId}/email-operations/${operationId}${refresh ? "?refresh=true" : ""}`,
   );
 
 export const sendTeamSchedule = async (churchId: string, scheduleId: string, reviewToken?: string) =>

@@ -33,6 +33,10 @@ import {
   ensureTeamScheduleForPeriod,
   getNotificationIntents,
   getTeamsBootstrap,
+  getTeamScheduleCommunicationReadiness,
+  getTeamScheduleEmailOperation,
+  getTeamScheduleEmailOperations,
+  authorizeTeamScheduleEmail,
   getSchedulingAutomation,
   previewSchedulingCycle,
   listServicePlans,
@@ -52,6 +56,7 @@ import {
   removeTeamScheduleGuest,
 } from "../../api/auth";
 import type { TeamSchedulePayload } from "../../api/auth";
+import type { ScheduleEmailOperationStatus } from "../../api/auth";
 import type {
   NotificationIntent,
   PublishedScheduleNotificationStatus,
@@ -214,6 +219,14 @@ jest.mock("../../api/auth", () => ({
   getTeamAvailabilityManagementData: jest.fn().mockResolvedValue({ success: true, members: [] }),
   ensureTeamScheduleForPeriod: jest.fn(),
   reviewTeamScheduleEmail: jest.fn(),
+  getTeamScheduleCommunicationReadiness: jest.fn().mockResolvedValue({
+    success: true, email: { status: "available", message: "Email is configured; a live processor run is required.",
+      processorMode: "live-required", automaticSettingsRequired: false },
+    sms: { status: "requires_setup", message: "Text provider setup is waiting for approval.", automaticSettingsRequired: false },
+  }),
+  getTeamScheduleEmailOperation: jest.fn(),
+  getTeamScheduleEmailOperations: jest.fn().mockResolvedValue({ success: true, operations: [] }),
+  authorizeTeamScheduleEmail: jest.fn(),
   sendTeamSchedule: jest.fn(),
   publishTeamSchedule: jest.fn(),
   unpublishTeamSchedule: jest.fn(),
@@ -287,6 +300,17 @@ const mockEnsureTeamScheduleForPeriod = jest.mocked(ensureTeamScheduleForPeriod)
 const mockGetNotificationIntents = jest.mocked(getNotificationIntents);
 const mockSendTeamSchedule = jest.mocked(sendTeamSchedule);
 const mockReviewTeamScheduleEmail = jest.mocked(reviewTeamScheduleEmail);
+const mockGetTeamScheduleCommunicationReadiness = jest.mocked(getTeamScheduleCommunicationReadiness);
+const mockAuthorizeTeamScheduleEmail = jest.mocked(authorizeTeamScheduleEmail);
+const mockGetTeamScheduleEmailOperation = jest.mocked(getTeamScheduleEmailOperation);
+const mockGetTeamScheduleEmailOperations = jest.mocked(getTeamScheduleEmailOperations);
+const makeTestScheduleEmailOperation = (): ScheduleEmailOperationStatus => ({
+  operationId: "scheduled-email-test-operation", state: "pending", authorizedAt: "2026-11-04T12:00:00.000Z",
+  updatedAt: "2026-11-04T12:00:00.000Z", completedAt: "", retryAt: "",
+  progress: { total: 1, accepted: 0, alreadyCovered: 0, queued: 1, processing: 0, waitingToRetry: 0,
+    suppressed: 0, failed: 0, needsReview: 0 },
+  recipients: [{ memberId: "member-avery", memberName: "Avery", status: "queued" }],
+});
 const mockPublishTeamSchedule = jest.mocked(publishTeamSchedule);
 const mockUnpublishTeamSchedule = jest.mocked(unpublishTeamSchedule);
 const mockListServicePlans = jest.mocked(listServicePlans);
@@ -906,6 +930,17 @@ describe("Teams", () => {
       nextCursor: "",
       limit: 20,
     });
+    mockGetTeamScheduleCommunicationReadiness.mockResolvedValue({
+      success: true,
+      scheduleId: "schedule-test",
+      email: { status: "available", message: "Email is configured; a live processor run is required.",
+        processorMode: "live-required", automaticSettingsRequired: false },
+      sms: { status: "requires_setup", message: "Text provider setup is waiting for approval.", automaticSettingsRequired: false },
+    });
+    mockAuthorizeTeamScheduleEmail.mockResolvedValue({ success: true, operation: makeTestScheduleEmailOperation() });
+    mockGetTeamScheduleEmailOperation.mockResolvedValue({ success: true, operation: makeTestScheduleEmailOperation() });
+    mockGetTeamScheduleEmailOperations.mockImplementation(async () => ({ success: true,
+      operations: mockAuthorizeTeamScheduleEmail.mock.calls.length ? [makeTestScheduleEmailOperation()] : [] }));
     mockReviewTeamScheduleEmail.mockImplementation(async (_churchId, _scheduleId, memberIds = []) => ({
       success: true,
       channelAvailable: true,
@@ -2440,8 +2475,9 @@ describe("Teams", () => {
     expect(sendScope).toHaveTextContent("Saved assignments remain eligible to send.");
     expect(screen.getByRole("list", { name: "Service dates not included" })).toHaveTextContent("Worship");
     await user.click(await screen.findByRole("button", { name: "Review email" }));
-    await user.click(await screen.findByRole("button", { name: "Confirm and send email" }));
-    await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", saved.scheduleId, "review-token"));
+    await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
+    await waitFor(() => expect(mockAuthorizeTeamScheduleEmail).toHaveBeenCalledWith("church-1", saved.scheduleId, "review-token"));
+    expect(mockSendTeamSchedule).not.toHaveBeenCalled();
     expect(mockEnsureTeamScheduleForPeriod).not.toHaveBeenCalled();
   });
 
@@ -6043,16 +6079,10 @@ describe("Teams", () => {
     await user.click(screen.getByRole("button", { name: "Send schedule" }));
     await user.click(screen.getByRole("button", { name: "Email" }));
     await user.click(await screen.findByRole("button", { name: "Review email" }));
-    await user.click(await screen.findByRole("button", { name: "Confirm and send email" }));
-    await waitFor(() => expect(mockSendTeamSchedule).toHaveBeenCalledWith("church-1", draft.scheduleId, "review-token"));
-    const emailResult = screen.getByText("Eligible recipients").closest('[role="status"]') as HTMLElement;
-    expect(emailResult).toHaveTextContent("Eligible recipients");
-    expect(emailResult).toHaveTextContent("Already covered");
-    expect(emailResult).toHaveTextContent("Waiting for a result");
-    expect(emailResult).toHaveTextContent("Failed");
-    expect(emailResult).toHaveTextContent("Needs status review");
-    expect(emailResult).toHaveTextContent("No valid contact");
-    expect(emailResult).toHaveTextContent("Skipped by preferences");
+    await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
+    await waitFor(() => expect(mockAuthorizeTeamScheduleEmail).toHaveBeenCalledWith("church-1", draft.scheduleId, "review-token"));
+    expect(mockSendTeamSchedule).not.toHaveBeenCalled();
+    expect(screen.getByText("Recipient status (1)")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Close drawer" }));
     await user.click(screen.getByRole("button", { name: "Unpublish" }));
@@ -6248,7 +6278,7 @@ describe("Teams", () => {
     await user.click(await screen.findByRole("button", { name: /Assign Avery/i }));
     await waitFor(() => expect(mockUpdateTeamScheduleAssignment).toHaveBeenCalledTimes(1));
 
-    const actionRequest = action === "publish" ? mockPublishTeamSchedule : mockSendTeamSchedule;
+    const actionRequest = action === "publish" ? mockPublishTeamSchedule : mockAuthorizeTeamScheduleEmail;
     if (action === "publish") {
       await user.click(screen.getByRole("button", { name: "Review & Publish" }));
       await screen.findByRole("dialog", { name: "Review before publishing" });
@@ -6280,11 +6310,11 @@ describe("Teams", () => {
     if (action === "send") {
       await user.click(await screen.findByRole("button", { name: "Email" }));
       await user.click(await screen.findByRole("button", { name: "Review email" }));
-      await user.click(await screen.findByRole("button", { name: "Confirm and send email" }));
+      await user.click(await screen.findByRole("button", { name: "Confirm and queue email" }));
     }
     const requestCalls = action === "publish"
       ? mockPublishTeamSchedule.mock.calls
-      : mockSendTeamSchedule.mock.calls;
+      : mockAuthorizeTeamScheduleEmail.mock.calls;
     await waitFor(() => expect(requestCalls).toHaveLength(1));
     const requestArguments: unknown[] = [...requestCalls[0]];
     expect(requestArguments[0]).toBe("church-1");

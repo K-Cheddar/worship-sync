@@ -2,6 +2,66 @@ import crypto from "node:crypto";
 
 export const SCHEDULE_EMAIL_REVIEW_TTL_MS = 5 * 60_000;
 
+const compareText = (left, right) => String(left || "") < String(right || "") ? -1
+  : String(left || "") > String(right || "") ? 1 : 0;
+
+const serviceTime = (value) => {
+  const parsed = Date.parse(value || "");
+  return Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+};
+
+/** Canonicalize approved assignment rows before grouping, fingerprinting, or rendering. */
+export const canonicalScheduleEmailSlots = (slots = []) => [...(Array.isArray(slots) ? slots : [])]
+  .sort((left, right) => serviceTime(left?.startsAt) - serviceTime(right?.startsAt) ||
+    compareText(left?.occurrenceId, right?.occurrenceId) || compareText(left?.cellKey, right?.cellKey) ||
+    compareText(left?.assignmentGeneration, right?.assignmentGeneration) ||
+    compareText(left?.assignmentCreatedAt, right?.assignmentCreatedAt));
+
+/** Group canonical slots exactly as the schedule assignment email presents them. */
+export const canonicalScheduleEmailAssignments = (slots = []) => {
+  const groups = new Map();
+  for (const slot of canonicalScheduleEmailSlots(slots)) {
+    const occurrenceId = String(slot?.occurrenceId || "");
+    const current = groups.get(occurrenceId) || {
+      occurrenceId,
+      serviceName: slot?.serviceName || "Service",
+      startsAt: slot?.startsAt || "",
+      positionNames: [],
+      assignmentKeys: [],
+    };
+    current.positionNames.push(slot?.positionName || "Volunteer position");
+    current.assignmentKeys.push({ cellKey: String(slot?.cellKey || ""),
+      assignmentGeneration: String(slot?.assignmentGeneration || "") });
+    groups.set(occurrenceId, current);
+  }
+  return [...groups.values()].map((group) => ({
+    ...group,
+    positionNames: [...new Set(group.positionNames)].sort(compareText),
+    assignmentKeys: group.assignmentKeys.sort((left, right) => compareText(left.cellKey, right.cellKey) ||
+      compareText(left.assignmentGeneration, right.assignmentGeneration)),
+  })).sort((left, right) => serviceTime(left.startsAt) - serviceTime(right.startsAt) ||
+    compareText(left.occurrenceId, right.occurrenceId));
+};
+
+/** Fingerprint meaningful review and dispatch content with deterministic assignment ordering. */
+export const scheduleEmailMessageFingerprint = ({ secret, templateVersion, churchName, teamName,
+  memberFirstName, timeZone, slots }) => scheduleEmailReviewFingerprint({ secret, value: {
+  templateVersion: String(templateVersion || ""),
+  churchName: String(churchName || "WorshipSync"),
+  teamName: String(teamName || ""),
+  memberFirstName: String(memberFirstName || ""),
+  timeZone: String(timeZone || ""),
+  assignments: canonicalScheduleEmailAssignments(slots),
+} });
+
+export const isScheduleEmailRosterMemberOwned = (member, churchId) => Boolean(member &&
+  member.churchId === churchId && !member.archivedAt && !["inactive", "archived"].includes(member.status));
+
+export const isScheduleEmailTeamMemberActive = (team, member, memberId) => Boolean(
+  team && Array.isArray(team.memberIds) && team.memberIds.includes(memberId) &&
+  !(member?.teamMemberships?.[team.teamId]?.active === false ||
+    member?.teamMemberships?.[team.teamId]?.status === "inactive"));
+
 const stableValue = (value) => {
   if (Array.isArray(value)) return value.map(stableValue);
   if (value && typeof value === "object") {
@@ -81,7 +141,7 @@ export const createScheduleEmailReviewToken = ({ secret, payload, now = Date.now
   return `${encodedPayload}.${signatureFor(encodedPayload, secret)}`;
 };
 
-export const verifyScheduleEmailReviewToken = ({ token, secret, now = Date.now() }) => {
+export const verifyScheduleEmailReviewToken = ({ token, secret, now = Date.now(), allowExpired = false }) => {
   if (typeof token !== "string" || !secret) return null;
   const [encodedPayload, suppliedSignature, extra] = token.split(".");
   if (!encodedPayload || !suppliedSignature || extra !== undefined) return null;
@@ -93,7 +153,8 @@ export const verifyScheduleEmailReviewToken = ({ token, secret, now = Date.now()
     const payload = JSON.parse(Buffer.from(encodedPayload, "base64url").toString("utf8"));
     if (![1, 2].includes(payload?.v) || !payload.churchId || !payload.scheduleId || !payload.actorUid ||
         !payload.scheduleSnapshot || !Array.isArray(payload.memberIds) || !payload.memberIds.length ||
-        payload.memberIds.length > 200 || !Number.isFinite(payload.expiresAt) || payload.expiresAt <= now) return null;
+        payload.memberIds.length > 200 || !Number.isFinite(payload.expiresAt) ||
+        (!allowExpired && payload.expiresAt <= now)) return null;
     if (payload.v === 2 && (!payload.reviewId || !payload.reviewFingerprint || payload.channel !== "email")) return null;
     return payload;
   } catch {

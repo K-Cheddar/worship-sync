@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { planSchedulingCycle, resolveEffectiveSchedulingSettings, schedulingActionIdFor, schedulingCycleIdFor,
   schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
@@ -1238,7 +1238,7 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
   }
 });
 
-test("published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent", { skip: !enabled }, async (t) => {
+test("published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent", { skip: !enabled, timeout: 180_000 }, async (t) => {
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
   process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
   process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
@@ -1755,6 +1755,13 @@ test("published schedule email prepares durably, groups private assignments, rec
         body: { reviewToken }, query: {} }, response);
       return response;
     };
+    const recoverManualRoute = async (targetScheduleId, reviewToken) => {
+      const response = makeResponse();
+      await authHandlers.recoverTeamScheduleEmailOperation({ params: { churchId, scheduleId: targetScheduleId },
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
+        body: { reviewToken }, query: {} }, response);
+      return response;
+    };
     const emailOperationsRoute = async (targetScheduleId) => {
       const response = makeResponse();
       await authHandlers.getTeamScheduleEmailOperations({ params: { churchId, scheduleId: targetScheduleId },
@@ -1843,6 +1850,102 @@ test("published schedule email prepares durably, groups private assignments, rec
       responses: {},
     });
 
+    const partialCoverageScheduleId = `${scheduleId}-manual-partial-coverage`;
+    const partialCells = [21, 22, 23].map((index) => `${positionId}::${index}`);
+    await db.collection(COLLECTIONS.teamSchedules).doc(partialCoverageScheduleId).set(laterSchedule(
+      partialCoverageScheduleId,
+      "Manual partial coverage",
+      Object.fromEntries(partialCells.map((cellKey) => [cellKey, { primaryMemberId: alexId }])),
+      Object.fromEntries(partialCells.map((cellKey) => [cellKey, now.toISOString()])),
+    ));
+    const partialReview = await reviewManualRoute(partialCoverageScheduleId, [alexId]);
+    assert.equal(partialReview.statusCode, 200, JSON.stringify(partialReview.payload));
+    const partialQueue = await authorizeManualRoute(partialCoverageScheduleId, partialReview.payload.reviewToken);
+    assert.equal(partialQueue.statusCode, 200, JSON.stringify(partialQueue.payload));
+    const partialActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(partialQueue.payload.operation.operationId);
+    let partialAction = (await partialActionRef.get()).data();
+    const approvedScope = partialAction.recipientScopes[0];
+    assert.equal(approvedScope.slots.length, 3);
+    assert.ok(approvedScope.intentId);
+    const externallyCoveredSlot = approvedScope.slots[0];
+    assert.ok(externallyCoveredSlot.coverageId);
+    await db.collection(COLLECTIONS.notificationDeliveries).doc(externallyCoveredSlot.coverageId).set({
+      churchId, status: "sent", recipientId: alexId, acceptedMembers: [alexId], acceptedChannels: ["email"],
+      channel: "email", event: "schedule.assigned", intentId: `other-operation-${suffix}`,
+      providerMessageId: `other-provider-message-${suffix}`, sentAt: now.toISOString(),
+    });
+    const repeatedBeforeProcessing = await authorizeManualRoute(partialCoverageScheduleId, partialReview.payload.reviewToken);
+    assert.equal(repeatedBeforeProcessing.statusCode, 200, JSON.stringify(repeatedBeforeProcessing.payload));
+    assert.equal(repeatedBeforeProcessing.payload.operation.operationId, partialQueue.payload.operation.operationId,
+      "repeated confirmation returns the same durable action before delivery starts");
+    assert.equal((await db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("scheduleId", "==", partialCoverageScheduleId).get()).size, 1,
+    "idempotent confirmation creates only one action");
+    const callsBeforeReducedDelivery = providerCalls.length;
+    await partialActionRef.update({ dueAt: now.toISOString() });
+    await run("live", 10, "2099-01");
+    assert.equal(providerCalls.length, callsBeforeReducedDelivery + 1,
+      "the reduced two-assignment email is dispatched once");
+    partialAction = (await partialActionRef.get()).data();
+    const reducedScope = partialAction.recipientScopes[0];
+    assert.notEqual(reducedScope.deliveryIntentId, approvedScope.intentId,
+      "the actual reduced-scope intent identity is persisted separately from the approved prediction");
+    assert.equal(reducedScope.coveredAssignmentKeys.length, 1,
+      "the operation retains the assignment covered by another authorized delivery");
+    assert.equal(reducedScope.deliverySlots.length, 2,
+      "the actual durable delivery scope contains only the two uncovered assignments");
+    assert.equal(reducedScope.deliveryAssignmentKeys.length, 2);
+    const partialStatus = await emailOperationsRoute(partialCoverageScheduleId);
+    assert.equal(partialStatus.statusCode, 200, JSON.stringify(partialStatus.payload));
+    assert.equal(partialStatus.payload.operations[0].state, "completed");
+    assert.equal(partialStatus.payload.operations[0].recipients[0].status, "accepted");
+    assert.equal(partialStatus.payload.operations[0].recipients[0].approvedAssignmentCount, 3);
+    assert.equal(partialStatus.payload.operations[0].recipients[0].alreadyCoveredAssignmentCount, 1);
+    assert.equal(partialStatus.payload.operations[0].recipients[0].deliveryAssignmentCount, 2);
+    const repeatedAfterProcessing = await authorizeManualRoute(partialCoverageScheduleId, partialReview.payload.reviewToken);
+    assert.equal(repeatedAfterProcessing.statusCode, 200, JSON.stringify(repeatedAfterProcessing.payload));
+    assert.equal(repeatedAfterProcessing.payload.operation.operationId, partialQueue.payload.operation.operationId,
+      "repeated confirmation after delivery recovers the completed action without fresh-scope validation");
+    const expiredReviewPayload = JSON.parse(Buffer.from(partialReview.payload.reviewToken.split(".")[0], "base64url").toString());
+    expiredReviewPayload.expiresAt = Date.now() - 1;
+    const expiredReviewEncoded = Buffer.from(JSON.stringify(expiredReviewPayload)).toString("base64url");
+    const expiredReviewToken = `${expiredReviewEncoded}.${createHmac("sha256", process.env.AUTH_SESSION_SECRET)
+      .update(expiredReviewEncoded).digest("base64url")}`;
+    const recoveredAfterExpiry = await recoverManualRoute(partialCoverageScheduleId, expiredReviewToken);
+    assert.equal(recoveredAfterExpiry.statusCode, 200, JSON.stringify(recoveredAfterExpiry.payload));
+    assert.equal(recoveredAfterExpiry.payload.found, true);
+    assert.equal(recoveredAfterExpiry.payload.operation.operationId, partialQueue.payload.operation.operationId,
+      "an expired signed review recovers an already-authorized operation but cannot authorize new work");
+
+    const fullyCoveredScheduleId = `${scheduleId}-manual-fully-covered`;
+    const fullyCoveredCells = [24, 25].map((index) => `${positionId}::${index}`);
+    await db.collection(COLLECTIONS.teamSchedules).doc(fullyCoveredScheduleId).set(laterSchedule(
+      fullyCoveredScheduleId,
+      "Manual full coverage",
+      Object.fromEntries(fullyCoveredCells.map((cellKey) => [cellKey, { primaryMemberId: alexId }])),
+      Object.fromEntries(fullyCoveredCells.map((cellKey) => [cellKey, now.toISOString()])),
+    ));
+    const fullyCoveredReview = await reviewManualRoute(fullyCoveredScheduleId, [alexId]);
+    assert.equal(fullyCoveredReview.statusCode, 200, JSON.stringify(fullyCoveredReview.payload));
+    const fullyCoveredQueue = await authorizeManualRoute(fullyCoveredScheduleId, fullyCoveredReview.payload.reviewToken);
+    assert.equal(fullyCoveredQueue.statusCode, 200, JSON.stringify(fullyCoveredQueue.payload));
+    const fullyCoveredActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(fullyCoveredQueue.payload.operation.operationId);
+    const fullyCoveredAction = (await fullyCoveredActionRef.get()).data();
+    const fullyCoveredScope = fullyCoveredAction.recipientScopes[0];
+    await Promise.all(fullyCoveredScope.slots.map((slot) => db.collection(COLLECTIONS.notificationDeliveries)
+      .doc(slot.coverageId).set({ churchId, status: "sent", recipientId: alexId, acceptedMembers: [alexId],
+        acceptedChannels: ["email"], channel: "email", event: "schedule.assigned", sentAt: now.toISOString() })));
+    const callsBeforeAlreadyCovered = providerCalls.length;
+    await fullyCoveredActionRef.update({ dueAt: now.toISOString() });
+    await run("live", 10, "2099-01");
+    assert.equal(providerCalls.length, callsBeforeAlreadyCovered,
+      "all covered assignments complete without another provider call");
+    const fullyCoveredStatus = await emailOperationsRoute(fullyCoveredScheduleId);
+    assert.equal(fullyCoveredStatus.payload.operations[0].state, "completed");
+    assert.equal(fullyCoveredStatus.payload.operations[0].progress.alreadyCovered, 1);
+    assert.equal(fullyCoveredStatus.payload.operations[0].progress.accepted, 0);
+    assert.equal(fullyCoveredStatus.payload.operations[0].recipients[0].alreadyCoveredAssignmentCount, 2);
+
     const permissionReviewScheduleId = `${scheduleId}-durable-permission-recheck`;
     await db.collection(COLLECTIONS.teamSchedules).doc(permissionReviewScheduleId).set(laterSchedule(
       permissionReviewScheduleId,
@@ -1896,11 +1999,23 @@ test("published schedule email prepares durably, groups private assignments, rec
     await run("live", 10, "2099-01");
     assert.equal(batchCalls().length, 12,
       "the first worker batch sends the existing per-action maximum and keeps the remaining recipients queued");
+    const firstBatchMetrics = (await batchActionRef.get()).data().result;
+    assert.ok(firstBatchMetrics.recipientRevalidations <= 12,
+      `a 14-recipient operation validates only its 12-recipient due batch (${firstBatchMetrics.recipientRevalidations})`);
+    assert.ok(firstBatchMetrics.intentOutcomeReads <= 24,
+      `intent reconciliation is bounded to candidate and result rows (${firstBatchMetrics.intentOutcomeReads})`);
     let batchStatus = await emailOperationsRoute(batchScheduleId);
     assert.equal(batchStatus.payload.operations[0].state, "retryable_failure",
       "remaining queued recipients are not picked up in the same processor invocation");
     assert.equal(batchStatus.payload.operations[0].progress.accepted, 12);
     assert.equal(batchStatus.payload.operations[0].progress.queued, 2);
+    const acceptedBeforeIneligibility = batchStatus.payload.operations[0].recipients
+      .find((row) => row.status === "accepted");
+    assert.ok(acceptedBeforeIneligibility);
+    const teamBeforeAcceptedMemberRemoval = (await db.collection(COLLECTIONS.teams).doc(teamId).get()).data();
+    await db.collection(COLLECTIONS.teams).doc(teamId).update({
+      memberIds: teamBeforeAcceptedMemberRemoval.memberIds.filter((memberId) => memberId !== acceptedBeforeIneligibility.memberId),
+    });
     const queuedRecipientsBeforeNextBatch = batchStatus.payload.operations[0].recipients.filter((row) => row.status === "queued");
     assert.equal(queuedRecipientsBeforeNextBatch.length, 2);
     const recipientChangedBeforeNextBatch = queuedRecipientsBeforeNextBatch[0];
@@ -1926,6 +2041,11 @@ test("published schedule email prepares durably, groups private assignments, rec
     });
     now = new Date(now.getTime() + 31_000);
     await run("live", 10, "2099-01");
+    const secondBatchMetrics = (await batchActionRef.get()).data().result;
+    assert.ok(secondBatchMetrics.recipientRevalidations <= 2,
+      `terminal accepted recipients are not revalidated in the next pass (${secondBatchMetrics.recipientRevalidations})`);
+    assert.ok(secondBatchMetrics.intentOutcomeReads <= 4,
+      `terminal outcomes are not reread in the next pass (${secondBatchMetrics.intentOutcomeReads})`);
     batchStatus = await emailOperationsRoute(batchScheduleId);
     assert.equal(batchCalls().length, 12,
       "the next worker batch suppresses recipients whose contact or assignment changed after approval");
@@ -1936,8 +2056,54 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(batchStatus.payload.operations[0].recipients.find((row) => row.memberId === assignmentChangedBeforeNextBatch.memberId)?.reason,
       "assignment_changed_before_dispatch");
     assert.equal(batchStatus.payload.operations[0].state, "completed");
+    assert.equal(batchStatus.payload.operations[0].recipients
+      .find((row) => row.memberId === acceptedBeforeIneligibility.memberId)?.status, "accepted",
+    "removing an already accepted recipient from the team cannot rewrite their historical outcome");
     await run("live", 10, "2099-01");
     assert.equal(batchCalls().length, 12, "replaying a completed batch operation does not duplicate provider sends");
+
+    const bulkMemberIds = Array.from({ length: 200 }, (_, index) => `published-email-bulk-${index}-${suffix}`);
+    const bulkCells = Object.fromEntries(bulkMemberIds.map((memberId, index) =>
+      [`${positionId}::${index + 100}`, { primaryMemberId: memberId }]));
+    const bulkTimes = Object.fromEntries(Object.keys(bulkCells).map((cellKey) => [cellKey, now.toISOString()]));
+    const bulkScheduleId = `${scheduleId}-durable-bulk-200`;
+    const bulkSchedule = { ...laterSchedule(bulkScheduleId, "Durable 200-recipient email", bulkCells, bulkTimes),
+      startDate: "2099-02-01", endDate: "2099-02-28",
+      occurrences: [{ ...schedule.occurrences[0], serviceDate: "2099-02-07", startsAt: "2099-02-07T15:00:00.000Z" }] };
+    const teamBeforeBulk = (await db.collection(COLLECTIONS.teams).doc(teamId).get()).data();
+    await db.collection(COLLECTIONS.teams).doc(teamId).update({
+      memberIds: [...new Set([...(teamBeforeBulk.memberIds || []), ...bulkMemberIds])],
+    });
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(bulkScheduleId).set(bulkSchedule),
+      ...bulkMemberIds.map((memberId, index) => db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({
+        memberId, churchId, firstName: `Bulk${index + 1}`, lastName: "Volunteer",
+        email: `manual-bulk-${suffix}-${index + 1}@example.com`, archivedAt: null,
+      })),
+    ]);
+    const bulkReview = await reviewManualRoute(bulkScheduleId, bulkMemberIds);
+    assert.equal(bulkReview.statusCode, 200, JSON.stringify(bulkReview.payload));
+    assert.equal(bulkReview.payload.selectedMemberIds.length, 200,
+      "leaders can authorize the full supported audience in one review");
+    const bulkQueue = await authorizeManualRoute(bulkScheduleId, bulkReview.payload.reviewToken);
+    assert.equal(bulkQueue.statusCode, 200, JSON.stringify(bulkQueue.payload));
+    const bulkActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(bulkQueue.payload.operation.operationId);
+    await bulkActionRef.update({ dueAt: now.toISOString() });
+    const bulkAddresses = new Set(bulkMemberIds.map((_, index) => `manual-bulk-${suffix}-${index + 1}@example.com`));
+    const callsBeforeBulk = providerCalls.length;
+    await run("live", 10, "2099-02");
+    assert.equal(providerCalls.filter((call) => bulkAddresses.has(call.to)).length, 12,
+      "a 200-recipient operation dispatches one bounded 12-recipient batch per processor run");
+    const bulkActionResult = (await bulkActionRef.get()).data().result;
+    assert.equal(bulkActionResult.recipientRevalidations, 12,
+      "only the selected due batch receives full recipient validation");
+    assert.ok(bulkActionResult.intentOutcomeReads <= 24,
+      `candidate and final intent reads remain bounded for a 200-recipient operation (${bulkActionResult.intentOutcomeReads})`);
+    assert.equal(providerCalls.length - callsBeforeBulk, 12);
+    const bulkStatus = await emailOperationsRoute(bulkScheduleId);
+    assert.equal(bulkStatus.payload.operations[0].progress.total, 200);
+    assert.equal(bulkStatus.payload.operations[0].progress.accepted, 12);
+    assert.equal(bulkStatus.payload.operations[0].progress.queued, 188);
 
     const uncertainScheduleId = `${scheduleId}-durable-uncertain`;
     await db.collection(COLLECTIONS.teamSchedules).doc(uncertainScheduleId).set(laterSchedule(

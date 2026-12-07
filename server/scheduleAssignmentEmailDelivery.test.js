@@ -357,3 +357,51 @@ test("partial coverage sends only uncovered slots and holder identity follows as
   assert.notEqual(oldIdentity.intentId, newIdentity.intentId,
     "shared addresses retain separate member identities when a slot changes holders");
 });
+
+test("generation-aware email identity stays stable per assignment and retains generation in the delivery ledger", async () => {
+  const baseSlot = { occurrenceId: "service", cellKey: "position::0" };
+  const legacyIdentity = scheduleAssignmentEmailIdentity({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", email: "member@example.com", slots: [baseSlot], hashValue });
+  const generationOneSlot = { ...baseSlot, assignmentGeneration: "generation-one",
+    assignmentCreatedAt: "2026-11-30T10:00:00.000Z" };
+  const generationTwoSlot = { ...baseSlot, assignmentGeneration: "generation-two",
+    assignmentCreatedAt: "2026-12-01T10:00:00.000Z" };
+  const generationOneIdentity = scheduleAssignmentEmailIdentity({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", email: "member@example.com", slots: [generationOneSlot], hashValue });
+  const sameGenerationIdentity = scheduleAssignmentEmailIdentity({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", email: "member@example.com", slots: [generationOneSlot], hashValue });
+  const generationTwoIdentity = scheduleAssignmentEmailIdentity({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", email: "member@example.com", slots: [generationTwoSlot], hashValue });
+  assert.notEqual(generationOneIdentity.intentId, legacyIdentity.intentId,
+    "legacy and generation-aware intents have distinct deterministic identities");
+  assert.equal(generationOneIdentity.intentId, sameGenerationIdentity.intentId,
+    "retries for the same generation retain their logical identity");
+  assert.equal(generationOneIdentity.providerIdempotencyKey, sameGenerationIdentity.providerIdempotencyKey,
+    "retries preserve the provider idempotency key");
+  assert.notEqual(generationOneIdentity.intentId, generationTwoIdentity.intentId,
+    "a genuinely new assignment generation receives its own delivery identity");
+
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("generation-aware-intent");
+  const coverageRows = makeCoverage(db, "generation-aware-slot").map((row) => ({
+    ...row, assignmentGeneration: generationOneSlot.assignmentGeneration,
+    assignmentCreatedAt: generationOneSlot.assignmentCreatedAt,
+  }));
+  await ref.set(makeIntent({ assignmentCoverage: [{ id: coverageRows[0].id,
+    occurrenceId: "service", cellKey: "position::0", assignmentGeneration: generationOneSlot.assignmentGeneration,
+    assignmentCreatedAt: generationOneSlot.assignmentCreatedAt }] }));
+  const claimed = await claimScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "generation-claim", timestamp, now, leaseMs: 60_000 });
+  assert.equal(claimed.terminal, "claimed");
+  assert.equal(await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows,
+    claimToken: "generation-claim", now }), true);
+  assert.equal(await acceptScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "generation-claim", providerMessageId: "generation-provider-id", timestamp }), true);
+  const intent = (await ref.get()).data();
+  const coverage = (await coverageRows[0].ref.get()).data();
+  assert.equal(intent.assignmentCoverage[0].assignmentGeneration, generationOneSlot.assignmentGeneration);
+  assert.equal(intent.assignmentCoverage[0].assignmentCreatedAt, generationOneSlot.assignmentCreatedAt);
+  assert.equal(coverage.assignmentGeneration, generationOneSlot.assignmentGeneration);
+  assert.equal(coverage.assignmentCreatedAt, generationOneSlot.assignmentCreatedAt);
+  assert.equal(isScheduleAssignmentCoverageAcceptedForChannel(coverage, "member", "email"), true);
+});

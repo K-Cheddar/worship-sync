@@ -5,6 +5,7 @@ import Drawer from "../src/components/Drawer/Drawer";
 import type { TeamSchedule } from "../src/api/authTypes";
 import { CurrentMemberIdentityProvider } from "../src/pages/Teams/components/CurrentUserMemberIndicator";
 import ScheduleCommunicationSendFlow, { type ScheduleCommunicationChannel } from "../src/pages/Teams/schedule/ScheduleCommunicationSendFlow";
+import ScheduleMessagesPanel from "../src/pages/Teams/schedule/ScheduleMessagesPanel";
 import { captureScheduleSendFocusTarget, restoreScheduleSendFocus } from "../src/pages/Teams/schedule/scheduleSendFocus";
 
 const schedule: TeamSchedule = {
@@ -34,6 +35,7 @@ const schedule: TeamSchedule = {
 
 const Fixture = () => {
   const [open, setOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [channel, setChannel] = useState<ScheduleCommunicationChannel>("");
   const returnFocusTargetRef = useRef<HTMLElement | null>(null);
   const openSend = () => {
@@ -56,6 +58,13 @@ const Fixture = () => {
             onClick={openSend}
           >
             Open unified send
+          </button>
+          <button
+            type="button"
+            className="ml-2 min-h-11 rounded-md bg-slate-700 px-4 py-2 font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300"
+            onClick={() => setHistoryOpen(true)}
+          >
+            Open communication history
           </button>
           <p className="max-w-prose text-sm text-gray-300">Isolated fixture with fictional volunteers and local API responses. Confirm actions are monitored and no email or text is sent.</p>
         </div>
@@ -83,6 +92,34 @@ const Fixture = () => {
             onSent={() => undefined}
           />
         </Drawer>
+        <ScheduleMessagesPanel
+          open={historyOpen}
+          onOpenChange={setHistoryOpen}
+          churchId={schedule.churchId}
+          scheduleId={schedule.scheduleId}
+          scheduleName={schedule.name}
+          teamName="Worship Team"
+          published
+          reviewAvailable
+          recipients={[]}
+          coverage={{ complete: true, rows: [] }}
+          onOpenSendSchedule={() => undefined}
+          onRefresh={() => undefined}
+          intents={[]}
+          publishedScheduleNotification={null}
+          members={[]}
+          duplicateFirstNames={new Set()}
+          counts={{ requested: 0, accepted: 0, delivered: 0, failed: 0, uncertain: 0, responded: 0,
+            waiting: 0, optedOut: 0, emailAccepted: 0, emailPending: 0, emailNeedsReview: 0 }}
+          loading={false}
+          nextCursor=""
+          sendingIntentId=""
+          getVolunteerResponse={() => "pending"}
+          onSend={() => undefined}
+          onCloseInvitation={() => undefined}
+          onLoadOlder={() => undefined}
+          showManualEmailOperationStatus
+        />
       </main>
     </CurrentMemberIdentityProvider>
   );

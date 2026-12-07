@@ -3,13 +3,32 @@ import Button from "../../../components/Button/Button";
 import Checkbox from "../../../components/Checkbox/Checkbox";
 import SearchInput from "../../../components/Input/SearchInput";
 import { authorizeTeamScheduleEmail, getTeamScheduleEmailOperation, getTeamScheduleEmailOperations,
-  reviewTeamScheduleEmail, type ScheduleEmailOperationStatus, type ScheduleEmailReview } from "../../../api/auth";
+  recoverTeamScheduleEmailOperation, reviewTeamScheduleEmail,
+  type ScheduleEmailOperationStatus, type ScheduleEmailReview } from "../../../api/auth";
 import type { TeamSchedule } from "../../../api/authTypes";
 import { MemberNameWithIndicator } from "../components/CurrentUserMemberIndicator";
 import ScheduleSendScopeNotice from "./ScheduleSendScopeNotice";
 import type { ScheduleSendScope } from "./scheduleWorkspaceModel";
 
 type EmailRecipient = ScheduleEmailReview["recipients"][number];
+
+const emailRecipientStatusLabel = (status: string) => ({
+  accepted: "accepted by provider", alreadyCovered: "already covered", queued: "queued",
+  processing: "sending", waitingToRetry: "waiting to retry", suppressed: "not sent",
+  failed: "failed", needsReview: "needs review",
+}[status] || "status unavailable");
+
+const recipientAssignmentProgress = (row: ScheduleEmailOperationStatus["recipients"][number]) => {
+  const values = [
+    Number(row.approvedAssignmentCount || 0) ? `${row.approvedAssignmentCount} approved` : "",
+    Number(row.alreadyCoveredAssignmentCount || 0) ? `${row.alreadyCoveredAssignmentCount} already covered` : "",
+    Number(row.deliveryAssignmentCount || 0) ? `${row.deliveryAssignmentCount} in this email` : "",
+    Number(row.acceptedAssignmentCount || 0) ? `${row.acceptedAssignmentCount} accepted by provider` : "",
+    Number(row.suppressedAssignmentCount || 0) ? `${row.suppressedAssignmentCount} not sent` : "",
+    Number(row.uncertainAssignmentCount || 0) ? `${row.uncertainAssignmentCount} uncertain` : "",
+  ].filter(Boolean);
+  return values.join(" · ");
+};
 
 const ScheduleInitialEmailSendFlow = ({
   churchId,
@@ -48,6 +67,8 @@ const ScheduleInitialEmailSendFlow = ({
   const [notice, setNotice] = useState("");
   const [operation, setOperation] = useState<ScheduleEmailOperationStatus | null>(null);
   const [statusError, setStatusError] = useState("");
+  const [recoveryNeeded, setRecoveryNeeded] = useState(false);
+  const [recoveryChecking, setRecoveryChecking] = useState(false);
   const selectionInitializedRef = useRef(false);
   const selectionIdentityRef = useRef(identity);
   const selectedIdsRef = useRef(selectedIds);
@@ -93,9 +114,13 @@ const ScheduleInitialEmailSendFlow = ({
         const priorSelection = new Set(selectedIdsRef.current);
         setSelectedIds(eligibleIds.filter((memberId) => priorSelection.has(memberId)));
       }
-      setOperation(operationResponse.operations?.[0] || null);
+      if (operationResponse.success) {
+        const active = operationResponse.operations?.find((row) =>
+          ["pending", "claimed", "retryable_failure", "review_required"].includes(row.state));
+        setOperation(active || operationResponse.operations?.[0] || null);
+        setStatusError("");
+      } else setStatusError("Schedule email status could not be loaded. Your existing operation details are still available.");
       if (!response.channelAvailable) setNotice(response.unavailableReason || "Email delivery is unavailable right now.");
-      setStatusError(operationResponse.success ? "" : "The latest email status could not be loaded.");
     } catch (caught) {
       if (sequenceRef.current === sequence && currentIdentityRef.current === requestIdentity) {
         setLoadError(caught instanceof Error ? caught.message : "Could not check schedule email eligibility.");
@@ -193,6 +218,7 @@ const ScheduleInitialEmailSendFlow = ({
     });
     setReview(null);
     setError("");
+    setRecoveryNeeded(false);
     setNotice("Recipients changed. Review the email again before sending.");
   };
 
@@ -205,6 +231,7 @@ const ScheduleInitialEmailSendFlow = ({
     setBusy(true);
     setError("");
     setNotice("");
+    setRecoveryNeeded(false);
     try {
       const response = await reviewTeamScheduleEmail(churchId, schedule.scheduleId, requestedIds);
       if (sequenceRef.current !== sequence || currentIdentityRef.current !== requestIdentity || currentSnapshotRef.current !== requestSnapshot) return;
@@ -247,6 +274,7 @@ const ScheduleInitialEmailSendFlow = ({
     setBusy(true);
     setError("");
     setNotice("");
+    setRecoveryNeeded(false);
     try {
       const response = await authorizeTeamScheduleEmail(churchId, schedule.scheduleId, review.reviewToken);
       setOperation(response.operation);
@@ -254,11 +282,42 @@ const ScheduleInitialEmailSendFlow = ({
       setReview(null);
       setNotice(`${response.operation.progress.total} schedule email notification${response.operation.progress.total === 1 ? " is" : "s are"} queued. You can leave this view while the existing scheduling processor works through the queue.`);
       onSent?.();
+      void loadRecipients();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Could not send schedule email.");
-      setNotice("No queue confirmation was received. Refresh schedule email status before preparing a new review.");
+      setRecoveryNeeded(true);
+      setNotice("Confirmation is uncertain. Check whether the reviewed operation was queued before preparing another review.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const checkAuthorizationRecovery = async () => {
+    if (!review?.reviewToken || recoveryChecking) return;
+    const requestIdentity = identity;
+    setRecoveryChecking(true);
+    setStatusError("");
+    try {
+      const response = await recoverTeamScheduleEmailOperation(churchId, schedule.scheduleId, review.reviewToken);
+      if (currentIdentityRef.current !== requestIdentity) return;
+      if (response.found && response.operation) {
+        setError("");
+        setOperation(response.operation);
+        setReview(null);
+        setRecoveryNeeded(false);
+        setNotice("The reviewed email operation was found. Its current status is shown below.");
+        onSent?.();
+      } else {
+        setError("");
+        setRecoveryNeeded(false);
+        setNotice("No queued operation was found. Refresh eligibility and review the email before confirming again.");
+      }
+    } catch (caught) {
+      if (currentIdentityRef.current === requestIdentity) {
+        setStatusError(caught instanceof Error ? caught.message : "Could not check schedule email status.");
+      }
+    } finally {
+      if (currentIdentityRef.current === requestIdentity) setRecoveryChecking(false);
     }
   };
 
@@ -267,7 +326,7 @@ const ScheduleInitialEmailSendFlow = ({
   const refreshOperationStatus = async () => {
     if (!operation) return;
     try {
-      const response = await getTeamScheduleEmailOperation(churchId, schedule.scheduleId, operation.operationId);
+      const response = await getTeamScheduleEmailOperation(churchId, schedule.scheduleId, operation.operationId, true);
       setOperation(response.operation);
       setStatusError("");
     } catch (caught) {
@@ -285,6 +344,10 @@ const ScheduleInitialEmailSendFlow = ({
       {scopeNotice}
       {notice ? <p role="status" className="text-sm text-sky-200">{notice}</p> : null}
       {error ? <p role="alert" className="text-sm text-red-200">{error}</p> : null}
+      {recoveryNeeded && review?.reviewToken ? <div className="flex flex-wrap items-center gap-3 rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100">
+        <span>Check the saved operation before preparing a new review.</span>
+        <Button variant="secondary" disabled={busy || recoveryChecking} isLoading={recoveryChecking} onClick={() => void checkAuthorizationRecovery()}>Check email status</Button>
+      </div> : null}
       {statusError ? <p role="status" className="text-sm text-amber-200">Email status could not refresh. Your queued operation remains saved; {statusError}</p> : null}
       {loadError ? <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-100"><span>{loadError}</span><Button variant="secondary" disabled={loading || busy} isLoading={loading} onClick={() => void loadRecipients()}>Retry eligibility check</Button></div> : null}
       {loading ? <p role="status" className="text-sm text-gray-300">Checking current assignments, email preferences, contact details, and prior email coverage…</p> : null}
@@ -345,7 +408,7 @@ const ScheduleInitialEmailSendFlow = ({
       </> : null}
       {operation ? <div role="status" aria-live="polite" className="rounded border border-gray-700 bg-gray-950/40 p-4 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="font-medium text-white">Schedule email status · {operation.state === "completed" ? "Complete" : operation.state === "review_required" ? "Needs review" : operation.state === "claimed" ? "Sending" : "Queued"}</p>
+          <p className="font-medium text-white">Schedule email status · {operation.state === "completed" ? "Complete" : operation.state === "review_required" ? "Needs review" : operation.state === "claimed" ? "Sending" : operation.state === "retryable_failure" ? "Waiting to retry" : "Queued"}</p>
           <Button variant="textLink" onClick={() => void refreshOperationStatus()}>Refresh status</Button>
         </div>
         <p className="mt-1 text-gray-300">{operation.progress.accepted} accepted by the email provider. Provider acceptance does not confirm inbox delivery.</p>
@@ -360,7 +423,7 @@ const ScheduleInitialEmailSendFlow = ({
           <div><dt className="text-xs text-gray-400">Recipients</dt><dd className="text-white">{operation.progress.total}</dd></div>
         </dl>
         {operation.message ? <p className="mt-3 text-amber-200">{operation.message}</p> : null}
-        {operation.recipients.length ? <details className="mt-3"><summary className="cursor-pointer text-gray-300">Recipient status ({operation.recipients.length})</summary><ul className="mt-2 max-h-56 space-y-1 overflow-y-auto text-xs text-gray-300">{operation.recipients.map((row) => <li key={row.memberId}>{row.memberName} · {row.status}{row.reason ? ` · ${row.reason}` : ""}</li>)}</ul></details> : null}
+        {operation.recipients.length ? <details className="mt-3"><summary className="cursor-pointer text-gray-300">Recipient status ({operation.recipients.length})</summary><ul className="mt-2 max-h-56 space-y-2 overflow-y-auto text-xs text-gray-300">{operation.recipients.map((row) => <li key={row.memberId}><span>{row.memberName} · {emailRecipientStatusLabel(row.status)}{row.reason ? ` · ${row.reason}` : ""}</span>{recipientAssignmentProgress(row) ? <span className="block pl-2 text-gray-400">{recipientAssignmentProgress(row)}</span> : null}</li>)}</ul></details> : null}
       </div> : null}
     </section>
   );

@@ -22,6 +22,7 @@ export const SCHEDULING_PROCESSOR_LIMITS = Object.freeze({
   maxTeamScopesPerRun: 250,
   cyclesPerRun: 250,
   actionsPerRun: 100,
+  manualScheduleEmailsPerRun: 12,
   claimLeaseMs: 5 * 60 * 1000,
   maxAttempts: 5,
   budgetMs: 8 * 60 * 1000,
@@ -1709,12 +1710,14 @@ const hasPreparationAuthorization = (action, activationAt) =>
   };
 
   const processDueActions = async ({ candidates, runId, mode, maxActions, signal, startedAt,
-    smsRunContext = null, stopAt = Number.POSITIVE_INFINITY }) => {
+    smsRunContext = null, manualEmailRunBudget = null, stopAt = Number.POSITIVE_INFINITY }) => {
     const counts = { claimed: 0, completed: 0, skipped: 0, retryableFailures: 0, reviewRequired: 0, staleClaims: 0, expiredClaimsRecovered: 0, waitingForDelivery: 0 };
     if (mode === "dry-run") return counts;
     for (const candidate of candidates) {
       if (signal?.aborted || now().getTime() >= stopAt || now().getTime() - startedAt >= limits.budgetMs) break;
       if (counts.claimed >= maxActions) break;
+      if (candidate.actionType === "manual_schedule_assignment_email" &&
+          manualEmailRunBudget && manualEmailRunBudget.consumed >= manualEmailRunBudget.limit) continue;
       if (["leader_summary", "draft_ready_notification"].includes(candidate.actionType) && mode !== "live") continue;
       if (["availability_email_delivery", "availability_follow_up"].includes(candidate.actionType) && mode !== "live") {
         const [defaults, override] = await Promise.all([
@@ -1866,7 +1869,14 @@ const hasPreparationAuthorization = (action, activationAt) =>
               claimToken: runClaimToken,
               runId,
               now,
+              maxRecipients: manualEmailRunBudget
+                ? Math.max(0, manualEmailRunBudget.limit - manualEmailRunBudget.consumed)
+                : SCHEDULING_PROCESSOR_LIMITS.manualScheduleEmailsPerRun,
             });
+            if (manualEmailRunBudget) {
+              manualEmailRunBudget.consumed = Math.min(manualEmailRunBudget.limit,
+                manualEmailRunBudget.consumed + Math.max(0, Number(delivery?.processedRecipientCount || 0)));
+            }
             if (heartbeatLost) {
               counts.staleClaims += 1;
               continue;
@@ -1886,11 +1896,16 @@ const hasPreparationAuthorization = (action, activationAt) =>
                 progress: delivery?.progress || action.result?.progress || {},
                 suppressedRecipients: delivery?.suppressedRecipients || action.result?.suppressedRecipients || [],
                 alreadyCoveredRecipientIds: delivery?.alreadyCoveredRecipientIds || action.result?.alreadyCoveredRecipientIds || [],
+                recipientOutcomes: delivery?.recipientOutcomes || action.result?.recipientOutcomes || [],
                 acceptedCount: Number(delivery?.acceptedCount || 0),
                 pendingCount: Number(delivery?.pendingCount || 0),
                 failedCount: Number(delivery?.failedCount || 0),
                 suppressedCount: Number(delivery?.suppressedCount || 0),
                 intentCount: Number(delivery?.intentCount || action.selectedRecipientCount || 0),
+                processedRecipientCount: Number(delivery?.processedRecipientCount || 0),
+                recipientRevalidations: Number(delivery?.recipientRevalidations || 0),
+                intentOutcomeReads: Number(delivery?.intentOutcomeReads || 0),
+                coverageRowsRead: Number(delivery?.coverageRowsRead || 0),
               },
               retryAt: delivery?.retryAt || null,
               releaseAttempt: Boolean(delivery?.releaseAttempt || pending),
@@ -1900,6 +1915,15 @@ const hasPreparationAuthorization = (action, activationAt) =>
             else if (delivery?.completed) counts.completed += 1;
             else if (delivery?.retryAt) counts.retryableFailures += 1;
             else counts.waitingForDelivery += 1;
+            logger.info({ event: "scheduling_processor.manual_schedule_email", runId,
+              churchId: action.churchId, scheduleId: action.scheduleId, actionId: action.actionId,
+              processedRecipients: Number(delivery?.processedRecipientCount || 0),
+              recipientRevalidations: Number(delivery?.recipientRevalidations || 0),
+              intentOutcomeReads: Number(delivery?.intentOutcomeReads || 0),
+              coverageRowsRead: Number(delivery?.coverageRowsRead || 0),
+              runBudgetLimit: manualEmailRunBudget?.limit || SCHEDULING_PROCESSOR_LIMITS.manualScheduleEmailsPerRun,
+              runBudgetConsumed: manualEmailRunBudget?.consumed || 0,
+              state, retryAt: delivery?.retryAt || null });
             continue;
           }
           if (action.actionType === "published_schedule_assignment_notification") {
@@ -2478,6 +2502,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
     const startIso = now().toISOString();
     const safeLimit = Number(limit ?? limits.actionsPerRun);
     const smsRunContext = mode !== "dry-run" ? createSmsRunContext() : null;
+    const manualEmailRunBudget = { limit: SCHEDULING_PROCESSOR_LIMITS.manualScheduleEmailsPerRun, consumed: 0 };
     let selectedCycle = null;
     const selectedCycleLookupId = requestedCycleId || (churchId && teamId && periodId
       ? cycleId(churchId, teamId, periodId) : "");
@@ -2514,7 +2539,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
       // created due actions with any time and action capacity still available.
       const earlyCandidates = await discoverDueActions({ scope, limit: safeLimit, selectedCycle });
       const earlyCounts = await processDueActions({ candidates: earlyCandidates, runId, mode,
-        maxActions: safeLimit, signal, startedAt, smsRunContext,
+        maxActions: safeLimit, signal, startedAt, smsRunContext, manualEmailRunBudget,
         stopAt: startedAt + Math.floor(limits.budgetMs * 0.4) });
       executionCounts = addCounts(executionCounts, earlyCounts);
       discovery = await discoverAndEnsure({ dryRun: false, churchId, teamId, periodId,
@@ -2529,7 +2554,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
       const remainingActions = Math.max(0, safeLimit - executionCounts.claimed);
       if (remainingActions > 0) {
         const lateCounts = await processDueActions({ candidates: newlyDue, runId, mode,
-          maxActions: remainingActions, signal, startedAt, smsRunContext, stopAt: startedAt + limits.budgetMs });
+          maxActions: remainingActions, signal, startedAt, smsRunContext, manualEmailRunBudget,
+          stopAt: startedAt + limits.budgetMs });
         executionCounts = addCounts(executionCounts, lateCounts);
       }
       // Form creation can durably add the separate email action while due
@@ -2541,7 +2567,7 @@ const hasPreparationAuthorization = (action, activationAt) =>
         dueCandidates = [...new Map([...dueCandidates, ...postCreationDue].map((action) => [action.actionId, action])).values()];
         const postCreationCounts = await processDueActions({ candidates: postCreationDue, runId, mode,
           maxActions: Math.max(0, safeLimit - executionCounts.claimed), signal,
-          startedAt, smsRunContext, stopAt: startedAt + limits.budgetMs });
+          startedAt, smsRunContext, manualEmailRunBudget, stopAt: startedAt + limits.budgetMs });
         executionCounts = addCounts(executionCounts, postCreationCounts);
       }
     }
@@ -2582,7 +2608,8 @@ const hasPreparationAuthorization = (action, activationAt) =>
       startedAt: startIso,
       completedAt: now().toISOString(),
       durationMs: now().getTime() - startedAt,
-      summary: { ...discovery.summary, ...executionCounts, dueActionsDiscovered: dueCandidates.length },
+      summary: { ...discovery.summary, ...executionCounts, dueActionsDiscovered: dueCandidates.length,
+        manualScheduleEmailBudget: { limit: manualEmailRunBudget.limit, consumed: manualEmailRunBudget.consumed } },
       actions: dryRunActions.slice(0, safeLimit),
     };
     logger.info({ event: "scheduling_processor.completed", ...result });

@@ -95,7 +95,11 @@ const concurrentAccessFixture = async (firestore) => {
   return { churchId, db, admins, readTarget, save, permissions };
 };
 
-test("bootstrap batches Firestore scope reads, retains memory reads, and skips empty scopes", async () => {
+test("bootstrap batches Firestore scope reads, retains memory reads, and skips empty scopes", {
+  skip: process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator"
+    ? "compares in-memory and digest-store fixtures, so it belongs in the offline suite"
+    : false,
+}, async () => {
   for (const firestore of [false, true]) {
     const { churchId, db } = await concurrentAccessFixture(firestore);
     await setDoc(C.teams, "archived", { churchId, archivedAt: "2026-01-01" });
@@ -337,7 +341,11 @@ test("pending admin/global-editor invitations preserve leads through edits and u
   }
 });
 
-test("an access save racing with demotion cannot restore the administrator's global privileges", async () => {
+test("an access save racing with demotion cannot restore the administrator's global privileges", {
+  skip: process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator"
+    ? "uses a controlled in-memory read hook; Firestore transaction races are covered by emulator cases"
+    : false,
+}, async () => {
   const { churchId, media } = await teams();
   const owner = await account(churchId, "raceowner", "admin");
   const target = await account(churchId, "racetarget", "admin", { teamScopes: { [media]: "edit" } });

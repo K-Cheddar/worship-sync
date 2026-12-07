@@ -433,6 +433,17 @@
         { "fieldPath": "churchId", "order": "ASCENDING" },
         { "fieldPath": "scheduleId", "order": "ASCENDING" },
         { "fieldPath": "actionType", "order": "ASCENDING" },
+        { "fieldPath": "state", "order": "ASCENDING" },
+        { "fieldPath": "authorizedAt", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "teamSchedulingActions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "churchId", "order": "ASCENDING" },
+        { "fieldPath": "scheduleId", "order": "ASCENDING" },
+        { "fieldPath": "actionType", "order": "ASCENDING" },
         { "fieldPath": "authorizedAt", "order": "DESCENDING" }
       ]
     },
