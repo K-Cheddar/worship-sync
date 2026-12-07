@@ -222,18 +222,16 @@ export const createRestrictiveAuthorizationFenceCoordinator = ({
         if (current == null || current.operationId !== operation.operationId) return undefined;
         return null;
       });
-      if (result?.committed && result.snapshot?.val?.() == null) {
-        fenceCleared = true;
-        break;
-      }
-      // Inspect the transaction result before deciding whether this operation
-      // can release its own fence; never retry against a newer operation ID.
-      const currentFence = result?.snapshot?.val?.() ?? null;
+      // Verify server state after the transaction. RTDB's local transaction
+      // snapshot can be stale when the transaction callback aborts before its
+      // first server read; never release the Firestore operation on that basis.
+      const currentFence = (await fenceRef.get()).val();
       if (currentFence == null) {
         fenceCleared = true;
         break;
       }
       if (currentFence.operationId !== operation.operationId) return false;
+      if (!result?.committed) continue;
     }
     if (!fenceCleared) return false;
 

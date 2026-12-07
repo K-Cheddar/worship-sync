@@ -70,7 +70,7 @@ test("Firebase Auth exchange preserves credential-scoped realtime claims and ref
     assert.equal(idToken.iss, `https://securetoken.google.com/${projectId}`);
     identities.push({ uid: response.localId, claims: idToken });
     assert.equal(response.localId, uid);
-    assert.equal(idToken.uid, uid);
+    assert.equal(idToken.sub, uid);
     assert.equal(idToken.principalUserId, userId);
     assert.equal(idToken.applicationCredentialId, applicationCredentialId);
     assert.equal(idToken.applicationCredentialRevision, 3);

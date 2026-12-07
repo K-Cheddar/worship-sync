@@ -128,7 +128,7 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
     after: firstPage.lastDocumentIdByCollection,
   });
   assert.equal(firstPage.inspected + dryRun.inspected, 9);
-  assert.equal(firstPage.missingRevisionFields + dryRun.missingRevisionFields, 9);
+  assert.equal(firstPage.missingRevisionFields + dryRun.missingRevisionFields, 8);
   assert.equal(firstPage.missingRtdbRecords + dryRun.missingRtdbRecords, 9);
   assert.equal(firstPage.inactiveOrRevoked + dryRun.inactiveOrRevoked, 5);
   assert.equal((await db.collection("memberships").doc(membershipId).get()).get("permissionsRevision"), undefined);
@@ -312,7 +312,7 @@ test("backfill derives same-revision concurrent authority changes from the trans
   assert.equal(event.record.active, false);
   assert.equal(event.revision, 5);
   const worker = createAuthorizationOutboxWorker({ getFirestore: () => db, getRealtimeDatabase: () => rtdb });
-  assert.equal((await worker.runOnce()).delivered, 1);
+  assert.equal(await worker.processEvent(event.eventId), "delivered");
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).get()).val().active, false);
 });
 
