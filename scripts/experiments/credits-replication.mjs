@@ -9,7 +9,6 @@ import { isDeepStrictEqual } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { runInNewContext } from "node:vm";
 import { chromium } from "playwright";
 import { build } from "esbuild";
 
@@ -36,61 +35,29 @@ const request = async (path, method = "GET", body) => {
 // An optional local JSON array of open_revs=all&revs=true rows reproduces the exact tree.
 // Otherwise use a deterministic synthetic fan-out with the reported leaf count and depth.
 const hash = (value) => createHash("sha256").update(value).digest("hex");
-function syntheticFixture(leafCount = 175) {
-  return Array.from({ length: leafCount }, (_, leaf) => {
+function syntheticFixture() {
+  return Array.from({ length: 175 }, (_, leaf) => {
     const ids = Array.from({ length: 1000 }, (_, depth) =>
       hash(`${depth < 750 ? leaf : "common"}/${depth}`).slice(0, 32));
     return { _id: "credits", _rev: "1000-" + ids[0], _revisions: { start: 1000, ids },
       docType: "credits", creditIds: ["one", "two", String(leaf)] };
   });
 }
-function moderateFixture() {
-  const complexDepths = [1000, ...Array.from({ length: 26 }, () => 528), 537];
-  const conflictLeaves = complexDepths.map((depth, leaf) => {
-    const ids = Array.from({ length: depth }, (_, index) => {
-      const generation = depth - index;
-      const revisionScope = generation <= 500 ? "shared" : `leaf-${leaf}`;
-      return hash(`moderate-credit/${revisionScope}/${generation}`).slice(0, 32);
-    });
-    return {
-      _id: "moderate-credits",
-      _rev: `${depth}-${ids[0]}`,
-      _revisions: { start: depth, ids },
-      type: "credits",
-      docType: "credits",
-      creditIds: [`sanitized-${leaf}`],
-    };
-  });
-  const ordinaryDocuments = Array.from({ length: 74 }, (_, index) => {
-    const ids = [hash(`moderate-ordinary/${index}`).slice(0, 32)];
-    return {
-      _id: `moderate-ordinary-${index}`,
-      _rev: `1-${ids[0]}`,
-      _revisions: { start: 1, ids },
-      type: "song",
-      docType: "song",
-      title: `Sanitized song ${index}`,
-    };
-  });
-  return [...conflictLeaves, ...ordinaryDocuments];
-}
 const fixtureDocs = process.argv[2]
   ? JSON.parse(await readFile(process.argv[2], "utf8")).map(row => row.ok ?? row)
-  : syntheticFixture(Number(process.env.BENCH_LEAF_COUNT || 175));
-const ordinaryFixture = (count = 150, depth = 5) => Array.from({ length: count }, (_, index) => {
-  const ids = Array.from({ length: depth }, (_, revisionDepth) =>
-    hash(`ordinary/${index}/${revisionDepth}`).slice(0, 32));
+  : syntheticFixture();
+const ordinaryFixture = () => Array.from({ length: 150 }, (_, index) => {
+  const ids = Array.from({ length: 5 }, (_, depth) => hash(`ordinary/${index}/${depth}`).slice(0, 32));
   return {
     _id: `ordinary-fixture-${index}`,
-    _rev: `${depth}-${ids[0]}`,
-    _revisions: { start: depth, ids },
+    _rev: `5-${ids[0]}`,
+    _revisions: { start: 5, ids },
     docType: "song",
     title: `Ordinary fixture ${index}`,
   };
 });
 const workload = process.env.BENCH_WORKLOAD || "complex";
-assert.ok(["complex", "moderate", "ordinary", "mixed"].includes(workload),
-  "BENCH_WORKLOAD must be complex, moderate, ordinary, or mixed.");
+assert.ok(["complex", "ordinary", "mixed"].includes(workload), "BENCH_WORKLOAD must be complex, ordinary, or mixed.");
 const writeLimits = (process.env.BENCH_WRITE_LIMITS || "0,1,2,4,8")
   .split(",")
   .map(value => Number(value.trim()));
@@ -98,17 +65,11 @@ assert.ok(writeLimits.length > 0 && writeLimits.every(value => Number.isSafeInte
   "BENCH_WRITE_LIMITS must be a comma-separated list of nonnegative integers.");
 const interruptWriteLimit = Number(process.env.BENCH_INTERRUPT_LIMIT || "4");
 assert.ok(Number.isSafeInteger(interruptWriteLimit) && interruptWriteLimit > 0);
-const repeats = Number(process.env.BENCH_REPEATS || "1");
-assert.ok(Number.isSafeInteger(repeats) && repeats > 0 && repeats <= 10,
-  "BENCH_REPEATS must be an integer from 1 to 10.");
 const docs = workload === "ordinary"
   ? ordinaryFixture()
-  : workload === "moderate" ? moderateFixture()
-    : workload === "mixed" ? [...fixtureDocs, ...ordinaryFixture()] : fixtureDocs;
+  : workload === "mixed" ? [...fixtureDocs, ...ordinaryFixture()] : fixtureDocs;
 const ids = [...new Set(docs.map(doc => doc._id))];
-const id = workload === "ordinary"
-  ? docs[0]._id
-  : docs.find(doc => doc.docType === "credits")?._id ?? docs[0]._id;
+const id = workload === "ordinary" ? docs[0]._id : fixtureDocs[0]._id;
 assert.ok(docs.length > 0 && docs.every(doc => doc._id && doc._revisions));
 const docPath = "/" + encodeURIComponent(id);
 const docsByIdRevision = new Map(docs.map(doc => [`${doc._id}::${doc._rev}`, doc]));
@@ -172,30 +133,11 @@ for (const codec of ["safeJsonParse", "safeJsonStringify"]) {
 const bundle = (await build({ entryPoints: [entry], absWorkingDir: clientDirectory, bundle: true, write: false,
   platform: "browser", globalName: "PouchDB", define: {global: "globalThis"},
   plugins: [resolveClientModules] })).outputFiles[0].text;
-const revisionEntry = process.env.BENCH_REVISION_SOURCE
-  ? resolve(process.env.BENCH_REVISION_SOURCE)
-  : fileURLToPath(new URL("../../client/src/utils/revisionReplication.ts", import.meta.url));
+const revisionEntry = fileURLToPath(new URL("../../client/src/utils/revisionReplication.ts", import.meta.url));
 const revisionSource = await readFile(revisionEntry, "utf8");
 const revisionBundle = (await build({ stdin: { contents: revisionSource, resolveDir: dirname(revisionEntry),
   sourcefile: "revisionReplication.ts", loader: "ts" }, bundle: true, write: false,
   platform: "browser", format: "iife", globalName: "RevisionReplication" })).outputFiles[0].text;
-const revisionPlanningContext = {};
-runInNewContext(revisionBundle, revisionPlanningContext);
-const revisionPlanningApi = revisionPlanningContext.RevisionReplication;
-const abortPlan = revisionPlanningApi.planRevisionWrites(docs);
-const abortPlanWriteCount = abortPlan.boundedDocuments.length === 0
-  ? docs.length > 0 ? 1 : 0
-  : (abortPlan.ordinaryDocuments.length > 0 ? 1 : 0) + abortPlan.boundedDocuments.reduce(
-    (total, group) => total + Math.ceil(group.documents.length / interruptWriteLimit),
-    0,
-  );
-const abortReplicationBatchCount = Math.ceil(ids.length / 150);
-const abortRecoveryCompatible = Math.max(abortPlanWriteCount, abortReplicationBatchCount) >= 2;
-if (process.env.BENCH_ONLY_LOCAL_ABORT === "1") {
-  assert.ok(localFixtureMode, "BENCH_ONLY_LOCAL_ABORT requires BENCH_LOCAL_FIXTURE=1.");
-  assert.ok(abortRecoveryCompatible,
-    "The selected fixture and writer plan cannot produce a second target IndexedDB transaction; choose a multi-write fixture before launching Chromium.");
-}
 
 // Outside the measured interval, compare all leaf application bodies and ancestry with the fixture.
 function canonical(value) {
@@ -205,7 +147,7 @@ function canonical(value) {
   }
   return value;
 }
-async function measure(browser, label, writeLimit = 0, interruptOnce = false, abortLocalTransaction = false) {
+async function measure(browser, label, writeLimit = 0, interruptOnce = false) {
   const context = await browser.newContext(localFixtureMode ? {} : { extraHTTPHeaders: { Authorization: auth } });
   if (!localFixtureMode) {
     await context.route("**/*", route => new URL(route.request().url()).origin === origin.origin
@@ -289,167 +231,58 @@ async function measure(browser, label, writeLimit = 0, interruptOnce = false, ab
     await page.goto(origin.href);
     await page.addScriptTag({ content: bundle });
     await page.addScriptTag({ content: revisionBundle });
-    const result = await page.evaluate(async ({ databaseUrl, writeLimit, interruptOnce, abortLocalTransaction, id, ids }) => {
-      let target = new PouchDB("fresh");
+    const result = await page.evaluate(async ({ databaseUrl, writeLimit, interruptOnce, id, ids }) => {
+      const target = new PouchDB("fresh");
       const remote = new PouchDB(databaseUrl);
       const options = { batch_size: 150, batches_limit: 15, selector: { _id: { $ne: "media" } } };
       const pull = () => remote.replicate.to(target, options);
       let failNext = interruptOnce;
-      const metrics = { peakMiB: 0, settledMiB: 0, safeJsonParse: 0, safeJsonStringify: 0,
-        writeTransactions: 0, maxWriteTransactionSize: 0, boundedTransactions: 0,
-        maxBoundedWriteTransactionSize: 0,
-        boundedRevisionWrites: 0, transactionDurationsMs: [], totalWriteDurationMs: 0,
-        maxWriteDurationMs: 0, revisionBatches: 0, revisionProcessingDurationMs: 0,
-        failedRevisionBatches: 0, longTaskCount: 0, longTaskTotalMs: 0, longTaskMaxMs: 0 };
-      const installWriteInstrumentation = (database) => {
-        const bulkDocs = database.bulkDocs.bind(database);
-        database.bulkDocs = async (...args) => {
-          const request = args[0];
-          const documents = Array.isArray(request) ? request : request?.docs;
-          const isReplicationWrite = !Array.isArray(request) && request?.new_edits === false;
-          const transactionStartedAt = performance.now();
-          if (isReplicationWrite && !writeLimit) metrics.writeTransactions += 1;
-          let rows;
-          try {
-            rows = await bulkDocs(...args);
-          } catch (error) {
-            if (isReplicationWrite && !writeLimit) {
-              const durationMs = performance.now() - transactionStartedAt;
-              metrics.transactionDurationsMs.push(durationMs);
-              metrics.totalWriteDurationMs += durationMs;
-              metrics.maxWriteDurationMs = Math.max(metrics.maxWriteDurationMs, durationMs);
-            }
-            throw error;
-          }
-          if (isReplicationWrite && !writeLimit) {
-            const durationMs = performance.now() - transactionStartedAt;
-            metrics.transactionDurationsMs.push(durationMs);
-            metrics.totalWriteDurationMs += durationMs;
-            metrics.maxWriteDurationMs = Math.max(metrics.maxWriteDurationMs, durationMs);
-          }
-          metrics.maxWriteTransactionSize = Math.max(metrics.maxWriteTransactionSize,
-            Array.isArray(documents) ? documents.length : 0);
-          if (failNext) { failNext = false; throw Error("injected after first committed chunk"); }
-          return rows;
-        };
-        return writeLimit
-          ? RevisionReplication.installBoundedRevisionWrites(database, {
+      const metrics = { peakMiB: 0, safeJsonParse: 0, safeJsonStringify: 0, writeTransactions: 0,
+        maxWriteTransactionSize: 0, boundedTransactions: 0, boundedRevisionWrites: 0 };
+      const bulkDocs = target.bulkDocs.bind(target);
+      target.bulkDocs = async (...args) => {
+        const rows = await bulkDocs(...args);
+        metrics.writeTransactions += 1;
+        const request = args[0];
+        const documents = Array.isArray(request) ? request : request?.docs;
+        metrics.maxWriteTransactionSize = Math.max(metrics.maxWriteTransactionSize,
+          Array.isArray(documents) ? documents.length : 0);
+        if (failNext) { failNext = false; throw Error("injected after first committed chunk"); }
+        return rows;
+      };
+      const boundedWriter = writeLimit
+        ? RevisionReplication.installBoundedRevisionWrites(target, {
           writeLimit,
           onTransaction: (_token, transaction) => {
-            metrics.writeTransactions += 1;
-            metrics.transactionDurationsMs.push(transaction.durationMs);
-            metrics.totalWriteDurationMs += transaction.durationMs;
-            metrics.maxWriteDurationMs = Math.max(metrics.maxWriteDurationMs, transaction.durationMs);
-            metrics.maxWriteTransactionSize = Math.max(metrics.maxWriteTransactionSize,
-              transaction.documentCount);
             if (!transaction.bounded) return;
             metrics.boundedTransactions += 1;
             metrics.boundedRevisionWrites += transaction.documentCount;
-            metrics.maxBoundedWriteTransactionSize = Math.max(metrics.maxBoundedWriteTransactionSize,
-              transaction.documentCount);
           },
-          onBatchFinish: (_token, _summary, batchMetrics, outcome) => {
-            metrics.revisionBatches += 1;
-            metrics.revisionProcessingDurationMs += batchMetrics.processingDurationMs;
-            if (outcome === "failure") metrics.failedRevisionBatches += 1;
-          },
-            })
-          : null;
-      };
-      let boundedWriter = installWriteInstrumentation(target);
+        })
+        : null;
       const sample = () => {
         metrics.peakMiB = Math.max(metrics.peakMiB, performance.memory.usedJSHeapSize / 1048576);
       };
-      try {
-        const observer = new PerformanceObserver((list) => {
-          for (const entry of list.getEntries()) {
-            metrics.longTaskCount += 1;
-            metrics.longTaskTotalMs += entry.duration;
-            metrics.longTaskMaxMs = Math.max(metrics.longTaskMaxMs, entry.duration);
-          }
-        });
-        observer.observe({ type: "longtask", buffered: true });
-        metrics.longTaskObserver = observer;
-      } catch { /* Long-task entries are not available in every browser. */ }
       window.measureCodec = (name, ms) => { metrics[name] += ms; sample(); };
       sample();
       const timer = setInterval(sample, 25);
       const start = performance.now();
-      let run;
-      let localAbortResult = null;
-      if (abortLocalTransaction) {
-        const originalTransaction = IDBDatabase.prototype.transaction;
-        let matchingTransactions = 0;
-        let didAbort = false;
-        IDBDatabase.prototype.transaction = function (...args) {
-          const transaction = originalTransaction.apply(this, args);
-          const names = Array.from(transaction.objectStoreNames);
-          if (this.name === "_pouch_fresh" && args[1] === "readwrite" &&
-              names.includes("document-store") && names.includes("by-sequence")) {
-            matchingTransactions += 1;
-            if (matchingTransactions === 2 && !didAbort) {
-              didAbort = true;
-              transaction.abort();
-            }
-          }
-          return transaction;
-        };
-        let rejected = false;
-        let failure = null;
-        try { await pull(); } catch (error) {
-          rejected = true;
-          failure = { name: error?.name ?? null, status: error?.status ?? null,
-            reason: typeof error?.reason === "string" ? error.reason : null,
-            message: typeof error?.message === "string" ? error.message.slice(0, 180) : null };
-        } finally {
-          IDBDatabase.prototype.transaction = originalTransaction;
-        }
-        if (!didAbort || !rejected) throw Error("real IndexedDB transaction abort did not reject replication");
-        boundedWriter?.cancel();
-        boundedWriter?.restore();
-        await target.close().catch(() => {});
-        target = new PouchDB("fresh");
-        await target.info();
-        const partialDocumentId = ids.find(documentId => documentId !== id) ?? id;
-        let committedDataReused = false;
-        if (partialDocumentId === id) {
-          const partialRevisions = await target.get(id, { open_revs: "all" });
-          committedDataReused = partialRevisions.filter(row => row.ok).length > 0;
-        } else {
-          committedDataReused = Boolean(await target.get(partialDocumentId).catch(() => null));
-        }
-        if (!committedDataReused) throw Error("committed partial IndexedDB work was not preserved after reopen");
-        boundedWriter = installWriteInstrumentation(target);
-        localAbortResult = { matchingTransactions, rejected, failure, committedDataReused };
-        run = await pull();
-      } else if (interruptOnce) {
+      if (interruptOnce) {
         let failed = false;
         try { await pull(); } catch (err) {
           if (!String(err).includes("injected after first committed chunk")) throw err;
           failed = true;
         }
         if (!failed) throw Error("interruption did not occur");
-        run = await pull();
-      } else {
-        run = await pull();
       }
+      const run = await pull();
       const durationMs = performance.now() - start;
       sample();
       clearInterval(timer);
-      metrics.longTaskObserver?.takeRecords().forEach((entry) => {
-        metrics.longTaskCount += 1;
-        metrics.longTaskTotalMs += entry.duration;
-        metrics.longTaskMaxMs = Math.max(metrics.longTaskMaxMs, entry.duration);
-      });
-      metrics.longTaskObserver?.disconnect();
-      delete metrics.longTaskObserver;
       delete window.measureCodec;
       const warmStart = performance.now();
       const warm = await pull();
       const warmMs = performance.now() - warmStart;
-      await new Promise(resolve => setTimeout(resolve, 250));
-      sample();
-      metrics.settledMiB = performance.memory.usedJSHeapSize / 1048576;
       boundedWriter?.restore();
       const winner = await target.get(id);
       const winners = await Promise.all(ids.map(async docId => [docId, await target.get(docId)]));
@@ -490,9 +323,8 @@ async function measure(browser, label, writeLimit = 0, interruptOnce = false, ab
       });
       return { ...metrics, durationMs, warmMs, nodes, treeBytes, winner, winners, sourceWinners, leaves,
         docsWritten: run.docs_written, failures: run.doc_write_failures, warmWrites: warm.docs_written,
-        lastSeq: run.last_seq, warmSeq: warm.last_seq, sourceSeq: sourceInfo.update_seq, adapter: target.type(),
-        localAbortResult };
-    }, { databaseUrl, writeLimit, interruptOnce, abortLocalTransaction, id, ids });
+        lastSeq: run.last_seq, warmSeq: warm.last_seq, sourceSeq: sourceInfo.update_seq, adapter: target.type() };
+    }, { databaseUrl, writeLimit, interruptOnce, id, ids });
     const expected = localFixtureMode
       ? docs
       : (await Promise.all(ids.map(docId => request(
@@ -529,34 +361,6 @@ async function seed() {
   }
 }
 
-const summarizedMetrics = [
-  "durationMs", "warmMs", "peakMiB", "settledMiB", "writeTransactions",
-  "totalWriteDurationMs", "maxWriteDurationMs", "maxWriteTransactionSize",
-  "boundedTransactions", "boundedRevisionWrites", "maxBoundedWriteTransactionSize",
-  "revisionProcessingDurationMs", "safeJsonParse",
-  "safeJsonStringify", "failedRevisionBatches", "longTaskCount", "longTaskTotalMs", "longTaskMaxMs",
-];
-function reportRepeatedRuns(label, results) {
-  const summary = Object.fromEntries(summarizedMetrics.map((key) => {
-    const values = results.map((result) => result[key]).filter(Number.isFinite).sort((a, b) => a - b);
-    if (values.length === 0) return [key, null];
-    return [key, {
-      median: values[Math.floor(values.length / 2)],
-      min: values[0],
-      max: values.at(-1),
-    }];
-  }));
-  const transactionDurations = results.flatMap(result => result.transactionDurationsMs || [])
-    .sort((a, b) => a - b);
-  summary.transactionDurationMs = transactionDurations.length > 0 ? {
-    count: transactionDurations.length,
-    median: transactionDurations[Math.floor(transactionDurations.length / 2)],
-    min: transactionDurations[0],
-    max: transactionDurations.at(-1),
-  } : null;
-  console.log(JSON.stringify({ label, workload, runs: results.length, repeatedRunSummary: summary }));
-}
-
 let browser;
 try {
   if (!localFixtureMode) await request("", "PUT");
@@ -568,71 +372,19 @@ try {
   browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
   console.log("Chromium", browser.version());
   if (localFixtureMode) {
-    if (process.env.BENCH_ONLY_COMPARE === "1") {
-      for (const writeLimit of writeLimits) {
-        const results = [];
-        for (let repeat = 1; repeat <= repeats; repeat += 1) {
-          if (browser) await browser.close();
-          browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-          results.push(await measure(browser,
-            `${writeLimit ? `selective-write-limit-${writeLimit}` : "unmodified"}-run-${repeat}`,
-            writeLimit));
-        }
-        reportRepeatedRuns(writeLimit ? `selective-write-limit-${writeLimit}` : "unmodified", results);
-      }
-    } else if (process.env.BENCH_ONLY_LOCAL_ABORT === "1") {
-      const results = [];
-      for (let repeat = 1; repeat <= repeats; repeat += 1) {
-        if (browser) await browser.close();
-        browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-        results.push(await measure(browser,
-          `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}-run-${repeat}`,
-          interruptWriteLimit, false, true));
-      }
-      reportRepeatedRuns(`indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`, results);
-    } else {
     for (const writeLimit of writeLimits) {
-      const results = [];
-      for (let repeat = 1; repeat <= repeats; repeat += 1) {
-        if (browser) await browser.close();
+      if (browser) {
+        await browser.close();
         browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-        results.push(await measure(browser,
-          `${writeLimit ? `selective-write-limit-${writeLimit}` : "unmodified"}-run-${repeat}`,
-          writeLimit));
       }
-      reportRepeatedRuns(writeLimit ? `selective-write-limit-${writeLimit}` : "unmodified", results);
+      await measure(browser, writeLimit ? `selective-write-limit-${writeLimit}` : "unmodified", writeLimit);
     }
     if (workload !== "ordinary") {
-      const results = [];
-      for (let repeat = 1; repeat <= repeats; repeat += 1) {
-        if (browser) await browser.close();
+      if (browser) {
+        await browser.close();
         browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-        results.push(await measure(browser,
-          `interrupted-resume-write-limit-${interruptWriteLimit}-run-${repeat}`,
-          interruptWriteLimit, true));
       }
-      reportRepeatedRuns(`interrupted-resume-write-limit-${interruptWriteLimit}`, results);
-
-      const indexedDbRecoveryResults = [];
-      if (!abortRecoveryCompatible) {
-        console.log(JSON.stringify({
-          label: `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`,
-          workload,
-          status: "skipped",
-          reason: "fixture plan cannot produce the second target IndexedDB transaction required by this injection",
-        }));
-      } else {
-        for (let repeat = 1; repeat <= repeats; repeat += 1) {
-          if (browser) await browser.close();
-          browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
-          indexedDbRecoveryResults.push(await measure(browser,
-            `indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}-run-${repeat}`,
-            interruptWriteLimit, false, true));
-        }
-        reportRepeatedRuns(`indexeddb-abort-reopen-resume-write-limit-${interruptWriteLimit}`,
-          indexedDbRecoveryResults);
-      }
-    }
+      await measure(browser, `interrupted-resume-write-limit-${interruptWriteLimit}`, interruptWriteLimit, true);
     }
   } else {
     const baseline = await measure(browser, "unresolved");

@@ -120,7 +120,6 @@ const CreditsEditor = ({
   const {
     db,
     dbProgress,
-    savedContentAvailable,
     connectionStatus,
     startupInfo,
     subscribeToStartupActivity,
@@ -131,9 +130,6 @@ const CreditsEditor = ({
 
   const { churchId, firebaseDb, access } = useContext(GlobalInfoContext) || {};
   const canEditCredits = !isViewOnlyAccess(access);
-  const isSavedContentReadOnly =
-    (savedContentAvailable && dbProgress !== 100) ||
-    startupInfo?.failure?.savedContentAvailable === true;
   const dispatch = useDispatch();
 
   const overlayCreditsSettingsDrawerOpen = useSelector(
@@ -488,7 +484,6 @@ const CreditsEditor = ({
           ? "flex min-h-0 flex-1 flex-col gap-2 overflow-hidden bg-homepage-canvas text-white"
           : "flex h-dvh w-dvw flex-col gap-2 overflow-hidden bg-homepage-canvas text-white",
       )}
-      inert={isSavedContentReadOnly || undefined}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       {!embeddedInOverlayController && (
@@ -546,7 +541,6 @@ const CreditsEditor = ({
       {!embeddedInOverlayController && (
         <ControllerLoadingOverlay
           dbProgress={dbProgress}
-          savedContentAvailable={savedContentAvailable}
           connectionStatus={connectionStatus}
           startupInfo={startupInfo}
           subscribeToStartupActivity={subscribeToStartupActivity}

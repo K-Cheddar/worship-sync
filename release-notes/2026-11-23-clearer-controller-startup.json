@@ -3,5 +3,5 @@
   "date": "2026-11-23",
   "type": "improved",
   "title": "Clearer controller startup",
-  "description": "See what WorshipSync is preparing, retry when startup stalls, and keep saved local content available while synchronization or verification recovers."
+  "description": "See what WorshipSync is preparing, with a retry option if startup stops reporting activity or cannot continue."
 }

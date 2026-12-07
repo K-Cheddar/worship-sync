@@ -17,7 +17,6 @@ const allowedSuites = new Set([
   "service-public-efficiency.mjs",
   "availability-workspace.mjs",
   "team-availability-intake.mjs",
-  "local-database-ownership.mjs",
 ]);
 if (!allowedSuites.has(suite)) {
   throw new Error(`Unknown browser suite: ${suite || "(missing)"}`);

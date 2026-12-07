@@ -1,7 +1,7 @@
 {
   "name": "worship-sync",
   "productName": "WorshipSync",
-  "version": "2.54.0",
+  "version": "2.41.2",
   "private": true,
   "dependencies": {
     "@cloudinary/react": "^1.14.4",
@@ -120,7 +120,6 @@
     "test:e2e:service-public-efficiency": "node e2e/run-browser-suite.mjs service-public-efficiency.mjs",
     "test:e2e:availability-workspace": "node e2e/run-browser-suite.mjs availability-workspace.mjs",
     "test:e2e:team-availability-intake": "node e2e/run-browser-suite.mjs team-availability-intake.mjs",
-    "test:e2e:local-database-ownership": "node e2e/run-browser-suite.mjs local-database-ownership.mjs",
     "test:e2e:schedule-shadow-chip-layout": "node e2e/schedule-shadow-chip-layout.mjs",
     "test:e2e:resources-responsive": "node e2e/resources-responsive.mjs",
     "test:e2e:teams-responsive-navigation": "node e2e/responsive-navigation.mjs",

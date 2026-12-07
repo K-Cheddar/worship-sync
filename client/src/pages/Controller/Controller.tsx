@@ -51,7 +51,7 @@ const Controller = () => {
   const { layoutRef } = useControllerPageLifecycle();
   useServicePlanningSyncRunner();
 
-  const { dbProgress, savedContentAvailable, connectionStatus, startupInfo, subscribeToStartupActivity } =
+  const { dbProgress, connectionStatus, startupInfo, subscribeToStartupActivity } =
     useContext(ControllerInfoContext) || {};
 
   const { user, churchName } = useContext(GlobalInfoContext) || {};
@@ -126,7 +126,6 @@ const Controller = () => {
       user={user}
       churchName={churchName}
       dbProgress={dbProgress}
-      savedContentAvailable={savedContentAvailable}
       connectionStatus={connectionStatus}
       startupInfo={startupInfo}
       subscribeToStartupActivity={subscribeToStartupActivity}

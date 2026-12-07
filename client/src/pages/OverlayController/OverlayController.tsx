@@ -32,7 +32,7 @@ const OverlayControllerContent = () => {
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
 
-  const { dbProgress, savedContentAvailable, connectionStatus, startupInfo, subscribeToStartupActivity } =
+  const { dbProgress, connectionStatus, startupInfo, subscribeToStartupActivity } =
     useContext(ControllerInfoContext) || {};
   const { user, churchName, access } = useContext(GlobalInfoContext) || {};
   const { scrollbarWidth } = useSelector(
@@ -82,7 +82,6 @@ const OverlayControllerContent = () => {
         user={user}
         churchName={churchName}
         dbProgress={dbProgress}
-        savedContentAvailable={savedContentAvailable}
         connectionStatus={connectionStatus}
         startupInfo={startupInfo}
         subscribeToStartupActivity={subscribeToStartupActivity}
