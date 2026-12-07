@@ -193,10 +193,12 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
   await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).remove();
   const repairedMissingRealtimeRecord = await backfill.run({ churchId, dryRun: false });
   assert.equal(repairedMissingRealtimeRecord.missingRtdbRecords, 1);
-  const membershipEvent = (await db.collection("authorizationOutbox")
+  const membershipEvents = await db.collection("authorizationOutbox")
     .where("churchId", "==", churchId)
     .where("kind", "==", "membership")
-    .get()).docs[0];
+    .get();
+  const membershipEvent = membershipEvents.docs.find((event) => event.data().subjectId === membershipId);
+  assert.ok(membershipEvent, "backfill must queue the active membership for missing-record repair");
   assert.equal(await worker.processEvent(membershipEvent.id), "delivered");
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).get()).val().active, true);
 
