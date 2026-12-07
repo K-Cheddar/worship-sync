@@ -29,7 +29,7 @@ export const deriveRealtimeInstanceId = ({
   const principal = sessionKind === "human"
     ? { userId: String(userId || ""), applicationCredentialId: String(applicationCredentialId || "") }
     : { deviceId: String(deviceId || ""), outputId: String(outputId || "") };
-  if (sessionKind === "human" && (!principal.userId || !principal.applicationCredentialId)) {
+  if (sessionKind === "human" && !principal.userId) {
     throw new TypeError("Instance authorization principal is incomplete.");
   }
   if (sessionKind !== "human" && !principal.deviceId) {

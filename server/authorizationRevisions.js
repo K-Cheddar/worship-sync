@@ -35,6 +35,19 @@ export const applicationCredentialAuthorizationRevision = (credential) =>
     ? credential.authorizationRevision
     : 1;
 
+export const applicationCredentialLifetimeRevision = (credential) =>
+  Number.isSafeInteger(credential?.lifetimeRevision) && credential.lifetimeRevision > 0
+    ? credential.lifetimeRevision
+    : 1;
+
+export const nextApplicationCredentialLifetimeRevision = (credential) => {
+  const current = applicationCredentialLifetimeRevision(credential);
+  if (current >= Number.MAX_SAFE_INTEGER) {
+    throw new RangeError("Application credential lifetime revision is exhausted.");
+  }
+  return current + 1;
+};
+
 export const nextApplicationCredentialAuthorizationRevision = (credential) => {
   const current = applicationCredentialAuthorizationRevision(credential);
   if (current >= Number.MAX_SAFE_INTEGER) {
@@ -112,8 +125,30 @@ export const buildApplicationCredentialAuthorizationRecord = ({
       ? !credential.revokedAt && credential.pendingHandover !== true
       : credential.status === "active" && !credential.revokedAt && credential.pendingHandover !== true,
     authorizationRevision: revision,
+    lifetimeRevision: applicationCredentialLifetimeRevision(credential),
     expiresAt: expiration,
     ...(credential.deviceId ? { deviceId: String(credential.deviceId) } : {}),
+    updatedAt: String(updatedAt),
+  });
+};
+
+export const buildTrustedDeviceAuthorizationRecord = ({
+  deviceId,
+  device,
+  revision = Number.isSafeInteger(device?.authorizationRevision) && device.authorizationRevision > 0
+    ? device.authorizationRevision : 1,
+  updatedAt = new Date().toISOString(),
+}) => {
+  if (!deviceId || !device?.userId || !Number.isSafeInteger(revision) || revision < 1) {
+    throw new TypeError("Trusted device identity and revision are required.");
+  }
+  return Object.freeze({
+    schemaVersion: AUTHORIZATION_RECORD_SCHEMA_VERSION,
+    policyVersion: AUTHORIZATION_POLICY_VERSION,
+    trustedDeviceId: String(deviceId),
+    userId: String(device.userId),
+    active: !device.revokedAt,
+    revision,
     updatedAt: String(updatedAt),
   });
 };
@@ -128,15 +163,21 @@ export const buildAuthorizationOutboxEvent = ({
   record,
   createdAt = new Date().toISOString(),
 }) => {
-  if (!new Set(["membership", "device", "applicationCredential"]).has(kind) || !churchId || !subjectId ||
+  if (!new Set(["membership", "device", "applicationCredential", "trustedDevice"]).has(kind) || !churchId || !subjectId ||
       !Number.isSafeInteger(revision) || revision < 1 || !record) {
     throw new TypeError("Authorization outbox event is incomplete.");
   }
-  const path = `churches/${churchId}/authorization/${
-    kind === "membership" ? "members" :
-      kind === "applicationCredential" ? "applicationCredentials" : "devices"
-  }/${subjectId}`;
-  const eventId = `authz_${outboxDigest(`${path}:${revision}`).slice(0, 48)}`;
+  const path = kind === "trustedDevice"
+    ? `authorization/trustedDevices/${subjectId}`
+    : `churches/${churchId}/authorization/${
+        kind === "membership" ? "members" :
+          kind === "applicationCredential" ? "applicationCredentials" : "devices"
+      }/${subjectId}`;
+  const identity = kind === "applicationCredential" &&
+    applicationCredentialLifetimeRevision(record) > 1
+    ? `${path}:${revision}:lifetime:${applicationCredentialLifetimeRevision(record)}`
+    : `${path}:${revision}`;
+  const eventId = `authz_${outboxDigest(identity).slice(0, 48)}`;
   return Object.freeze({
     eventId,
     kind,
@@ -162,8 +203,12 @@ const recordsMatch = (left, right, kind) => {
     ? ["schemaVersion", "policyVersion", "membershipId", "churchId", "userId", "active", "permissionsRevision"]
     : kind === "applicationCredential"
       ? ["schemaVersion", "policyVersion", "applicationCredentialId", "churchId", "userId", "active", "authorizationRevision", "expiresAt", "deviceId"]
+      : kind === "trustedDevice"
+        ? ["schemaVersion", "policyVersion", "trustedDeviceId", "userId", "active", "revision"]
       : ["schemaVersion", "policyVersion", "deviceId", "authUid", "churchId", "active", "revision", "outputId"];
-  return fields.every((field) => (left?.[field] ?? null) === (right?.[field] ?? null));
+  return fields.every((field) => (left?.[field] ?? null) === (right?.[field] ?? null)) &&
+    (kind !== "applicationCredential" ||
+      applicationCredentialLifetimeRevision(left) === applicationCredentialLifetimeRevision(right));
 };
 
 /**
@@ -172,7 +217,7 @@ const recordsMatch = (left, right, kind) => {
  * disagreement is surfaced rather than silently selecting an authority.
  */
 export const compareAuthorizationRecordRevision = ({ current, incoming, kind }) => {
-  if (!new Set(["membership", "device", "applicationCredential"]).has(kind)) {
+  if (!new Set(["membership", "device", "applicationCredential", "trustedDevice"]).has(kind)) {
     return { action: "conflict", reason: "unknown-record-kind" };
   }
   const currentRevision = authorizationRecordRevision(current, kind);
@@ -183,6 +228,27 @@ export const compareAuthorizationRecordRevision = ({ current, incoming, kind }) 
   if (current === null || current === undefined) return { action: "apply" };
   if (!Number.isSafeInteger(currentRevision) || currentRevision < 1) {
     return { action: "conflict", reason: "invalid-current-revision" };
+  }
+  if (kind === "applicationCredential" && currentRevision === incomingRevision) {
+    const sameAuthority = ["schemaVersion", "policyVersion", "applicationCredentialId", "churchId", "userId", "active", "authorizationRevision", "deviceId"]
+      .every((field) => (current?.[field] ?? null) === (incoming?.[field] ?? null));
+    if (!sameAuthority) {
+      return { action: "conflict", reason: "equal-authorization-revision-disagreement", currentRevision };
+    }
+    const currentLifetimeRevision = applicationCredentialLifetimeRevision(current);
+    const incomingLifetimeRevision = applicationCredentialLifetimeRevision(incoming);
+    if (currentLifetimeRevision > incomingLifetimeRevision) {
+      return {
+        action: "ignore-stale",
+        currentRevision,
+        incomingRevision,
+        currentLifetimeRevision,
+        incomingLifetimeRevision,
+      };
+    }
+    if (currentLifetimeRevision < incomingLifetimeRevision) {
+      return { action: "apply" };
+    }
   }
   if (currentRevision > incomingRevision) {
     return { action: "ignore-stale", currentRevision, incomingRevision };

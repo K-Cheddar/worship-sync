@@ -247,6 +247,7 @@ jest.mock("firebase/database", () => ({
     onError?: (error: unknown) => void,
   ) => onValueMock(target, callback, onError),
   set: (target: unknown, value: unknown) => setMock(target, value),
+  serverTimestamp: () => ({ ".sv": "timestamp" }),
   onDisconnect: jest.fn(() => ({
     remove: jest.fn(),
     cancel: jest.fn(() => Promise.resolve()),

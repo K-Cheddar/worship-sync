@@ -5,6 +5,7 @@ import {
   buildAuthorizationOutboxEvent,
   buildDeviceAuthorizationRecord,
   buildMembershipAuthorizationRecord,
+  applicationCredentialLifetimeRevision,
   compareAuthorizationRecordRevision,
 } from "./authorizationRevisions.js";
 import { getHumanCredentialLifetime } from "./humanCredentialPolicy.js";
@@ -87,6 +88,8 @@ const buildRecord = (entry, document, currentTime) => {
     return {
       subjectId,
       hasRevision,
+      hasAuthorizationId: true,
+      needsInitialization: !hasRevision,
       source: membership,
       record: buildMembershipAuthorizationRecord({
         membership,
@@ -102,6 +105,10 @@ const buildRecord = (entry, document, currentTime) => {
     if (data.authorizationRevision != null && !hasRevision) {
       return { invalid: true, reason: "invalid_application_credential_revision" };
     }
+    const hasLifetimeRevision = Number.isSafeInteger(data.lifetimeRevision) && data.lifetimeRevision > 0;
+    if (data.lifetimeRevision != null && !hasLifetimeRevision) {
+      return { invalid: true, reason: "invalid_application_credential_lifetime_revision" };
+    }
     const authorizationId = subjectId;
     const lifetime = getHumanCredentialLifetime(data, {
       now: currentTime,
@@ -116,12 +123,14 @@ const buildRecord = (entry, document, currentTime) => {
       status: status === "active" && lifetime.valid ? "active" : "inactive",
       applicationCredentialId: authorizationId,
       authorizationRevision: hasRevision ? data.authorizationRevision : 1,
+      lifetimeRevision: hasLifetimeRevision ? data.lifetimeRevision : 1,
     };
     return {
       subjectId: authorizationId,
       hasRevision,
+      hasLifetimeRevision,
       hasAuthorizationId: Boolean(data.applicationCredentialId),
-      needsInitialization: !hasRevision || !data.applicationCredentialId,
+      needsInitialization: !hasRevision || !data.applicationCredentialId || !hasLifetimeRevision,
       source: credential,
       record: buildApplicationCredentialAuthorizationRecord({
         authorizationId,
@@ -169,6 +178,10 @@ const revisionOf = (record, kind) => kind === "membership"
   : kind === "applicationCredential"
     ? record?.authorizationRevision
     : record?.revision;
+
+const sameApplicationCredentialAuthority = (left, right) =>
+  ["schemaVersion", "policyVersion", "applicationCredentialId", "churchId", "userId", "active", "authorizationRevision", "deviceId"]
+    .every((field) => (left?.[field] ?? null) === (right?.[field] ?? null));
 
 const readRealtimeRecord = async (rtdb, path) => {
   if (!rtdb) throw new Error("realtime_database_unavailable");
@@ -225,9 +238,12 @@ export const createAuthorizationBackfill = ({
       if (prospective.invalid) {
         report.invalidOrAmbiguous += 1;
         report.manualReview.push({ collection: entry.name, recordId: document.id, reason: prospective.reason });
-        return;
+        return false;
       }
-      if (!prospective.hasRevision) report.missingRevisionFields += 1;
+      if (!prospective.hasRevision ||
+          (entry.kind === "applicationCredential" && !prospective.hasLifetimeRevision)) {
+        report.missingRevisionFields += 1;
+      }
       if (prospective.record.active === false) report.inactiveOrRevoked += 1;
       report.estimatedOperations.realtimeReads += 1;
       let current;
@@ -236,7 +252,7 @@ export const createAuthorizationBackfill = ({
       } catch (error) {
         report.errors.push({ collection: entry.name, recordId: document.id, code: safeErrorCode(error) });
         report.complete = false;
-        return;
+        return false;
       }
       const comparison = compareAuthorizationRecordRevision({
         current,
@@ -250,96 +266,200 @@ export const createAuthorizationBackfill = ({
       if (current != null && comparison.action === "conflict") {
         report.invalidOrAmbiguous += 1;
         report.manualReview.push({ collection: entry.name, recordId: document.id, reason: comparison.reason });
-        return;
+        return false;
       }
       if (currentRevision > nextRevision) {
         report.invalidOrAmbiguous += 1;
         report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "rtdb_revision_newer_than_firestore" });
-        return;
+        return false;
+      }
+      if (entry.kind === "applicationCredential" && current != null &&
+          currentRevision === nextRevision &&
+          applicationCredentialLifetimeRevision(current) > applicationCredentialLifetimeRevision(prospective.record)) {
+        report.invalidOrAmbiguous += 1;
+        report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "rtdb_lifetime_revision_newer_than_firestore" });
+        return false;
       }
       if (current != null && currentRevision < nextRevision) {
+        report.requiringReconciliation += 1;
+        needsPropagation = true;
+      }
+      if (entry.kind === "applicationCredential" && current != null && currentRevision === nextRevision &&
+          applicationCredentialLifetimeRevision(current) < applicationCredentialLifetimeRevision(prospective.record)) {
         report.requiringReconciliation += 1;
         needsPropagation = true;
       }
       if (prospective.needsInitialization) report.requiringInitialization += 1;
       if (!needsPropagation && !prospective.needsInitialization) return;
 
-      const outboxEvent = buildAuthorizationOutboxEvent({
-        kind: entry.kind,
-        churchId: scopedChurchId,
-        subjectId: prospective.subjectId,
-        revision: nextRevision,
-        record: prospective.record,
-        createdAt: new Date(now()).toISOString(),
-      });
       report.estimatedOperations.firestoreWrites += 1;
       if (dryRun) return;
 
       const ref = firestore.collection(entry.name).doc(document.id);
-      const outboxRef = firestore.collection("authorizationOutbox").doc(outboxEvent.eventId);
-      const result = await firestore.runTransaction(async (transaction) => {
-        const freshSnapshot = await transaction.get(ref);
-        const existingEventSnapshot = await transaction.get(outboxRef);
-        if (!freshSnapshot.exists) return { status: "missing" };
-        const fresh = { id: freshSnapshot.id, ...freshSnapshot.data() };
-        const currentRevision = entry.kind === "membership"
-          ? fresh.permissionsRevision
-          : entry.kind === "applicationCredential"
-            ? fresh.authorizationRevision
-            : (fresh.deviceRevision ?? fresh.revision);
-        if (fresh.churchId !== scopedChurchId) return { status: "scope_changed" };
-        if (Number.isSafeInteger(currentRevision) && currentRevision > nextRevision) {
-          return { status: "newer_revision" };
-        }
-        const freshDocument = { id: freshSnapshot.id, data: () => fresh };
-        const currentBuild = buildRecord(entry, freshDocument, now());
-        if (currentBuild.invalid) return { status: "invalid", reason: currentBuild.reason };
-        const freshRevision = revisionOf(currentBuild.record, entry.kind);
-        if (freshRevision !== nextRevision) return { status: "newer_revision" };
-        const existingEvent = existingEventSnapshot.exists ? existingEventSnapshot.data() : null;
-        if (existingEvent?.status === "blocked") return { status: "blocked" };
-        if (existingEvent) {
-          if (revisionOf(existingEvent.record, entry.kind) !== nextRevision) {
-            return { status: "event_conflict", reason: "outbox_revision_mismatch" };
-          }
-          const eventComparison = compareAuthorizationRecordRevision({
-            current: existingEvent.record,
-            incoming: outboxEvent.record,
+      let result;
+      try {
+        result = await firestore.runTransaction(async (transaction) => {
+          const freshSnapshot = await transaction.get(ref);
+          if (!freshSnapshot.exists) return { status: "missing" };
+          const fresh = { id: freshSnapshot.id, ...freshSnapshot.data() };
+          if (fresh.churchId !== scopedChurchId) return { status: "scope_changed" };
+          const freshDocument = { id: freshSnapshot.id, data: () => fresh };
+          let currentBuild = buildRecord(entry, freshDocument, now());
+          if (currentBuild.invalid) return { status: "invalid", reason: currentBuild.reason };
+
+          // A legacy writer may have changed authority without advancing its
+          // revision. Give that transaction-time state a new fence instead of
+          // publishing the older scan snapshot at the unchanged revision.
+          let scanComparison = compareAuthorizationRecordRevision({
+            current: prospective.record,
+            incoming: currentBuild.record,
             kind: entry.kind,
           });
-          if (eventComparison.action === "conflict") {
-            return { status: "event_conflict", reason: eventComparison.reason };
+          let currentBuildRevision = revisionOf(currentBuild.record, entry.kind);
+          if (currentBuildRevision < nextRevision) {
+            return { status: "firestore_revision_regressed" };
           }
-        }
-        if (currentBuild.needsInitialization) {
-          const initialization = entry.kind === "membership"
-            ? { permissionsRevision: 1, authorizationUpdatedAt: new Date(now()).toISOString() }
-            : entry.kind === "applicationCredential"
+          if (scanComparison.action === "conflict" && currentBuildRevision === nextRevision) {
+            if (entry.kind === "applicationCredential" &&
+                sameApplicationCredentialAuthority(prospective.record, currentBuild.record) &&
+                prospective.record.expiresAt !== currentBuild.record.expiresAt &&
+                applicationCredentialLifetimeRevision(prospective.record) === applicationCredentialLifetimeRevision(currentBuild.record)) {
+              const currentLifetimeRevision = applicationCredentialLifetimeRevision(currentBuild.record);
+              if (currentLifetimeRevision >= Number.MAX_SAFE_INTEGER) {
+                return { status: "invalid", reason: "credential_lifetime_revision_exhausted" };
+              }
+              const nextLifetimeRevision = currentLifetimeRevision + 1;
+              currentBuild = buildRecord(entry, {
+                id: freshSnapshot.id,
+                data: () => ({ ...fresh, lifetimeRevision: nextLifetimeRevision }),
+              }, now());
+              if (currentBuild.invalid) return { status: "invalid", reason: currentBuild.reason };
+              scanComparison = compareAuthorizationRecordRevision({
+                current: prospective.record,
+                incoming: currentBuild.record,
+                kind: entry.kind,
+              });
+            } else {
+              if (currentBuildRevision >= Number.MAX_SAFE_INTEGER) {
+                return { status: "invalid", reason: "authorization_revision_exhausted" };
+              }
+              const nextRevisionValue = currentBuildRevision + 1;
+              const revisionField = entry.kind === "membership"
+                ? "permissionsRevision"
+                : entry.kind === "applicationCredential"
+                  ? "authorizationRevision"
+                  : "deviceRevision";
+              currentBuild = buildRecord(entry, {
+                id: freshSnapshot.id,
+                data: () => ({ ...fresh, [revisionField]: nextRevisionValue }),
+              }, now());
+              if (currentBuild.invalid) return { status: "invalid", reason: currentBuild.reason };
+              currentBuildRevision = revisionOf(currentBuild.record, entry.kind);
+            }
+          }
+
+          if (current != null && currentRevision > currentBuildRevision) {
+            return { status: "newer_rtdb_revision" };
+          }
+          const currentRealtimeComparison = compareAuthorizationRecordRevision({
+            current,
+            incoming: currentBuild.record,
+            kind: entry.kind,
+          });
+          if (currentRealtimeComparison.action === "conflict") {
+            return { status: "rtdb_conflict", reason: currentRealtimeComparison.reason };
+          }
+          if (entry.kind === "applicationCredential" && current != null &&
+              currentRevision === currentBuildRevision &&
+              applicationCredentialLifetimeRevision(current) > applicationCredentialLifetimeRevision(currentBuild.record)) {
+            return { status: "newer_rtdb_lifetime_revision" };
+          }
+          const currentNeedsPropagation = current == null || currentRealtimeComparison.action === "apply";
+          const currentNeedsInitialization = currentBuild.needsInitialization ||
+            (scanComparison.action === "conflict" && currentBuildRevision > nextRevision);
+          if (!currentNeedsPropagation && !currentNeedsInitialization) return { status: "current" };
+
+          const freshEvent = buildAuthorizationOutboxEvent({
+            kind: entry.kind,
+            churchId: scopedChurchId,
+            subjectId: currentBuild.subjectId,
+            revision: currentBuildRevision,
+            record: currentBuild.record,
+            createdAt: new Date(now()).toISOString(),
+          });
+          const outboxRef = firestore.collection("authorizationOutbox").doc(freshEvent.eventId);
+          const existingEventSnapshot = await transaction.get(outboxRef);
+          const existingEvent = existingEventSnapshot.exists ? existingEventSnapshot.data() : null;
+          if (existingEvent?.status === "blocked") return { status: "blocked" };
+          if (existingEvent) {
+            const eventComparison = compareAuthorizationRecordRevision({
+              current: existingEvent.record,
+              incoming: freshEvent.record,
+              kind: entry.kind,
+            });
+            if (eventComparison.action === "conflict") {
+              return { status: "event_conflict", reason: eventComparison.reason };
+            }
+          }
+
+          if (currentNeedsInitialization) {
+            const initialization = entry.kind === "membership"
               ? {
-                  authorizationRevision: currentBuild.record.authorizationRevision,
-                  applicationCredentialId: currentBuild.subjectId,
+                  permissionsRevision: currentBuildRevision,
                   authorizationUpdatedAt: new Date(now()).toISOString(),
                 }
-              : {
-                  deviceRevision: 1,
-                  authorizationUpdatedAt: new Date(now()).toISOString(),
-                  authUid: currentBuild.source.authUid,
-                };
-          transaction.update(ref, initialization);
-        }
-        if (["pending", "processing"].includes(existingEvent?.status)) {
+              : entry.kind === "applicationCredential"
+                ? {
+                    authorizationRevision: currentBuildRevision,
+                    applicationCredentialId: currentBuild.subjectId,
+                    lifetimeRevision: applicationCredentialLifetimeRevision(currentBuild.record),
+                    authorizationUpdatedAt: new Date(now()).toISOString(),
+                  }
+                : {
+                    deviceRevision: currentBuildRevision,
+                    authorizationUpdatedAt: new Date(now()).toISOString(),
+                    authUid: currentBuild.source.authUid,
+                  };
+            transaction.update(ref, initialization);
+          }
+          if (entry.kind === "applicationCredential" && !currentNeedsInitialization &&
+              applicationCredentialLifetimeRevision(fresh) !== applicationCredentialLifetimeRevision(currentBuild.record)) {
+            transaction.update(ref, {
+              lifetimeRevision: applicationCredentialLifetimeRevision(currentBuild.record),
+              authorizationUpdatedAt: new Date(now()).toISOString(),
+            });
+          }
+          if (["pending", "processing"].includes(existingEvent?.status)) {
+            return { status: "queued" };
+          }
+          if (!existingEvent || (existingEvent.status === "delivered" && currentNeedsPropagation)) {
+            transaction.set(outboxRef, freshEvent);
+          }
           return { status: "queued" };
-        }
-        if (!existingEvent || (existingEvent.status === "delivered" && needsPropagation)) {
-          transaction.set(outboxRef, outboxEvent);
-        }
-        return { status: "queued" };
-      });
+        });
+      } catch (error) {
+        report.errors.push({ collection: entry.name, recordId: document.id, code: safeErrorCode(error) });
+        report.complete = false;
+        return false;
+      }
       if (result.status === "queued") return;
+      if (result.status === "current") return true;
       if (result.status === "newer_revision") {
         report.invalidOrAmbiguous += 1;
         report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "firestore_revision_changed_during_backfill" });
+      } else if (result.status === "newer_rtdb_revision") {
+        report.invalidOrAmbiguous += 1;
+        report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "rtdb_revision_newer_than_firestore" });
+      } else if (result.status === "newer_rtdb_lifetime_revision") {
+        report.invalidOrAmbiguous += 1;
+        report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "rtdb_lifetime_revision_newer_than_firestore" });
+      } else if (result.status === "firestore_revision_regressed") {
+        report.invalidOrAmbiguous += 1;
+        report.manualReview.push({ collection: entry.name, recordId: document.id, reason: "firestore_revision_regressed_during_backfill" });
       } else if (result.status === "invalid") {
+        report.invalidOrAmbiguous += 1;
+        report.manualReview.push({ collection: entry.name, recordId: document.id, reason: result.reason });
+      } else if (result.status === "rtdb_conflict") {
         report.invalidOrAmbiguous += 1;
         report.manualReview.push({ collection: entry.name, recordId: document.id, reason: result.reason });
       } else if (result.status === "blocked") {
@@ -352,6 +472,7 @@ export const createAuthorizationBackfill = ({
         report.errors.push({ collection: entry.name, recordId: document.id, code: result.status });
         report.complete = false;
       }
+      return false;
     };
 
     for (const entry of COLLECTIONS) {
@@ -363,8 +484,14 @@ export const createAuthorizationBackfill = ({
         if (cursor) query = query.startAfter(cursor);
         const snapshot = await query.limit(Math.min(boundedPageSize, maxDocuments - report.inspected)).get();
         if (snapshot.empty) break;
+        let unresolved = false;
         for (const document of snapshot.docs) {
-          await inspect(entry, document);
+          const safeToAdvance = await inspect(entry, document);
+          if (safeToAdvance === false) {
+            report.complete = false;
+            unresolved = true;
+            break;
+          }
           cursor = document.id;
           report.lastDocumentIdByCollection[entry.name] = cursor;
           onProgress({
@@ -374,6 +501,7 @@ export const createAuthorizationBackfill = ({
             complete: false,
           });
         }
+        if (unresolved) break;
         if (snapshot.size < boundedPageSize) break;
       }
       if (report.inspected >= maxDocuments) {

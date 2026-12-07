@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test, { after, before } from "node:test";
 import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
@@ -37,6 +38,7 @@ const deviceRows = {
 };
 
 const applicationCredentialRows = {};
+const trustedDeviceRows = {};
 
 const adminApp = initializeApp({
   projectId,
@@ -71,6 +73,16 @@ const authClaims = {
 const humanToken = (uid, claims = {}) => {
   const applicationCredentialId = claims.applicationCredentialId || `app-${uid}`;
   const applicationCredentialRevision = claims.applicationCredentialRevision ?? 1;
+  const trustedDeviceId = claims.trustedDeviceId || claims.deviceId || `trusted-${uid}`;
+  const trustedDeviceRevision = claims.trustedDeviceRevision ?? 1;
+  trustedDeviceRows[trustedDeviceId] = {
+    schemaVersion: 1,
+    policyVersion: "auth-001.1",
+    trustedDeviceId,
+    userId: uid,
+    active: true,
+    revision: trustedDeviceRevision,
+  };
   applicationCredentialRows[applicationCredentialId] = {
     schemaVersion: 1,
     policyVersion: "auth-001.1",
@@ -82,8 +94,12 @@ const humanToken = (uid, claims = {}) => {
     expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
     deviceId: claims.deviceId ?? null,
   };
-  return tokenFor(uid, {
+  const realtimeUid = `human_${createHash("sha256").update(`${uid}:${applicationCredentialId}`).digest("hex").slice(0, 40)}`;
+  return tokenFor(realtimeUid, {
     ...authClaims,
+    principalUserId: uid,
+    trustedDeviceId,
+    trustedDeviceRevision,
     membershipId: `church-a_${uid}`,
     applicationCredentialId,
     applicationCredentialRevision,
@@ -154,7 +170,18 @@ users.mismatchedCredentialDevice = tokenFor("user-full", {
   applicationCredentialId: "app-user-full-trusted-device",
   applicationCredentialRevision: 1,
   deviceId: "another-trusted-device",
+  principalUserId: "user-full",
+  trustedDeviceId: "another-trusted-device",
+  trustedDeviceRevision: 1,
 });
+trustedDeviceRows["another-trusted-device"] = {
+  schemaVersion: 1,
+  policyVersion: "auth-001.1",
+  trustedDeviceId: "another-trusted-device",
+  userId: "user-full",
+  active: true,
+  revision: 1,
+};
 
 const request = async (path, { method = "GET", token, body, headers = {} } = {}) => {
   const url = new URL(`${path.replace(/^\/+|\/+$/g, "")}.json`, baseUrl);
@@ -210,6 +237,7 @@ before(async () => {
     devices: deviceRows,
     applicationCredentials: applicationCredentialRows,
   });
+  await adminDatabase.ref("authorization/trustedDevices").set(trustedDeviceRows);
 });
 
 after(async () => {
@@ -267,9 +295,108 @@ if (ruleset === "baseline") {
       .update({ active: true, authorizationRevision: 1 });
   });
 
+  test("candidate: restrictive fences deny only the matching credential, membership, trusted device or paired device", async () => {
+    const presentationPath = "churches/church-a/data/presentation/projectorInfo";
+    const fences = adminDatabase.ref("authorization/restrictiveFences");
+
+    await fences.child("applicationCredential/app-user-full").set({
+      active: true, operationId: "fence-credential",
+    });
+    await denied(presentationPath, { token: users.full });
+    await putDenied(presentationPath, users.full, { itemId: "blocked-by-credential-fence" });
+    await allowed(presentationPath, { token: users.fullSecondCredential });
+    await putAllowed(presentationPath, users.fullSecondCredential, { itemId: "independent-session" });
+    await fences.child("applicationCredential/app-user-full").remove();
+
+    await fences.child("membership/church-a_user-full").set({
+      active: true, operationId: "fence-membership",
+    });
+    await denied(presentationPath, { token: users.full });
+    await denied(presentationPath, { token: users.fullSecondCredential });
+    await putDenied(presentationPath, users.full, { itemId: "blocked-by-membership-fence" });
+    await allowed(presentationPath, { token: users.view });
+    await putAllowed(presentationPath, users.admin, { itemId: "independent-membership" });
+    await fences.child("membership/church-a_user-full").remove();
+
+    await fences.child("trustedDevice/trusted-human-device-1").set({
+      active: true, operationId: "fence-trusted-device",
+    });
+    await denied(presentationPath, { token: users.trustedHumanDevice });
+    await putDenied(presentationPath, users.trustedHumanDevice, { itemId: "blocked-by-trusted-device-fence" });
+    await allowed(presentationPath, { token: users.full });
+    await fences.child("trustedDevice/trusted-human-device-1").remove();
+
+    await fences.child("device/display-a").set({
+      active: true, operationId: "fence-display",
+    });
+    await denied("churches/church-a/data/presentation/outputs/projector-a", { token: users.display });
+    await allowed("churches/church-a/data/presentation/outputs/projector-b", { token: users.otherDisplay });
+    await fences.child("device/display-a").remove();
+    await fences.child("device/ws-full").set({
+      active: true, operationId: "fence-workstation",
+    });
+    await denied(presentationPath, { token: users.workstation });
+    await putDenied(presentationPath, users.workstation, { itemId: "blocked-by-device-fence" });
+    await putAllowed(presentationPath, users.full, { itemId: "human-still-authorized" });
+    await fences.child("device/ws-full").remove();
+    await denied("authorization/restrictiveFences", { token: users.full });
+    await putDenied("authorization/restrictiveFences", users.full, {});
+  });
+
   test("candidate: a human credential remains bound to its recorded trusted device", async () => {
     await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.trustedHumanDevice });
     await denied("churches/church-a/data/presentation/projectorInfo", { token: users.mismatchedCredentialDevice });
+  });
+
+  test("candidate: presence and readiness writes are owned by the server session", async () => {
+    const activePath = "churches/church-a/data/activeInstances/display-session-a";
+    await putAllowed(activePath, users.display, {
+      hostId: "display-session-a",
+      deviceId: "display-a",
+      sessionKind: "display",
+      serverLastActiveAt: { ".sv": "timestamp" },
+    });
+    await putDenied("churches/church-a/data/activeInstances/other-session", users.display, {
+      hostId: "other-session",
+      deviceId: "display-a",
+      sessionKind: "display",
+      serverLastActiveAt: { ".sv": "timestamp" },
+    });
+    const readinessPath = "churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/display-session-a";
+    const report = {
+      contract: "worshipsync.media-preparation-readiness",
+      version: 1,
+      outputId: "projector-a",
+      deviceId: "display-a",
+      sessionId: "display-session-a",
+      reportedAt: Date.now(),
+      serverReportedAt: { ".sv": "timestamp" },
+    };
+    await allowed(readinessPath, { method: "DELETE", token: users.display });
+    await putAllowed(readinessPath, users.display, report);
+    await allowed(readinessPath, { method: "DELETE", token: users.display });
+    await denied("churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/other-session", {
+      method: "DELETE", token: users.display,
+    });
+    await putDenied("churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/other-session", users.display, {
+      ...report,
+      sessionId: "other-session",
+    });
+    await putDenied("churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/display-session-a", users.display, {
+      ...report,
+      serverReportedAt: undefined,
+    });
+  });
+
+  test("candidate: trusted-device revocation blocks only sessions using that device", async () => {
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.trustedHumanDevice });
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.full });
+    await adminDatabase.ref("authorization/trustedDevices/trusted-human-device-1")
+      .update({ active: false, revision: 2 });
+    await denied("churches/church-a/data/presentation/projectorInfo", { token: users.trustedHumanDevice });
+    await allowed("churches/church-a/data/presentation/projectorInfo", { token: users.full });
+    await adminDatabase.ref("authorization/trustedDevices/trusted-human-device-1")
+      .update({ active: true, revision: 1 });
   });
 
   test("candidate: stale and expired application credential authority fails closed", async () => {
@@ -354,23 +481,54 @@ if (ruleset === "baseline") {
   test("candidate: readiness reports and active-instance presence are tied to the paired device/session", async () => {
     const readiness = {
       contract: "worshipsync.media-preparation-readiness", version: 1,
-      outputId: "projector-a", deviceId: "display-a", sessionId: "session-a",
-      reportedAt: Date.now(), manifestRevision: 2, manifestReceivedAt: Date.now(),
+      outputId: "projector-a", deviceId: "display-a", sessionId: "display-session-a",
+      reportedAt: Date.now(), serverReportedAt: { ".sv": "timestamp" }, manifestRevision: 2, manifestReceivedAt: Date.now(),
       source: "remote-manifest", candidateCount: 0, finiteCandidateCount: 0,
       pendingCacheCount: 0, readyCount: 0, preparingCount: 0, failedCount: 0, errors: [],
     };
     await allowed("churches/church-a/data/presentationReadiness/projector-a", { token: users.full });
     await denied("churches/church-a/data/presentationReadiness/projector-a", { token: users.view });
-    await putAllowed("churches/church-a/data/presentationReadiness/projector-a/display-a/session-a", users.display, readiness);
-    await putDenied("churches/church-a/data/presentationReadiness/projector-a/display-b/session-b", users.display, readiness);
-    await putDenied("churches/church-a/data/presentationReadiness/projector-a/display-a/session-a", users.full, readiness);
+    await allowed("churches/church-a/data/presentationReadiness/projector-a/display-a/display-session-a", {
+      method: "DELETE", token: users.display,
+    });
+    await putAllowed("churches/church-a/data/presentationReadiness/projector-a/display-a/display-session-a", users.display, readiness);
+    await allowed("churches/church-a/data/presentationReadiness/projector-a/display-a/display-session-a", {
+      method: "DELETE", token: users.display,
+    });
+    await denied("churches/church-a/data/presentationReadiness/projector-a/display-b/other-session", {
+      method: "DELETE", token: users.display,
+    });
+    await putDenied("churches/church-a/data/presentationReadiness/projector-a/display-b/other-session", users.display, readiness);
+    await putDenied("churches/church-a/data/presentationReadiness/projector-a/display-a/display-session-a", users.full, readiness);
     await denied("churches/church-a/data/presentationReadiness/projector-a", { token: users.display });
-    await putDenied("churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/session-a", users.display, readiness);
-    await putAllowed("churches/church-a/data/activeInstances/display-session-a", users.display, { lastActive: new Date().toISOString(), hostId: "display-session-a", sessionKind: "display" });
-    await putDenied("churches/church-a/data/activeInstances/unrelated-host", users.display, { lastActive: new Date().toISOString() });
+    await putAllowed("churches/church-a/data/presentation/mediaPreparationReadiness/projector-a/display-a/display-session-a", users.display, readiness);
+    const activeInstance = {
+      lastActive: new Date().toISOString(),
+      hostId: "display-session-a",
+      deviceId: "display-a",
+      sessionKind: "display",
+      serverLastActiveAt: { ".sv": "timestamp" },
+    };
+    await allowed("churches/church-a/data/activeInstances/display-session-a", {
+      method: "DELETE", token: users.display,
+    });
+    await putAllowed("churches/church-a/data/activeInstances/display-session-a", users.display, activeInstance);
+    await allowed("churches/church-a/data/activeInstances/display-session-a", {
+      method: "DELETE", token: users.display,
+    });
+    await putDenied("churches/church-a/data/activeInstances/unrelated-host", users.display, {
+      ...activeInstance,
+      hostId: "unrelated-host",
+    });
     await denied("churches/church-a/data/activeInstances/display-session-a", { method: "DELETE", token: users.otherDisplay });
-    await putAllowed("churches/church-a/data/activeInstances/host-full", users.full, { lastActive: new Date().toISOString(), hostId: "host-full", sessionKind: "human" });
-    await putDenied("churches/church-a/data/activeInstances/host-full-second", users.full, { lastActive: new Date().toISOString(), hostId: "host-full-second", sessionKind: "human" });
+    const humanInstance = {
+      lastActive: new Date().toISOString(), hostId: "host-full", deviceId: null,
+      sessionKind: "human", serverLastActiveAt: { ".sv": "timestamp" },
+    };
+    await putAllowed("churches/church-a/data/activeInstances/host-full", users.full, humanInstance);
+    await putDenied("churches/church-a/data/activeInstances/host-full-second", users.full, {
+      ...humanInstance, hostId: "host-full-second",
+    });
     await putDenied("churches/church-a/data/activeInstances/unbound-instance", users.view, { lastActive: new Date().toISOString() });
   });
 

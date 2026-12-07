@@ -21,7 +21,6 @@ import { addTeamsSseClient, emitTeamsEvent, removeTeamsSseClient } from "./teams
 const {
   authHandlers,
   COLLECTIONS,
-  authRuntimeInfo,
   appendHumanApiToken,
   createHumanCredentialHttpLifecycle,
   getDoc,
@@ -30,6 +29,7 @@ const {
   seedActiveHumanBearerForServerTests,
   canSeedHumanBearerAuthForServerTests,
   setAuthReadObserverForServerTests,
+  setFirebaseAuthForServerTests,
   setServerFirestoreForTests,
   setDoc,
 } = await import("../authService.js");
@@ -128,6 +128,26 @@ test("resolveRequestBootstrap returns human bootstrap for valid Bearer credentia
   assert.equal(bootstrap.sessionKind, "human");
   assert.equal(bootstrap.churchId, churchId);
   assert.equal(bootstrap.database, `rtdb_${churchId}`);
+});
+
+test("human bootstrap publishes current authority revisions without lifetime churn", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const { humanApiToken, membershipId } = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: "test_human_revision_scope_uid",
+    email: "human-revision-scope@example.com",
+    churchId: "test_human_revision_scope_church",
+  });
+  await setDoc(COLLECTIONS.memberships, membershipId, { permissionsRevision: 8 }, { merge: true });
+
+  const response = createRes();
+  await authHandlers.getAuthMe(createReq({
+    headers: { authorization: `Bearer ${humanApiToken}` },
+  }), response);
+  assert.equal(response.payload?.authorizationScope?.membershipRevision, 8);
+  assert.equal(response.payload?.authorizationScope?.applicationCredentialRevision, 1);
+  assert.ok(response.payload?.authorizationScope?.applicationCredentialId);
+  assert.equal("lifetimeRevision" in response.payload.authorizationScope, false);
 });
 
 test("request bootstrap shares concurrent work and resolves fresh work per request", async (t) => {
@@ -762,6 +782,8 @@ test("HTTP activity renewal is throttled and the cookie stops at authorized life
   assert.equal((await response.json()).authenticated, true);
   const activityAfter = await getDoc(COLLECTIONS.humanApiCredentials, credentialId);
   assert.equal(activityAfter.lastActivityAt, new Date(activityAt).toISOString());
+  assert.equal(activityAfter.authorizationRevision, 1);
+  assert.equal(activityAfter.lifetimeRevision, 2);
   const setCookie = response.headers.get("set-cookie");
   assert.match(setCookie || "", /worshipsync_human_auth=/);
   assert.match(setCookie || "", /HttpOnly/i);
@@ -779,6 +801,7 @@ test("HTTP activity renewal is throttled and the cookie stops at authorized life
     (await getDoc(COLLECTIONS.humanApiCredentials, credentialId)).lastActivityAt,
     activityAfter.lastActivityAt,
   );
+  assert.equal((await getDoc(COLLECTIONS.humanApiCredentials, credentialId)).lifetimeRevision, 2);
 });
 
 test("Electron credential replacement uses a bounded handover confirmed by an authenticated HTTP request", async (t) => {
@@ -1364,30 +1387,92 @@ test("logout revokes the presented credential without invalidating another sessi
   assert.equal(secondAfterLogout.payload?.authenticated, true);
 });
 
-test("createSharedDataToken succeeds for valid human Bearer when Firebase Admin is configured", async (t) => {
+test("legacy Express session migration can mint shared-data tokens without a resolved credential identity", async (t) => {
   if (skipUnlessHumanBearerSeedInMemory(t)) return;
-  if (!authRuntimeInfo.hasFirebaseAdmin) {
-    t.skip("needs Firebase Admin credentials for createCustomToken");
-    return;
-  }
-  const req = createReq();
-  const { humanApiToken, churchId } = await seedActiveHumanBearerForServerTests(
-    {
-      req,
-      userId: "test_human_bearer_uid_4",
-      email: "human-bearer-test-4@example.com",
-      churchId: "test_human_bearer_church_4",
+  const { churchId, userId } = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: "test_human_legacy_token_uid",
+    email: "human-legacy-token@example.com",
+    churchId: "test_human_legacy_token_church",
+  });
+  const signed = [];
+  setFirebaseAuthForServerTests({
+    createCustomToken: async (uid, claims) => {
+      signed.push({ uid, claims });
+      return "injectable-test-custom-token";
     },
-  );
-  const res = createRes();
-  await authHandlers.createSharedDataToken(
-    createReq({
-      headers: { authorization: `Bearer ${humanApiToken}` },
-    }),
-    res,
-  );
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.payload?.success, true);
-  assert.ok(typeof res.payload?.token === "string" && res.payload.token.length > 0);
-  assert.equal(res.payload?.database, `rtdb_${churchId}`);
+  });
+  const originalFlag = process.env.AUTHZ_RTDB_HARDENED_ISSUANCE;
+  process.env.AUTHZ_RTDB_HARDENED_ISSUANCE = "false";
+  t.after(() => {
+    setFirebaseAuthForServerTests(null);
+    if (originalFlag === undefined) delete process.env.AUTHZ_RTDB_HARDENED_ISSUANCE;
+    else process.env.AUTHZ_RTDB_HARDENED_ISSUANCE = originalFlag;
+  });
+
+  const req = createReq({
+    headers: { "x-worshipsync-instance-id": "legacy-session-tab-1234" },
+    session: {
+      auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() },
+      cookie: { expires: new Date(Date.now() + 60 * 60 * 1000).toISOString() },
+    },
+  });
+  req.originalUrl = "/api/auth/shared-data-token";
+  const migrationResponse = createRes();
+  let nextCalled = false;
+  await createHumanCredentialHttpLifecycle()(req, migrationResponse, () => {
+    nextCalled = true;
+  });
+  assert.equal(nextCalled, true);
+  assert.equal(migrationResponse.cookies.length, 1);
+
+  const response = createRes();
+  await authHandlers.createSharedDataToken(req, response);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.payload?.success, true);
+  assert.equal(response.payload?.database, `rtdb_${churchId}`);
+  assert.equal(response.payload?.token, "injectable-test-custom-token");
+  assert.equal(signed.length, 1);
+  assert.equal(signed[0].uid, userId);
+  assert.equal(signed[0].claims.sessionKind, "human");
+  assert.equal(signed[0].claims.applicationCredentialId, undefined);
+  assert.equal(signed[0].claims.applicationCredentialRevision, undefined);
+  assert.ok(response.payload?.instanceId);
+});
+
+test("hardened issuance fails closed for a legacy session without a durable credential identity", async (t) => {
+  if (skipUnlessHumanBearerSeedInMemory(t)) return;
+  const { churchId, userId } = await seedActiveHumanBearerForServerTests({
+    req: createReq(),
+    userId: "test_human_hardened_legacy_uid",
+    email: "human-hardened-legacy@example.com",
+    churchId: "test_human_hardened_legacy_church",
+  });
+  const signed = [];
+  setFirebaseAuthForServerTests({
+    createCustomToken: async (uid, claims) => {
+      signed.push({ uid, claims });
+      return "must-not-be-signed";
+    },
+  });
+  const originalFlag = process.env.AUTHZ_RTDB_HARDENED_ISSUANCE;
+  const originalApproval = process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED;
+  process.env.AUTHZ_RTDB_HARDENED_ISSUANCE = "true";
+  process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED = "false";
+  t.after(() => {
+    setFirebaseAuthForServerTests(null);
+    if (originalFlag === undefined) delete process.env.AUTHZ_RTDB_HARDENED_ISSUANCE;
+    else process.env.AUTHZ_RTDB_HARDENED_ISSUANCE = originalFlag;
+    if (originalApproval === undefined) delete process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED;
+    else process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED = originalApproval;
+  });
+  const req = createReq({
+    headers: { "x-worshipsync-instance-id": "legacy-session-tab-5678" },
+    session: { auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() } },
+  });
+  const response = createRes();
+  await authHandlers.createSharedDataToken(req, response);
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.payload?.code, "AUTHORIZATION_UNAVAILABLE");
+  assert.equal(signed.length, 0);
 });

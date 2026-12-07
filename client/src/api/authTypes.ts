@@ -172,6 +172,15 @@ export type AuthBootstrap = {
     /** Per-screen setting overrides for this paired display. */
     settings?: Record<string, unknown> | null;
   } | null;
+  /** Revision metadata used only to remint live Firebase credentials when authority changes. */
+  authorizationScope?: {
+    membershipRevision?: number | null;
+    applicationCredentialId?: string | null;
+    applicationCredentialRevision?: number | null;
+    deviceRevision?: number | null;
+    trustedDeviceId?: string | null;
+    trustedDeviceRevision?: number | null;
+  } | null;
   errorMessage?: string;
 };
 

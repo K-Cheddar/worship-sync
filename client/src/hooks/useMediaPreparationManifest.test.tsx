@@ -25,6 +25,7 @@ jest.mock("firebase/database", () => ({
   onDisconnect: jest.fn(() => ({ remove: jest.fn().mockResolvedValue(undefined), cancel: jest.fn().mockResolvedValue(undefined) })),
   remove: jest.fn().mockResolvedValue(undefined),
   set: jest.fn(),
+  serverTimestamp: jest.fn(() => ({ ".sv": "timestamp" })),
   ref: jest.fn((_db: unknown, path: string) => ({ path })),
   runTransaction: jest.fn(),
 }));
@@ -144,7 +145,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <GlobalInfoContext.Provider
-        value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true } as never}
+        value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}
       >{children}</GlobalInfoContext.Provider>
     );
     const { result } = renderHook(
@@ -175,7 +176,7 @@ describe("useRemoteMediaPreparationManifest", () => {
       return jest.fn();
     });
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const { result, unmount } = renderHook(
       () => useRemoteMediaPreparationReadinessReports({ enabled: true, outputId: "projector" }),
@@ -214,7 +215,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     const onStatus = (event: Event) => states.push((event as CustomEvent<{ state: string }>).detail.state);
     window.addEventListener(MEDIA_READINESS_STATUS_EVENT, onStatus);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-1", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const { result, unmount } = renderHook(
       () => useRemoteMediaPreparationReadinessReports({ enabled: true, outputId: "projector" }),
@@ -244,7 +245,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     });
     let activeChurch = "church-old";
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: activeChurch, sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: activeChurch, sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const makePayload = (outputId: string, deviceId: string, sessionId: string) => ({ [encodeURIComponent(deviceId)]: { [encodeURIComponent(sessionId)]: {
       contract: "worshipsync.media-preparation-readiness", version: 1, outputId, deviceId, sessionId,
@@ -273,7 +274,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     jest.useFakeTimers();
     setMock.mockRejectedValueOnce({ code: "PERMISSION_DENIED" }).mockResolvedValueOnce(undefined);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(() => useReportRemoteMediaPreparationReadiness({
       enabled: true, outputId: "projector", source: "browser-poster",
@@ -301,7 +302,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     jest.useFakeTimers();
     setMock.mockRejectedValueOnce(new Error("network unavailable")).mockResolvedValueOnce(undefined);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report", sharedDataReady: true } as never}>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>
         {children}
       </GlobalInfoContext.Provider>
     );
@@ -328,6 +329,15 @@ describe("useRemoteMediaPreparationManifest", () => {
       expect(setMock).toHaveBeenCalledTimes(2);
       const serialized = setMock.mock.calls[1][1];
       expect(isMediaPreparationReadinessReport(serialized)).toBe(true);
+      expect(serialized).toMatchObject({
+        deviceId: "device-test",
+        sessionId: "session-test",
+        serverReportedAt: { ".sv": "timestamp" },
+      });
+      expect(refMock).toHaveBeenCalledWith(
+        { name: "shared" },
+        "churches/church-report/data/presentation/mediaPreparationReadiness/projector/device-test/session-test",
+      );
       expect(serialized).toMatchObject({ finiteCandidateCount: 0, pendingCacheCount: 1, pendingCacheFailedCount: 1, selectedCandidateCount: 1, selectedFiniteCandidateCount: 0, selectedPendingCacheCount: 1, mountedSurfaceCount: 0, errors: ["Mux finite rendition failed"] });
       expect(statusEvents).toContain("temporarily-unavailable");
       expect(statusEvents).toContain("reporting");
@@ -345,7 +355,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     const counts = buildMediaPreparationReadinessCounts(inventory, surfaces, selected, 26);
     setMock.mockResolvedValue(undefined);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-pool-report", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-pool-report", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(() => useReportRemoteMediaPreparationReadiness({
       enabled: true, outputId: "projector", source: "remote-manifest", manifest, manifestReceivedAt: Date.now(), ...counts,
@@ -382,7 +392,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     });
     setMock.mockResolvedValue(undefined);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-reconnect", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-reconnect", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(() => useReportRemoteMediaPreparationReadiness({
       enabled: true, outputId: "projector", source: "browser-poster", candidateCount: 0,
@@ -421,7 +431,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     });
     setMock.mockResolvedValue(undefined);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-on-disconnect-retry", sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-on-disconnect-retry", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(() => useReportRemoteMediaPreparationReadiness({
       enabled: true, outputId: "projector", source: "browser-poster", candidateCount: 0,
@@ -444,7 +454,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     jest.useFakeTimers();
     setMock.mockRejectedValue(new Error("network unavailable"));
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report-limit", sharedDataReady: true } as never}>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-report-limit", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>
         {children}
       </GlobalInfoContext.Provider>
     );
@@ -473,7 +483,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     setMock.mockRejectedValueOnce(new Error("network unavailable")).mockResolvedValue(undefined);
     let activeChurch = "church-old";
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: activeChurch, sharedDataReady: true } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: activeChurch, sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" } } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(({ outputId }: { outputId: string }) => useReportRemoteMediaPreparationReadiness({
       enabled: true, outputId, source: "browser-poster", candidateCount: 0,
@@ -506,7 +516,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-1",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "display",
           } as never
         }
@@ -553,7 +563,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-1",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "display",
           } as never
         }
@@ -598,7 +608,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-1",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "display",
           } as never
         }
@@ -639,7 +649,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-offline",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "display",
           } as never
         }
@@ -684,7 +694,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     let currentGlobal = {
       firebaseDb: { name: "shared" },
       churchId: "church-1",
-      sharedDataReady: true,
+      sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
       sessionKind: "display",
     };
     onValueMock.mockImplementation(
@@ -771,7 +781,7 @@ describe("useRemoteMediaPreparationManifest", () => {
             {
               firebaseDb: { name: "shared" },
               churchId: "church-1",
-              sharedDataReady: true,
+              sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
               sessionKind,
             } as never
           }
@@ -831,7 +841,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     window.addEventListener("worship-sync-media-manifest-publish-status", onStatus);
     const wrapper = ({ children }: { children: ReactNode }) => (
       <GlobalInfoContext.Provider
-        value={{ firebaseDb: { name: "shared" }, churchId: "church-publish", sharedDataReady: true, sessionKind: "controller" } as never}
+        value={{ firebaseDb: { name: "shared" }, churchId: "church-publish", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}
       >{children}</GlobalInfoContext.Provider>
     );
     const { unmount } = renderHook(
@@ -859,7 +869,7 @@ describe("useRemoteMediaPreparationManifest", () => {
     const onStatus = (event: Event) => states.push((event as CustomEvent<{ state: string }>).detail.state);
     window.addEventListener("worship-sync-media-manifest-publish-status", onStatus);
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-transient", sharedDataReady: true, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-transient", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(() => usePublishMediaPreparationManifest({ enabled: true, discovery, outputId: "projector" }), { wrapper });
     try {
@@ -900,7 +910,7 @@ describe("useRemoteMediaPreparationManifest", () => {
       renderer: "projector", outputId: "projector", outlineId, outlineLoadState: "loaded", itemCount: 0, uniqueFiniteVideoCount: 0, items: [],
     });
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-long-outage", sharedDataReady: true, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-long-outage", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(({ discovery }: { discovery: ElectronMediaDiscovery }) => usePublishMediaPreparationManifest({ enabled: true, discovery, outputId: "projector" }), {
       initialProps: { discovery: makeDiscovery("outline-old") }, wrapper,
@@ -947,7 +957,7 @@ describe("useRemoteMediaPreparationManifest", () => {
         return { snapshot: { val: () => value } };
       });
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-outline-retry", sharedDataReady: true, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-outline-retry", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
     );
     const view = renderHook(
       ({ discovery }: { discovery: ElectronMediaDiscovery }) => usePublishMediaPreparationManifest({ enabled: true, discovery, outputId: "projector" }),
@@ -975,7 +985,7 @@ describe("useRemoteMediaPreparationManifest", () => {
       itemCount: 0, uniqueFiniteVideoCount: 0, items: [],
     });
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-two-outputs", sharedDataReady: true, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId: "church-two-outputs", sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}>{children}</GlobalInfoContext.Provider>
     );
     const { unmount } = renderHook(() => {
       usePublishMediaPreparationManifest({ enabled: true, discovery: discovery("projector", "main"), outputId: "projector" });
@@ -1007,7 +1017,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-race",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "controller",
           } as never
         }
@@ -1109,7 +1119,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-repair",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "controller",
           } as never
         }
@@ -1180,7 +1190,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-same",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "controller",
           } as never
         }
@@ -1232,7 +1242,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-retry",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "controller",
           } as never
         }
@@ -1303,7 +1313,7 @@ describe("useRemoteMediaPreparationManifest", () => {
           {
             firebaseDb: { name: "shared" },
             churchId: "church-integrated",
-            sharedDataReady: true,
+            sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" },
             sessionKind: "controller",
           } as never
         }
@@ -1338,7 +1348,7 @@ describe("media preparation manifest publisher lifecycle", () => {
     const discovery = { outlineLoadState: "loading" } as ElectronMediaDiscovery;
     let churchId = "lifecycle-church-0";
     const wrapper = ({ children }: { children: ReactNode }) => (
-      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId, sharedDataReady: true, sessionKind: "controller" } as never}>
+      <GlobalInfoContext.Provider value={{ firebaseDb: { name: "shared" }, churchId, sharedDataReady: true, hostId: "session-test", device: { deviceId: "device-test" }, sessionKind: "controller" } as never}>
         {children}
       </GlobalInfoContext.Provider>
     );

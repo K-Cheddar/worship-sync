@@ -20,6 +20,8 @@ export const createAuthorizationOutboxWorker = ({
   deliveryTimeoutMs = 5_000,
   processingConcurrency = 4,
   maxBackoffMs = 60_000,
+  finalizeRestrictiveFence = async () => true,
+  recoverRestrictiveFences = async () => ({ scanned: 0, recovered: 0 }),
 } = {}) => {
   batchSize = Math.max(1, Math.floor(Number(batchSize) || 25));
   processingConcurrency = Math.max(1, Math.floor(Number(processingConcurrency) || 1));
@@ -93,8 +95,11 @@ export const createAuthorizationOutboxWorker = ({
       : event.kind === "applicationCredential"
         ? "applicationCredentials"
         : "devices";
-    const expectedPath = `churches/${event.churchId}/authorization/${expectedCollection}/${event.subjectId}`;
-    if (event.path !== expectedPath || !event.record || event.record.churchId !== event.churchId) {
+    const expectedPath = event.kind === "trustedDevice"
+      ? `authorization/trustedDevices/${event.subjectId}`
+      : `churches/${event.churchId}/authorization/${expectedCollection}/${event.subjectId}`;
+    if (event.path !== expectedPath || !event.record ||
+        (event.kind !== "trustedDevice" && event.record.churchId !== event.churchId)) {
       await finish(event, "blocked", { blockReason: "invalid_event_binding" });
       logger({ event: "authorization.outbox.blocked", reason: "invalid_event_binding" });
       return "blocked";
@@ -130,6 +135,14 @@ export const createAuthorizationOutboxWorker = ({
       }
       if (!result.committed && !["ignore-stale", "already-applied"].includes(comparison?.action)) {
         throw new Error("authorization_record_transaction_not_committed");
+      }
+      if (event.restrictiveFenceOperationId) {
+        const fenceFinalized = await finalizeRestrictiveFence(event, comparison);
+        if (!fenceFinalized) {
+          await finish(event, "blocked", { blockReason: "restrictive_fence_reconciliation_failed" });
+          logger({ event: "authorization.outbox.blocked", reason: "restrictive_fence_reconciliation_failed" });
+          return "blocked";
+        }
       }
       const status = comparison?.action === "ignore-stale" ? "superseded" : "delivered";
       const deliveredAt = now();
@@ -238,8 +251,17 @@ export const createAuthorizationOutboxWorker = ({
         notClaimed: 0,
         pendingDue: 0,
         processingLeaseExpired: 0,
+        restrictiveFencesScanned: 0,
+        restrictiveFencesRecovered: 0,
       };
       if (!outbox) return metrics;
+      try {
+        const recovered = await recoverRestrictiveFences({ limit: batchSize });
+        metrics.restrictiveFencesScanned = Number(recovered?.scanned) || 0;
+        metrics.restrictiveFencesRecovered = Number(recovered?.recovered) || 0;
+      } catch (error) {
+        logger({ event: "authorization.fence.recovery_failed", errorCode: safeErrorCode(error) });
+      }
       const currentTime = now();
       const [pending, expiredProcessing] = await Promise.all([
         queryEligibleEvents(outbox, "pending", currentTime),

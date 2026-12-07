@@ -4,6 +4,7 @@ import { createAuthorizationOutboxWorker } from "./authorizationOutboxWorker.js"
 import {
   buildAuthorizationOutboxEvent,
   buildMembershipAuthorizationRecord,
+  buildTrustedDeviceAuthorizationRecord,
 } from "./authorizationRevisions.js";
 
 const makeFirestore = (initial = {}) => {
@@ -161,9 +162,36 @@ test("due-event queries deliver work left by an interrupted process", async () =
     notClaimed: 0,
     pendingDue: 1,
     processingLeaseExpired: 0,
+    restrictiveFencesScanned: 0,
+    restrictiveFencesRecovered: 0,
   });
   assert.equal(db.records.get(event.eventId).status, "delivered");
   assert.equal(rtdb.records.get(event.path).permissionsRevision, 1);
+});
+
+test("a restrictive outbox event is not acknowledged when current-authority reconciliation cannot release its fence", async () => {
+  const event = {
+    ...makeEvent(2),
+    restrictiveFenceOperationId: "operation-2",
+    restrictiveFenceScopeKey: "scope-2",
+    restrictiveFenceScope: {
+      kind: "membership",
+      churchId: "church-a",
+      subjectId: "church-a_user-1",
+    },
+  };
+  const db = makeFirestore({ [event.eventId]: event });
+  const rtdb = makeRtdb();
+  const worker = createAuthorizationOutboxWorker({
+    getFirestore: () => db,
+    getRealtimeDatabase: () => rtdb,
+    finalizeRestrictiveFence: async () => false,
+  });
+
+  assert.equal(await worker.processEvent(event.eventId), "blocked");
+  assert.equal(db.records.get(event.eventId).status, "blocked");
+  assert.equal(db.records.get(event.eventId).blockReason, "restrictive_fence_reconciliation_failed");
+  assert.equal(rtdb.records.get(event.path).permissionsRevision, 2);
 });
 
 test("recovery skips future retries and unexpired processing leases", async () => {
@@ -237,4 +265,29 @@ test("delayed authorization events cannot overwrite a newer RTDB revision", asyn
   assert.equal(await worker.processEvent(oldEvent.eventId), "superseded");
   assert.equal(rtdb.records.get(newEvent.path).permissionsRevision, 2);
   assert.equal(db.records.get(oldEvent.eventId).deliveryResult, "superseded");
+});
+
+test("outbox delivers a trusted-device revocation at its global fence path", async () => {
+  const createdAt = "2026-12-06T00:00:00.000Z";
+  const record = buildTrustedDeviceAuthorizationRecord({
+    deviceId: "trusted-device-a",
+    device: { userId: "user-a", revokedAt: createdAt, authorizationRevision: 2 },
+    updatedAt: createdAt,
+  });
+  const event = buildAuthorizationOutboxEvent({
+    kind: "trustedDevice",
+    churchId: "church-a",
+    subjectId: "trusted-device-a",
+    revision: 2,
+    record,
+    createdAt,
+  });
+  const db = makeFirestore({ [event.eventId]: event });
+  const rtdb = makeRtdb();
+  const worker = createAuthorizationOutboxWorker({ getFirestore: () => db, getRealtimeDatabase: () => rtdb });
+
+  assert.equal(event.path, "authorization/trustedDevices/trusted-device-a");
+  assert.equal(await worker.processEvent(event.eventId), "delivered");
+  assert.equal(rtdb.records.get(event.path).active, false);
+  assert.equal(rtdb.records.get(event.path).revision, 2);
 });

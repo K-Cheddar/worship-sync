@@ -38,6 +38,8 @@ import {
   startTeamSchedulePublicationEventRecovery,
   startAuthorizationOutboxRecovery,
   stopAuthorizationOutboxRecovery,
+  startRealtimeStaleDataCleanup,
+  stopRealtimeStaleDataCleanup,
   startScheduleInitialSmsBatchDispatcher,
   stopScheduleInitialSmsBatchDispatcher,
   setDoc,
@@ -3916,6 +3918,7 @@ const startServerBackgroundWork = () => {
   startTeamSchedulePublicationEventRecovery();
   startScheduleInitialSmsBatchDispatcher();
   startAuthorizationOutboxRecovery();
+  startRealtimeStaleDataCleanup();
 };
 
 const shutdownWebProcess = async (signal) => {
@@ -3943,6 +3946,13 @@ const shutdownWebProcess = async (signal) => {
   } catch (error) {
     console.error("Could not stop authorization outbox recovery cleanly:", error?.code || error?.name || "shutdown_error");
   }
+  let staleCleanupStopped = false;
+  try {
+    await stopRealtimeStaleDataCleanup();
+    staleCleanupStopped = true;
+  } catch (error) {
+    console.error("Could not stop RTDB stale data cleanup cleanly:", error?.code || error?.name || "shutdown_error");
+  }
   activeHttpServer?.closeAllConnections?.();
   let serverStopped = false;
   let closeTimeout;
@@ -3951,7 +3961,7 @@ const shutdownWebProcess = async (signal) => {
     new Promise((resolve) => { closeTimeout = setTimeout(resolve, 5_000); }),
   ]);
   if (closeTimeout) clearTimeout(closeTimeout);
-  if (dispatcherStopped && authorizationRecoveryStopped && serverStopped) clearTimeout(forcedExit);
+  if (dispatcherStopped && authorizationRecoveryStopped && staleCleanupStopped && serverStopped) clearTimeout(forcedExit);
 };
 
 process.once("SIGTERM", () => void shutdownWebProcess("SIGTERM"));

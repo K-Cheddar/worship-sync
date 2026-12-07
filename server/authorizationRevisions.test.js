@@ -4,6 +4,7 @@ import {
   buildAuthorizationOutboxEvent,
   buildApplicationCredentialAuthorizationRecord,
   buildDeviceAuthorizationRecord,
+  buildTrustedDeviceAuthorizationRecord,
   buildMembershipAuthorizationRecord,
   nextDeviceAuthorizationRevision,
   nextApplicationCredentialAuthorizationRevision,
@@ -206,4 +207,60 @@ test("application credential outbox records are scoped by opaque identity and re
     incoming: { ...record, active: true, authorizationRevision: 1 },
     kind: "applicationCredential",
   }), { action: "ignore-stale", currentRevision: 2, incomingRevision: 1 });
+});
+
+test("credential lifetime extension is monotonic without changing authorization revision", () => {
+  const base = buildApplicationCredentialAuthorizationRecord({
+    authorizationId: "session-a",
+    credential: {
+      churchId: "church-a", userId: "user-a", authorizationRevision: 4,
+      lifetimeRevision: 1, createdAt: "2026-12-01T00:00:00.000Z",
+    },
+    expiresAt: Date.parse("2026-12-08T00:00:00.000Z"),
+  });
+  const extended = {
+    ...base,
+    lifetimeRevision: 2,
+    expiresAt: Date.parse("2026-12-15T00:00:00.000Z"),
+  };
+  assert.deepEqual(compareAuthorizationRecordRevision({
+    current: base, incoming: extended, kind: "applicationCredential",
+  }), { action: "apply" });
+  assert.equal(compareAuthorizationRecordRevision({
+    current: extended, incoming: base, kind: "applicationCredential",
+  }).action, "ignore-stale");
+  assert.equal(compareAuthorizationRecordRevision({
+    current: extended,
+    incoming: { ...extended, expiresAt: Date.parse("2026-12-16T00:00:00.000Z") },
+    kind: "applicationCredential",
+  }).action, "conflict");
+  const firstEvent = buildAuthorizationOutboxEvent({
+    kind: "applicationCredential", churchId: "church-a", subjectId: "session-a",
+    revision: 4, record: base,
+  });
+  const secondEvent = buildAuthorizationOutboxEvent({
+    kind: "applicationCredential", churchId: "church-a", subjectId: "session-a",
+    revision: 4, record: extended,
+  });
+  assert.notEqual(firstEvent.eventId, secondEvent.eventId);
+});
+
+test("trusted device records have a global revisioned authorization boundary", () => {
+  const record = buildTrustedDeviceAuthorizationRecord({
+    deviceId: "trusted-a",
+    device: { userId: "user-a", authorizationRevision: 3, revokedAt: "2026-12-06T00:00:00.000Z" },
+  });
+  assert.deepEqual(record, {
+    schemaVersion: 1,
+    policyVersion: "auth-001.1",
+    trustedDeviceId: "trusted-a",
+    userId: "user-a",
+    active: false,
+    revision: 3,
+    updatedAt: record.updatedAt,
+  });
+  const event = buildAuthorizationOutboxEvent({
+    kind: "trustedDevice", churchId: "church-a", subjectId: "trusted-a", revision: 3, record,
+  });
+  assert.equal(event.path, "authorization/trustedDevices/trusted-a");
 });

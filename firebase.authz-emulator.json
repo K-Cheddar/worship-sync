@@ -11,6 +11,7 @@
   "emulators": {
     "firestore": { "port": 8080 },
     "database": { "host": "127.0.0.1", "port": 9100 },
+    "auth": { "host": "127.0.0.1", "port": 9099 },
     "ui": { "enabled": false }
   }
 }

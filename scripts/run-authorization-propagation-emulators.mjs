@@ -9,10 +9,10 @@ const firebaseCommand = process.platform === "win32" ? "firebase.cmd" : "firebas
 const cliConfig = path.join(os.tmpdir(), "worship-sync-authz-firebase-cli");
 const args = [
   "emulators:exec",
-  "--only", "firestore,database",
+  "--only", "firestore,database,auth",
   "--project", projectId,
   "--config", "firebase.authz-emulator.json",
-  '"node --test server/authorizationPropagation.firestore-rtdb.test.js"',
+  '"node --test server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js"',
 ];
 const env = {
   ...process.env,
@@ -23,7 +23,9 @@ const env = {
   RTDB_NAMESPACE: `${projectId}-default-rtdb`,
   RTDB_EMULATOR_PORT: "9100",
   FIREBASE_DATABASE_EMULATOR_HOST: "127.0.0.1:9100",
+  FIREBASE_AUTH_EMULATOR_HOST: "127.0.0.1:9099",
   FIRESTORE_EMULATOR_REQUIRED: "true",
+  AUTHZ_EMULATORS_REQUIRED: "true",
   FIREBASE_PROJECT_ID: "",
   FIREBASE_CLIENT_EMAIL: "",
   FIREBASE_PRIVATE_KEY: "",

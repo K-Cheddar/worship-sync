@@ -32,6 +32,7 @@ import {
   Unsubscribe,
   set,
   onDisconnect,
+  serverTimestamp,
 } from "firebase/database";
 import { Instance, ServiceTime, TimerInfo } from "../types";
 import { useNavigate, useLocation } from "react-router-dom";
@@ -649,6 +650,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [authServerRetryCount, setAuthServerRetryCount] = useState(0);
   const [sessionKind, setSessionKind] = useState<SessionKind>(null);
   const [userId, setUserId] = useState("");
+  const [authorizationScope, setAuthorizationScope] = useState<AuthBootstrap["authorizationScope"] | null>(null);
   const [user, setUser] = useState("Demo");
   const [userEmail, setUserEmail] = useState("");
   const [linkedAuthMethods, setLinkedAuthMethods] = useState<string[]>([]);
@@ -775,6 +777,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const churchIntegrationsHasLiveSnapshotRef = useRef(false);
   const churchIntegrationsSlowRecoveryAttemptRef = useRef(0);
   const wasRealtimeConnectedRef = useRef(false);
+  const hasRealtimeConnectedRef = useRef(false);
+  const lastAuthorizationScopeRefreshAtRef = useRef(0);
   const location = useLocation();
   const presenceSurface = useMemo(
     () => getPresenceSurface(location.pathname),
@@ -814,8 +818,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         access,
         userId,
         deviceId: device?.deviceId || "",
+        authorizationScope: authorizationScope || null,
       }),
-    [access, churchId, database, device?.deviceId, loginState, sessionKind, userId]
+    [access, authorizationScope, churchId, database, device?.deviceId, loginState, sessionKind, userId]
   );
   const isSharedDataScopeReady = useMemo(
     () =>
@@ -1010,6 +1015,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setRole("");
       setOperatorNameState("");
       setDevice(null);
+      setAuthorizationScope(null);
       clearCsrfToken();
       clearHumanApiToken();
       if (options?.clearWorkstationSessionOperator) {
@@ -1081,6 +1087,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setOperatorNameState(bootstrap.device?.operatorName || getOperatorName());
     }
     setDevice(bootstrap.device || null);
+    setAuthorizationScope(bootstrap.authorizationScope || null);
     if (bootstrap.csrfToken) {
       setCsrfToken(bootstrap.csrfToken);
     } else {
@@ -1919,6 +1926,31 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   refreshAuthBootstrapRef.current = refreshAuthBootstrap;
 
   useEffect(() => {
+    if (loginState !== "success") {
+      hasRealtimeConnectedRef.current = false;
+      return;
+    }
+    const refreshCurrentAuthorization = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastAuthorizationScopeRefreshAtRef.current < 15_000) return;
+      lastAuthorizationScopeRefreshAtRef.current = now;
+      void refreshAuthBootstrapRef.current();
+    };
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") refreshCurrentAuthorization();
+    };
+    window.addEventListener("online", refreshCurrentAuthorization);
+    window.addEventListener("worship-sync-rtdb-permission-denied", refreshCurrentAuthorization);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.removeEventListener("online", refreshCurrentAuthorization);
+      window.removeEventListener("worship-sync-rtdb-permission-denied", refreshCurrentAuthorization);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [loginState]);
+
+  useEffect(() => {
     localStorage.setItem("presentation", "null");
     void refreshAuthBootstrapRef.current();
   }, []);
@@ -2164,34 +2196,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           controllerPresence.publish([]);
         }
         if (data) {
-          // Clean up stale instances (older than 1 hour)
           const now = Date.now();
-          const isStale = (instance: Partial<Instance>) => {
-            if (!instance.lastActive) return false;
-            const lastActive = new Date(instance.lastActive).getTime();
-            return now - lastActive > 60 * 60 * 1000; // 1 hour
-          };
-          const staleInstances = Object.entries(data).filter(([, instance]) =>
-            isStale(instance)
-          );
-
-          // Remove stale instances
-          staleInstances.forEach(([staleHostId]) => {
-            const staleRef = ref(
-              firebaseDb,
-              getChurchDataPath(churchId, "activeInstances", staleHostId)
-            );
-            void settleFirebaseWrite(set(staleRef, null));
-          });
           const _activeInstances = Object.values(data).filter(
             (instance): instance is Instance =>
-              !!instance.lastActive &&
+              typeof instance.serverLastActiveAt === "number" &&
               Boolean(
                 instance.isOnController ||
                 instance.presenceSurface === "display" ||
                 instance.sessionKind === "display"
               ) &&
-              now - new Date(instance.lastActive).getTime() <= 60 * 60 * 1000
+              now - instance.serverLastActiveAt <= 60 * 60 * 1000
           );
           setActiveInstances(_activeInstances);
         } else {
@@ -2217,10 +2231,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         void settleFirebaseWrite(
           set(instanceRef.current, {
             lastActive: new Date().toISOString(),
+            serverLastActiveAt: serverTimestamp(),
             user: activeInstanceName,
             name: activeInstanceName,
             database: database,
             hostId: hostId,
+            deviceId: device?.deviceId || null,
+            outputId: device?.outputId || null,
             isOnController: isOnHumanPath,
             sessionKind,
             deviceLabel: device?.label || null,
@@ -2258,7 +2275,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     activeInstanceName,
     churchId,
     database,
+    device?.deviceId,
     device?.label,
+    device?.outputId,
     firebaseDb,
     hostId,
     isSharedDataScopeReady,
@@ -2643,6 +2662,14 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       // connection was established.
       const shouldRefreshPresentationListeners =
         !wasRealtimeConnectedRef.current;
+      if (shouldRefreshPresentationListeners && hasRealtimeConnectedRef.current) {
+        const now = Date.now();
+        if (now - lastAuthorizationScopeRefreshAtRef.current >= 15_000) {
+          lastAuthorizationScopeRefreshAtRef.current = now;
+          void refreshAuthBootstrapRef.current();
+        }
+      }
+      hasRealtimeConnectedRef.current = true;
       wasRealtimeConnectedRef.current = true;
 
       if (shouldRefreshPresentationListeners) {

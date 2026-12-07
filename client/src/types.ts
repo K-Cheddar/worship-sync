@@ -328,6 +328,8 @@ export type TimerStatus = "running" | "paused" | "stopped";
 export type TimerType = "timer" | "countdown";
 export type TimerInfo = {
   hostId: string;
+  deviceId?: string | null;
+  outputId?: string | null;
   time?: number;
   id: string;
   name: string;
@@ -1461,6 +1463,7 @@ export type Instance = {
   hostId: string;
   isOnController: boolean;
   lastActive: string;
+  serverLastActiveAt?: number;
   user: string;
   name?: string;
   sessionKind?: "human" | "workstation" | "display" | null;

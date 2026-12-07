@@ -37,6 +37,12 @@ test("runtime instance IDs differ across credentials, churches, devices, and tab
   assert.notEqual(deviceA, deviceB);
 });
 
+test("legacy human runtime identity does not require a durable application credential", () => {
+  const legacy = human({ applicationCredentialId: null });
+  assert.equal(legacy, human({ applicationCredentialId: null }));
+  assert.notEqual(legacy, human({ applicationCredentialId: "hacauth-migrated" }));
+});
+
 test("client runtime seeds cannot inject RTDB paths", () => {
   assert.throws(
     () => human({ clientInstanceId: "../another-user" }),

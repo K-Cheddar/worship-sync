@@ -17,6 +17,7 @@ afterEach(() => {
   auth.setVerifyIdTokenForServerTests(null);
   auth.setAuthReadObserverForServerTests(null);
   auth.setServerFirestoreForTests(null);
+  auth.setServerRealtimeDatabaseForTests(null);
 });
 
 const response = () => ({
@@ -25,6 +26,33 @@ const response = () => ({
   json(payload) { this.payload = payload; return this; },
   set() { return this; },
 });
+const assertMutationAccepted = (result) => {
+  assert.ok([200, 202].includes(result.statusCode), JSON.stringify(result.payload));
+  if (result.statusCode === 202) {
+    assert.equal(result.payload.authorizationPropagation?.status, "pending");
+  }
+};
+const makeRealtimeDatabase = () => {
+  const records = new Map();
+  return {
+    ref(path) {
+      return {
+        async get() {
+          const value = records.get(path) ?? null;
+          return { val: () => value };
+        },
+        async transaction(update) {
+          const current = records.get(path) ?? null;
+          const next = update(current);
+          if (next === undefined) return { committed: false, snapshot: { val: () => current } };
+          if (next === null) records.delete(path);
+          else records.set(path, structuredClone(next));
+          return { committed: true, snapshot: { val: () => next } };
+        },
+      };
+    },
+  };
+};
 const session = () => ({
   destroy(callback) { callback?.(); },
   regenerate(callback) { delete this.auth; callback?.(); },
@@ -76,6 +104,7 @@ const concurrentAccessFixture = async (firestore) => {
   }
   const db = firestore ? createDigestFirestore(seed) : null;
   auth.setServerFirestoreForTests(db);
+  auth.setServerRealtimeDatabaseForTests(db ? makeRealtimeDatabase() : null);
   if (!db) for (const [collection, rows] of Object.entries(seed)) {
     for (const [id, row] of Object.entries(rows)) await setDoc(collection, id, row);
   }
@@ -150,14 +179,14 @@ test("two administrators cannot erase a Team Lead with a stale access snapshot",
     const bLoaded = await readTarget(adminB);
     const assigned = { ...bLoaded.permissions, teamScopes: { praise: "view", media: "edit" } };
     const firstSave = await save(adminB, bLoaded, assigned);
-    assert.equal(firstSave.statusCode, 200, JSON.stringify(firstSave.payload));
+    assertMutationAccepted(firstSave);
     const stale = await save(adminA, aLoaded, aLoaded.permissions, "music");
     assert.equal(stale.statusCode, 409, "stale full permission maps must never erase the other admin's grant");
     assert.equal(stale.payload.code, "MEMBER_ACCESS_CONFLICT");
     const fresh = await readTarget(adminA);
     assert.deepEqual(fresh.permissions, assigned);
     assert.notEqual(fresh.accessRevision, aLoaded.accessRevision);
-    assert.equal((await save(adminA, fresh, fresh.permissions, "music")).statusCode, 200);
+    assertMutationAccepted(await save(adminA, fresh, fresh.permissions, "music"));
     const saved = await getDoc(C.memberships, `${churchId}_target`);
     assert.deepEqual(saved.permissions, assigned);
     assert.equal(saved.controllerAccess, "music");
@@ -181,7 +210,7 @@ test("a second admin's commit between request parsing and the access transaction
   const pendingA = save(adminA, aLoaded, aLoaded.permissions, "music");
   await started;
   const assigned = { ...bLoaded.permissions, teamScopes: { praise: "view", media: "edit" } };
-  assert.equal((await save(adminB, bLoaded, assigned)).statusCode, 200);
+  assertMutationAccepted(await save(adminB, bLoaded, assigned));
   release();
   assert.equal((await pendingA).statusCode, 409);
   assert.deepEqual((await readTarget(adminB)).permissions, assigned);
@@ -197,10 +226,10 @@ test("legacy access patches merge fresh scopes but cannot replace them without a
     }, { merge: true });
     const stale = await readTarget(adminA);
     const assigned = { ...stale.permissions, teamScopes: { praise: "view", media: "edit" } };
-    assert.equal((await save(adminB, stale, assigned)).statusCode, 200);
+    assertMutationAccepted(await save(adminB, stale, assigned));
     const withoutRevision = { ...stale, accessRevision: undefined };
     assert.equal((await save(adminA, withoutRevision, stale.permissions, "music")).statusCode, 409);
-    assert.equal((await save(adminA, withoutRevision, { services: "view" }, "music")).statusCode, 200);
+    assertMutationAccepted(await save(adminA, withoutRevision, { services: "view" }, "music"));
     const finalTarget = await readTarget(adminA);
     assert.deepEqual(finalTarget.permissions, { ...assigned, services: "view" });
     const events = await queryDocs(C.securityEvents, [{ field: "churchId", value: adminA.churchId }]);
@@ -219,7 +248,7 @@ test("personal preferences and scope insertion order do not invalidate a reviewe
     const { churchId, admins: [adminA], readTarget, save } = await concurrentAccessFixture(firestore);
     const initial = await readTarget(adminA);
     const assigned = { ...initial.permissions, teamScopes: { praise: "view", media: "edit" } };
-    assert.equal((await save(adminA, initial, assigned)).statusCode, 200);
+    assertMutationAccepted(await save(adminA, initial, assigned));
     const reviewed = await readTarget(adminA);
     const membershipId = `${churchId}_target`;
     await setDoc(C.memberships, membershipId, {
@@ -228,7 +257,7 @@ test("personal preferences and scope insertion order do not invalidate a reviewe
       notifications: { intakeSubmissions: "on" },
     });
     assert.equal((await readTarget(adminA)).accessRevision, reviewed.accessRevision);
-    assert.equal((await save(adminA, reviewed, assigned, "music")).statusCode, 200);
+    assertMutationAccepted(await save(adminA, reviewed, assigned, "music"));
     assert.equal((await getDoc(C.memberships, membershipId)).notifications.intakeSubmissions, "on");
     auth.setServerFirestoreForTests(null);
   }
@@ -506,7 +535,7 @@ test("Firestore role transactions retain valid scopes and replace privilege maps
   assert.equal((await call(authHandlers.makeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
   assert.deepEqual(db.read(C.memberships, `${churchId}_lead`).permissions,
     { teams: "edit", services: "edit", teamScopes: { media: "edit", praise: "view" }, boards: { moderate: false } });
-  assert.equal((await call(authHandlers.removeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
+  assertMutationAccepted(await call(authHandlers.removeAdmin, owner, { params: { userId: "lead" } }));
   assert.deepEqual(db.read(C.memberships, `${churchId}_lead`).permissions,
     { teams: "none", services: "none", teamScopes: { media: "edit", praise: "view" }, boards: { moderate: false } });
   assert.deepEqual(transactionTeamReads, [...Object.keys(scopes), "media", "praise"]);

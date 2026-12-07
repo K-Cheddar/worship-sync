@@ -756,14 +756,45 @@ test("workstation create then redeem issues a credential", async (t) => {
     context,
     params: { deviceId },
   });
-  assert.equal(revoked.statusCode, 200);
+  assert.equal(revoked.statusCode, 202);
+  assert.equal(revoked.payload?.authorizationPropagation?.status, "pending");
   const deviceAfterRevocation = await getDoc(COLLECTIONS.workstationDevices, deviceId);
   assert.equal(deviceAfterRevocation.status, "revoked");
   assert.equal(deviceAfterRevocation.deviceRevision, 2);
   const workstationEvents = await queryDocs(COLLECTIONS.authorizationOutbox, [
     { field: "churchId", value: context.churchId },
+    { field: "kind", value: "device" },
   ]);
   assert.deepEqual(workstationEvents.map((item) => item.revision).sort(), [1, 2]);
+});
+
+test("workstation self-unlink reports pending authorization propagation", async (t) => {
+  if (skipUnlessInMemoryAuth(t)) return;
+
+  const context = await createAdminContext("ws_unlink_pending");
+  const createResponse = await callHandler(authHandlers.createWorkstationPairing, {
+    context,
+    body: { label: "Booth PC", appAccess: "full", platformType: "electron" },
+  });
+  const redeemResponse = await callHandler(authHandlers.redeemWorkstationPairing, {
+    context,
+    body: { token: createResponse.payload?.pairing?.token },
+  });
+  assert.equal(redeemResponse.statusCode, 200);
+  const deviceId = redeemResponse.payload?.device?.deviceId;
+  const workstationToken = redeemResponse.payload?.credential;
+  assert.ok(deviceId);
+  assert.ok(workstationToken);
+
+  const unlinkResponse = createRes();
+  await authHandlers.unlinkWorkstation(createReq({
+    params: { deviceId },
+    headers: { "x-workstation-token": workstationToken },
+  }), unlinkResponse);
+
+  assert.equal(unlinkResponse.statusCode, 202);
+  assert.equal(unlinkResponse.payload?.authorizationPropagation?.status, "pending");
+  assert.equal((await getDoc(COLLECTIONS.workstationDevices, deviceId)).status, "revoked");
 });
 
 test("workstation redeem with platformType web establishes a session", async (t) => {
@@ -1179,12 +1210,14 @@ test("display create then redeem issues a credential", async (t) => {
     context,
     params: { deviceId },
   });
-  assert.equal(revoked.statusCode, 200);
+  assert.equal(revoked.statusCode, 202);
+  assert.equal(revoked.payload?.authorizationPropagation?.status, "pending");
   const deviceAfterRevocation = await getDoc(COLLECTIONS.displayDevices, deviceId);
   assert.equal(deviceAfterRevocation.status, "revoked");
   assert.equal(deviceAfterRevocation.deviceRevision, 2);
   const displayEvents = await queryDocs(COLLECTIONS.authorizationOutbox, [
     { field: "churchId", value: context.churchId },
+    { field: "kind", value: "device" },
   ]);
   assert.deepEqual(displayEvents.map((item) => item.revision).sort(), [1, 2]);
 });
