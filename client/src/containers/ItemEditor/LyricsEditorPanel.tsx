@@ -45,6 +45,7 @@ import {
 } from "../../utils/overflow";
 import { loadSong } from "../../utils/songPersistence";
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
+import { dispatchNativeBackAsEscape } from "../../utils/nativeBackButton";
 import {
   serializeSongV2WriteError,
   SongV2WriteError,
@@ -1153,7 +1154,8 @@ const LyricsEditorPanel = ({
     let cancelled = false;
     let backListener: { remove: () => Promise<void> } | undefined;
     void import("@capacitor/app").then(({ App }) => App.addListener("backButton", () => {
-      closeEditorRef.current();
+      if (nestedOverlayOpenRef.current) dispatchNativeBackAsEscape();
+      else closeEditorRef.current();
     })).then((listener) => {
       if (cancelled) void listener.remove();
       else backListener = listener;

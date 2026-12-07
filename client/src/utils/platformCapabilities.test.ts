@@ -80,7 +80,7 @@ describe("platform capabilities", () => {
       webUpdates: false,
       desktopUpdates: false,
       nativeAppInfo: true,
-      externalProviderAuthentication: false,
+      externalProviderAuthentication: true,
     }));
     expect(canInitializePresentationRuntime(nativeCapabilities)).toBe(true);
     expect(canInitializePresentationRuntime(webCapabilities)).toBe(true);

@@ -317,11 +317,11 @@ This follow-up audited the existing editor, recovery, navigation, Song V2 retry,
 
 The audit did not find a new issue in IndexedDB's transactional recovery revision comparison, explicit conflict review, local-save versus workspace-sync messaging, or existing arrangement formatting. Focused tests exercise these paths; no network-dependent Firestore suite was repeated.
 
-#### Cross-platform attachment lock dependency
+#### Historical Phase 4 cross-platform attachment lock dependency
 
 Service-plan attachment recovery uses `navigator.locks` and fails closed if Web Locks are unavailable. The API also requires a secure context. Current browser releases support it, but the minimum runtimes allowed by the project do not guarantee it everywhere: Capacitor 8 supports iOS 15 and later while Web Locks support begins at Safari/iOS 15.4; the Capacitor Android guide allows a system WebView based on Chrome 60 while Web Locks begins at Chrome 69. Electron 41 bundles Chromium 146, but Electron 41 reached end of support on August 24, 2026. Sources: [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API), [MDN browser compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/LockManager.json), [Capacitor 8 support policy](https://capacitorjs.com/docs/v8/main/reference/support-policy), [Capacitor Android support](https://capacitorjs.com/docs/v8/android), and [Electron release schedule](https://releases.electronjs.org/schedule).
 
-No installed PWA, native WebView, or launched Electron runtime was available for capability probing. Phase 5 release sign-off must either raise and enforce the supported runtime floor or move this attachment-recovery lock to a transaction-safe IndexedDB record. The existing song-edit recovery store demonstrates transactional compare-and-swap as a viable implementation pattern, but replacing this separate attachment recovery store requires its own compatibility and migration review. There is no localStorage lock fallback, and no cross-window lock success is claimed when Web Locks is missing.
+At the Phase 4 closeout, no installed PWA, native WebView, or launched Electron runtime was available for capability probing. Phase 5 resolves this dependency by moving attachment recovery coordination to transaction-safe IndexedDB and migrating the existing localStorage formats. This historical section records the reason for the change; the Phase 5 section below is the current contract. There is no localStorage lock fallback.
 
 #### Final closeout verification
 
@@ -339,7 +339,7 @@ The final closeout verification on `in-progress-2` completed as follows:
 - No separate Song V2 development-branch dependency was identified in the repository's local or remote refs. `songV2Writer.ts` and its tests are present on `in-progress-2`; persisted retry data is bound to the exact owner, baseline, and edit intent without changing song documents.
 - The existing unreleased dedicated Song Library release note was not changed: this closeout hardens reliability in the same product story and does not add or expand user-facing scope.
 
-No installed PWA, physical iOS/Android WebView, Android emulator, or launched Electron runtime was available. `adb devices -l` reported no attached device/emulator, and no Android SDK path is configured. Builds and browser viewport tests therefore do not certify native Web Locks availability, keyboard/safe-area behavior, native back, background/restore, or Electron owner-window behavior. The Web Locks compatibility decision remains the explicit Phase 5 sign-off dependency above. The broader client/server suites and network-dependent Firestore checks were not run for this client reliability closeout.
+At the Phase 4 closeout, `adb devices -l` reported no attached device/emulator and the Android SDK was not found through the usual environment variables. A later Phase 5 discovery found the per-user Android SDK, API 37 emulator image, and AVD; the native run and current verification limits are recorded below. This dated Phase 4 statement remains historical and is not a Phase 5 runtime result.
 
 ### Changed files
 
@@ -354,8 +354,69 @@ No installed PWA, physical iOS/Android WebView, Android emulator, or launched El
 - `client/src/pages/Services/servicePlanSongAttachmentRecovery.ts`, `servicePlanSongQuickAttach.ts`, `AddSongToServicePlanDialog.tsx`, and focused tests - Phase 3 recovery checks.
 - `client/e2e/song-library-responsive-fixture.tsx`, `song-library-responsive.mjs`, focused Jest tests, the Song Library contract, and this roadmap.
 
-### Phase 5 recommendations
+## Phase 5: native integration, runtime compatibility, and platform polish
 
-1. Complete installed PWA, Capacitor Android/iOS, and Electron runtime sign-off for keyboard resizing, safe areas, native back, background/restore, and navigation return.
-2. Use device profiling on a low-memory phone with long multilingual songs and multiple arrangements before tuning further; current browser timings are not device evidence.
-3. Consider per-song remote acknowledgement only if the existing replication layer can identify the exact saved song revision without introducing a second sync engine. Keep favorites, recents, advanced organization, rehearsal mode, and audio work out of this phase unless separately approved.
+### Implementation record - December 7, 2026
+
+#### Attachment recovery compatibility
+
+The service-plan attachment recovery store now uses IndexedDB read/write transactions and per-operation storage revisions for cross-window compare-and-swap. It does not use `navigator.locks`. The reader recognizes the exact localStorage v1 and v2 key formats, copies each validated raw value into IndexedDB in one transaction, and removes only the same source key/value after that transaction commits. Existing operation IDs remain stable. Conflicting operations, invalid records, and values changed by an older open window remain intact for review; an unavailable IndexedDB store fails closed before mutating the service plan.
+
+#### Native provider authentication
+
+Capacitor Login starts the existing server-side one-time desktop-auth broker with a Capacitor client type. It saves the broker secret to native secure storage, opens the hosted Firebase web sign-in in Capacitor's native browser surface, and receives an opaque broker ID through `worshipsync://auth/callback`. Firebase owns OAuth redirect state and nonce; the native URI contains no Firebase token, OAuth token, broker secret, or session credential. The app validates the callback against its secure pending operation, handles cold and warm returns, polls on foreground, and finishes with the existing one-time exchange. Email verification remains available, with resend secrets kept in secure storage. The Web, PWA, and Electron provider paths remain unchanged.
+
+Firebase setup requirements, OAuth handler URI format, the app-owned callback URI, and the separation between the OAuth redirect and native callback are documented in [Capacitor authentication setup](mobile-capacitor.md#google-and-microsoft-browser-handoff). No production client IDs or secrets are committed.
+
+#### Navigation, lifecycle, and external resources
+
+The Lyrics Editor, service-plan library picker, and item creation flow use Capacitor's back event at their existing ownership boundaries. Back dispatches a bubbling Escape event so the top Radix dialog or nested overlay gets first chance to close. The shared Modal marks Escape as consumed even when its close is blocked by a pending action, preventing a second back handler from closing a parent route. With no nested editor overlay, the editor retains its synchronous unsaved-change guard; item creation continues through its existing draft and history behavior. No global navigation manager was added.
+
+Native foreground and online recovery continue through the app lifecycle listeners and visibility/network fallbacks. The secure pending OAuth operation is restored on cold start and checked when the app returns to the foreground. Lifecycle and back behavior have unit coverage, but process-kill recovery and native keyboard resizing were not exercised on a device.
+
+External resource URLs opened through the shared URL helper use `@capacitor/browser` on native and retain browser/Electron behavior on their existing paths. A live external-link handoff and document-picker round trip were not exercised in the available runtime. Existing mobile bottom bars and dialog footers consume the bottom safe-area inset; the Lyrics Editor also applies top and bottom insets. The app does not globally opt into `viewport-fit=cover`, and iOS top-edge behavior still needs device review. Android system status and gesture bars remained visible in the emulator smoke run.
+
+#### Runtime verification matrix
+
+This matrix distinguishes generated assets, a launched runtime, and a completed user journey. The available Android emulator run was a startup smoke check only; it did not verify an authenticated workflow.
+
+| Environment | Implementation/build | Runtime launched | Journey exercised | Result and evidence |
+| --- | --- | --- | --- | --- |
+| Android emulator | Production Capacitor assets synced and `assembleDebug` APK build passed. Runtime APK was debug `2.41.2` / version code `2041002`; Android 17, API 37, `sdk_gphone64_x86_64`; WebView `157.0.8103.50` | Yes, the existing debug APK was installed and launched on AVD `Medium_Phone_API_37.0`; the newly built production-assets APK was not installed | Startup and saved-session reconnect screen only; no authenticated workflow | App rendered without a crash and system bars remained visible. The reconnect screen then reported that it could not verify the device because the API/Firestore network was unavailable. Logcat showed WebView/network warnings, no app crash. Deep-link resolution selected `net.worshipsync.app/.MainActivity`. Screenshot: `client/node_modules/.cache/phase5-runtime/android-api37-reconnect.png`. `cap build android` reached Gradle but stopped at its release-signing step because no keystore credentials are configured. |
+| Physical Android phone | Android debug build available | No handset attached | No | No physical phone was available. |
+| Low-memory Android tablet | Android debug build available | No tablet attached | No | Low-memory lifecycle, keyboard, and memory behavior remain unverified. |
+| iOS simulator | `npx cap sync ios` completed on Windows; App, Browser, and Secure Storage plugins synchronized | No; macOS/Xcode unavailable | No | Project sync passed. Capacitor warned that the `cordova-sqlite-storage` `-w` compiler flag is unsupported by SPM and ignored; an iOS compile is still required. |
+| Physical iPhone or iPad | iOS project synchronized | No device available | No | Not available on this Windows host. |
+| Mobile Chrome | Responsive fixture uses headless Chromium | No installed mobile browser session | Synthetic responsive UI only | The responsive suite passed at 320, 360, 390, 430, 768, 1024, and 1440 px. This is not an installed Android Chrome test. |
+| Mobile Safari | Web/PWA assets generated | No iOS device available | No | Not available on this Windows host. |
+| Installed Android PWA | Production web build contains the service worker and manifest | No | No | PWA install, standalone display, offline launch, and user-approved update were not exercised. |
+| Installed iOS PWA | Production web/PWA assets generated | No iOS device available | No | Not available on this Windows host. |
+| Desktop browser | Production web build; headless Chromium responsive fixture | Yes, in the automated fixture | Search, details, read-only mode, controller behavior, and viewport layouts | Passed the responsive suite. The synthetic 2,008-song library rendered in 415 ms and last-song search took 393 ms; these are browser-fixture timings, not device benchmarks. |
+| Electron | Electron `41.2.0`; main, preload, and renderer bundles built | Launch attempted; no usable window | No | Launch stopped before renderer verification: Chromium GPU process repeatedly exited with `-1073741191` and reported `GPU process isn't usable`. `--disable-gpu` did not resolve the host failure. Packaged app startup and owner-window/display behavior remain unverified. |
+
+The Android emulator's one idle/reconnect sample reported approximately 96,512 KB total PSS and 253,272 KB RSS. This is a single emulator snapshot, not a performance or memory benchmark. The synthetic browser results above are separate measurements.
+
+#### Automated verification
+
+The following checks passed:
+
+- Focused Phase 5 client run: **5 suites, 36 tests** across shared Modal/native back handling, the service-plan picker, native Login including cold-launch restoration and callback mismatch, native back event dispatch, and Capacitor external-link routing.
+- The earlier Phase 5 focused client set: **9 suites, 156 tests**, covering attachment recovery/migration, native callback parsing, secure auth storage, platform capability, hosted handoff, Login, InviteAccept, and related service-plan behavior.
+- Android auth broker: **5/5** tests. Android development network safety: **5/5** tests. Capacitor Android network/security/lifecycle and build configuration: **19/19** tests. Android release tooling: **28/28** tests.
+- `npm run type-check` and `npm run lint:check` passed. `npm run build:strict`, `npm run build:capacitor`, and `npm run build:electron` passed. Capacitor production assets and Android build manifest were generated; Electron main, preload, and renderer bundles were generated. `npx cap sync ios` also completed.
+- The production Android assets synchronized successfully and `android/gradlew.bat assembleDebug` completed with `BUILD SUCCESSFUL`. The release-oriented `cap build android` step cannot package a signed APK until a release keystore path, password, alias, and key password are configured. No signing credentials were created or supplied.
+- The Android production asset audit passed for 375 files, and the maintained native SQLite PouchDB patch check passed. The production build-config preflight stopped because `VITE_COUCHDB_AUTH_MODE` is not explicitly configured for the selected backend; the release preflight also requires live backend-mode verification.
+- `npm run test:e2e:song-library-responsive` passed for 320, 360, 390, 430, 768, 1024, and 1440 px. It covered search, details, read-only access, and controller behavior using a synthetic 2,008-song library.
+- `git diff --check` passed.
+
+The default full client Jest command did not pass: it includes `mobile-poc` Jest files that fail collection (`nativePouch.test.ts` contains no Jest tests) and a `setImmediate is not defined` error in `poc.test.ts`. A second `client/src`-only Jest sweep exited nonzero without a final Jest summary; the focused suites above provide the available application-level result. A local server start could not reach Firestore from this environment (`UNAVAILABLE` / network `EACCES`), so real Firebase provider exchange and network-dependent server integration suites were not verified.
+
+#### Remaining verification
+
+Phase 5 implementation is in place, but platform release sign-off remains open. Verify native Google/Microsoft sign-in and email verification against the configured Firebase project; keyboard and viewport resizing; iOS safe areas; nested-overlay back, router history, and unsaved edits; process kill/restart and offline recovery; file selection and external resource handoff; installed-PWA offline/update behavior; Electron startup, external links, owner windows, tray, display output, and packaging; and real performance/memory with long multilingual songs and multiple arrangements. Repeat startup and reconnect with a reachable backend. Keep fixture timings separate from physical-device measurements.
+
+### Phase 6 recommendations (not started)
+
+1. Complete the device and desktop sign-off above before expanding native product scope.
+2. Capture repeatable performance and memory baselines on a representative Android phone, low-memory tablet, iPhone/iPad, and Electron host, then use the measurements to choose optimizations.
+3. Decide whether Phase 6 should add favorites, recents, or collections to the Song Library after the Phase 5 sign-in, recovery, and cross-platform workflows are validated.

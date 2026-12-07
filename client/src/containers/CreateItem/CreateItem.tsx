@@ -99,6 +99,7 @@ import {
   type CreateItemDraftOwner,
 } from "../../utils/createItemDraftPersistence";
 import { isCapacitorNative } from "../../utils/environment";
+import { dispatchNativeBackAsEscape } from "../../utils/nativeBackButton";
 import { canEditSongContent } from "../../utils/accessTiers";
 import generateRandomId from "../../utils/generateRandomId";
 import { cn } from "@/utils/cnHelper";
@@ -588,6 +589,7 @@ const CreateItem = ({
     let removeListener: (() => void) | undefined;
     void import("@capacitor/app")
       .then(({ App }) => App.addListener("backButton", ({ canGoBack }) => {
+        if (dispatchNativeBackAsEscape().defaultPrevented) return;
         if (disposed) return;
         if (isCreatingItemRef.current) return;
         if (draftHasMeaningfulChanges) {

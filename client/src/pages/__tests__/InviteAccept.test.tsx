@@ -210,7 +210,7 @@ describe("InviteAccept", () => {
     expect(screen.getByRole("button", { name: "Accept invite" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Continue with Google" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Continue with Microsoft" })).not.toBeInTheDocument();
-    expect(screen.getByText(/Google and Microsoft sign-in aren’t available in this app yet/)).toBeInTheDocument();
+    expect(screen.getByText(/For Google or Microsoft, sign in to WorshipSync first, then return to this invite/)).toBeInTheDocument();
   });
 
   it("redirects provider collisions to login so the existing method can link", async () => {

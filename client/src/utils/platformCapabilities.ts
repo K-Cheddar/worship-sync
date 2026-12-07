@@ -79,7 +79,10 @@ export const resolvePlatformCapabilities = (
     webUpdates,
     desktopUpdates: surface === "electron",
     nativeAppInfo: isNativeCapacitor,
-    externalProviderAuthentication: !isNativeCapacitor,
+    // Capacitor uses the same Firebase web flow in a system browser, then
+    // returns through the native desktop-auth broker. Provider auth never runs
+    // inside the embedded WebView.
+    externalProviderAuthentication: true,
   };
 };
 

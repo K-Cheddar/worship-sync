@@ -630,6 +630,11 @@ describe("LyricsEditor", () => {
     expect(lastAddSongSectionsDrawerProps.isOpen).toBe(true);
     expect(screen.queryByRole("dialog", { name: "Unsaved changes" })).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockNativeBackHandler).toEqual(expect.any(Function)));
+    act(() => mockNativeBackHandler?.());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(lastAddSongSectionsDrawerProps.isOpen).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
 
     act(() => lastAddSongSectionsDrawerProps.onClose());
     fireEvent.keyDown(window, { key: "Escape" });

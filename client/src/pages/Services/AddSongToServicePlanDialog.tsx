@@ -23,6 +23,7 @@ import {
   readServicePlanSongAttachmentRecovery,
   saveServicePlanSongAttachmentRecovery,
   type ServicePlanSongAttachmentRecovery,
+  type PersistedServicePlanSongAttachmentRecovery,
   type ServicePlanSongAttachmentRecoveryStatus,
 } from "./servicePlanSongAttachmentRecovery";
 
@@ -369,13 +370,14 @@ const AddSongToServicePlanDialog = ({
       let recovery: ServicePlanSongAttachmentRecovery | null = null;
       try {
         if (song) {
-          recovery = readServicePlanSongAttachmentRecovery({
+          recovery = await readServicePlanSongAttachmentRecovery({
             ownerKey,
             churchId,
             planKey,
             songId: song._id,
           });
         }
+        if (!isCurrent()) return;
       } catch (error) {
         if (!isCurrent()) return;
         recoveryRecordRef.current = null;
@@ -501,39 +503,43 @@ const AddSongToServicePlanDialog = ({
 
   useEffect(() => {
     if (!isOpen || currentPlanList?.status !== "ready" || currentSelectedPlan) return;
-    let recovery: ServicePlanSongAttachmentRecovery | null = null;
-    try {
-      if (song) {
-        recovery = findLatestServicePlanSongAttachmentRecovery({ ownerKey, churchId, songId: song._id },
-          visiblePlans.map((plan) => plan.planKey));
-      }
+    if (!song) return;
+    let cancelled = false;
+    void findLatestServicePlanSongAttachmentRecovery(
+      { ownerKey, churchId, songId: song._id },
+      visiblePlans.map((plan) => plan.planKey),
+    ).then((recovery) => {
+      if (cancelled || !isSessionCurrent(sessionId, dialogStateKey)) return;
       setAttachmentRecoveryError("");
-    } catch (error) {
+      if (visiblePlans.length === 0 && !recovery) return;
+      const planKey = recovery?.planKey ?? visiblePlans[0]?.planKey;
+      if (!planKey) return;
+      recoveryRecordRef.current = recovery;
+      if (recovery && visiblePlans.length === 0) {
+        setAttachmentRecoveryError("Checking the saved plan for a previous attachment…");
+      }
+      const requestId = ++planRequestIdRef.current;
+      setSelectedPlan({
+        ownerKey: dialogStateKey,
+        planKey,
+        status: "loading",
+        plan: null,
+        sectionId: "",
+        destinationKind: null,
+        destinationInvalidated: false,
+        error: "",
+      });
+      void loadSelectedPlan(planKey, requestId, sessionId, dialogStateKey);
+    }).catch((error: unknown) => {
+      if (cancelled || !isSessionCurrent(sessionId, dialogStateKey)) return;
       setAttachmentRecoveryError(error instanceof Error
         ? error.message
         : "Saved attachment recovery details could not be read. Review the service plan before trying again.");
-      return;
-    }
-    if (visiblePlans.length === 0 && !recovery) return;
-    const planKey = recovery?.planKey ?? visiblePlans[0]?.planKey;
-    if (!planKey) return;
-    recoveryRecordRef.current = recovery;
-    if (recovery && visiblePlans.length === 0) {
-      setAttachmentRecoveryError("Checking the saved plan for a previous attachment…");
-    }
-    const requestId = ++planRequestIdRef.current;
-    setSelectedPlan({
-      ownerKey: dialogStateKey,
-      planKey,
-      status: "loading",
-      plan: null,
-      sectionId: "",
-      destinationKind: null,
-      destinationInvalidated: false,
-      error: "",
     });
-    void loadSelectedPlan(planKey, requestId, sessionId, dialogStateKey);
-  }, [churchId, currentPlanList?.status, currentSelectedPlan, dialogStateKey, isOpen, loadSelectedPlan, ownerKey, sessionId, song, visiblePlans]);
+    return () => {
+      cancelled = true;
+    };
+  }, [churchId, currentPlanList?.status, currentSelectedPlan, dialogStateKey, isOpen, isSessionCurrent, loadSelectedPlan, ownerKey, sessionId, song, visiblePlans]);
 
   const isOwnerCurrent = useCallback((intent: ServicePlanSongAttachmentIntent, requestedSessionId: number, requestedStateKey: string) =>
     isSessionCurrent(requestedSessionId, requestedStateKey) &&
@@ -667,7 +673,7 @@ const AddSongToServicePlanDialog = ({
       recovery = await saveServicePlanSongAttachmentRecovery(recovery);
       recoveryRecordRef.current = recovery;
     } catch {
-      setAttachmentError("This device could not save attachment recovery details. The service plan was not changed. Try again when local storage is available.");
+      setAttachmentError("This device could not save attachment recovery details. The service plan was not changed. Try again when device storage is available.");
       setAttachmentErrorOutcome("pre-commit-failure");
       return;
     }
@@ -722,7 +728,13 @@ const AddSongToServicePlanDialog = ({
         setAttachedDestination({ ownerKey: requestStateKey, destination: confirmedDestination });
         onAttached(confirmedDestination);
         try {
-          await clearServicePlanSongAttachmentRecovery(recovery);
+          if (typeof recovery.storageRevision !== "number") {
+            throw new Error("Saved attachment recovery revision is unavailable.");
+          }
+          await clearServicePlanSongAttachmentRecovery({
+            ...recovery,
+            storageRevision: recovery.storageRevision,
+          } as PersistedServicePlanSongAttachmentRecovery);
           recoveryRecordRef.current = null;
         } catch {
           recovery = { ...recovery, status: "confirmed", updatedAt: Date.now() };

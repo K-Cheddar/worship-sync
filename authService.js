@@ -410,6 +410,12 @@ const normalizeDesktopAuthProvider = (value) => {
     .toLowerCase();
   return DESKTOP_AUTH_PROVIDER_VALUES.has(normalized) ? normalized : "";
 };
+const normalizeDesktopAuthClientType = (value) => {
+  const normalized = String(value || "electron").trim().toLowerCase();
+  return normalized === "electron" || normalized === "capacitor"
+    ? normalized
+    : "";
+};
 
 const httpError = (statusCode, message, code) => {
   const error = new Error(message);
@@ -8031,6 +8037,10 @@ export const authHandlers = {
       if (!provider) {
         throw httpError(400, "A valid desktop sign-in provider is required.");
       }
+      const clientType = normalizeDesktopAuthClientType(req.body?.clientType);
+      if (!clientType) {
+        throw httpError(400, "A valid sign-in app type is required.");
+      }
 
       const desktopAuthId = createId("desktop_auth");
       const desktopAuthSecret = randomSecret(24);
@@ -8039,6 +8049,7 @@ export const authHandlers = {
       ).toISOString();
       await setDoc(COLLECTIONS.desktopAuthRequests, desktopAuthId, {
         provider,
+        clientType,
         status: DESKTOP_AUTH_STATUS_PENDING,
         secretHash: hashValue(desktopAuthSecret),
         fingerprintHash: readDeviceFingerprint(req.body),
@@ -8065,6 +8076,7 @@ export const authHandlers = {
 
       return res.json({
         success: true,
+        clientType,
         desktopAuthId,
         desktopAuthSecret,
         browserUrl: buildDesktopAuthBrowserUrl({ desktopAuthId, provider }),
@@ -8117,7 +8129,11 @@ export const authHandlers = {
         );
       }
       if (request.status === DESKTOP_AUTH_STATUS_COMPLETED) {
-        return res.json({ success: true, status: request.status });
+        return res.json({
+          success: true,
+          status: request.status,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
+        });
       }
 
       const verified = await verifyIdToken(idToken);
@@ -8163,6 +8179,7 @@ export const authHandlers = {
         return res.json({
           success: true,
           status: DESKTOP_AUTH_STATUS_AWAITING_EXCHANGE,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
         });
       }
 
@@ -8193,6 +8210,7 @@ export const authHandlers = {
         return res.json({
           success: true,
           status: DESKTOP_AUTH_STATUS_REQUIRES_EMAIL_CODE,
+          clientType: request.clientType === "capacitor" ? "capacitor" : "electron",
           pendingAuthId: signInDecision.pendingAuthId,
           verificationEmail: signInDecision.verificationEmail,
         });

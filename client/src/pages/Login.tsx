@@ -44,6 +44,9 @@ import {
   getLastSignInMethod,
   getPendingProviderRedirectState,
   getPendingDesktopAuthState,
+  getNativePendingDesktopAuthState,
+  setNativePendingDesktopAuthState,
+  setNativePendingDesktopEmailResendState,
   setPendingDesktopAuthState,
   setPendingDesktopEmailResendState,
   setPendingEmailCodeSignInMethod,
@@ -65,6 +68,10 @@ import { getPlatformCapabilities } from "../utils/platformCapabilities";
 import { passwordMeetsPolicy } from "../utils/passwordRequirements";
 import { clearChurchCreationAttemptId } from "../utils/churchCreationAttempt";
 import { isCreateChurchUiEnabled } from "../utils/devFeatures";
+import {
+  buildNativeAuthCallbackUrl,
+  parseNativeAuthCallbackUrl,
+} from "../utils/nativeAuthCallback";
 
 type Mode = "signIn" | "code" | "forgotPassword" | "createChurch";
 
@@ -153,6 +160,9 @@ const getEmailCodeAttemptKey = (pendingAuthId: string, digits: string) =>
 
 const Login = () => {
   const capabilities = getPlatformCapabilities();
+  const isElectronRuntime = capabilities.desktopUpdates;
+  const isNativeRuntime = capabilities.surface === "capacitor";
+  const isDesktopHandoffRuntime = isElectronRuntime || isNativeRuntime;
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -190,8 +200,8 @@ const Login = () => {
     "google" | "microsoft" | null
   >(null);
   const createChurchPasswordStrengthId = useId();
-  const [pendingDesktopAuth, setPendingDesktopAuth] =
-    useState<PendingDesktopAuthState | null>(() => {
+  const [pendingDesktopAuth, setPendingDesktopAuth] = useState<PendingDesktopAuthState | null>(() => {
+      if (!isElectronRuntime) return null;
       const stored = getPendingDesktopAuthState();
       if (!stored) return null;
       const expiresAt = Date.parse(stored.expiresAt);
@@ -199,6 +209,9 @@ const Login = () => {
         ? stored
         : null;
     });
+  const [isRestoringNativeDesktopAuth, setIsRestoringNativeDesktopAuth] = useState(isNativeRuntime);
+  const [isDesktopAuthPollBusy, setIsDesktopAuthPollBusy] = useState(false);
+  const [isNativeAppActive, setIsNativeAppActive] = useState(true);
   const [desktopBrowserFlowStatus, setDesktopBrowserFlowStatus] =
     useState<DesktopBrowserFlowStatus>("idle");
   /** Forgot-password view hides sign-in `authError` until the user submits this form. */
@@ -213,8 +226,8 @@ const Login = () => {
   const [pendingProviderRedirect] = useState(() =>
     getPendingProviderRedirectState(),
   );
-  const isElectronRuntime = capabilities.desktopUpdates;
-  const supportsProviderAuthentication = capabilities.externalProviderAuthentication;
+  const supportsProviderAuthentication = capabilities.externalProviderAuthentication || isNativeRuntime;
+  const supportsCreateChurchProviderAuthentication = capabilities.externalProviderAuthentication && !isNativeRuntime;
   const [hostedDesktopHandoff, setHostedDesktopHandoff] =
     useState<HostedDesktopHandoff | null>(() =>
       isElectronRuntime ? null : readHostedDesktopHandoff(searchParams),
@@ -262,7 +275,7 @@ const Login = () => {
     mode === "signIn" &&
     Boolean(desktopBrowserAuthId && desktopBrowserProvider);
   const hasPendingDesktopAuth = Boolean(
-    isElectronRuntime && mode === "signIn" && pendingDesktopAuth,
+    isDesktopHandoffRuntime && mode === "signIn" && pendingDesktopAuth,
   );
   const authServerStatus = context?.authServerStatus ?? "checking";
   const authServerRetryCount = context?.authServerRetryCount ?? 0;
@@ -287,6 +300,7 @@ const Login = () => {
   /** Workstation and display success states do not complete human email-code sign-in. */
   const isAwaitingDeviceCode = mode === "code" && !isVerificationCodeBusy;
   const isAuthActionDisabled =
+    isRestoringNativeDesktopAuth ||
     context?.bootstrapStatus !== "ready" ||
     context?.loginState === "loading" ||
     (isFinishingSignIn && !isAwaitingDeviceCode) ||
@@ -305,6 +319,10 @@ const Login = () => {
   const hasExplicitAuthFlowRef = useRef(false);
   const isMountedRef = useRef(false);
   const desktopAuthPollInFlightRef = useRef(false);
+  const pendingDesktopAuthRef = useRef(pendingDesktopAuth);
+  pendingDesktopAuthRef.current = pendingDesktopAuth;
+  const nativeAuthCallbackIdRef = useRef("");
+  const pollDesktopAuthStatusRef = useRef<() => Promise<void>>(async () => undefined);
   const desktopBrowserAutoStartRef = useRef("");
   const providerRedirectCompletionStartedRef = useRef(false);
 
@@ -385,6 +403,31 @@ const Login = () => {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isNativeRuntime) return undefined;
+    let cancelled = false;
+    void getNativePendingDesktopAuthState()
+      .then(async (stored) => {
+        if (!stored) return null;
+        const expiresAt = Date.parse(stored.expiresAt);
+        if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+          await setNativePendingDesktopAuthState(null, stored.desktopAuthId);
+          return null;
+        }
+        return stored;
+      })
+      .then((stored) => {
+        if (!cancelled) setPendingDesktopAuth(stored);
+      })
+      .catch(() => {
+        if (!cancelled) setLocalAuthError("Secure device storage is unavailable. Restart WorshipSync before using browser sign-in.");
+      })
+      .finally(() => {
+        if (!cancelled) setIsRestoringNativeDesktopAuth(false);
+      });
+    return () => { cancelled = true; };
+  }, [isNativeRuntime]);
+
   const finishingProviderSignInRef = useRef<"google" | "microsoft" | null>(
     null,
   );
@@ -398,11 +441,11 @@ const Login = () => {
   }, []);
 
   useEffect(() => {
-    if (pendingDesktopAuth) {
+    if (!isElectronRuntime || pendingDesktopAuth) {
       return;
     }
     setPendingDesktopAuthState(null);
-  }, [pendingDesktopAuth]);
+  }, [isElectronRuntime, pendingDesktopAuth]);
 
   useEffect(() => {
     if (activeProviderSignIn && context?.loginState === "loading") {
@@ -699,11 +742,18 @@ const Login = () => {
     shellReturnPathname ??
     "/home";
 
-  const clearPendingDesktopAuth = useCallback(() => {
+  const clearPendingDesktopAuth = useCallback((expectedDesktopAuthId?: string) => {
+    const idToClear = expectedDesktopAuthId || pendingDesktopAuthRef.current?.desktopAuthId;
     setPendingDesktopAuth(null);
-    setPendingDesktopAuthState(null);
+    if (isNativeRuntime) {
+      void setNativePendingDesktopAuthState(null, idToClear).catch(() => {
+        if (isMountedRef.current) setLocalAuthError("Could not clear the saved sign-in request from secure device storage.");
+      });
+    } else {
+      setPendingDesktopAuthState(null);
+    }
     clearProviderSignInAttempt();
-  }, [clearProviderSignInAttempt]);
+  }, [clearProviderSignInAttempt, isNativeRuntime]);
 
   useEffect(() => {
     if (
@@ -729,23 +779,32 @@ const Login = () => {
       await window.electronAPI.openExternalUrl(url);
       return;
     }
+    if (isNativeRuntime) {
+      const { Browser } = await import("@capacitor/browser");
+      await Browser.open({ url });
+      return;
+    }
     window.open(url, "_blank", "noopener,noreferrer");
-  }, [isElectronRuntime]);
+  }, [isElectronRuntime, isNativeRuntime]);
 
   const pollDesktopAuthStatus = useCallback(async () => {
+    const request = pendingDesktopAuth;
     if (
-      !pendingDesktopAuth ||
+      !request ||
       !context?.completeDesktopExchange ||
-      desktopAuthPollInFlightRef.current
+      desktopAuthPollInFlightRef.current ||
+      pendingDesktopAuthRef.current?.desktopAuthId !== request.desktopAuthId
     ) {
       return;
     }
     desktopAuthPollInFlightRef.current = true;
+    setIsDesktopAuthPollBusy(true);
     try {
       const response = await getDesktopAuthStatus({
-        desktopAuthId: pendingDesktopAuth.desktopAuthId,
-        desktopAuthSecret: pendingDesktopAuth.desktopAuthSecret,
+        desktopAuthId: request.desktopAuthId,
+        desktopAuthSecret: request.desktopAuthSecret,
       });
+      if (!isMountedRef.current || pendingDesktopAuthRef.current?.desktopAuthId !== request.desktopAuthId) return;
 
       if (response.status === "pending" || response.status === "completed") {
         return;
@@ -756,34 +815,43 @@ const Login = () => {
         response.pendingAuthId
       ) {
         context?.clearAuthError();
-        setPendingEmailCodeSignInMethod(pendingDesktopAuth.provider);
+        setPendingEmailCodeSignInMethod(request.provider);
         openVerificationCodeStep({
           pendingId: response.pendingAuthId,
           verificationEmail: response.verificationEmail || undefined,
         });
         setLocalAuthError("");
-        setPendingDesktopEmailResendState({
-          desktopAuthId: pendingDesktopAuth.desktopAuthId,
-          desktopAuthSecret: pendingDesktopAuth.desktopAuthSecret,
-        });
-        clearPendingDesktopAuth();
+        if (isNativeRuntime) {
+          await setNativePendingDesktopEmailResendState({
+            desktopAuthId: request.desktopAuthId,
+            desktopAuthSecret: request.desktopAuthSecret,
+          });
+        } else {
+          setPendingDesktopEmailResendState({
+            desktopAuthId: request.desktopAuthId,
+            desktopAuthSecret: request.desktopAuthSecret,
+          });
+        }
+        if (pendingDesktopAuthRef.current?.desktopAuthId === request.desktopAuthId) {
+          clearPendingDesktopAuth(request.desktopAuthId);
+        }
         return;
       }
 
       if (response.status === "awaiting_exchange" && response.exchangeCode) {
         const finished = await context.completeDesktopExchange({
-          desktopAuthId: pendingDesktopAuth.desktopAuthId,
-          desktopAuthSecret: pendingDesktopAuth.desktopAuthSecret,
+          desktopAuthId: request.desktopAuthId,
+          desktopAuthSecret: request.desktopAuthSecret,
           exchangeCode: response.exchangeCode,
-          method: pendingDesktopAuth.provider,
+          method: request.provider,
         });
-        if (finished) {
-          clearPendingDesktopAuth();
+        if (finished && pendingDesktopAuthRef.current?.desktopAuthId === request.desktopAuthId) {
+          clearPendingDesktopAuth(request.desktopAuthId);
         }
         return;
       }
 
-      clearPendingDesktopAuth();
+      clearPendingDesktopAuth(request.desktopAuthId);
       setInfoBanner("");
       setLocalAuthError(
         response.status === "expired"
@@ -791,7 +859,7 @@ const Login = () => {
           : "Could not finish sign-in. Start again to continue.",
       );
     } catch (error) {
-      if (pendingDesktopAuth) {
+      if (isMountedRef.current && pendingDesktopAuthRef.current?.desktopAuthId === request.desktopAuthId) {
         setLocalAuthError(
           error instanceof Error
             ? error.message
@@ -800,10 +868,66 @@ const Login = () => {
       }
     } finally {
       desktopAuthPollInFlightRef.current = false;
+      if (isMountedRef.current) setIsDesktopAuthPollBusy(false);
     }
-  }, [clearPendingDesktopAuth, context, openVerificationCodeStep, pendingDesktopAuth]);
+  }, [clearPendingDesktopAuth, context, isNativeRuntime, openVerificationCodeStep, pendingDesktopAuth]);
 
-  const handleElectronProviderSignIn = useCallback(
+  pollDesktopAuthStatusRef.current = pollDesktopAuthStatus;
+
+  useEffect(() => {
+    if (!isNativeRuntime) return undefined;
+    let cancelled = false;
+    let removeUrlListener: (() => void) | undefined;
+    let removeStateListener: (() => void) | undefined;
+    const acceptCallbackUrl = (url: string) => {
+      const callbackId = parseNativeAuthCallbackUrl(url);
+      if (!callbackId) return;
+      nativeAuthCallbackIdRef.current = callbackId;
+      if (pendingDesktopAuthRef.current?.desktopAuthId !== callbackId) return;
+      void import("@capacitor/browser")
+        .then(({ Browser }) => Browser.close())
+        .catch(() => undefined);
+      void pollDesktopAuthStatusRef.current();
+    };
+
+    void import("@capacitor/app")
+      .then(async ({ App }) => {
+        const urlListener = await App.addListener("appUrlOpen", ({ url }) => acceptCallbackUrl(url));
+        const stateListener = await App.addListener("appStateChange", ({ isActive }) => {
+          setIsNativeAppActive(isActive);
+          if (isActive && pendingDesktopAuthRef.current) {
+            void pollDesktopAuthStatusRef.current();
+          }
+        });
+        const launch = await App.getLaunchUrl();
+        if (!cancelled) {
+          removeUrlListener = () => void urlListener.remove();
+          removeStateListener = () => void stateListener.remove();
+          if (launch?.url) acceptCallbackUrl(launch.url);
+        } else {
+          void urlListener.remove();
+          void stateListener.remove();
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setLocalAuthError("WorshipSync could not listen for the browser sign-in return. Restart the app and try again.");
+      });
+
+    return () => {
+      cancelled = true;
+      removeUrlListener?.();
+      removeStateListener?.();
+    };
+  }, [isNativeRuntime]);
+
+  useEffect(() => {
+    if (!isNativeRuntime || !pendingDesktopAuth) return;
+    if (nativeAuthCallbackIdRef.current !== pendingDesktopAuth.desktopAuthId) return;
+    void import("@capacitor/browser").then(({ Browser }) => Browser.close()).catch(() => undefined);
+    void pollDesktopAuthStatusRef.current();
+  }, [isNativeRuntime, pendingDesktopAuth]);
+
+  const handleExternalBrowserProviderSignIn = useCallback(
     async (method: DesktopAuthProvider) => {
       setInfoBanner("");
       setLocalAuthError("");
@@ -811,9 +935,11 @@ const Login = () => {
       setFieldErrors({});
       setIsStartingDesktopAuth(true);
       try {
-        setPendingDesktopEmailResendState(null);
+        if (isNativeRuntime) await setNativePendingDesktopEmailResendState(null);
+        else setPendingDesktopEmailResendState(null);
         const response = await startDesktopAuth({
           provider: method,
+          clientType: isNativeRuntime ? "capacitor" : "electron",
           deviceId: getOrCreateDeviceId(),
           userAgent: navigator.userAgent,
           platform: navigator.platform,
@@ -831,13 +957,14 @@ const Login = () => {
           expiresAt: response.expiresAt,
           pollIntervalMs: response.pollIntervalMs,
         };
+        if (isNativeRuntime) await setNativePendingDesktopAuthState(nextPendingAuth);
+        else setPendingDesktopAuthState(nextPendingAuth);
         setPendingDesktopAuth(nextPendingAuth);
-        setPendingDesktopAuthState(nextPendingAuth);
         setActiveProviderSignIn(null);
         await openDesktopBrowserUrl(response.browserUrl);
         setInfoBanner("");
       } catch (error) {
-        clearPendingDesktopAuth();
+        clearPendingDesktopAuth(pendingDesktopAuthRef.current?.desktopAuthId);
         setInfoBanner("");
         setLocalAuthError(
           error instanceof Error
@@ -848,7 +975,7 @@ const Login = () => {
         setIsStartingDesktopAuth(false);
       }
     },
-    [clearPendingDesktopAuth, context, location.state, openDesktopBrowserUrl, shellReturnPathname],
+    [clearPendingDesktopAuth, context, isNativeRuntime, location.state, openDesktopBrowserUrl, shellReturnPathname],
   );
 
   const handleHostedDesktopBrowserCompletion = useCallback(async () => {
@@ -924,13 +1051,17 @@ const Login = () => {
       const idToken = await authResult.user.getIdToken(true);
       if (!isCurrentHandoff()) return;
       completingHandoff = true;
-      await completeDesktopAuth({
+      const completion = await completeDesktopAuth({
         desktopAuthId: desktopBrowserAuthId,
         idToken,
       });
       clearStoredHandoff();
       markDesktopBrokerAuthCompleted(desktopBrowserAuthId);
       if (!isCurrentHandoff()) return;
+      if (completion.clientType === "capacitor") {
+        window.location.replace(buildNativeAuthCallbackUrl(desktopBrowserAuthId));
+        return;
+      }
       showCompletion();
     } catch (error) {
       // The existing protocol identifies expiration by message, not an error code.
@@ -966,15 +1097,15 @@ const Login = () => {
   }, [context, desktopBrowserAuthId, desktopBrowserProvider]);
 
   useEffect(() => {
-    if (!isElectronRuntime || !pendingDesktopAuth) {
+    if (!isDesktopHandoffRuntime || !pendingDesktopAuth) {
       return;
     }
     const expiresAt = Date.parse(pendingDesktopAuth.expiresAt);
     if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
-      clearPendingDesktopAuth();
+      clearPendingDesktopAuth(pendingDesktopAuth.desktopAuthId);
       setLocalAuthError("This browser sign-in expired. Start again to continue.");
     }
-  }, [clearPendingDesktopAuth, isElectronRuntime, pendingDesktopAuth]);
+  }, [clearPendingDesktopAuth, isDesktopHandoffRuntime, pendingDesktopAuth]);
 
   useEffect(() => {
     if (!isElectronRuntime || !pendingDesktopAuth || !window.electronAPI) {
@@ -989,7 +1120,8 @@ const Login = () => {
   }, [isElectronRuntime, pendingDesktopAuth, pollDesktopAuthStatus]);
 
   useEffect(() => {
-    if (!isElectronRuntime || !pendingDesktopAuth || mode !== "signIn") {
+    if (!isDesktopHandoffRuntime || !pendingDesktopAuth || mode !== "signIn" ||
+      (isNativeRuntime && !isNativeAppActive)) {
       return;
     }
     void pollDesktopAuthStatus();
@@ -997,7 +1129,7 @@ const Login = () => {
       void pollDesktopAuthStatus();
     }, Math.max(1000, pendingDesktopAuth.pollIntervalMs || 1500));
     return () => window.clearInterval(timerId);
-  }, [isElectronRuntime, mode, pendingDesktopAuth, pollDesktopAuthStatus]);
+  }, [isDesktopHandoffRuntime, isElectronRuntime, isNativeAppActive, isNativeRuntime, mode, pendingDesktopAuth, pollDesktopAuthStatus]);
 
   useEffect(() => {
     if (
@@ -1106,7 +1238,7 @@ const Login = () => {
   const handleCreateChurchWithProvider = async (
     method: "google" | "microsoft",
   ) => {
-    if (!supportsProviderAuthentication) return;
+    if (!capabilities.externalProviderAuthentication || isNativeRuntime) return;
     setInfoBanner("");
     setLocalAuthError("");
     if (!validateCreateChurchIdentityFields()) {
@@ -1139,8 +1271,8 @@ const Login = () => {
     setInfoBanner("");
     setLocalAuthError("");
     setFieldErrors({});
-    if (isElectronRuntime) {
-      await handleElectronProviderSignIn(method);
+    if (isDesktopHandoffRuntime) {
+      await handleExternalBrowserProviderSignIn(method);
       return;
     }
     const response = await context?.login({ method });
@@ -1665,8 +1797,8 @@ const Login = () => {
                       Having trouble?
                     </p>
                     <p className="mt-2 text-sm leading-relaxed text-gray-300">
-                      Closed the sign-in tab? Use Reopen browser. To go back to other sign-in
-                      options, use Cancel.
+                      Closed the sign-in window? Use Reopen browser. To choose another sign-in
+                      option, use Cancel.
                     </p>
                     <div className="mt-4 flex flex-col gap-2">
                       <Button
@@ -1674,7 +1806,7 @@ const Login = () => {
                         variant="primary"
                         className="w-full justify-center"
                         isLoading={isStartingDesktopAuth}
-                        disabled={isStartingDesktopAuth || !pendingDesktopAuth}
+                        disabled={isStartingDesktopAuth || isDesktopAuthPollBusy || !pendingDesktopAuth}
                         onClick={() =>
                           pendingDesktopAuth
                             ? void openDesktopBrowserUrl(pendingDesktopAuth.browserUrl)
@@ -1687,13 +1819,19 @@ const Login = () => {
                         type="button"
                         variant="secondary"
                         className="w-full justify-center"
-                        disabled={isStartingDesktopAuth}
-                        onClick={clearPendingDesktopAuth}
+                        disabled={isStartingDesktopAuth || isDesktopAuthPollBusy}
+                        onClick={() => clearPendingDesktopAuth()}
                       >
                         Cancel
                       </Button>
                     </div>
                   </div>
+                ) : null}
+
+                {isRestoringNativeDesktopAuth ? (
+                  <p className="mt-4 text-center text-sm text-gray-400" role="status">
+                    Checking for a saved browser sign-in…
+                  </p>
                 ) : null}
 
                 {supportsProviderAuthentication && !hasPendingDesktopAuth ? (
@@ -1748,7 +1886,7 @@ const Login = () => {
                 ) : null}
                 {!supportsProviderAuthentication && !hasPendingDesktopAuth ? (
                   <p className="mt-4 text-center text-sm text-gray-400">
-                    Google and Microsoft sign-in aren’t available in this app yet.
+                    Google and Microsoft sign-in are available for existing accounts. Create this account with email and password.
                   </p>
                 ) : null}
                 {!hasPendingDesktopAuth ? (
@@ -1908,7 +2046,7 @@ const Login = () => {
                   autoComplete="name"
                   disabled={isSignInFormFieldsLocked}
                 />
-                {supportsProviderAuthentication ? (
+                {supportsCreateChurchProviderAuthentication ? (
                   <div className="mt-4 grid grid-cols-1 gap-2">
                   <Button
                     type="button"
@@ -1949,7 +2087,7 @@ const Login = () => {
                   </p>
                 )}
                 <p className="mt-3 text-center text-sm text-gray-400">
-                  {supportsProviderAuthentication
+                  {supportsCreateChurchProviderAuthentication
                     ? "Or create with email and password"
                     : "Create your account with email and password"}
                 </p>

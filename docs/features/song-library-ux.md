@@ -2,7 +2,7 @@
 
 **Contract status:** Confirmed product intent
 
-**Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026, and the Phase 3 Mobile & Song Library UX Improvements request, December 6, 2026.
+**Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026; the Phase 3 request, December 6, 2026; and the Phase 5 request, December 7, 2026.
 
 **Last reviewed:** 2026-12-07
 
@@ -82,9 +82,23 @@ The December 7, 2026 Phase 4 request confirms the following editing behavior whi
 - **Exact interrupted Song V2 intent:** A resumed partial write is tied to the same song, owner/database, saved baseline, and edited intent. Previously acknowledged writer steps are not repeated. A changed baseline or edit requires conflict review, and local recovery remains intact when retry or recovery storage fails. No song schema change is introduced.
 - **Attachment owner checkpoint:** Direct service-plan attachment revalidates account, church, permission, route/dialog session, and operation identity immediately after each awaited recovery checkpoint and before each plan write, including after a conflict rebase.
 - **Overlay ownership:** Ordinary app dialogs remain below floating-window surfaces; editor-owned and nested dialogs use the editor or floating-window overlay host. Existing focus, dropdown, context-menu, backdrop, busy-state, and presentation behavior remains under the shared Modal and overlay conventions.
-- **Attachment lock support:** Attachment recovery requires Web Locks in a secure context and fails closed when the capability is missing. Current supported native minimums include WebView versions without Web Locks, so this remains an explicit Phase 5 runtime-support decision; do not substitute a localStorage lock. See the Phase 4 roadmap for platform evidence and the IndexedDB migration option.
+- **Attachment recovery storage:** Attachment operations use transaction-safe IndexedDB compare-and-swap revisions, not the Web Locks API. Existing localStorage v1 and v2 recovery records are copied into IndexedDB before their exact source snapshots are removed. Conflicting or changed older-window snapshots remain available for review; unreadable or unavailable recovery storage blocks the plan write with an actionable message.
 
 No song or service-plan schema change, new synchronization engine, or new general mutation framework is authorized by Phase 4.
+
+## Phase 5 additions
+
+The December 7, 2026 Phase 5 request adds native runtime support while retaining the ownership, recovery, permission, save, overlay, and presentation guarantees above:
+
+- Service-plan attachment recovery uses IndexedDB transactions and exact storage revisions so concurrent windows serialize writes without depending on Web Locks. Migration copies the existing localStorage v1 and v2 records before exact-value cleanup. Operation IDs and intent identity are retained. Conflicting migration snapshots are not discarded or silently selected.
+- Capacitor Google and Microsoft sign-in starts from the app, opens the existing hosted Firebase redirect flow in the native system-browser surface, and returns through `worshipsync://auth/callback` with only the opaque broker request ID. The broker secret remains in native secure storage; the existing one-time exchange completes the same Firebase identity and WorshipSync session. Email/password sign-in and existing provider-linking and account-collision rules remain available.
+- Browser OAuth state/nonce remains owned by Firebase's redirect SDK. Native callback parsing accepts only the registered scheme, host, path, and one request-ID parameter. The client checks that ID against its persisted pending operation before polling. Email verification preserves the same current-account flow and keeps resend secrets in secure storage.
+- Provider buttons are enabled for native existing-account sign-in. Native new-church creation and invite acceptance keep their existing supported email/password route; native invite acceptance directs an existing provider account to sign in first and return to the invite.
+- Native back follows the active overlay stack: a nested dialog gets the first Escape, a busy dialog consumes back while it blocks dismissal, and editor exit continues through the existing unsaved-change guard. Creation and picker flows retain their current draft and history behavior.
+- Capacitor app-resume and URL-open callbacks restore the secure pending authentication operation. External resource links opened through the shared helper use the native browser plugin; browser and Electron handling remain on their existing paths.
+- The runtime verification record distinguishes code checks, builds, installed runtimes, exercised journeys, and unavailable platforms. Responsive browser results do not stand in for Android WebView, iOS, PWA, or Electron execution.
+
+No song or service-plan schema change, provider token in a redirect URL, new account system, synchronization engine, or general mutation framework is introduced by Phase 5.
 
 ## Product decisions
 
@@ -146,6 +160,9 @@ No song or service-plan schema change, new synchronization engine, or new genera
 | Browser/native back during song save | Keep the editor open, block repeat save/discard, and explain the pending operation | `LyricsEditor.test.tsx` |
 | Interrupted Song V2 retry no longer matches its intent | Preserve progress for review and reject retry against a changed owner, baseline, or editing snapshot | `songLibraryEditSave.test.ts`; `songV2Writer.test.ts` |
 | Attachment owner retires during an awaited recovery checkpoint | Do not initiate a plan write under the retired account, church, permission, route, dialog, or rebased workflow | `servicePlanSongQuickAttach.test.ts` |
+| Existing localStorage attachment recovery migrates | Copy v1/v2 snapshots to IndexedDB transactionally, preserve operation identity, and delete only an unchanged source value after commit | `servicePlanSongAttachmentRecovery.test.ts` |
+| Two windows update or clear the same attachment recovery | Use transaction revision compare-and-swap so a stale writer cannot replace or clear a newer operation | `servicePlanSongAttachmentRecovery.test.ts`; `AddSongToServicePlanDialog.test.tsx` |
+| Native Google/Microsoft sign-in returns to Capacitor | Accept only a matching opaque broker ID, keep its secret in secure storage, and finish the existing one-time Firebase/WorshipSync exchange | `nativeAuthCallback.test.ts`; `authStorage.test.ts`; `authDesktopBroker.test.js` |
 | App dialog composes with floating windows | Keep unrelated dialogs under floating windows and keep nested editor dialogs in their owning overlay layer | `Modal.test.tsx`; `test:e2e:song-library-responsive` |
 
 ## Implementation references
@@ -164,5 +181,9 @@ No song or service-plan schema change, new synchronization engine, or new genera
 - `client/src/components/Modal/Modal.tsx`
 - `client/src/utils/songLibraryEditRecovery.ts`
 - `client/src/utils/songLibraryEditSave.ts`
+- `client/src/pages/Login.tsx`
+- `client/src/utils/nativeAuthCallback.ts`
+- `client/src/utils/secureNativeStorage.ts`
+- `client/src/utils/platformCapabilities.ts`
 - [Manual item-library search](item-library-search.md)
 - [Song TXT import](song-txt-import.md)

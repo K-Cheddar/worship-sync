@@ -110,7 +110,10 @@ const Modal = ({
               aria-label={ariaLabel}
               {...(descriptionId ? { "aria-describedby": descriptionId } : {})}
               aria-busy={busy || undefined}
-              onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }}
+              onEscapeKeyDown={(event) => {
+                event.preventDefault();
+                if (!busy) handleClose();
+              }}
               onInteractOutside={(event) => { if (busy) event.preventDefault(); }}
               onOpenAutoFocus={() => {
                 returnFocusRef.current = ownerDocument.activeElement as HTMLElement | null;

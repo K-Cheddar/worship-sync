@@ -126,6 +126,8 @@ import {
   setPendingLinkState,
   setOperatorNameStorage,
   setPendingDesktopEmailResendState,
+  getNativePendingDesktopEmailResendState,
+  setNativePendingDesktopEmailResendState,
   setWorkstationSessionOperatorName,
   getPendingDesktopEmailResendState,
   getPendingProviderRedirectState,
@@ -144,6 +146,7 @@ import { MAX_INITIAL_SESSION_RETRIES } from "../constants";
 import { backoff } from "../utils/generalUtils";
 import {
   isElectron,
+  isCapacitorNative,
   isPackagedElectronRenderer,
   reloadElectronDisplayWindows,
   usesHumanBearerAuthentication,
@@ -3284,6 +3287,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const pendingRedirect = getPendingProviderRedirectState();
           setPendingProviderRedirectState(null);
           setPendingDesktopEmailResendState(null);
+          if (isCapacitorNative()) await setNativePendingDesktopEmailResendState(null);
           await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
@@ -3335,8 +3339,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setAuthError("");
       const auth = getHumanAuth();
       const user = auth.currentUser;
-      const desktopResend =
-        !user && isElectron() ? getPendingDesktopEmailResendState() : null;
+      const desktopResend = !user
+        ? isElectron()
+          ? getPendingDesktopEmailResendState()
+          : isCapacitorNative()
+            ? await getNativePendingDesktopEmailResendState()
+            : null
+        : null;
       if (!user && !desktopResend) {
         setAuthError(AUTH_SIGN_IN_AGAIN_MESSAGE);
         return {};
@@ -3362,6 +3371,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (response.bootstrap) {
           const completedMethod =
             consumePendingEmailCodeSignInMethod() ?? "password";
+          if (isCapacitorNative()) await setNativePendingDesktopEmailResendState(null);
           await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,

@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useNavigate } from "react-router-dom";
@@ -8,8 +9,15 @@ import type { DBItem } from "../../types";
 import type { ServicePlan, ServicePlanPayload, ServicePlanSummary } from "../../types/servicePlan";
 import { AuthApiError, getServicePlan, listServicePlans, saveServicePlan } from "../../api/auth";
 import AddSongToServicePlanDialog from "./AddSongToServicePlanDialog";
-import { saveServicePlanSongAttachmentRecovery } from "./servicePlanSongAttachmentRecovery";
+import {
+  clearServicePlanSongAttachmentRecoveriesForTests,
+  saveServicePlanSongAttachmentRecovery,
+} from "./servicePlanSongAttachmentRecovery";
 import { createServicePlanSongAttachmentIntent } from "./servicePlanSongQuickAttach";
+
+if (typeof globalThis.structuredClone !== "function") {
+  globalThis.structuredClone = ((value: unknown) => JSON.parse(JSON.stringify(value))) as typeof globalThis.structuredClone;
+}
 
 jest.mock("../../api/auth", () => ({
   AuthApiError: jest.requireActual("../../api/auth").AuthApiError,
@@ -67,23 +75,6 @@ const NavigateAwayButton = () => {
   return <button type="button" onClick={() => navigate("/other")}>Leave library</button>;
 };
 
-const createTestLockManager = (): LockManager => {
-  const queues = new Map<string, Promise<void>>();
-  return {
-    request: ((name: string, _options: LockOptions, callback: LockGrantedCallback<unknown>) => {
-      const previous = queues.get(name) ?? Promise.resolve();
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => { release = resolve; });
-      const queued = previous.then(() => gate);
-      queues.set(name, queued);
-      return previous.then(() => callback({} as Lock)).finally(() => {
-        release();
-        if (queues.get(name) === queued) queues.delete(name);
-      });
-    }) as LockManager["request"],
-  } as LockManager;
-};
-
 const renderDialog = (contextOverrides: Record<string, unknown> = {}) => render(
   <GlobalInfoContext.Provider value={createMockGlobalContext(contextOverrides) as never}>
     <MemoryRouter initialEntries={["/song-library"]}>
@@ -93,13 +84,9 @@ const renderDialog = (contextOverrides: Record<string, unknown> = {}) => render(
 );
 
 describe("AddSongToServicePlanDialog", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
-    window.localStorage.clear();
-    Object.defineProperty(window.navigator, "locks", {
-      configurable: true,
-      value: createTestLockManager(),
-    });
+    await clearServicePlanSongAttachmentRecoveriesForTests();
     Object.defineProperty(window.navigator, "onLine", { configurable: true, value: true });
     mockedListServicePlans.mockResolvedValue({ success: true, servicePlans: summaries });
     mockedGetServicePlan.mockResolvedValue({ success: true, servicePlan: servicePlan() });

@@ -12,6 +12,8 @@ import {
   getLastSignInMethod,
   getOrCreateDeviceId,
   getPendingDesktopAuthState,
+  getNativePendingDesktopAuthState,
+  getNativePendingDesktopEmailResendState,
   getPendingDesktopEmailResendState,
   getPendingLinkCredentialState,
   getPendingLinkState,
@@ -24,6 +26,8 @@ import {
   setHumanApiToken,
   setLastSignInMethod,
   setPendingDesktopAuthState,
+  setNativePendingDesktopAuthState,
+  setNativePendingDesktopEmailResendState,
   setPendingDesktopEmailResendState,
   setPendingEmailCodeSignInMethod,
   setPendingLinkCredentialState,
@@ -216,6 +220,57 @@ describe("authStorage desktop email resend handshake", () => {
     });
     setPendingDesktopEmailResendState(null);
     expect(getPendingDesktopEmailResendState()).toBeNull();
+  });
+});
+
+describe("authStorage native browser sign-in handoff", () => {
+  let sessionMock: ReturnType<typeof memoryStorage>;
+
+  beforeEach(() => {
+    mockCapacitorNative.value = true;
+    mockNativeSecureValues.clear();
+    sessionMock = memoryStorage();
+    Object.defineProperty(window, "sessionStorage", {
+      value: sessionMock,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    mockCapacitorNative.value = false;
+  });
+
+  it("stores the broker secret in native secure storage and protects a replacement request", async () => {
+    const pending = {
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+      provider: "google" as const,
+      browserUrl: "https://worshipsync.net/#/login?desktopAuthId=request-1",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      pollIntervalMs: 1500,
+    };
+    await setNativePendingDesktopAuthState(pending);
+    expect(await getNativePendingDesktopAuthState()).toEqual(pending);
+    expect(sessionMock.getItem("worshipsync_pending_desktop_auth")).toBeNull();
+
+    await setNativePendingDesktopAuthState({ ...pending, desktopAuthId: "request-2" });
+    await setNativePendingDesktopAuthState(null, "request-1");
+    expect((await getNativePendingDesktopAuthState())?.desktopAuthId).toBe("request-2");
+  });
+
+  it("stores and clears the code resend secret in secure storage", async () => {
+    await setNativePendingDesktopEmailResendState({
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+    });
+    expect(await getNativePendingDesktopEmailResendState()).toEqual({
+      desktopAuthId: "request-1",
+      desktopAuthSecret: "secret-1",
+    });
+    expect(sessionMock.getItem("worshipsync_desktop_email_resend")).toBeNull();
+    await setNativePendingDesktopEmailResendState(null);
+    expect(await getNativePendingDesktopEmailResendState()).toBeNull();
   });
 });
 

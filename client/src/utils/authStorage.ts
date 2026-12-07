@@ -35,7 +35,9 @@ const LAST_SIGN_IN_METHOD_KEY = "worshipsync_last_sign_in_method";
 const PENDING_EMAIL_CODE_SIGN_IN_METHOD_KEY =
   "worshipsync_pending_email_code_sign_in_method";
 const PENDING_DESKTOP_AUTH_KEY = "worshipsync_pending_desktop_auth";
+const NATIVE_PENDING_DESKTOP_AUTH_KEY = "worshipsync_native_pending_desktop_auth";
 const PENDING_DESKTOP_EMAIL_RESEND_KEY = "worshipsync_desktop_email_resend";
+const NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY = "worshipsync_native_desktop_email_resend";
 const PENDING_PROVIDER_REDIRECT_KEY = "worshipsync_pending_provider_redirect";
 let csrfToken = "";
 let nativeHumanApiToken: string | null = null;
@@ -391,6 +393,31 @@ export type PendingDesktopAuthState = {
   pollIntervalMs: number;
 };
 
+const parsePendingDesktopAuthState = (raw: string | null): PendingDesktopAuthState | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingDesktopAuthState>;
+    if (
+      typeof parsed.desktopAuthId !== "string" ||
+      typeof parsed.desktopAuthSecret !== "string" ||
+      typeof parsed.browserUrl !== "string" ||
+      typeof parsed.expiresAt !== "string" ||
+      typeof parsed.pollIntervalMs !== "number" ||
+      (parsed.provider !== "google" && parsed.provider !== "microsoft")
+    ) return null;
+    return {
+      desktopAuthId: parsed.desktopAuthId.trim(),
+      desktopAuthSecret: parsed.desktopAuthSecret.trim(),
+      provider: parsed.provider,
+      browserUrl: parsed.browserUrl.trim(),
+      expiresAt: parsed.expiresAt.trim(),
+      pollIntervalMs: parsed.pollIntervalMs,
+    };
+  } catch {
+    return null;
+  }
+};
+
 export const getPendingLinkState = (): PendingLinkState | null => {
   if (typeof window === "undefined") return null;
   try {
@@ -489,32 +516,32 @@ export const getPendingDesktopAuthState =
   (): PendingDesktopAuthState | null => {
     if (typeof window === "undefined") return null;
     try {
-      const raw = sessionStorage.getItem(PENDING_DESKTOP_AUTH_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw) as PendingDesktopAuthState;
-      if (
-        !parsed ||
-        typeof parsed.desktopAuthId !== "string" ||
-        typeof parsed.desktopAuthSecret !== "string" ||
-        typeof parsed.browserUrl !== "string" ||
-        typeof parsed.expiresAt !== "string" ||
-        typeof parsed.pollIntervalMs !== "number" ||
-        (parsed.provider !== "google" && parsed.provider !== "microsoft")
-      ) {
-        return null;
-      }
-      return {
-        desktopAuthId: parsed.desktopAuthId.trim(),
-        desktopAuthSecret: parsed.desktopAuthSecret.trim(),
-        provider: parsed.provider,
-        browserUrl: parsed.browserUrl.trim(),
-        expiresAt: parsed.expiresAt.trim(),
-        pollIntervalMs: parsed.pollIntervalMs,
-      };
+      return parsePendingDesktopAuthState(sessionStorage.getItem(PENDING_DESKTOP_AUTH_KEY));
     } catch {
       return null;
     }
   };
+
+export const getNativePendingDesktopAuthState = async (): Promise<PendingDesktopAuthState | null> => {
+  if (!isCapacitorNative()) return null;
+  return parsePendingDesktopAuthState(await getNativeSecureString(NATIVE_PENDING_DESKTOP_AUTH_KEY));
+};
+
+export const setNativePendingDesktopAuthState = async (
+  state: PendingDesktopAuthState | null,
+  expectedDesktopAuthId?: string,
+): Promise<void> => {
+  if (!isCapacitorNative()) throw new Error("Native sign-in state requires the Capacitor app.");
+  if (state) {
+    await setNativeSecureString(NATIVE_PENDING_DESKTOP_AUTH_KEY, JSON.stringify(state));
+    return;
+  }
+  if (expectedDesktopAuthId) {
+    const current = await getNativePendingDesktopAuthState();
+    if (current?.desktopAuthId !== expectedDesktopAuthId) return;
+  }
+  await removeNativeSecureValue(NATIVE_PENDING_DESKTOP_AUTH_KEY);
+};
 
 export const setPendingDesktopAuthState = (
   state: PendingDesktopAuthState | null,
@@ -535,6 +562,33 @@ export const setPendingDesktopAuthState = (
 export type PendingDesktopEmailResendState = {
   desktopAuthId: string;
   desktopAuthSecret: string;
+};
+
+export const getNativePendingDesktopEmailResendState = async (): Promise<PendingDesktopEmailResendState | null> => {
+  if (!isCapacitorNative()) return null;
+  try {
+    const raw = await getNativeSecureString(NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingDesktopEmailResendState>;
+    if (typeof parsed.desktopAuthId !== "string" || typeof parsed.desktopAuthSecret !== "string") return null;
+    return { desktopAuthId: parsed.desktopAuthId.trim(), desktopAuthSecret: parsed.desktopAuthSecret.trim() };
+  } catch {
+    return null;
+  }
+};
+
+export const setNativePendingDesktopEmailResendState = async (
+  state: PendingDesktopEmailResendState | null,
+): Promise<void> => {
+  if (!isCapacitorNative()) throw new Error("Native sign-in state requires the Capacitor app.");
+  if (!state) {
+    await removeNativeSecureValue(NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY);
+    return;
+  }
+  await setNativeSecureString(NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY, JSON.stringify({
+    desktopAuthId: state.desktopAuthId.trim(),
+    desktopAuthSecret: state.desktopAuthSecret.trim(),
+  }));
 };
 
 export const getPendingDesktopEmailResendState =

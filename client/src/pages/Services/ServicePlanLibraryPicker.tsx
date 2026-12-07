@@ -28,6 +28,7 @@ import {
 import { useServicePlanSongLibrary } from "./useServicePlanSongLibrary";
 import { canEditSongContent } from "../../utils/accessTiers";
 import { isCapacitorNative } from "../../utils/environment";
+import { dispatchNativeBackAsEscape } from "../../utils/nativeBackButton";
 
 /** Modal surface is dark and often portaled outside Teams `text-white` wrappers. */
 const FIELD_LABEL_CLASS = "text-neutral-100";
@@ -226,16 +227,13 @@ const ServicePlanLibraryPicker = ({
     );
     setExitPersistenceError(recovery.hasConflict || savedDraftChanged ? "conflict" : true);
   };
-  const requestCloseRef = useRef(requestClose);
-  requestCloseRef.current = requestClose;
-
   useEffect(() => {
     if (!isOpen || showCreateSong || !isCapacitorNative()) return undefined;
     let disposed = false;
     let removeListener: (() => void) | undefined;
     void import("@capacitor/app")
       .then(({ App }) => App.addListener("backButton", () => {
-        if (!pickerBusy) requestCloseRef.current();
+        dispatchNativeBackAsEscape();
       }))
       .then((handle) => {
         if (disposed) void handle.remove();
@@ -246,7 +244,7 @@ const ServicePlanLibraryPicker = ({
       disposed = true;
       removeListener?.();
     };
-  }, [isOpen, pickerBusy, showCreateSong]);
+  }, [isOpen, showCreateSong]);
 
   const attachSong = async (
     item: Parameters<typeof libraryServicePlanSongRef>[0],

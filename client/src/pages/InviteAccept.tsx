@@ -162,6 +162,7 @@ const getInviteFlowErrorMessage = (
 
 const InviteAccept = () => {
   const capabilities = getPlatformCapabilities();
+  const supportsInviteProviderAuthentication = capabilities.externalProviderAuthentication && capabilities.surface !== "capacitor";
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const context = useContext(GlobalInfoContext);
@@ -1035,7 +1036,7 @@ const InviteAccept = () => {
   };
 
   const handleProviderSignInAndAccept = async (method: "google" | "microsoft") => {
-    if (!capabilities.externalProviderAuthentication) return;
+    if (!supportsInviteProviderAuthentication) return;
     if (!token) {
       setErrorMessage("This invite link is missing its token.");
       return;
@@ -1317,7 +1318,7 @@ const InviteAccept = () => {
           </div>
         ) : (
           <form onSubmit={handleFormSubmit} noValidate>
-            {capabilities.externalProviderAuthentication ? (
+            {supportsInviteProviderAuthentication ? (
               <div className="mt-4 grid grid-cols-1 gap-2">
               <Button
                 type="button"
@@ -1346,11 +1347,13 @@ const InviteAccept = () => {
               </div>
             ) : (
               <p className="mt-4 text-center text-sm text-gray-400">
-                Google and Microsoft sign-in aren’t available in this app yet.
+                {capabilities.surface === "capacitor"
+                  ? "For Google or Microsoft, sign in to WorshipSync first, then return to this invite."
+                  : "Google and Microsoft sign-in aren’t available in this app yet."}
               </p>
             )}
             <p className="mt-3 text-center text-xs text-gray-400">
-              {capabilities.externalProviderAuthentication
+              {supportsInviteProviderAuthentication
                 ? "Or create an email/password account"
                 : "Create your account with email and password"}
             </p>

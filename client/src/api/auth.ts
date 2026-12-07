@@ -923,6 +923,7 @@ export const createHumanSession = async (
 
 export const startDesktopAuth = async (body: {
   provider: DesktopAuthProvider;
+  clientType?: "electron" | "capacitor";
   deviceId: string;
   userAgent: string;
   platform: string;

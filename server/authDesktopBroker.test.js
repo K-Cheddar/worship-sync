@@ -42,6 +42,7 @@ test("desktop/start returns handshake and desktop/status validates secret", asyn
 
   assert.equal(startRes.statusCode, 200);
   assert.equal(startRes.payload?.success, true);
+  assert.equal(startRes.payload?.clientType, "electron");
   assert.ok(startRes.payload?.desktopAuthId);
   assert.ok(startRes.payload?.desktopAuthSecret);
   assert.match(startRes.payload?.browserUrl || "", /#\/login\?/);
@@ -66,6 +67,28 @@ test("desktop/start returns handshake and desktop/status validates secret", asyn
   assert.equal(badSecretRes.statusCode, 403);
   assert.equal(badSecretRes.payload?.success, false);
   assert.match(badSecretRes.payload?.errorMessage || "", /not valid/i);
+});
+
+test("desktop/start accepts the Capacitor browser handoff and rejects unknown app types", async () => {
+  const nativeRes = createRes();
+  await authHandlers.startDesktopAuth(createReq({
+    provider: "microsoft",
+    clientType: "capacitor",
+    deviceId: "native-device-1",
+    userAgent: "android-test",
+    platform: "Android",
+  }), nativeRes);
+  assert.equal(nativeRes.statusCode, 200);
+  assert.equal(nativeRes.payload?.clientType, "capacitor");
+
+  const invalidRes = createRes();
+  await authHandlers.startDesktopAuth(createReq({
+    provider: "google",
+    clientType: "unknown-shell",
+    deviceId: "invalid-device-1",
+  }), invalidRes);
+  assert.equal(invalidRes.statusCode, 400);
+  assert.equal(invalidRes.payload?.success, false);
 });
 
 test("desktop/exchange rejects when request is not awaiting exchange", async () => {

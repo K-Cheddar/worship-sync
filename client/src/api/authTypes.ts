@@ -1118,12 +1118,15 @@ export type RedeemDisplayPairingResponse = {
 
 export type DesktopAuthStartResponse = {
   success: boolean;
+  clientType: DesktopAuthClientType;
   desktopAuthId: string;
   desktopAuthSecret: string;
   browserUrl: string;
   expiresAt: string;
   pollIntervalMs: number;
 };
+
+export type DesktopAuthClientType = "electron" | "capacitor";
 
 export type EmailCodeChallengeFields = {
   requiresEmailCode?: boolean;
@@ -1135,6 +1138,7 @@ export type EmailCodeChallengeFields = {
 export type DesktopAuthCompleteResponse = {
   success: boolean;
   status: DesktopAuthStatus;
+  clientType?: DesktopAuthClientType;
   pendingAuthId?: string | null;
   verificationEmail?: string | null;
   exchangeCode?: string | null;
