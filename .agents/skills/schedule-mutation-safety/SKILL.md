@@ -29,11 +29,11 @@ Treat every schedule write as concurrent: another click, browser, device, SSE up
 - Serialize dependent writes when later validation depends on an earlier mutation, but do not treat serialization as a substitute for atomic server writes.
 - Track saving state by slot or mutation so an older request cannot make a newer edit look complete.
 
-## Required verification
+## Race evidence
 
-Add focused coverage for both cases:
+For a changed schedule mutation, preserve focused evidence for the applicable cases:
 
 1. Two overlapping updates to different slots persist both changes.
 2. A deferred older response arrives after a newer optimistic selection; the newer selection stays visible and is saved.
 
-Also cover a clear-to-empty-array/no-microphone path when it is part of the change. Run the focused client and server tests, then client lint and strict build. State any remaining cross-device or datastore coverage gap explicitly.
+Also cover a clear-to-empty-array/no-microphone path when it is part of the change. Exercise the client or server path that changed; add both when the contract crosses both boundaries. Follow AGENTS.md for other lint, type, build, and CI checks. State any material cross-device or datastore coverage gap.
