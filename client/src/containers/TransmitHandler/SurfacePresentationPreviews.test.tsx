@@ -1,5 +1,8 @@
 import { render, screen } from "@testing-library/react";
-import { fromLegacyPresentationShape } from "../../store/presentationSlice";
+import {
+  createOutputSlot,
+  fromLegacyPresentationShape,
+} from "../../store/presentationSlice";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
 import MonitorPresentationPreview from "./MonitorPresentationPreview";
 import StreamPresentationPreview from "./StreamPresentationPreview";
@@ -75,6 +78,8 @@ describe("TransmitHandler surface previews", () => {
     toggle.mockReset();
     mockState.presentation.outputs.monitor.boardAliasId = "";
     mockState.presentation.outputs.stream.itemContentBlocked = true;
+    mockState.presentation.outputs.stream.followingOutputId = "";
+    delete mockState.presentation.outputs.out_stream;
   });
 
   it("wires projector Redux state into PresentationPreview", () => {
@@ -198,5 +203,35 @@ describe("TransmitHandler surface previews", () => {
     expect(lastPreviewProps?.streamItemContentBlocked).toBe(true);
     expect(lastPreviewProps?.showContentHiddenIndicator).toBe(true);
     expect(lastPreviewProps?.contentHiddenUnconfirmed).toBe(true);
+  });
+
+  it("previews the source's stream content blocking while its staged preview keeps destination state", () => {
+    const source = createOutputSlot("out_stream", "stream");
+    source.itemContentBlocked = false;
+    mockState.presentation.outputs.out_stream = source;
+    mockState.presentation.outputs.stream.followingOutputId = "out_stream";
+
+    const { rerender } = render(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+      />,
+    );
+
+    expect(lastPreviewProps?.streamItemContentBlocked).toBe(false);
+
+    rerender(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+        resolveOwnOutput
+      />,
+    );
+
+    expect(lastPreviewProps?.streamItemContentBlocked).toBe(true);
   });
 });

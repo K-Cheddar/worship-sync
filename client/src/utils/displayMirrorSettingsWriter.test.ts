@@ -1,5 +1,6 @@
 import type { Database } from "firebase/database";
 import type { DisplayOutput } from "./displayOutputs";
+import type { ControllerProfile } from "./controllerProfiles";
 import {
   removeDisplayMirrorOutputReferences,
   writeDisplayMirrorSource,
@@ -21,8 +22,21 @@ const outputs: DisplayOutput[] = [
   { id: "out_tvs", type: "projector", name: "TVs", order: 1, enabled: true },
   { id: "out_tv2", type: "projector", name: "TV2", order: 2, enabled: true },
   { id: "monitor", type: "monitor", name: "Monitor", order: 3, enabled: true },
+  { id: "stream", type: "stream", name: "Stream", order: 4, enabled: true },
 ];
 const destination = outputs[2];
+const auxProfile: ControllerProfile = {
+  id: "aux-lobby",
+  type: "aux-presentation",
+  name: "Lobby",
+  description: "",
+  order: 0,
+  enabled: true,
+  outputIds: [destination.id],
+  outputsConfigured: true,
+  defaultSendOutputIds: [],
+  outlineScope: "aux-lobby",
+};
 
 beforeEach(() => {
   mockValues.clear();
@@ -67,6 +81,7 @@ describe("display mirror setting writes", () => {
       "projector",
       false,
       outputs,
+      [auxProfile],
     );
     expect(saved).toEqual({ configured: true, sourceIds: ["out_tvs"], preferredSourceId: "" });
   });
@@ -77,18 +92,37 @@ describe("display mirror setting writes", () => {
       sourceIds: ["out_tvs"],
       preferredSourceId: "out_tvs",
     });
-    await writeDisplayMirrorSource(db, "church", destination, "projector", true, outputs);
+    await writeDisplayMirrorSource(db, "church", destination, "projector", true, outputs, [auxProfile]);
     expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual({
       configured: true,
       sourceIds: ["out_tvs", "projector"],
       preferredSourceId: "out_tvs",
     });
-    await writePreferredMirrorSource(db, "church", destination, "projector", outputs);
+    await writePreferredMirrorSource(db, "church", destination, "projector", outputs, [auxProfile]);
     expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual({
       configured: true,
       sourceIds: ["out_tvs", "projector"],
       preferredSourceId: "projector",
     });
+  });
+
+  it("allows a cross-profile source only after an explicit settings write", async () => {
+    const saved = await writeDisplayMirrorSource(
+      db,
+      "church",
+      destination,
+      "monitor",
+      true,
+      outputs,
+    );
+    expect(saved).toEqual({
+      configured: true,
+      sourceIds: ["monitor"],
+      preferredSourceId: "",
+    });
+    await expect(
+      writeDisplayMirrorSource(db, "church", destination, "stream", true, outputs),
+    ).resolves.toBeNull();
   });
 
   it("cleans a removed source and destination without replacing other settings", async () => {

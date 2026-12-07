@@ -10,6 +10,7 @@ import {
   updateDisplayMirrorSettingLocal,
 } from "../../store/displayMirrorSettingsSlice";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
 import type { RootState } from "../../store/store";
 import {
   normalizeDisplayMirrorSetting,
@@ -31,10 +32,17 @@ const useDisplayMirrorSettings = () => {
   const isLoaded = useSelector(selectDisplayMirrorSettingsLoaded);
   const syncedChurchId = useSelector(selectDisplayMirrorSettingsChurchId);
   const outputsLoaded = useSelector((state) => state.displayOutputs?.isLoaded ?? false);
+  const controllerProfiles = useSelector(selectControllerProfiles);
+  const controllerProfilesLoaded = useSelector((state) => state.controllerProfiles?.isLoaded ?? false);
+  const controllerProfilesChurchId = useSelector((state) => state.controllerProfiles?.syncedChurchId ?? null);
+  const outputsChurchId = useSelector((state) => state.displayOutputs?.syncedChurchId ?? null);
   const [pending, setPending] = useState<Set<string>>(() => new Set());
   const ownerRef = useRef({ churchId, firebaseDb });
   ownerRef.current = { churchId, firebaseDb };
-  const ready = !!churchId && isLoaded && syncedChurchId === churchId && outputsLoaded;
+  const ready = !!churchId &&
+    isLoaded && syncedChurchId === churchId &&
+    outputsLoaded && outputsChurchId === churchId &&
+    controllerProfilesLoaded && controllerProfilesChurchId === churchId;
 
   const save = useCallback(
     async (
@@ -53,8 +61,8 @@ const useDisplayMirrorSettings = () => {
       setPending((current) => new Set(current).add(key));
       try {
         const setting = operation === "allow"
-          ? await writeDisplayMirrorSource(firebaseDb, churchId, destination, sourceId, allowed, selectDisplayOutputs(state))
-          : await writePreferredMirrorSource(firebaseDb, churchId, destination, sourceId, selectDisplayOutputs(state));
+          ? await writeDisplayMirrorSource(firebaseDb, churchId, destination, sourceId, allowed, selectDisplayOutputs(state), controllerProfiles)
+          : await writePreferredMirrorSource(firebaseDb, churchId, destination, sourceId, selectDisplayOutputs(state), controllerProfiles);
         if (!setting) {
           showToast(SAVE_ERROR, "error");
           return false;
@@ -71,7 +79,7 @@ const useDisplayMirrorSettings = () => {
         });
       }
     },
-    [churchId, dispatch, firebaseDb, pending, ready, showToast, store],
+    [churchId, controllerProfiles, dispatch, firebaseDb, pending, ready, showToast, store],
   );
 
   const outputs = useSelector(selectDisplayOutputs);
@@ -84,10 +92,11 @@ const useDisplayMirrorSettings = () => {
             raw && typeof raw === "object" ? (raw as Record<string, unknown>)[outputId] : undefined,
             destination,
             outputs,
+            controllerProfiles,
           )
         : null;
     },
-    [outputs, raw, ready],
+    [controllerProfiles, outputs, raw, ready],
   );
 
   return {

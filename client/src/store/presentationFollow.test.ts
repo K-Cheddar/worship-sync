@@ -29,10 +29,11 @@ const baseState = (): PresentationState => {
       { id: "projector", type: "projector" },
       { id: "out_lobby", type: "projector" },
       { id: "out_cafe", type: "projector" },
+      { id: "out_monitor", type: "monitor" },
       { id: "stream", type: "stream" },
     ]),
   ) as PresentationState;
-  for (const id of ["projector", "out_lobby", "out_cafe", "stream"]) {
+  for (const id of ["projector", "out_lobby", "out_cafe", "out_monitor", "stream"]) {
     state = reducer(
       state,
       setOutputTransmitting({ outputId: id, value: true }),
@@ -259,7 +260,41 @@ describe("one-hop guarantees", () => {
     expect(selectOutputFollowing(wrap(state), "out_lobby")).toBe("");
   });
 
-  it("refuses to follow a different render profile", () => {
+  it("allows a Monitor to render a Projector's current presentation", () => {
+    let state = baseState();
+    state = send(state, "Projector source", ["projector"]);
+    state = follow(state, "out_monitor", "projector");
+    const effective = selectResolvedOutputSlot(wrap(state), "out_monitor");
+    expect(effective.id).toBe("projector");
+    expect(effective.type).toBe("projector");
+    expect(effective.info.displayType).toBe("projector");
+    expect(selectOutputFollowing(wrap(state), "out_monitor")).toBe("projector");
+  });
+
+  it("allows a Projector to render the Monitor's full presentation state", () => {
+    let state = baseState();
+    state = reducer(
+      state,
+      updatePresentation({
+        ...slide("Monitor source"),
+        nextSlide: {
+          type: "Verse",
+          id: "next-slide",
+          name: "Next",
+          boxes: [{ words: "Next", width: 100, height: 100 }],
+        },
+        outputIds: ["out_monitor"],
+      }),
+    ) as PresentationState;
+    state = follow(state, "out_lobby", "out_monitor");
+    const effective = selectResolvedOutputSlot(wrap(state), "out_lobby");
+    expect(effective.id).toBe("out_monitor");
+    expect(effective.type).toBe("monitor");
+    expect(effective.info.displayType).toBe("monitor");
+    expect(effective.info.nextSlide?.name).toBe("Next");
+  });
+
+  it("refuses cross-profile Stream mirroring", () => {
     let state = baseState();
     state = follow(state, "out_lobby", "stream");
     expect(selectOutputFollowing(wrap(state), "out_lobby")).toBe("");
@@ -305,6 +340,21 @@ describe("follow state syncs between clients", () => {
     expect(selectResolvedOutputSlot(wrap(state), "out_lobby").info.name).toBe(
       "Sermon",
     );
+  });
+
+  it("applies an authorized cross-profile relation without converting the source slot", () => {
+    let state = baseState();
+    state = send(state, "Projector source", ["projector"]);
+    state = reducer(
+      state,
+      updateOutputsFromRemote({
+        out_monitor: { type: "monitor", followingOutputId: "projector" },
+      }),
+    ) as PresentationState;
+    const effective = selectResolvedOutputSlot(wrap(state), "out_monitor");
+    expect(effective.type).toBe("projector");
+    expect(effective.info.displayType).toBe("projector");
+    expect(selectOutputSlot(wrap(state), "out_monitor").type).toBe("monitor");
   });
 
   it("applies a remote unfollow", () => {

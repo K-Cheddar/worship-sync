@@ -137,6 +137,7 @@ const loadStoreWithPresentationSync = (
     jest.doMock("../context/globalInfo", () => ({
       globalFireDbInfo,
       globalHostId: "host-123",
+      getWriteAuthorityRevision: () => 0,
     }));
     jest.doMock("firebase/database", () => ({
       ref: refMock,
@@ -8242,11 +8243,11 @@ describe("store module", () => {
     expect(updateMock).toHaveBeenCalledTimes(1);
     expect(updateMock).toHaveBeenCalledWith(
       "churches/church-main/data/presentation",
-      {
+      expect.objectContaining({
         projectorInfo: expect.objectContaining({
           name: "Projector only update",
         }),
-      },
+      }),
     );
     expect(localStorage.getItem("monitorInfo")).toBe(
       JSON.stringify(staleMonitor),
@@ -8268,14 +8269,12 @@ describe("store module", () => {
       writePresentationSnapshotToFirebase(store.getState()),
     ).resolves.toBe(true);
 
-    // Each snapshot now updates both the legacy built-in values and the
-    // versioned output metadata used by compatible mirror receivers. The first
-    // legacy write rejects, then the retry sends legacy plus output metadata.
-    expect(updateMock).toHaveBeenCalledTimes(3);
+    // Legacy fields and output metadata use one atomic multi-path update. The
+    // first write rejects, and the retry includes both scopes together.
+    expect(updateMock).toHaveBeenCalledTimes(2);
     expect(updateMock.mock.calls.map(([path]) => path)).toEqual([
       "churches/church-main/data/presentation",
       "churches/church-main/data/presentation",
-      "churches/church-main/data/presentation/outputs",
     ]);
   });
 

@@ -4,7 +4,6 @@ import {
   useWindowKeyForSurface,
 } from "../hooks/useOutputForSurface";
 import {
-  selectOutputSlot,
   selectResolvedOutputSlot,
 } from "../store/presentationSlice";
 import DisplayWindow from "../components/DisplayWindow/DisplayWindow";
@@ -22,7 +21,8 @@ const Stream = () => {
     (state) => selectResolvedOutputSlot(state, output.id, "stream").prevInfo,
   );
   const streamItemContentBlocked = useSelector(
-    (state) => selectOutputSlot(state, output.id, "stream").itemContentBlocked,
+    (state) =>
+      selectResolvedOutputSlot(state, output.id, "stream").itemContentBlocked,
   );
   const streamTimer = useSelector((state) =>
     state.timers.timers.find((timer) => timer.id === streamInfo.timerId),

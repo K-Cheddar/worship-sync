@@ -66,6 +66,11 @@ const MonitorPresentationPreview = memo(
     const monitorBoardAliasId = useSelector(
       (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).boardAliasId,
     );
+    const renderProfileOutputId = useSelector((state) =>
+      (resolveOwnOutput
+        ? selectOutputSlot(state, outputId, "monitor")
+        : selectResolvedOutputSlot(state, outputId, "monitor")).id,
+    );
 
     return (
       <PresentationPreview
@@ -90,7 +95,11 @@ const MonitorPresentationPreview = memo(
         suspendPreviewMedia={suspendPreviewMedia}
         previewOverride={
           monitorBoardAliasId ? (
-            <ScaledBoardPreview aliasId={monitorBoardAliasId} />
+            <ScaledBoardPreview
+              aliasId={monitorBoardAliasId}
+              outputId={outputId}
+              renderProfileOutputId={renderProfileOutputId}
+            />
           ) : undefined
         }
       />

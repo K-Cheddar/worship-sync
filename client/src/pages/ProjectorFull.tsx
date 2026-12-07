@@ -24,6 +24,9 @@ const ProjectorFull = () => {
     (state) =>
       selectResolvedOutputSlot(state, output.id, "projector").boardAliasId,
   );
+  const renderProfileOutputId = useSelector(
+    (state) => selectResolvedOutputSlot(state, output.id, "projector").id,
+  );
   const projectorTimer = useSelector((state) =>
     state.timers.timers.find((timer) => timer.id === projectorInfo.timerId),
   );
@@ -47,7 +50,7 @@ const ProjectorFull = () => {
   // This is the route Electron opens, so the board swap has to happen here too
   // — not only on the windowed /projector.
   if (boardAliasId) {
-    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} />;
+    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} renderProfileOutputId={renderProfileOutputId} />;
   }
 
   // Delegates rather than re-implementing the surface. This route is what

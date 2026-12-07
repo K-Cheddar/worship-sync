@@ -81,4 +81,41 @@ describe("FullscreenPresentation", () => {
     expect(displayWindowProps.time).toBe(12345);
     expect(displayWindowProps.prevTime).toBe(12000);
   });
+
+  it("keeps destination identity while using the mirrored Projector profile on a Monitor route", async () => {
+    render(
+      <MemoryRouter>
+        <FullscreenPresentation
+          outputId="monitor"
+          displayInfo={{ displayType: "projector", slide: { boxes: [{ words: "Main" }] } } as any}
+          prevDisplayInfo={{ displayType: "projector", slide: null } as any}
+        />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(displayWindowProps?.displayType).toBe("projector"));
+    expect(displayWindowProps.outputId).toBe("monitor");
+    expect(displayWindowProps.monitorLayoutMode).toBe("content-only");
+  });
+
+  it("uses the Monitor profile and full layout on a Projector route", async () => {
+    render(
+      <MemoryRouter>
+        <FullscreenPresentation
+          outputId="projector"
+          displayInfo={{
+            displayType: "monitor",
+            slide: { boxes: [{ words: "Stage" }] },
+            nextSlide: { boxes: [{ words: "Next" }] },
+          } as any}
+          prevDisplayInfo={{ displayType: "monitor", slide: null } as any}
+        />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(displayWindowProps?.displayType).toBe("monitor"));
+    expect(displayWindowProps.outputId).toBe("projector");
+    expect(displayWindowProps.monitorLayoutMode).toBe("full-monitor");
+    expect(displayWindowProps.nextBoxes).toEqual([{ words: "Next" }]);
+  });
 });

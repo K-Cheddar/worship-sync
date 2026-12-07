@@ -19,6 +19,7 @@ import {
   supportsBoardTakeover,
 } from "../utils/displayOutputs";
 import { normalizeLocalVideoInput } from "../utils/localVideoInput";
+import { isSupportedDisplayMirrorTypePair } from "../utils/displayMirrorCompatibility";
 import type { LocalImageReferencePatch } from "../utils/localImageAssets";
 import {
   replaceMediaReferencesInPresentation as replaceMediaReferencesInPresentationData,
@@ -151,7 +152,7 @@ export type PresentationState = {
   /** Keyed by display output id; see `utils/displayOutputs`. */
   outputs: Record<string, OutputSlot>;
   /** Local request state only; never included in presentation sync payloads. */
-  pendingMirrorChanges: Record<string, boolean>;
+  pendingMirrorChanges: Record<string, string>;
 };
 
 /** Blank presentation for a surface. Stream carries its overlay lane slots. */
@@ -233,23 +234,25 @@ export const createOutputSlot = (
 const normalizeRemoteMirrorSnapshot = (
   value: unknown,
   sourceId: string,
-  expectedType: PushOutputType,
+  destinationType: PushOutputType,
 ): MirrorOutputSnapshot | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const raw = value as Record<string, unknown>;
   const snapshotInfo = raw.info as Record<string, unknown> | undefined;
+  const sourceType = raw.type;
   if (
     raw.id !== sourceId ||
-    raw.type !== expectedType ||
+    (sourceType !== "projector" && sourceType !== "monitor" && sourceType !== "stream") ||
+    !isSupportedDisplayMirrorTypePair(destinationType, sourceType) ||
     !snapshotInfo ||
     typeof snapshotInfo !== "object" ||
     Array.isArray(snapshotInfo) ||
     (snapshotInfo.displayType !== undefined &&
-      snapshotInfo.displayType !== expectedType)
+      snapshotInfo.displayType !== sourceType)
   ) return undefined;
   return {
     id: sourceId,
-    type: expectedType,
+    type: sourceType,
     info: raw.info as Presentation,
     prevInfo:
       raw.prevInfo && typeof raw.prevInfo === "object" && !Array.isArray(raw.prevInfo)
@@ -1130,8 +1133,7 @@ export const presentationSlice = createSlice({
      * a chain or spin on a cycle:
      *
      * - a display cannot follow itself;
-     * - it can only follow a display of the same render profile, since a
-     *   projector payload has nothing sensible to put on a stream;
+     * - the shared render-profile policy must allow the destination and source;
      * - it cannot follow a display that is itself following;
      * - a display that others are following cannot start following.
      *
@@ -1141,7 +1143,12 @@ export const presentationSlice = createSlice({
      */
     setOutputFollowing: (
       state,
-      action: PayloadAction<{ outputId: string; followingOutputId: string; followingOutputName?: string }>,
+      action: PayloadAction<{
+        outputId: string;
+        followingOutputId: string;
+        followingOutputName?: string;
+        controllerId?: string;
+      }>,
     ) => {
       const slot = state.outputs[action.payload.outputId];
       if (!slot) return;
@@ -1166,7 +1173,7 @@ export const presentationSlice = createSlice({
       if (sourceId === slot.id) return;
       const source = state.outputs[sourceId];
       if (!source) return;
-      if (source.type !== slot.type) return;
+      if (!isSupportedDisplayMirrorTypePair(slot.type, source.type)) return;
       if (source.followingOutputId) return;
       if (
         Object.values(state.outputs).some(
@@ -1197,12 +1204,20 @@ export const presentationSlice = createSlice({
     },
     setOutputMirrorPending: (
       state,
-      action: PayloadAction<{ outputId: string; pending: boolean }>,
+      action: PayloadAction<{
+        outputId: string;
+        pending: boolean;
+        operationId?: string;
+      }>,
     ) => {
       if (action.payload.pending) {
-        state.pendingMirrorChanges[action.payload.outputId] = true;
+        state.pendingMirrorChanges[action.payload.outputId] =
+          action.payload.operationId ?? "pending";
       } else {
-        delete state.pendingMirrorChanges[action.payload.outputId];
+        const current = state.pendingMirrorChanges[action.payload.outputId];
+        if (!action.payload.operationId || current === action.payload.operationId) {
+          delete state.pendingMirrorChanges[action.payload.outputId];
+        }
       }
     },
     captureOutputMirrorHold: (
@@ -1218,7 +1233,7 @@ export const presentationSlice = createSlice({
       if (
         !slot ||
         slot.followingOutputId !== action.payload.followingOutputId ||
-        slot.type !== action.payload.snapshot.type
+        !isSupportedDisplayMirrorTypePair(slot.type, action.payload.snapshot.type)
       ) return;
       slot.followingOutputName = action.payload.followingOutputName;
       slot.followingSnapshot = action.payload.snapshot;
@@ -2336,7 +2351,12 @@ export const presentationSlice = createSlice({
               const hasFollowers = Object.values(state.outputs).some(
                 (other) => other.followingOutputId === id,
               );
-              if (source && source.type === builtIn.type && !source.followingOutputId && !hasFollowers) {
+              if (
+                source &&
+                isSupportedDisplayMirrorTypePair(builtIn.type, source.type) &&
+                !source.followingOutputId &&
+                !hasFollowers
+              ) {
                 builtIn.followingOutputId = next;
                 builtIn.followingOutputName = data.followingOutputName ?? source.info.name ?? source.id;
                 builtIn.followingSnapshot = snapshot;
@@ -2510,7 +2530,7 @@ export const presentationSlice = createSlice({
             );
             if (
               source &&
-              source.type === slot.type &&
+              isSupportedDisplayMirrorTypePair(slot.type, source.type) &&
               !source.followingOutputId &&
               !hasFollowers
             ) {
@@ -3003,7 +3023,11 @@ export const selectResolvedOutputSlot = (
   const source = state.presentation.outputs[slot.followingOutputId];
   // A source that vanished or changed profile falls back to this display's own
   // content, which is still current — see the OutputSlot docs.
-  if (!source || source.id === slot.id || source.type !== slot.type) {
+  if (
+    !source ||
+    source.id === slot.id ||
+    !isSupportedDisplayMirrorTypePair(slot.type, source.type)
+  ) {
     return slot;
   }
   return source;
@@ -3018,7 +3042,7 @@ export const selectOutputFollowing = (
 export const selectOutputMirrorPending = (
   state: WithPresentation,
   outputId: string,
-): boolean => state?.presentation?.pendingMirrorChanges?.[outputId] ?? false;
+): boolean => Boolean(state?.presentation?.pendingMirrorChanges?.[outputId]);
 
 export const selectOutputFollowingName = (
   state: WithPresentation,

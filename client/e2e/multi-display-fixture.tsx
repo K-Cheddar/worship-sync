@@ -1,22 +1,30 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { Provider } from "react-redux";
+import "../src/index.css";
 import { initializeApp } from "firebase/app";
 import {
   connectDatabaseEmulator,
   get,
   getDatabase,
+  onValue,
   ref,
   set,
 } from "firebase/database";
 import TransmitHandler from "../src/containers/TransmitHandler/TransmitHandler";
+import DisplayWindow from "../src/components/DisplayWindow/DisplayWindow";
+import { useSelector } from "../src/hooks";
+import { getVideoBackgroundMediaKey } from "../src/utils/videoBackgroundPlayback";
+import type { Box, MediaType, VideoBackgroundPlaybackCue } from "../src/types";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext, globalFireDbInfo } from "../src/context/globalInfo";
 import ActiveControllerContext from "../src/context/activeController";
-import { setControllerProfilesFromRemote } from "../src/store/controllerProfilesSlice";
+import { setControllerProfilesForChurch } from "../src/store/controllerProfilesSlice";
 import { setDisplayMirrorSettingsForChurch } from "../src/store/displayMirrorSettingsSlice";
-import { setDisplayOutputsFromRemote } from "../src/store/displayOutputsSlice";
+import { setDisplayOutputsForChurch } from "../src/store/displayOutputsSlice";
 import {
+  selectOutputSlot,
+  selectResolvedOutputSlot,
   updateMonitorFromRemote,
   setOutputTransmitting,
   updateProjectorFromRemote,
@@ -45,9 +53,80 @@ globalFireDbInfo.user = "isolated-fixture";
 globalFireDbInfo.isConnected = true;
 globalFireDbInfo.canWriteSongContent = true;
 globalFireDbInfo.writeCapabilities.presentation = true;
+
+const createFixtureVideoUrl = async () => {
+  if (
+    typeof MediaRecorder === "undefined" ||
+    typeof HTMLCanvasElement.prototype.captureStream !== "function"
+  ) {
+    throw new Error("This browser runtime cannot create the isolated video fixture.");
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 180;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Could not create the video fixture canvas.");
+  const stream = canvas.captureStream(12);
+  const mimeType = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+    .find((candidate) => MediaRecorder.isTypeSupported(candidate));
+  if (!mimeType) throw new Error("No supported video fixture codec is available.");
+  const recorder = new MediaRecorder(stream, { mimeType });
+  const chunks: Blob[] = [];
+  const recording = new Promise<Blob>((resolve, reject) => {
+    recorder.addEventListener("dataavailable", (event) => {
+      if (event.data.size > 0) chunks.push(event.data);
+    });
+    recorder.addEventListener("error", (event) => reject(event.error), { once: true });
+    recorder.addEventListener("stop", () => {
+      resolve(new Blob(chunks, { type: recorder.mimeType }));
+    }, { once: true });
+  });
+  recorder.start(250);
+  await new Promise<void>((resolve) => {
+    let frame = 0;
+    const drawFrame = () => {
+      context.fillStyle = frame % 2 === 0 ? "#1261a0" : "#7c3aed";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#ffffff";
+      context.font = "28px sans-serif";
+      context.fillText(`Video frame ${frame}`, 20, 90);
+      frame += 1;
+      if (frame >= 60) {
+        recorder.stop();
+        resolve();
+        return;
+      }
+      window.setTimeout(drawFrame, 1000 / 12);
+    };
+    drawFrame();
+  });
+  const blob = await recording;
+  stream.getTracks().forEach((track) => track.stop());
+  return URL.createObjectURL(blob);
+};
+const fixtureVideoUrl = await createFixtureVideoUrl();
 const outputs = [
-  { id: "projector", type: "projector", name: "Sanctuary", order: 0, enabled: true },
-  { id: "monitor", type: "monitor", name: "Stage", order: 1, enabled: true },
+  {
+    id: "projector",
+    type: "projector",
+    name: "Sanctuary",
+    order: 0,
+    enabled: true,
+    settings: { showClock: false, showTimer: false, showBackground: true },
+  },
+  {
+    id: "monitor",
+    type: "monitor",
+    name: "Stage",
+    order: 1,
+    enabled: true,
+    settings: {
+      showClock: true,
+      showTimer: true,
+      showNextSlide: true,
+      showBackground: false,
+    },
+  },
   { id: "stream", type: "stream", name: "Livestream", order: 2, enabled: true },
   { id: "out_tvs", type: "projector", name: "TVs", order: 3, enabled: true },
   { id: "out_tv2", type: "projector", name: "TV2", order: 4, enabled: true },
@@ -77,20 +156,76 @@ const profiles = [
   },
 ];
 const mirrorSettings = {
-  out_tvs: { configured: true, sourceIds: ["projector"], preferredSourceId: "projector" },
+  monitor: { configured: true, sourceIds: ["projector"], preferredSourceId: "projector" },
+  out_tvs: { configured: true, sourceIds: ["projector", "monitor"], preferredSourceId: "projector" },
   out_tv2: { configured: true, sourceIds: ["projector", "out_tvs"], preferredSourceId: "projector" },
 };
-const info = (name: string, time: number) => ({
-  displayType: "projector",
+const box = (id: string, words: string): Box => ({
+  id,
+  words,
+  width: 1920,
+  height: 1080,
+  x: 0,
+  y: 0,
+  fontSize: 100,
+  fontColor: "#ffffff",
+  align: "center" as const,
+});
+const info = (name: string, time: number, displayType: "projector" | "monitor" | "stream" = "projector") => ({
+  displayType,
   type: "song",
   name,
-  slide: { id: `${name.toLowerCase().replaceAll(" ", "-")}-slide`, name, type: "Verse", boxes: [] },
+  slide: {
+    id: `${name.toLowerCase().replaceAll(" ", "-")}-slide`,
+    name,
+    type: "Verse",
+    boxes: [box(`${name}-current`, name)],
+  },
+  nextSlide: displayType === "monitor"
+    ? {
+        id: `${name.toLowerCase().replaceAll(" ", "-")}-next-slide`,
+        name: `Next ${name}`,
+        type: "Verse",
+        boxes: [box(`${name}-next`, `Next ${name}`)],
+      }
+    : null,
   time,
 });
 const presentationOutputs = Object.fromEntries([
-  ["projector", { type: "projector", info: info("Sanctuary message", 1), isTransmitting: true }],
-  ["monitor", { type: "monitor", info: { ...info("Stage message", 2), displayType: "monitor" }, isTransmitting: true }],
-  ["stream", { type: "stream", info: { ...info("Livestream message", 3), displayType: "stream" }, isTransmitting: true }],
+  ["projector", (() => {
+    const projectorInfo = info("Sanctuary message", 1);
+    const videoMedia = {
+      path: "",
+      createdAt: "",
+      updatedAt: "",
+      format: "webm",
+      height: 180,
+      width: 320,
+      name: "Isolated mirroring test video",
+      publicId: "multi-display-test-video",
+      type: "video",
+      id: "multi-display-test-video",
+      background: fixtureVideoUrl,
+      thumbnail: "",
+    } satisfies MediaType;
+    projectorInfo.slide.boxes[0] = {
+      ...projectorInfo.slide.boxes[0],
+      mediaInfo: videoMedia,
+    };
+    const mediaKey = getVideoBackgroundMediaKey(videoMedia);
+    const videoPlayback: VideoBackgroundPlaybackCue = {
+      mediaKey: mediaKey!,
+      positionSeconds: 0,
+      paused: false,
+      loop: true,
+      atServerMs: Date.now(),
+      generation: 1,
+      applySeek: true,
+    };
+    return { type: "projector", info: { ...projectorInfo, videoPlayback }, isTransmitting: true };
+  })()],
+  ["monitor", { type: "monitor", info: info("Stage message", 2, "monitor"), isTransmitting: true }],
+  ["stream", { type: "stream", info: info("Livestream message", 3, "stream"), isTransmitting: true }],
   ["out_tvs", { type: "projector", info: info("TVs staged message", 4), isTransmitting: true }],
   ["out_tv2", { type: "projector", info: info("TV2 staged message", 5), isTransmitting: true }],
 ].map(([id, output]) => [id, { ...output, followingOutputId: "", followingOutputName: "" }]));
@@ -102,8 +237,8 @@ await Promise.all([
   set(ref(firebaseDb, `${dataPath}/presentation/outputs`), presentationOutputs),
 ]);
 store.dispatch({ type: "RESET" });
-store.dispatch(setDisplayOutputsFromRemote(outputs));
-store.dispatch(setControllerProfilesFromRemote(profiles));
+store.dispatch(setDisplayOutputsForChurch({ churchId, data: outputs }));
+store.dispatch(setControllerProfilesForChurch({ churchId, data: profiles }));
 store.dispatch(setDisplayMirrorSettingsForChurch({
   churchId,
   data: mirrorSettings,
@@ -112,6 +247,12 @@ store.dispatch(updateProjectorFromRemote(presentationOutputs.projector.info));
 store.dispatch(updateMonitorFromRemote(presentationOutputs.monitor.info));
 store.dispatch(updateStreamFromRemote(presentationOutputs.stream.info));
 store.dispatch(updateOutputsFromRemote(presentationOutputs));
+onValue(ref(firebaseDb, `${dataPath}/presentation/outputs`), (snapshot) => {
+  const remoteOutputs = snapshot.val();
+  if (remoteOutputs && typeof remoteOutputs === "object") {
+    store.dispatch(updateOutputsFromRemote(remoteOutputs));
+  }
+});
 for (const output of outputs) {
   store.dispatch(setOutputTransmitting({ outputId: output.id, value: true }));
 }
@@ -119,6 +260,46 @@ store.dispatch(setOutputTransmitting({ outputId: "out_tv2", value: false }));
 
 const globalInfo = { firebaseDb, churchId, churchName: "Fixture church" };
 const root = createRoot(document.getElementById("root")!);
+
+const FixtureDisplaySurface = ({
+  outputId,
+  fallbackType,
+}: {
+  outputId: string;
+  fallbackType: "projector" | "monitor";
+}) => {
+  const ownSlot = useSelector((state) => selectOutputSlot(state, outputId, fallbackType));
+  const renderSlot = useSelector((state) => selectResolvedOutputSlot(state, outputId, fallbackType));
+  const displayInfo = renderSlot.info;
+  const displayType = displayInfo.displayType as "projector" | "monitor";
+  return (
+    <section
+      data-testid={`fixture-display-${outputId}`}
+      data-output-id={outputId}
+      data-live={String(ownSlot.isTransmitting)}
+      data-render-profile={renderSlot.type}
+      data-render-source={renderSlot.id}
+      data-rendered-name={displayInfo.name}
+      className="w-[640px] max-w-full overflow-hidden border border-white/30 bg-black"
+    >
+      <DisplayWindow
+        outputId={outputId}
+        displayType={displayType}
+        boxes={displayInfo.slide?.boxes ?? []}
+        prevBoxes={renderSlot.prevInfo.slide?.boxes ?? []}
+        nextBoxes={displayInfo.nextSlide?.boxes ?? []}
+        prevNextBoxes={renderSlot.prevInfo.nextSlide?.boxes ?? []}
+        time={displayInfo.time}
+        prevTime={renderSlot.prevInfo.time}
+        showClockTimer
+        shouldAnimate={false}
+        shouldPlayVideo
+        monitorLayoutMode={displayType === "monitor" ? "full-monitor" : "content-only"}
+        videoPlayback={displayInfo.videoPlayback}
+      />
+    </section>
+  );
+};
 
 const FixtureApp = () => {
   const [controllerId, setControllerId] = useState("controller_tvs");
@@ -143,6 +324,15 @@ const FixtureApp = () => {
               </div>
               <TransmitHandler />
             </main>
+            <div
+              aria-label="Mounted live displays"
+              className="grid grid-cols-2 gap-3"
+              style={{ position: "fixed", top: "1000px", left: 0, width: "1280px" }}
+            >
+              <FixtureDisplaySurface outputId="monitor" fallbackType="monitor" />
+              <FixtureDisplaySurface outputId="projector" fallbackType="projector" />
+              <FixtureDisplaySurface outputId="out_tvs" fallbackType="projector" />
+            </div>
           </ActiveControllerContext.Provider>
         </ControllerInfoContext.Provider>
       </GlobalInfoContext.Provider>

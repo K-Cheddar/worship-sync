@@ -2,7 +2,9 @@ import Select from "../../components/Select/Select";
 import Toggle from "../../components/Toggle/Toggle";
 import { useSelector } from "../../hooks";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { DISPLAY_OUTPUT_TYPE_LABELS } from "../../utils/displayOutputs";
 import type { DisplayOutput } from "../../utils/displayOutputs";
+import { isSupportedDisplayMirrorTypePair } from "../../utils/displayMirrorCompatibility";
 import useDisplayMirrorSettings from "./useDisplayMirrorSettings";
 
 const DisplayMirrorSources = ({ output }: { output: DisplayOutput }) => {
@@ -10,7 +12,10 @@ const DisplayMirrorSources = ({ output }: { output: DisplayOutput }) => {
   const mirror = useDisplayMirrorSettings();
   const setting = mirror.settings(output.id);
   const eligible = outputs.filter(
-    (candidate) => candidate.id !== output.id && candidate.enabled && candidate.type === output.type,
+    (candidate) =>
+      candidate.id !== output.id &&
+      candidate.enabled &&
+      isSupportedDisplayMirrorTypePair(output.type, candidate.type),
   );
   if (eligible.length === 0 && !setting?.sourceIds.length) return null;
 
@@ -25,11 +30,11 @@ const DisplayMirrorSources = ({ output }: { output: DisplayOutput }) => {
           {eligible.map((source) => (
             <Toggle
               key={source.id}
-              label={source.name}
+              label={`${source.name} (${DISPLAY_OUTPUT_TYPE_LABELS[source.type]})`}
               labelClassName="text-xs"
               value={setting?.sourceIds.includes(source.id) ?? false}
               disabled={!mirror.ready || !output.enabled || mirror.isPending(output.id)}
-              aria-label={`Allow ${output.name} to mirror ${source.name}`}
+              aria-label={`Allow ${output.name} to mirror ${source.name} (${DISPLAY_OUTPUT_TYPE_LABELS[source.type]})`}
               onChange={(allowed) => void mirror.allowSource(output.id, source.id, allowed)}
             />
           ))}
@@ -42,14 +47,14 @@ const DisplayMirrorSources = ({ output }: { output: DisplayOutput }) => {
           value={setting.preferredSourceId}
           options={[
             { value: "", label: "First allowed source" },
-            ...eligible.filter((source) => setting.sourceIds.includes(source.id)).map((source) => ({ value: source.id, label: source.name })),
+            ...eligible.filter((source) => setting.sourceIds.includes(source.id)).map((source) => ({ value: source.id, label: `${source.name} (${DISPLAY_OUTPUT_TYPE_LABELS[source.type]})` })),
           ]}
           disabled={!mirror.ready || !output.enabled || mirror.isPending(output.id)}
           onChange={(sourceId) => void mirror.setPreferred(output.id, sourceId)}
         />
       )}
       {!output.enabled && <p className="mt-1 text-[11px] text-gray-400">Enable this display to edit its mirror sources.</p>}
-      <p className="mt-1 text-[10px] text-gray-400">Mirroring is available between enabled displays of the same type.</p>
+      <p className="mt-1 text-[10px] text-gray-400">Projectors and monitors can mirror each other. Streams can mirror other streams.</p>
     </section>
   );
 };

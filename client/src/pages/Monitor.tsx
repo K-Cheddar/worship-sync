@@ -60,12 +60,16 @@ const Monitor = () => {
   const monitorBoardAliasId = useSelector(
     (state) => selectResolvedOutputSlot(state, output.id, "monitor").boardAliasId,
   );
+  const renderProfileOutputId = useSelector(
+    (state) => selectResolvedOutputSlot(state, output.id, "monitor").id,
+  );
 
   if (monitorBoardAliasId) {
     return (
       <DisplayBoardTakeover
         aliasId={monitorBoardAliasId}
         outputId={output.id}
+        renderProfileOutputId={renderProfileOutputId}
       />
     );
   }

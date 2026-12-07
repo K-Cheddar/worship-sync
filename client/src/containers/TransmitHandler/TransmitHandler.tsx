@@ -38,6 +38,7 @@ import {
 import { getQuickLinksForOutput } from "../../utils/quickLinksForOutput";
 import { QuickLinkType } from "../../types";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
 import { useActiveControllerProfile } from "../../context/activeController";
 import { getControllerOutputs } from "../../utils/controllerProfiles";
 import MirrorDisplayTile from "../../components/MirrorDisplay/MirrorDisplayTile";
@@ -105,12 +106,22 @@ const TransmitHandler = ({
   // what keeps an auxiliary controller from showing — or arming — a display
   // that belongs to someone else.
   const displayOutputs = useSelector(selectDisplayOutputs);
+  const displayOutputsLoaded = useSelector((state) => state.displayOutputs?.isLoaded ?? false);
+  const displayOutputsChurchId = useSelector((state) => state.displayOutputs?.syncedChurchId ?? null);
+  const controllerProfiles = useSelector(selectControllerProfiles);
+  const controllerProfilesLoaded = useSelector((state) => state.controllerProfiles?.isLoaded ?? false);
+  const controllerProfilesChurchId = useSelector((state) => state.controllerProfiles?.syncedChurchId ?? null);
   const { churchId } = useContext(GlobalInfoContext) || {};
   const mirrorSettingsRaw = useSelector(selectDisplayMirrorSettingsRaw);
   const mirrorSettingsLoaded = useSelector(selectDisplayMirrorSettingsLoaded);
   const mirrorSettingsChurchId = useSelector(selectDisplayMirrorSettingsChurchId);
   const mirrorSettingsReady =
-    !churchId || (mirrorSettingsLoaded && mirrorSettingsChurchId === churchId);
+    mirrorSettingsLoaded &&
+    (!churchId || mirrorSettingsChurchId === churchId) &&
+    displayOutputsLoaded &&
+    (!churchId || displayOutputsChurchId === churchId) &&
+    controllerProfilesLoaded &&
+    (!churchId || controllerProfilesChurchId === churchId);
   const controllerProfile = useActiveControllerProfile();
   const ownedOutputs = useMemo(
     () => getControllerOutputs(controllerProfile, displayOutputs),
@@ -503,6 +514,8 @@ const TransmitHandler = ({
                       : undefined,
                     output,
                     displayOutputs,
+                    controllerProfiles,
+                    controllerProfile.id,
                   )
                 : null;
               const stagedPreview =
@@ -552,6 +565,7 @@ const TransmitHandler = ({
               const displayFooter = !readOnly ? (
                 <MirrorDisplayTile
                   outputId={output.id}
+                  controllerId={controllerProfile.id}
                   sourceOutputIds={mirrorSetting?.sourceIds ?? []}
                   preferredSourceId={mirrorSetting?.preferredSourceId}
                   stagedPreview={stagedPreview}

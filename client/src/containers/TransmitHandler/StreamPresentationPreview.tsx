@@ -51,7 +51,14 @@ const StreamPresentationPreview = memo(
     resolveOwnOutput = false,
   }: StreamPresentationPreviewProps) => {
     const globalInfo = useContext(GlobalInfoContext);
-    const hiddenStatus = globalInfo?.contentHiddenByOutput?.[outputId];
+    const contentStateOutputId = useSelector(
+      (state) =>
+        (resolveOwnOutput
+          ? selectOutputSlot(state, outputId, "stream")
+          : selectResolvedOutputSlot(state, outputId, "stream")
+        ).id,
+    );
+    const hiddenStatus = globalInfo?.contentHiddenByOutput?.[contentStateOutputId];
     const info = useSelector(
       (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "stream") : selectResolvedOutputSlot(state, outputId, "stream")).info,
     );
@@ -62,7 +69,11 @@ const StreamPresentationPreview = memo(
       (state) => selectOutputSlot(state, outputId, "stream").isTransmitting,
     );
     const streamItemContentBlocked = useSelector(
-      (state) => selectOutputSlot(state, outputId, "stream").itemContentBlocked,
+      (state) =>
+        (resolveOwnOutput
+          ? selectOutputSlot(state, outputId, "stream")
+          : selectResolvedOutputSlot(state, outputId, "stream")
+        ).itemContentBlocked,
     );
     const isContentHidden = streamItemContentBlocked;
     const timers = useSelector((state) => state.timers.timers);

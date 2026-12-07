@@ -12,6 +12,8 @@ const STAGE_HEIGHT = 720;
 
 type ScaledBoardPreviewProps = {
   aliasId: string;
+  outputId?: string;
+  renderProfileOutputId?: string;
   missingAliasTitle?: string;
   missingAliasDescription?: string;
 };
@@ -22,6 +24,8 @@ type ScaledBoardPreviewProps = {
  */
 const ScaledBoardPreview = ({
   aliasId,
+  outputId = "monitor",
+  renderProfileOutputId = outputId,
   missingAliasTitle,
   missingAliasDescription,
 }: ScaledBoardPreviewProps) => {
@@ -54,6 +58,8 @@ const ScaledBoardPreview = ({
       >
         <MonitorBoardView
           aliasId={aliasId}
+          outputId={outputId}
+          renderProfileOutputId={renderProfileOutputId}
           scale={STAGE_HEIGHT / REFERENCE_HEIGHT}
           missingAliasTitle={missingAliasTitle}
           missingAliasDescription={missingAliasDescription}

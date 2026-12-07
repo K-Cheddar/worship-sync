@@ -4,6 +4,7 @@ import { Link2, Link2Off } from "lucide-react";
 import Button from "../Button/Button";
 import { useDispatch, useSelector } from "../../hooks";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { DISPLAY_OUTPUT_TYPE_LABELS } from "../../utils/displayOutputs";
 import Select from "../Select/Select";
 import {
   selectOutputFollowing,
@@ -16,7 +17,9 @@ import type { RootState } from "../../store/store";
 type MirrorDisplayTileProps = {
   /** The display this controller drives. */
   outputId: string;
-  /** Displays it may mirror; normally every other projector of the same kind. */
+  /** Active controller identity used for legacy-source compatibility checks. */
+  controllerId?: string;
+  /** Church-configured displays supported by this destination's render profile. */
   sourceOutputIds: string[];
   /** Preferred quick action; falls back to the first configured source. */
   preferredSourceId?: string;
@@ -38,6 +41,7 @@ type MirrorDisplayTileProps = {
  */
 const MirrorDisplayTile = ({
   outputId,
+  controllerId,
   sourceOutputIds,
   preferredSourceId = "",
   className,
@@ -69,9 +73,25 @@ const MirrorDisplayTile = ({
     (source) => source.id === followingId,
   );
   const followingSourceExists = Boolean(followingSource);
-  const followingSourceName = followingSource?.name ?? followingName ?? followingId;
+  const followingSourceName = followingSource
+    ? `${followingSource.name} (${DISPLAY_OUTPUT_TYPE_LABELS[followingSource.type]})`
+    : followingName ?? followingId;
   const preferredSource =
     sources.find((source) => source.id === preferredSourceId) ?? sources[0];
+  const sourceOptions = [
+    ...(followingId && !sources.some((source) => source.id === followingId)
+      ? [{
+          value: followingId,
+          label: `${followingSourceName} (Unavailable)`,
+          disabled: true,
+        }]
+      : []),
+    ...sources.map((source) => ({
+      value: source.id,
+      label: `${source.name} (${DISPLAY_OUTPUT_TYPE_LABELS[source.type]})`,
+    })),
+  ];
+  const selectedSourceId = followingId || preferredSource?.id || "";
   const stagedPreviewContent = isValidElement(stagedPreview)
     ? cloneElement(
         stagedPreview as ReactElement<{ isVisible?: boolean }>,
@@ -101,13 +121,14 @@ const MirrorDisplayTile = ({
               dispatch(
                 setOutputFollowing({
                   outputId,
+                  controllerId,
                   followingOutputId: preferredSource.id,
                   followingOutputName: preferredSource.name,
                 }),
               )
             }
           >
-            {`Mirror ${preferredSource.name}`}
+            {`Mirror ${preferredSource.name} (${DISPLAY_OUTPUT_TYPE_LABELS[preferredSource.type]})`}
           </Button>
         )}
         {sources.length > 1 && (
@@ -115,8 +136,8 @@ const MirrorDisplayTile = ({
             className="w-12 shrink-0"
             hideLabel
             aria-label={`Choose mirror source for ${output?.name ?? outputId}`}
-            value={preferredSource?.id ?? ""}
-            options={sources.map((source) => ({ value: source.id, label: source.name }))}
+            value={selectedSourceId}
+            options={sourceOptions}
             disabled={isFollowingPending}
             onChange={(sourceId) => {
               const source = sources.find((candidate) => candidate.id === sourceId);
@@ -124,6 +145,7 @@ const MirrorDisplayTile = ({
                 dispatch(
                   setOutputFollowing({
                     outputId,
+                    controllerId,
                     followingOutputId: source.id,
                     followingOutputName: source.name,
                   }),
@@ -142,7 +164,7 @@ const MirrorDisplayTile = ({
             aria-pressed={Boolean(followingId)}
             disabled={isFollowingPending}
             onClick={() =>
-              dispatch(setOutputFollowing({ outputId, followingOutputId: "" }))
+              dispatch(setOutputFollowing({ outputId, controllerId, followingOutputId: "" }))
             }
           >
             Stop
@@ -166,9 +188,6 @@ const MirrorDisplayTile = ({
               <>
                 <span className="rounded bg-cyan-900/60 px-1.5 py-0.5 font-semibold text-cyan-100">
                   Mirroring {followingSourceName}
-                </span>
-                <span>
-                  {`Following ${followingSourceName}`}
                 </span>
               </>
             ) : followingSourceExists ? (

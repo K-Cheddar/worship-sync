@@ -67,7 +67,7 @@ export const useSyncDisplayOutputs = (
 
   // A single church-scoped sidecar keeps mirror choices safe from older clients
   // that still rewrite the display registry. Missing nodes preserve legacy
-  // same-type mirroring; explicit empty records stay empty.
+  // same-profile mirroring; explicit empty records stay empty.
   useFirebaseValueWithRetry({
     db: firebaseDb,
     path: churchId ? getChurchDataPath(churchId, "displayMirrorSettings") : null,

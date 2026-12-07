@@ -5,6 +5,8 @@ import { REFERENCE_HEIGHT } from "../../constants";
 type DisplayBoardTakeoverProps = {
   aliasId: string;
   outputId: string;
+  /** Source whose church-wide visual settings apply while this output mirrors. */
+  renderProfileOutputId?: string;
 };
 
 /**
@@ -18,6 +20,7 @@ type DisplayBoardTakeoverProps = {
 const DisplayBoardTakeover = ({
   aliasId,
   outputId,
+  renderProfileOutputId = outputId,
 }: DisplayBoardTakeoverProps) => {
   const [viewportHeight, setViewportHeight] = useState(() =>
     typeof window !== "undefined" ? window.innerHeight : REFERENCE_HEIGHT,
@@ -34,6 +37,7 @@ const DisplayBoardTakeover = ({
       <MonitorBoardView
         aliasId={aliasId}
         outputId={outputId}
+        renderProfileOutputId={renderProfileOutputId}
         scale={viewportHeight / REFERENCE_HEIGHT}
         missingAliasTitle="No discussion board selected."
         missingAliasDescription="Choose a board in moderation, then turn it on for this display."

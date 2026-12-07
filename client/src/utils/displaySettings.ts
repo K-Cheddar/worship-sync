@@ -289,6 +289,26 @@ export const resolveDisplaySettings = (
 };
 
 /**
+ * Combine a source's church-configured render settings with the destination's
+ * physical-screen settings while mirroring. The source screen's local
+ * overrides are never passed here. Audio and fullscreen state stay local to
+ * the destination.
+ */
+export const inheritRenderProfileSettings = (
+  destination: ResolvedDisplaySettings,
+  source: ResolvedDisplaySettings,
+): ResolvedDisplaySettings => ({
+  ...destination,
+  showClock: source.showClock,
+  showTimer: source.showTimer,
+  clockFontSize: source.clockFontSize,
+  timerFontSize: source.timerFontSize,
+  showNextSlide: source.showNextSlide,
+  showBackground: source.showBackground,
+  transitionDurationMs: source.transitionDurationMs,
+});
+
+/**
  * Whether clock/timer chrome may paint for a live surface.
  *
  * Shipped defaults turn the clock and timer on. Until the church registry has

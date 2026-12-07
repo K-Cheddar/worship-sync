@@ -11,13 +11,13 @@ import { Provider } from "react-redux";
 import { combineReducers, configureStore } from "@reduxjs/toolkit";
 import DisplayOutputsPanel from "./DisplayOutputsPanel";
 import { presentationSlice } from "../../store/presentationSlice";
-import { controllerProfilesSlice, setControllerProfilesFromRemote } from "../../store/controllerProfilesSlice";
+import { controllerProfilesSlice, setControllerProfilesForChurch } from "../../store/controllerProfilesSlice";
 import { displayMirrorSettingsSlice, setDisplayMirrorSettingsForChurch } from "../../store/displayMirrorSettingsSlice";
 import { toggleControllerOutput, type ControllerProfile } from "../../utils/controllerProfiles";
 import type { DisplayOutput } from "../../utils/displayOutputs";
 import {
   displayOutputsSlice,
-  setDisplayOutputsFromRemote,
+  setDisplayOutputsForChurch,
 } from "../../store/displayOutputsSlice";
 
 const writeDisplayOutputs = jest.fn().mockResolvedValue(true);
@@ -81,12 +81,12 @@ const createStore = () => {
     return next;
   };
   const store = configureStore({ reducer });
-  store.dispatch(setDisplayOutputsFromRemote(REGISTRY));
-  store.dispatch(setControllerProfilesFromRemote([
+  store.dispatch(setDisplayOutputsForChurch({ churchId: "church", data: REGISTRY }));
+  store.dispatch(setControllerProfilesForChurch({ churchId: "church", data: [
     { id: "presentation", type: "presentation", name: "Presentation", order: 0, enabled: true, outputIds: ["projector", "monitor", "stream"], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "presentation" },
     { id: "overlay", type: "overlay", name: "Overlay", order: 1, enabled: true, outputIds: ["stream"], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "overlay" },
     { id: "ctrl_visual", type: "aux-presentation", name: "Visual Technician", order: 2, enabled: true, outputIds: [], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "ctrl_visual" },
-  ]));
+  ] }));
   store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church", data: null }));
   return store;
 };
@@ -137,6 +137,20 @@ describe("DisplayOutputsPanel", () => {
     expect(screen.getByDisplayValue("Main")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stage")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stream")).toBeInTheDocument();
+  });
+
+  it("offers cross-profile Projector and Monitor sources and excludes Stream", () => {
+    renderPanel(createStore());
+
+    expect(
+      screen.getByRole("switch", { name: "Allow Main to mirror Stage (Monitor)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("switch", { name: "Allow Stage to mirror Main (Projector)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Allow Stream to mirror Main (Projector)" }),
+    ).not.toBeInTheDocument();
   });
 
   it("lets the operator pick which screen hosts the discussion board", async () => {
@@ -273,7 +287,7 @@ describe("DisplayOutputsPanel", () => {
     const user = userEvent.setup();
     const store = createStore();
     store.dispatch(
-      setDisplayOutputsFromRemote({
+      setDisplayOutputsForChurch({ churchId: "church", data: {
         ...REGISTRY,
         out_lobby: {
           id: "out_lobby",
@@ -281,7 +295,7 @@ describe("DisplayOutputsPanel", () => {
           name: "Lobby",
           order: 4,
         },
-      }),
+      } }),
     );
     renderPanel(store);
 
@@ -355,7 +369,7 @@ describe("DisplayOutputsPanel", () => {
     jest.useFakeTimers();
     const store = createStore();
     store.dispatch(
-      setDisplayOutputsFromRemote({
+      setDisplayOutputsForChurch({ churchId: "church", data: {
         ...REGISTRY,
         out_lobby: {
           id: "out_lobby",
@@ -364,7 +378,7 @@ describe("DisplayOutputsPanel", () => {
           order: 4,
           settings: { showClock: true },
         },
-      }),
+      } }),
     );
     let finishFirstWrite: ((saved: boolean) => void) | undefined;
     writeDisplayOutputs.mockImplementationOnce(
@@ -439,7 +453,7 @@ describe("before the church's registry has loaded", () => {
       </Provider>,
     );
 
-    store.dispatch(setDisplayOutputsFromRemote(REGISTRY));
+    store.dispatch(setDisplayOutputsForChurch({ churchId: "church", data: REGISTRY }));
     rerender(
       <Provider store={store}>
         <DisplayOutputsPanel />

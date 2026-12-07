@@ -1,10 +1,15 @@
 import { type Database, ref, runTransaction } from "firebase/database";
 import type { DisplayOutput } from "./displayOutputs";
+import type { ControllerProfile } from "./controllerProfiles";
 import { getChurchDataPath } from "./firebasePaths";
 import {
   normalizeDisplayMirrorSetting,
   type DisplayMirrorSetting,
 } from "./displayMirrorSettings";
+import {
+  isSupportedDisplayMirrorTypePair,
+  resolveDisplayMirrorCompatibility,
+} from "./displayMirrorCompatibility";
 
 const emptySetting = (): DisplayMirrorSetting => ({
   configured: true,
@@ -16,14 +21,19 @@ const normalizeForWrite = (
   raw: unknown,
   destination: DisplayOutput,
   outputs: DisplayOutput[],
+  profiles: ControllerProfile[],
 ): DisplayMirrorSetting => {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) || (raw as Record<string, unknown>).configured !== true) {
-    return normalizeDisplayMirrorSetting(undefined, destination, outputs);
+    return normalizeDisplayMirrorSetting(undefined, destination, outputs, profiles);
   }
   const record = raw as Record<string, unknown>;
   const compatibleIds = new Set(
     outputs
-      .filter((output) => output.id !== destination.id && output.type === destination.type)
+      .filter((output) =>
+        output.id !== destination.id &&
+        output.enabled &&
+        isSupportedDisplayMirrorTypePair(destination.type, output.type),
+      )
       .map((output) => output.id),
   );
   const sourceIds = Array.isArray(record.sourceIds)
@@ -42,6 +52,7 @@ export const writeDisplayMirrorSource = async (
   sourceId: string,
   allowed: boolean,
   outputs: DisplayOutput[],
+  profiles: ControllerProfile[] = [],
 ): Promise<DisplayMirrorSetting | null> => {
   const path = getChurchDataPath(churchId, "displayMirrorSettings");
   if (!db || !path) return null;
@@ -49,8 +60,11 @@ export const writeDisplayMirrorSource = async (
     const target = ref(db, `${path}/${destination.id}`);
     const result = await runTransaction(target, (current) => {
       const source = outputs.find((output) => output.id === sourceId);
-      if (!source || source.id === destination.id || source.type !== destination.type || (allowed && !source.enabled)) return;
-      const before = normalizeForWrite(current, destination, outputs);
+      if (
+        !source ||
+        resolveDisplayMirrorCompatibility(destination, source) !== "supported"
+      ) return;
+      const before = normalizeForWrite(current, destination, outputs, profiles);
       const sourceIds = allowed
         ? [...new Set([...before.sourceIds, sourceId])]
         : before.sourceIds.filter((id) => id !== sourceId);
@@ -63,7 +77,7 @@ export const writeDisplayMirrorSource = async (
       };
     });
     if (!result.committed) return null;
-    return normalizeDisplayMirrorSetting(result.snapshot.val(), destination, outputs);
+    return normalizeDisplayMirrorSetting(result.snapshot.val(), destination, outputs, profiles);
   } catch {
     return null;
   }
@@ -75,19 +89,25 @@ export const writePreferredMirrorSource = async (
   destination: DisplayOutput,
   sourceId: string,
   outputs: DisplayOutput[],
+  profiles: ControllerProfile[] = [],
 ): Promise<DisplayMirrorSetting | null> => {
   const path = getChurchDataPath(churchId, "displayMirrorSettings");
   if (!db || !path) return null;
   try {
     const result = await runTransaction(ref(db, `${path}/${destination.id}`), (current) => {
-      const before = normalizeForWrite(current, destination, outputs);
+      const before = normalizeForWrite(current, destination, outputs, profiles);
       const source = outputs.find((output) => output.id === sourceId);
-      if (sourceId && (!source || !source.enabled || source.type !== destination.type || !before.sourceIds.includes(sourceId))) return;
+      if (
+        sourceId &&
+        (!source ||
+          resolveDisplayMirrorCompatibility(destination, source) !== "supported" ||
+          !before.sourceIds.includes(sourceId))
+      ) return;
       if (sourceId && !before.sourceIds.includes(sourceId)) return;
       return { ...before, configured: true, preferredSourceId: sourceId };
     });
     if (!result.committed) return null;
-    return normalizeDisplayMirrorSetting(result.snapshot.val(), destination, outputs);
+    return normalizeDisplayMirrorSetting(result.snapshot.val(), destination, outputs, profiles);
   } catch {
     return null;
   }

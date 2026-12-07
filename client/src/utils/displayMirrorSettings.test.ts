@@ -1,4 +1,5 @@
 import type { DisplayOutput } from "./displayOutputs";
+import type { ControllerProfile } from "./controllerProfiles";
 import { normalizeDisplayMirrorSetting } from "./displayMirrorSettings";
 
 const destination: DisplayOutput = {
@@ -15,14 +16,36 @@ const outputs: DisplayOutput[] = [
   destination,
   { id: "out_off", type: "projector", name: "Retired", order: 4, enabled: false },
   { id: "monitor", type: "monitor", name: "Monitor", order: 5, enabled: true },
-  { id: "credits", type: "credits", name: "Credits", order: 6, enabled: true },
+  { id: "stream", type: "stream", name: "Stream", order: 6, enabled: true },
+  { id: "credits", type: "credits", name: "Credits", order: 7, enabled: true },
 ];
 
+const auxProfile: ControllerProfile = {
+  id: "aux-lobby",
+  type: "aux-presentation",
+  name: "Lobby",
+  description: "",
+  order: 0,
+  enabled: true,
+  outputIds: [destination.id],
+  outputsConfigured: true,
+  defaultSendOutputIds: [],
+  outlineScope: "aux-lobby",
+};
+
 describe("per-display mirror configuration", () => {
-  it("keeps legacy churches on the enabled same-type defaults", () => {
-    expect(normalizeDisplayMirrorSetting(undefined, destination, outputs)).toEqual({
+  it("keeps legacy defaults scoped to unassigned displays on an Aux controller", () => {
+    expect(normalizeDisplayMirrorSetting(undefined, destination, outputs, [auxProfile])).toEqual({
       configured: true,
       sourceIds: ["projector", "out_tvs"],
+      preferredSourceId: "",
+    });
+  });
+
+  it("does not expand legacy defaults for unassigned or non-Aux controllers", () => {
+    expect(normalizeDisplayMirrorSetting(undefined, destination, outputs)).toEqual({
+      configured: true,
+      sourceIds: [],
       preferredSourceId: "",
     });
   });
@@ -37,18 +60,30 @@ describe("per-display mirror configuration", () => {
     ).toEqual({ configured: true, sourceIds: [], preferredSourceId: "" });
   });
 
-  it("filters self, missing, disabled, pull, and cross-type sources", () => {
+  it("keeps legacy defaults same-type and requires explicit cross-type configuration", () => {
     expect(
       normalizeDisplayMirrorSetting(
         {
           configured: true,
-          sourceIds: ["out_tv2", "projector", "out_off", "monitor", "credits", "deleted"],
+          sourceIds: ["out_tv2", "projector", "out_off", "monitor", "stream", "credits", "deleted"],
           preferredSourceId: "monitor",
         },
         destination,
         outputs,
       ),
-    ).toEqual({ configured: true, sourceIds: ["projector"], preferredSourceId: "" });
+    ).toEqual({ configured: true, sourceIds: ["projector", "monitor"], preferredSourceId: "monitor" });
+    expect(normalizeDisplayMirrorSetting(undefined, destination, outputs, [auxProfile]).sourceIds)
+      .toEqual(["projector", "out_tvs"]);
+  });
+
+  it("keeps Stream cross-type pairs unsupported", () => {
+    expect(
+      normalizeDisplayMirrorSetting(
+        { configured: true, sourceIds: ["stream"], preferredSourceId: "stream" },
+        destination,
+        outputs,
+      ),
+    ).toEqual({ configured: true, sourceIds: [], preferredSourceId: "" });
   });
 
   it("keeps the preferred source only while it is allowed", () => {

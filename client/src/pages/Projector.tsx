@@ -22,6 +22,9 @@ const Projector = () => {
   const boardAliasId = useSelector(
     (state) => selectResolvedOutputSlot(state, output.id, "projector").boardAliasId,
   );
+  const renderProfileOutputId = useSelector(
+    (state) => selectResolvedOutputSlot(state, output.id, "projector").id,
+  );
   const projectorInfo = useSelector(
     (state) => selectResolvedOutputSlot(state, output.id, "projector").info,
   );
@@ -44,7 +47,7 @@ const Projector = () => {
   // A board sent to this projector replaces its presentation content, the same
   // swap the monitor does.
   if (boardAliasId) {
-    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} />;
+    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} renderProfileOutputId={renderProfileOutputId} />;
   }
 
   return (

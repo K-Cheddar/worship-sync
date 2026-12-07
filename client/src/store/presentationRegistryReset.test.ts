@@ -1,5 +1,7 @@
 import store from "./store";
-import { setDisplayOutputsFromRemote } from "./displayOutputsSlice";
+import { globalFireDbInfo } from "../context/globalInfo";
+import { setDisplayOutputsForChurch } from "./displayOutputsSlice";
+import { setControllerProfilesForChurch } from "./controllerProfilesSlice";
 import {
   selectOutputFollowingName,
   selectResolvedOutputSlot,
@@ -11,24 +13,82 @@ import {
 import { setDisplayMirrorSettingsForChurch } from "./displayMirrorSettingsSlice";
 import type { Presentation } from "../types";
 
+const mockWriteActiveMirrorRelation = jest.fn();
+jest.mock("../utils/displayMirrorRelationWriter", () => ({
+  writeActiveDisplayMirrorRelation: (...args: unknown[]) => mockWriteActiveMirrorRelation(...args),
+  writeDisplayMirrorHoldSnapshot: jest.fn().mockResolvedValue(true),
+  clearRemoteOutputAndHoldFollowers: jest.fn().mockResolvedValue(true),
+  readActiveDisplayMirrorRelation: jest.fn().mockResolvedValue(null),
+}));
+
 const registry = [
   { id: "projector", type: "projector", name: "Main", order: 0 },
   { id: "monitor", type: "monitor", name: "Monitor", order: 1 },
   { id: "stream", type: "stream", name: "Stream", order: 2 },
   { id: "out_tv2", type: "projector", name: "TV2", order: 3 },
 ];
+const controllerProfiles = [
+  {
+    id: "presentation",
+    type: "presentation",
+    name: "Presentation",
+    order: 0,
+    enabled: true,
+    outputIds: ["projector", "monitor", "stream"],
+    outputsConfigured: true,
+    defaultSendOutputIds: [],
+    outlineScope: "presentation",
+  },
+  {
+    id: "aux-lobby",
+    type: "aux-presentation",
+    name: "Lobby",
+    order: 1,
+    enabled: true,
+    outputIds: ["out_tv2"],
+    outputsConfigured: true,
+    defaultSendOutputIds: [],
+    outlineScope: "aux-lobby",
+  },
+];
+const loadRegistry = (outputs: unknown = registry) => {
+  store.dispatch(setDisplayOutputsForChurch({ churchId: "church-a", data: outputs }));
+  store.dispatch(setControllerProfilesForChurch({ churchId: "church-a", data: controllerProfiles }));
+};
 
 describe("presentation output registry lifecycle", () => {
   beforeEach(() => {
     store.dispatch({ type: "RESET" });
+    globalFireDbInfo.churchId = "church-a";
+    globalFireDbInfo.db = {} as never;
+    globalFireDbInfo.isConnected = true;
+    globalFireDbInfo.writeCapabilities = {
+      presentation: false,
+      timers: false,
+      serviceRuntime: false,
+      serviceManagement: false,
+    };
+    mockWriteActiveMirrorRelation.mockReset().mockImplementation(async () => {
+      globalFireDbInfo.writeCapabilities.presentation = false;
+      return { status: "committed", operationId: "test-operation", revision: 1 };
+    });
   });
 
   afterEach(() => {
     store.dispatch({ type: "RESET" });
+    globalFireDbInfo.churchId = "";
+    globalFireDbInfo.db = undefined;
+    globalFireDbInfo.isConnected = false;
+    globalFireDbInfo.writeCapabilities = {
+      presentation: false,
+      timers: false,
+      serviceRuntime: false,
+      serviceManagement: false,
+    };
   });
 
   it("creates slots from the registry and keeps them across controller navigation", () => {
-    store.dispatch(setDisplayOutputsFromRemote(registry));
+    loadRegistry();
 
     expect(store.getState().presentation.outputs.out_tv2).toMatchObject({
       id: "out_tv2",
@@ -76,7 +136,7 @@ describe("presentation output registry lifecycle", () => {
   });
 
   it("drops custom slots on a full reset so another church cannot inherit them", () => {
-    store.dispatch(setDisplayOutputsFromRemote(registry));
+    loadRegistry();
     expect(store.getState().presentation.outputs.out_tv2).toBeDefined();
 
     store.dispatch({ type: "RESET" });
@@ -86,7 +146,7 @@ describe("presentation output registry lifecycle", () => {
   });
 
   it("rejects a local mirror relationship outside the configured source list", () => {
-    store.dispatch(setDisplayOutputsFromRemote(registry));
+    loadRegistry();
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
       data: { out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" } },
@@ -97,16 +157,66 @@ describe("presentation output registry lifecycle", () => {
   });
 
   it("rejects an unauthorized remote mirror target", () => {
-    store.dispatch(setDisplayOutputsFromRemote(registry));
+    loadRegistry();
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
       data: { out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" } },
     }));
     store.dispatch(updateOutputsFromRemote({
-      out_tv2: { type: "projector", followingOutputId: "projector", followingOutputName: "Main" },
+      out_tv2: {
+        type: "projector",
+        info: {
+          displayType: "projector",
+          name: "Private stage",
+          type: "song",
+          slide: null,
+        },
+        followingOutputId: "projector",
+        followingOutputName: "Main",
+      },
     }));
 
-    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("");
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("projector");
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot?.info.name).toBe("");
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("");
+  });
+
+  it("accepts an explicitly authorized cross-profile relationship and retains destination staging", () => {
+    loadRegistry([
+      ...registry,
+      { id: "out_monitor", type: "monitor", name: "Stage Monitor", order: 4 },
+    ]);
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: {
+        out_tv2: { configured: true, sourceIds: ["out_monitor"], preferredSourceId: "out_monitor" },
+      },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_monitor: {
+        type: "monitor",
+        info: {
+          displayType: "monitor",
+          name: "Monitor live",
+          type: "song",
+          slide: null,
+          time: 20,
+          nextSlide: { type: "Verse", id: "next", name: "Next", boxes: [] },
+        },
+      },
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "Projector staged", type: "song", slide: null, time: 10 },
+        followingOutputId: "out_monitor",
+        followingOutputName: "Stage Monitor",
+      },
+    }));
+
+    expect(store.getState().presentation.outputs.out_tv2.type).toBe("projector");
+    expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("out_monitor");
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").type).toBe("monitor");
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.nextSlide?.name).toBe("Next");
+    expect(store.getState().presentation.outputs.out_tv2.info.name).toBe("Projector staged");
   });
 
   it("holds remote mirror validation until the church display and mirror registries load", () => {
@@ -127,10 +237,10 @@ describe("presentation output registry lifecycle", () => {
     // listeners. Keep its stable IDs until those church-scoped nodes arrive.
     expect(store.getState().presentation.outputs.out_tv2.followingOutputId).toBe("out_source");
 
-    store.dispatch(setDisplayOutputsFromRemote([
+    loadRegistry([
       ...registry,
       { id: "out_source", type: "projector", name: "Source", order: 4 },
-    ]));
+    ]);
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
       data: { out_tv2: { configured: true, sourceIds: ["out_source"], preferredSourceId: "out_source" } },
@@ -144,7 +254,7 @@ describe("presentation output registry lifecycle", () => {
       ...registry,
       { id: "out_source", type: "projector", name: "Source", order: 4 },
     ];
-    store.dispatch(setDisplayOutputsFromRemote(withSource));
+    loadRegistry(withSource);
     store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church-a", data: null }));
     store.dispatch(updateOutputsFromRemote({
       out_source: {
@@ -169,12 +279,12 @@ describe("presentation output registry lifecycle", () => {
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source live");
   });
 
-  it("holds the last source frame until Stop after a source is removed", () => {
+  it("holds the last source frame until Stop after a source is removed", async () => {
     const withSource = [
       ...registry,
       { id: "out_source", type: "projector", name: "Lobby Source", order: 4 },
     ];
-    store.dispatch(setDisplayOutputsFromRemote(withSource));
+    loadRegistry(withSource);
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
       data: null,
@@ -193,19 +303,25 @@ describe("presentation output registry lifecycle", () => {
       slide: { id: "tv2-slide", name: "TV2 staged", type: "Verse", boxes: [] },
       outputIds: ["out_tv2"],
     } as Presentation));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalFireDbInfo.writeCapabilities.presentation = true;
     store.dispatch(setOutputFollowing({
       outputId: "out_tv2",
+      controllerId: "aux-lobby",
       followingOutputId: "out_source",
       followingOutputName: "Lobby Source",
     }));
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source frame");
 
-    store.dispatch(setDisplayOutputsFromRemote(registry));
+    store.dispatch(setDisplayOutputsForChurch({ churchId: "church-a", data: registry }));
     expect(store.getState().presentation.outputs.out_source.info.name).toBe("Source frame");
     expect(selectOutputFollowingName(store.getState(), "out_tv2")).toBe("Lobby Source");
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source frame");
 
-    store.dispatch(setOutputFollowing({ outputId: "out_tv2", followingOutputId: "" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    globalFireDbInfo.writeCapabilities.presentation = true;
+    store.dispatch(setOutputFollowing({ outputId: "out_tv2", controllerId: "aux-lobby", followingOutputId: "" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(store.getState().presentation.outputs.out_source).toBeUndefined();
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("TV2 staged");
   });

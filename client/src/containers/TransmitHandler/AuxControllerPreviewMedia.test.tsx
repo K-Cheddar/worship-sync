@@ -13,6 +13,10 @@ import { ActiveControllerProvider } from "../../context/activeController";
 import { controllerProfilesSlice } from "../../store/controllerProfilesSlice";
 import { displayOutputsSlice } from "../../store/displayOutputsSlice";
 import {
+  displayMirrorSettingsSlice,
+  setDisplayMirrorSettingsFromRemote,
+} from "../../store/displayMirrorSettingsSlice";
+import {
   presentationSlice,
   setOutputTransmitting,
   syncOutputSlots,
@@ -123,6 +127,7 @@ const createStore = () => {
     reducer: {
       presentation: presentationSlice.reducer,
       displayOutputs: displayOutputsSlice.reducer,
+      displayMirrorSettings: displayMirrorSettingsSlice.reducer,
       controllerProfiles: controllerProfilesSlice.reducer,
       timers: timersSlice.reducer,
       undoable: (
@@ -165,6 +170,7 @@ const createStore = () => {
       },
     ]),
   );
+  store.dispatch(setDisplayMirrorSettingsFromRemote(null));
   store.dispatch(
     syncOutputSlots([
       { id: "projector", type: "projector" },
@@ -335,7 +341,7 @@ describe("Aux Controller preview video continuity", () => {
     pause.mockClear();
     seek.mockClear();
 
-    await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+    await user.click(screen.getByRole("button", { name: "Mirror Main (Projector)" }));
 
     expect(stagedCard).not.toHaveAttribute("hidden");
     expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
@@ -431,7 +437,7 @@ describe("Aux Controller preview video continuity", () => {
     let destinationBaseline = 0;
 
     for (let cycle = 0; cycle < 3; cycle += 1) {
-      await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+      await user.click(screen.getByRole("button", { name: "Mirror Main (Projector)" }));
       expect(stagedCard).not.toHaveAttribute("hidden");
       await screen.findByTestId("current-lane-local-video");
       await waitForRealtimeOutputCount("main-local-video", "out_lobby", 1);
