@@ -18,6 +18,14 @@ import { applyItemDocumentChange } from "../../store/allDocsSlice";
 import { broadcastItemUpdate } from "../../store/store";
 import { deleteSongAudioBeforeClearingMetadata } from "../../utils/persistSongAudioAttachment";
 import { loadSong, saveSong, songToLibraryProjection } from "../../utils/songPersistence";
+import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
+import {
+  getSongLibraryBaselineSignature,
+  getSongLibraryEditIntentSignature,
+  hasSongV2PartialEditProgress,
+  saveSongLibraryEdit,
+  type PendingSongV2EditRetry,
+} from "../../utils/songLibraryEditSave";
 import {
   ItemDetailsEditorFields,
   type ItemDetailsSavePayload,
@@ -81,6 +89,7 @@ const ViewSongSectionsDrawer = ({
   const persistenceScopeRef = useRef({ db, churchId });
   persistenceScopeRef.current = { db, churchId };
   const mountedRef = useRef(false);
+  const partialLyricsWriteRef = useRef<PendingSongV2EditRetry | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -91,6 +100,8 @@ const ViewSongSectionsDrawer = ({
   const [isEditingLyrics, setIsEditingLyrics] = useState(false);
   const previousSongIdRef = useRef<string | null>(null);
   const canEdit = allowEditing && Boolean(db && (access === "full" || access === "music"));
+  const canEditRef = useRef(canEdit);
+  canEditRef.current = canEdit;
 
   useEffect(() => {
     if (!song) {
@@ -126,7 +137,6 @@ const ViewSongSectionsDrawer = ({
       if (!db || !song) {
         throw new Error("The song library is not available. Try again.");
       }
-
       const existing = baselineSong ?? await loadSong(db, song._id);
       const next: DBItem = { ...existing };
       if (patch.name !== undefined) next.name = patch.name;
@@ -164,15 +174,21 @@ const ViewSongSectionsDrawer = ({
       arrangements,
       selectedArrangement,
       songMetadata,
+      pendingSongV2Write,
     }: {
       baselineSong: DBItem;
       arrangements: Arrangment[];
       selectedArrangement: number;
       songMetadata?: SongMetadata;
+      pendingSongV2Write?: import("../../utils/songV2Writer").SongV2WriteResumeRecord;
     }) => {
+      if (!canEditRef.current) {
+        throw new Error("Your editing access changed. Your local draft is still available on this device.");
+      }
       if (!db || !song) {
         throw new Error("The song library is not available. Try again.");
       }
+      const ownerAtStart = getActiveContentDatabaseOwner();
 
       const next: DBItem = {
         ...baselineSong,
@@ -185,11 +201,39 @@ const ViewSongSectionsDrawer = ({
         next.songMetadata = songMetadata;
       }
 
-      const saved = await saveSong(db, next, baselineSong);
+      const intentSignature = getSongLibraryEditIntentSignature({ arrangements, selectedArrangement, songMetadata });
+      const baselineSignature = getSongLibraryBaselineSignature(baselineSong);
+      if (partialLyricsWriteRef.current && partialLyricsWriteRef.current.baselineSignature !== baselineSignature) {
+        partialLyricsWriteRef.current = null;
+      }
+      let saved: DBItem;
+      try {
+        saved = await saveSongLibraryEdit({
+          db,
+          desired: next,
+          baseline: baselineSong,
+          inMemoryRetry: partialLyricsWriteRef.current,
+          recoveryRetry: pendingSongV2Write,
+        });
+        partialLyricsWriteRef.current = null;
+      } catch (error) {
+        if (hasSongV2PartialEditProgress(error)) {
+          partialLyricsWriteRef.current = { error, intentSignature, baselineSignature };
+        }
+        throw error;
+      }
+      const activeOwner = getActiveContentDatabaseOwner();
+      const sameOwner = ownerAtStart === null
+        ? activeOwner === null
+        : Boolean(activeOwner && activeOwner.scopeId === ownerAtStart.scopeId &&
+          activeOwner.databaseKey === ownerAtStart.databaseKey &&
+          activeOwner.churchId === ownerAtStart.churchId &&
+          activeOwner.accountId === ownerAtStart.accountId);
       if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-        persistenceScopeRef.current.churchId !== churchId) return;
+        persistenceScopeRef.current.churchId !== churchId || !sameOwner) return null;
       dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
       broadcastItemUpdate(saved);
+      return saved;
     },
     [db, dispatch, song, churchId],
   );
@@ -529,6 +573,7 @@ const ViewSongSectionsDrawer = ({
       <LyricsEditor
         song={song}
         isOpen={isEditingLyrics}
+        canEdit={canEdit}
         onClose={() => setIsEditingLyrics(false)}
         onSaveLyrics={persistSongLyrics}
       />

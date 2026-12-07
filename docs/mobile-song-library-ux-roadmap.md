@@ -3,8 +3,9 @@
 - **Branch:** `in-progress-2`
 - **Phase 1 closeout review date:** December 5, 2026
 **Phase 3 implementation review date:** December 6, 2026
-**Current phase:** Phase 3 implementation and browser/build verification are complete on `in-progress-2`; physical-device and installed-app sign-off remains open. Phase 4 has not started; Phases 4–6 remain proposed.
-**Scope:** Song Library browsing, song details, creation/import discovery, and direct service-plan attachment, preserving the Phase 1 safety guarantees and Phase 2 shared responsive application shell.
+**Phase 4 implementation review date:** December 7, 2026
+**Current phase:** Phase 4 client implementation and browser/build verification are recorded below; installed PWA, native-device, and Electron runtime sign-off remains open. Phases 5–6 remain proposed.
+**Scope:** Song Library browsing and editing, song details, creation/import discovery, direct service-plan attachment, and safe local recovery, preserving the Phase 1 safety guarantees and Phase 2 shared responsive application shell.
 
 ## Roadmap
 
@@ -249,8 +250,68 @@ No Phase 4 work, song schema change, migration, general mutation subsystem, or u
 - `client/src/pages/Services/servicePlanSongAttachmentRecovery.ts` — narrowly scoped persisted recovery identity for an interrupted attachment.
 - Closeout also updated `client/src/pages/SongLibrary.tsx`, `client/src/containers/CreateItem/CreateItem.test.tsx`, responsive fixture/script coverage, the Song Library feature contract, this roadmap, and the existing Song Library release note.
 
-### Phase 4 recommendations
+### Phase 4 starting recommendations (historical)
 
 1. Redesign the lyrics and arrangement editors for mobile while retaining their current persistence, recovery, conflict, and permission guarantees.
 2. Make local-save and remote-sync status understandable without suggesting that a locally recovered draft is already saved to the church library.
 3. Use the current device sign-off items as a validation baseline; keep favorites, recents, advanced organization, rehearsal mode, and advanced audio out of Phase 4 unless explicitly approved.
+
+## Phase 4 implementation record - December 7, 2026
+
+### Product decisions
+
+- Phone and narrow-tablet editing uses three shared-state areas: **Lyrics**, **Order**, and **Preview**. At widths below 1024px the editor presents one focused area at a time; at 1024px and wider the existing multi-panel desktop workflow remains.
+- The mobile header keeps song title, arrangement selection, save action, and current save state visible. Section formatting, section import, and arrangement management stay available through secondary actions. The existing section and slide-formatting components remain in use.
+- An arrangement being edited is separate from the song's persisted default. The selected/default arrangement is saved through the existing `selectedArrangement` field; no new arrangement schema was added. Stable arrangement IDs are retained for rename, duplicate, delete, switch, and recovery.
+- Song order contains individual occurrences. Repeating or removing one occurrence never deletes the underlying lyric section. Accessible Move up and Move down actions supplement drag-and-drop; touch scrolling remains available from the row surface.
+- The preview renders the current edited section with the existing `DisplayWindow` renderer. It is labeled as preview-only, does not initialize the live presentation workflow, and strips slide background/media ownership from this preview surface.
+- Existing-song edit recovery is a separate local IndexedDB record scoped to logical database, church, account, song, operation, and baseline revision. It stores the local editing snapshot and any acknowledged Song V2 write progress. Recovery is offered for explicit review; it is not silently applied over a changed saved version and is not reported as a saved library song.
+- A completed existing-song mutation is reported as **Saved on this device** after the current local persistence callback returns its saved item. The editor does not claim per-song remote synchronization without an acknowledgement for that revision. It uses the existing workspace connection state for retrying/failed sync context and keeps the local-save label distinct.
+- While a save is pending, the editor prevents another submission and freezes the form to the snapshot being saved. Failed saves retain the draft. Song V2 partial durable writes keep their acknowledged step list and retry through the existing writer; retry does not resubmit already acknowledged side effects.
+- A 409 or Song V2 transition conflict keeps the local draft and offers explicit review of the saved song. Loading that saved version requires a confirmed local recovery copy first; the prior draft stays available under its own recovery identity.
+- Controller editing still saves through its existing presentation-item flow. Library editing does not replace the active controller item, current slide, projector, monitor, stream, or auxiliary output. No service-plan or song document schema change was introduced.
+
+### Before and after
+
+**Before:** The phone experience compressed the desktop editor's lyrics grid, arrangements, and song order into one screen. Save feedback and protection for edits to an existing library song were limited, and drag-and-drop was the main way to reorder occurrences.
+
+**After:** Mobile editors can focus on the actual lyrics, performance sequence, or preview while the title, arrangement, and save state remain discoverable. Section tools and arrangement management are secondary surfaces sized for phone widths. A local recovery copy is distinguished from a church-library save, and workspace sync reconnecting is shown separately from the current song's local-save result.
+
+### Shared behavior and boundaries
+
+- The same lazy `LyricsEditor` and `LyricsEditorPanel` serve the library, service-plan song details, and controller contexts. Responsive layout follows available width; it does not mount a second editor or a second save/sync engine.
+- Editor dismissal, browser history, native back callbacks, page backgrounding, and reload protection retain meaningful edits. Local recovery writes use revision checks so another window's newer recovery cannot be silently replaced or cleared.
+- Existing-song saves recheck the active database and content owner before accepting the saved item. A stale callback cannot acknowledge a different song or owner. The existing local persistence and Song V2 conflict rules remain authoritative.
+- The browser fixture uses the real editing components and real `DisplayWindow` preview with local synthetic songs. It does not certify native keyboard, safe-area, process-restoration, Capacitor or Electron runtime behavior.
+
+### Verification record
+
+The Phase 3 targeted recovery checks were rerun: empty visible-plan lists still search the original recovery target and explain when it is no longer available; concurrent attachment recovery writes/deletes preserve other unresolved operation IDs and repeated attachments. Focused Phase 3 attachment Jest coverage passed alongside the Phase 4 editor and Song V2 suites.
+
+The responsive browser suite covers 320, 360, 390, 430, 768, 1024, and 1440px; 844x390 landscape; and a 390x500 keyboard-reduced viewport. It drives the real mobile editor, repeated Chorus order, accessible reordering, occurrence-only removal, arrangement rename/default/create/switch/save (including an arrangement without existing slides), import surface, preview-only label, local recovery and restore, pending/successful saves, offline local save with workspace reconnecting, local persistence failure, and revision-conflict review. Representative editor artifacts are in `client/node_modules/.cache/song-library-responsive-screenshots/`: `song-editor-lyrics-390.png`, `song-editor-keyboard-visible-390x500.png`, `song-editor-order-repeated-chorus-390.png`, `song-editor-order-reordered-390.png`, `song-editor-arrangements-390.png`, `song-editor-arrangement-default-390.png`, `song-editor-preview-390.png`, `song-editor-import-sections-390.png`, `song-editor-unsaved-confirmation-390.png`, `song-editor-recovery-picker-390.png`, `song-editor-recovery-save-result-390.png`, `song-editor-saving-390.png`, `song-editor-saved-local-390.png`, `song-editor-offline-local-save-390.png`, `song-editor-save-failure-390.png`, and `song-editor-conflict-review-390.png`.
+
+The browser fixture reports editor-open, keystroke-to-state, arrangement-switch, and preview-ready timings. These are headless Chromium fixture timings, not device benchmarks. The passing run reported editor open at 397ms, typing state at 46ms, arrangement switch at 302ms, and preview ready at 79ms. The synthetic 2,008-song library rendered in 354ms and searching the last title took 436ms. These results are for the local fixture, not device or production data.
+
+### Final implementation verification - December 7, 2026
+
+- The focused client Jest run passed **13 suites and 185 tests**, covering song formatting, edit recovery/save retries, Song V2 writes, the responsive editor, preview rendering, and the Phase 3 attachment recovery follow-up.
+- `npm.cmd run type-check --prefix client` and `npm.cmd run lint:check --prefix client` passed with no diagnostics.
+- `npm.cmd run test:e2e:song-library-responsive --prefix client` passed in headless Chromium. The fixture verifies modal stacking above the editor and saves a newly created arrangement whose slide layout starts empty.
+- `npm.cmd run build --prefix client` passed and generated the production client and service worker. Vite reported dynamic-import and large-chunk warnings; no build errors occurred.
+- Screenshot review covered mobile lyrics, order, preview, arrangement manager/default, import, saved and saving states, offline local save, failed local save, recovery picker, and conflict review, plus desktop and landscape layouts. Images use synthetic data and are stored under `client/node_modules/.cache/song-library-responsive-screenshots/`.
+- These checks do not certify installed PWA behavior, iOS/Android keyboard and safe-area behavior, native back/process restoration, or a launched Electron runtime. Those platform checks remain open for Phase 5 sign-off.
+
+### Changed files
+
+- `client/src/containers/ItemEditor/LyricsEditor.tsx`, `LyricsEditorPanel.tsx`, `LyricsEditorLoadingSkeleton.tsx`, `LyrcisBox.tsx`, `LyricSectionTools.tsx`, `Arrangement.tsx`, `SongSection.tsx`, `SongSections.tsx`, and `SectionPreview.tsx` - shared mobile editing, order, preview, arrangement, and pending-save UI.
+- `client/src/utils/songLibraryEditRecovery.ts`, `songLibraryEditSave.ts`, `songV2Writer.ts`, and `overflow.ts` - scoped edit recovery, exact partial Song V2 retry progress, and slide-template fallback for a newly created arrangement.
+- `client/src/components/Modal/Modal.tsx` - keeps modal panels and backdrops above the editor when Radix portals them alongside the editor surface.
+- `client/src/components/SongSections/ViewSongSectionsDrawer.tsx` and `client/src/pages/Services/ServicePlanSongDetailsPanel.tsx` - library editor save ownership and current database checks.
+- `client/src/pages/Services/servicePlanSongAttachmentRecovery.ts`, `servicePlanSongQuickAttach.ts`, `AddSongToServicePlanDialog.tsx`, and focused tests - Phase 3 recovery checks.
+- `client/e2e/song-library-responsive-fixture.tsx`, `song-library-responsive.mjs`, focused Jest tests, the Song Library contract, and this roadmap.
+
+### Phase 5 recommendations
+
+1. Complete installed PWA, Capacitor Android/iOS, and Electron runtime sign-off for keyboard resizing, safe areas, native back, background/restore, and navigation return.
+2. Use device profiling on a low-memory phone with long multilingual songs and multiple arrangements before tuning further; current browser timings are not device evidence.
+3. Consider per-song remote acknowledgement only if the existing replication layer can identify the exact saved song revision without introducing a second sync engine. Keep favorites, recents, advanced organization, rehearsal mode, and audio work out of this phase unless separately approved.

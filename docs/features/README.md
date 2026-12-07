@@ -68,8 +68,10 @@ request for local TXT review, draft protection, and duplicate-song decisions.
 
 The [Song Library and song creation safety contract](song-library-ux.md) records
 the December 4, 2026 Phase 1 request and December 6, 2026 Phase 3 request for
-responsive browsing, song details, scoped draft recovery, reviewed metadata,
-and permission-safe service-plan attachment.
+responsive browsing and editing, song details, scoped draft recovery, reviewed
+metadata, and permission-safe service-plan attachment. Its Phase 4 additions
+record mobile lyrics/order/preview, existing-song edit recovery, and honest
+local-save versus workspace-sync feedback from the December 7, 2026 request.
 
 Focused confirmed contracts from the October 14, 2026 production correctness request: [Service countdowns](service-countdowns.md) and [Song audio and editor conflicts](song-audio-conflicts.md). These authorize only the behaviors stated there; the broader inventory remains unconfirmed.
 

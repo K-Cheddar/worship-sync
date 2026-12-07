@@ -9,6 +9,9 @@ import { RootState } from "../../store/store";
 import LyricsEditorLoadingSkeleton from "./LyricsEditorLoadingSkeleton";
 import LyricsEditorPanel from "./LyricsEditorPanel";
 import type { Arrangment, DBItem, SongMetadata } from "../../types";
+import type { ItemContentOwner } from "../../types";
+import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
+import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
 
 type LyricsEditorProps = {
   /**
@@ -17,13 +20,15 @@ type LyricsEditorProps = {
    */
   song?: DBItem | null;
   isOpen?: boolean;
+  canEdit?: boolean;
   onClose?: () => void;
   onSaveLyrics?: (payload: {
     baselineSong: DBItem;
     arrangements: Arrangment[];
     selectedArrangement: number;
     songMetadata?: SongMetadata;
-  }) => Promise<void>;
+    pendingSongV2Write?: SongV2WriteResumeRecord;
+  }) => Promise<DBItem | null | void>;
 };
 
 /**
@@ -32,7 +37,7 @@ type LyricsEditorProps = {
  * The full panel is deferred one macrotask so the UI can paint a loading state first
  * (same idea as import-section deferral in AddSongSectionsDrawer).
  */
-const LyricsEditor = ({ song = null, isOpen, onClose, onSaveLyrics }: LyricsEditorProps) => {
+const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyrics }: LyricsEditorProps) => {
   const controllerIsEditMode = useSelector(
     (state: RootState) => state.undoable?.present?.item?.isLyricsEditorOpen ?? false,
   );
@@ -42,6 +47,7 @@ const LyricsEditor = ({ song = null, isOpen, onClose, onSaveLyrics }: LyricsEdit
   const dispatch = useDispatch();
   const [panelReady, setPanelReady] = useState(false);
   const { db } = useContext(ControllerInfoContext) || {};
+  const recoveryOwner: ItemContentOwner | null = getActiveContentDatabaseOwner();
   const [libraryLoad, setLibraryLoad] = useState<{
     songId: string; db: PouchDB.Database | undefined; song?: DBItem; error?: string;
   } | null>(null);
@@ -115,6 +121,8 @@ const LyricsEditor = ({ song = null, isOpen, onClose, onSaveLyrics }: LyricsEdit
         song={v2SongId ? exactLoad?.song : song}
         onClose={onClose}
         onSaveLyrics={onSaveLyrics}
+        canEdit={canEdit}
+        recoveryOwner={recoveryOwner}
       />
     );
   }

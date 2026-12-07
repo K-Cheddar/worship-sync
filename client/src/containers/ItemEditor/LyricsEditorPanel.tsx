@@ -10,7 +10,6 @@ import {
   useState,
   useCallback,
   useRef,
-  startTransition,
 } from "react";
 import {
   applyPendingRemoteItem,
@@ -44,6 +43,13 @@ import {
   formatSection,
   getNewSlidesOffsetForSectionPreview,
 } from "../../utils/overflow";
+import { loadSong } from "../../utils/songPersistence";
+import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
+import {
+  serializeSongV2WriteError,
+  SongV2WriteError,
+  type SongV2WriteResumeRecord,
+} from "../../utils/songV2Writer";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { RootState } from "../../store/store";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
@@ -65,6 +71,15 @@ import generateRandomId from "../../utils/generateRandomId";
 import FloatingWindow, { FloatingWindowHandle } from "../../components/FloatingWindow/FloatingWindow";
 import Input from "../../components/Input/Input";
 import TextArea from "../../components/TextArea/TextArea";
+import Select from "../../components/Select/Select";
+import type { ItemContentOwner } from "../../types";
+import {
+  createSongLibraryEditRecoveryId,
+  deleteSongLibraryEditRecovery,
+  listSongLibraryEditRecoveries,
+  putSongLibraryEditRecovery,
+  type SongLibraryEditRecovery,
+} from "../../utils/songLibraryEditRecovery";
 
 const ensureArrangementIds = (nextArrangements: Arrangment[]): Arrangment[] =>
   nextArrangements.map((arrangement) =>
@@ -76,7 +91,7 @@ const ensureArrangementIds = (nextArrangements: Arrangment[]): Arrangment[] =>
       },
   );
 
-type MobileLyricsEditorTab = "arrangements" | "song-order";
+type MobileLyricsEditorTab = "lyrics" | "order" | "preview";
 
 type UpdateFormattedLyricsOptions = {
   songOrder?: SongOrder[];
@@ -92,17 +107,23 @@ type LyricsEditorPanelProps = {
     arrangements: Arrangment[];
     selectedArrangement: number;
     songMetadata?: SongMetadata;
-  }) => Promise<void>;
+    pendingSongV2Write?: SongV2WriteResumeRecord;
+  }) => Promise<DBItem | null | void>;
+  canEdit?: boolean;
+  recoveryOwner?: ItemContentOwner | null;
 };
 
 const LyricsEditorPanel = ({
   song: librarySong = null,
   onClose: onLibraryClose,
   onSaveLyrics,
+  canEdit = true,
+  recoveryOwner = null,
 }: LyricsEditorPanelProps) => {
   const controllerItem = useSelector((state: RootState) => state.undoable.present.item);
   const item = librarySong ?? controllerItem;
   const isLibraryEditor = Boolean(librarySong);
+  const librarySongId = librarySong?._id;
   const { allSongDocs } = useSelector((state: RootState) => state.allDocs);
   const isItemCacheLoading = useSelector((state: RootState) => !state.allDocs.isInitialized);
   const formattedLyricsPerRow = useSelector(
@@ -140,6 +161,14 @@ const LyricsEditorPanel = ({
   const [localSelectedArrangementId, setLocalSelectedArrangementId] = useState<
     string | null
   >(() => {
+    const initialArrangements = initialLocalArrangementsRef.current || [];
+    const initialIndex = Math.min(
+      Math.max(selectedArrangement, 0),
+      Math.max(0, initialArrangements.length - 1),
+    );
+    return initialArrangements[initialIndex]?.id || null;
+  });
+  const [localDefaultArrangementId, setLocalDefaultArrangementId] = useState<string | null>(() => {
     const initialArrangements = initialLocalArrangementsRef.current || [];
     const initialIndex = Math.min(
       Math.max(selectedArrangement, 0),
@@ -188,13 +217,37 @@ const LyricsEditorPanel = ({
   const acceptedLocalDraftRef = useRef(false);
   const syncedItemIdRef = useRef(item._id);
   const wasLyricsEditorOpenRef = useRef(false);
-  const baselineSelectedArrangementIdRef = useRef(localSelectedArrangementId);
+  const baselineSelectedArrangementIdRef = useRef(localDefaultArrangementId);
   const selectedSectionPositionRef = useRef({
     id: null as string | null,
     index: null as number | null,
   });
   const [hasArrangementChanges, setHasArrangementChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<"idle" | "saved" | "error">("idle");
+  const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
+  const [partialWritePending, setPartialWritePending] = useState(false);
+  const [pendingSongV2Write, setPendingSongV2Write] = useState<SongV2WriteResumeRecord | null>(null);
+  const [mobilePreviewSlideIndex, setMobilePreviewSlideIndex] = useState(0);
+  const [isConflictReviewOpen, setIsConflictReviewOpen] = useState(false);
+  const [isLoadingConflictSong, setIsLoadingConflictSong] = useState(false);
+  const [conflictCurrentSong, setConflictCurrentSong] = useState<DBItem | null>(null);
+  const [recoveryFeedback, setRecoveryFeedback] = useState<"idle" | "saving" | "saved" | "error" | "conflict">("idle");
+  const [recoveries, setRecoveries] = useState<SongLibraryEditRecovery[]>([]);
+  const [isRecoveryPickerOpen, setIsRecoveryPickerOpen] = useState(false);
+  const [activeRecoveryId, setActiveRecoveryId] = useState<string | null>(null);
+  const [isDiscardRecoveryOpen, setIsDiscardRecoveryOpen] = useState(false);
+  const [recoveryDiscardTarget, setRecoveryDiscardTarget] = useState<SongLibraryEditRecovery | null>(null);
+  const libraryBaselineSongRef = useRef<DBItem | null>(librarySong);
+  const recoverySessionIdRef = useRef<string | null>(null);
+  const lastLibraryPropRevisionRef = useRef(librarySong?._rev);
+  const recoveryRevisionRef = useRef(0);
+  const recoveryWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const panelMountedRef = useRef(true);
+  const saveRecoveryDraftRef = useRef<() => Promise<boolean>>(async () => false);
+  const closeEditorRef = useRef<() => void>(() => undefined);
+  const hasPendingChangesRef = useRef(false);
+  const historyGuardRef = useRef<{ token: string; url: string; state: unknown } | null>(null);
   const [localSongMetadata, setLocalSongMetadata] = useState<
     SongMetadata | undefined
   >(songMetadata);
@@ -228,14 +281,20 @@ const LyricsEditorPanel = ({
     [localArrangements, localSelectedArrangement]
   );
 
-  const { isMobile = false } = useContext(ControllerInfoContext) || {};
+  const { isMobile = false, db, connectionStatus } = useContext(ControllerInfoContext) || {};
+  const workspaceSyncNotice = connectionStatus?.status === "retrying"
+    ? connectionStatus.message || "Workspace sync is reconnecting. Song saves remain on this device until upload resumes."
+    : connectionStatus?.status === "failed"
+      ? connectionStatus.message || "Workspace sync is unavailable. Local song saves may still work."
+      : null;
 
-  const [mobilePanelTab, setMobilePanelTab] = useState<MobileLyricsEditorTab>(
-    () => (isMobile ? "song-order" : "arrangements"),
-  );
-  const showLeftSection =
-    !isMobile || mobilePanelTab === "arrangements";
+  const [mobilePanelTab, setMobilePanelTab] = useState<MobileLyricsEditorTab>("lyrics");
+  const [isArrangementManagerOpen, setIsArrangementManagerOpen] = useState(false);
   const [isPreviewMinimized, setIsPreviewMinimized] = useState(false);
+  const defaultArrangementIndex = useMemo(() => {
+    const index = localArrangements.findIndex(({ id }) => id === localDefaultArrangementId);
+    return index >= 0 ? index : (localArrangements.length ? 0 : -1);
+  }, [localArrangements, localDefaultArrangementId]);
   const selectedSectionIndex = useMemo(() => {
     if (!selectedSectionId) {
       return null;
@@ -254,11 +313,14 @@ const LyricsEditorPanel = ({
 
   const hasSongMetadataChanges =
     JSON.stringify(localSongMetadata ?? null) !==
-    JSON.stringify(songMetadata ?? null);
+    JSON.stringify((isLibraryEditor ? libraryBaselineSongRef.current?.songMetadata : songMetadata) ?? null);
   const hasPendingChanges =
     hasArrangementChanges ||
     hasSongMetadataChanges ||
-    localSelectedArrangementId !== baselineSelectedArrangementIdRef.current;
+    (isLibraryEditor
+      ? localDefaultArrangementId !== baselineSelectedArrangementIdRef.current
+      : localSelectedArrangementId !== baselineSelectedArrangementIdRef.current);
+  hasPendingChangesRef.current = hasPendingChanges;
   const itemRevision = ("baseItem" in item ? item.baseItem?._rev : undefined) ??
     ("_rev" in item ? item._rev : undefined);
 
@@ -277,6 +339,7 @@ const LyricsEditorPanel = ({
       const nextSelectedArrangementId =
         normalizedArrangements[boundedSelectedArrangement]?.id || null;
       setLocalSelectedArrangementId(nextSelectedArrangementId);
+      setLocalDefaultArrangementId(nextSelectedArrangementId);
       setLocalSongMetadata(nextSongMetadata);
       setSelectedSectionId(null);
       setRecentlyMovedSectionId(null);
@@ -289,6 +352,8 @@ const LyricsEditorPanel = ({
 
   const updateLocalArrangements = useCallback(
     (value: SetStateAction<Arrangment[]>) => {
+      if (!canEdit || isSaving || partialWritePending) return;
+      setSaveFeedback("idle");
       acceptedLocalDraftRef.current = true;
       setHasArrangementChanges(true);
       setLocalArrangements((currentArrangements) => {
@@ -310,12 +375,150 @@ const LyricsEditorPanel = ({
           );
           return normalizedArrangements[fallbackIndex]?.id || null;
         });
+        setLocalDefaultArrangementId((currentId) =>
+          currentId && normalizedArrangements.some(({ id }) => id === currentId)
+            ? currentId
+            : normalizedArrangements[0]?.id || null,
+        );
 
         return normalizedArrangements;
       });
     },
-    [localSelectedArrangement]
+    [canEdit, isSaving, localSelectedArrangement, partialWritePending]
   );
+
+  const saveRecoveryDraft = useCallback(async (
+    pendingWriteOverride?: SongV2WriteResumeRecord,
+  ): Promise<boolean> => {
+    if (!isLibraryEditor || !recoveryOwner || !hasPendingChanges) return false;
+    const baselineSong = libraryBaselineSongRef.current;
+    if (!baselineSong) return false;
+    const recoveryId = activeRecoveryId ?? recoverySessionIdRef.current ?? createSongLibraryEditRecoveryId(recoveryOwner, baselineSong._id);
+    recoverySessionIdRef.current = recoveryId;
+    const snapshot = {
+      id: recoveryId,
+      owner: recoveryOwner,
+      itemId: baselineSong._id,
+      baselineSong,
+      arrangements: localArrangements,
+      editingArrangementId: localSelectedArrangementId,
+      defaultArrangementId: localDefaultArrangementId,
+      songMetadata: localSongMetadata,
+      ...((pendingWriteOverride ?? pendingSongV2Write)
+        ? { pendingSongV2Write: pendingWriteOverride ?? pendingSongV2Write ?? undefined }
+        : {}),
+      revision: recoveryRevisionRef.current,
+      updatedAt: new Date().toISOString(),
+    } satisfies SongLibraryEditRecovery;
+
+    setRecoveryFeedback("saving");
+    const queuedWrite = recoveryWriteQueueRef.current.then(async () => {
+      const saved = await putSongLibraryEditRecovery(snapshot, recoveryRevisionRef.current);
+      if (!saved) {
+        if (panelMountedRef.current) setRecoveryFeedback("conflict");
+        return false;
+      }
+      recoveryRevisionRef.current = saved.revision;
+      if (panelMountedRef.current) {
+        setActiveRecoveryId(saved.id);
+        setRecoveryFeedback("saved");
+      }
+      return true;
+    });
+    const handledWrite = queuedWrite.catch((error) => {
+      console.error("Could not protect song edits on this device:", error);
+      if (panelMountedRef.current) setRecoveryFeedback("error");
+      return false;
+    });
+    recoveryWriteQueueRef.current = handledWrite.then(() => undefined);
+    return handledWrite;
+  }, [
+    activeRecoveryId,
+    hasPendingChanges,
+    isLibraryEditor,
+    localArrangements,
+    localDefaultArrangementId,
+    localSelectedArrangementId,
+    localSongMetadata,
+    pendingSongV2Write,
+    recoveryOwner,
+  ]);
+
+  saveRecoveryDraftRef.current = saveRecoveryDraft;
+
+  useEffect(() => {
+    panelMountedRef.current = true;
+    return () => {
+      panelMountedRef.current = false;
+      void saveRecoveryDraftRef.current();
+    };
+  }, [isLibraryEditor]);
+
+  useEffect(() => {
+    if (!isLibraryEditor || !recoveryOwner || !librarySongId) return;
+    let cancelled = false;
+    void listSongLibraryEditRecoveries(recoveryOwner, librarySongId)
+      .then((records) => {
+        if (cancelled || records.length === 0) return;
+        setRecoveries(records);
+        setIsRecoveryPickerOpen(true);
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.error("Could not check for protected song edits:", error);
+          setRecoveryFeedback("error");
+        }
+      });
+    return () => { cancelled = true; };
+  }, [isLibraryEditor, librarySongId, recoveryOwner]);
+
+  useEffect(() => {
+    if (!isLibraryEditor || !librarySong || lastLibraryPropRevisionRef.current === librarySong._rev) return;
+    lastLibraryPropRevisionRef.current = librarySong._rev;
+    if (!hasPendingChanges && !activeRecoveryId) {
+      libraryBaselineSongRef.current = librarySong;
+      resetLocalEditorState(librarySong.arrangements, librarySong.selectedArrangement ?? 0, librarySong.songMetadata);
+    }
+  }, [activeRecoveryId, hasPendingChanges, isLibraryEditor, librarySong, resetLocalEditorState]);
+
+  useEffect(() => {
+    if (!isLibraryEditor || !hasPendingChanges || isRecoveryPickerOpen) return;
+    const timeout = window.setTimeout(() => { void saveRecoveryDraft(); }, 700);
+    return () => window.clearTimeout(timeout);
+  }, [
+    hasPendingChanges,
+    isLibraryEditor,
+    isRecoveryPickerOpen,
+    localArrangements,
+    localDefaultArrangementId,
+    localSelectedArrangementId,
+    localSongMetadata,
+    saveRecoveryDraft,
+  ]);
+
+  useEffect(() => {
+    if (!isLibraryEditor) return;
+    const flushWhenHidden = () => {
+      if (document.visibilityState === "hidden") void saveRecoveryDraft();
+    };
+    const flushOnPageHide = () => { void saveRecoveryDraft(); };
+    document.addEventListener("visibilitychange", flushWhenHidden);
+    window.addEventListener("pagehide", flushOnPageHide);
+    let cancelled = false;
+    let appListener: { remove: () => Promise<void> } | undefined;
+    void import("@capacitor/app").then(({ App }) => App.addListener("appStateChange", ({ isActive }) => {
+      if (!isActive) void saveRecoveryDraft();
+    })).then((listener) => {
+      if (cancelled) void listener.remove();
+      else appListener = listener;
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", flushWhenHidden);
+      window.removeEventListener("pagehide", flushOnPageHide);
+      void appListener?.remove();
+    };
+  }, [isLibraryEditor, saveRecoveryDraft]);
 
   useEffect(() => {
     currentItemIdRef.current = item._id;
@@ -326,10 +529,11 @@ const LyricsEditorPanel = ({
   }, [pendingRemoteItem]);
 
   useEffect(() => {
-    setMobilePanelTab(isMobile ? "song-order" : "arrangements");
+    if (!isMobile) setIsArrangementManagerOpen(false);
   }, [isMobile]);
 
   useEffect(() => {
+    if (isLibraryEditor) return;
     const itemChanged = syncedItemIdRef.current !== item._id;
     const openedEditor = Boolean(isLyricsEditorOpen) && !wasLyricsEditorOpenRef.current;
     const requestedAdoption = pendingRemoteAdoptionRef.current;
@@ -366,6 +570,7 @@ const LyricsEditorPanel = ({
     isLyricsEditorOpen,
     pendingRemoteItem,
     resetLocalEditorState,
+    isLibraryEditor,
   ]);
 
   useEffect(() => {
@@ -679,11 +884,14 @@ const LyricsEditorPanel = ({
 
   // Debounce preview regeneration to avoid expensive formatting on every keystroke
   useEffect(() => {
+    if (isMobile && mobilePanelTab !== "preview") return;
     const timeout = setTimeout(() => {
       setPreviewTick((value) => value + 1);
     }, 350);
     return () => clearTimeout(timeout);
   }, [
+    isMobile,
+    mobilePanelTab,
     selectedSectionId,
     localFormattedLyrics,
     localArrangements,
@@ -701,10 +909,7 @@ const LyricsEditorPanel = ({
 
   // Regenerate preview only on debounced ticks
   useEffect(() => {
-    if (isMobile) {
-      setPreviewSlides([]);
-      return;
-    }
+    if (isMobile && mobilePanelTab !== "preview") return;
 
     const {
       selectedSectionId: activeSectionId,
@@ -789,7 +994,11 @@ const LyricsEditorPanel = ({
       console.error("Error generating preview slides:", error);
       setPreviewSlides([]);
     }
-  }, [previewTick, isMobile]);
+  }, [previewTick, isMobile, mobilePanelTab]);
+
+  useEffect(() => {
+    setMobilePreviewSlideIndex(0);
+  }, [selectedSectionId, previewSlides]);
 
   // Handle confirmation modal actions
   const handleConfirmAction = useCallback(() => {
@@ -834,6 +1043,47 @@ const LyricsEditorPanel = ({
     selectedArrangement,
     songMetadata,
   ]);
+
+  closeEditorRef.current = handleCloseWithConfirmation;
+
+  useEffect(() => {
+    if (!isLibraryEditor) return;
+    const guard = {
+      token: `lyrics-editor-${item._id}-${Date.now()}`,
+      url: window.location.href,
+      state: window.history.state,
+    };
+    historyGuardRef.current = guard;
+    const guardedState = {
+      ...(guard.state && typeof guard.state === "object" ? guard.state as Record<string, unknown> : {}),
+      worshipSyncLyricsEditorGuard: guard.token,
+    };
+    window.history.pushState(guardedState, "", guard.url);
+    const handlePopState = () => {
+      if (hasPendingChangesRef.current) {
+        window.history.pushState(guardedState, "", guard.url);
+      }
+      closeEditorRef.current();
+    };
+    window.addEventListener("popstate", handlePopState);
+    let cancelled = false;
+    let backListener: { remove: () => Promise<void> } | undefined;
+    void import("@capacitor/app").then(({ App }) => App.addListener("backButton", () => {
+      closeEditorRef.current();
+    })).then((listener) => {
+      if (cancelled) void listener.remove();
+      else backListener = listener;
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("popstate", handlePopState);
+      void backListener?.remove();
+      if (window.history.state?.worshipSyncLyricsEditorGuard === guard.token) {
+        window.history.replaceState(guard.state, "", guard.url);
+      }
+      historyGuardRef.current = null;
+    };
+  }, [isLibraryEditor, item._id]);
 
   const handleKeepLocalEdits = useCallback(() => {
     dispatch(keepLocalItemChanges());
@@ -963,7 +1213,108 @@ const LyricsEditorPanel = ({
 
   const onClose = handleCloseWithConfirmation;
 
+  const restoreRecovery = useCallback((record: SongLibraryEditRecovery) => {
+    libraryBaselineSongRef.current = record.baselineSong;
+    recoverySessionIdRef.current = record.id;
+    recoveryRevisionRef.current = record.revision;
+    setActiveRecoveryId(record.id);
+    const restoredArrangements = ensureArrangementIds(record.arrangements);
+    setLocalArrangements(restoredArrangements);
+    setLocalSelectedArrangementId(
+      restoredArrangements.some(({ id }) => id === record.editingArrangementId)
+        ? record.editingArrangementId
+        : restoredArrangements[0]?.id ?? null,
+    );
+    setLocalDefaultArrangementId(
+      restoredArrangements.some(({ id }) => id === record.defaultArrangementId)
+        ? record.defaultArrangementId
+        : restoredArrangements[0]?.id ?? null,
+    );
+    setLocalSongMetadata(record.songMetadata);
+    setPendingSongV2Write(record.pendingSongV2Write ?? null);
+    setPartialWritePending(Boolean(record.pendingSongV2Write));
+    setHasArrangementChanges(true);
+    baselineSelectedArrangementIdRef.current =
+      record.baselineSong.arrangements[record.baselineSong.selectedArrangement ?? 0]?.id ?? null;
+    setIsRecoveryPickerOpen(false);
+    setRecoveryFeedback("saved");
+    setSaveFeedback("idle");
+  }, []);
+
+  const loadCurrentConflictSong = useCallback(async () => {
+    const baseline = libraryBaselineSongRef.current;
+    const activeOwner = getActiveContentDatabaseOwner();
+    if (!db || !baseline || !recoveryOwner || !activeOwner ||
+      activeOwner.scopeId !== recoveryOwner.scopeId ||
+      activeOwner.databaseKey !== recoveryOwner.databaseKey ||
+      activeOwner.churchId !== recoveryOwner.churchId ||
+      activeOwner.accountId !== recoveryOwner.accountId) {
+      setSaveErrorMessage("The song library context changed. Keep your draft and reopen the song to review the current version.");
+      return;
+    }
+    setIsLoadingConflictSong(true);
+    try {
+      const current = await loadSong(db, baseline._id);
+      const latestOwner = getActiveContentDatabaseOwner();
+      if (latestOwner?.scopeId !== recoveryOwner.scopeId ||
+        latestOwner.databaseKey !== recoveryOwner.databaseKey ||
+        latestOwner.churchId !== recoveryOwner.churchId ||
+        latestOwner.accountId !== recoveryOwner.accountId) {
+        throw new Error("The active song library changed while the version was loading.");
+      }
+      setConflictCurrentSong(current);
+    } catch (error) {
+      setSaveErrorMessage(error instanceof Error ? error.message : "Could not load the current saved song.");
+    } finally {
+      setIsLoadingConflictSong(false);
+    }
+  }, [db, recoveryOwner]);
+
+  const loadCurrentConflictSongIntoEditor = useCallback(async () => {
+    if (!conflictCurrentSong) return;
+    if (hasPendingChanges && !(await saveRecoveryDraft())) {
+      setSaveErrorMessage("The current song version was not loaded because the draft recovery copy could not be confirmed.");
+      return;
+    }
+    libraryBaselineSongRef.current = conflictCurrentSong;
+    lastLibraryPropRevisionRef.current = conflictCurrentSong._rev;
+    resetLocalEditorState(
+      conflictCurrentSong.arrangements,
+      conflictCurrentSong.selectedArrangement ?? 0,
+      conflictCurrentSong.songMetadata,
+    );
+    // The previous draft stays under its own recovery id and remains available
+    // for an explicit restore; this editor starts a fresh draft session.
+    setActiveRecoveryId(null);
+    recoverySessionIdRef.current = null;
+    recoveryRevisionRef.current = 0;
+    setPendingSongV2Write(null);
+    setPartialWritePending(false);
+    setConflictCurrentSong(null);
+    setIsConflictReviewOpen(false);
+    setSaveFeedback("idle");
+    setSaveErrorMessage(null);
+    setRecoveryFeedback("saved");
+  }, [conflictCurrentSong, hasPendingChanges, resetLocalEditorState, saveRecoveryDraft]);
+
+  const discardRecovery = useCallback(async (record: SongLibraryEditRecovery) => {
+    if (!recoveryOwner) return;
+    try {
+      const removed = await deleteSongLibraryEditRecovery(record.id, recoveryOwner, record.revision);
+      if (!removed) throw new Error("This recovery copy changed in another WorshipSync window. Refresh the recovery list and try again.");
+      const remaining = recoveries.filter(({ id }) => id !== record.id);
+      setRecoveries(remaining);
+      if (remaining.length === 0) setIsRecoveryPickerOpen(false);
+      setIsDiscardRecoveryOpen(false);
+      setRecoveryDiscardTarget(null);
+    } catch (error) {
+      setRecoveryFeedback("error");
+      setSaveErrorMessage(error instanceof Error ? error.message : "Could not remove this recovery copy.");
+    }
+  }, [recoveries, recoveryOwner]);
+
   const save = async () => {
+    if (isSaving || (isLibraryEditor && !canEdit)) return;
     const _arrangements = [...localArrangements];
 
     _arrangements[localSelectedArrangement] = {
@@ -971,28 +1322,103 @@ const LyricsEditorPanel = ({
       formattedLyrics: [...localFormattedLyrics],
     };
 
+    const persistedSelectedArrangement = isLibraryEditor ? defaultArrangementIndex : localSelectedArrangement;
+    const baselineSong = isLibraryEditor ? libraryBaselineSongRef.current ?? librarySong : null;
+    if (isLibraryEditor && !baselineSong) return;
     const formattedItem = formatSong({
-      ...controllerItem,
-      ...item,
+      ...(isLibraryEditor ? baselineSong! : controllerItem),
+      ...(isLibraryEditor ? {} : item),
       arrangements: _arrangements,
-      selectedArrangement: localSelectedArrangement,
-      selectedSlide: controllerItem.selectedSlide,
-      selectedBox: controllerItem.selectedBox,
+      selectedArrangement: persistedSelectedArrangement,
+      selectedSlide: isLibraryEditor ? 1 : controllerItem.selectedSlide,
+      selectedBox: isLibraryEditor ? 1 : controllerItem.selectedBox,
     });
 
     if (isLibraryEditor) {
       if (!onSaveLyrics) return;
       setIsSaving(true);
+      setSaveFeedback("idle");
+      setSaveErrorMessage(null);
       try {
-        await onSaveLyrics({
-          baselineSong: item,
+        if (hasPendingChanges && recoveryOwner && !(await saveRecoveryDraft())) {
+          setSaveFeedback("error");
+          setSaveErrorMessage("WorshipSync could not confirm a local recovery copy, so this save was not started. Try again while the draft is open.");
+          return;
+        }
+        const savedSong = await onSaveLyrics({
+          baselineSong: baselineSong!,
           arrangements: formattedItem.arrangements,
-          selectedArrangement: localSelectedArrangement,
+          selectedArrangement: persistedSelectedArrangement,
           songMetadata: localSongMetadata,
+          pendingSongV2Write: pendingSongV2Write ?? undefined,
         });
-        onLibraryClose?.();
+        if (!savedSong) {
+          throw new Error("The song was saved in another workspace state. Reopen it to confirm the current version.");
+        }
+        libraryBaselineSongRef.current = savedSong;
+        lastLibraryPropRevisionRef.current = savedSong._rev;
+        setLocalArrangements(ensureArrangementIds(formattedItem.arrangements));
+        baselineSelectedArrangementIdRef.current = localDefaultArrangementId;
+        setHasArrangementChanges(false);
+        setSaveFeedback("saved");
+        setPartialWritePending(false);
+        setPendingSongV2Write(null);
+        setSaveErrorMessage(null);
+        const recoveryIdToClear = activeRecoveryId ?? recoverySessionIdRef.current;
+        if (recoveryOwner && recoveryIdToClear) {
+          try {
+            const removed = await deleteSongLibraryEditRecovery(recoveryIdToClear, recoveryOwner, recoveryRevisionRef.current);
+            if (removed) {
+              setRecoveries((current) => current.filter(({ id }) => id !== recoveryIdToClear));
+              setActiveRecoveryId(null);
+              recoverySessionIdRef.current = null;
+              recoveryRevisionRef.current = 0;
+              setRecoveryFeedback("idle");
+            } else {
+              setRecoveryFeedback("conflict");
+            }
+          } catch (error) {
+            setRecoveryFeedback("conflict");
+            console.error("Song saved, but its recovery copy could not be cleared:", error);
+          }
+        }
       } catch (error) {
         console.error("Error saving song lyrics:", error);
+        setSaveFeedback("error");
+        const errorStatus = typeof error === "object" && error !== null && "status" in error
+          ? Number((error as { status?: unknown }).status)
+          : undefined;
+        const errorCode = typeof error === "object" && error !== null && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : "";
+        const isConflict = errorStatus === 409 || errorCode === "LEGACY_SONG_CONCURRENT_EDIT" || errorCode === "SONG_V2_VERSION_TRANSITION";
+        const progress = typeof error === "object" && error !== null && "progress" in error
+          ? (error as { progress?: { written?: unknown[]; created?: unknown[]; deleted?: unknown[] } }).progress
+          : undefined;
+        const partiallyWritten = Boolean(progress && (
+          (progress.written?.length ?? 0) + (progress.created?.length ?? 0) + (progress.deleted?.length ?? 0) > 0
+        ));
+        if (isConflict) {
+          setPartialWritePending(Boolean(pendingSongV2Write));
+          setIsConflictReviewOpen(true);
+          setConflictCurrentSong(null);
+          setSaveErrorMessage("Another edit changed this song. Your changes are still here. Review the current saved version before choosing what to do.");
+        } else if (partiallyWritten) {
+          setPartialWritePending(true);
+          setSaveErrorMessage("Some song documents were written on this device, but the save did not finish. Your draft is still protected. Review the saved song before retrying.");
+          if (error instanceof SongV2WriteError && error.status !== 409) {
+            const resumeRecord = serializeSongV2WriteError(error);
+            setPendingSongV2Write(resumeRecord);
+            const recoverySaved = await saveRecoveryDraft(resumeRecord);
+            if (!recoverySaved) {
+              setRecoveryFeedback("error");
+              setSaveErrorMessage("Some song documents were written locally. Keep this editor open and retry; the interrupted write could not be added to the recovery copy.");
+            }
+          }
+        } else {
+          setPartialWritePending(false);
+          setSaveErrorMessage(error instanceof Error ? error.message : "Could not save this song. Your edits are still here.");
+        }
       } finally {
         setIsSaving(false);
       }
@@ -1009,86 +1435,374 @@ const LyricsEditorPanel = ({
     dispatch(setSongMetadata(localSongMetadata));
   };
 
+  const selectArrangement = (arrangementId: string) => {
+    if (!localArrangements.some(({ id }) => id === arrangementId)) return;
+    setLocalSelectedArrangementId(arrangementId);
+    setSaveFeedback("idle");
+    setSelectedSectionId(null);
+  };
+
+  const chooseDefaultArrangement = (arrangementId: string) => {
+    if (!canEdit || isSaving || partialWritePending) return;
+    setLocalDefaultArrangementId(arrangementId);
+    setSaveFeedback("idle");
+  };
+
+  const selectSongOrderOccurrence = (index: number) => {
+    setSelectedSongOrderIndex(index);
+    setCrossHighlightSource("songOrder");
+    const occurrence = songOrder[index];
+    const section = localFormattedLyrics.find(({ name }) => name === occurrence?.name);
+    if (section) setSelectedSectionId(section.id);
+  };
+
+  const openAddArrangement = () => {
+    if (!canEdit || isSaving || partialWritePending) return;
+    if (!isMobile) {
+      const rect = addArrangementButtonRef.current?.getBoundingClientRect();
+      if (rect) {
+        const width = 360;
+        setAddArrangementPosition({
+          x: Math.max(8, Math.min(rect.right + 8, window.innerWidth - width - 8)),
+          y: rect.top,
+        });
+      }
+    }
+    setIsArrangementManagerOpen(false);
+    setAddArrangementOpen(true);
+  };
+
+  const arrangementCreationFields = (
+    <div className="flex min-h-0 flex-col gap-3">
+      <Input
+        label="Arrangement name"
+        value={newArrangementName}
+        onChange={(value) => setNewArrangementName(value as string)}
+        className="text-base"
+      />
+      <TextArea
+        label="Paste lyrics"
+        description="These lyrics create a new arrangement and leave the other arrangements unchanged."
+        value={newArrangementLyrics}
+        onChange={(value) => setNewArrangementLyrics(value as string)}
+        textareaClassName="min-h-40 rounded-md text-base"
+      />
+      <Button
+        variant="primary"
+        className="min-h-11 w-full justify-center"
+        disabled={!canEdit || !newArrangementName.trim() || isSaving || partialWritePending}
+        onClick={() => {
+          handleAddNewArrangement(newArrangementName.trim(), newArrangementLyrics);
+          setAddArrangementOpen(false);
+          setNewArrangementName("");
+          setNewArrangementLyrics("");
+        }}
+      >
+        Create arrangement
+      </Button>
+    </div>
+  );
+
+  const renderArrangementList = (compact = false) => (
+    <ul className={cn(
+      "scrollbar-variable flex min-h-0 flex-col gap-2 overflow-y-auto",
+      compact ? "max-h-[55vh]" : "flex-1",
+    )}>
+      {localArrangements.map((arrangement, index) => (
+        <Arrangement
+          key={arrangement.id || `arrangement-${index}`}
+          index={index}
+          isSelected={arrangement.id === localSelectedArrangementId}
+          isDefault={isLibraryEditor && arrangement.id === localDefaultArrangementId}
+          onSetDefault={isLibraryEditor
+            ? () => chooseDefaultArrangement(arrangement.id || "")
+            : undefined}
+          disabled={!canEdit || isSaving || partialWritePending}
+          setSelectedArrangement={(arrangementId) => {
+            const targetId = arrangementId ?? arrangement.id;
+            if (targetId) selectArrangement(targetId);
+            if (compact) setIsArrangementManagerOpen(false);
+          }}
+          arrangement={arrangement}
+          setLocalArrangements={updateLocalArrangements}
+          localArrangements={localArrangements}
+        />
+      ))}
+    </ul>
+  );
+
+  const renderLyricBoxes = () => (
+    <LyricBoxes
+      formattedLyrics={localFormattedLyrics}
+      reformatLyrics={updateFormattedLyricsAndSongOrder}
+      setFormattedLyrics={updateFormattedLyrics}
+      availableSections={availableSections}
+      onFormattedLyricsDelete={onFormattedLyricsDelete}
+      isMobile={isMobile || false}
+      selectedSectionId={selectedSectionId}
+      linkedSongOrderName={songOrder[selectedSongOrderIndex]?.name ?? null}
+      recentlyMovedSectionId={recentlyMovedSectionId}
+      focusSectionId={pendingFocusSectionId}
+      onMovedSectionTracked={(sectionId) =>
+        setRecentlyMovedSectionId((currentId) => currentId === sectionId ? null : currentId)
+      }
+      onSectionSelect={(id) => {
+        setSelectedSectionId(id);
+        setCrossHighlightSource("lyricBox");
+      }}
+    />
+  );
+
   return (
     <ErrorBoundary>
       <div
         className={cn(
-          "bg-homepage-canvas text-white lg:border-r-2 border-gray-500 flex flex-col gap-2 h-full w-full max-lg:pb-6 pb-2",
+          "bg-homepage-canvas text-white flex h-full max-h-[100dvh] w-full flex-col overflow-hidden lg:border-r-2 border-gray-500",
           isLibraryEditor ? "absolute inset-0 z-[70]" : "absolute left-0 z-30",
         )}
+        style={{ paddingTop: "env(safe-area-inset-top)" }}
       >
-        <div className="flex h-fit shrink-0 items-center border-b border-white/20 bg-black/60 px-2 gap-2">
-          <div className="max-lg:hidden flex shrink-0 items-center gap-1">
-            <Button
-              variant="tertiary"
-              className="min-h-0 h-7 w-7 justify-center p-0"
-              svg={ZoomOut}
-              title="Zoom out"
-              aria-label="Zoom out lyrics density"
-              disabled={formattedLyricsPerRow >= lyricsDensityMax}
-              onClick={() => setLyricsDensity(formattedLyricsPerRow + 1)}
-            />
-            <div className="w-36 shrink-0">
-              <Slider
-                className="w-full"
-                value={[lyricsDensitySliderValue]}
-                min={lyricsDensityMin}
-                max={lyricsDensityMax}
-                step={1}
-                onValueChange={(v: number[]) => {
-                  const raw = v[0];
-                  if (raw == null) return;
-                  setLyricsDensity(lyricsDensityMax + lyricsDensityMin - raw);
-                }}
-                aria-label="Lyrics section density"
+        <header className="flex shrink-0 flex-col border-b border-white/20 bg-black/60">
+          <div className="flex min-h-12 items-center gap-2 px-2">
+            <div className="max-lg:hidden flex shrink-0 items-center gap-1">
+              <Button
+                variant="tertiary"
+                className="min-h-10 min-w-10 justify-center p-0"
+                svg={ZoomOut}
+                title="Zoom out"
+                aria-label="Zoom out lyrics density"
+                disabled={formattedLyricsPerRow >= lyricsDensityMax}
+                onClick={() => setLyricsDensity(formattedLyricsPerRow + 1)}
+              />
+              <div className="w-36 shrink-0">
+                <Slider
+                  className="w-full"
+                  value={[lyricsDensitySliderValue]}
+                  min={lyricsDensityMin}
+                  max={lyricsDensityMax}
+                  step={1}
+                  onValueChange={(value: number[]) => {
+                    const raw = value[0];
+                    if (raw == null) return;
+                    setLyricsDensity(lyricsDensityMax + lyricsDensityMin - raw);
+                  }}
+                  aria-label="Lyrics section density"
+                />
+              </div>
+              <Button
+                variant="tertiary"
+                className="min-h-10 min-w-10 justify-center p-0"
+                svg={ZoomIn}
+                title="Zoom in"
+                aria-label="Zoom in lyrics density"
+                disabled={formattedLyricsPerRow <= lyricsDensityMin}
+                onClick={() => setLyricsDensity(formattedLyricsPerRow - 1)}
               />
             </div>
+            <div className="mx-auto min-w-0 text-center">
+              <p className="truncate font-semibold text-lg" title={item.name}>{item.name}</p>
+              {!isMobile ? <p className="truncate text-xs text-gray-400">{arrangementName}</p> : null}
+            </div>
             <Button
+              type="button"
               variant="tertiary"
-              className="min-h-0 h-7 w-7 justify-center p-0"
-              svg={ZoomIn}
-              title="Zoom in"
-              aria-label="Zoom in lyrics density"
-              disabled={formattedLyricsPerRow <= lyricsDensityMin}
-              onClick={() => setLyricsDensity(formattedLyricsPerRow - 1)}
+              svg={X}
+              aria-label="Close lyrics editor"
+              title="Close lyrics editor"
+              disabled={isSaving}
+              onClick={onClose}
             />
           </div>
-          <p className="mx-auto font-semibold text-lg">{item.name}</p>
-          <Button variant="tertiary" svg={X} onClick={() => onClose()} />
-        </div>
-        <div className={cn("my-2 mx-4", !isMobile && "hidden")}>
-          <Tabs
-            value={mobilePanelTab}
-            onValueChange={(next) =>
-              setMobilePanelTab(next as MobileLyricsEditorTab)
-            }
-            className="w-full gap-0"
-          >
-            <div className="z-10 overflow-hidden rounded-xl border border-gray-700 bg-gray-950 px-0 pb-0">
-              <TabsList variant="line" className={lineTabsListShellClassName}>
-                <TabsTrigger
-                  value="arrangements"
-                  className={lineTabsTriggerClassName}
+          {isMobile ? (
+            <div className="flex flex-col gap-2 border-t border-white/10 px-3 py-2">
+              <div className="flex items-end gap-2">
+                <Select
+                  id="lyrics-editor-arrangement-select"
+                  className="min-w-0 flex-1"
+                  label="Arrangement to edit"
+                  labelFontSize="text-xs"
+                  labelClassName="text-gray-300"
+                  value={localSelectedArrangementId ?? ""}
+                  options={localArrangements.map((arrangement, index) => ({
+                    value: arrangement.id || `arrangement-${index}`,
+                    label: `${arrangement.name}${arrangement.id === localDefaultArrangementId ? " - Default" : ""}`,
+                    textValue: arrangement.name,
+                  }))}
+                  onChange={selectArrangement}
+                  backgroundColor="bg-gray-900"
+                  contentBackgroundColor="bg-gray-900"
+                  textColor="text-white"
+                  contentTextColor="text-white"
+                />
+                <Button
+                  variant="cta"
+                  className="min-h-11 shrink-0 justify-center gap-2 px-3"
+                  svg={isSaving ? undefined : Save}
+                  isLoading={isSaving}
+          disabled={!canEdit || isSaving || !hasPendingChanges}
+                  onClick={() => void save()}
                 >
-                  Show Arrangements
-                </TabsTrigger>
-                <TabsTrigger
-                  value="song-order"
-                  className={lineTabsTriggerClassName}
-                >
-                  Show Song Order
-                </TabsTrigger>
-              </TabsList>
+                  {isSaving ? "Saving" : partialWritePending ? "Retry save" : "Save"}
+                </Button>
+              </div>
+              <div className="flex min-h-5 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs" aria-live="polite">
+                <span className="text-gray-300">
+                  {isLibraryEditor
+                    ? `Editing ${arrangementName}. Default: ${localArrangements[defaultArrangementIndex]?.name ?? "None"}`
+                    : `Current controller arrangement: ${arrangementName}`}
+                </span>
+                <span className={cn(
+                  saveFeedback === "error" || recoveryFeedback === "error" || recoveryFeedback === "conflict"
+                    ? "text-amber-200" : "text-gray-300",
+                )}>
+                  {!canEdit && hasPendingChanges
+                    ? "Editing access changed - draft retained"
+                    : isSaving
+                      ? "Saving song..."
+                      : saveFeedback === "saved"
+                        ? "Saved on this device"
+                        : recoveryFeedback === "saving"
+                          ? "Saving draft on this device..."
+                          : recoveryFeedback === "saved"
+                            ? "Draft saved on this device"
+                            : recoveryFeedback === "conflict"
+                              ? "Recovery changed in another window; review draft"
+                              : recoveryFeedback === "error"
+                                ? "Couldn't save recovery draft"
+                                : hasPendingChanges
+                                  ? "Unsaved changes"
+                                  : ""}
+                </span>
+              </div>
+              {saveFeedback === "error" && saveErrorMessage ? (
+                <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-amber-200">
+                  <p>{saveErrorMessage}</p>
+                  {isConflictReviewOpen ? (
+                    <Button variant="secondary" className="min-h-9" onClick={() => void loadCurrentConflictSong()} disabled={isLoadingConflictSong}>
+                      {isLoadingConflictSong ? "Loading version..." : "Review current version"}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+              {recoveryFeedback === "error" ? (
+                <p role="alert" className="text-xs text-amber-200">
+                  Your edits are still open, but a recovery copy could not be confirmed. Keep this editor open or try again.
+                </p>
+              ) : null}
+              {!canEdit ? (
+                <p role="status" className="text-xs text-amber-100">
+                  Editing access changed. Your current draft stays available on this device.
+                </p>
+              ) : null}
             </div>
-          </Tabs>
-        </div>
+          ) : null}
+        </header>
 
-        <div className="flex flex-1 gap-4 min-h-0">
-          {showLeftSection && (
-            <div className="flex h-full min-h-0 min-w-0 max-w-64 flex-col gap-3 overflow-hidden pl-4 pt-4">
-              {!isMobile && (
+        {workspaceSyncNotice ? (
+          <p role="status" className="shrink-0 border-b border-amber-400/20 bg-amber-950/35 px-4 py-2 text-xs text-amber-100">
+            {workspaceSyncNotice}
+          </p>
+        ) : null}
+
+        {isMobile ? (
+          <div className="shrink-0 px-3 py-2">
+            <Tabs
+              value={mobilePanelTab}
+              onValueChange={(next) => setMobilePanelTab(next as MobileLyricsEditorTab)}
+              className="w-full gap-0"
+            >
+              <div className="overflow-hidden rounded-xl border border-gray-700 bg-gray-950">
+                <TabsList variant="line" className={cn(lineTabsListShellClassName, "w-full")}>
+                  <TabsTrigger value="lyrics" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Lyrics</TabsTrigger>
+                  <TabsTrigger value="order" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Order</TabsTrigger>
+                  <TabsTrigger value="preview" className={cn(lineTabsTriggerClassName, "min-h-11 flex-1")}>Preview</TabsTrigger>
+                </TabsList>
+              </div>
+            </Tabs>
+          </div>
+        ) : null}
+
+        <fieldset
+          disabled={!canEdit || isSaving || partialWritePending}
+          aria-busy={isSaving || undefined}
+          className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile ? "px-3 pb-[env(safe-area-inset-bottom)]" : "")}
+        >
+          {isMobile ? (
+            <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {mobilePanelTab === "lyrics" ? (
+                <section className="flex min-h-0 flex-1 flex-col gap-2">
+                  <div className="flex shrink-0 items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <LyricSectionTools
+                        collapsible
+                        isMobile
+                        disabled={!canEdit || isSaving || partialWritePending}
+                        addNewSectionsToSongOrder={addNewSectionsToSongOrder}
+                        onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
+                        onAddEmptySection={handleAddEmptySection}
+                        onOpenImportDrawer={() => setShowImportDrawer(true)}
+                        onAddMultipleSections={handleAddMultipleSections}
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      className="min-h-11 shrink-0 justify-center"
+                      onClick={() => setIsArrangementManagerOpen(true)}
+                    >
+                      Arrangements
+                    </Button>
+                  </div>
+                  <div className="flex shrink-0 items-center justify-between gap-2 px-1">
+                    <h2 className="min-w-0 truncate text-lg font-semibold" title={arrangementName}>{arrangementName}</h2>
+                    <span className="shrink-0 text-xs text-gray-400">
+                      {isLibraryEditor
+                        ? localSelectedArrangementId === localDefaultArrangementId ? "Default arrangement" : "Editing arrangement"
+                        : "Controller arrangement"}
+                    </span>
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-hidden rounded-lg">
+                    {renderLyricBoxes()}
+                  </div>
+                </section>
+              ) : mobilePanelTab === "order" ? (
+                <section className="flex min-h-0 flex-1 flex-col">
+                  <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-lg font-semibold">{arrangementName} order</h2>
+                      <p className="text-xs text-gray-400">Each row is one performance occurrence.</p>
+                    </div>
+                    {selectedSection ? <span className="max-w-[45%] truncate text-right text-xs text-cyan-100">Selected: {selectedSection.name}</span> : null}
+                  </div>
+                  <SongSections
+                    songOrder={songOrder}
+                    setSongOrder={updateSongOrder}
+                    currentSections={currentSections}
+                    selectedIndex={selectedSongOrderIndex}
+                    onSelectedIndexChange={selectSongOrderOccurrence}
+                    linkedSectionName={crossHighlightSource === "lyricBox" ? (selectedSection?.name ?? null) : null}
+                  />
+                </section>
+              ) : (
+                <section className="flex min-h-0 flex-1 flex-col">
+                  <SectionPreview
+                    selectedSection={selectedSection}
+                    previewSlides={previewSlides}
+                    isMinimized={false}
+                    onMinimizeToggle={setIsPreviewMinimized}
+                    mobile
+                    slideIndex={mobilePreviewSlideIndex}
+                    onSlideIndexChange={setMobilePreviewSlideIndex}
+                  />
+                </section>
+              )}
+            </main>
+          ) : (
+            <div className="flex min-h-0 min-w-0 flex-1 gap-4">
+              <aside className="flex h-full min-h-0 min-w-0 max-w-64 flex-col gap-3 overflow-hidden pl-4 pt-4">
                 <div className="shrink-0">
                   <LyricSectionTools
+                    disabled={!canEdit || isSaving || partialWritePending}
                     addNewSectionsToSongOrder={addNewSectionsToSongOrder}
                     onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
                     onAddEmptySection={handleAddEmptySection}
@@ -1096,254 +1810,304 @@ const LyricsEditorPanel = ({
                     onAddMultipleSections={handleAddMultipleSections}
                   />
                 </div>
-              )}
-              <div className="flex shrink-0 items-center justify-between gap-2 flex-col">
-                <h3 className="text-base font-semibold text-gray-100">Arrangements</h3>
-                <Button
-                  ref={addArrangementButtonRef}
-                  variant="tertiary"
-                  svg={Plus}
-                  color="#22d3ee"
-                  truncate
-                  iconSize="sm"
-                  className="rounded-md border border-gray-500 px-2 py-1 text-xs"
-                  onClick={() => {
-                    if (addArrangementOpen) {
-                      addArrangementWindowRef.current?.restore();
-                      return;
-                    }
-                    const rect = addArrangementButtonRef.current?.getBoundingClientRect();
-                    if (rect) {
-                      const w = 360;
-                      setAddArrangementPosition({
-                        x: Math.min(rect.right + 8, window.innerWidth - w - 8),
-                        y: rect.top,
-                      });
-                    }
-                    setAddArrangementOpen(true);
-                  }}
-                >
-                  Add new
-                </Button>
-              </div>
-              {addArrangementOpen && (
-                <FloatingWindow
-                  ref={addArrangementWindowRef}
-                  title="Add new arrangement"
-                  defaultWidth={360}
-                  autoHeight
-                  defaultHeight={480}
-                  defaultPosition={addArrangementPosition}
-                  onClose={() => {
-                    setAddArrangementOpen(false);
-                    setNewArrangementName("");
-                    setNewArrangementLyrics("");
-                  }}
-                >
-                  <div className="flex flex-col gap-3">
-                    <Input
-                      label="Name"
-                      value={newArrangementName}
-                      onChange={(v) => setNewArrangementName(v as string)}
-                      className="text-base"
-                    />
-                    <TextArea
-                      label="Paste Lyrics Here"
-                      value={newArrangementLyrics}
-                      onChange={(v) => setNewArrangementLyrics(v as string)}
-                      textareaClassName="min-h-48 rounded-md text-sm"
-                    />
-                    <Button
-                      variant="primary"
-                      className="w-full justify-center"
-                      disabled={!newArrangementName.trim()}
-                      onClick={() => {
-                        handleAddNewArrangement(newArrangementName.trim(), newArrangementLyrics);
-                        setAddArrangementOpen(false);
-                        setNewArrangementName("");
-                        setNewArrangementLyrics("");
-                      }}
-                    >
-                      Add arrangement
-                    </Button>
+                <div className="flex shrink-0 items-center justify-between gap-2">
+                  <h3 className="text-base font-semibold text-gray-100">Arrangements</h3>
+                  <Button
+                    ref={addArrangementButtonRef}
+                    type="button"
+                    variant="tertiary"
+                    svg={Plus}
+                    color="#22d3ee"
+                    truncate
+                    iconSize="sm"
+                    className="min-h-10 rounded-md border border-gray-500 px-2 py-1 text-xs"
+                    disabled={!canEdit || isSaving || partialWritePending}
+                    onClick={openAddArrangement}
+                  >
+                    Add new
+                  </Button>
+                </div>
+                {renderArrangementList()}
+              </aside>
+              <section className="flex min-h-0 min-w-0 flex-1 flex-col pr-4 pt-4">
+                <h2 className="mb-2 shrink-0 text-center text-2xl font-semibold">{arrangementName}</h2>
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                  <div className={cn(
+                    "min-h-0 flex-1 overflow-hidden",
+                    selectedSectionIndex !== null && "min-h-56",
+                    selectedSectionIndex !== null && !isPreviewMinimized && "max-h-[75%]",
+                  )}>
+                    {renderLyricBoxes()}
                   </div>
-                </FloatingWindow>
-              )}
-              <ul className="scrollbar-variable flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
-                {localArrangements.map((arrangement, index) => (
-                  <Arrangement
-                    key={arrangement.id || `arrangement-${index}`}
-                    index={index}
-                    isSelected={arrangement.id === localSelectedArrangementId}
-                    setSelectedArrangement={(arrangementId) => {
-                      startTransition(() => {
-                        setLocalSelectedArrangementId(
-                          (arrangementId ?? arrangement.id) || null
-                        );
-                      });
-                    }}
-                    arrangement={arrangement}
-                    setLocalArrangements={updateLocalArrangements}
-                    localArrangements={localArrangements}
-                  />
-                ))}
-              </ul>
-            </div>
-          )}
-          <section
-            className={cn(
-              "flex flex-1 flex-col min-h-0 min-w-0",
-              isMobile && "px-4",
-              !isMobile && !showLeftSection && "pl-4",
-              !isMobile && showLeftSection && "pr-4",
-            )}
-          >
-            {isMobile ? (
-              <div className="mb-2 shrink-0 pt-2">
-                <LyricSectionTools
-                  collapsible
-                  addNewSectionsToSongOrder={addNewSectionsToSongOrder}
-                  onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
-                  onAddEmptySection={handleAddEmptySection}
-                  onOpenImportDrawer={() => setShowImportDrawer(true)}
-                  onAddMultipleSections={handleAddMultipleSections}
+                  {selectedSectionIndex !== null ? (
+                    <SectionPreview
+                      selectedSection={selectedSection}
+                      previewSlides={previewSlides}
+                      isMinimized={isPreviewMinimized}
+                      onMinimizeToggle={setIsPreviewMinimized}
+                    />
+                  ) : null}
+                </div>
+              </section>
+              <section className="mr-4 flex min-h-0 max-w-56 shrink-0 flex-col gap-3 pt-4">
+                <SongSections
+                  songOrder={songOrder}
+                  setSongOrder={updateSongOrder}
+                  currentSections={currentSections}
+                  selectedIndex={selectedSongOrderIndex}
+                  onSelectedIndexChange={selectSongOrderOccurrence}
+                  linkedSectionName={crossHighlightSource === "lyricBox" ? (selectedSection?.name ?? null) : null}
                 />
-              </div>
-            ) : null}
-            <h2 className="text-2xl mb-2 text-center font-semibold shrink-0">
-              {arrangementName}
-            </h2>
-            <div className="flex-1 flex flex-col min-h-0 min-w-0">
-              <div
-                className={cn(
-                  "min-h-0 flex-1 overflow-hidden",
-                  !isMobile &&
-                  selectedSectionIndex !== null &&
-                  "min-h-56",
-                  !isMobile &&
-                  selectedSectionIndex !== null &&
-                  !isPreviewMinimized &&
-                  "max-h-[75%]",
-                )}
-              >
-                <LyricBoxes
-                  formattedLyrics={localFormattedLyrics}
-                  reformatLyrics={updateFormattedLyricsAndSongOrder}
-                  setFormattedLyrics={updateFormattedLyrics}
-                  availableSections={availableSections}
-                  onFormattedLyricsDelete={onFormattedLyricsDelete}
-                  isMobile={isMobile || false}
-                  selectedSectionId={selectedSectionId}
-                  linkedSongOrderName={songOrder[selectedSongOrderIndex]?.name ?? null}
-                  recentlyMovedSectionId={recentlyMovedSectionId}
-                  focusSectionId={pendingFocusSectionId}
-                  onMovedSectionTracked={(sectionId) =>
-                    setRecentlyMovedSectionId((currentId) =>
-                      currentId === sectionId ? null : currentId
-                    )
-                  }
-                  onSectionSelect={(id) => { setSelectedSectionId(id); setCrossHighlightSource("lyricBox"); }}
-                />
-              </div>
-              {!isMobile && selectedSectionIndex !== null && (
-                <SectionPreview
-                  selectedSection={selectedSection}
-                  previewSlides={previewSlides}
-                  isMinimized={isPreviewMinimized}
-                  onMinimizeToggle={setIsPreviewMinimized}
-                />
-              )}
-            </div>
-          </section>
-          {(!showLeftSection || !isMobile) && (
-            <section className="mr-4 flex min-h-0 max-w-48 shrink-0 flex-col gap-3 pt-4">
-              <SongSections
-                songOrder={songOrder}
-                setSongOrder={updateSongOrder}
-                currentSections={currentSections}
-                selectedIndex={selectedSongOrderIndex}
-                onSelectedIndexChange={(i) => { setSelectedSongOrderIndex(i); setCrossHighlightSource("songOrder"); }}
-                linkedSectionName={crossHighlightSource === "lyricBox" ? (selectedSection?.name ?? null) : null}
-              />
-              {!isMobile && (
-                <div className="flex justify-end gap-2 mt-4 pt-4 border-t border-gray-600">
+                <div className="mt-4 flex justify-end gap-2 border-t border-gray-600 pt-4">
                   <Button
                     variant="secondary"
-                    className="flex-1 justify-center gap-2"
+                    className="min-h-11 flex-1 justify-center gap-2"
                     svg={X}
                     iconSize="sm"
-                    onClick={() => onClose()}
+                    onClick={onClose}
                   >
                     Cancel
                   </Button>
                   <Button
                     variant="cta"
-                    className="flex-1 justify-center gap-2"
+                    className="min-h-11 flex-1 justify-center gap-2"
                     svg={Save}
                     iconSize="sm"
                     onClick={() => void save()}
-                    disabled={isSaving}
+                    disabled={!canEdit || isSaving || (isLibraryEditor && !hasPendingChanges)}
                   >
-                    Save
+                    {isSaving ? "Saving" : partialWritePending ? "Retry save" : "Save"}
                   </Button>
                 </div>
-              )}
-            </section>
+                {isLibraryEditor && saveFeedback === "saved" ? (
+                  <p role="status" className="text-right text-xs text-emerald-200">Saved on this device</p>
+                ) : null}
+                {saveFeedback === "error" && saveErrorMessage ? (
+                  <div role="alert" className="flex flex-col items-end gap-2 text-right text-xs text-amber-200">
+                    <p>{saveErrorMessage}</p>
+                    {isConflictReviewOpen ? (
+                      <Button variant="secondary" className="min-h-9" onClick={() => void loadCurrentConflictSong()} disabled={isLoadingConflictSong}>
+                        {isLoadingConflictSong ? "Loading version..." : "Review current version"}
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {isLibraryEditor && hasPendingChanges && recoveryFeedback === "saved" ? (
+                  <p role="status" className="text-right text-xs text-gray-300">Draft saved on this device</p>
+                ) : null}
+              </section>
+            </div>
           )}
-        </div>
-        {isMobile && (
-          <div className="flex justify-end h-8 mr-4 my-4 gap-4">
-            <Button
-              variant="secondary"
-              className="text-base gap-2"
-              svg={X}
-              iconSize="sm"
-              onClick={() => onClose()}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="cta"
-              className="text-base gap-2"
-              svg={Save}
-              iconSize="sm"
-              onClick={() => void save()}
-              disabled={isSaving}
-            >
-              Save
-            </Button>
-          </div>
-        )}
+        </fieldset>
 
-        {/* Confirmation Modal */}
+        <Modal
+          isOpen={isArrangementManagerOpen}
+          onClose={() => setIsArrangementManagerOpen(false)}
+          title="Manage arrangements"
+          size="md"
+          contentPadding="p-3"
+        >
+          <div className="flex min-h-0 flex-col gap-3">
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-sm text-gray-300">Choose one to edit. Setting a default changes what opens for the song.</p>
+              <Button
+                type="button"
+                variant="primary"
+                svg={Plus}
+                className="min-h-11 shrink-0 justify-center"
+                disabled={!canEdit || isSaving || partialWritePending}
+                onClick={openAddArrangement}
+              >
+                New
+              </Button>
+            </div>
+            {renderArrangementList(true)}
+          </div>
+        </Modal>
+
+        {isMobile ? (
+          <Modal
+            isOpen={addArrangementOpen}
+            onClose={() => {
+              setAddArrangementOpen(false);
+              setNewArrangementName("");
+              setNewArrangementLyrics("");
+            }}
+            title="Create arrangement"
+            size="md"
+            contentClassName="max-h-[85dvh] overflow-y-auto"
+          >
+            {arrangementCreationFields}
+          </Modal>
+        ) : addArrangementOpen ? (
+          <FloatingWindow
+            ref={addArrangementWindowRef}
+            title="Create arrangement"
+            defaultWidth={360}
+            autoHeight
+            defaultHeight={480}
+            defaultPosition={addArrangementPosition}
+            onClose={() => {
+              setAddArrangementOpen(false);
+              setNewArrangementName("");
+              setNewArrangementLyrics("");
+            }}
+          >
+            {arrangementCreationFields}
+          </FloatingWindow>
+        ) : null}
+
         <Modal
           isOpen={showConfirmModal}
           onClose={handleCancelAction}
-          title="Unsaved Changes"
+          title="Unsaved changes"
           size="sm"
           contentPadding="pt-0 pb-4 px-4"
           showCloseButton={false}
         >
           <p className="mb-6">
-            You have unsaved changes. Are you sure you want to discard them?
+            {isLibraryEditor
+              ? "Your edits have not been saved to the church song library. Save a draft on this device before leaving, or discard the edits."
+              : "You have unsaved changes. Are you sure you want to discard them?"}
           </p>
-          <div className="flex justify-center gap-4">
-            <Button
-              variant="secondary"
-              onClick={handleCancelAction}
-              className="text-base"
-            >
-              Stay
-            </Button>
+          <div className="flex flex-wrap justify-center gap-3">
+            <Button variant="secondary" onClick={handleCancelAction} className="min-h-11 text-base">Keep editing</Button>
+            {isLibraryEditor ? (
+              <Button
+                variant="primary"
+                className="min-h-11 text-base"
+                onClick={async () => {
+                  if (hasPendingChanges && !(await saveRecoveryDraft())) return;
+                  setShowConfirmModal(false);
+                  setPendingAction(null);
+                  onLibraryClose?.();
+                }}
+              >
+                Save draft and close
+              </Button>
+            ) : null}
             <Button
               variant="destructive"
-              onClick={handleConfirmAction}
-              className="text-base"
+              onClick={async () => {
+                if (isLibraryEditor && activeRecoveryId && recoveryOwner) {
+                  const removed = await deleteSongLibraryEditRecovery(activeRecoveryId, recoveryOwner, recoveryRevisionRef.current);
+                  if (!removed) {
+                    setRecoveryFeedback("conflict");
+                    return;
+                  }
+                }
+                handleConfirmAction();
+              }}
+              className="min-h-11 text-base"
             >
-              Discard changes
+              Discard edits
             </Button>
           </div>
         </Modal>
+
+        <Modal
+          isOpen={isRecoveryPickerOpen}
+          onClose={() => setIsRecoveryPickerOpen(false)}
+          title="Unfinished song edits found"
+          size="md"
+          description="Choose a local draft to restore or continue with the saved song. Drafts are kept on this device and are not applied automatically."
+        >
+          <div className="flex max-h-[65dvh] flex-col gap-3 overflow-y-auto">
+            <p className="text-sm text-gray-300">
+              These drafts were not saved to the church song library. Restore one only after reviewing its saved baseline.
+            </p>
+            {recoveries.map((record) => (
+              <article key={record.id} className="rounded-md border border-gray-600 bg-black/20 p-3">
+                <p className="text-sm font-medium">Draft from {new Date(record.updatedAt).toLocaleString()}</p>
+                <p className="mt-1 text-xs text-gray-400">
+                  Saved version at draft time: {record.baselineSong._rev ?? "revision unavailable"}.
+                  {librarySong?._rev !== record.baselineSong._rev ? " The library has a different version now." : " This matches the currently loaded version."}
+                </p>
+                <div className="mt-3 flex flex-wrap justify-end gap-2">
+                  <Button variant="secondary" className="min-h-10" onClick={() => {
+                    setRecoveryDiscardTarget(record);
+                    setIsDiscardRecoveryOpen(true);
+                  }}>Discard draft</Button>
+                  <Button variant="primary" className="min-h-10" onClick={() => restoreRecovery(record)}>Restore draft</Button>
+                </div>
+              </article>
+            ))}
+            <div className="flex justify-end border-t border-gray-700 pt-3">
+              <Button variant="tertiary" className="min-h-10" onClick={() => setIsRecoveryPickerOpen(false)}>Continue with saved song</Button>
+            </div>
+          </div>
+        </Modal>
+
+        <Modal
+          isOpen={isDiscardRecoveryOpen}
+          onClose={() => {
+            setIsDiscardRecoveryOpen(false);
+            setRecoveryDiscardTarget(null);
+          }}
+          title="Discard this recovery draft?"
+          size="sm"
+        >
+          <p className="mb-4 text-sm text-gray-200">This removes the selected local recovery copy. It does not change the church song library.</p>
+          <div className="flex justify-end gap-3">
+            <Button variant="secondary" onClick={() => setIsDiscardRecoveryOpen(false)}>Keep draft</Button>
+            <Button variant="destructive" disabled={!recoveryDiscardTarget} onClick={() => recoveryDiscardTarget && void discardRecovery(recoveryDiscardTarget)}>Discard recovery copy</Button>
+          </div>
+        </Modal>
+
+        <Modal
+          isOpen={isConflictReviewOpen}
+          onClose={() => setIsConflictReviewOpen(false)}
+          title="Another edit changed this song"
+          size="md"
+          description="Review your draft and the current saved song. Keep your draft, or load the current saved version after a local recovery copy is confirmed."
+        >
+          <div className="flex max-h-[65dvh] flex-col gap-4 overflow-y-auto">
+            <p className="text-sm text-gray-200">
+              Someone else saved this song after your draft started. WorshipSync kept your draft and did not overwrite the newer version.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <section className="rounded-md border border-cyan-700 bg-cyan-950/20 p-3">
+                <h3 className="text-sm font-semibold text-cyan-100">Your draft</h3>
+                <p className="mt-1 text-xs text-gray-300">Editing {arrangementName}. Default: {localArrangements[defaultArrangementIndex]?.name ?? "None"}.</p>
+                <ul className="mt-2 max-h-24 list-inside list-disc overflow-y-auto text-xs text-gray-300">
+                  {localArrangements.map(({ id, name }, index) => <li key={id ?? index}>{name}</li>)}
+                </ul>
+                <p className="mt-2 text-xs text-cyan-100">Your changes remain in this editor and in the local recovery copy.</p>
+              </section>
+              <section className="rounded-md border border-gray-600 bg-black/20 p-3">
+                <h3 className="text-sm font-semibold text-gray-100">Current saved song</h3>
+                {conflictCurrentSong ? (
+                  <>
+                    <p className="mt-1 text-xs text-gray-300">Loaded revision {conflictCurrentSong._rev ?? "unknown"}.</p>
+                    <ul className="mt-2 max-h-24 list-inside list-disc overflow-y-auto text-xs text-gray-300">
+                      {conflictCurrentSong.arrangements.map(({ id, name }, index) => <li key={id ?? index}>{name}</li>)}
+                    </ul>
+                  </>
+                ) : (
+                  <p className="mt-2 text-xs text-gray-300">Load the current song version to review its arrangements before choosing.</p>
+                )}
+              </section>
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 border-t border-gray-700 pt-3">
+              <Button variant="secondary" className="min-h-11" onClick={() => setIsConflictReviewOpen(false)}>
+                Keep editing my draft
+              </Button>
+              {!conflictCurrentSong ? (
+                <Button variant="primary" className="min-h-11" onClick={() => void loadCurrentConflictSong()} disabled={isLoadingConflictSong}>
+                  {isLoadingConflictSong ? "Loading..." : "Load current version"}
+                </Button>
+              ) : (
+                <Button variant="primary" className="min-h-11" onClick={() => void loadCurrentConflictSongIntoEditor()}>
+                  Keep draft and load saved song
+                </Button>
+              )}
+            </div>
+            {conflictCurrentSong ? (
+              <p className="text-xs text-gray-400">Loading the saved song starts a new editing session here. Your current draft remains as a separate recovery copy for review.</p>
+            ) : null}
+          </div>
+        </Modal>
+
         <AddSongSectionsDrawer
           songs={allSongDocs}
           isOpen={showImportDrawer}

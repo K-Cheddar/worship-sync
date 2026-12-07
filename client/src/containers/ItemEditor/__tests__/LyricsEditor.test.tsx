@@ -279,7 +279,7 @@ describe("LyricsEditor", () => {
     }],
   });
 
-  it("resets an unsaved library draft on song prop change and skips an unchanged save", async () => {
+  it("resets a library draft on song prop change and disables an unchanged save", async () => {
     const a = integritySong("library-A"), b = integritySong("library-B");
     const docs = new Map([[a._id, a], [b._id, b]]);
     const db = {
@@ -304,8 +304,8 @@ describe("LyricsEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Copy Master" }));
     rerender(panel(b));
     await waitFor(() => expect(lastLyricBoxesProps.formattedLyrics[0].id).toBe("library-B-section"));
-    fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(db.get).toHaveBeenCalledWith(b._id));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(db.get).not.toHaveBeenCalled();
     expect(db.put).not.toHaveBeenCalled();
     expect(docs.get(a._id)).toEqual(a);
     expect(docs.get(b._id)?.arrangements).toEqual(b.arrangements);
@@ -393,7 +393,16 @@ describe("LyricsEditor", () => {
         },
       ],
     };
-    const onSaveLyrics = jest.fn().mockResolvedValue(undefined);
+    const onSaveLyrics = jest.fn(async (payload: {
+      baselineSong: DBItem;
+      arrangements: DBItem["arrangements"];
+      selectedArrangement: number;
+    }) => ({
+      ...payload.baselineSong,
+      arrangements: payload.arrangements,
+      selectedArrangement: payload.selectedArrangement,
+      _rev: "2-written",
+    }));
     const onClose = jest.fn();
 
     render(
@@ -406,17 +415,22 @@ describe("LyricsEditor", () => {
     );
     await waitForLyricsEditorPanelReady();
 
+    fireEvent.click(screen.getByRole("button", { name: "Copy Master" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
       expect(onSaveLyrics).toHaveBeenCalledWith({
         baselineSong: librarySong,
-        arrangements: librarySong.arrangements,
+        arrangements: expect.arrayContaining([
+          ...librarySong.arrangements,
+          expect.objectContaining({ id: "copied-arrangement", name: "Master copy" }),
+        ]),
         selectedArrangement: 0,
         songMetadata: undefined,
       });
     });
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status")).toHaveTextContent("Saved on this device");
+    expect(onClose).not.toHaveBeenCalled();
     expect(mockUpdateArrangements).not.toHaveBeenCalled();
     expect(mockSetIsLyricsEditorOpen).not.toHaveBeenCalled();
   });
@@ -494,11 +508,11 @@ describe("LyricsEditor", () => {
       screen.getByText(/you have unsaved changes\. are you sure you want to discard them/i)
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Stay" }));
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discard edits" }));
 
     expect(mockSetIsLyricsEditorOpen).toHaveBeenCalledWith(false);
   });

@@ -10,6 +10,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || "playwright")
 const root = process.cwd();
 const outDir = resolve(root, "node_modules/.cache/song-library-responsive-build");
 const screenshotDir = resolve(root, "node_modules/.cache/song-library-responsive-screenshots");
+const waitForOpenDialog = (page) => page.waitForFunction(() => {
+  const dialogs = Array.from(document.querySelectorAll(
+    '[data-slot="dialog-content"][data-state="open"], [data-slot="sheet-content"][data-state="open"]',
+  ));
+  const dialog = dialogs.at(-1);
+  return Boolean(dialog && Number(getComputedStyle(dialog).opacity) >= 0.99);
+});
 const viteOptions = {
   configFile: false,
   root,
@@ -327,8 +334,14 @@ try {
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?context=controller");
   await page.getByRole("button", { name: /Add to outline/i }).first().waitFor();
   assert.equal(await page.getByRole("group", { name: "Item type filters" }).count(), 1);
+  const controllerSearch = page.getByRole("textbox").first();
+  await controllerSearch.fill("Welcome slides");
+  await page.getByText("Welcome slides").waitFor();
   assert.equal(await page.getByText("Welcome slides").count(), 1);
+  await controllerSearch.fill("Five minute timer");
+  await page.getByText("Five minute timer").waitFor();
   assert.equal(await page.getByText("Five minute timer").count(), 1);
+  await page.getByRole("button", { name: "Clear search" }).click();
   assert.equal(await page.getByRole("button", { name: "Select" }).count(), 1);
   await page.screenshot({ path: resolve(screenshotDir, "controller-library-390.png"), fullPage: true });
 
@@ -377,6 +390,178 @@ try {
   await page.reload();
   await page.getByRole("status").filter({ hasText: "Unfinished song draft restored." }).waitFor();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-resumed-draft-390.png"), fullPage: true });
+
+  const editorContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const editorPage = await editorContext.newPage();
+  editorPage.on("pageerror", (error) => pageErrors.push(error.message));
+  const editorOpenStartedAt = performance.now();
+  await editorPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1");
+  await editorPage.getByRole("tab", { name: "Lyrics" }).waitFor();
+  const editorOpenMs = Math.round(performance.now() - editorOpenStartedAt);
+  assert.equal(await editorPage.getByRole("tab").count(), 3, "mobile editor has Lyrics, Order, and Preview areas");
+  assert.equal(await editorPage.getByText("Grace for Every Season", { exact: true }).count(), 1);
+  const verseLyrics = editorPage.getByRole("textbox", { name: "Lyrics for Verse 1" });
+  await verseLyrics.waitFor();
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-lyrics-390.png"), fullPage: true });
+
+  const typingStartedAt = performance.now();
+  await verseLyrics.fill("When morning breaks across the hills,\nYour mercy meets us where we are.\n\nSe\u00f1or, tu gracia nos sostiene;\nYour kindness carries every heart.\n\nA longer second verse keeps the mobile editor comfortable for extended lyrics.\nLine breaks and multilingual words remain intact while the section is edited.");
+  await editorPage.getByText("Unsaved changes", { exact: true }).waitFor();
+  const typingResponseMs = Math.round(performance.now() - typingStartedAt);
+  await editorPage.getByText("Draft saved on this device", { exact: true }).waitFor();
+  await editorPage.setViewportSize({ width: 390, height: 500 });
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-keyboard-visible-390x500.png"), fullPage: true });
+  assert.equal(await editorPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "lyrics editor does not create horizontal overflow in a keyboard-reduced viewport");
+  await editorPage.setViewportSize({ width: 390, height: 844 });
+
+  await editorPage.getByRole("tab", { name: "Order" }).click();
+  await editorPage.getByText("Chorus occurrence 1", { exact: true }).waitFor();
+  await editorPage.getByText("Chorus occurrence 2", { exact: true }).waitFor();
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-order-repeated-chorus-390.png"), fullPage: true });
+  await editorPage.getByRole("button", { name: "Move Chorus, occurrence 2 down" }).click();
+  assert.equal(await editorPage.getByRole("button", { name: "Move Chorus, occurrence 1 up" }).isDisabled(), false);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-order-reordered-390.png"), fullPage: true });
+  await editorPage.getByRole("button", { name: "Remove Chorus, occurrence 2 from song order" }).click();
+  await editorPage.getByRole("tab", { name: "Lyrics" }).click();
+  assert.equal(await editorPage.getByRole("textbox", { name: "Lyrics for Chorus" }).count(), 1, "removing an order occurrence keeps the underlying chorus lyrics");
+
+  await editorPage.getByRole("button", { name: "Arrangements" }).click();
+  const arrangementManager = editorPage.getByRole("dialog", { name: "Manage arrangements" });
+  await arrangementManager.waitFor();
+  await waitForOpenDialog(editorPage);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-arrangements-390.png"), fullPage: true });
+  await arrangementManager.getByRole("button", { name: "Rename Acoustic" }).click();
+  await arrangementManager.getByRole("textbox", { name: /Arrangement name/ }).fill("Acoustic Gathering");
+  await arrangementManager.getByRole("button", { name: "Save arrangement name for Acoustic" }).click();
+  await arrangementManager.getByText("Acoustic Gathering", { exact: true }).waitFor();
+  await arrangementManager.getByRole("button", { name: "Set as default" }).first().click();
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-arrangement-default-390.png"), fullPage: true });
+  await arrangementManager.getByRole("button", { name: "New" }).click();
+  const createArrangement = editorPage.getByRole("dialog", { name: "Create arrangement" });
+  await createArrangement.getByRole("textbox", { name: /Arrangement name/ }).fill("Quiet Service");
+  await createArrangement.getByLabel("Paste lyrics").fill("Verse 1\nQuiet service lyrics.");
+  await createArrangement.getByRole("button", { name: "Create arrangement" }).click();
+  await editorPage.getByRole("dialog", { name: "Create arrangement" }).waitFor({ state: "hidden" });
+
+  const editorArrangementSelect = editorPage.getByRole("combobox", { name: "Arrangement to edit" });
+  const arrangementSwitchStartedAt = performance.now();
+  await editorArrangementSelect.click();
+  await editorPage.getByRole("option", { name: /Acoustic Gathering/ }).click();
+  await editorPage.getByText("Default: Acoustic Gathering", { exact: false }).waitFor();
+  const arrangementSwitchMs = Math.round(performance.now() - arrangementSwitchStartedAt);
+  await editorPage.getByRole("tab", { name: "Lyrics" }).click();
+  await editorPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).click();
+  const previewStartedAt = performance.now();
+  await editorPage.getByRole("tab", { name: "Preview" }).click();
+  await editorPage.getByText(/Preview only.*not live output/).waitFor();
+  const previewReadyMs = Math.round(performance.now() - previewStartedAt);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-preview-390.png"), fullPage: true });
+
+  await editorPage.getByRole("tab", { name: "Lyrics" }).click();
+  await editorPage.getByRole("button", { name: "Section tools" }).click();
+  await editorPage.getByRole("button", { name: "Import from song" }).click();
+  await editorPage.getByRole("dialog", { name: "Import sections from song" }).waitFor();
+  await waitForOpenDialog(editorPage);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-import-sections-390.png"), fullPage: true });
+  await editorPage.keyboard.press("Escape");
+
+  for (const width of [320, 360, 390, 430, 768, 1024, 1440]) {
+    await editorPage.setViewportSize({ width, height: 900 });
+    await editorPage.waitForTimeout(100);
+    const overflow = await editorPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+    assert.equal(overflow, false, `song editor does not overflow at ${width}px`);
+    assert.equal(await editorPage.getByRole("tab", { name: "Lyrics" }).count(), width < 1024 ? 1 : 0, `editor layout responds to available width at ${width}px`);
+    await editorPage.screenshot({ path: resolve(screenshotDir, `song-editor-${width}.png`), fullPage: true });
+  }
+  await editorPage.setViewportSize({ width: 844, height: 390 });
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-landscape-844x390.png"), fullPage: true });
+
+  await editorPage.setViewportSize({ width: 390, height: 844 });
+  await editorPage.getByRole("button", { name: "Close lyrics editor" }).click();
+  const unsavedDialog = editorPage.getByRole("dialog", { name: "Unsaved changes" });
+  await unsavedDialog.waitFor();
+  await waitForOpenDialog(editorPage);
+  const dialogLayers = await editorPage.evaluate(() => ({
+    dialog: Number.parseInt(getComputedStyle(document.querySelector("[data-slot=dialog-content]")).zIndex, 10),
+    editor: Number.parseInt(getComputedStyle(document.querySelector("#controller-main > div")).zIndex, 10),
+  }));
+  assert(dialogLayers.dialog > dialogLayers.editor, "the unsaved-changes dialog stacks above the editor surface");
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-unsaved-confirmation-390.png"), fullPage: true });
+  await unsavedDialog.getByRole("button", { name: "Save draft and close" }).click();
+  await editorPage.waitForTimeout(300);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-after-draft-close-390.png"), fullPage: true });
+  await editorPage.getByRole("button", { name: "Reopen lyrics editor" }).waitFor();
+  await editorPage.getByRole("button", { name: "Reopen lyrics editor" }).click();
+  const recoveryPicker = editorPage.getByRole("dialog", { name: "Unfinished song edits found" });
+  await recoveryPicker.waitFor();
+  await waitForOpenDialog(editorPage);
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-recovery-picker-390.png"), fullPage: true });
+  await recoveryPicker.getByRole("button", { name: "Restore draft" }).click();
+  await recoveryPicker.waitFor({ state: "hidden" });
+  await editorPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).waitFor();
+
+  await editorPage.setViewportSize({ width: 390, height: 844 });
+  await editorPage.getByRole("button", { name: "Save", exact: true }).click();
+  await editorPage.getByText("Saved on this device", { exact: true }).waitFor();
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-recovery-save-result-390.png"), fullPage: true });
+  await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-saved-local-390.png"), fullPage: true });
+  await editorContext.close();
+
+  const delayedContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const delayedPage = await delayedContext.newPage();
+  delayedPage.on("pageerror", (error) => pageErrors.push(error.message));
+  await delayedPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1&save=delay");
+  await delayedPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).fill("Delayed save remains editable and protected.");
+  await delayedPage.getByRole("button", { name: "Save", exact: true }).click();
+  await delayedPage.getByText("Saving song...", { exact: true }).waitFor();
+  assert.equal(await delayedPage.getByRole("button", { name: "Saving", exact: true }).isDisabled(), true, "pending save cannot be submitted again");
+  assert.equal(await delayedPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).isDisabled(), true, "lyrics stay fixed to the save snapshot while it is pending");
+  await delayedPage.screenshot({ path: resolve(screenshotDir, "song-editor-saving-390.png"), fullPage: true });
+  await delayedPage.getByText("Saved on this device", { exact: true }).waitFor();
+  await delayedContext.close();
+
+  const offlineContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const offlinePage = await offlineContext.newPage();
+  offlinePage.on("pageerror", (error) => pageErrors.push(error.message));
+  await offlinePage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1&sync=retrying");
+  await offlineContext.setOffline(true);
+  await offlinePage.getByRole("textbox", { name: "Lyrics for Verse 1" }).fill("Offline local edits remain available and can be saved.");
+  await offlinePage.getByRole("button", { name: "Save", exact: true }).click();
+  await offlinePage.getByText("Saved on this device", { exact: true }).waitFor();
+  await offlinePage.getByText(/Workspace sync is reconnecting/).waitFor();
+  await offlinePage.screenshot({ path: resolve(screenshotDir, "song-editor-offline-local-save-390.png"), fullPage: true });
+  await offlineContext.close();
+
+  const failureContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const failurePage = await failureContext.newPage();
+  failurePage.on("pageerror", (error) => pageErrors.push(error.message));
+  await failurePage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1&save=local-failure");
+  await failurePage.getByRole("textbox", { name: "Lyrics for Verse 1" }).fill("Failed local writes keep the protected work open.");
+  await failurePage.getByRole("button", { name: "Save", exact: true }).click();
+  await failurePage.getByRole("alert").waitFor();
+  await failurePage.getByText("Draft saved on this device", { exact: true }).waitFor();
+  await failurePage.screenshot({ path: resolve(screenshotDir, "song-editor-save-failure-390.png"), fullPage: true });
+  await failureContext.close();
+
+  const conflictContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const conflictPage = await conflictContext.newPage();
+  conflictPage.on("pageerror", (error) => pageErrors.push(error.message));
+  await conflictPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1&save=conflict");
+  await conflictPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).fill("Local words stay available after a conflict.");
+  await conflictPage.getByRole("button", { name: "Save", exact: true }).click();
+  const conflictReview = conflictPage.getByRole("dialog", { name: "Another edit changed this song" });
+  await conflictReview.waitFor();
+  await waitForOpenDialog(conflictPage);
+  await conflictPage.getByRole("button", { name: "Load current version" }).click();
+  await conflictReview.getByText(/Loaded revision/).waitFor();
+  await waitForOpenDialog(conflictPage);
+  await conflictPage.screenshot({ path: resolve(screenshotDir, "song-editor-conflict-review-390.png"), fullPage: true });
+  assert.equal(await conflictReview.getByRole("button", { name: "Keep editing my draft" }).count(), 1);
+  await conflictReview.getByRole("button", { name: "Keep editing my draft" }).click();
+  assert.equal(await conflictPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).inputValue(), "Local words stay available after a conflict.", "conflict review preserves the local draft");
+  await conflictContext.close();
+
+  console.log(`Editor fixture timings: open ${editorOpenMs}ms, typing state ${typingResponseMs}ms, arrangement switch ${arrangementSwitchMs}ms, preview ready ${previewReadyMs}ms (headless Chromium fixture; not a device benchmark).`);
 
   const benchmarkStart = performance.now();
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?large=2000");

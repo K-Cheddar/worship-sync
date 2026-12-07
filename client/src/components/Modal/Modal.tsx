@@ -86,6 +86,9 @@ const Modal = ({
   const handleClose = () => { if (!busy) onClose(); };
 
   const zIndexClass = zIndexLevel === 2 ? "z-[55]" : "z-50";
+  const portalZIndex = overlayPortalContainer
+    ? (zIndexLevel === 2 ? 55 : 50)
+    : FLOATING_WINDOW_DOCK_Z + zIndexLevel;
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
@@ -100,10 +103,10 @@ const Modal = ({
           data-testid="modal-overlay-host"
           data-state={isOpen ? "open" : "closed"}
           className="pointer-events-none fixed inset-0 isolate data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200"
-          style={{ zIndex: overlayPortalContainer ? (zIndexLevel === 2 ? 55 : 50) : FLOATING_WINDOW_DOCK_Z + zIndexLevel }}
+          style={{ zIndex: portalZIndex }}
         >
           <OverlayPortalProvider container={dialogHost ?? overlayPortalContainer}>
-            <DialogOverlay className={cn(zIndexClass, backdropClassName)} />
+            <DialogOverlay className={cn(zIndexClass, backdropClassName)} style={{ zIndex: portalZIndex }} />
             <DialogContent
               aria-label={ariaLabel}
               {...(descriptionId ? { "aria-describedby": descriptionId } : {})}
@@ -121,7 +124,7 @@ const Modal = ({
                   returnFocusRef.current.focus({ preventScroll: true });
                 }
               }}
-              style={{ pointerEvents: "auto" }}
+              style={{ pointerEvents: "auto", zIndex: portalZIndex }}
               className={cn(
                 "fixed left-1/2 top-1/2 flex w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border-0 bg-transparent p-0 shadow-none outline-none",
                 "data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 duration-200",

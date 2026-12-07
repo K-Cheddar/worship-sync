@@ -8,6 +8,8 @@ import type { DBItem } from "../../types";
 import type { ServicePlan, ServicePlanPayload, ServicePlanSummary } from "../../types/servicePlan";
 import { AuthApiError, getServicePlan, listServicePlans, saveServicePlan } from "../../api/auth";
 import AddSongToServicePlanDialog from "./AddSongToServicePlanDialog";
+import { saveServicePlanSongAttachmentRecovery } from "./servicePlanSongAttachmentRecovery";
+import { createServicePlanSongAttachmentIntent } from "./servicePlanSongQuickAttach";
 
 jest.mock("../../api/auth", () => ({
   AuthApiError: jest.requireActual("../../api/auth").AuthApiError,
@@ -65,6 +67,23 @@ const NavigateAwayButton = () => {
   return <button type="button" onClick={() => navigate("/other")}>Leave library</button>;
 };
 
+const createTestLockManager = (): LockManager => {
+  const queues = new Map<string, Promise<void>>();
+  return {
+    request: ((name: string, _options: LockOptions, callback: LockGrantedCallback<unknown>) => {
+      const previous = queues.get(name) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const queued = previous.then(() => gate);
+      queues.set(name, queued);
+      return previous.then(() => callback({} as Lock)).finally(() => {
+        release();
+        if (queues.get(name) === queued) queues.delete(name);
+      });
+    }) as LockManager["request"],
+  } as LockManager;
+};
+
 const renderDialog = (contextOverrides: Record<string, unknown> = {}) => render(
   <GlobalInfoContext.Provider value={createMockGlobalContext(contextOverrides) as never}>
     <MemoryRouter initialEntries={["/song-library"]}>
@@ -77,6 +96,10 @@ describe("AddSongToServicePlanDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     window.localStorage.clear();
+    Object.defineProperty(window.navigator, "locks", {
+      configurable: true,
+      value: createTestLockManager(),
+    });
     Object.defineProperty(window.navigator, "onLine", { configurable: true, value: true });
     mockedListServicePlans.mockResolvedValue({ success: true, servicePlans: summaries });
     mockedGetServicePlan.mockResolvedValue({ success: true, servicePlan: servicePlan() });
@@ -161,6 +184,50 @@ describe("AddSongToServicePlanDialog", () => {
 
     expect(await screen.findByRole("combobox", { name: "Service plan:" })).toBeInTheDocument();
     expect(mockedListServicePlans).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks a prior attachment when the successfully loaded plan list is empty", async () => {
+    mockedListServicePlans.mockResolvedValue({ success: true, servicePlans: [] });
+    mockedGetServicePlan.mockRejectedValue(new AuthApiError("Plan not found", { status: 404 }));
+    const ownerKey = JSON.stringify([
+      "church-1",
+      "test-user-id",
+      "test-host",
+      "human",
+      "success",
+      "test",
+      "admin",
+      "",
+      true,
+    ]);
+    const intent = createServicePlanSongAttachmentIntent(
+      ownerKey,
+      "church-1",
+      "plan-1",
+      song._id,
+      { kind: "existing-section", sectionId: "music" },
+      () => "recovery",
+    );
+    await saveServicePlanSongAttachmentRecovery({
+      version: 1,
+      ownerKey,
+      churchId: "church-1",
+      planKey: "plan-1",
+      songId: song._id,
+      intent,
+      priorReferenceIds: [],
+      status: "uncertain",
+      everAttempted: true,
+      updatedAt: 1,
+    });
+
+    renderDialog({ canEditServices: true });
+
+    expect(await screen.findByText(/may have reached this plan, but the plan is no longer available/i)).toBeInTheDocument();
+    expect(screen.getByText(/WorshipSync did not start another attachment/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry checking the original plan" })).toBeInTheDocument();
+    expect(mockedGetServicePlan).toHaveBeenCalledWith("church-1", "plan-1");
+    expect(mockedSaveServicePlan).not.toHaveBeenCalled();
   });
 
   it("shows progress and blocks a second attachment while the first save is pending", async () => {

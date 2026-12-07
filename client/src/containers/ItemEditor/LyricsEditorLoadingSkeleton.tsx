@@ -118,6 +118,7 @@ const LyricsEditorLoadingSkeleton = () => (
     <div className="mx-4 my-2 flex gap-2 lg:hidden">
       <Bar className="h-9 flex-1 rounded-full" />
       <Bar className="h-9 flex-1 rounded-full" />
+      <Bar className="h-9 flex-1 rounded-full" />
     </div>
 
     <div className="flex min-h-0 flex-1 gap-4">

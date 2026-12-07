@@ -36,7 +36,7 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 
 - No song document schema or API response shape changes are introduced.
 - Existing local search scoring, title-based automatic song identification, arrangement behavior, conflict resolution, offline replication, presentation synchronization, and access-tier rules remain authoritative.
-- Local recovery storage contains only the in-progress form fields needed to restore the draft. It is scoped to the current church/account/database/context and is not an offline database write.
+- Local recovery storage contains only the in-progress data needed for the active creation or existing-song edit. Creation drafts and edit-recovery records remain separate, scoped to church/account/database/context/song/baseline, and are not church-library writes or remote synchronization acknowledgements.
 - Draft conflict resolution must be explicit. One draft may not silently replace another saved draft.
 - Read-only users do not receive create, edit, delete, or import controls. Viewing and searching remain available wherever their existing session can open the library.
 
@@ -61,6 +61,23 @@ The December 6, 2026 Phase 3 request confirms the following refinements while re
 - **Direct service-plan attachment destination:** Add the song as a new item inside the section selected by the user; create the product's existing default Service section only when the user explicitly selected an initially empty plan. If an existing section is deleted or an initially empty plan gains sections, require a current destination selection and never silently redirect. Keep service-plan permission independent of song edit permission. **Approval source:** Phase 3 request, December 6, 2026.
 - **Concurrent and uncertain attachment:** Read current plan content before mutation, use the existing revision-checked service-plan endpoint, preserve unrelated concurrent edits, and identify the same attempted occurrence after an uncertain response before retrying. Retain only a narrow local recovery record scoped to church, account/session, plan, destination, and song; reopen and reconcile the saved plan before reusing the same intent. A destination change creates a new explicit intent, and duplicate prevention is never based only on song ID. **Approval source:** Phase 3 request and December 6 closeout.
 - **Arrangement semantics:** Do not add arrangement persistence to service-plan references; the current schema does not represent it. **Approval source:** Phase 3 request, December 6, 2026, which limits arrangement choice to cases supported by the existing service-plan model.
+
+## Phase 4 additions
+
+The December 7, 2026 Phase 4 request confirms the following editing behavior while retaining the Phase 1-3 permissions, data-integrity, and presentation boundaries:
+
+- **Shared mobile editor:** Use one shared lyrics editor with three narrow-screen areas: **Lyrics**, **Order**, and **Preview**. They share editing state. The title, arrangement selector, save action, and save state remain visible. At 1024px and wider, retain the existing desktop multi-panel workflow.
+- **Lyrics and formatting:** Edit actual formatted sections. Keep existing section parsing, format controls, slide generation, and import workflows. Long and multilingual text stays intact; responsive layout does not rewrite lyrics, section type, or formatting.
+- **Arrangement semantics:** Arrangement IDs remain stable. The arrangement being edited is local editor context; the song's existing `selectedArrangement` remains the persisted default. Switching the editing arrangement does not silently change that default, and creating, renaming, duplicating, deleting, and selecting arrangements keeps the existing minimum-arrangement rules. No schema field is added.
+- **Song-order occurrences:** Each order row is one occurrence referencing an underlying section by its current name. Repeated occurrences keep separate IDs and may move independently. Removing one occurrence does not delete lyric content; deleting a lyric section continues to remove its order references under existing behavior. Dragging is supplemented by accessible Move up/Move down actions.
+- **Preview isolation:** Preview uses the existing `DisplayWindow` renderer with current edited section/slide content. It is clearly labeled as preview and does not mutate the active outline, live slide, projector, monitor, stream, or auxiliary output. It must not mount the live presentation workflow or load slide background media merely to preview lyrics.
+- **Existing-song recovery:** Existing-song edits use a separate narrow local recovery record, scoped to logical database, church, account, song, editor operation, and saved baseline. Recovery records have their own revisions, so stale windows cannot replace or clear a newer copy. Recovery prompts the user to inspect and explicitly restore or discard; a recovered draft is not a church-library save and is not applied over a newer saved revision automatically.
+- **Save and sync evidence:** A completed local persistence mutation is reported as **Saved on this device**. Recovery is reported separately as **Draft saved on this device**. Workspace retry/failure status comes from the existing controller sync connection state. No individual song is labeled **Synced** without acknowledgement of that exact song revision. Offline editing remains available wherever the local database is available; temporary network loss does not itself mean access was revoked.
+- **Interruption and partial writes:** A pending save blocks repeat submission and fixes the submitted snapshot until completion. Failure keeps the local edits. Existing Song V2 write progress is preserved and retry resumes acknowledged writer steps. A stale song/database/owner callback cannot report success for another editing session.
+- **Conflict review:** A content conflict keeps the local draft and requires an explicit choice. The operator may keep editing or load the current saved song after confirming local recovery; loading starts a new editing baseline and leaves the previous draft as a separate recovery copy. A temporary network/database error is not automatically called a content conflict.
+- **Shared surfaces:** Browser, PWA, Capacitor, tablet, desktop, and Electron builds use the same responsive editor. Native lifecycle hooks only add app background and back integration. Desktop and controller save semantics remain distinct, and library editing cannot change current presentation output.
+
+No song or service-plan schema change, new synchronization engine, or new general mutation framework is authorized by Phase 4.
 
 ## Product decisions
 
@@ -107,6 +124,15 @@ The December 6, 2026 Phase 3 request confirms the following refinements while re
 | Add-to-plan opens above song details | Escape closes the top modal first, returns focus, and leaves the drawer open; a second Escape closes the drawer and restores navigation | `test:e2e:song-library-responsive` |
 | Switch creation methods with a meaningful draft | Manual text remains intact; online/TXT replacement remains explicitly confirmed and reviewed | `CreateItem.test.tsx`; responsive browser screenshots |
 | Original plan is no longer listed during recovery | Reconcile the original plan key, explain that it is unavailable, and wait for an explicit current-plan choice | `AddSongToServicePlanDialog.test.tsx` |
+| Existing-song lyrics editor on a phone | Lyrics, Order, and Preview share one edit state; title, arrangement, and save remain discoverable | `LyricsEditor.test.tsx`; `test:e2e:song-library-responsive` |
+| Repeated order sections | Reorder or remove one Chorus occurrence without deleting the underlying Chorus lyrics | `LyricsEditor.test.tsx`; `test:e2e:song-library-responsive` |
+| Arrangement default versus editing context | Switch/edit an arrangement without changing the persisted default unless the user explicitly sets it | `LyricsEditor.test.tsx`; responsive browser suite |
+| Newly created arrangement has no slides yet | Save it with the existing song's slide layout, or generate the standard title/body/blank layout when the song has no template | `overflow.test.ts`; responsive browser suite |
+| Existing-song recovery after close/background/reopen | Offer a scoped local draft for explicit restore, preserve its saved baseline, and isolate another account/church | `songLibraryEditRecovery.test.ts`; responsive browser suite |
+| Local save versus remote synchronization | Show local persistence only after the save callback acknowledges it; use workspace sync state separately and do not claim a song is synced without its revision acknowledgement | `LyricsEditor.test.tsx`; responsive browser suite |
+| Delayed save and edits during submission | Prevent duplicate submission and hold the form snapshot until save resolves; a failed write keeps the draft | responsive browser suite |
+| Existing-song revision conflict | Preserve local edits, load the current revision only on request, and keep the earlier draft in a separate recovery record | responsive browser suite; `songV2Writer.test.ts` |
+| Song V2 interrupted write | Retry only the writer's unacknowledged progress and retain the saved draft across interruption | `songV2Writer.test.ts`; `songLibraryEditSave.test.ts` |
 
 ## Implementation references
 
@@ -119,5 +145,10 @@ The December 6, 2026 Phase 3 request confirms the following refinements while re
 - `client/src/pages/Services/AddSongToServicePlanDialog.tsx`
 - `client/src/pages/Services/servicePlanSongQuickAttach.ts`
 - `client/src/pages/Services/servicePlanSongAttachmentRecovery.ts`
+- `client/src/containers/ItemEditor/LyricsEditorPanel.tsx`
+- `client/src/utils/overflow.ts`
+- `client/src/components/Modal/Modal.tsx`
+- `client/src/utils/songLibraryEditRecovery.ts`
+- `client/src/utils/songLibraryEditSave.ts`
 - [Manual item-library search](item-library-search.md)
 - [Song TXT import](song-txt-import.md)

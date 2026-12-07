@@ -81,7 +81,7 @@ export type ServicePlanSongQuickAttachDependencies = {
   loadPlan: typeof getServicePlan;
   savePlan: typeof saveServicePlan;
   isOwnerCurrent: (intent: ServicePlanSongAttachmentIntent) => boolean;
-  beforeSave?: () => void;
+  beforeSave?: () => void | Promise<void>;
 };
 
 export type ServicePlanSongAttachmentLocation = {
@@ -268,7 +268,7 @@ export const attachSongToServicePlan = async (
     }
 
     try {
-      dependencies.beforeSave?.();
+      await dependencies.beforeSave?.();
     } catch (error) {
       throw new ServicePlanSongAttachmentError(
         error instanceof Error ? error.message : "Could not save attachment recovery details.",

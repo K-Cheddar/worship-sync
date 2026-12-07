@@ -291,7 +291,7 @@ const AddSongToServicePlanDialog = ({
     };
   }, [dialogStateKey, isOpen, loadPlanList]);
 
-  const completeConfirmedAttachment = useCallback((
+  const completeConfirmedAttachment = useCallback(async (
     plan: ServicePlan,
     record: ServicePlanSongAttachmentRecovery,
     requestedSessionId: number,
@@ -320,7 +320,9 @@ const AddSongToServicePlanDialog = ({
     attachmentIntentRef.current = record.intent;
     setAttachmentIntent(record.intent);
     try {
-      clearServicePlanSongAttachmentRecovery(record);
+      const savedRecord = await saveServicePlanSongAttachmentRecovery(confirmedRecord);
+      recoveryRecordRef.current = savedRecord;
+      await clearServicePlanSongAttachmentRecovery(savedRecord);
       recoveryRecordRef.current = null;
     } catch {
       // The saved reference is authoritative; a later open will reconcile this record again.
@@ -343,6 +345,14 @@ const AddSongToServicePlanDialog = ({
       if (!isCurrent()) return;
       const plan = result.servicePlan;
       if (!plan || plan.planKey !== planKey || plan.churchId !== churchId) {
+        const recovery = recoveryRecordRef.current?.planKey === planKey
+          ? recoveryRecordRef.current
+          : null;
+        if (recovery) {
+          setAttachmentRecoveryError(recovery.everAttempted
+            ? "A previous attachment may have reached this plan, but the plan is no longer available to verify it. It was not retried."
+            : "The previous attachment was not submitted. Its original plan is no longer available.");
+        }
         setSelectedPlan({
           ownerKey: requestedStateKey,
           planKey,
@@ -394,7 +404,7 @@ const AddSongToServicePlanDialog = ({
           [recovery.intent.referenceId, ...recovery.priorReferenceIds],
         );
         if (found) {
-          completeConfirmedAttachment(plan, recovery, requestedSessionId, requestedStateKey);
+          await completeConfirmedAttachment(plan, recovery, requestedSessionId, requestedStateKey);
         }
       } else {
         recoveryRecordRef.current = null;
@@ -442,6 +452,7 @@ const AddSongToServicePlanDialog = ({
       }
 
       if (!isCurrent()) return;
+      setAttachmentRecoveryError("");
       setSelectedPlan({
         ownerKey: requestedStateKey,
         planKey,
@@ -454,6 +465,23 @@ const AddSongToServicePlanDialog = ({
       });
     } catch (error) {
       if (!isCurrent()) return;
+      const recovery = recoveryRecordRef.current?.planKey === planKey
+        ? recoveryRecordRef.current
+        : null;
+      if (recovery) {
+        const status = error && typeof error === "object" && "status" in error
+          ? Number(error.status)
+          : undefined;
+        setAttachmentRecoveryError(status === 404
+          ? recovery.everAttempted
+            ? "A previous attachment may have reached this plan, but the plan is no longer available to verify it. It was not retried."
+            : "The previous attachment was not submitted. Its original plan is no longer available."
+          : typeof navigator !== "undefined" && navigator.onLine === false
+            ? "You're offline, so the saved plan could not be checked. The recovery record is still on this device, and no new attachment was started."
+            : recovery.everAttempted
+              ? "A previous attachment may have reached the plan, but the plan could not be checked. It was not retried."
+              : "The previous attachment was not submitted because the original plan could not be loaded.");
+      }
       setSelectedPlan({
         ownerKey: requestedStateKey,
         planKey,
@@ -472,7 +500,7 @@ const AddSongToServicePlanDialog = ({
   }, [canEditServices, churchId, completeConfirmedAttachment, dialogStateKey, isSessionCurrent, ownerKey, sessionId, song]);
 
   useEffect(() => {
-    if (!isOpen || currentPlanList?.status !== "ready" || visiblePlans.length === 0 || currentSelectedPlan) return;
+    if (!isOpen || currentPlanList?.status !== "ready" || currentSelectedPlan) return;
     let recovery: ServicePlanSongAttachmentRecovery | null = null;
     try {
       if (song) {
@@ -486,7 +514,13 @@ const AddSongToServicePlanDialog = ({
         : "Saved attachment recovery details could not be read. Review the service plan before trying again.");
       return;
     }
-    const planKey = recovery?.planKey ?? visiblePlans[0].planKey;
+    if (visiblePlans.length === 0 && !recovery) return;
+    const planKey = recovery?.planKey ?? visiblePlans[0]?.planKey;
+    if (!planKey) return;
+    recoveryRecordRef.current = recovery;
+    if (recovery && visiblePlans.length === 0) {
+      setAttachmentRecoveryError("Checking the saved plan for a previous attachment…");
+    }
     const requestId = ++planRequestIdRef.current;
     setSelectedPlan({
       ownerKey: dialogStateKey,
@@ -623,13 +657,14 @@ const AddSongToServicePlanDialog = ({
       songId: song._id,
       intent,
       priorReferenceIds,
-      status: "prepared",
+      status: reuseExistingIntent ? existingRecord?.status ?? "prepared" : "prepared",
       everAttempted: existingRecord?.everAttempted ?? false,
       updatedAt: Date.now(),
+      storageRevision: reuseExistingIntent ? existingRecord?.storageRevision : undefined,
     };
 
     try {
-      saveServicePlanSongAttachmentRecovery(recovery);
+      recovery = await saveServicePlanSongAttachmentRecovery(recovery);
       recoveryRecordRef.current = recovery;
     } catch {
       setAttachmentError("This device could not save attachment recovery details. The service plan was not changed. Try again when local storage is available.");
@@ -655,14 +690,14 @@ const AddSongToServicePlanDialog = ({
           isOwnerCurrent: (activeIntent) => isOwnerCurrent(activeIntent, requestSessionId, requestStateKey),
           loadPlan: getServicePlan,
           savePlan: saveServicePlan,
-          beforeSave: () => {
+          beforeSave: async () => {
             recovery = {
               ...recovery,
               status: "attempted",
               everAttempted: true,
               updatedAt: Date.now(),
             };
-            saveServicePlanSongAttachmentRecovery(recovery);
+            recovery = await saveServicePlanSongAttachmentRecovery(recovery);
             recoveryRecordRef.current = recovery;
           },
         }, { priorReferenceIds });
@@ -687,12 +722,15 @@ const AddSongToServicePlanDialog = ({
         setAttachedDestination({ ownerKey: requestStateKey, destination: confirmedDestination });
         onAttached(confirmedDestination);
         try {
-          clearServicePlanSongAttachmentRecovery(recovery);
+          await clearServicePlanSongAttachmentRecovery(recovery);
           recoveryRecordRef.current = null;
         } catch {
           recovery = { ...recovery, status: "confirmed", updatedAt: Date.now() };
           recoveryRecordRef.current = recovery;
-          try { saveServicePlanSongAttachmentRecovery(recovery); } catch { /* The plan remains authoritative. */ }
+          try {
+            recovery = await saveServicePlanSongAttachmentRecovery(recovery);
+            recoveryRecordRef.current = recovery;
+          } catch { /* The plan remains authoritative. */ }
         }
       } catch (error) {
         if (!isOwnerCurrent(intent, requestSessionId, requestStateKey)) return;
@@ -710,7 +748,10 @@ const AddSongToServicePlanDialog = ({
                 : recovery.status;
         recovery = { ...recovery, status: recoveryStatus, updatedAt: Date.now() };
         recoveryRecordRef.current = recovery;
-        try { saveServicePlanSongAttachmentRecovery(recovery); } catch { /* Keep the prior recovery checkpoint. */ }
+        try {
+          recovery = await saveServicePlanSongAttachmentRecovery(recovery);
+          recoveryRecordRef.current = recovery;
+        } catch { /* Keep the prior recovery checkpoint. */ }
         setAttachmentError(error instanceof Error ? error.message : "The song could not be attached. Try again.");
         setAttachmentErrorOutcome(recoveryStatus);
         if (outcome === "destination-invalidated") {
@@ -816,9 +857,25 @@ const AddSongToServicePlanDialog = ({
               </Button>
             </div>
           ) : currentPlanList.plans.length === 0 ? (
-            <p className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-4 text-sm text-gray-300" role="status">
-              No saved service plans are available. Create a plan first, then return to add this song.
-            </p>
+            <div className="space-y-3 rounded-md border border-gray-700 bg-gray-900/60 px-3 py-4 text-sm text-gray-300" role="status">
+              <p>No saved service plans are available. Create a plan first, then return to add this song.</p>
+              {recoveryRecordRef.current ? (
+                <>
+                  {currentSelectedPlan?.status === "loading" ? (
+                    <p>Checking the original plan for a previous attachment…</p>
+                  ) : null}
+                  {attachmentRecoveryError ? (
+                    <p className="text-amber-100" role="alert">{attachmentRecoveryError}</p>
+                  ) : null}
+                  {currentSelectedPlan?.status === "error" ? (
+                    <Button type="button" variant="tertiary" className="min-h-11" svg={RotateCw} onClick={retryPlanLoad}>
+                      Retry checking the original plan
+                    </Button>
+                  ) : null}
+                  <p className="text-xs text-gray-400">WorshipSync did not start another attachment. The recovery record remains on this device until the original plan can be checked.</p>
+                </>
+              ) : null}
+            </div>
           ) : (
             <>
               <Select
@@ -887,7 +944,7 @@ const AddSongToServicePlanDialog = ({
             </>
           )}
 
-          {attachmentRecoveryError ? (
+          {attachmentRecoveryError && currentPlanList?.plans.length !== 0 && currentSelectedPlan?.status !== "error" ? (
             <p className="rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
               {attachmentRecoveryError}
             </p>
