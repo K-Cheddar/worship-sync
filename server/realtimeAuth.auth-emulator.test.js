@@ -273,4 +273,26 @@ test("hardened shared-data token issuance signs current durable authority throug
   assert.equal(signedTokens[0].claims.permissionsRevision, 4);
   assert.equal(signedTokens[0].claims.trustedDeviceId, deviceId);
   assert.equal(signedTokens[0].claims.trustedDeviceRevision, 3);
+
+  const originalInstanceId = signedTokens[0].claims.instanceId;
+  await credentialRef.update({ authorizationRevision: 7 });
+  const refreshedBackfill = await backfill.run({ churchId, dryRun: false });
+  assert.equal(refreshedBackfill.complete, true, JSON.stringify(refreshedBackfill));
+  const refreshedEvents = await db.collection(authService.COLLECTIONS.authorizationOutbox)
+    .where("churchId", "==", churchId)
+    .where("kind", "==", "applicationCredential")
+    .get();
+  const refreshedEvent = refreshedEvents.docs.find((document) =>
+    document.data().subjectId === applicationCredentialId && document.data().revision === 7);
+  assert.ok(refreshedEvent, "backfill must persist the revised credential propagation intent");
+  assert.equal(await propagationWorker.processEvent(refreshedEvent.id), "delivered");
+
+  const refreshedResponse = await fetch(`http://127.0.0.1:${server.address().port}/api/auth/shared-data-token`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const refreshedBody = await refreshedResponse.json();
+  assert.equal(refreshedResponse.status, 200, JSON.stringify(refreshedBody));
+  assert.equal(signedTokens.length, 2);
+  assert.equal(signedTokens[1].claims.applicationCredentialRevision, 7);
+  assert.notEqual(signedTokens[1].claims.instanceId, originalInstanceId);
 });

@@ -37,6 +37,33 @@ test("runtime instance IDs differ across credentials, churches, devices, and tab
   assert.notEqual(deviceA, deviceB);
 });
 
+test("runtime generations change when credential or paired-device authority revisions change", () => {
+  const credentialGeneration = human({ applicationCredentialRevision: 1, trustedDeviceRevision: 4 });
+  assert.equal(
+    human({ applicationCredentialRevision: 1, trustedDeviceRevision: 4 }),
+    credentialGeneration,
+  );
+  assert.notEqual(human({ applicationCredentialRevision: 2, trustedDeviceRevision: 4 }), credentialGeneration);
+  assert.notEqual(human({ applicationCredentialRevision: 1, trustedDeviceRevision: 5 }), credentialGeneration);
+
+  const deviceGeneration = deriveRealtimeInstanceId({
+    clientInstanceId: "display-seed-1234",
+    churchId: "church-a",
+    sessionKind: "display",
+    deviceId: "display-device-a",
+    deviceRevision: 1,
+    outputId: "projector-a",
+  });
+  assert.notEqual(deriveRealtimeInstanceId({
+    clientInstanceId: "display-seed-1234",
+    churchId: "church-a",
+    sessionKind: "display",
+    deviceId: "display-device-a",
+    deviceRevision: 2,
+    outputId: "projector-a",
+  }), deviceGeneration);
+});
+
 test("legacy human runtime identity does not require a durable application credential", () => {
   const legacy = human({ applicationCredentialId: null });
   assert.equal(legacy, human({ applicationCredentialId: null }));

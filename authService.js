@@ -9860,7 +9860,13 @@ export const authHandlers = {
         applicationCredentialId: hardenedIssuance
           ? applicationCredentialClaims?.applicationCredentialId || null
           : credentialResolution?.credential?.applicationCredentialId || null,
+        applicationCredentialRevision: tokenBootstrap.authorizationScope?.applicationCredentialRevision ??
+          applicationCredentialClaims?.applicationCredentialRevision ?? null,
+        trustedDeviceRevision: tokenBootstrap.authorizationScope?.trustedDeviceRevision ??
+          applicationCredentialClaims?.trustedDeviceRevision ?? null,
         deviceId: tokenBootstrap.device?.deviceId || null,
+        deviceRevision: tokenBootstrap.authorizationScope?.deviceRevision ??
+          tokenBootstrap.device?.deviceRevision ?? null,
         outputId: tokenBootstrap.device?.outputId || null,
       });
       await restrictiveAuthorizationFences.assertClear(issuanceFenceScopes);

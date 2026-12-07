@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const projectId = "demo-worship-sync";
-const firebaseCommand = process.platform === "win32" ? "firebase.cmd" : "firebase";
+const firebaseCommand = process.platform === "win32" ? "npx.cmd" : "npx";
 const isolatedCliConfig = path.join(os.tmpdir(), "worship-sync-firebase-cli-config");
 
 for (const ruleset of ["baseline", "candidate"]) {
@@ -17,7 +17,7 @@ for (const ruleset of ["baseline", "candidate"]) {
     "--project", projectId,
     "--config", config,
   ];
-  const commandLine = `${firebaseCommand} ${args.join(" ")} "node --test server/rtdbRulesEmulator.test.js"`;
+  const commandLine = `${firebaseCommand} --yes firebase-tools@14.4.0 ${args.join(" ")} "node --test server/rtdbRulesEmulator.test.js"`;
   const result = spawnSync(process.platform === "win32" ? "powershell.exe" : "sh",
     process.platform === "win32" ? ["-NoProfile", "-Command", commandLine] : ["-lc", commandLine], {
     cwd: root,

@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 
 const root = path.resolve(__dirname, "../..");
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/checks.yml"), "utf8").replace(/\r\n/g, "\n");
+const rtdbRulesRunner = fs.readFileSync(path.join(root, "scripts/run-rtdb-rules-emulator-tests.mjs"), "utf8");
 const checker = path.join(__dirname, "verify-checks-status.cjs");
 const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
 const concurrencyBlock = workflow.match(/^concurrency:\n((?:[ \t].+\n)+)/m)?.[1] || "";
@@ -59,7 +60,7 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   assert.doesNotMatch(workflow, /inputs:\s*\n\s+coverage:|coverage:\s*\n|test:coverage|coverage-artifact|coverageDirectory|COVERAGE_REQUIRED/);
   assert.match(workflow, /shard:\s*\[1, 2, 3, 4\]/);
   assert.match(workflow, /npm test --prefix client/);
-  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts"/);
+  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/\(monitorSettingsPublication\|presenceGeneration\)\.emulator\.test\.ts"/);
   assert.match(workflow, /name: npm run checks/);
   assert.doesNotMatch(workflow, /github\.base_ref\s*==\s*'master'/);
   const aggregate = workflow.split("  checks:\n")[1];
@@ -82,10 +83,13 @@ test("Realtime Database emulator coverage runs once as a required isolated demo-
   assert.match(job, /--only database/);
   assert.match(job, /--project demo-worshipsync/);
   assert.match(job, /--config firebase\.database\.emulator\.json/);
-  assert.match(job, /--runInBand --runTestsByPath src\/utils\/monitorSettingsPublication\.emulator\.test\.ts/);
-  assert.match(job, /--json --outputFile=\$RUNNER_TEMP\/monitor-settings-jest\.json/);
+  assert.match(job, /--runInBand --runTestsByPath src\/utils\/monitorSettingsPublication\.emulator\.test\.ts src\/utils\/presenceGeneration\.emulator\.test\.ts/);
+  assert.match(job, /--json --outputFile=\$RUNNER_TEMP\/rtdb-client-jest\.json/);
   assert.match(job, /verify-required-jest-results\.cjs/);
-  assert.match(job, /monitor-settings-jest\.json" 3/);
+  assert.match(job, /rtdb-client-jest\.json" 5/);
+  assert.match(rtdbRulesRunner, /npx\.cmd" : "npx"/);
+  assert.match(rtdbRulesRunner, /firebase-tools@14\.4\.0/);
+  assert.doesNotMatch(rtdbRulesRunner, /"firebase\.cmd" : "firebase"/);
 
   const aggregate = workflow.split("  checks:\n")[1];
   const required = aggregate?.split("needs:")[1]?.split("runs-on:")[0] || "";

@@ -65,11 +65,11 @@ jobs:
           npm test --prefix client --
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
-          --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts"
+          --testPathIgnorePatterns="src/utils/(monitorSettingsPublication|presenceGeneration).emulator.test.ts"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
   monitor_settings_emulator:
-    name: Monitor settings RTDB emulator
+    name: RTDB publication and presence emulator
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -93,7 +93,7 @@ jobs:
         run: npm ci
         working-directory: client
 
-      - name: Run monitor settings tests with the isolated RTDB emulator
+      - name: Run RTDB client tests with the isolated emulator
         env:
           FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
         working-directory: client
@@ -102,8 +102,8 @@ jobs:
             --only database \
             --project demo-worshipsync \
             --config firebase.database.emulator.json \
-            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts --json --outputFile=$RUNNER_TEMP/monitor-settings-jest.json"
-          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/monitor-settings-jest.json" 3
+            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts src/utils/presenceGeneration.emulator.test.ts --json --outputFile=$RUNNER_TEMP/rtdb-client-jest.json"
+          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/rtdb-client-jest.json" 5
 
   server_tests:
     name: Server tests

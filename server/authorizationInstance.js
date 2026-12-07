@@ -3,8 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 const CLIENT_INSTANCE_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 
 /**
- * Bind a client runtime seed to the authenticated WorshipSync principal. The
- * seed distinguishes runtimes; the server determines the RTDB ownership ID.
+ * Bind a client runtime seed and current authority generation to the
+ * authenticated WorshipSync principal. The server determines the RTDB owner
+ * ID so a revision change cannot reuse stale presence or readiness ownership.
  */
 export const deriveRealtimeInstanceId = ({
   clientInstanceId,
@@ -12,7 +13,10 @@ export const deriveRealtimeInstanceId = ({
   sessionKind,
   userId = null,
   applicationCredentialId = null,
+  applicationCredentialRevision = null,
+  trustedDeviceRevision = null,
   deviceId = null,
+  deviceRevision = null,
   outputId = null,
 } = {}) => {
   const suppliedSeed = clientInstanceId == null || clientInstanceId === ""
@@ -29,6 +33,7 @@ export const deriveRealtimeInstanceId = ({
   const principal = sessionKind === "human"
     ? { userId: String(userId || ""), applicationCredentialId: String(applicationCredentialId || "") }
     : { deviceId: String(deviceId || ""), outputId: String(outputId || "") };
+  const positiveRevision = (value) => Number.isSafeInteger(value) && value > 0 ? value : null;
   if (sessionKind === "human" && !principal.userId) {
     throw new TypeError("Instance authorization principal is incomplete.");
   }
@@ -39,6 +44,11 @@ export const deriveRealtimeInstanceId = ({
     churchId: String(churchId),
     sessionKind: String(sessionKind),
     principal,
+    authorizationGeneration: {
+      applicationCredentialRevision: positiveRevision(applicationCredentialRevision),
+      trustedDeviceRevision: positiveRevision(trustedDeviceRevision),
+      deviceRevision: positiveRevision(deviceRevision),
+    },
     runtimeSeed: suppliedSeed,
   });
   const digest = createHash("sha256").update(binding).digest("hex").slice(0, 40);
