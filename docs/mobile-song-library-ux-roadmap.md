@@ -2,14 +2,15 @@
 
 - **Branch:** `in-progress-2`
 - **Phase 1 closeout review date:** December 5, 2026
-**Current phase:** Phase 2 UX closeout on `in-progress-2`. Phase 1 remains complete; Phases 3–6 remain proposed.
-**Scope:** Shared responsive navigation, Home, onboarding, and application-shell improvements, while preserving Phase 1 correctness and existing permissions.
+**Phase 3 implementation review date:** December 6, 2026
+**Current phase:** Phase 3 implementation and browser/build verification are complete on `in-progress-2`; physical-device and installed-app sign-off remains open. Phase 4 has not started; Phases 4–6 remain proposed.
+**Scope:** Song Library browsing, song details, creation/import discovery, and direct service-plan attachment, preserving the Phase 1 safety guarantees and Phase 2 shared responsive application shell.
 
 ## Roadmap
 
 1. **UX correctness, safety, and shared experience foundation** — protect unfinished work, persist reviewed metadata, correct access and capability messaging, improve search/library states, and verify responsive interactions. **Complete; see Phase 1 closeout below.**
 2. **Shared responsive mobile navigation, Home, onboarding, and application shell** — organize entry points and onboarding around available space, session, permission, and capability while retaining one shared application shell. **Complete; see Phase 2 closeout below.**
-3. **Song Library browsing, song details, creation, and service-plan integration redesign** — improve the full library and details experience and make the create/import/attach journey easier to use on phones and tablets.
+3. **Song Library browsing, song details, creation, and service-plan integration redesign** — implementation and responsive browser verification complete; installed PWA, native-device, and Electron runtime sign-off remains open. See Phase 3 implementation record below.
 4. **Mobile-first lyrics editing, arrangement editing, and synchronization confidence** — make editing comfortable at phone widths and show clear local-save, sync, and recovery status without weakening existing conflict handling.
 5. **Native integration and platform-specific polish** — verify and improve native lifecycle, secure storage, SQLite, app update, and device integration where a true platform capability calls for it.
 6. **Advanced song organization, favorites, rehearsal mode, and audio improvements** — consider organization and rehearsal features after the shared foundation and editing workflow are reliable.
@@ -161,8 +162,70 @@ Closeout results recorded December 5, 2026:
 - No before/after startup or interaction benchmark was available. Home's optional plan and assignment requests remain permission-scoped, self-scoped where applicable, and independent of the initial Home render.
 - No Phase 2-specific release blocker was found in the targeted checks. Native device review and a passing full repository/server run remain release sign-off items.
 
-### Phase 3 handoff
+## Phase 3 implementation record — December 6, 2026
 
-1. Continue with the Song Library browsing, song details, creation, and plan-integration redesign using the shared responsive shell.
-2. Keep the full mobile lyrics editor and creation-method selection outside Phase 2.
-3. Revisit native lifecycle, Android back, PWA standalone, and iOS safe-area behavior on physical devices when available.
+### Product decisions
+
+- Standalone mobile song rows prioritize the title and artist/version, wrap long titles, and expose key and arrangement count when present. The song-content button opens details; the independent trailing menu keeps its own actions. Desktop retains its sortable table, audit columns, bulk selection, and administrative actions.
+- Standalone song details open on **Lyrics** and organize the current renderer into **Lyrics**, **Resources**, and **Details**. Existing arrangement rendering, resource playback/links, and edit permissions remain authoritative.
+- Song-to-plan attachment is available from a song's row menu and details, gated by service-plan edit permission independently of song edit permission. The user chooses a saved service plan and section; an empty plan receives the existing default **Service** section. The song is added as a new item and nothing is sent live or inserted into a controller outline.
+- Attachment reads the current plan and saves with its existing revision. One conflict retry rebases the addition on the latest plan, retaining unrelated edits. Stable item/reference IDs let an uncertain response check whether this same occurrence committed before a retry. The current plan-reference model records the song ID, name, and optional key, but no arrangement; the flow does not imply an arrangement was saved.
+- Creation keeps the established reviewed form, TXT parser, draft recovery, duplicate review, and metadata persistence. Labels now say **Find lyrics online** and **Import TXT file**, with clearer review-before-add wording. The full mobile lyrics editor remains Phase 4 work.
+
+### Before and after
+
+**Before:** Standalone browsing shared more of the controller library's dense row treatment; a long title could compete with row actions, artist information was less prominent on compact rows, and song details presented resources, metadata, and lyrics together. Adding an existing song to a plan required leaving the standalone library for a different workflow.
+
+**After:** The standalone library has compact, tappable song-content rows with readable secondary information, a clear action menu, and a focused details view with Lyrics, Resources, and Details. Authorized users can select a plan and section directly from the library, then receive confirmation with the destination and an option to open that plan. Search ranking and creation/import safety remain the existing shared behavior.
+
+**Behavior intentionally unchanged:** Local search ranking and offline behavior, external lyrics provider and attribution, duplicate rules, song document schema, reviewed metadata/provenance, draft recovery, edit/resource permissions, existing service-plan API and authorization, live presentation, controller outline insertion, and desktop table/bulk-selection workflows. No server code or migration changed.
+
+### Shared behavior and boundaries
+
+- The standalone library composes the existing `Songs`, `ItemLibrary`, `FilteredItems`, `CreateItem`, details drawer, song/arrangement renderer, resource controls, and service-plan API. The add action is opt-in and only passed by the standalone library; controller-specific **Add to outline** remains independent.
+- Responsive layout uses the shared shell and width behavior across browser and app builds. Details and the attachment dialog suppress primary navigation while focused and restore it on close. Desktop keeps its existing shell and table layout.
+- Service-plan authorization remains enforced by the existing server endpoint. The client checks the current service permission and church/account scope before exposing or completing the operation; a scope transition suppresses stale UI results. Plan references use existing fields only.
+- Online results stay within the established lyrics review/import flow. Manual creation, duplicate decisions, and TXT review retain the existing create flow and scoped recovery semantics.
+
+### Verification record
+
+**Passing checks**
+
+- Focused client Jest command: `npm.cmd test -- --runInBand --silent src/components/FilteredItems/FilteredItems.test.tsx src/components/SongSections/ViewSongSectionsDrawer.test.tsx src/containers/CreateItem/CreateItem.test.tsx src/pages/Services/AddSongToServicePlanDialog.test.tsx src/pages/Services/servicePlanSongQuickAttach.test.ts` — 5 suites, 138 tests passed.
+- Focused server integration check: `node --import tsx --test --test-name-pattern="service plan endpoints: create, read, update, delete, permission gating, and SSE" server/teamsApi.test.js` — 1 test passed. It exercised the existing authenticated plan endpoint and revision behavior. No server source changed.
+- `npm.cmd run type-check`, `npm.cmd run lint:check`, `npm.cmd run build`, `npm.cmd run build:capacitor`, and `npm.cmd run build:electron` from `client/` all passed. Builds still report the existing mixed static/dynamic `songV2Writer` import and large-chunk warnings.
+- `npm.cmd run test:e2e:song-library-responsive` passed in headless Chromium. It uses the actual library, drawer, creation form, and attachment dialog with fixture Redux/context state and mocked service-plan/LRCLIB requests. It covered widths 320, 360, 390, 430, 768, 1024, and 1440px, plus 844×390 landscape and a 390×500 creation viewport; local title/artist/lyrics search, empty/no-results, online results/preview, row menu, bulk selection, detail tabs, arrangement selection, read-only access, plan-section selection/save, controller-library behavior, TXT review, duplicate review, draft restoration, and primary navigation restoration were also exercised.
+- A synthetic library with 2,008 songs rendered in about 323ms and searching the last synthetic title took about 414ms in this headless browser run. This is a fixture timing, not a device or production-data benchmark.
+- Screenshots use synthetic data and are stored under `client/node_modules/.cache/song-library-responsive-screenshots/`. The final visual review inspected the populated mobile and desktop libraries, wrapped titles, title/artist and lyric search, empty/no-results states, bulk mode, details lyrics/resources/metadata and alternate arrangement, attachment selection, online lyrics preview, TXT review, duplicates, resumed draft, read-only mode, landscape, and reduced-height creation. Examples: `song-library-390.png`, `song-library-1440.png`, `song-library-title-search-390.png`, `song-library-artist-search-390.png`, `song-library-lyrics-search-390.png`, `song-library-empty-390.png`, `song-library-no-results-390.png`, `song-library-bulk-selection-390.png`, `song-library-details-lyrics-390.png`, `song-library-details-resources-390.png`, `song-library-details-metadata-390.png`, `song-library-details-acoustic-390.png`, `song-library-add-to-plan-390.png`, `song-library-create-online-results-390.png`, `song-library-create-online-preview-390.png`, `song-library-create-txt-review-390.png`, `song-library-create-duplicate-review-390.png`, `song-library-create-resumed-draft-390.png`, `song-library-read-only-390.png`, `song-library-landscape-844x390.png`, and `song-library-create-short-390x500.png`.
+
+**Stateful mutation review**
+
+| Invariant | Adversarial sequence | Evidence | Result |
+| --- | --- | --- | --- |
+| Concurrent plan edits survive | Another editor adds a section after the initial read; the old revision conflicts; the new section remains after rebase and save. | `attachSongToServicePlan`; `servicePlanSongQuickAttach.test.ts` â€” “rebases once after a revision conflict...” | Pass |
+| A lost response does not duplicate an item | The save commits and its response is lost; the latest plan contains the same reference ID, so retry resolves to that saved occurrence. | `attachSongToServicePlan`; `servicePlanSongQuickAttach.test.ts` â€” “recognizes the same occurrence after a lost save response” | Pass |
+| A pre-commit retry keeps the intended occurrence | Save fails without a commit; retry submits the same item ID, reference ID, and operation ID. | `servicePlanSongQuickAttach.test.ts` â€” “reuses the same occurrence IDs...” | Pass |
+| Repeated activation is blocked while pending | Hold the save open; a second click cannot issue another mutation; pending feedback remains visible. | `AddSongToServicePlanDialog.test.tsx` â€” “shows progress and blocks a second attachment...” | Pass |
+| Church changes suppress stale results | Change church during plan load and during a pending save; old results are ignored and no prior-church success is shown. | `servicePlanSongQuickAttach.test.ts` â€” owner change before save; `AddSongToServicePlanDialog.test.tsx` â€” stale list and pending-save transitions | Pass |
+
+**Unverified platform checks and release sign-off**
+
+- The responsive suite is a browser simulation, not an installed PWA or native-device run. The Capacitor command generated production web assets and the Android build manifest; it did not install or launch an APK. The Electron command built main, preload, and renderer assets but did not launch the app runtime.
+- `adb` is installed, but `adb devices -l` reported no attached emulator or device. `ANDROID_HOME` and `ANDROID_SDK_ROOT` are unset. This Windows environment cannot run iOS device verification. Android and iOS native safe areas, keyboard resizing, back navigation, process restoration, and installed-app behavior remain release sign-off checks. PWA standalone behavior and a launched Electron renderer also remain unverified.
+- The complete client and server suites were not run; only the listed focused tests were run. The network-dependent Firestore suite was not needed for this client-only change and was not repeated.
+
+### Changed files
+
+- `client/src/components/FilteredItems/FilteredItem.tsx`, `FilteredItems.tsx`, `HighlightWords.tsx`, and the corresponding tests — responsive row content and a separate plan action.
+- `client/src/components/SongSections/ViewSongSectionsDrawer.tsx` and its tests — standalone details tabs and a permission-independent plan action.
+- `client/src/pages/SongLibrary.tsx` — standalone modal, owner-aware confirmation, and plan destination navigation.
+- `client/src/pages/Services/AddSongToServicePlanDialog.tsx`, `servicePlanSongQuickAttach.ts`, and tests — plan selection, revision-safe attachment, retry, and confirmation.
+- `client/src/containers/ItemLibrary/ItemLibrary.tsx`, `client/src/containers/Songs/Songs.tsx`, `client/src/containers/CreateItem/CreateItem.tsx`, `SongTxtImport.tsx`, and related tests — shared opt-in wiring and creation/import wording.
+- `client/e2e/song-library-responsive-fixture.tsx` and `song-library-responsive.mjs` — browser coverage, timing, and screenshot artifacts.
+- `docs/features/song-library-ux.md`, `docs/features/README.md`, `release-notes/2026-12-03-dedicated-song-library.json`, and this roadmap — product contract, release summary, and phase record.
+
+### Phase 4 recommendations
+
+1. Redesign the lyrics and arrangement editors for mobile while retaining their current persistence, recovery, conflict, and permission guarantees.
+2. Make local-save and remote-sync status understandable without suggesting that a locally recovered draft is already saved to the church library.
+3. Use the current device sign-off items as a validation baseline; keep favorites, recents, advanced organization, rehearsal mode, and advanced audio out of Phase 4 unless explicitly approved.

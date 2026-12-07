@@ -134,6 +134,8 @@ type FilteredItemsProps = {
    * `/controller/create` with a prefilled draft.
    */
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  /** Standalone-library action; service-plan edit permission is owned by the page. */
+  onAddSongToServicePlan?: (song: DBItem) => void;
   /** Open a saved song after creation or duplicate review without remounting the list. */
   songToOpen?: { songId: string; requestId: number } | null;
   /** Reports the actual song details drawer state to the standalone page shell. */
@@ -217,6 +219,7 @@ const FilteredItems = ({
   showCreateAndExternal,
   onCreateNew,
   onCreateFromExternal,
+  onAddSongToServicePlan,
   songToOpen,
   onSongDetailsVisibilityChange,
   draftContext,
@@ -236,7 +239,15 @@ const FilteredItems = ({
   const [libraryWidth, setLibraryWidth] = useState(0);
   const [draftSeedError, setDraftSeedError] = useState("");
   const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
-  const { access, churchId, userId, hostId, sessionKind, loginState, database: accountDatabase } = useContext(GlobalInfoContext) || {};
+  const {
+    access,
+    churchId,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+    database: accountDatabase,
+  } = useContext(GlobalInfoContext) || {};
   const librarySession = useSelector((state) => state.allDocs.session);
   const isStandaloneSongLibrary = usageContext === "standalone-song-library";
   const resolvedDraftContext = draftContext ?? (isStandaloneSongLibrary
@@ -1250,8 +1261,15 @@ const FilteredItems = ({
     item: filteredItemsListType,
     rowIndex: number,
     libraryIndex: number,
-  ) => (
-    <FilteredItem
+  ) => {
+    const songDocument = docsById.get(item._id);
+    const canAttachToPlan = isStandaloneSongLibrary &&
+      Boolean(onAddSongToServicePlan) &&
+      searchResultsAreCurrent &&
+      item.type === "song" &&
+      songDocument?.type === "song";
+    return (
+      <FilteredItem
       key={item._id}
       item={item}
       index={rowIndex}
@@ -1265,6 +1283,8 @@ const FilteredItems = ({
       setItemToBeDeleted={requestSingleDeletion}
       searchValue={filteredSearchValue}
       artistName={songArtistById.get(item._id)}
+      songKey={songDocument?.songMetadata?.key}
+      arrangementCount={songDocument?.arrangements?.length}
       canMutateLibrary={canMutateLibrary && searchResultsAreCurrent}
       showAddButton={allowAdd && searchResultsAreCurrent}
       showDelete={allowDelete && searchResultsAreCurrent}
@@ -1299,10 +1319,14 @@ const FilteredItems = ({
           }
           : undefined
       }
+      onAddToServicePlan={canAttachToPlan && songDocument
+        ? () => onAddSongToServicePlan?.(songDocument)
+        : undefined}
       viewDetailsAriaLabel={`View ${item.type === "song" ? "song" : "custom item"} details for ${item.name}`}
       libraryIndex={libraryIndex}
-    />
-  );
+      />
+    );
+  };
 
   const searchExternalLyrics = async () => {
     if (!normalizedExternalSearchValue) {
@@ -1382,11 +1406,13 @@ const FilteredItems = ({
   };
   const createLabel = getCreateLabel(type, effectiveFilter, label);
   const isSongLibrary = usageContext === "standalone-song-library";
-  const defaultCreateActionLabel = isSongLibrary || createLabel === "song"
-    ? "New song"
-    : `New ${createLabel}`;
+  let defaultCreateActionLabel = `New ${createLabel}`;
+  if (createLabel === "song") defaultCreateActionLabel = "New song";
+  if (isSongLibrary) defaultCreateActionLabel = "Create song";
   const createActionLabel = createButtonLabel ?? defaultCreateActionLabel;
-  const createButtonText = createButtonLabel ?? (compactLayout ? "New" : createActionLabel);
+  const createButtonText = createButtonLabel ?? (
+    isSongLibrary || !compactLayout ? createActionLabel : "New"
+  );
   const mobileSortValue = sortOverride
     ? `${sortOverride}:${sortDirection}`
     : "default";
@@ -1445,6 +1471,10 @@ const FilteredItems = ({
         searchHighlight={filteredSearchValue}
         initialMode={viewSongInitialMode}
         allowEditing={!isSelectionContext && canEditSongContent(access)}
+        standaloneLibrary={isStandaloneSongLibrary}
+        onAddToServicePlan={isStandaloneSongLibrary && onAddSongToServicePlan
+          ? onAddSongToServicePlan
+          : undefined}
         onClose={() => {
           setViewSongInitialMode("view");
           setViewSectionsSongId(null);
@@ -1474,7 +1504,7 @@ const FilteredItems = ({
           value={searchValue}
           disabled={isLoading}
           onChange={changeSearchValue}
-          label="Search"
+          label={isStandaloneSongLibrary ? "Search songs" : "Search"}
           labelClassName={searchLabelClassName}
           inputClassName={searchInputClassName}
           className="text-base flex w-full flex-1 gap-2 items-center sm:max-w-2xl"

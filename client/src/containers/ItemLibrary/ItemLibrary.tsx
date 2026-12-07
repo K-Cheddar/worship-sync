@@ -39,6 +39,7 @@ type ItemLibraryProps = {
   routeFilter?: LibraryFilter;
   onCreateNew?: () => void;
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  onAddSongToServicePlan?: (song: DBItem) => void;
   songToOpen?: { songId: string; requestId: number } | null;
   onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
 };
@@ -48,6 +49,7 @@ const ItemLibrary = ({
   routeFilter,
   onCreateNew,
   onCreateFromExternal,
+  onAddSongToServicePlan,
   songToOpen,
   onSongDetailsVisibilityChange,
 }: ItemLibraryProps) => {
@@ -157,6 +159,7 @@ const ItemLibrary = ({
         hideHeading={isStandaloneSongLibrary}
         onCreateNew={onCreateNew}
         onCreateFromExternal={onCreateFromExternal}
+        onAddSongToServicePlan={onAddSongToServicePlan}
         songToOpen={songToOpen}
         onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
         draftContext={isStandaloneSongLibrary

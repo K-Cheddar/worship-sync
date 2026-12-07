@@ -54,6 +54,7 @@ const renderStandaloneSongList = ({
   isLoading = false,
   setSearchValue = jest.fn(),
   onSongDetailsVisibilityChange,
+  onAddSongToServicePlan,
 }: {
   songs?: any[];
   documents?: any[];
@@ -62,6 +63,7 @@ const renderStandaloneSongList = ({
   isLoading?: boolean;
   setSearchValue?: (value: string) => void;
   onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
+  onAddSongToServicePlan?: (song: any) => void;
 } = {}) => render(
   <Provider store={createTestStore()}>
     <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
@@ -79,6 +81,7 @@ const renderStandaloneSongList = ({
             usageContext="standalone-song-library"
             libraryFilter="song"
             onSongDetailsVisibilityChange={onSongDetailsVisibilityChange}
+            onAddSongToServicePlan={onAddSongToServicePlan}
           />
         </MemoryRouter>
       </GlobalInfoContext.Provider>
@@ -175,6 +178,36 @@ describe("FilteredItems", () => {
     await waitFor(() => expect(callback).toHaveBeenLastCalledWith(false));
   });
 
+  it("keeps service-plan attachment separate from song editing and row detail opening", async () => {
+    const user = userEvent.setup();
+    const song = {
+      _id: "plan-song",
+      name: "Plan Song",
+      type: "song",
+      listId: "plan-song",
+      arrangements: [],
+      slides: [],
+    } as any;
+    const addToPlan = jest.fn();
+    renderStandaloneSongList({
+      songs: [song],
+      documents: [song],
+      access: "view",
+      onAddSongToServicePlan: addToPlan,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Actions for Plan Song" }));
+    await user.click(screen.getByRole("menuitem", { name: "Add to service plan" }));
+
+    expect(addToPlan).toHaveBeenCalledWith(song);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "View song details for Plan Song" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "View song details for Plan Song" }));
+    expect(await screen.findByRole("button", { name: "Add to service plan" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
+  });
+
   it("explains no matches and lets the user clear their search", async () => {
     const song = { _id: "local-song", name: "Amazing Grace", type: "song", listId: "local-song" } as any;
     renderStandaloneSongList({ songs: [song], documents: [song], query: "unmatched phrase" });
@@ -253,11 +286,11 @@ describe("FilteredItems", () => {
 
     await user.click(await screen.findByRole("button", { name: "Search online by song title" }));
     expect(await screen.findByText(/Online search is unavailable right now/)).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Search:" })).toHaveValue("Amazing Grace");
+    expect(screen.getByRole("textbox", { name: "Search songs:" })).toHaveValue("Amazing Grace");
     await user.click(screen.getByRole("button", { name: "Retry online search" }));
 
     expect(await screen.findByText("Online Artist")).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Search:" })).toHaveValue("Amazing Grace");
+    expect(screen.getByRole("textbox", { name: "Search songs:" })).toHaveValue("Amazing Grace");
     expect(mockedSearchLrclibTracks).toHaveBeenCalledTimes(2);
   });
 
@@ -297,7 +330,7 @@ describe("FilteredItems", () => {
     render(<SearchHarness />);
 
     await user.click(await screen.findByRole("button", { name: "Search online by song title" }));
-    await user.clear(screen.getByRole("textbox", { name: "Search:" }));
+    await user.clear(screen.getByRole("textbox", { name: "Search songs:" }));
     await act(async () => finish([{
       source: "lrclib",
       lrclibId: 75,
@@ -309,7 +342,7 @@ describe("FilteredItems", () => {
 
     expect(screen.queryByText("Stale Online Song")).not.toBeInTheDocument();
     expect(screen.queryByText("Online song matches")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Search:" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Search songs:" })).toHaveValue("");
   });
 
   it("ignores an online response after a workstation host changes", async () => {
@@ -1220,7 +1253,7 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("group", { name: "Item type filters" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Songs", level: 2 })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "New song" })).toHaveAttribute("href", "/song-library/create");
+    expect(screen.getByRole("link", { name: "Create song" })).toHaveAttribute("href", "/song-library/create");
     expect(screen.queryByRole("checkbox", { name: /^Select / })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Select" }));
@@ -1232,7 +1265,7 @@ describe("FilteredItems", () => {
     expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "Edit song" }));
     const songDetails = await screen.findByRole("dialog", {
-      name: `Song details — ${song.name}`,
+      name: "Song details",
     });
     expect(within(songDetails).queryByRole("button", { name: "Edit details" })).not.toBeInTheDocument();
   });
@@ -1262,7 +1295,7 @@ describe("FilteredItems", () => {
     );
 
     expect(await screen.findByRole("button", { name: "View song details for View-only Song" })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "New song" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Create song" })).not.toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "Actions for View-only Song" }));
     expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();

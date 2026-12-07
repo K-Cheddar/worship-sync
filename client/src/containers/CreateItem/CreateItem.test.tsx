@@ -473,7 +473,7 @@ describe("CreateItem", () => {
       createItem: { ...initialCreateItemState, name: "Song A" }, allSongDocs: [a, b],
     });
     renderCreateItem({ store, db: db as never });
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
     fireEvent.change(screen.getByLabelText("Song name:"), { target: { value: "Song B" } });
     await act(async () => finish({
       match: { source: "genius", geniusId: 17, trackName: "Song A", artistName: "Artist A",
@@ -502,7 +502,7 @@ describe("CreateItem", () => {
     });
     renderCreateItem({ store });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
     fireEvent.change(screen.getByLabelText("Lyrics:"), {
       target: { value: "Operator's manual lyrics" },
     });
@@ -530,9 +530,9 @@ describe("CreateItem", () => {
     });
     renderCreateItem({ store });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
     fireEvent.change(screen.getByLabelText("Song name:"), { target: { value: "Song B" } });
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
     expect(resolvers).toHaveLength(2);
 
     await act(async () => resolvers[0]({
@@ -573,7 +573,7 @@ describe("CreateItem", () => {
       createItem: { ...initialCreateItemState, name: "Song A" },
     });
     const view = renderCreateItem({ store });
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
     view.unmount();
     renderCreateItem({ store });
 
@@ -849,7 +849,7 @@ describe("CreateItem", () => {
 
     expect(screen.getByLabelText(/Song name/i)).toBeDisabled();
     expect(screen.getByLabelText(/^Lyrics/i)).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Import Lyrics" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Find lyrics online" })).toBeDisabled();
     expect(readCreateItemDraft(owner)).toMatchObject({
       name: "Protected draft",
       text: "Keep these lyrics",
@@ -1264,7 +1264,7 @@ describe("CreateItem", () => {
 
     renderCreateItem({ store });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
 
     await waitFor(() => {
       expect(screen.getByLabelText("Lyrics:")).toHaveValue(
@@ -1317,7 +1317,7 @@ describe("CreateItem", () => {
     } });
     renderCreateItem({ store });
 
-    await user.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    await user.click(screen.getByRole("button", { name: "Find lyrics online" }));
 
     expect(await screen.findByRole("dialog", { name: "Replace song draft content?" })).toBeInTheDocument();
     expect(screen.getByLabelText("Lyrics:")).toHaveValue("Lyrics already entered");
@@ -1354,7 +1354,7 @@ describe("CreateItem", () => {
 
     renderCreateItem({ store });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
 
     await waitFor(() => {
       expect(screen.getByText("Choose song")).toBeInTheDocument();
@@ -1370,7 +1370,7 @@ describe("CreateItem", () => {
     });
     mockedResolveLrclibImport.mockReturnValueOnce(secondImport);
 
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
 
     expect(
       screen.getByRole("status", { name: "Loading lyrics results" }),
@@ -1461,7 +1461,7 @@ describe("CreateItem", () => {
     });
 
     renderCreateItem({ store });
-    fireEvent.click(screen.getByRole("button", { name: "Import Lyrics" }));
+    fireEvent.click(screen.getByRole("button", { name: "Find lyrics online" }));
 
     await waitFor(() => {
       expect(screen.getByText("Successful Song")).toBeInTheDocument();
@@ -1789,7 +1789,7 @@ describe("CreateItem", () => {
     const { store } = renderCreateItem();
     const file = new File(["lyrics"], "import.txt", { type: "text/plain" });
     Object.defineProperty(file, "arrayBuffer", { value: async () => new TextEncoder().encode("Title: TXT Song\nArtist: Example\nVerse 1\nOriginal words!\nCCLI Song # 123\n© Example").buffer });
-    await user.click(screen.getByRole("button", { name: "Import TXT" }));
+    await user.click(screen.getByRole("button", { name: "Import TXT file" }));
     await user.upload(screen.getByLabelText("TXT song file"), file);
     expect(await screen.findByRole("region", { name: "Review TXT import" })).toBeInTheDocument();
     expect(store.getState().createItem.text).toBe("");

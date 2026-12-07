@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   Check,
+  CalendarPlus,
   EllipsisVertical,
   Eye,
   LayoutList,
@@ -59,6 +60,9 @@ type FilteredItemProps = {
   showDelete?: boolean;
   onViewDetails?: () => void;
   onEdit?: () => void;
+  onAddToServicePlan?: () => void;
+  songKey?: string;
+  arrangementCount?: number;
   viewDetailsAriaLabel?: string;
   useDetailsGrid?: boolean;
   selectionMode?: boolean;
@@ -86,6 +90,9 @@ const FilteredItem = ({
   showDelete,
   onViewDetails,
   onEdit,
+  onAddToServicePlan,
+  songKey,
+  arrangementCount,
   viewDetailsAriaLabel = "View song details",
   useDetailsGrid = false,
   selectionMode = false,
@@ -118,7 +125,7 @@ const FilteredItem = ({
   const ItemTypeIcon = svgMap.get(item.type);
   const itemTypeLabel = getItemTypeLabel(item.type);
   const hasOverflowActions = Boolean(
-    onViewDetails || onEdit || canDelete || (matchedWords && libraryColumns),
+    onViewDetails || onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
   );
   let rowColumns = FILTERED_ITEM_GRID_COLUMNS;
   if (useDetailsGrid) rowColumns = FILTERED_DETAILS_GRID_COLUMNS;
@@ -201,7 +208,7 @@ const FilteredItem = ({
             {standaloneLibrary && onViewDetails ? (
               <button
                 type="button"
-                className="min-h-11 min-w-0 cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                className="min-h-11 min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                 aria-label={viewDetailsAriaLabel}
                 onClick={onViewDetails}
               >
@@ -215,7 +222,21 @@ const FilteredItem = ({
                   highlightWordColor={showWords ? "text-white" : "text-orange-400"}
                   nonHighlightWordColor={searchValue ? "text-gray-300" : "text-white"}
                   allowPartial
+                  inline
                 />
+                {item.type === "song" && artistName ? (
+                  <span className="block truncate text-sm text-gray-400" title={artistName}>
+                    {artistName}
+                  </span>
+                ) : null}
+                {compactLayout && (songKey || arrangementCount) ? (
+                  <span className="block text-xs leading-5 text-gray-500">
+                    {[
+                      songKey ? `Key ${songKey}` : "",
+                      arrangementCount ? `${arrangementCount} ${arrangementCount === 1 ? "arrangement" : "arrangements"}` : "",
+                    ].filter(Boolean).join(" · ")}
+                  </span>
+                ) : null}
               </button>
             ) : (
               <HighlightWords
@@ -230,12 +251,12 @@ const FilteredItem = ({
                 allowPartial
               />
             )}
-            {item.type === "song" && artistName ? (
+            {item.type === "song" && artistName && !(standaloneLibrary && onViewDetails) ? (
               <p className="truncate text-sm text-gray-400" title={artistName}>
                 {artistName}
               </p>
             ) : null}
-            {compactLayout && libraryColumns && auditDisplay ? (
+            {compactLayout && libraryColumns && auditDisplay && !standaloneLibrary ? (
               <p className="text-xs leading-5 text-gray-400">
                 Updated {auditDisplay.updatedAt} <span aria-hidden="true">·</span> {auditDisplay.updatedBy}
               </p>
@@ -326,6 +347,11 @@ const FilteredItem = ({
                 {onEdit ? (
                   <DropdownMenuItem onSelect={onEdit}>
                     <Pencil />Edit song
+                  </DropdownMenuItem>
+                ) : null}
+                {onAddToServicePlan ? (
+                  <DropdownMenuItem onSelect={onAddToServicePlan}>
+                    <CalendarPlus />Add to service plan
                   </DropdownMenuItem>
                 ) : null}
                 {matchedWords && libraryColumns ? (

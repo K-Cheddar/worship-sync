@@ -86,7 +86,7 @@ export default function SongTxtImport({
         disabled={pending}
         onClick={() => input.current?.click()}
       >
-        {pending ? "Reading TXT..." : "Import TXT"}
+        {pending ? "Reading TXT..." : "Import TXT file"}
       </Button>
       {pending && (
         <Button variant="tertiary" onClick={cancel}>

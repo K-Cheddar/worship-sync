@@ -1943,10 +1943,10 @@ const CreateItem = ({
                     onClick={importLyricsFromLrclib}
                     disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
                   >
-                    {isImportingLyrics ? "Searching..." : "Import Lyrics"}
+                    {isImportingLyrics ? "Searching online..." : "Find lyrics online"}
                   </Button>
                   <p className="text-xs text-gray-400">
-                    Lookup uses your song name, artist, and album. Or paste lyrics below.
+                    Search by song name, artist, and album. Review results before adding lyrics, or paste lyrics below.
                   </p>
                   {songMetadata && (
                     <p className="text-sm text-cyan-300">

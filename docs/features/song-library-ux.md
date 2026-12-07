@@ -2,9 +2,9 @@
 
 **Contract status:** Confirmed product intent
 
-**Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026. This contract covers Phase 1 behavior only; it does not authorize the later redesign phases.
+**Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026, and the Phase 3 Mobile & Song Library UX Improvements request, December 6, 2026.
 
-**Last reviewed:** 2026-12-05
+**Last reviewed:** 2026-12-06
 
 ## Purpose and operator workflow
 
@@ -40,6 +40,26 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 - Draft conflict resolution must be explicit. One draft may not silently replace another saved draft.
 - Read-only users do not receive create, edit, delete, or import controls. Viewing and searching remain available wherever their existing session can open the library.
 
+## Phase 3 additions
+
+The December 6, 2026 Phase 3 request confirms the following refinements while retaining the Phase 1 and Phase 2 guarantees above:
+
+- Standalone mobile browsing keeps the title and artist/version information prominent, wraps long titles, and opens details from the song-content area. Audit timestamps and actors remain useful desktop columns but do not crowd compact rows. The desktop table, sorting, bulk selection, and administrative data remain available.
+- Local search remains the primary result set and keeps the existing title, artist, lyric, relevance, typo-tolerance, offline, and stale-request behavior. Online lyrics results remain clearly separated and require lyrics/metadata review before the existing save flow creates a church song.
+- Standalone song details default to **Lyrics** and organize the existing renderer into **Lyrics**, **Resources**, and **Details**. The same drawer can keep its existing workflow-specific presentation in controller and selection contexts. Existing arrangement order, repeated sections, resource permissions, audio/link handling, metadata shape, and editor behavior remain authoritative.
+- A user with current service-plan edit permission may add a library song from the standalone row menu or details view even when that user cannot edit songs. The user selects an existing service plan and one of its sections; the song is appended as a new plan item in that section. An empty plan receives the existing default **Service** section. The action writes an existing library song reference and does not create a song, choose a new schema field, alter the live service, or add anything to a presentation outline.
+- Direct attachment fetches the selected plan's latest contents and saves against its current revision. A revision conflict is rebased once onto the latest plan while preserving unrelated changes. Each submitted attachment uses stable in-memory item/reference IDs so a retry or lost response can recognize the same occurrence; a separately initiated attachment remains an intentional repeat. Server authorization stays authoritative, and account/church/target changes invalidate stale UI results.
+- The current service-plan song reference stores the library song ID, title, and optional key. It has no arrangement field, so direct attachment preserves the existing reference semantics and does not imply that a particular arrangement was stored.
+- Confirmed attachment feedback names the destination and may offer **Open service plan**. It reports success only after the plan mutation is acknowledged or the latest saved plan confirms that the same occurrence was committed.
+- Shared mobile navigation remains visible during ordinary browsing, is hidden while song details or an attachment dialog is focused, and returns after those surfaces close. Desktop shell and controller-specific **Add to outline** behavior remain unchanged.
+
+## Phase 3 product decisions
+
+- **Song detail sections:** Use Lyrics, Resources, and Details in the standalone library, with Lyrics first. Preserve existing resource and lyrics renderers and keep the controller/selection experience adapted to its workflow. **Approval source:** Phase 3 request, December 6, 2026.
+- **Direct service-plan attachment destination:** Add the song as a new item inside the section selected by the user; create the product's existing default Service section only when the selected plan has no sections. Keep service-plan permission independent of song edit permission. **Approval source:** Phase 3 request, December 6, 2026.
+- **Concurrent and uncertain attachment:** Read current plan content before mutation, use the existing revision-checked service-plan endpoint, preserve unrelated concurrent edits, and identify the same attempted occurrence after an uncertain response before retrying. **Approval source:** Phase 3 request, December 6, 2026.
+- **Arrangement semantics:** Do not add arrangement persistence to service-plan references; the current schema does not represent it. **Approval source:** Phase 3 request, December 6, 2026, which limits arrangement choice to cases supported by the existing service-plan model.
+
 ## Product decisions
 
 - **Unfinished creation:** A meaningful draft is saved/recoverable across supported interruptions and requires an explicit discard choice. Empty forms do not prompt. Scope recovery by church, account/session, database, and context. This protects operator work without allowing a global or cross-church draft. Approval: Phase 1 request, December 4, 2026.
@@ -74,6 +94,9 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 | Picker props or local DB readiness change while lyrics are typed | Opening seed does not replace current Redux form content | `ServicePlanLibraryPicker.test.tsx` |
 | Attachment is pending or fails | Close is blocked during the request; failure keeps the picker open with actionable feedback | `ServicePlanLibraryPicker.test.tsx`; `ServicePlanContentPanel.test.tsx` |
 | Responsive library | Wrapped rows and touch targets work without horizontal overflow | `test:e2e:song-library-responsive` at required viewport widths |
+| Standalone song details | Lyrics is the default tab; Resources and Details retain existing data and actions; controller selection details keep their existing workflow | `ViewSongSectionsDrawer.test.tsx`; responsive browser suite |
+| Attach an existing song from its row or details | Current service-plan edit permission is checked independently of song edit access; the target section receives one new reference after the revision-checked save | `AddSongToServicePlanDialog.test.tsx`; `FilteredItems.test.tsx` |
+| Concurrent plan change during direct attachment | A revision conflict reloads the current plan and preserves unrelated additions; an uncertain save recognizes the same reference ID before retry | `servicePlanSongQuickAttach.test.ts` |
 
 ## Implementation references
 
@@ -83,5 +106,7 @@ Provide one responsive, permission-aware Song Library across browser, installed 
 - `client/src/components/FilteredItems/FilteredItems.tsx`
 - `client/src/containers/ItemLibrary/ItemLibrary.tsx`
 - `client/src/pages/Services/ServicePlanLibraryPicker.tsx`
+- `client/src/pages/Services/AddSongToServicePlanDialog.tsx`
+- `client/src/pages/Services/servicePlanSongQuickAttach.ts`
 - [Manual item-library search](item-library-search.md)
 - [Song TXT import](song-txt-import.md)

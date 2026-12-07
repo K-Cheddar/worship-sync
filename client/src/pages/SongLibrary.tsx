@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ExternalLink } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
 import HomeToolbarMenu from "../components/HomeToolbarMenu/HomeToolbarMenu";
 import PrimaryNavigation from "../components/PrimaryNavigation/PrimaryNavigation";
@@ -6,12 +7,15 @@ import Button from "../components/Button/Button";
 import ConfirmDialog from "../components/Modal/ConfirmDialog";
 import CreateItem from "../containers/CreateItem/CreateItem";
 import Songs from "../containers/Songs/Songs";
+import AddSongToServicePlanDialog, {
+  type PlanAttachmentDestination,
+} from "./Services/AddSongToServicePlanDialog";
 import { ControllerInfoContext } from "../context/controllerInfo";
 import { GlobalInfoContext } from "../context/globalInfo";
 import { useDispatch } from "../hooks";
 import { setLibrarySearchValue } from "../store/itemLibraryUiSlice";
 import { resetCreateItem } from "../store/createItemSlice";
-import type { ItemState, ServiceItem } from "../types";
+import type { DBItem, ItemState, ServiceItem } from "../types";
 import type { CreateItemState } from "../store/createItemSlice";
 import {
   resolveCreateItemDraftOwner,
@@ -32,6 +36,7 @@ const SongLibrary = () => {
   const dispatch = useDispatch();
   const globalInfo = useContext(GlobalInfoContext);
   const controllerInfo = useContext(ControllerInfoContext);
+  const canEditServices = Boolean(globalInfo?.canEditServices);
   const isCreating = location.pathname === "/song-library/create";
   const [songToOpen, setSongToOpen] = useState<{
     songId: string;
@@ -50,6 +55,27 @@ const SongLibrary = () => {
   } | null>(null);
   const [draftActionError, setDraftActionError] = useState("");
   const openRequestIdRef = useRef(0);
+  const planAttachmentOwnerKey = JSON.stringify([
+    globalInfo?.churchId,
+    globalInfo?.userId,
+    globalInfo?.hostId,
+    globalInfo?.sessionKind,
+    globalInfo?.loginState,
+    globalInfo?.database,
+    controllerInfo?.db?.name,
+    globalInfo?.role,
+    globalInfo?.permissions?.services,
+    canEditServices,
+  ]);
+  const [planAttachmentRequest, setPlanAttachmentRequest] = useState<{
+    ownerKey: string;
+    song: DBItem;
+  } | null>(null);
+  const [planAttachmentNotice, setPlanAttachmentNotice] = useState<{
+    ownerKey: string;
+    songName: string;
+    destination: PlanAttachmentDestination;
+  } | null>(null);
 
   const draftOwner = useMemo(() => resolveCreateItemDraftOwner({
     churchId: globalInfo?.churchId,
@@ -74,6 +100,13 @@ const SongLibrary = () => {
   const canResumeDraft = hasPersistedDraft || hasSuspendedDraft;
   const canEditSongs = canEditSongContent(globalInfo?.access);
   const showPrimaryNavigation = !isCreating && !songDetailsOpen;
+  const activePlanAttachmentSong = canEditServices &&
+    planAttachmentRequest?.ownerKey === planAttachmentOwnerKey
+    ? planAttachmentRequest.song
+    : null;
+  const currentPlanAttachmentNotice = planAttachmentNotice?.ownerKey === planAttachmentOwnerKey
+    ? planAttachmentNotice
+    : null;
 
   useEffect(() => {
     setHasSuspendedDraft(false);
@@ -92,6 +125,12 @@ const SongLibrary = () => {
     openRequestIdRef.current += 1;
     setSongToOpen({ songId, requestId: openRequestIdRef.current });
     navigate("/song-library", { replace: true });
+  };
+
+  const requestPlanAttachment = (song: DBItem) => {
+    if (!canEditServices || song.type !== "song") return;
+    setPlanAttachmentNotice(null);
+    setPlanAttachmentRequest({ ownerKey: planAttachmentOwnerKey, song });
   };
 
   const handleCancelCreate = () => {
@@ -186,6 +225,28 @@ const SongLibrary = () => {
             {creationNotice}
           </p>
         ) : null}
+        {currentPlanAttachmentNotice ? (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-emerald-300/30 bg-emerald-500/10 px-3 py-2" role="status" aria-live="polite">
+            <p className="min-w-0 flex-1 text-sm text-emerald-100">
+              Added {currentPlanAttachmentNotice.songName} to {currentPlanAttachmentNotice.destination.planName} on {currentPlanAttachmentNotice.destination.date}.
+            </p>
+            <Button
+              type="button"
+              variant="tertiary"
+              className="min-h-11 shrink-0"
+              svg={ExternalLink}
+              onClick={() => {
+                const { destination } = currentPlanAttachmentNotice;
+                if (destination.churchId !== globalInfo?.churchId) return;
+                navigate("/teams-and-services/services", {
+                  state: { openServicePlan: { churchId: destination.churchId, planKey: destination.planKey } },
+                });
+              }}
+            >
+              Open service plan
+            </Button>
+          </div>
+        ) : null}
         {!isCreating && canResumeDraft ? (
           <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2" aria-label="Unfinished song draft">
             <p className="min-w-0 flex-1 text-sm text-amber-100">
@@ -214,6 +275,7 @@ const SongLibrary = () => {
             onSongDetailsVisibilityChange={setSongDetailsOpen}
             onCreateNew={() => navigate("/song-library/create")}
             onCreateFromExternal={() => navigate("/song-library/create")}
+            onAddSongToServicePlan={canEditServices ? requestPlanAttachment : undefined}
           />
         </div>
         {isCreating ? (
@@ -244,6 +306,19 @@ const SongLibrary = () => {
           setDiscardDraftConfirmationOpen(false);
           setPendingDiscardDraft(null);
           setDraftActionError("");
+        }}
+      />
+      <AddSongToServicePlanDialog
+        song={activePlanAttachmentSong}
+        onClose={() => setPlanAttachmentRequest(null)}
+        onAttached={(destination) => {
+          const songName = activePlanAttachmentSong?.name;
+          if (!songName || destination.churchId !== globalInfo?.churchId) return;
+          setPlanAttachmentNotice({
+            ownerKey: planAttachmentOwnerKey,
+            songName,
+            destination,
+          });
         }}
       />
       <PrimaryNavigation hidden={!showPrimaryNavigation} />
