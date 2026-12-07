@@ -836,7 +836,10 @@ test("a timed-out RTDB transaction that completes late cannot replace newer auth
           if (targetPath === path && !delayed) {
             delayed = true;
             return new Promise((resolve, reject) => {
-              releaseDelayedTransaction = () => reference.transaction(update).then(resolve, reject);
+              releaseDelayedTransaction = () => reference.transaction(update).then((result) => {
+                resolve(result);
+                return result;
+              }, reject);
             });
           }
           return reference.transaction(update);

@@ -113,11 +113,16 @@ test("cross-store authorization emulator coverage pins the supported Node, Java,
   assert.match(job, /--only firestore,database,auth/);
   assert.match(job, /--config firebase\.authz-emulator\.json/);
   assert.match(job, /--project demo-worshipsync/);
+  assert.match(job, /server\/authorizationPropagation\.firestore-rtdb\.test\.js server\/realtimeAuth\.auth-emulator\.test\.js && npm run test:server/);
   assert.match(job, /server\/adminTransactions\.firestore\.test\.js/);
   assert.match(job, /server\/humanCredentialRestart\.firestore\.test\.js/);
   assert.match(job, /server\/volunteerBrowser\.firestore\.test\.js/);
   assert.match(job, /npm run test:server/);
   assert.match(job, /npm run test:authorization:rtdb/);
+
+  const serverTestRunner = fs.readFileSync(path.join(root, "scripts/run-server-tests.mjs"), "utf8");
+  assert.match(serverTestRunner, /authorizationPropagation\.firestore-rtdb\.test\.js/);
+  assert.match(serverTestRunner, /realtimeAuth\.auth-emulator\.test\.js/);
 });
 
 test("concurrency groups isolate PRs, manual runs, workflows, and repositories", () => {

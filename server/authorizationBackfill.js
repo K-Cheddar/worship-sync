@@ -475,7 +475,8 @@ export const createAuthorizationBackfill = ({
       return false;
     };
 
-    for (const entry of COLLECTIONS) {
+    for (const collectionEntry of COLLECTIONS) {
+      const entry = { ...collectionEntry, churchId: scopedChurchId };
       let cursor = report.lastDocumentIdByCollection[entry.name] || null;
       while (report.inspected < maxDocuments) {
         let query = firestore.collection(entry.name)

@@ -28,7 +28,6 @@ const createUnsignedTestCustomToken = (uid, claims) => {
 const decodePayload = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8"));
 
 const exchangeCustomToken = async (customToken) => {
-  const projectId = process.env.GCLOUD_PROJECT || "demo-worshipsync-authz";
   const response = await fetch(
     `http://${emulatorHost}/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=fake-api-key`,
     {
@@ -39,13 +38,13 @@ const exchangeCustomToken = async (customToken) => {
   );
   const body = await response.json();
   assert.equal(response.ok, true, `Firebase Auth emulator exchange failed: ${JSON.stringify(body)}`);
-  assert.equal(body.projectId, projectId);
   return body;
 };
 
 test("Firebase Auth exchange preserves credential-scoped realtime claims and refreshes identity", {
   skip: !enabled,
 }, async () => {
+  const projectId = process.env.GCLOUD_PROJECT || "demo-worshipsync-authz";
   const userId = "firebase-human-principal";
   const credentialIds = ["credential-one", "credential-two"];
   const claims = (applicationCredentialId) => ({
@@ -67,6 +66,8 @@ test("Firebase Auth exchange preserves credential-scoped realtime claims and ref
     const uid = `human_${createHash("sha256").update(`${userId}:${applicationCredentialId}`).digest("hex").slice(0, 40)}`;
     const response = await exchangeCustomToken(createUnsignedTestCustomToken(uid, claims(applicationCredentialId)));
     const idToken = decodePayload(response.idToken);
+    assert.equal(idToken.aud, projectId);
+    assert.equal(idToken.iss, `https://securetoken.google.com/${projectId}`);
     identities.push({ uid: response.localId, claims: idToken });
     assert.equal(response.localId, uid);
     assert.equal(idToken.uid, uid);

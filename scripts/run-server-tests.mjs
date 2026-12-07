@@ -20,6 +20,11 @@ async function findTests(directory) {
     // through `npm run test:authorization:rtdb`; the Firestore-backed server
     // suite must not import it without those emulator settings.
     if (entry.name === "rtdbRulesEmulator.test.js") return [];
+    // These suites run as an explicit required step in the dual-emulator CI
+    // job, before the broad server suite. Keep the Firestore aggregate usable
+    // on its own without silently treating missing RTDB/Auth coverage as pass.
+    if (entry.name === "authorizationPropagation.firestore-rtdb.test.js" ||
+        entry.name === "realtimeAuth.auth-emulator.test.js") return [];
     return [entryPath];
   }));
 

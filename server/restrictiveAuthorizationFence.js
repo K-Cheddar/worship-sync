@@ -216,16 +216,26 @@ export const createRestrictiveAuthorizationFenceCoordinator = ({
     }
 
     const fenceRef = rtdb.ref(fencePathFor(operation.scope));
-    let fenceConflict = false;
-    await fenceRef.transaction((current) => {
-      if (current?.active !== true) return undefined;
-      if (current.operationId !== operation.operationId) {
-        fenceConflict = true;
-        return undefined;
+    let fenceCleared = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const result = await fenceRef.transaction((current) => {
+        if (current == null || current.operationId !== operation.operationId) return undefined;
+        return null;
+      });
+      if (result?.committed && result.snapshot?.val?.() == null) {
+        fenceCleared = true;
+        break;
       }
-      return null;
-    });
-    if (fenceConflict) return false;
+      // Inspect the transaction result before deciding whether this operation
+      // can release its own fence; never retry against a newer operation ID.
+      const currentFence = result?.snapshot?.val?.() ?? null;
+      if (currentFence == null) {
+        fenceCleared = true;
+        break;
+      }
+      if (currentFence.operationId !== operation.operationId) return false;
+    }
+    if (!fenceCleared) return false;
 
     const updated = await db.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(operationRef);
