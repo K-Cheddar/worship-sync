@@ -357,10 +357,24 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
     ]);
     assert.equal(memberB.userId, targetId);
     assert.equal(memberB.linkedAt, "linked-b");
+    const removedMembership = await db
+      .collection("memberships")
+      .doc(`${churchId}_${targetId}`)
+      .get();
+    assert.equal(removedMembership.get("status"), "removed");
+    assert.ok(removedMembership.get("permissionsRevision") > 0);
+    const removalOutbox = await db
+      .collection("authorizationOutbox")
+      .where("churchId", "==", churchId)
+      .where("subjectId", "==", `${churchId}_${targetId}`)
+      .get();
+    assert.equal(removalOutbox.size, 1);
+    assert.equal(removalOutbox.docs[0].get("kind"), "membership");
     assert.equal(
-      (await db.collection("memberships").doc(`${churchId}_${targetId}`).get()).exists,
-      false,
+      removalOutbox.docs[0].get("revision"),
+      removedMembership.get("permissionsRevision"),
     );
+    assert.equal(removalOutbox.docs[0].get("record")?.active, false);
     assert.equal(
       (await db
         .collection("teamVolunteerIdentityClaims")
@@ -390,6 +404,7 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
       "teamVolunteerIdentityClaims",
       "teamSchedules",
       "securityEvents",
+      "authorizationOutbox",
     ]) {
       const rows = await db
         .collection(collection)
