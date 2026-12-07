@@ -54,6 +54,7 @@ const makeRealtimeDatabase = () => {
     ref(path) {
       return {
         get: async () => ({ val: () => records.get(path) ?? null }),
+        remove: async () => records.delete(path),
         transaction: async (update) => {
           const current = records.get(path) ?? null;
           const next = update(current);

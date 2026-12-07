@@ -3,6 +3,13 @@ import session from "express-session";
 import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { getDatabase } from "firebase-admin/database";
+import { createTeamsStreamRouteHandler } from "./teamsStreamRoute.js";
+import {
+  addTeamsSseClient,
+  configureTeamsSseTransport,
+  emitTeamsEvent,
+  removeTeamsSseClient,
+} from "./teamsSse.js";
 
 if (process.env.WORSHIPSYNC_AUTH_LIFECYCLE_HARNESS !== "1") {
   throw new Error("The human credential process harness is test-only.");
@@ -55,6 +62,7 @@ const firestoreForAuth = new Proxy(firestore, {
 });
 auth.setServerFirestoreForTests(firestoreForAuth);
 auth.setServerRealtimeDatabaseForTests(realtimeDatabase);
+configureTeamsSseTransport({ getFirestore: () => firestoreForAuth });
 
 const app = express();
 app.use(express.json());
@@ -66,6 +74,13 @@ app.use(session({
 app.use("/api", auth.createHumanCredentialHttpLifecycle());
 app.get("/api/auth/me", auth.authHandlers.getAuthMe);
 app.post("/api/auth/logout", auth.authHandlers.logout);
+app.get("/api/churches/:churchId/teams/stream", createTeamsStreamRouteHandler({
+  requireBroadTeamsViewSession: auth.requireBroadTeamsViewSession,
+  addTeamsSseClient,
+  removeTeamsSseClient,
+  heartbeatIntervalMs: 30,
+  maxConnectionLifetimeMs: 10_000,
+}));
 app.get("/api/test/authenticated", async (req, res) => {
   try {
     const bootstrap = await auth.resolveRequestBootstrap(req);
@@ -146,6 +161,13 @@ app.post("/__test/rotate", async (req, res) => {
 
 app.post("/__test/operation-counts/reset", (_req, res) => {
   transactionCalls = 0;
+  return res.json({ success: true });
+});
+
+app.post("/__test/emit-teams-event", (req, res) => {
+  const churchId = String(req.body?.churchId || "");
+  if (!churchId) return res.status(400).json({ error: "Church id required." });
+  emitTeamsEvent(churchId, "schedule-updated");
   return res.json({ success: true });
 });
 

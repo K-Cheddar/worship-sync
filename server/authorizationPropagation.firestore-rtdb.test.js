@@ -156,9 +156,11 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
     getRealtimeDatabase: () => rtdb,
     pollIntervalMs: 60_000,
   });
-  const result = await worker.runOnce();
-  assert.equal(result.scanned, 9);
-  assert.equal(result.delivered, 9);
+  const backfillEvents = await db.collection("authorizationOutbox").where("churchId", "==", churchId).get();
+  assert.equal(backfillEvents.size, 9);
+  for (const event of backfillEvents.docs) {
+    assert.equal(await worker.processEvent(event.id), "delivered");
+  }
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).get()).val().active, true);
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/members/${churchId}_removed`).get()).val().active, false);
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/devices/ws-synthetic`).get()).val().active, true);
@@ -180,14 +182,19 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
   assert.equal(repeated.requiringInitialization, 0);
   assert.equal(repeated.requiringReconciliation, 0);
   assert.equal((await db.collection("authorizationOutbox").where("churchId", "==", churchId).get()).size, 9);
-  assert.equal((await worker.runOnce()).scanned, 0);
+  assert.equal((await db.collection("authorizationOutbox").where("churchId", "==", churchId)
+    .where("status", "==", "pending").get()).size, 0);
 
   // A delivered event is not evidence that the RTDB record still exists.
   // Reconcile a missing row by re-queuing the authoritative Firestore value.
   await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).remove();
   const repairedMissingRealtimeRecord = await backfill.run({ churchId, dryRun: false });
   assert.equal(repairedMissingRealtimeRecord.missingRtdbRecords, 1);
-  assert.equal((await worker.runOnce()).delivered, 1);
+  const membershipEvent = (await db.collection("authorizationOutbox")
+    .where("churchId", "==", churchId)
+    .where("kind", "==", "membership")
+    .get()).docs[0];
+  assert.equal(await worker.processEvent(membershipEvent.id), "delivered");
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/members/${membershipId}`).get()).val().active, true);
 
   const credentialRef = db.collection("humanApiCredentials").doc("hac_credential-active");
@@ -524,7 +531,7 @@ test("a restrictive fence survives the Firestore commit boundary and clears afte
   assert.equal(deliveredEvent.status, "delivered");
   assert.equal(deliveredEvent.attempts, 1);
   assert.equal(firestoreTransactionCount, 6);
-  assert.equal(realtimeTransactionCount, 4);
+  assert.equal(realtimeTransactionCount, 3);
   console.info("AUTHZ_FENCE_EMULATOR_METRIC " + JSON.stringify({
     latencyMs,
     firestoreTransactions: firestoreTransactionCount,

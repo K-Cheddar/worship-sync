@@ -147,10 +147,19 @@ test("durable human credential survives an independent server restart and shared
       .get();
     await Promise.all(childCredentials.docs.map((doc) => doc.ref.delete().catch(() => {})));
     await Promise.all(credentialIds.map((id) => db.collection(auth.COLLECTIONS.humanApiCredentials).doc(id).delete().catch(() => {})));
+    const [outboxEvents, auditEvents, fenceOperations] = await Promise.all([
+      db.collection(auth.COLLECTIONS.authorizationOutbox).where("churchId", "==", churchId).get(),
+      db.collection(auth.COLLECTIONS.securityEvents).where("churchId", "==", churchId).get(),
+      db.collection(auth.COLLECTIONS.authorizationFenceOperations).where("churchId", "==", churchId).get(),
+    ]);
     await Promise.all([
       db.collection(auth.COLLECTIONS.memberships).doc(membershipId).delete().catch(() => {}),
       db.collection(auth.COLLECTIONS.users).doc(userId).delete().catch(() => {}),
       db.collection(auth.COLLECTIONS.churches).doc(churchId).delete().catch(() => {}),
+      db.collection("teamsStreamInvalidations")
+        .doc(createHash("sha256").update(churchId).digest("hex")).delete().catch(() => {}),
+      ...[...outboxEvents.docs, ...auditEvents.docs, ...fenceOperations.docs]
+        .map((document) => document.ref.delete().catch(() => {})),
     ]);
     await deleteApp(firebaseApp);
   });
@@ -177,7 +186,7 @@ test("durable human credential survives an independent server restart and shared
       status: "active",
       controllerAccess: "full",
       appAccess: "full",
-      permissions: { teams: "none", services: "none", teamScopes: {} },
+      permissions: { teams: "edit", services: "none", teamScopes: {} },
     }),
   ]);
 
@@ -387,4 +396,87 @@ test("durable human credential survives an independent server restart and shared
   });
   assert.equal(absoluteExpired.body.authenticated, false);
   assert.equal((await requestJson(instanceB, "/__test/operation-counts")).body.transactionCalls, 0);
+
+  const finalSignIn = await requestJson(instanceB, "/__test/sign-in", {
+    method: "POST",
+    body: { userId, churchId },
+  });
+  assert.equal(finalSignIn.status, 200);
+  const tokenE = finalSignIn.body.humanApiToken;
+  const tokenEId = `hac_${createHash("sha256").update(tokenE).digest("hex")}`;
+  credentialIds.push(tokenEId);
+  const tokenEMe = await requestJson(instanceB, "/api/auth/me", { token: tokenE });
+  assert.equal(tokenEMe.body.authenticated, true);
+
+  const sseResponse = await fetch(
+    `${instanceAAfterRestart.baseUrl}/api/churches/${churchId}/teams/stream`,
+    {
+      headers: {
+        authorization: `Bearer ${tokenE}`,
+        accept: "text/event-stream",
+      },
+      signal: AbortSignal.timeout(8_000),
+    },
+  );
+  assert.equal(sseResponse.status, 200);
+  assert.equal(sseResponse.headers.get("set-cookie"), null);
+  const sseReader = sseResponse.body.getReader();
+  const sseDecoder = new TextDecoder();
+  let sseText = "";
+  const readSseUntil = async (predicate, timeoutMs = 3_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate(sseText) && Date.now() < deadline) {
+      let timeout;
+      const result = await Promise.race([
+        sseReader.read(),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("Timed out waiting for Teams SSE.")), timeoutMs);
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      if (result.done) return false;
+      sseText += sseDecoder.decode(result.value, { stream: true });
+    }
+    return predicate(sseText);
+  };
+  try {
+    assert.equal(await readSseUntil((value) => value.includes("authorization-verified")), true);
+    const firstEventOffset = sseText.length;
+    assert.equal((await requestJson(instanceAAfterRestart, "/__test/emit-teams-event", {
+      method: "POST",
+      body: { churchId },
+    })).status, 200);
+    assert.equal(await readSseUntil((value) => value.slice(firstEventOffset).includes("teams-data-changed")), true);
+
+    const logoutOnInstanceB = await requestJson(instanceB, "/api/auth/logout", {
+      method: "POST",
+      token: tokenE,
+      csrfToken: tokenEMe.body.csrfToken,
+      body: {},
+    });
+    assert.equal(logoutOnInstanceB.status, 200);
+    const beforeRevokedDelivery = sseText.length;
+    await requestJson(instanceAAfterRestart, "/__test/emit-teams-event", {
+      method: "POST",
+      body: { churchId },
+    });
+    let streamClosed = false;
+    const closeDeadline = Date.now() + 3_000;
+    while (!streamClosed && Date.now() < closeDeadline) {
+      let timeout;
+      const result = await Promise.race([
+        sseReader.read(),
+        new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("Revoked Teams SSE remained open.")), 500);
+        }),
+      ]).finally(() => clearTimeout(timeout));
+      if (result.done) streamClosed = true;
+      else sseText += sseDecoder.decode(result.value, { stream: true });
+    }
+    assert.equal(streamClosed, true);
+    const afterRevocation = sseText.slice(beforeRevokedDelivery);
+    assert.equal(afterRevocation.includes("teams-data-changed"), false);
+    assert.equal(afterRevocation.includes("access-revoked"), false);
+  } finally {
+    await sseReader.cancel().catch(() => {});
+  }
 });

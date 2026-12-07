@@ -216,24 +216,22 @@ export const createRestrictiveAuthorizationFenceCoordinator = ({
     }
 
     const fenceRef = rtdb.ref(fencePathFor(operation.scope));
-    let fenceCleared = false;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const result = await fenceRef.transaction((current) => {
-        if (current == null || current.operationId !== operation.operationId) return undefined;
-        return null;
-      });
-      // Verify server state after the transaction. RTDB's local transaction
-      // snapshot can be stale when the transaction callback aborts before its
-      // first server read; never release the Firestore operation on that basis.
-      const currentFence = (await fenceRef.get()).val();
-      if (currentFence == null) {
-        fenceCleared = true;
-        break;
-      }
+    const currentFence = (await fenceRef.get()).val();
+    if (currentFence == null) {
+      // Another worker may already have cleared this same operation's fence.
+    } else {
       if (currentFence.operationId !== operation.operationId) return false;
-      if (!result?.committed) continue;
+      // The durable Firestore operation remains active until the final status
+      // transaction below, so a newer operation cannot install another fence
+      // between this ownership check and the removal. A second server read
+      // verifies the removal before this operation is marked complete.
+      await fenceRef.remove();
+      const remainingFence = (await fenceRef.get()).val();
+      if (remainingFence != null) {
+        if (remainingFence.operationId !== operation.operationId) return false;
+        return false;
+      }
     }
-    if (!fenceCleared) return false;
 
     const updated = await db.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(operationRef);
