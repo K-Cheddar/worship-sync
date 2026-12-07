@@ -238,8 +238,7 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
       createdAt: revokedAt,
     });
   });
-  const revokedPropagation = await worker.runOnce();
-  assert.equal(revokedPropagation.delivered, 1);
+  assert.equal(await worker.processEvent(revokedEvent.eventId), "delivered");
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/applicationCredentials/${activeCredentialId}`).get()).val().active, false);
   assert.equal((await rtdb.ref(`churches/${churchId}/authorization/applicationCredentials/${siblingCredentialId}`).get()).val().active, true);
 });
