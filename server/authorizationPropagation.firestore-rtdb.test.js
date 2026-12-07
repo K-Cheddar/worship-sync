@@ -155,6 +155,9 @@ test("Firestore membership/device/credential backfill is dry-run safe and delive
     getFirestore: () => db,
     getRealtimeDatabase: () => rtdb,
     pollIntervalMs: 60_000,
+    // Backfill timestamps each event as it is written. The immediate test
+    // delivery can otherwise race the event's nextAttemptAt by a few ms.
+    now: () => Date.now() + 60_000,
   });
   const backfillEvents = await db.collection("authorizationOutbox").where("churchId", "==", churchId).get();
   assert.equal(backfillEvents.size, 9);
@@ -406,8 +409,12 @@ test("backfill records a concurrent credential renewal as a lifetime revision", 
     .get()).docs[0].data();
   assert.equal(event.revision, 1);
   assert.equal(event.record.lifetimeRevision, 2);
-  const worker = createAuthorizationOutboxWorker({ getFirestore: () => db, getRealtimeDatabase: () => rtdb });
-  assert.equal((await worker.runOnce()).delivered, 1);
+  const worker = createAuthorizationOutboxWorker({
+    getFirestore: () => db,
+    getRealtimeDatabase: () => rtdb,
+    now: () => Date.now() + 60_000,
+  });
+  assert.equal(await worker.processEvent(event.eventId), "delivered");
   const realtimeCredential = (await rtdb.ref(event.path).get()).val();
   assert.equal(realtimeCredential.authorizationRevision, 1);
   assert.equal(realtimeCredential.lifetimeRevision, 2);

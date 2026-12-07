@@ -11,6 +11,12 @@ import test from "node:test";
 import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getDatabase } from "firebase-admin/database";
 import { getFirestore } from "firebase-admin/firestore";
+import { createAuthorizationBackfill } from "./authorizationBackfill.js";
+import { createAuthorizationOutboxWorker } from "./authorizationOutboxWorker.js";
+import {
+  buildAuthorizationOutboxEvent,
+  buildTrustedDeviceAuthorizationRecord,
+} from "./authorizationRevisions.js";
 
 const emulatorHost = process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099";
 const enabled = Boolean(process.env.FIREBASE_AUTH_EMULATOR_HOST);
@@ -85,9 +91,9 @@ test("Firebase Auth exchange preserves credential-scoped realtime claims and ref
     const idToken = decodePayload(response.idToken);
     assert.equal(idToken.aud, projectId);
     assert.equal(idToken.iss, `https://securetoken.google.com/${projectId}`);
-    identities.push({ uid: response.localId, claims: idToken });
-    assert.equal(response.localId, uid);
-    assert.equal(idToken.user_id ?? idToken.sub, uid);
+    const realtimeUid = idToken.user_id ?? idToken.sub;
+    identities.push({ uid: realtimeUid, claims: idToken });
+    assert.equal(realtimeUid, uid, JSON.stringify(idToken));
     assert.equal(idToken.principalUserId, userId);
     assert.equal(idToken.applicationCredentialId, applicationCredentialId);
     assert.equal(idToken.applicationCredentialRevision, 3);
@@ -132,6 +138,7 @@ test("hardened shared-data token issuance signs current durable authority throug
       signedTokens.push({ uid, claims, customToken });
       return customToken;
     },
+    getUser: async (uid) => ({ uid, displayName: "Synthetic token issuer" }),
   });
   process.env.AUTHZ_RTDB_HARDENED_ISSUANCE = "true";
   process.env.AUTHZ_PRODUCTION_ENFORCEMENT_APPROVED = "false";
@@ -213,6 +220,38 @@ test("hardened shared-data token issuance signs current durable authority throug
       authorizationUpdatedAt: now,
     }),
   ]);
+
+  // Establish the server-owned records the hardened issuer requires, using
+  // the same backfill and outbox path exercised in production.
+  const backfill = createAuthorizationBackfill({ firestore: db, realtimeDatabase: rtdb });
+  const backfillReport = await backfill.run({ churchId, dryRun: false });
+  assert.equal(backfillReport.complete, true, JSON.stringify(backfillReport));
+  const trustedDevice = { deviceId, userId, authorizationRevision: 3, revokedAt: null };
+  const trustedDeviceEvent = buildAuthorizationOutboxEvent({
+    kind: "trustedDevice",
+    churchId,
+    subjectId: deviceId,
+    revision: trustedDevice.authorizationRevision,
+    record: buildTrustedDeviceAuthorizationRecord({
+      deviceId,
+      device: trustedDevice,
+      revision: trustedDevice.authorizationRevision,
+      updatedAt: now,
+    }),
+    createdAt: now,
+  });
+  await db.collection(authService.COLLECTIONS.authorizationOutbox)
+    .doc(trustedDeviceEvent.eventId).set(trustedDeviceEvent);
+  const propagationWorker = createAuthorizationOutboxWorker({
+    getFirestore: () => db,
+    getRealtimeDatabase: () => rtdb,
+    now: () => Date.now() + 60_000,
+  });
+  const scopedEvents = await db.collection(authService.COLLECTIONS.authorizationOutbox)
+    .where("churchId", "==", churchId).get();
+  for (const event of scopedEvents.docs) {
+    assert.equal(await propagationWorker.processEvent(event.id), "delivered", event.id);
+  }
 
   const app = express();
   app.use(session({ secret: `authz-token-test-${suffix}`, resave: false, saveUninitialized: false }));
