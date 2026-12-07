@@ -1800,6 +1800,11 @@ app.post(
   authHandlers.updateTeamScheduleAssignmentsBatch,
 );
 app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/assignments/scoped",
+  requireAppSession,
+  authHandlers.updateTeamScheduleAssignmentsScoped,
+);
+app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/assignment-microphones",
   authHandlers.updateTeamScheduleAssignmentMicrophones,
 );

@@ -238,17 +238,17 @@ Implementation progress is separate from security severity. A Critical or High f
 
 ## AUTH-003 — Scoped schedule mutation prototype
 
-- **Description:** Prototype team/category/position-scoped schedule writes with commit-time authorization, expected-cell checks, and idempotency.
-- **Priority:** High; future authorization phase.
-- **Implementation status:** Not started in this increment; current team-wide schedule behavior is unchanged.
-- **Verification status:** Prior source-level design only; no new scoped mutation test.
-- **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001, stable category entities, migration plan.
-- **Acceptance:** Mixed unauthorized batches reject atomically; current grant/resource ownership is bound through transaction commit; undo/redo is reauthorized.
+- **Description:** Server-side team/category/position-scoped schedule cell edits with transaction-time authorization, explicit expected-cell checks, validation, and idempotency.
+- **Priority:** High; bounded isolated development increment.
+- **Implementation status:** Implemented on `in-progress-4` behind `AUTHZ_GRANULAR_ENFORCEMENT`; new endpoint only. Existing single-cell, batch, publication, membership, and notification paths retain their existing behavior.
+- **Verification status:** Scoped Firestore emulator suite passed **5/5** with required-emulator enforcement. Baseline RTDB emulator passed **4/4**; candidate RTDB emulator passed **19/19**, including the interrupted protocol-v1 dry-run regression. Local synthetic measurements are recorded in [the prototype contract](schedule-mutation-prototype.md). Final pushed-commit CI results will be recorded at closeout.
+- **Deployment status:** Not deployed. Production granular enforcement remains disabled; no production data or configuration was accessed.
+- **Dependencies:** AUTH-001 evaluator/capability registry and AUTH-002 membership revisions. Production rollout still depends on AUTH-004 grant migration and TEAM-001 stable categories.
+- **Acceptance:** Individual cells and all move/swap endpoints are authorized; mixed unauthorized batches reject atomically; transaction retries re-read authority/ownership; same-cell stale edits conflict; replay, undo and redo use current authority.
 - **Source evidence:** [schedule mutation prototype](schedule-mutation-prototype.md), [mutation architecture](mutation-architecture.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** Separate implementation increment.
-- **Relevant commits:** None.
+- **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on the dependencies above and coverage of every schedule write/read path.
+- **Relevant commits:** Pending final commit.
 
 ## AUTH-004 — Permission migration infrastructure
 

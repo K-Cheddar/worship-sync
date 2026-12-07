@@ -18,6 +18,11 @@ import {
 } from "./teamsBootstrapProjection.js";
 import { serializeAuthError } from "./authErrorResponse.js";
 import { classifyAuthorizationError } from "./authorizationResult.js";
+import { resolveAuthorizationFeatureFlags } from "../shared/authorization/featureFlags.js";
+import {
+  classifyScopedScheduleMutationError,
+  createScopedScheduleMutationExecutor,
+} from "./scopedScheduleMutation.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   addServicePlanSseClient,
@@ -14106,6 +14111,22 @@ export const createTeamsAuthHandlers = ({
     return result.schedule;
   };
 
+  const executeScopedScheduleMutation = createScopedScheduleMutationExecutor({
+    COLLECTIONS,
+    requireFirestore,
+    normalizeScheduleAssignmentCell,
+    serializeScheduleAssignmentCell,
+    scheduleAssignmentCellsEqual,
+    parseScheduleSlotKey,
+    isMemberBlockedOutForService,
+    isMemberAvailableDuringServiceWeek,
+    listScheduleConflictCandidates,
+    assertNoCrossTeamScheduleAssignmentConflicts,
+    assertNoDuplicateScheduleMembersForService,
+    prunedResponsesForAssignments,
+    nowIso,
+  });
+
   return {
     ...createVolunteerPortalHandlers({
       getAccessStore: getVolunteerAccessStore, appBaseUrl: APP_BASE_URL,
@@ -24125,6 +24146,93 @@ export const createTeamsAuthHandlers = ({
           error,
           "Could not remove this position.",
         );
+      }
+    },
+
+    async updateTeamScheduleAssignmentsScoped(req, res) {
+      try {
+        await assertCsrf(req);
+        const flags = resolveAuthorizationFeatureFlags(process.env);
+        if (!flags.configurationValid || !flags.enforcementEnabled) {
+          return res.status(404).json({ success: false, code: "NOT_FOUND", error: "Not found." });
+        }
+        const session = await requireHumanSession(req);
+        const churchId = String(req.params.churchId || "").trim();
+        if (session.churchId !== churchId) {
+          return res.status(403).json({
+            success: false,
+            code: "UNAUTHORIZED_OPERATION",
+            error: "This assignment change is outside your current access.",
+          });
+        }
+        const userId = String(session.user?.uid || "").trim();
+        const membershipId = String(session.membership?.membershipId || "").trim();
+        if (!userId || !membershipId) {
+          return res.status(503).json({
+            success: false,
+            code: "AUTHORIZATION_UNAVAILABLE",
+            error: "Could not verify current access. Try again.",
+          });
+        }
+        const result = await executeScopedScheduleMutation({
+          churchId,
+          scheduleId: req.params.scheduleId,
+          actor: { userId, membershipId },
+          body: req.body,
+        });
+        if (result.status === "applied") {
+          try {
+            emitTeamsEvent(churchId, "teams-data-changed", { scope: "teams" });
+          } catch {
+            // The committed mutation remains successful if invalidation delivery fails.
+          }
+        }
+        return res.json({
+          success: true,
+          status: result.status,
+          operationId: result.operationId,
+          changedCellCount: result.changedCellCount,
+          membershipRevision: result.membershipRevision,
+          ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" ? { metrics: result.metrics } : {}),
+        });
+      } catch (error) {
+        const scopedCodes = new Set([
+          "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE",
+          "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED",
+        ]);
+        let failure;
+        if (scopedCodes.has(error?.code)) {
+          failure = classifyScopedScheduleMutationError(error);
+        } else {
+          const authFailure = classifyAuthorizationError(error);
+          failure = authFailure.status === "indeterminate"
+            ? { statusCode: 503, code: "AUTHORIZATION_UNAVAILABLE" }
+            : {
+                statusCode: authFailure.statusCode || error?.statusCode || 403,
+                code: authFailure.kind === "authentication" ? "AUTHENTICATION_REQUIRED" : "UNAUTHORIZED_OPERATION",
+              };
+        }
+        const messages = {
+          INVALID_OPERATION: "The assignment operation is invalid.",
+          INVALID_ASSIGNMENT: "One or more assignments are not valid.",
+          UNAUTHORIZED_OPERATION: "This assignment change is outside your current access.",
+          AUTHORIZATION_UNAVAILABLE: "Could not verify current access. Try again.",
+          RESOURCE_CHANGED: "The schedule or one of its resources changed. Refresh and try again.",
+          STALE_CELL_CONFLICT: "One or more assignment cells changed. Refresh and try again.",
+          OPERATION_ID_REUSED: "This operation ID was already used for a different request.",
+          AUTHENTICATION_REQUIRED: "Sign in to continue.",
+        };
+        return res.status(failure.statusCode || 503).json({
+          success: false,
+          code: failure.code || "AUTHORIZATION_UNAVAILABLE",
+          error: messages[failure.code] || "Could not verify current access. Try again.",
+          ...(Array.isArray(error?.cellIndexes) && error.cellIndexes.length
+            ? { failedCellIndexes: error.cellIndexes }
+            : {}),
+          ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && error?.metrics
+            ? { metrics: error.metrics }
+            : {}),
+        });
       }
     },
 

@@ -2,9 +2,9 @@
 
 ## 1. Decision
 
-**Use the existing per-team schedule document for the first server-mediated scoped patch release.** The current transaction reads and validates the current document and replaces the assignment map from that fresh snapshot. The batch endpoint adds per-cell expected values and idempotency receipts. These are a sound basis for incremental authorization without immediately splitting schedule storage.
+**Use the existing per-team schedule document for the bounded AUTH-003 scoped mutation prototype.** The new prototype route reads the current document and authorization/resource records in a Firestore transaction, validates every expected cell, then patches the assignment map from that transaction's fresh schedule snapshot. The schedule document is sufficient for this isolated proof without an immediate storage migration.
 
-This is conditional, not an endorsement of unlimited concurrency: current single-cell requests are last-commit-wins, category/position authorization does not exist, route guards run before the transaction, and all cells in one schedule document contend on that document. Before release, add single-cell compare-and-set, transactional grant/ownership validation and per-cell authorization for every mutation path. Measure contention and document growth using representative workload before deciding to shard.
+This does not make every existing schedule path granular. Existing single-cell and batch routes retain their current team-level policy and their current concurrency behavior. The prototype shares one schedule document, so distinct cells still contend and Firestore retries may increase. Production rollout requires later increments to migrate or otherwise gate every protected write path, implement scoped read projections, and measure production-shaped contention and document growth.
 
 ## 2. Current schedule shape and write paths
 
@@ -16,9 +16,9 @@ schedule.assignments[occurrenceId][positionId::slot] = assignmentCell
 
 Single-cell writes call `updateTeamScheduleAssignmentInStore` (`11294-11475`). In Firestore mode the transaction reads the schedule, team, target position, volunteer and schedule conflict candidates; validates church/team/position/member identity, qualification/availability/conflicts; derives a new assignments map and response map from current state; and updates the schedule doc. It uses `transaction.update` because merged nested maps could restore removed slot keys. In-memory fallback serializes by schedule ID (`enqueueInMemoryScheduleSave`).
 
-Batch writes call `updateTeamScheduleAssignmentsBatchInStore` (`11574-11813`). They compare each expected cell to current state; can report/skip changed cells; validate target positions/members and conflicts; limit batch size to 250 cells; and when supplied an operation ID record a bounded receipt ledger (100 receipts) for replay idempotency. Successful cells commit in one transaction against the same schedule doc. The route at `24100-24180` uses CSRF and whole-team edit authorization.
+The existing batch route calls `updateTeamScheduleAssignmentsBatchInStore` (`11574-11813`). It compares expected values, can report/skip changed cells, validates target positions/members and conflicts, and uses the legacy team's edit guard. The new AUTH-003 prototype is separate: it requires every cell's expected value and rejects the whole mixed batch if any cell is unauthorized or invalid. It writes its audit/idempotency receipt in `securityEvents` in the same Firestore transaction.
 
-Other writes that need the same policy audit include assignment swaps, guest slots, microphone/IEM metadata, additional position slots, team schedule full update/import, send/publish/unpublish, and team schedule archive/delete (`server.js:1704-1768`). Current `requireTeamsEditForTeam` checks authority before the helper starts its transaction. No category-scoped write exists today.
+Other writes that need the same policy audit include assignment swaps, guest slots, microphone/IEM metadata, additional position slots, team schedule full update/import, send/publish/unpublish, and team schedule archive/delete (`server.js:1704-1768`). Current `requireTeamsEditForTeam` checks authority before the helper starts its transaction. The prototype does not redirect or broaden these routes.
 
 The client schedule UI uses a per-schedule save queue for locally ordered edits, `updateTeamScheduleAssignmentsBatch` for batch/auto-fill and session-local undo/redo (`client/src/pages/Teams/schedule/ScheduleTab.tsx:1322-1365, 2386-2570, 4162-4365`). Undo/redo replays current-value patches through the batch endpoint; it is not durable server history. No durable offline schedule mutation queue was identified in these paths. Delayed/retried requests can still reach the server after the original UI state changes.
 
@@ -42,19 +42,14 @@ The client schedule UI uses a per-schedule save queue for locally ordered edits,
 
 ## 4. Recommended mutation contract
 
-Each schedule operation should name:
+The implemented prototype envelope is:
 
 ```ts
 {
-  scheduleId,
   operationId,
-  expectedScheduleRevision?,
-  changes: [{
-    occurrenceId,
-    positionSlotKey,
-    expectedCell,
-    nextCell,
-    expectedPositionRevision?
+  operations: [{
+    kind: "assign" | "remove" | "replace" | "move" | "swap" | "shadow" | "undo" | "redo",
+    changes: [{ occurrenceId, positionSlotKey, expectedCell, nextCell }]
   }]
 }
 ```
@@ -62,13 +57,15 @@ Each schedule operation should name:
 The server should:
 
 1. Resolve actor session and current membership.
-2. Start transaction; read schedule, access/grant revision, team, each position, relevant category, member and operation receipt before writes.
+2. Start transaction; read schedule, current membership/grants/revision, church, team, each position, synthetic prototype category/service type, relevant member and operation receipt before writes.
 3. Verify tenant equality for every reference; reject archived or moved resources.
 4. Authorize exact capability and scope for every cell, including both old and new resources for moves/swaps.
 5. Compare current and expected cell; idempotently return prior receipt only for identical operation fingerprint.
 6. Validate team membership/eligibility, qualification/availability, same-service duplicates and cross-team conflict policy.
 7. Apply only the authorized keyed patch to a copy of the current authoritative document; preserve unrelated cells, shadows, responses and extensions.
-8. Write updated schedule, receipt and audit/outbox record atomically. Emit SSE/notifications only after commit.
+8. Write updated schedule and one audit/idempotency receipt atomically. Emit a generic SSE invalidation after commit; the route does not send notifications.
+
+See [the AUTH-003 prototype contract](schedule-mutation-prototype.md) for its exact gate, bounded operation kinds, tested scenarios and deferred production dependencies.
 
 An `expectedScheduleRevision` is useful for operations that truly replace schedule metadata, but it must not turn a category edit into whole-document replacement. Cell-level expected values allow two categories to independently patch a shared schedule while still using a whole-doc Firestore transaction.
 

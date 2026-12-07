@@ -162,7 +162,7 @@ jobs:
           --only firestore,database,auth
           --project demo-worshipsync
           --config firebase.authz-emulator.json
-          "node --import tsx --test --test-concurrency=1 server/adminTransactions.firestore.test.js server/teamsSse.firestore.test.js server/humanCredentialRestart.firestore.test.js server/volunteerBrowser.firestore.test.js && node --import tsx --test --test-concurrency=1 server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js && npm run test:server"
+          "node --import tsx --test --test-concurrency=1 server/adminTransactions.firestore.test.js server/teamsSse.firestore.test.js server/humanCredentialRestart.firestore.test.js server/volunteerBrowser.firestore.test.js server/scopedScheduleMutation.firestore.test.js && node --import tsx --test --test-concurrency=1 server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js && npm run test:server"
 
       - name: Run candidate authorization rules against RTDB emulator
         run: npm run test:authorization:rtdb

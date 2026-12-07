@@ -1,54 +1,59 @@
-# Phase 2C Schedule Mutation Prototype Specification
+# AUTH-003 Scoped Schedule Mutation Prototype
 
 ## Hypothesis and scope
 
-The current per-team schedule document may support granular transactional patches without immediate storage redesign. This remains a hypothesis. Phase 0 specifies a prototype; it does not implement granular assignment authorization, category migration, production schema changes, or schedule storage redesign.
+The AUTH-003 prototype implements server-mediated, cell-scoped assignment edits while retaining the current per-team `teamSchedules/{scheduleId}` document. It is an isolated development proof, not a migration of existing schedule write paths or production enablement. Granular production enforcement remains disabled. Stable production category migration remains TEAM-001.
+
+The prototype route is `POST /api/churches/:churchId/team-schedules/:scheduleId/assignments/scoped`. It requires the normal app session and CSRF validation, and is hidden unless `AUTHZ_GRANULAR_ENFORCEMENT=true` is valid for the runtime. Production also requires the existing explicit approval flag; that flag has not been enabled. Existing single-cell, batch, publication and notification paths retain their current team-level behavior and are not redirected through this endpoint.
+
+Category and service-type ownership in this prototype comes from authoritative documents in `scheduleMutationPrototypeCategories` and `scheduleMutationPrototypeServiceTypes`. Emulator fixtures seed those documents with stable IDs and church/team ownership. The prototype does not infer category scope from names or free-text labels, and it does not create or migrate production category records. Current `memberships/{membershipId}` is read in the transaction; the prototype consumes its legacy role/permissions plus optional `authorizationGrants` and `permissionsRevision`. It does not add a grant-management UI or production grant migration.
 
 ## Proposed mutation envelope
 
 ```ts
-type ScheduleMutation = {
-  scheduleId: string;
+type ScheduleMutationEnvelope = {
   operationId: string;
-  expectedScheduleRevision?: number;
-  changes: Array<{
-    occurrenceId: string;
-    positionId: string;
-    slotKey: string;
-    expectedCell: AssignmentCell | null;
-    nextCell: AssignmentCell | null;
+  operations: Array<{
+    kind: "assign" | "remove" | "replace" | "move" | "swap" | "shadow" | "undo" | "redo";
+    changes: Array<{
+      occurrenceId: string;
+      positionSlotKey: `${string}::${number}`;
+      expectedCell: AssignmentCell | string | null;
+      nextCell: AssignmentCell | string | null;
+    }>;
   }>;
+  allowBlockout?: boolean;
+  allowRecurringAvailability?: boolean;
+  confirmedOccurrenceConflictFingerprint?: string;
 };
 ```
 
-The server resolves identity and current grants itself. Client-supplied actor, church, category, role, or permission claims never establish authority. Scope and capability remain paired within each grant. Service-type scope is part of the evaluator from Phase 2A; team and service authority remain independent.
+The route path supplies the schedule and church IDs; the body accepts no actor or ownership claims. Every cell must identify an existing occurrence and canonical position slot, include both its expected and desired cell, and participate in a bounded batch (100 operations and 250 cells maximum). Operation ID, actor and payload fingerprint are bound in the receipt. Scope and capability remain paired within each grant. Authorization uses the shared evaluator and authoritative church, team, category, position, service-type and membership records. Team, category and position grants inherit only down verified ownership. The evaluator's existing `church.admin` override supplies church-wide admin authority. Service-type restrictions are checked against the occurrence's current service type.
 
 ## Transaction contract
 
-1. Resolve the current principal, session/device, membership, credential status, and permission revision.
-2. In a transaction, read schedule, team, each position/category, affected member eligibility, relevant conflict candidates, current grant/revocation revision, and the idempotency receipt before writes.
-3. Confirm all referenced resources belong to the same church and are active. Expired grants, deleted/archived scopes, moved positions, stale sessions, and revoked devices deny.
-4. Authorize every changed cell and required old/new scope. A position move requires authority over source and destination. A category delete invalidates descendant grants; it must not broaden them to team scope.
-5. Compare each submitted expected cell with authoritative current state. If any cell is stale, unauthorized, cross-tenant, or invalid, reject the whole batch atomically. Per-cell errors use generic reason codes and do not reveal restricted names, assignments, or existence.
-6. For retries, return the original receipt only when the operation ID and payload fingerprint match. Reusing an ID with a different payload denies as conflict.
-7. Patch only authorized keys into fresh authoritative state; preserve omitted fields, unrelated categories, shadows, responses, and extensions.
-8. Commit schedule, idempotency receipt, audit record, and notification outbox atomically. Publish invalidation events only after commit.
-9. Evaluate delayed/offline queued work using current authority when it is processed. Undo/redo is a new mutation with fresh authorization and CAS; historical authority is not inherited.
+1. Authenticate through the normal human session, validate CSRF, then read the current membership inside the Firestore transaction. A Firestore lookup outage returns a structured 503 and does not sign the user out.
+2. In one Firestore transaction, read the schedule, membership/revision, church, team, target positions/categories/service types, idempotency receipt, newly assigned volunteers, and relevant conflict candidates before any writes.
+3. Confirm schedule, church and referenced owners are current, active and in the same church. A moved or deleted position, deleted category, or changed membership conflicts with the transaction read set and is reevaluated on retry.
+4. Evaluate the exact create/edit/remove capability and scope for every changed cell, plus `teams.shadows.manage` whenever shadow state changes. A move or swap authorizes every source and destination cell. Multiple additive grants are evaluated against each cell independently, so Camera Edit plus Audio View does not allow Audio Edit.
+5. Compare every expected cell with the authoritative current value. Any stale, unauthorized or invalid cell rejects the entire operation before writes. Errors contain generic codes and, when appropriate, only request-local cell indexes.
+6. A receipt is keyed by church, schedule and operation ID. A matching actor, membership and payload fingerprint replays the completed result only after current authorization has been reevaluated. Different content under that ID is a 409 conflict.
+7. Patch assignments, pruned responses and update metadata from the fresh server-side schedule document. Other fields, including microphone assignments, guests and extensions, are preserved.
+8. Commit the schedule patch and one audit/receipt document atomically. Emit a generic Teams invalidation after commit. The route does not send notifications or publish/unpublish a schedule.
+9. Delayed requests, undo and redo submit fresh expected-cell operations and are reauthorized against current grants and ownership. The prototype has no general offline queue or historical schedule snapshot API.
 
-## Required scenarios
+## Emulator scenarios
 
 | Scenario | Required behavior |
 |---|---|
-| Two category leads edit different cells concurrently | Both may commit if their scopes and expected cells remain valid; measure document-level contention and retry behavior. No lost updates. |
-| Two leads edit the same assignment | One CAS succeeds; the other receives a non-disclosing stale-cell conflict and refreshed authorized projection. |
-| Single-cell mutation | Requires expected current cell (or equivalent revision) and transaction-time authorization. |
-| Batch mutation | Check every expected value and every cell grant; one invalid cell rejects the entire batch. No partial writes, notifications, or audit success event. |
-| Permission revoked during a transaction | Transaction reads a grant/revision source that participates in conflict detection. A revoke ordered before commit prevents the change; define retry/serialization semantics. |
-| Position moves between categories | Validate source and destination ownership and require both scopes. Existing grant does not follow the position into a destination category. |
-| Category deletion/archive | Deny new mutations immediately, make descendant grants inactive, preserve history, and require explicit reassignment. |
-| Idempotent retry | Same operation ID and fingerprint returns same outcome without duplicate effects. Different payload with same ID conflicts. |
-| Stale whole-schedule request | Reject or rebase narrow keyed mutations; never replace a schedule from an old full-document projection. |
-| Undo/redo after grant change | Reauthorize each cell under current grants and compare current expected values. Deny unauthorized restoration. |
+| Scope and tenant checks | Church admin, team, category and position grants; service-type restriction; same category name in another team; qualification without a leadership grant; cross-church schedule. |
+| Operation coverage | Assign, remove, replace, move, swap, shadow, reverse-shadow, undo and redo against stable position slot keys. |
+| Concurrency | Two separate cells on the same schedule both survive transaction contention; same-cell edits from a shared baseline produce one success and one stale-cell conflict. |
+| Atomic batch | Mixed authorized/unauthorized cells and cross-scope moves/swaps reject with no partial schedule write. |
+| Transaction-time reauthorization | Permission revocation and position ownership movement during a pending transaction trigger a retry and denial; deleting a position during a pending request rejects it. |
+| Idempotency and retries | Identical retry returns one receipt; a reused ID with different content conflicts; permission revocation prevents replay/undo/redo/offline edits. |
+| Data integrity | Volunteer eligibility, availability, duplicate and conflict checks are preserved; unrelated/hidden schedule fields survive; temporary lookup outage fails closed without session destruction. |
+| Migration dry run | With protocol v1 active and interrupted completion metadata, dry-run leaves migration state unchanged. |
 | Automatic scheduling | Treat each proposed assignment as a scoped mutation; validate eligibility, category, conflicts, and grant at commit. No service-account bypass without an explicitly owned automation principal. |
 | Cross-category volunteer conflict | Read all conflict candidates inside a consistent transaction or validate with a defined conflict revision; reject duplicate assignments according to policy without exposing private details. |
 | Partial projection update | A read projection is never a write template. Patch only explicit authorized fields; preserve all omitted/unowned state. |
@@ -57,6 +62,24 @@ The server resolves identity and current grants itself. Client-supplied actor, c
 
 ## Measurements and fixtures
 
-Use synthetic or explicitly authorized anonymized schedules at representative small, median, and large sizes. Record transaction document reads/writes, query reads, retries/aborts, p50/p95 latency, number of cells, schedule bytes, active editor count, conflict candidate fanout, and proximity to Firestore's document size/transaction limits. Exercise 1, 5, and 20 simultaneous editors and large mixed-category batches. Set latency and contention SLOs from observed baselines; do not invent cost or scale claims.
+Local Firestore emulator measurements (Node 24.12.0, cached local Firebase CLI; synthetic fixture) were:
 
-The first prototype should stay on the current schedule document with sparse patches. Consider occurrence or cell documents only if measured contention/document growth violates agreed budgets. Any alternative must account for publication snapshots, schedule ordering, audit/outbox, history, migration, and rollback.
+| Case | Schedule size | Latency | Transaction reads/queries | Attempts | Final-attempt writes |
+|---|---:|---:|---:|---:|---:|
+| Single cell | 1,107 bytes after write | 142 ms | 12 document reads, 1 query | 1 | 2 |
+| Five cells | 21,049 bytes before write; 40 occurrences | 138 ms | 13 document reads, 1 query | 1 | 2 |
+| Independent concurrent edit A | Same schedule | 2,680 ms for pair | 22 reads across 2 attempts, 2 queries | 2 | 2 |
+| Independent concurrent edit B | Same schedule | 2,680 ms for pair | 11 reads, 1 query | 1 | 2 |
+| Same-cell winner | Same schedule | 3,560 ms for pair | 11 reads, 1 query | 1 | 2 |
+| Same-cell stale loser | Same schedule | 3,560 ms for pair | 19 reads across 2 attempts, 1 query | 2 | 0 |
+
+These are synthetic emulator observations, not production latency, billing or capacity evidence. Document read counts are returned transaction snapshots; query counts are separate query operations. Production-shaped p50/p95 latency, larger contention groups, active editor counts and schedule document growth remain unmeasured.
+
+The prototype patches the current schedule document and relies on Firestore transaction retries plus per-cell expected values; it does not introduce a storage migration. If real workload shows unacceptable contention or document growth, evaluate occurrence-level storage with publication snapshots, schedule ordering, audit/outbox, history, migration and rollback before changing schema.
+
+## Explicit boundaries and follow-up
+
+- This route does not make granular authority safe across every existing schedule write path. Keep it isolated until all protected routes and read projections are reviewed in later increments.
+- Scoped read projections are not implemented. This route returns result metadata only and never returns a schedule, volunteer data, restricted fields or conflict candidates.
+- Publication, unpublication, membership management, permission management, notifications and auto-scheduling are outside this route.
+- AUTH-004 grant migration, TEAM-001 production categories, TEAM-002 leadership management UI and staged production verification remain separate increments. Do not start them automatically.

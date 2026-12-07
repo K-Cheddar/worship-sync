@@ -1108,6 +1108,30 @@ if (ruleset === "baseline") {
     assert.equal((await adminDatabase.ref(`${data}/servicePlanningDetails/early`).get()).val().serviceGroupId, "post-cutover-group");
     assert.equal((await adminDatabase.ref(`${data}/serviceRuntime/early`).get()).val().timing.overrideDateTimeISO, "2026-12-07T18:30:00.000Z");
 
+    const interruptedCompletionChurchId = "service-migration-v1-interrupted-completion-emulator";
+    const interruptedData = `churches/${interruptedCompletionChurchId}/data`;
+    const interruptedPlan = analyzeServicePersistenceMigration([], "2026-12-07T14:00:00.000Z");
+    const interruptedState = {
+      status: "in-progress",
+      migrationId: interruptedPlan.migrationId,
+      sourceHash: interruptedPlan.sourceHash,
+      serviceCount: 0,
+      startedAt: "2026-12-07T14:00:00.000Z",
+    };
+    await adminDatabase.ref(`${interruptedData}/servicePersistence/protocolVersion`).set(1);
+    await adminDatabase.ref(`${interruptedData}/servicePersistence/migrationState`).set(interruptedState);
+    const interruptedDryRun = await migrateServicePersistence({
+      database: adminDatabase,
+      churchId: interruptedCompletionChurchId,
+      dryRun: true,
+    });
+    assert.equal(interruptedDryRun.status, "already-enabled");
+    assert.equal(interruptedDryRun.dryRun, true);
+    assert.deepEqual(
+      (await adminDatabase.ref(`${interruptedData}/servicePersistence/migrationState`).get()).val(),
+      interruptedState,
+    );
+
     const rollbackChurchId = "service-migration-rollback-emulator";
     const rollbackData = `churches/${rollbackChurchId}/data`;
     const rollbackSource = [{

@@ -205,7 +205,9 @@ export const migrateServicePersistence = async ({
     // that point forward, split records are authoritative and may legitimately
     // differ from the immutable legacy snapshot. Do not reapply or compare the
     // stale source when reporting an already-enabled church.
-    if (state.status === "in-progress") {
+    // A dry run is strictly read-only, including the interrupted completion
+    // state after protocol v1 has already become authoritative.
+    if (state.status === "in-progress" && !dryRun) {
       const statePath = `${basePath}/servicePersistence/migrationState`;
       const completion = await runAdminTransaction(database, statePath, (current) => {
         if (current?.migrationId !== state.migrationId || current?.sourceHash !== state.sourceHash) return;
