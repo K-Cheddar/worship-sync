@@ -14,6 +14,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -36,6 +37,7 @@ import { useLocation } from "react-router-dom";
 import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../hooks";
 import type { RootState } from "../store/store";
+import type { ItemContentOwner } from "../types";
 import { backoff } from "../utils/generalUtils";
 import { getApiBasePath } from "../utils/environment";
 import { CLOUDINARY_CLOUD_NAME } from "../utils/cloudinaryConfig";
@@ -83,7 +85,208 @@ import {
   type StartupDatabaseKind,
   type StartupReplicationRun,
 } from "../utils/startupDiagnostics";
-import { installBoundedRevisionWrites } from "../utils/revisionReplication";
+import {
+  classifyLocalIndexedDbFailure,
+  installBoundedRevisionWrites,
+  waitForRevisionWritesIdle,
+  waitForRevisionTransaction,
+  type LocalIndexedDbFailureClass,
+  type RevisionWriteTransactionLifecycle,
+} from "../utils/revisionReplication";
+import {
+  acquireLocalDatabaseUseLease,
+  beginLocalDatabaseCleanup,
+  finishLocalDatabaseCleanupUnderExclusiveLock,
+  getPendingLocalDatabaseCleanup,
+  markLocalDatabaseCleanupReady,
+  subscribeToLocalDatabaseCleanup,
+  withExclusiveLocalDatabaseLock,
+  LocalDatabaseOwnershipError,
+  type LocalDatabaseUseLease,
+  type PendingLocalDatabaseCleanup,
+} from "../utils/localDatabaseOwnership";
+
+const LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS = 120_000;
+const LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS = 1;
+const LOCAL_STORAGE_RECOVERY_BACKOFF_MS = 1_000;
+const LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS = 30_000;
+const LOCAL_DATABASE_RECOVERY_INACTIVITY_TIMEOUT_MS = LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS;
+const FOREGROUND_TIMER_RESUME_GRACE_MS = 1_000;
+
+type OperationStageWaitOptions = {
+  foregroundAware?: boolean;
+  subscribeToMeaningfulProgress?: (recordProgress: () => void) => () => void;
+};
+
+type ManagedLocalDatabaseLifecycle = {
+  id: number;
+  kind: "content" | "bible";
+  databaseName: string;
+  ownerKey: string;
+  sessionKey: string;
+  generation: number;
+  phase: "opening" | "active" | "retiring" | "recovery-pending" | "cleanup-pending" | "released";
+  database?: PouchDB.Database;
+  remoteDatabase?: PouchDB.Database;
+  contentOwner?: ItemContentOwner;
+  lease: LocalDatabaseUseLease | null;
+  cleanup: PendingLocalDatabaseCleanup | null;
+  replicationHandles: Set<{ cancel?: () => unknown }>;
+  revisionWrites: ReturnType<typeof installBoundedRevisionWrites> | null;
+  cancelAcceptedWork: (() => Promise<void>) | null;
+  initialReplication: { cancel?: () => unknown } | null;
+  liveSyncTimer: ReturnType<typeof setTimeout> | null;
+  cleanupPromise: Promise<boolean> | null;
+  recovery?: AbandonedDatabaseRecovery;
+};
+
+const waitForOperationStage = <T,>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  options: OperationStageWaitOptions = {},
+) =>
+  new Promise<
+    | { status: "completed"; value: T }
+    | { status: "rejected"; error: unknown }
+    | { status: "timed-out" }
+  >((resolve) => {
+    let complete = false;
+    let remainingMs = Math.max(0, timeoutMs);
+    let foregroundStartedAt: number | null = null;
+    let wallClockStartedAt: number | null = null;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribeFromProgress: (() => void) | undefined;
+    const stopForegroundTimer = (countElapsed = true) => {
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+        timeout = undefined;
+      }
+      if (foregroundStartedAt !== null) {
+        if (countElapsed) {
+          remainingMs = Math.max(0, remainingMs - (performance.now() - foregroundStartedAt));
+        }
+        foregroundStartedAt = null;
+        wallClockStartedAt = null;
+      }
+    };
+    const finish = (
+      result:
+        | { status: "completed"; value: T }
+        | { status: "rejected"; error: unknown }
+        | { status: "timed-out" },
+    ) => {
+      if (complete) return;
+      complete = true;
+      stopForegroundTimer();
+      if (options.foregroundAware && typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      unsubscribeFromProgress?.();
+      resolve(result);
+    };
+    const startForegroundTimer = () => {
+      if (complete || foregroundStartedAt !== null) return;
+      if (
+        options.foregroundAware &&
+        typeof document !== "undefined" &&
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      foregroundStartedAt = performance.now();
+      wallClockStartedAt = Date.now();
+      const scheduledFor = remainingMs;
+      timeout = setTimeout(() => {
+        const now = Date.now();
+        const elapsed = now - (wallClockStartedAt ?? now);
+        const lateBy = Math.max(0, elapsed - scheduledFor);
+        if (
+          options.foregroundAware &&
+          typeof document !== "undefined" &&
+          document.visibilityState !== "visible"
+        ) {
+          stopForegroundTimer(false);
+          return;
+        }
+        if (options.foregroundAware && lateBy > FOREGROUND_TIMER_RESUME_GRACE_MS) {
+          stopForegroundTimer(false);
+          remainingMs = timeoutMs;
+          startForegroundTimer();
+          return;
+        }
+        finish({ status: "timed-out" });
+      }, remainingMs);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") startForegroundTimer();
+      else stopForegroundTimer();
+    };
+    const recordProgress = () => {
+      if (complete || !options.subscribeToMeaningfulProgress) return;
+      stopForegroundTimer();
+      remainingMs = timeoutMs;
+      startForegroundTimer();
+    };
+
+    if (options.foregroundAware && typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (options.subscribeToMeaningfulProgress) {
+      unsubscribeFromProgress = options.subscribeToMeaningfulProgress(recordProgress);
+    }
+    void operation.then(
+      (value) => finish({ status: "completed", value }),
+      (error) => finish({ status: "rejected", error }),
+    );
+    startForegroundTimer();
+  });
+
+const subscribeToMeaningfulRecoveryProgress = (
+  replication: {
+    on: (event: string, listener: (value?: unknown) => void) => unknown;
+    removeListener?: (event: string, listener: (value?: unknown) => void) => unknown;
+  },
+  recordProgress: () => void,
+) => {
+  let lastWrittenCount = 0;
+  let lastCheckpoint: string | undefined;
+  const onChange = (value?: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const docsWritten = (value as Record<string, unknown>).docs_written;
+    if (Number.isSafeInteger(docsWritten) && Number(docsWritten) > lastWrittenCount) {
+      lastWrittenCount = Number(docsWritten);
+      recordProgress();
+    }
+  };
+  const onCheckpoint = (value?: unknown) => {
+    if (!value || typeof value !== "object" ||
+      !Object.prototype.hasOwnProperty.call(value, "checkpoint")) return;
+    let checkpoint: string;
+    try {
+      checkpoint = JSON.stringify((value as Record<string, unknown>).checkpoint) ??
+        String((value as Record<string, unknown>).checkpoint);
+    } catch {
+      checkpoint = String((value as Record<string, unknown>).checkpoint);
+    }
+    if (checkpoint === lastCheckpoint) return;
+    lastCheckpoint = checkpoint;
+    recordProgress();
+  };
+  replication.on("change", onChange);
+  replication.on("checkpoint", onCheckpoint);
+  return () => {
+    replication.removeListener?.("change", onChange);
+    replication.removeListener?.("checkpoint", onCheckpoint);
+  };
+};
+
+const isLocalDatabaseBlocked = (databaseName: string) => {
+  try {
+    return Boolean(getPendingLocalDatabaseCleanup(databaseName));
+  } catch {
+    return true;
+  }
+};
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -101,6 +304,10 @@ export type StartupFailure = {
     | "replication";
   message: string;
   diagnostic?: string;
+  cleanupDatabaseName?: string;
+  cleanupToken?: string;
+  savedContentAvailable?: boolean;
+  allowReload?: boolean;
 };
 
 type CouchSessionResult = {
@@ -108,6 +315,20 @@ type CouchSessionResult = {
   failureKind?: "server-connection" | "authentication";
   diagnostic?: string;
 };
+
+type AbandonedDatabaseRecovery = {
+  cleanupToken: string;
+  abortController: AbortController;
+  operation: Promise<boolean> | null;
+  outcome: Promise<boolean>;
+  resolveOutcome: (success: boolean) => void;
+  outcomeSettled: boolean;
+  retired: boolean;
+};
+
+type DatabaseRetirementIntent =
+  | { kind: "security-cleanup"; reason: PendingLocalDatabaseCleanup["reason"] }
+  | { kind: "provider-unmount" };
 
 export type ControllerStartupInfo = {
   stage:
@@ -118,6 +339,13 @@ export type ControllerStartupInfo = {
     | "connecting-to-server"
     | "preparing-database-sync"
     | "synchronizing-database-content"
+    | "processing-content-locally"
+    | "recovering-local-storage"
+    | "waiting-for-database-ownership"
+    | "verifying-original-session"
+    | "recovering-saved-changes"
+    | "finalizing-recovery"
+    | "completing-database-cleanup"
     | "finalizing-initialization"
     | "reconnecting"
     | "completed"
@@ -155,6 +383,7 @@ export const describeControllerSyncError = (error: unknown) => {
 
 type ControllerInfoContextType = {
   db: PouchDB.Database | undefined;
+  savedContentAvailable?: boolean;
   bootstrapReady: boolean;
   canCreateBootstrapDocuments: () => boolean;
   bibleDb: PouchDB.Database | undefined;
@@ -397,6 +626,13 @@ type StartupReplicationPhase =
   | "waiting"
   | "preparing"
   | "synchronizing"
+  | "processing"
+  | "recovering-local-storage"
+  | "waiting-for-database-ownership"
+  | "verifying-original-session"
+  | "recovering-saved-changes"
+  | "finalizing-recovery"
+  | "completing-database-cleanup"
   | "finalizing";
 
 const sanitizeStartupDiagnostic = (error: unknown): string => {
@@ -417,6 +653,16 @@ const sanitizeStartupDiagnostic = (error: unknown): string => {
     }
   }
   return [...new Set(parts)].join(" · ") || "Unexpected error";
+};
+
+const canonicalizeDatabaseOwnerValue = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(canonicalizeDatabaseOwnerValue);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, entry]) => [key, canonicalizeDatabaseOwnerValue(entry)]),
+  );
 };
 
 const recordLocalDatabaseOpen = (
@@ -443,8 +689,6 @@ const recordLocalDatabaseOpen = (
     });
 };
 
-let syncTimeout: NodeJS.Timeout | null = null;
-
 const ControllerInfoProvider = ({ children }: any) => {
   const [db, setDb] = useState<PouchDB.Database | undefined>(undefined);
   const [itemCacheHydratedFor, setItemCacheHydratedFor] = useState<
@@ -458,6 +702,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   const [bibleDb, setBibleDb] = useState<PouchDB.Database | undefined>(
     undefined,
   );
+  const bibleDbRef = useRef<PouchDB.Database | undefined>(bibleDb);
+  const openingBibleDbRef = useRef<PouchDB.Database | undefined>(undefined);
   const [dbProgress, setDbProgress] = useState<number | null>(null);
   const [bibleDbProgress, setBibleDbProgress] = useState<number | null>(null);
   const [isMobile, setIsMobile] = useState(false);
@@ -484,8 +730,13 @@ const ControllerInfoProvider = ({ children }: any) => {
     database,
     churchId,
     userId,
+    user,
     device,
     loginState,
+    sessionKind,
+    access,
+    permissions,
+    role,
     logout,
     setLoginState,
     login,
@@ -516,6 +767,12 @@ const ControllerInfoProvider = ({ children }: any) => {
     churchId || "",
     userId || "",
     broadcastDatabaseKey,
+    sessionKind || "",
+    device?.deviceId || "",
+    sessionKind === "workstation" ? user || "" : "",
+    access || "",
+    role || "",
+    permissions || {},
   ]);
   const contentDatabaseScope = db
     ? JSON.stringify([databaseSessionKey, db.name])
@@ -543,6 +800,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   const [startupMetadata, setStartupMetadata] = useState<ScopedStartupMetadata>(
     initialStartupMetadata,
   );
+  const [initialContentFinalizationBlockedSession, setInitialContentFinalizationBlockedSession] =
+    useState<string | null>(null);
   const activeStartupMetadata =
     startupMetadata.sessionKey === databaseSessionKey
       ? startupMetadata
@@ -572,8 +831,40 @@ const ControllerInfoProvider = ({ children }: any) => {
     initialStartupMetadata.startedAt,
   );
   const contentAccountId = userId || (isGuestSession ? "guest" : "anonymous");
+  const databaseOwnerKey = JSON.stringify(canonicalizeDatabaseOwnerValue([
+    churchId || "",
+    contentAccountId,
+    activeDatabaseKey,
+    sessionKind || "",
+    device?.deviceId || "",
+    sessionKind === "workstation" ? user || "" : "",
+    access || "",
+    role || "",
+    permissions || {},
+  ]));
   const databaseSessionRef = useRef(databaseSessionKey);
   databaseSessionRef.current = databaseSessionKey;
+  const contentDatabaseLifetimeRef = useRef(0);
+  const bibleDatabaseLifetimeRef = useRef(0);
+  const databaseLifetimeSessionRef = useRef(databaseSessionKey);
+  useLayoutEffect(() => {
+    if (databaseLifetimeSessionRef.current === databaseSessionKey) return;
+    databaseLifetimeSessionRef.current = databaseSessionKey;
+    // Fence old async work before passive database setup can start for the
+    // newly rendered authorization context.
+    contentDatabaseLifetimeRef.current += 1;
+    bibleDatabaseLifetimeRef.current += 1;
+  }, [databaseSessionKey]);
+  const currentAuthorizationRef = useRef({
+    loginState,
+    isGuestSession,
+    databaseOwnerKey,
+  });
+  currentAuthorizationRef.current = {
+    loginState,
+    isGuestSession,
+    databaseOwnerKey,
+  };
   const dbSessionRef = useRef<string | null>(null);
   const activeDatabaseKeyRef = useRef(activeDatabaseKey);
   activeDatabaseKeyRef.current = activeDatabaseKey;
@@ -739,7 +1030,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   /** Which local PouchDB name we should be using; stable through loading/error so guest DB stays valid until sign-in finishes. */
   const [localDbIdentity, setLocalDbIdentity] = useState<string | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (loginState === "guest") {
       setLocalDbIdentity(databaseSessionKey);
     } else if (loginState === "success") {
@@ -765,6 +1056,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     if (
       !db ||
       db.name !== expectedName ||
+      isLocalDatabaseBlocked(db.name) ||
       dbSessionRef.current !== databaseSessionKey ||
       !(isGuestSession || isAuthenticatedSession)
     ) {
@@ -868,9 +1160,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           ...cache.allHeadingDocs,
         ];
       },
-      ...(isSequentialStartup
-        ? { onHydrated: () => setItemCacheHydratedFor(owner) }
-        : {}),
+      onHydrated: () => setItemCacheHydratedFor(owner),
     });
     republishCreditsRef.current = credits.republishActive;
     let previouslyConnected = globalFireDbInfo.isConnected;
@@ -960,6 +1250,17 @@ const ControllerInfoProvider = ({ children }: any) => {
   const initialContentRevisionWritesRef = useRef<ReturnType<
     typeof installBoundedRevisionWrites
   > | null>(null);
+  const retiredInitialContentRevisionWritesRef = useRef<
+    ReturnType<typeof installBoundedRevisionWrites> | null
+  >(null);
+  const contentStorageRecoveryRef = useRef<{
+    sessionKey: string;
+    attempts: number;
+  } | null>(null);
+  const localStorageWriteFailureRef = useRef<{
+    attempt: object;
+    failureClass: LocalIndexedDbFailureClass;
+  } | null>(null);
   const initialContentCheckpointSettlementRef = useRef<
     ((outcome: "complete" | "cancelled" | "failure") => void) | null
   >(null);
@@ -971,6 +1272,33 @@ const ControllerInfoProvider = ({ children }: any) => {
     useRef<CouchSessionResult["failureKind"]>("server-connection");
   const lastSessionFailureDiagnosticRef = useRef<string | undefined>(undefined);
   const prevLocalDbIdentityRef = useRef<string | null>(null);
+  const managedDatabaseLifecyclesRef = useRef(new Map<number, ManagedLocalDatabaseLifecycle>());
+  const nextDatabaseLifecycleIdRef = useRef(0);
+  const providerMountGenerationRef = useRef(0);
+  const cleanupReasonRef = useRef<PendingLocalDatabaseCleanup["reason"]>(
+    "session-change",
+  );
+  const [localDatabaseCleanupVersion, setLocalDatabaseCleanupVersion] =
+    useState(0);
+  const registerDatabaseLifecycle = useCallback((lifecycle: Omit<ManagedLocalDatabaseLifecycle, "id">) => {
+    const record: ManagedLocalDatabaseLifecycle = {
+      ...lifecycle,
+      id: ++nextDatabaseLifecycleIdRef.current,
+    };
+    managedDatabaseLifecyclesRef.current.set(record.id, record);
+    return record;
+  }, []);
+  const releaseDatabaseLifecycleLease = useCallback((lifecycle: ManagedLocalDatabaseLifecycle) => {
+    const lease = lifecycle.lease;
+    if (!lease) return;
+    lifecycle.lease = null;
+    lease.release();
+  }, []);
+  const forgetDatabaseLifecycle = useCallback((lifecycle: ManagedLocalDatabaseLifecycle) => {
+    releaseDatabaseLifecycleLease(lifecycle);
+    lifecycle.phase = "released";
+    managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+  }, [releaseDatabaseLifecycleLease]);
 
   const cancelInitialContentReplication = useCallback(async () => {
     const settleCheckpoints = initialContentCheckpointSettlementRef.current;
@@ -978,6 +1306,12 @@ const ControllerInfoProvider = ({ children }: any) => {
     settleCheckpoints?.("cancelled");
     const revisionWrites = initialContentRevisionWritesRef.current;
     initialContentRevisionWritesRef.current = null;
+    revisionWrites?.cancel();
+    if (revisionWrites?.hasInFlightWrite) {
+      retiredInitialContentRevisionWritesRef.current = revisionWrites;
+    } else if (retiredInitialContentRevisionWritesRef.current === revisionWrites) {
+      retiredInitialContentRevisionWritesRef.current = null;
+    }
     revisionWrites?.restore();
     const replication = replicateRef.current;
     replicateRef.current = null;
@@ -985,7 +1319,11 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, []);
 
   const getCouchSession = useCallback(
-    async (canCommit: () => boolean = () => true, signal?: AbortSignal) => {
+    async (
+      canCommit: () => boolean = () => true,
+      signal?: AbortSignal,
+      expectedOwnerKey?: string,
+    ) => {
       const sessionRequestStartedAt = performance.now();
       recordStartupDiagnostic("database-session", "request.started");
       const controller = new AbortController();
@@ -998,6 +1336,9 @@ const ControllerInfoProvider = ({ children }: any) => {
         const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
           credentials: "include",
           signal: controller.signal,
+          ...(expectedOwnerKey
+            ? { headers: { "X-WorshipSync-Database-Owner": expectedOwnerKey } }
+            : {}),
         });
 
         clearTimeout(timeoutId);
@@ -1025,7 +1366,8 @@ const ControllerInfoProvider = ({ children }: any) => {
         }
 
         const data = await response.json();
-        const success = response.ok !== false && data.success === true;
+        const ownerMatches = !expectedOwnerKey || data.ownerKey === expectedOwnerKey;
+        const success = response.ok !== false && data.success === true && ownerMatches;
         if (canCommit()) setHasCouchSession(success);
         recordStartupDiagnostic("database-session", "request.finished", {
           success,
@@ -1036,6 +1378,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         return {
           success: false,
           failureKind:
+            !ownerMatches ||
             data.failureKind === "authentication" ||
             response.status === 401 ||
             response.status === 403
@@ -1084,6 +1427,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       localDb: PouchDB.Database,
       remoteDb: PouchDB.Database,
       churchKey: string,
+      lifecycle?: ManagedLocalDatabaseLifecycle,
     ) => {
       contentSyncActivityRef.current?.release();
       contentDatabaseSessionRef.current?.invalidateLiveReplication();
@@ -1117,6 +1461,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         contentLiveSyncDiagnosticRunRef.current = diagnosticRun;
         const liveSync = localDb.sync(remoteDb, syncOptions);
         syncRef.current = liveSync;
+        lifecycle?.replicationHandles.add(liveSync);
         liveSync
           .on("change", (event) => {
             const changeDocs = (event as { change?: { docs?: unknown[] } })
@@ -1330,23 +1675,30 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [db, isAuthenticatedSession]);
 
   const bibleSyncDb = useCallback(
-    async (localDb: PouchDB.Database, remoteDb: PouchDB.Database) => {
+    async (
+      localDb: PouchDB.Database,
+      remoteDb: PouchDB.Database,
+      lifecycle?: ManagedLocalDatabaseLifecycle,
+    ) => {
       bibleSyncRef.current?.cancel();
       recordStartupDiagnostic("bible", "live-change-feed.started");
 
-      bibleSyncRef.current = localDb
+      const changes = localDb
         .changes({ since: "now", live: true })
         .on("change", () => {
-          if (syncTimeout) clearTimeout(syncTimeout);
-          syncTimeout = setTimeout(() => {
+          if (lifecycle?.liveSyncTimer) clearTimeout(lifecycle.liveSyncTimer);
+          if (lifecycle) lifecycle.liveSyncTimer = setTimeout(() => {
+            lifecycle.liveSyncTimer = null;
             const replicationOptions = REPLICATION_OPTIONS.bible;
             const diagnosticRun = beginStartupReplication("bible", {
               kind: "live-sync",
               batchSize: replicationOptions.batch_size,
               batchesLimit: replicationOptions.batches_limit,
             });
-            localDb
-              .sync(remoteDb, { retry: true, ...replicationOptions })
+            const sync = localDb
+              .sync(remoteDb, { retry: true, ...replicationOptions });
+            lifecycle?.replicationHandles.add(sync);
+            sync
               .on("change", (event) => {
                 const changeDocs = (event as { change?: { docs?: unknown[] } })
                   ?.change?.docs;
@@ -1393,6 +1745,8 @@ const ControllerInfoProvider = ({ children }: any) => {
             }
           }
         });
+      bibleSyncRef.current = changes;
+      lifecycle?.replicationHandles.add(changes);
     },
     [getCouchSession],
   );
@@ -1533,13 +1887,830 @@ const ControllerInfoProvider = ({ children }: any) => {
     setConnectionStatus({ status: "connecting", retryCount: 0 });
   }, [loginState, databaseSessionKey, isGuestSession]);
 
+  const reportPendingDatabaseCleanup = useCallback(
+    (
+      sessionKey: string,
+      databaseName: string,
+      detail: string,
+      pending?: PendingLocalDatabaseCleanup | null,
+      message = "WorshipSync kept this local database closed while earlier cleanup is unresolved. Reauthenticate with the exact account that owned this database, then reload to sync and verify its saved data before cleanup continues. A different account cannot open this database.",
+      allowReload = true,
+    ) => {
+      if (databaseSessionRef.current === sessionKey) {
+        setConnectionStatus({
+          status: "failed",
+          retryCount: 0,
+          failureReason: "replication",
+          message,
+        });
+      }
+      setStartupFailure(sessionKey, {
+        kind: "local-storage",
+        message,
+        diagnostic: `${databaseName}: ${detail}`,
+        cleanupDatabaseName: databaseName,
+        cleanupToken: pending?.token,
+        allowReload,
+      });
+      if (!allowReload) {
+        setStartupMetadata((current) =>
+          current.sessionKey === sessionKey &&
+          (!current.failure || (
+            current.failure.cleanupDatabaseName === databaseName &&
+            current.failure.cleanupToken === pending?.token
+          ))
+            ? {
+                ...current,
+                failure: {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: `${databaseName}: ${detail}`,
+                  cleanupDatabaseName: databaseName,
+                  cleanupToken: pending?.token,
+                  allowReload: false,
+                },
+              }
+            : current,
+        );
+      }
+    },
+    [setStartupFailure],
+  );
+
+  const completePendingDatabaseCleanup = useCallback(
+    async (
+      databaseName: string,
+      sessionKey: string,
+      kind: ManagedLocalDatabaseLifecycle["kind"],
+      generation: number,
+    ) => {
+      let pending: PendingLocalDatabaseCleanup | null;
+      try {
+        pending = getPendingLocalDatabaseCleanup(databaseName);
+      } catch (error) {
+        reportPendingDatabaseCleanup(sessionKey, databaseName, sanitizeStartupDiagnostic(error));
+        return false;
+      }
+      if (!pending) return true;
+
+      const cleanupToken = pending.token;
+      const cleanupReason = pending.reason;
+      const reportAndStop = (detail: string, message?: string, allowReload = true) => {
+        reportPendingDatabaseCleanup(
+          sessionKey,
+          databaseName,
+          detail,
+          pending,
+          message,
+          allowReload,
+        );
+        return false;
+      };
+      const clearScopedCleanupFailure = () => {
+        setStartupMetadata((current) =>
+          current.sessionKey === sessionKey &&
+          current.failure?.cleanupDatabaseName === databaseName &&
+          current.failure.cleanupToken === cleanupToken
+            ? { ...current, failure: null }
+            : current,
+        );
+        setConnectionStatus((current) =>
+          current.status === "failed" &&
+          current.message?.startsWith("WorshipSync kept this local database closed")
+            ? { status: "connecting", retryCount: 0 }
+            : current,
+        );
+      };
+      const lifecycleLifetimeIsCurrent = () =>
+        kind === "content"
+          ? contentDatabaseLifetimeRef.current === generation
+          : bibleDatabaseLifetimeRef.current === generation;
+      const isCleanupTokenCurrent = (
+        allowedStatus: PendingLocalDatabaseCleanup["status"] = "pending",
+      ) => {
+        try {
+          const current = getPendingLocalDatabaseCleanup(databaseName);
+          return current?.token === cleanupToken && current.status === allowedStatus;
+        } catch {
+          return false;
+        }
+      };
+      const isOwnerCurrent = () =>
+        databaseSessionRef.current === sessionKey &&
+        lifecycleLifetimeIsCurrent() &&
+        currentAuthorizationRef.current.loginState === "success" &&
+        !currentAuthorizationRef.current.isGuestSession &&
+        currentAuthorizationRef.current.databaseOwnerKey === pending?.ownerKey;
+
+      if (pending.status === "pending") {
+        const existingRecovery = [...managedDatabaseLifecyclesRef.current.values()]
+          .find((lifecycle) =>
+            lifecycle.databaseName === databaseName &&
+            lifecycle.recovery?.cleanupToken === cleanupToken &&
+            lifecycle.phase !== "released",
+          );
+        if (existingRecovery?.recovery) {
+          if (existingRecovery.recovery.retired) {
+            return reportAndStop(
+              "Recovery for this cleanup token has already been retired; reload to start a new owner lifecycle",
+            );
+          }
+          return existingRecovery.recovery.outcome;
+        }
+
+        // Keep startup feedback truthful while an older retirement is still
+        // settling accepted writes. No database is opened until that barrier
+        // finishes and the full owner context is checked below.
+        setReplicationPhase(sessionKey, "recovering-local-storage");
+        if (databaseSessionRef.current === sessionKey) {
+          setConnectionStatus({ status: "retrying", retryCount: 0 });
+        }
+
+        // An older in-tab security retirement owns accepted writes and must
+        // settle before an abandoned cleanup is allowed to recover the DB.
+        const activeRetirement = [...managedDatabaseLifecyclesRef.current.values()]
+          .find((lifecycle) =>
+            lifecycle.databaseName === databaseName &&
+            lifecycle.cleanupPromise &&
+            lifecycle.phase !== "released",
+          );
+        if (activeRetirement?.cleanupPromise) {
+          const retirement = await waitForOperationStage(
+            activeRetirement.cleanupPromise,
+            LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+          );
+          if (retirement.status === "timed-out") {
+            return reportAndStop(
+              "The in-tab database retirement is still waiting for accepted writes to settle",
+              "WorshipSync kept this local database closed while an earlier save is still finishing. Keep this tab open and reload after it settles.",
+            );
+          }
+          if (retirement.status === "rejected") {
+            return reportAndStop(
+              `The in-tab database retirement failed: ${sanitizeStartupDiagnostic(retirement.error)}`,
+            );
+          }
+          pending = getPendingLocalDatabaseCleanup(databaseName);
+          if (!pending) {
+            clearScopedCleanupFailure();
+            return true;
+          }
+          if (pending.token !== cleanupToken) {
+            return reportAndStop("A newer cleanup token replaced the in-tab retirement");
+          }
+        }
+        if (!pending) return true;
+        if (pending.status === "ready-to-destroy") {
+          return completePendingDatabaseCleanup(
+            databaseName,
+            sessionKey,
+            kind,
+            generation,
+          );
+        }
+        if (!isOwnerCurrent()) {
+          return reportAndStop(
+            "Cleanup recovery requires the complete original account, church, database, device, operator, session type, role, access, and permissions context",
+            "WorshipSync kept this local database closed because it could not verify the full original owner context. Sign in to the original authorized session and reload; if this cleanup record predates the current ownership checks, contact support.",
+          );
+        }
+
+        let resolveOutcome!: (success: boolean) => void;
+        const recovery: AbandonedDatabaseRecovery = {
+          cleanupToken,
+          abortController: new AbortController(),
+          operation: null,
+          outcome: new Promise<boolean>((resolve) => { resolveOutcome = resolve; }),
+          resolveOutcome: () => undefined,
+          outcomeSettled: false,
+          retired: false,
+        };
+        recovery.resolveOutcome = (success) => {
+          if (recovery.outcomeSettled) return;
+          recovery.outcomeSettled = true;
+          resolveOutcome(success);
+        };
+        const lifecycle = registerDatabaseLifecycle({
+          kind,
+          databaseName,
+          ownerKey: pending.ownerKey,
+          sessionKey,
+          generation,
+          phase: "recovery-pending",
+          database: undefined,
+          remoteDatabase: undefined,
+          lease: null,
+          cleanup: pending,
+          replicationHandles: new Set(),
+          revisionWrites: null,
+          cancelAcceptedWork: null,
+          initialReplication: null,
+          liveSyncTimer: null,
+          cleanupPromise: null,
+          recovery,
+        });
+
+        const recoveryIsCurrent = (
+          allowedCleanupStatus: PendingLocalDatabaseCleanup["status"] | null = "pending",
+        ) =>
+          !recovery.retired &&
+          lifecycle.phase === "recovery-pending" &&
+          managedDatabaseLifecyclesRef.current.get(lifecycle.id) === lifecycle &&
+          isOwnerCurrent() &&
+          (allowedCleanupStatus === null || isCleanupTokenCurrent(allowedCleanupStatus));
+        const stopRecovery = (detail: string, message?: string, allowReload = true) => {
+          if (!recovery.retired) {
+            recovery.retired = true;
+            recovery.abortController.abort();
+            lifecycle.replicationHandles.forEach((handle) => {
+              try {
+                handle.cancel?.();
+              } catch {
+                // Cancellation is best-effort; the exclusive lock stays held
+                // until the replication promise itself settles.
+              }
+            });
+          }
+          if (databaseSessionRef.current === sessionKey) {
+            reportAndStop(detail, message, allowReload);
+          }
+          recovery.resolveOutcome(false);
+        };
+        const closeRecoveryHandle = async (
+          database: PouchDB.Database,
+          label: "local" | "remote",
+        ) => {
+          const closeOperation = Promise.resolve().then(() => database.close());
+          const closeStage = await waitForOperationStage(
+            closeOperation,
+            LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+            { foregroundAware: true },
+          );
+          if (closeStage.status === "timed-out") {
+            stopRecovery(
+              `The ${label} recovery database close did not settle within 30 seconds`,
+              "WorshipSync is still waiting for a recovery database handle to close. The database stays protected until the close settles.",
+              false,
+            );
+            const settled = await closeOperation.then(
+              () => true,
+              (error: unknown) => {
+                stopRecovery(
+                  `The ${label} recovery database close rejected after its deadline: ${sanitizeStartupDiagnostic(error)}`,
+                  "PouchDB did not confirm that a recovery database handle closed. This tab is holding database ownership and the cleanup barrier remains pending. Keep this tab open and contact support.",
+                  false,
+                );
+                return false;
+              },
+            );
+            if (!settled) return false;
+          } else if (closeStage.status === "rejected") {
+            stopRecovery(
+              `The ${label} recovery database close failed: ${sanitizeStartupDiagnostic(closeStage.error)}`,
+              "PouchDB did not confirm that a recovery database handle closed. This tab is holding database ownership and the cleanup barrier remains pending. Keep this tab open and contact support.",
+              false,
+            );
+            return false;
+          } else if (closeStage.status !== "completed") {
+            return false;
+          }
+          if (label === "local" && lifecycle.database === database) {
+            lifecycle.database = undefined;
+          }
+          if (label === "remote" && lifecycle.remoteDatabase === database) {
+            lifecycle.remoteDatabase = undefined;
+          }
+          return true;
+        };
+        const closeRecoveryHandles = async () => {
+          let allHandlesClosed = true;
+          if (lifecycle.remoteDatabase) {
+            allHandlesClosed = await closeRecoveryHandle(lifecycle.remoteDatabase, "remote") &&
+              allHandlesClosed;
+          }
+          if (lifecycle.database) {
+            allHandlesClosed = await closeRecoveryHandle(lifecycle.database, "local") &&
+              allHandlesClosed;
+          }
+          return allHandlesClosed;
+        };
+        const recoveryFetch = (
+          url: RequestInfo | URL,
+          options: RequestInit = {},
+        ) => {
+          if (!recoveryIsCurrent()) {
+            return Promise.reject(Object.assign(
+              new Error("The original database recovery owner has retired."),
+              { name: "AbortError" },
+            ));
+          }
+          const requestController = new AbortController();
+          const requestSignal = options.signal;
+          const abortRequest = () => requestController.abort();
+          recovery.abortController.signal.addEventListener("abort", abortRequest, { once: true });
+          requestSignal?.addEventListener("abort", abortRequest, { once: true });
+          if (requestSignal?.aborted) requestController.abort();
+          const requestOptions: RequestInit = {
+            ...options,
+            credentials: "include",
+            signal: requestController.signal,
+          };
+          return (async () => {
+            try {
+              if (!recoveryIsCurrent()) {
+                throw Object.assign(
+                  new Error("The original database recovery owner has retired."),
+                  { name: "AbortError" },
+                );
+              }
+              return await fetch(url, requestOptions);
+            } finally {
+              recovery.abortController.signal.removeEventListener("abort", abortRequest);
+              requestSignal?.removeEventListener("abort", abortRequest);
+            }
+          })();
+        };
+
+        const operation = (async () => {
+          let success = false;
+          try {
+            const replicationOptions = kind === "content"
+              ? {
+                  ...REPLICATION_OPTIONS.content,
+                  selector: { _id: { $ne: "media" } },
+                }
+              : REPLICATION_OPTIONS.bible;
+            const setRecoveryStage = (
+              stage: Extract<StartupReplicationPhase,
+                | "waiting-for-database-ownership"
+                | "verifying-original-session"
+                | "recovering-saved-changes"
+                | "finalizing-recovery"
+                | "completing-database-cleanup"
+              >,
+            ) => {
+              setReplicationPhase(sessionKey, stage);
+              recordStartupDiagnostic(kind, "abandoned-cleanup.recovery.stage", {
+                databaseName,
+                lifecycle: lifecycle.id,
+                stage,
+              });
+            };
+
+            setRecoveryStage("waiting-for-database-ownership");
+            const recoveryLockResult = await withExclusiveLocalDatabaseLock(
+              databaseName,
+              LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              async () => {
+                if (!recoveryIsCurrent()) return false;
+                const current = getPendingLocalDatabaseCleanup(databaseName);
+                if (
+                  current?.token !== cleanupToken ||
+                  current.status !== "pending" ||
+                  current.ownerKey !== pending!.ownerKey
+                ) {
+                  return false;
+                }
+
+                let replicationVerified = false;
+                setRecoveryStage("verifying-original-session");
+                try {
+                  if (!recoveryIsCurrent()) return false;
+                  const sessionOperation = getCouchSession(
+                    recoveryIsCurrent,
+                    recovery.abortController.signal,
+                    pending!.ownerKey,
+                  );
+                  const sessionStage = await waitForOperationStage(
+                    sessionOperation,
+                    LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                    { foregroundAware: true },
+                  );
+                  if (sessionStage.status === "timed-out") {
+                    stopRecovery(
+                      "Original-owner CouchDB session verification did not settle within 30 seconds of foreground time",
+                      "WorshipSync couldn't verify the original session in time. The database stays protected until session verification settles.",
+                      false,
+                    );
+                    await sessionOperation.catch(() => undefined);
+                    throw new Error("Original-owner session verification timed out");
+                  }
+                  if (sessionStage.status === "rejected") throw sessionStage.error;
+                  if (!recoveryIsCurrent()) return false;
+                  if (!sessionStage.value.success) {
+                    throw new Error(
+                      `Original-owner authentication could not be verified: ${sessionStage.value.diagnostic ?? "server session could not be verified"}`,
+                    );
+                  }
+
+                  setRecoveryStage("recovering-saved-changes");
+                  const localDb = new PouchDB(databaseName);
+                  lifecycle.database = localDb;
+                  const localInitialization = Promise.resolve().then(() => localDb.info());
+                  const localInitializationStage = await waitForOperationStage(
+                    localInitialization,
+                    LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                    { foregroundAware: true },
+                  );
+                  if (localInitializationStage.status === "timed-out") {
+                    stopRecovery(
+                      "Local recovery database initialization did not settle within 30 seconds of foreground time",
+                      "WorshipSync is still opening the saved database. It will keep the database protected until initialization settles.",
+                      false,
+                    );
+                    await localInitialization.catch(() => undefined);
+                    throw new Error("Local recovery database initialization timed out");
+                  }
+                  if (localInitializationStage.status === "rejected") {
+                    throw localInitializationStage.error;
+                  }
+                  if (!recoveryIsCurrent()) return false;
+
+                  const remoteDb = new PouchDB(
+                    `${import.meta.env.VITE_COUCHDB_HOST}/${databaseName}`,
+                    { fetch: recoveryFetch as typeof fetch },
+                  );
+                  lifecycle.remoteDatabase = remoteDb;
+                  const remoteInitialization = Promise.resolve().then(() => remoteDb.info());
+                  const remoteInitializationStage = await waitForOperationStage(
+                    remoteInitialization,
+                    LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                    { foregroundAware: true },
+                  );
+                  if (remoteInitializationStage.status === "timed-out") {
+                    stopRecovery(
+                      "Remote recovery database initialization did not settle within 30 seconds of foreground time",
+                      "WorshipSync couldn't connect to the original saved database in time. The database stays protected until initialization settles.",
+                      false,
+                    );
+                    await remoteInitialization.catch(() => undefined);
+                    throw new Error("Remote recovery database initialization timed out");
+                  }
+                  if (remoteInitializationStage.status === "rejected") {
+                    throw remoteInitializationStage.error;
+                  }
+                  if (!recoveryIsCurrent()) return false;
+
+                  // Push only saved local revisions. Disabling recovery-only
+                  // checkpoints forces each interrupted retry to recheck every
+                  // local leaf, including leaves PouchDB may have checkpointed
+                  // after a permission-denied row.
+                  const replication = localDb.replicate.to(remoteDb, {
+                    retry: false,
+                    checkpoint: false,
+                    style: "all_docs",
+                    ...replicationOptions,
+                  } as any);
+                  lifecycle.replicationHandles.add(replication);
+                  let deniedCount = 0;
+                  replication.on("denied", () => { deniedCount += 1; });
+                  const replicationOperation = Promise.resolve(replication);
+                  void replicationOperation.finally(() => {
+                    lifecycle.replicationHandles.delete(replication);
+                  }).catch(() => undefined);
+                  const replicationStage = await waitForOperationStage(
+                    replicationOperation,
+                    LOCAL_DATABASE_RECOVERY_INACTIVITY_TIMEOUT_MS,
+                    {
+                      foregroundAware: true,
+                      subscribeToMeaningfulProgress: (recordProgress) =>
+                        subscribeToMeaningfulRecoveryProgress(
+                          replication as unknown as Parameters<typeof subscribeToMeaningfulRecoveryProgress>[0],
+                          () => {
+                            noteStartupActivity(sessionKey);
+                            recordStartupDiagnostic(kind, "abandoned-cleanup.recovery.progress", {
+                              databaseName,
+                              lifecycle: lifecycle.id,
+                            });
+                            recordProgress();
+                          },
+                        ),
+                    },
+                  );
+                  if (replicationStage.status === "timed-out") {
+                    stopRecovery(
+                      "Local-to-remote recovery made no verified progress for two minutes of foreground time",
+                      "WorshipSync stopped recovery after two minutes without verified progress. Your saved database remains protected until the recovery operation settles.",
+                      false,
+                    );
+                    const cancellationStage = await waitForOperationStage(
+                      replicationOperation,
+                      LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                      { foregroundAware: true },
+                    );
+                    if (cancellationStage.status === "timed-out") {
+                      reportAndStop(
+                        "Cancelled recovery replication did not settle within 30 seconds of foreground time",
+                        "Recovery is still winding down. Your saved database remains protected until the operation settles. Keep this tab open.",
+                        false,
+                      );
+                      await replicationOperation.catch(() => undefined);
+                    }
+                    throw new Error("Local-to-remote recovery became inactive");
+                  }
+                  if (replicationStage.status === "rejected") throw replicationStage.error;
+                  if (!recoveryIsCurrent()) return false;
+
+                  const result = replicationStage.value as {
+                    status?: string;
+                    ok?: boolean;
+                    docs_written?: number;
+                    doc_write_failures?: number;
+                    last_seq?: unknown;
+                    errors?: unknown;
+                    push?: Record<string, unknown>;
+                    pull?: Record<string, unknown>;
+                  };
+                  const replicationResults = [result, result?.push, result?.pull]
+                    .filter((entry): entry is Record<string, unknown> => Boolean(entry));
+                  const failedResult = replicationResults.some((entry) =>
+                    (entry.status !== undefined && entry.status !== "complete") ||
+                    entry.ok === false ||
+                    (Array.isArray(entry.errors) && entry.errors.length > 0) ||
+                    (entry.errors !== undefined && !Array.isArray(entry.errors)) ||
+                    (Number(entry.doc_write_failures) > 0) ||
+                    (Number(entry.docs_failed) > 0),
+                  );
+                  if (
+                    result?.status !== "complete" ||
+                    result.ok === false ||
+                    !Number.isSafeInteger(result.docs_written) ||
+                    result.last_seq === undefined ||
+                    deniedCount > 0 ||
+                    failedResult
+                  ) {
+                    throw new Error(
+                      "Local-to-remote recovery reported denied, failed, cancelled, or incomplete revision writes",
+                    );
+                  }
+                  replicationVerified = recoveryIsCurrent();
+                } finally {
+                  setRecoveryStage("finalizing-recovery");
+                  const handlesClosed = await closeRecoveryHandles();
+                  if (!handlesClosed) {
+                    if (!recovery.retired) {
+                      stopRecovery(
+                        "A recovery database handle did not confirm successful closure",
+                        "PouchDB did not confirm that a recovery database handle closed. This tab is holding database ownership and the cleanup barrier remains pending. Keep this tab open and contact support.",
+                        false,
+                      );
+                    }
+                    // PouchDB marks a handle closed before its adapter close
+                    // finishes, so a rejected close cannot be safely retried
+                    // or treated as confirmation. Keep this lock until the
+                    // browser context retires and releases its Web Lock.
+                    await new Promise<never>(() => undefined);
+                  }
+                }
+
+                if (!replicationVerified || !recoveryIsCurrent()) return false;
+                setRecoveryStage("completing-database-cleanup");
+                const readinessOperation = markLocalDatabaseCleanupReady(
+                  current,
+                  () => recoveryIsCurrent() && isCleanupTokenCurrent(),
+                );
+                const readinessStage = await waitForOperationStage(
+                  readinessOperation,
+                  LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                  { foregroundAware: true },
+                );
+                if (readinessStage.status === "timed-out") {
+                  stopRecovery(
+                    "Cleanup readiness persistence did not settle within 30 seconds of foreground time",
+                    "WorshipSync kept the local database closed because it couldn't confirm recovery. It will keep ownership until the storage operation settles.",
+                    false,
+                  );
+                  await readinessOperation.catch(() => undefined);
+                  return false;
+                }
+                if (readinessStage.status === "rejected") throw readinessStage.error;
+                return readinessStage.value && recoveryIsCurrent("ready-to-destroy");
+              },
+              recovery.abortController.signal,
+              { foregroundAware: true },
+            );
+            if (!recoveryLockResult.acquired) {
+              if (recoveryIsCurrent()) {
+                const reason = recoveryLockResult.reason === "timeout"
+                  ? "Exclusive database ownership was not available within 30 seconds of foreground time"
+                  : "Exclusive database ownership could not be acquired safely";
+                stopRecovery(
+                  reason,
+                  "WorshipSync couldn't get exclusive access to the saved database. Keep it closed and reload after other tabs finish their database work.",
+                );
+              } else {
+                recovery.resolveOutcome(false);
+              }
+              return false;
+            }
+            if (!recoveryLockResult.value) {
+              if (recoveryIsCurrent()) {
+                throw new Error("The cleanup owner, token, or exclusive database ownership changed during recovery");
+              }
+              return false;
+            }
+            if (!recoveryIsCurrent("ready-to-destroy")) {
+              return false;
+            }
+
+            setRecoveryStage("completing-database-cleanup");
+            const destroyResult = await withExclusiveLocalDatabaseLock(
+              databaseName,
+              LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              async () => {
+                const current = getPendingLocalDatabaseCleanup(databaseName);
+                if (
+                  !recoveryIsCurrent("ready-to-destroy") ||
+                  current?.token !== cleanupToken ||
+                  current.status !== "ready-to-destroy"
+                ) {
+                  return false;
+                }
+                const destroy = Promise.resolve().then(() => new PouchDB(databaseName).destroy());
+                const destroyStage = await waitForOperationStage(
+                  destroy,
+                  LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                  { foregroundAware: true },
+                );
+                if (destroyStage.status === "timed-out") {
+                  stopRecovery(
+                    "Physical database destruction did not settle within 30 seconds of foreground time",
+                    "WorshipSync verified the saved changes, but local cleanup is still finishing. The database remains protected until cleanup settles.",
+                    false,
+                  );
+                  await destroy;
+                  return finishLocalDatabaseCleanupUnderExclusiveLock(current);
+                } else if (destroyStage.status === "rejected") {
+                  throw destroyStage.error;
+                }
+                return finishLocalDatabaseCleanupUnderExclusiveLock(current);
+              },
+              recovery.abortController.signal,
+              { foregroundAware: true },
+            );
+            if (!destroyResult.acquired) {
+              stopRecovery(
+                destroyResult.reason === "timeout"
+                  ? "Cleanup ownership could not be reacquired within 30 seconds of foreground time"
+                  : "Cleanup ownership could not be reacquired safely",
+                "WorshipSync verified the saved changes, but couldn't finish database cleanup yet. The cleanup barrier remains active. Reload after other tabs finish their database work.",
+              );
+              return false;
+            }
+            if (!destroyResult.value) {
+              if (recoveryIsCurrent()) {
+                throw new Error("The cleanup token changed before the recovered database could be destroyed");
+              }
+              return false;
+            }
+
+            success = true;
+            if (recoveryIsCurrent(null)) {
+              setLocalDatabaseCleanupVersion((version) => version + 1);
+              clearScopedCleanupFailure();
+              recordStartupDiagnostic("content", "local-database.cleanup.completed", {
+                databaseName,
+                reason: cleanupReason,
+                lifecycle: lifecycle.id,
+              });
+            }
+            return true;
+          } catch (error) {
+            if (!recovery.retired && recoveryIsCurrent()) {
+              stopRecovery(
+                `Same-owner push/verification failed: ${sanitizeStartupDiagnostic(error)}`,
+                "WorshipSync kept the saved database in place because it could not verify that every saved local revision reached the server. Sign in to the original authorized session and reload to retry recovery.",
+              );
+            } else {
+              recovery.resolveOutcome(false);
+            }
+            return false;
+          } finally {
+            if (success) {
+              recovery.resolveOutcome(true);
+              lifecycle.phase = "released";
+              managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+            } else if (lifecycle.phase === "recovery-pending") {
+              lifecycle.phase = "cleanup-pending";
+            }
+            if (!recovery.outcomeSettled) recovery.resolveOutcome(false);
+          }
+        })();
+        recovery.operation = operation;
+        void operation.then(() => {
+          if (databaseSessionRef.current !== sessionKey) return;
+          let currentCleanup: PendingLocalDatabaseCleanup | null = null;
+          try {
+            currentCleanup = getPendingLocalDatabaseCleanup(databaseName);
+          } catch {
+            return;
+          }
+          if (currentCleanup?.token !== cleanupToken || currentCleanup.status !== "pending") return;
+
+          const message =
+            "The earlier recovery operation has settled. Your saved database remains protected. Reload WorshipSync to retry as the original authorized owner.";
+          setStartupMetadata((current) =>
+            current.sessionKey === sessionKey &&
+            current.failure?.cleanupDatabaseName === databaseName &&
+            current.failure.cleanupToken === cleanupToken &&
+            current.failure.allowReload === false
+              ? {
+                  ...current,
+                  failure: { ...current.failure, message, allowReload: true },
+                }
+              : current,
+          );
+          setConnectionStatus((current) =>
+            current.status === "failed" && current.failureReason === "replication"
+              ? { ...current, message }
+              : current,
+          );
+        }).catch(() => undefined);
+        void operation.catch(() => undefined);
+        return recovery.outcome;
+      }
+
+      // A ready-to-destroy record proves that a previous lifecycle completed
+      // its durability barrier. It is safe to finish without CouchDB access.
+      const destroyOperation = await withExclusiveLocalDatabaseLock(
+        databaseName,
+        LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+        async () => {
+          const current = getPendingLocalDatabaseCleanup(databaseName);
+          if (!current) return true;
+          if (current.token !== cleanupToken || current.status !== "ready-to-destroy") {
+            return false;
+          }
+          const destroy = Promise.resolve().then(() => new PouchDB(databaseName).destroy());
+          const stage = await waitForOperationStage(
+            destroy,
+            LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+            { foregroundAware: true },
+          );
+          if (stage.status === "timed-out") {
+            if (databaseSessionRef.current === sessionKey) {
+              reportAndStop(
+                "Physical database destruction did not settle within 30 seconds of foreground time",
+                "WorshipSync verified cleanup earlier, but local database destruction is still finishing. The database remains protected until cleanup settles.",
+                false,
+              );
+            }
+            await destroy;
+          } else if (stage.status === "rejected") {
+            throw stage.error;
+          }
+          return finishLocalDatabaseCleanupUnderExclusiveLock(current);
+        },
+        undefined,
+        { foregroundAware: true },
+      );
+      if (!destroyOperation.acquired) {
+        reportAndStop(
+          destroyOperation.reason === "timeout"
+            ? "Exclusive cleanup ownership could not be acquired within 30 seconds of foreground time"
+            : "Exclusive cleanup ownership could not be acquired safely",
+          "WorshipSync kept the cleanup barrier closed because another tab is using the database. Reload after its database work settles.",
+        );
+        return false;
+      }
+      if (!destroyOperation.value) {
+        return reportAndStop("The prior cleanup token changed before database destruction");
+      }
+      setLocalDatabaseCleanupVersion((version) => version + 1);
+      clearScopedCleanupFailure();
+      recordStartupDiagnostic("content", "local-database.cleanup.completed", {
+        databaseName,
+        reason: cleanupReason,
+      });
+      return true;
+    },
+    [
+      getCouchSession,
+      noteStartupActivity,
+      registerDatabaseLifecycle,
+      reportPendingDatabaseCleanup,
+      setReplicationPhase,
+    ],
+  );
+
   useEffect(() => {
     let cancelled = false;
     const setupDb = async () => {
       const sessionAtStart = databaseSessionKey;
+      const lifetimeAtStart = contentDatabaseLifetimeRef.current;
       const isCurrentSession = () =>
-        !cancelled && databaseSessionRef.current === sessionAtStart;
+        !cancelled &&
+        databaseSessionRef.current === sessionAtStart &&
+        contentDatabaseLifetimeRef.current === lifetimeAtStart;
       const setupStartedAt = performance.now();
+      let acquiredLease: LocalDatabaseUseLease | null = null;
+      let lifecycle: ManagedLocalDatabaseLifecycle | null = null;
+      if (
+        contentStorageRecoveryRef.current?.sessionKey === sessionAtStart &&
+        contentStorageRecoveryRef.current.attempts >= LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS
+      ) {
+        return;
+      }
       recordStartupDiagnostic("content", "database-setup.started");
       noteStartupActivity(sessionAtStart, true);
       try {
@@ -1556,15 +2727,50 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
 
           const localDb = new PouchDB(dbName);
+          lifecycle = registerDatabaseLifecycle({
+            kind: "content",
+            databaseName: dbName,
+            ownerKey: databaseOwnerKey,
+            sessionKey: sessionAtStart,
+            generation: lifetimeAtStart,
+            phase: "opening",
+            database: localDb,
+            remoteDatabase: undefined,
+            contentOwner: {
+              scopeId: JSON.stringify([
+                churchId || "",
+                contentAccountId,
+                broadcastDatabaseKey,
+                localDb.name,
+              ]),
+              databaseKey: broadcastDatabaseKey.toLowerCase(),
+              churchId: churchId || "",
+              accountId: contentAccountId,
+            },
+            lease: null,
+            cleanup: null,
+            replicationHandles: new Set(),
+            revisionWrites: null,
+            cancelAcceptedWork: null,
+            initialReplication: null,
+            liveSyncTimer: null,
+            cleanupPromise: null,
+          });
           recordLocalDatabaseOpen("content", localDb);
           await seedOfflineGuestDatabase(localDb);
-          if (!isCurrentSession()) return;
+          if (!isCurrentSession()) {
+            await localDb.close().catch(() => undefined);
+            forgetDatabaseLifecycle(lifecycle);
+            lifecycle = null;
+            return;
+          }
           noteStartupActivity(sessionAtStart, true);
           dbSessionRef.current = sessionAtStart;
           setDbProgress(100);
           contentDbRef.current = localDb;
           setDb(localDb);
           setIsDbSetup(true);
+          lifecycle.phase = "active";
           recordStartupDiagnostic("content", "database-setup.ready", {
             durationMs: Math.round(performance.now() - setupStartedAt),
           });
@@ -1580,10 +2786,64 @@ const ControllerInfoProvider = ({ children }: any) => {
           return;
         }
 
+        if (!(await completePendingDatabaseCleanup(
+          dbName,
+          sessionAtStart,
+          "content",
+          lifetimeAtStart,
+        ))) return;
+        if (!isCurrentSession()) return;
+        acquiredLease = await acquireLocalDatabaseUseLease(dbName);
+        if (!isCurrentSession()) {
+          acquiredLease.release();
+          return;
+        }
+        if (getPendingLocalDatabaseCleanup(dbName)) {
+          acquiredLease.release();
+          acquiredLease = null;
+          reportPendingDatabaseCleanup(
+            sessionAtStart,
+            dbName,
+            "A new security cleanup barrier appeared while opening the database",
+          );
+          return;
+        }
+        lifecycle = registerDatabaseLifecycle({
+          kind: "content",
+          databaseName: dbName,
+          ownerKey: databaseOwnerKey,
+          sessionKey: sessionAtStart,
+          generation: lifetimeAtStart,
+          phase: "opening",
+          database: undefined,
+          remoteDatabase: undefined,
+          contentOwner: {
+            scopeId: JSON.stringify([
+              churchId || "",
+              contentAccountId,
+              activeDatabaseKey,
+              dbName,
+            ]),
+            databaseKey: activeDatabaseKey.toLowerCase(),
+            churchId: churchId || "",
+            accountId: contentAccountId,
+          },
+          lease: acquiredLease,
+          cleanup: null,
+          replicationHandles: new Set(),
+          revisionWrites: null,
+          cancelAcceptedWork: null,
+          initialReplication: null,
+          liveSyncTimer: null,
+          cleanupPromise: null,
+        });
+        acquiredLease = null;
+
         // Wrap PouchDB initialization in try-catch to handle IndexedDB errors
         let localDb: PouchDB.Database;
         try {
           localDb = new PouchDB(dbName);
+          lifecycle.database = localDb;
           recordLocalDatabaseOpen("content", localDb);
         } catch (dbError: any) {
           console.error("Error creating local PouchDB:", dbError);
@@ -1599,8 +2859,14 @@ const ControllerInfoProvider = ({ children }: any) => {
             try {
               // Wait a bit and retry
               await new Promise((resolve) => setTimeout(resolve, 1000));
-              if (!isCurrentSession()) return;
+              if (!isCurrentSession()) {
+                forgetDatabaseLifecycle(lifecycle);
+                lifecycle = null;
+                return;
+              }
               localDb = new PouchDB(dbName);
+              lifecycle.database = localDb;
+              recordLocalDatabaseOpen("content", localDb);
             } catch (retryError) {
               console.error(
                 "Failed to create PouchDB after retry:",
@@ -1614,14 +2880,26 @@ const ControllerInfoProvider = ({ children }: any) => {
                   diagnostic: sanitizeStartupDiagnostic(retryError),
                 });
               }
-              return;
+              throw retryError;
             }
           } else {
             throw dbError;
           }
         }
 
-        if (!isCurrentSession()) return;
+        if (!isCurrentSession() || getPendingLocalDatabaseCleanup(dbName)) {
+          await localDb.close().catch(() => undefined);
+          forgetDatabaseLifecycle(lifecycle);
+          lifecycle = null;
+          if (getPendingLocalDatabaseCleanup(dbName)) {
+            reportPendingDatabaseCleanup(
+              sessionAtStart,
+              dbName,
+              "The database became unavailable before it could be adopted",
+            );
+          }
+          return;
+        }
         // Local content is usable offline while the initial remote pull retries.
         dbSessionRef.current = sessionAtStart;
         setGlobalContentDatabase(localDb, {
@@ -1631,11 +2909,20 @@ const ControllerInfoProvider = ({ children }: any) => {
         });
         setDb(localDb);
         setIsDbSetup(true);
+        lifecycle.phase = "active";
         recordStartupDiagnostic("content", "database-setup.ready", {
           durationMs: Math.round(performance.now() - setupStartedAt),
         });
         noteStartupActivity(sessionAtStart, true);
       } catch (error) {
+        acquiredLease?.release();
+        if (lifecycle) {
+          if (lifecycle.database && error instanceof LocalDatabaseOwnershipError) {
+            lifecycle.phase = "cleanup-pending";
+          } else {
+            forgetDatabaseLifecycle(lifecycle);
+          }
+        }
         if (!isCurrentSession()) return;
         console.error("Error in setupDb:", error);
         recordStartupDiagnostic("content", "database-setup.failed", {
@@ -1658,18 +2945,25 @@ const ControllerInfoProvider = ({ children }: any) => {
     databaseSessionKey,
     churchId,
     activeDatabaseKey,
+    completePendingDatabaseCleanup,
     broadcastDatabaseKey,
     contentAccountId,
     isGuestSession,
     isDbSetup,
+    localDatabaseCleanupVersion,
     noteStartupActivity,
+    reportPendingDatabaseCleanup,
     setStartupFailure,
+    registerDatabaseLifecycle,
+    forgetDatabaseLifecycle,
+    databaseOwnerKey,
   ]);
 
   const initialRemoteDatabaseRef = useRef<PouchDB.Database | null>(null);
   const contentDatabaseSessionRef = useRef<ReturnType<
     typeof beginContentDatabaseSession
   > | null>(null);
+  const isDatabaseCleanupBlocked = db ? isLocalDatabaseBlocked(db.name) : false;
   const canCreateBootstrapDocuments = useCallback(() => {
     if (
       (!isAuthenticatedSession && !isGuestSession) ||
@@ -1678,6 +2972,8 @@ const ControllerInfoProvider = ({ children }: any) => {
       return false;
     if (
       !db ||
+      initialContentFinalizationBlockedSession === databaseSessionKey ||
+      isDatabaseCleanupBlocked ||
       globalDb !== db ||
       databaseSessionRef.current !== databaseSessionKey ||
       dbSessionRef.current !== databaseSessionKey
@@ -1691,6 +2987,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [
     db,
     databaseSessionKey,
+    initialContentFinalizationBlockedSession,
+    isDatabaseCleanupBlocked,
     isGuestSession,
     isAuthenticatedSession,
     shouldInitializeContentDatabase,
@@ -1706,13 +3004,27 @@ const ControllerInfoProvider = ({ children }: any) => {
   const localDatabaseReady = Boolean(
     isDbSetup &&
     db &&
+    !isLocalDatabaseBlocked(db.name) &&
     db.name === currentLocalDatabaseName &&
     dbSessionRef.current === databaseSessionKey,
   );
+  const savedContentAvailable = localDatabaseReady && isItemCacheHydrated;
   const startupStage: ControllerStartupInfo["stage"] = (() => {
     if (!shouldInitializeControllerData) return "idle";
     if (activeStartupMetadata.failure) return "failed";
     if (bootstrapReady) return "completed";
+    if (activeReplicationPhase === "recovering-local-storage") {
+      return "recovering-local-storage";
+    }
+    if (
+      activeReplicationPhase === "waiting-for-database-ownership" ||
+      activeReplicationPhase === "verifying-original-session" ||
+      activeReplicationPhase === "recovering-saved-changes" ||
+      activeReplicationPhase === "finalizing-recovery" ||
+      activeReplicationPhase === "completing-database-cleanup"
+    ) {
+      return activeReplicationPhase;
+    }
     if (connectionStatus.status === "retrying") {
       return localDatabaseReady
         ? "reconnecting"
@@ -1723,6 +3035,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     }
     if (activeReplicationPhase === "synchronizing") {
       return "synchronizing-database-content";
+    }
+    if (activeReplicationPhase === "processing") {
+      return "processing-content-locally";
     }
     if (activeReplicationPhase === "preparing") {
       return "preparing-database-sync";
@@ -1882,6 +3197,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       return;
     let cancelled = false;
     let pullActive = true;
+    let recoveryInProgress = false;
     let initialPullDiagnosticRun: StartupReplicationRun | null = null;
     let revisionWritesForThisPull: ReturnType<
       typeof installBoundedRevisionWrites
@@ -1919,12 +3235,36 @@ const ControllerInfoProvider = ({ children }: any) => {
       );
     };
     const sessionAtStart = databaseSessionKey;
+      const lifetimeAtStart = contentDatabaseLifetimeRef.current;
     const isCurrentSession = () =>
-      !cancelled && databaseSessionRef.current === sessionAtStart;
+      (!cancelled || recoveryInProgress) &&
+      databaseSessionRef.current === sessionAtStart &&
+        contentDatabaseLifetimeRef.current === lifetimeAtStart;
     const isActivePull = () => pullActive && isCurrentSession();
     const localDb = db;
+    const localLifecycle = [...managedDatabaseLifecyclesRef.current.values()]
+      .find((lifecycle) => lifecycle.kind === "content" &&
+        lifecycle.database === localDb && lifecycle.sessionKey === databaseSessionKey);
     const contentDatabaseSession = contentDatabaseSessionRef.current;
     if (!contentDatabaseSession) return;
+    const blockLocalDatabaseAccessForSession = () => {
+      contentStorageRecoveryRef.current = {
+        sessionKey: databaseSessionKey,
+        attempts: LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS,
+      };
+      if (contentDbRef.current === localDb) contentDbRef.current = undefined;
+      if (globalDb === localDb) {
+        globalDb = undefined;
+        setActiveContentDatabase(null);
+      }
+      if (localLifecycle) localLifecycle.phase = "recovery-pending";
+      setDb(undefined);
+      setDbProgress(null);
+      setIsDbSetup(false);
+      setItemCacheHydratedFor(null);
+      dispatch(resetItemCache());
+      dispatch({ type: "RESET_INITIALIZATION" });
+    };
     const connectRemote = async () => {
       let pullActivity: ContentReplicationActivity | null = null;
       let pullFailed = false;
@@ -2026,6 +3366,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           recordStartupDiagnostic("content", "remote-client.created");
           remoteDbRef.current = remoteDb;
           globalRemoteContentDb = remoteDb;
+          if (localLifecycle) localLifecycle.remoteDatabase = remoteDb;
         } catch (remoteError) {
           console.error("Error creating remote PouchDB:", remoteError);
           if (isActivePull()) {
@@ -2048,6 +3389,38 @@ const ControllerInfoProvider = ({ children }: any) => {
         syncRef.current?.cancel();
         await cancelInitialContentReplication();
         if (!isActivePull()) return;
+        const retiredWriter = retiredInitialContentRevisionWritesRef.current;
+        if (retiredWriter?.hasInFlightWrite) {
+          recordStartupDiagnostic("content", "local-write-retirement.waiting");
+          const previousWriteSettled = await waitForRevisionWritesIdle(
+            retiredWriter,
+            LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+          );
+          if (!isActivePull()) return;
+          if (!previousWriteSettled) {
+            const message =
+              "A local database write from an earlier sync is still pending. WorshipSync stopped sync to protect your saved data. Return to the app and reload to resume from the last completed checkpoint.";
+            pullActive = false;
+            recordStartupDiagnostic("content", "local-write-retirement.pending");
+            setConnectionStatus({
+              status: "failed",
+              retryCount: 0,
+              failureReason: "replication",
+              message,
+            });
+            setStartupFailure(sessionAtStart, {
+              kind: "local-storage",
+              message,
+              diagnostic: "An earlier local database write did not settle while the app was foregrounded",
+            });
+            void remoteDb.close();
+            return;
+          }
+          recordStartupDiagnostic("content", "local-write-retirement.settled");
+        }
+        if (retiredInitialContentRevisionWritesRef.current === retiredWriter) {
+          retiredInitialContentRevisionWritesRef.current = null;
+        }
         initialContentReplicationActivityRef.current?.release();
         const activePullActivity = trackContentReplication(localDb.name);
         pullActivity = activePullActivity;
@@ -2057,6 +3430,10 @@ const ControllerInfoProvider = ({ children }: any) => {
         const progressForThisReplication = createReplicationProgressTracker();
         let lastObservedPendingChangeRows: number | null = null;
         const replicationOptions = REPLICATION_OPTIONS.content;
+        localStorageWriteFailureRef.current = null;
+        const replicationAttempt = {};
+        let localStorageRecoveryStarted = false;
+        let localStorageRecovery: Promise<void> | null = null;
         initialPullDiagnosticRun = beginStartupReplication("content", {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
@@ -2068,6 +3445,45 @@ const ControllerInfoProvider = ({ children }: any) => {
           {
             // An accepted write stays bound to this local database and is allowed to finish
             // even if its pull is retired; the event handlers below suppress stale results.
+            onTransactionStart: (
+              _documentCount,
+              bounded,
+              transaction: RevisionWriteTransactionLifecycle,
+            ) => {
+              if (!isActivePull()) return;
+              if (bounded) setReplicationPhase(sessionAtStart, "processing");
+              noteStartupActivity(sessionAtStart);
+              void waitForRevisionTransaction(
+                transaction,
+                LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+              ).then((stalled) => {
+                if (!stalled || !isActivePull()) return;
+                pullActive = false;
+                blockLocalDatabaseAccessForSession();
+                recordStartupDiagnostic("content", "local-write-stall.foreground-timeout", {
+                  timeoutMs: LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+                  bounded,
+                });
+                const message =
+                  "A local database write is still pending, so WorshipSync stopped synchronization to protect your saved data. Reload to resume from the last completed checkpoint.";
+                setConnectionStatus({
+                  status: "failed",
+                  retryCount: 0,
+                  failureReason: "replication",
+                  message,
+                });
+                setStartupFailure(sessionAtStart, {
+                  kind: "local-storage",
+                  message,
+                  diagnostic: "A local database write remained pending for two minutes of foreground time",
+                });
+                void cancelInitialContentReplication().catch((cancelError) => {
+                  recordStartupDiagnostic("content", "local-write-stall.cancel-failed", {
+                    error: sanitizeStartupDiagnostic(cancelError),
+                  });
+                });
+              });
+            },
             onBatchStart: (summary, boundedWriteProcessingActivated) => {
               if (!isActivePull()) return undefined;
               const fetchHeadersDurationMs = Math.max(
@@ -2100,6 +3516,15 @@ const ControllerInfoProvider = ({ children }: any) => {
                 );
               }
             },
+            onWriteFailure: (error) => {
+              const failureClass = classifyLocalIndexedDbFailure(error);
+              if (failureClass && isActivePull()) {
+                localStorageWriteFailureRef.current = {
+                  attempt: replicationAttempt,
+                  failureClass,
+                };
+              }
+            },
             onBatchFinish: (token, summary, metrics, outcome) => {
               if (!token || typeof token !== "object" || !("summary" in token))
                 return;
@@ -2112,6 +3537,10 @@ const ControllerInfoProvider = ({ children }: any) => {
                   "cancelled",
                 );
                 return;
+              }
+              if (outcome === "complete") {
+                setReplicationPhase(sessionAtStart, "synchronizing");
+                noteStartupActivity(sessionAtStart, true);
               }
               finishReplicationBatchDiagnostics(
                 diagnosticToken,
@@ -2142,6 +3571,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         );
         revisionWritesForThisPull = revisionWrites;
         initialContentRevisionWritesRef.current = revisionWrites;
+        if (localLifecycle) localLifecycle.revisionWrites = revisionWrites;
         initialContentCheckpointSettlementRef.current =
           settlePendingCheckpointTokens;
         collectFetchTimings = true;
@@ -2151,6 +3581,274 @@ const ControllerInfoProvider = ({ children }: any) => {
           ...replicationOptions,
           selector: { _id: { $ne: "media" } },
         });
+        if (localLifecycle) {
+          localLifecycle.initialReplication = initialReplication;
+          localLifecycle.replicationHandles.add(initialReplication);
+        }
+        if (localLifecycle) {
+          localLifecycle.cancelAcceptedWork = async () => {
+            if (initialContentCheckpointSettlementRef.current === settlePendingCheckpointTokens) {
+              initialContentCheckpointSettlementRef.current = null;
+            }
+            settlePendingCheckpointTokens("cancelled");
+            const writer = localLifecycle.revisionWrites;
+            writer?.cancel();
+            writer?.restore();
+            if (initialContentRevisionWritesRef.current === writer) {
+              initialContentRevisionWritesRef.current = null;
+            }
+            if (retiredInitialContentRevisionWritesRef.current === writer) {
+              retiredInitialContentRevisionWritesRef.current = null;
+            }
+            if (replicateRef.current === initialReplication) replicateRef.current = null;
+            await initialReplication.cancel();
+          };
+        }
+        const finishStorageRecoveryFailure = (
+          message: string,
+          diagnostic: string,
+          failureClass: LocalIndexedDbFailureClass,
+        ) => {
+          if (!isCurrentSession() || db !== localDb) return;
+          recoveryInProgress = false;
+          blockLocalDatabaseAccessForSession();
+          recordStartupDiagnostic("content", "local-storage.recovery.failed", {
+            failureClass,
+            diagnostic,
+          });
+          setConnectionStatus({
+            status: "failed",
+            retryCount: contentStorageRecoveryRef.current?.attempts ?? 0,
+            failureReason: "replication",
+            message,
+          });
+          setStartupFailure(sessionAtStart, {
+            kind: "local-storage",
+            message,
+            diagnostic,
+          });
+        };
+        const recoverLocalStorageFailure = (
+          failureClass: LocalIndexedDbFailureClass,
+        ) => {
+          if (localStorageRecoveryStarted) return localStorageRecovery;
+          localStorageRecoveryStarted = true;
+          recoveryInProgress = true;
+          localStorageRecovery = (async () => {
+            pullActive = false;
+            pullFailed = true;
+            initialPullDiagnosticRun?.finish("error");
+            settlePendingCheckpointTokens("failure");
+            if (
+              initialContentCheckpointSettlementRef.current ===
+              settlePendingCheckpointTokens
+            ) {
+              initialContentCheckpointSettlementRef.current = null;
+            }
+            if (localStorageWriteFailureRef.current?.attempt === replicationAttempt) {
+              localStorageWriteFailureRef.current = null;
+            }
+
+            const previous = contentStorageRecoveryRef.current;
+            const recoveryAttempts = previous?.sessionKey === sessionAtStart
+              ? previous.attempts
+              : 0;
+            if (recoveryAttempts >= LOCAL_STORAGE_RECOVERY_MAX_ATTEMPTS) {
+              const message =
+                "WorshipSync couldn't recover local database writes after another storage error. Your local data was left in place. Reload WorshipSync to try again. If this continues, contact support.";
+              void cancelInitialContentReplication();
+              finishStorageRecoveryFailure(
+                message,
+                `Automatic recovery was already used for this database session (${failureClass})`,
+                failureClass,
+              );
+              return;
+            }
+
+            contentStorageRecoveryRef.current = {
+              sessionKey: sessionAtStart,
+              attempts: recoveryAttempts + 1,
+            };
+            recordStartupDiagnostic("content", "local-storage.recovery.started", {
+              attempt: recoveryAttempts + 1,
+              failureClass,
+              backoffMs: LOCAL_STORAGE_RECOVERY_BACKOFF_MS,
+            });
+            setReplicationPhase(sessionAtStart, "recovering-local-storage");
+            setConnectionStatus({ status: "retrying", retryCount: recoveryAttempts + 1 });
+            noteStartupActivity(sessionAtStart, true);
+
+            try {
+              const cancellation = cancelInitialContentReplication();
+              const cancellationStage = await waitForOperationStage(
+                cancellation,
+                LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              );
+              if (cancellationStage.status === "timed-out") {
+                const message =
+                  "WorshipSync stopped automatic local storage recovery because the retired replication did not stop in time. Your local data was left in place. Reload WorshipSync before trying again.";
+                finishStorageRecoveryFailure(
+                  message,
+                  "The previous replication cancellation did not settle within 30 seconds",
+                  failureClass,
+                );
+                await cancellation.catch(() => undefined);
+                return;
+              }
+              if (cancellationStage.status === "rejected") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't stop the failed replication safely. Your local data was left in place. Reload WorshipSync before trying again.",
+                  sanitizeStartupDiagnostic(cancellationStage.error),
+                  failureClass,
+                );
+                return;
+              }
+              if (!isCurrentSession() || db !== localDb) return;
+
+              if (remoteDbRef.current === remoteDb) remoteDbRef.current = null;
+              if (globalRemoteContentDb === remoteDb) globalRemoteContentDb = undefined;
+              const remoteClose = remoteDb.close();
+              const remoteCloseStage = await waitForOperationStage(
+                remoteClose,
+                LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              );
+              if (remoteCloseStage.status === "timed-out") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't close the retired sync handle in time. Your local data was left in place. Reload WorshipSync before trying again.",
+                  "The remote replication handle did not close within 30 seconds",
+                  failureClass,
+                );
+                await remoteClose.catch(() => undefined);
+                return;
+              }
+              if (remoteCloseStage.status === "rejected") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't close the retired sync handle. Your local data was left in place. Reload WorshipSync before trying again.",
+                  sanitizeStartupDiagnostic(remoteCloseStage.error),
+                  failureClass,
+                );
+                return;
+              }
+              if (localLifecycle?.remoteDatabase === remoteDb) {
+                localLifecycle.remoteDatabase = undefined;
+              }
+
+              const writerSettled = await waitForRevisionWritesIdle(
+                revisionWrites,
+                LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+              );
+              if (!isCurrentSession() || db !== localDb) return;
+              if (!writerSettled) {
+                finishStorageRecoveryFailure(
+                  "A local database write is still pending, so WorshipSync stopped automatic recovery to protect your saved data. Return to the app and reload to resume from the last completed checkpoint.",
+                  "The affected local database write has not settled",
+                  failureClass,
+                );
+                return;
+              }
+
+              // Retire consumer-facing access before closing the concrete handle.
+              blockLocalDatabaseAccessForSession();
+              const close = localDb.close();
+              const closeStage = await waitForOperationStage(
+                close,
+                LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              );
+              if (closeStage.status === "timed-out") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't close the affected local database in time. Your local data was left in place. Reload WorshipSync to try again.",
+                  "The local database close did not settle within 30 seconds",
+                  failureClass,
+                );
+                await close.catch(() => undefined);
+                return;
+              }
+              if (closeStage.status === "rejected") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't close the affected local database. Your local data was left in place. Reload WorshipSync to try again.",
+                  sanitizeStartupDiagnostic(closeStage.error),
+                  failureClass,
+                );
+                return;
+              }
+              if (!isCurrentSession() || db !== localDb) return;
+
+              await new Promise<void>((resolve) =>
+                setTimeout(resolve, LOCAL_STORAGE_RECOVERY_BACKOFF_MS),
+              );
+              if (!isCurrentSession() || db !== localDb) return;
+
+              const reopenedDb = new PouchDB(localDb.name);
+              const verification = reopenedDb.info();
+              const verificationStage = await waitForOperationStage(
+                verification,
+                LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              );
+              if (verificationStage.status === "timed-out") {
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't verify the reopened local database in time. Your local data was left in place. Reload WorshipSync to try again.",
+                  "The replacement database verification did not settle within 30 seconds",
+                  failureClass,
+                );
+                void verification
+                  .then(() => reopenedDb.close())
+                  .catch(() => reopenedDb.close())
+                  .catch(() => undefined);
+                return;
+              }
+              if (verificationStage.status === "rejected") {
+                void reopenedDb.close().catch(() => undefined);
+                finishStorageRecoveryFailure(
+                  "WorshipSync couldn't verify the reopened local database. Your local data was left in place. Reload WorshipSync to try again.",
+                  sanitizeStartupDiagnostic(verificationStage.error),
+                  failureClass,
+                );
+                return;
+              }
+              if (
+                !isCurrentSession() ||
+                db !== localDb ||
+                getPendingLocalDatabaseCleanup(localDb.name)
+              ) {
+                void reopenedDb.close().catch(() => undefined);
+                return;
+              }
+
+              recordLocalDatabaseOpen("content", reopenedDb);
+              if (localLifecycle) {
+                localLifecycle.database = reopenedDb;
+                localLifecycle.phase = "active";
+              }
+              setGlobalContentDatabase(reopenedDb, {
+                databaseKey: activeDatabaseKey,
+                churchId: churchId || "",
+                accountId: contentAccountId,
+              });
+              setDb(reopenedDb);
+              setIsDbSetup(true);
+              setDbProgress(null);
+              recoveryInProgress = false;
+              setStartupMetadata((current) =>
+                current.sessionKey === sessionAtStart
+                  ? { ...current, failure: null }
+                  : current,
+              );
+              recordStartupDiagnostic("content", "local-storage.recovery.completed", {
+                attempt: recoveryAttempts + 1,
+                failureClass,
+              });
+              noteStartupActivity(sessionAtStart, true);
+            } catch (recoveryError) {
+              if (!isCurrentSession()) return;
+              finishStorageRecoveryFailure(
+                "WorshipSync couldn't reopen the local database after a storage error. Your local data was left in place. Reload WorshipSync to try again. If this continues, contact support.",
+                sanitizeStartupDiagnostic(recoveryError),
+                failureClass,
+              );
+            }
+          })();
+          return localStorageRecovery;
+        };
         replicateRef.current = initialReplication
           .on("change", (info) => {
             if (!isActivePull()) return;
@@ -2228,6 +3926,15 @@ const ControllerInfoProvider = ({ children }: any) => {
           )
           .on("paused", (error?: unknown) => {
             if (!isActivePull()) return;
+            const failureClass =
+              classifyLocalIndexedDbFailure(error) ??
+              (localStorageWriteFailureRef.current?.attempt === replicationAttempt
+                ? localStorageWriteFailureRef.current.failureClass
+                : null);
+            if (failureClass) {
+              void recoverLocalStorageFailure(failureClass);
+              return;
+            }
             if (error) {
               const status = (error as { status?: number })?.status;
               initialPullDiagnosticRun?.recordRetry(status);
@@ -2253,18 +3960,30 @@ const ControllerInfoProvider = ({ children }: any) => {
           })
           .on("error", async (error: any) => {
             if (!isActivePull()) return;
-            initialPullDiagnosticRun?.finish("error");
-            settlePendingCheckpointTokens("failure");
-            if (initialContentRevisionWritesRef.current === revisionWrites) {
-              revisionWrites.restore();
-              initialContentRevisionWritesRef.current = null;
-            }
             if (!isCurrentSession()) return;
             pullFailed = true;
             console.error(
               "Replication error:",
               sanitizeStartupDiagnostic(error),
             );
+            const localStorageFailure =
+              localStorageWriteFailureRef.current?.attempt === replicationAttempt
+                ? localStorageWriteFailureRef.current.failureClass
+                : classifyLocalIndexedDbFailure(error);
+            if (localStorageWriteFailureRef.current?.attempt === replicationAttempt) {
+              localStorageWriteFailureRef.current = null;
+            }
+            if (localStorageFailure) {
+              void recoverLocalStorageFailure(localStorageFailure);
+              return;
+            }
+            initialPullDiagnosticRun?.finish("error");
+            settlePendingCheckpointTokens("failure");
+            if (initialContentRevisionWritesRef.current === revisionWrites) {
+              revisionWrites.cancel();
+              revisionWrites.restore();
+              initialContentRevisionWritesRef.current = null;
+            }
             if (error.status === 401 || error.status === 403) {
               await recoverInitialReplicationSession();
               return;
@@ -2353,19 +4072,53 @@ const ControllerInfoProvider = ({ children }: any) => {
               setReplicationPhase(sessionAtStart, "finalizing");
               noteStartupActivity(sessionAtStart, true);
               void (async () => {
-                try {
-                  await recordVerifiedInitialContentReplication(
-                    localDb,
-                    remoteSourceDbName,
+                const reportFinalizationFailure = (
+                  operation: string,
+                  detail: string,
+                ) => {
+                  pullActive = false;
+                  const message =
+                    "WorshipSync couldn't finish verifying local startup. Your saved local content remains available, and default setup is paused until verification succeeds. Reload WorshipSync to try again.";
+                  recordStartupDiagnostic("content", "startup.finalization.failed", {
+                    operation,
+                    detail,
+                  });
+                  setConnectionStatus({
+                    status: "failed",
+                    retryCount: 0,
+                    failureReason: "replication",
+                    message,
+                  });
+                  setStartupFailure(sessionAtStart, {
+                    kind: "local-storage",
+                    message,
+                    diagnostic: `${operation}: ${detail}`,
+                    savedContentAvailable: true,
+                  });
+                  setInitialContentFinalizationBlockedSession(sessionAtStart);
+                };
+                const checkpointWrite = recordVerifiedInitialContentReplication(
+                  localDb,
+                  remoteSourceDbName,
+                );
+                const checkpointStage = await waitForOperationStage(
+                  checkpointWrite,
+                  LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                );
+                if (!isActivePull()) return;
+                if (checkpointStage.status === "timed-out") {
+                  reportFinalizationFailure(
+                    "verified-checkpoint",
+                    "The local checkpoint write did not settle within 30 seconds",
                   );
-                } catch (error) {
-                  // The current session is still ready from the successful pull;
-                  // without this local-only record, a later offline restart will
-                  // safely wait for another successful initial pull.
-                  console.error(
-                    "Could not save the local content replication checkpoint:",
-                    sanitizeStartupDiagnostic(error),
+                  return;
+                }
+                if (checkpointStage.status === "rejected") {
+                  reportFinalizationFailure(
+                    "verified-checkpoint",
+                    sanitizeStartupDiagnostic(checkpointStage.error),
                   );
+                  return;
                 }
                 if (startupDiagnosticMode === "replication-only") {
                   recordStartupDiagnostic(
@@ -2374,7 +4127,26 @@ const ControllerInfoProvider = ({ children }: any) => {
                   );
                 } else {
                   const cacheDrainStartedAt = performance.now();
-                  await flushItemCacheChanges(localDb);
+                  const cacheDrain = flushItemCacheChanges(localDb);
+                  const cacheDrainStage = await waitForOperationStage(
+                    cacheDrain,
+                    LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+                  );
+                  if (!isActivePull()) return;
+                  if (cacheDrainStage.status === "timed-out") {
+                    reportFinalizationFailure(
+                      "item-cache-drain",
+                      "The item-cache drain did not settle within 30 seconds",
+                    );
+                    return;
+                  }
+                  if (cacheDrainStage.status === "rejected") {
+                    reportFinalizationFailure(
+                      "item-cache-drain",
+                      sanitizeStartupDiagnostic(cacheDrainStage.error),
+                    );
+                    return;
+                  }
                   recordStartupDiagnostic(
                     "content",
                     "item-cache.pending-batches-drained",
@@ -2386,6 +4158,9 @@ const ControllerInfoProvider = ({ children }: any) => {
                   );
                 }
                 if (!isActivePull()) return;
+                setInitialContentFinalizationBlockedSession((current) =>
+                  current === sessionAtStart ? null : current,
+                );
                 contentDatabaseSession.markInitialReplicationComplete();
                 contentDatabaseSession.markLiveReplicationComplete();
                 if (isSequentialStartup) {
@@ -2430,7 +4205,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                     updateGlobalBroadcast(broadcastDatabaseKey);
                   }
                   if (isAuthenticatedSession) {
-                    syncDb(localDb, remoteDb, activeDatabaseKey);
+                    syncDb(localDb, remoteDb, activeDatabaseKey, localLifecycle ?? undefined);
                   }
                 }
                 pullActive = false;
@@ -2498,6 +4273,8 @@ const ControllerInfoProvider = ({ children }: any) => {
     isSequentialStartup,
     databaseSessionKey,
     activeDatabaseKey,
+    churchId,
+    contentAccountId,
     broadcastDatabaseKey,
     isGuestSession,
     initialPullRestartVersion,
@@ -2506,6 +4283,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     noteStartupActivity,
     setStartupFailure,
     setReplicationPhase,
+    dispatch,
     startupDiagnosticMode,
     cancelInitialContentReplication,
   ]);
@@ -2514,10 +4292,15 @@ const ControllerInfoProvider = ({ children }: any) => {
     let cancelled = false;
     let biblePullDiagnosticRun: StartupReplicationRun | null = null;
     const sessionAtStart = databaseSessionKey;
+    const lifetimeAtStart = bibleDatabaseLifetimeRef.current;
     const isCurrentSession = () =>
-      !cancelled && databaseSessionRef.current === sessionAtStart;
+      !cancelled &&
+      databaseSessionRef.current === sessionAtStart &&
+      bibleDatabaseLifetimeRef.current === lifetimeAtStart;
     const setupBibleDb = async () => {
       const setupStartedAt = performance.now();
+      let acquiredLease: LocalDatabaseUseLease | null = null;
+      let lifecycle: ManagedLocalDatabaseLifecycle | null = null;
       recordStartupDiagnostic("bible", "database-setup.started");
       try {
         if (isGuestSession) {
@@ -2528,11 +4311,32 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
           if (!isCurrentSession()) return;
           const localDb = new PouchDB("worship-sync-bibles-guest");
+          lifecycle = registerDatabaseLifecycle({
+            kind: "bible",
+            databaseName: localDb.name,
+            ownerKey: databaseOwnerKey,
+            sessionKey: sessionAtStart,
+            generation: lifetimeAtStart,
+            phase: "opening",
+            database: localDb,
+            remoteDatabase: undefined,
+            lease: null,
+            cleanup: null,
+            replicationHandles: new Set(),
+            revisionWrites: null,
+            cancelAcceptedWork: null,
+            initialReplication: null,
+            liveSyncTimer: null,
+            cleanupPromise: null,
+          });
+          openingBibleDbRef.current = localDb;
           recordLocalDatabaseOpen("bible", localDb);
           setBibleDbProgress(100);
           setBibleDb(localDb);
           setIsBibleDbSetup(true);
           globalBibleDb = localDb;
+          bibleDbRef.current = localDb;
+          lifecycle.phase = "active";
           recordStartupDiagnostic("bible", "database-setup.ready", {
             durationMs: Math.round(performance.now() - setupStartedAt),
           });
@@ -2540,7 +4344,50 @@ const ControllerInfoProvider = ({ children }: any) => {
         }
 
         const dbName = "worship-sync-bibles";
+        if (!(await completePendingDatabaseCleanup(
+          dbName,
+          sessionAtStart,
+          "bible",
+          lifetimeAtStart,
+        ))) return;
+        if (!isCurrentSession()) return;
+        acquiredLease = await acquireLocalDatabaseUseLease(dbName);
+        if (!isCurrentSession()) {
+          acquiredLease.release();
+          return;
+        }
+        if (getPendingLocalDatabaseCleanup(dbName)) {
+          acquiredLease.release();
+          acquiredLease = null;
+          reportPendingDatabaseCleanup(
+            sessionAtStart,
+            dbName,
+            "A new security cleanup barrier appeared while opening the database",
+          );
+          return;
+        }
+        lifecycle = registerDatabaseLifecycle({
+          kind: "bible",
+          databaseName: dbName,
+          ownerKey: databaseOwnerKey,
+          sessionKey: sessionAtStart,
+          generation: lifetimeAtStart,
+          phase: "opening",
+          database: undefined,
+          remoteDatabase: undefined,
+          lease: acquiredLease,
+          cleanup: null,
+          replicationHandles: new Set(),
+          revisionWrites: null,
+          cancelAcceptedWork: null,
+          initialReplication: null,
+          liveSyncTimer: null,
+          cleanupPromise: null,
+        });
+        acquiredLease = null;
         const localDb = new PouchDB(dbName);
+        lifecycle.database = localDb;
+        openingBibleDbRef.current = localDb;
         recordLocalDatabaseOpen("bible", localDb);
         const remoteUrl = `${import.meta.env.VITE_COUCHDB_HOST}/${dbName}`;
         const remoteDb = new PouchDB(remoteUrl, {
@@ -2550,8 +4397,23 @@ const ControllerInfoProvider = ({ children }: any) => {
             return fetch(url, opts);
           },
         });
+        lifecycle.remoteDatabase = remoteDb;
         recordStartupDiagnostic("bible", "remote-client.created");
-        if (!isCurrentSession()) return;
+        if (!isCurrentSession() || getPendingLocalDatabaseCleanup(dbName)) {
+          await localDb.close().catch(() => undefined);
+          await remoteDb.close().catch(() => undefined);
+          if (openingBibleDbRef.current === localDb) openingBibleDbRef.current = undefined;
+          forgetDatabaseLifecycle(lifecycle);
+          lifecycle = null;
+          if (getPendingLocalDatabaseCleanup(dbName)) {
+            reportPendingDatabaseCleanup(
+              sessionAtStart,
+              dbName,
+              "The database became unavailable before it could be adopted",
+            );
+          }
+          return;
+        }
 
         bibleSyncRef.current?.cancel();
         bibleReplicateRef.current?.cancel();
@@ -2610,11 +4472,13 @@ const ControllerInfoProvider = ({ children }: any) => {
         };
 
         const replicationOptions = REPLICATION_OPTIONS.bible;
+        const bibleLifecycle = lifecycle;
+        if (!bibleLifecycle) return;
         biblePullDiagnosticRun = beginStartupReplication("bible", {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
         });
-        bibleReplicateRef.current = remoteDb.replicate
+        const bibleReplication = remoteDb.replicate
           .to(localDb, { retry: true, ...replicationOptions })
           .on("change", (info) => {
             if (!isCurrentSession()) return;
@@ -2683,16 +4547,24 @@ const ControllerInfoProvider = ({ children }: any) => {
               setBibleDbProgress(100);
               setBibleDb(localDb);
               setIsBibleDbSetup(true);
+              bibleDbRef.current = localDb;
+              if (openingBibleDbRef.current === localDb) openingBibleDbRef.current = undefined;
+              bibleLifecycle.phase = "active";
               globalBibleDb = localDb;
               recordStartupDiagnostic("bible", "database-setup.ready", {
                 durationMs: Math.round(performance.now() - setupStartedAt),
               });
               if (isAuthenticatedSession) {
-                bibleSyncDb(localDb, remoteDb);
+                bibleSyncDb(localDb, remoteDb, bibleLifecycle);
               }
             },
           );
+        bibleReplicateRef.current = bibleReplication;
+        bibleLifecycle.replicationHandles.add(bibleReplication);
       } catch (error) {
+        acquiredLease?.release();
+        if (lifecycle?.database) lifecycle.phase = "recovery-pending";
+        else if (lifecycle) forgetDatabaseLifecycle(lifecycle);
         if (!isCurrentSession()) return;
         console.error(
           "Error preparing Bible database:",
@@ -2730,81 +4602,456 @@ const ControllerInfoProvider = ({ children }: any) => {
     hasCouchSession,
     bibleSyncDb,
     getCouchSession,
+    completePendingDatabaseCleanup,
     startupDiagnosticMode,
     isAuthenticatedSession,
     isGuestSession,
     databaseSessionKey,
+    localDatabaseCleanupVersion,
     biblePullRestartVersion,
+    reportPendingDatabaseCleanup,
     setBibleStartupFailure,
+    registerDatabaseLifecycle,
+    forgetDatabaseLifecycle,
+    databaseOwnerKey,
   ]);
 
-  const tearDownLocalDatabases = useCallback(async () => {
-    const mainDb = db;
-    const bibleDbInstance = bibleDb;
-    const contentOwnerAtTeardown = getActiveContentDatabaseOwner();
-    const contentDatabaseAtTeardown = contentOwnerAtTeardown
-      ? getContentDatabaseForOwner(contentOwnerAtTeardown)
-      : mainDb;
-    cancelSongV2CleanupMaintenance(mainDb);
-    if (contentDbRef.current === mainDb) contentDbRef.current = undefined;
-    // Invalidate auth-recovery continuations before cancelling handles or
-    // destroying the database owned by the previous church.
-    syncGenerationRef.current += 1;
-    if (syncTimeout) {
-      clearTimeout(syncTimeout);
-      syncTimeout = null;
+  const retireDatabaseLifecycle = useCallback((
+    lifecycle: ManagedLocalDatabaseLifecycle,
+    intent: DatabaseRetirementIntent,
+    updateReact = true,
+  ): Promise<boolean> => {
+    if (lifecycle.phase === "released") return Promise.resolve(true);
+    if (lifecycle.cleanupPromise) return lifecycle.cleanupPromise;
+
+    const database = lifecycle.database;
+    const wasExposed = lifecycle.phase === "active" || lifecycle.phase === "opening" ||
+      lifecycle.phase === "recovery-pending";
+    lifecycle.phase = "retiring";
+    const reason = intent.kind === "security-cleanup"
+      ? intent.reason
+      : "session-change";
+    if (wasExposed) {
+      if (lifecycle.kind === "content") {
+        if (databaseSessionRef.current === lifecycle.sessionKey) {
+          contentDatabaseLifetimeRef.current += 1;
+        }
+        syncGenerationRef.current += 1;
+      } else {
+        if (databaseSessionRef.current === lifecycle.sessionKey) {
+          bibleDatabaseLifetimeRef.current += 1;
+        }
+      }
     }
-    contentLiveSyncDiagnosticRunRef.current?.finish("cancelled");
-    contentLiveSyncDiagnosticRunRef.current = null;
-    await syncRef.current?.cancel();
-    await bibleSyncRef.current?.cancel();
-    await cancelInitialContentReplication();
-    await bibleReplicateRef.current?.cancel();
-    manualContentPullRef.current?.cancel();
-    contentSyncActivityRef.current?.release();
-    contentSyncActivityRef.current = null;
-    initialContentReplicationActivityRef.current?.release();
-    initialContentReplicationActivityRef.current = null;
-    manualContentPullActivityRef.current?.release();
-    manualContentPullActivityRef.current = null;
-    manualContentPullRef.current = null;
-    if (globalRemoteContentDb === remoteDbRef.current) {
-      globalRemoteContentDb = undefined;
+
+    if (lifecycle.recovery) {
+      const recovery = lifecycle.recovery;
+      recovery.retired = true;
+      recovery.abortController.abort();
+      recovery.resolveOutcome(false);
+      lifecycle.replicationHandles.forEach((handle) => {
+        try {
+          handle.cancel?.();
+        } catch {
+          // The recovery operation remains protected until it settles.
+        }
+      });
+      const operation = (async () => {
+        try {
+          const recoveryOperation = recovery.operation;
+          if (recoveryOperation) {
+            const stage = await waitForOperationStage(
+              recoveryOperation,
+              LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+            );
+            if (stage.status === "timed-out" && databaseSessionRef.current === lifecycle.sessionKey) {
+              reportPendingDatabaseCleanup(
+                lifecycle.sessionKey,
+                lifecycle.databaseName,
+                "Retired recovery is still waiting for accepted PouchDB work to settle",
+                lifecycle.cleanup,
+                "WorshipSync kept the local database closed while recovery settles. Reload after the database operation completes.",
+              );
+            }
+            await recoveryOperation.catch(() => false);
+          }
+          releaseDatabaseLifecycleLease(lifecycle);
+          let currentCleanup: PendingLocalDatabaseCleanup | null = null;
+          try {
+            currentCleanup = getPendingLocalDatabaseCleanup(lifecycle.databaseName);
+          } catch {
+            // A malformed barrier must remain fail-closed.
+          }
+          if (!currentCleanup) {
+            lifecycle.phase = "released";
+            managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+          } else if (intent.kind === "provider-unmount") {
+            lifecycle.phase = "released";
+            managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+          } else {
+            lifecycle.phase = "cleanup-pending";
+          }
+          return true;
+        } finally {
+          if (lifecycle.phase !== "released") lifecycle.cleanupPromise = null;
+        }
+      })();
+      lifecycle.cleanupPromise = operation;
+      return operation;
     }
-    remoteDbRef.current = null;
-    if (contentOwnerAtTeardown && contentDatabaseAtTeardown) {
-      await flushContentDatabaseBeforeTeardown(
-        contentOwnerAtTeardown,
-        contentDatabaseAtTeardown,
+
+    if (lifecycle.liveSyncTimer) {
+      clearTimeout(lifecycle.liveSyncTimer);
+      lifecycle.liveSyncTimer = null;
+    }
+
+    const isContentConsumerHandle = Boolean(database &&
+      (contentDbRef.current === database || globalDb === database));
+    const isBibleConsumerHandle = Boolean(database &&
+      (bibleDbRef.current === database || globalBibleDb === database));
+
+    if (database && lifecycle.kind === "content") {
+      cancelSongV2CleanupMaintenance(database);
+      if (contentDbRef.current === database) contentDbRef.current = undefined;
+      if (globalDb === database) {
+        globalDb = undefined;
+        setActiveContentDatabase(null);
+      }
+      if (globalRemoteContentDb === lifecycle.remoteDatabase) globalRemoteContentDb = undefined;
+      if (remoteDbRef.current === lifecycle.remoteDatabase) remoteDbRef.current = null;
+      if (isContentConsumerHandle) {
+        dbSessionRef.current = null;
+        if (updateReact) {
+          setDb(undefined);
+          setDbProgress(null);
+          setItemCacheHydratedFor(null);
+          dispatch(resetItemCache());
+          dispatch({ type: "RESET_INITIALIZATION" });
+          setIsDbSetup(false);
+          setReplicationPhaseState({
+            sessionKey: databaseSessionRef.current,
+            phase: "waiting",
+          });
+        }
+        if (contentLiveSyncDiagnosticRunRef.current) {
+          contentLiveSyncDiagnosticRunRef.current.finish("cancelled");
+          contentLiveSyncDiagnosticRunRef.current = null;
+        }
+        contentSyncActivityRef.current?.release();
+        contentSyncActivityRef.current = null;
+        initialContentReplicationActivityRef.current?.release();
+        initialContentReplicationActivityRef.current = null;
+        manualContentPullActivityRef.current?.release();
+        manualContentPullActivityRef.current = null;
+      }
+    }
+
+    if (database && lifecycle.kind === "bible") {
+      if (openingBibleDbRef.current === database) openingBibleDbRef.current = undefined;
+      if (bibleDbRef.current === database) bibleDbRef.current = undefined;
+      if (globalBibleDb === database) globalBibleDb = undefined;
+      if (isBibleConsumerHandle && updateReact) {
+        setBibleDb(undefined);
+        setBibleDbProgress(null);
+        setIsBibleDbSetup(false);
+      }
+    }
+
+    const handles = new Set(lifecycle.replicationHandles);
+    if (lifecycle.kind === "content" && isContentConsumerHandle) {
+      if (syncRef.current) handles.add(syncRef.current);
+      if (replicateRef.current) handles.add(replicateRef.current);
+      if (manualContentPullRef.current) handles.add(manualContentPullRef.current);
+    }
+    if (lifecycle.kind === "bible" && (isBibleConsumerHandle ||
+        openingBibleDbRef.current === database)) {
+      if (bibleSyncRef.current) handles.add(bibleSyncRef.current);
+      if (bibleReplicateRef.current) handles.add(bibleReplicateRef.current);
+    }
+
+    const cancelHandle = (handle: { cancel?: () => unknown }) =>
+      Promise.resolve().then(() => handle.cancel?.()).then(() => undefined);
+    const cancellationTasks: Promise<unknown>[] = [...handles]
+      .filter((handle) => handle !== lifecycle.initialReplication)
+      .map(cancelHandle);
+    if (lifecycle.cancelAcceptedWork) cancellationTasks.push(lifecycle.cancelAcceptedWork());
+    if (lifecycle.kind === "content") {
+      if (syncRef.current && handles.has(syncRef.current)) syncRef.current = null;
+      if (replicateRef.current && handles.has(replicateRef.current)) replicateRef.current = null;
+      if (manualContentPullRef.current && handles.has(manualContentPullRef.current)) {
+        manualContentPullRef.current = null;
+      }
+    } else {
+      if (bibleSyncRef.current && handles.has(bibleSyncRef.current)) bibleSyncRef.current = null;
+      if (bibleReplicateRef.current && handles.has(bibleReplicateRef.current)) bibleReplicateRef.current = null;
+    }
+
+    const privateDatabase = lifecycle.databaseName !== GUEST_DATABASE_NAME &&
+      lifecycle.databaseName !== "worship-sync-bibles-guest";
+    const operation = (async () => {
+      try {
+        let cleanup = lifecycle.cleanup;
+        if (privateDatabase && !cleanup && intent.kind === "security-cleanup") {
+          cleanup = await beginLocalDatabaseCleanup(
+            lifecycle.databaseName,
+            reason,
+            lifecycle.ownerKey,
+          );
+          lifecycle.cleanup = cleanup;
+        }
+
+        const cancellation = Promise.all(cancellationTasks);
+        const cancellationStage = await waitForOperationStage(
+          cancellation,
+          LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+        );
+        if (cancellationStage.status === "timed-out") {
+          recordStartupDiagnostic("content", "local-database.cleanup.cancel-pending", {
+            databaseName: lifecycle.databaseName,
+            lifecycle: lifecycle.id,
+          });
+          const sessionForDatabase =
+            lifecycle.databaseName === `worship-sync-${activeDatabaseKeyRef.current}` ||
+            lifecycle.databaseName === "worship-sync-bibles"
+              ? databaseSessionRef.current
+              : lifecycle.sessionKey;
+          reportPendingDatabaseCleanup(
+            sessionForDatabase,
+            lifecycle.databaseName,
+            "Database cancellation is still pending; cleanup remains protected until it settles",
+          );
+          await cancellation;
+        } else if (cancellationStage.status === "rejected") {
+          throw cancellationStage.error;
+        }
+
+        const retiredWriter = lifecycle.revisionWrites ??
+          (database && contentDbRef.current === database
+            ? initialContentRevisionWritesRef.current
+            : null);
+        if (retiredWriter) {
+          const writerSettled = await waitForRevisionWritesIdle(
+            retiredWriter,
+            LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+          );
+          if (!writerSettled) {
+            recordStartupDiagnostic("content", "local-write-retirement.teardown-pending", {
+              databaseName: lifecycle.databaseName,
+              lifecycle: lifecycle.id,
+            });
+            const sessionForDatabase =
+              lifecycle.databaseName === `worship-sync-${activeDatabaseKeyRef.current}` ||
+              lifecycle.databaseName === "worship-sync-bibles"
+                ? databaseSessionRef.current
+                : lifecycle.sessionKey;
+            reportPendingDatabaseCleanup(
+              sessionForDatabase,
+              lifecycle.databaseName,
+              "An accepted local write is still pending; the database remains protected until it settles",
+            );
+            await retiredWriter.whenIdle();
+          }
+        }
+
+        if (lifecycle.remoteDatabase) {
+          const remote = lifecycle.remoteDatabase;
+          const remoteClose = Promise.resolve().then(() => remote.close());
+          const remoteCloseStage = await waitForOperationStage(
+            remoteClose,
+            LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+          );
+          if (remoteCloseStage.status === "rejected") throw remoteCloseStage.error;
+          if (remoteCloseStage.status === "timed-out") await remoteClose;
+          if (lifecycle.remoteDatabase === remote) lifecycle.remoteDatabase = undefined;
+        }
+
+        if (lifecycle.kind === "content" && database) {
+          if (!lifecycle.contentOwner) {
+            throw new Error("The content database lifecycle has no captured save owner.");
+          }
+          const flush = flushContentDatabaseBeforeTeardown(lifecycle.contentOwner, database);
+          const flushStage = await waitForOperationStage(
+            flush,
+            LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+          );
+          if (flushStage.status === "rejected") throw flushStage.error;
+          if (flushStage.status === "timed-out") await flush;
+        }
+
+        if (privateDatabase && !cleanup && intent.kind === "provider-unmount") {
+          if (database) {
+            const close = Promise.resolve().then(() => database.close());
+            const closeStage = await waitForOperationStage(
+              close,
+              LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+            );
+            if (closeStage.status === "rejected") throw closeStage.error;
+            if (closeStage.status === "timed-out") await close;
+            if (lifecycle.database === database) lifecycle.database = undefined;
+          }
+          releaseDatabaseLifecycleLease(lifecycle);
+          lifecycle.phase = "released";
+          managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+          recordStartupDiagnostic("content", "local-database.provider-unmounted", {
+            databaseName: lifecycle.databaseName,
+            lifecycle: lifecycle.id,
+          });
+          return true;
+        }
+
+        if (privateDatabase && !cleanup) {
+          lifecycle.phase = "cleanup-pending";
+          return false;
+        }
+        if (privateDatabase && cleanup && !(await markLocalDatabaseCleanupReady(cleanup))) {
+          lifecycle.phase = "cleanup-pending";
+          return false;
+        }
+
+        lifecycle.phase = privateDatabase ? "cleanup-pending" : "retiring";
+        releaseDatabaseLifecycleLease(lifecycle);
+
+        if (privateDatabase && cleanup) {
+          const result = await withExclusiveLocalDatabaseLock(
+            lifecycle.databaseName,
+            LOCAL_DATABASE_WRITE_STALL_TIMEOUT_MS,
+            async () => {
+              const current = getPendingLocalDatabaseCleanup(lifecycle.databaseName);
+              if (!current) return true;
+              if (current.token !== cleanup!.token || current.status !== "ready-to-destroy") {
+                return false;
+              }
+              const destroy = (lifecycle.database ?? new PouchDB(lifecycle.databaseName)).destroy();
+              const stage = await waitForOperationStage(
+                destroy,
+                LOCAL_DATABASE_RECOVERY_STAGE_TIMEOUT_MS,
+              );
+              if (stage.status === "rejected") throw stage.error;
+              if (stage.status === "timed-out") await destroy;
+              // Remove this token while still holding the exclusive lock. A
+              // queued successor then observes that destruction already
+              // completed instead of destroying a newly opened database.
+              return finishLocalDatabaseCleanupUnderExclusiveLock(cleanup!);
+            },
+          );
+          if (!result.acquired || !result.value) {
+            const sessionForDatabase =
+              lifecycle.databaseName === `worship-sync-${activeDatabaseKeyRef.current}` ||
+              lifecycle.databaseName === "worship-sync-bibles"
+                ? databaseSessionRef.current
+                : lifecycle.sessionKey;
+            reportPendingDatabaseCleanup(
+              sessionForDatabase,
+              lifecycle.databaseName,
+              result.acquired
+                ? "Cleanup changed while this lifecycle was finishing"
+                : result.reason === "unsupported"
+                  ? "This browser can't coordinate safe cross-tab database cleanup"
+                  : "Another tab still owns the local database",
+            );
+            return false;
+          }
+          if (!result.value) {
+            const current = getPendingLocalDatabaseCleanup(lifecycle.databaseName);
+            if (current) {
+              reportPendingDatabaseCleanup(
+                databaseSessionRef.current,
+                lifecycle.databaseName,
+                "A newer cleanup record replaced this lifecycle before it could finish",
+              );
+              return false;
+            }
+          }
+        } else if (database) {
+          await database.destroy();
+        }
+
+        if (lifecycle.kind === "content" && initialContentRevisionWritesRef.current === lifecycle.revisionWrites) {
+          initialContentRevisionWritesRef.current = null;
+        }
+        lifecycle.phase = "released";
+        managedDatabaseLifecyclesRef.current.delete(lifecycle.id);
+        if (updateReact && databaseSessionRef.current === lifecycle.sessionKey) {
+          setLocalDatabaseCleanupVersion((version) => version + 1);
+        }
+        recordStartupDiagnostic("content", "local-database.cleanup.completed", {
+          databaseName: lifecycle.databaseName,
+          reason,
+          lifecycle: lifecycle.id,
+        });
+        return true;
+      } catch (error) {
+        lifecycle.phase = "cleanup-pending";
+        recordStartupDiagnostic("content", "local-database.cleanup.failed", {
+          databaseName: lifecycle.databaseName,
+          lifecycle: lifecycle.id,
+          error: sanitizeStartupDiagnostic(error),
+        });
+        const sessionForDatabase =
+          lifecycle.databaseName === `worship-sync-${activeDatabaseKeyRef.current}` ||
+          lifecycle.databaseName === "worship-sync-bibles"
+            ? databaseSessionRef.current
+            : lifecycle.sessionKey;
+        reportPendingDatabaseCleanup(
+          sessionForDatabase,
+          lifecycle.databaseName,
+          sanitizeStartupDiagnostic(error),
+        );
+        return false;
+      } finally {
+        if (lifecycle.phase !== "released") lifecycle.cleanupPromise = null;
+      }
+    })();
+    lifecycle.cleanupPromise = operation;
+    return operation;
+  }, [
+    dispatch,
+    releaseDatabaseLifecycleLease,
+    reportPendingDatabaseCleanup,
+  ]);
+
+  const tearDownLocalDatabases = useCallback(() => {
+    const ownerSessionAtTeardown = prevLocalDbIdentityRef.current ?? databaseSessionKey;
+    const cleanupReason = cleanupReasonRef.current;
+    cleanupReasonRef.current = "session-change";
+    const lifecycles = [...managedDatabaseLifecyclesRef.current.values()].filter(
+      (lifecycle) => lifecycle.sessionKey === ownerSessionAtTeardown &&
+        lifecycle.phase !== "released",
+    );
+
+    return Promise.all(lifecycles.map((lifecycle) =>
+      retireDatabaseLifecycle(lifecycle, { kind: "security-cleanup", reason: cleanupReason }),
+    )).then((results) => results.every(Boolean));
+  }, [databaseSessionKey, retireDatabaseLifecycle]);
+
+  useEffect(
+    () => subscribeToLocalDatabaseCleanup((cleanup, databaseName, error) => {
+      setLocalDatabaseCleanupVersion((version) => version + 1);
+      if (!cleanup && !error) return;
+      const affected = [...managedDatabaseLifecyclesRef.current.values()].filter(
+        (lifecycle) => lifecycle.databaseName === databaseName &&
+          lifecycle.phase !== "released",
       );
-    }
-    setGlobalContentDatabase(undefined);
-    globalBibleDb = undefined;
-    setDb(undefined);
-    setDbProgress(null);
-    setBibleDb(undefined);
-    setBibleDbProgress(null);
-    setReplicationPhaseState({
-      sessionKey: databaseSessionRef.current,
-      phase: "waiting",
-    });
-    dispatch({ type: "RESET_INITIALIZATION" });
-
-    if (mainDb) {
-      await mainDb.destroy().catch((e) => {
-        console.error(e);
+      affected.forEach((lifecycle) => {
+        if (cleanup) lifecycle.cleanup = cleanup;
+        void retireDatabaseLifecycle(
+          lifecycle,
+          { kind: "security-cleanup", reason: cleanup?.reason ?? "session-change" },
+        );
       });
-    }
-    if (bibleDbInstance) {
-      await bibleDbInstance.destroy().catch((e) => {
-        console.error(e);
-      });
-    }
-    setIsDbSetup(false);
-    setIsBibleDbSetup(false);
-  }, [db, bibleDb, dispatch, cancelInitialContentReplication]);
-
-  useEffect(() => {
+      if (error && affected.length === 0 &&
+          (databaseName === `worship-sync-${activeDatabaseKeyRef.current}` ||
+            databaseName === "worship-sync-bibles")) {
+        reportPendingDatabaseCleanup(
+          databaseSessionRef.current,
+          databaseName,
+          sanitizeStartupDiagnostic(error),
+        );
+      }
+    }),
+    [retireDatabaseLifecycle, reportPendingDatabaseCleanup],
+  );
+  useLayoutEffect(() => {
     const prev = prevLocalDbIdentityRef.current;
     if (prev === localDbIdentity) {
       return;
@@ -2824,6 +5071,27 @@ const ControllerInfoProvider = ({ children }: any) => {
       (prev !== null && localDbIdentity === null);
 
     if (needsTeardown) {
+      // A previous identity may still have an IndexedDB verification promise
+      // in flight. Its eventual completion cannot be allowed to keep the new
+      // session behind the old provider-level "setup complete" flag.
+      setDb(undefined);
+      setIsDbSetup(false);
+      setDbProgress(null);
+      try {
+        const previousParts = JSON.parse(prev ?? "null") as unknown[] | null;
+        const nextParts = JSON.parse(localDbIdentity ?? "null") as unknown[] | null;
+        const sameAccountScope = Boolean(
+          previousParts &&
+            nextParts &&
+            JSON.stringify(previousParts.slice(0, 6)) ===
+              JSON.stringify(nextParts.slice(0, 6)),
+        );
+        cleanupReasonRef.current = sameAccountScope
+          ? "permission-change"
+          : "session-change";
+      } catch {
+        cleanupReasonRef.current = "session-change";
+      }
       void tearDownLocalDatabases();
     }
 
@@ -2831,8 +5099,12 @@ const ControllerInfoProvider = ({ children }: any) => {
   }, [localDbIdentity, tearDownLocalDatabases]);
 
   const _logout = useCallback(async () => {
+    cleanupReasonRef.current = "logout";
     setLoginState?.("loading");
-    await tearDownLocalDatabases();
+    // The security barrier and local access retirement happen synchronously
+    // before the first storage wait. Authentication termination must not wait
+    // for a stalled IndexedDB transaction or physical database deletion.
+    void tearDownLocalDatabases();
     await logout?.();
   }, [logout, setLoginState, tearDownLocalDatabases]);
 
@@ -2843,46 +5115,53 @@ const ControllerInfoProvider = ({ children }: any) => {
     [login],
   );
 
-  useEffect(() => {
-    return () => {
-      // Auth recovery may still be awaiting session renewal or backoff.
-      // Prevent its continuation from reconnecting after provider unmount.
-      cancelSongV2CleanupMaintenance(contentDbRef.current);
-      syncGenerationRef.current += 1;
-      if (syncTimeout) {
-        clearTimeout(syncTimeout);
-        syncTimeout = null;
-      }
-      contentLiveSyncDiagnosticRunRef.current?.finish("cancelled");
-      contentLiveSyncDiagnosticRunRef.current = null;
-      syncRef.current?.cancel();
-      contentSyncActivityRef.current?.release();
-      contentSyncActivityRef.current = null;
-      initialContentReplicationActivityRef.current?.release();
-      initialContentReplicationActivityRef.current = null;
-      bibleSyncRef.current?.cancel();
-      void cancelInitialContentReplication();
-      bibleReplicateRef.current?.cancel();
-      manualContentPullRef.current?.cancel();
-      if (globalRemoteContentDb === remoteDbRef.current) {
-        globalRemoteContentDb = undefined;
-      }
-      remoteDbRef.current = null;
-      manualContentPullActivityRef.current?.release();
-      manualContentPullActivityRef.current = null;
-      manualContentPullRef.current = null;
-    };
-  }, [cancelInitialContentReplication]);
+  const scheduleProviderUnmountRetirement = useCallback((
+    mountGeneration: number,
+    lifecyclesByOwner: Map<number, ManagedLocalDatabaseLifecycle>,
+  ) => {
+    // Strict Mode replays effect cleanup/setup in the same turn. Let the new
+    // setup claim this generation before retiring real provider-owned work.
+    queueMicrotask(() => {
+      if (providerMountGenerationRef.current !== mountGeneration) return;
+      const lifecycles = [...lifecyclesByOwner.values()];
+      lifecycles.forEach((lifecycle) => {
+        void retireDatabaseLifecycle(
+          lifecycle,
+          { kind: "provider-unmount" },
+          false,
+        );
+      });
+    });
+  }, [retireDatabaseLifecycle]);
 
+  useEffect(() => {
+    const lifecyclesByOwner = managedDatabaseLifecyclesRef.current;
+    const mountGeneration = ++providerMountGenerationRef.current;
+    return () => scheduleProviderUnmountRetirement(mountGeneration, lifecyclesByOwner);
+  }, [scheduleProviderUnmountRetirement]);
+
+  const databaseCleanupBlocked = db ? isLocalDatabaseBlocked(db.name) : false;
+  const bibleDatabaseCleanupBlocked = bibleDb
+    ? isLocalDatabaseBlocked(bibleDb.name)
+    : false;
   const value = useMemo(
     () => ({
-      db: dbSessionRef.current === databaseSessionKey ? db : undefined,
+      db:
+        dbSessionRef.current === databaseSessionKey &&
+        db &&
+        !databaseCleanupBlocked
+          ? db
+          : undefined,
+      savedContentAvailable,
       bootstrapReady,
       canCreateBootstrapDocuments,
       cloud,
       updater: updater.current,
       isGuestSession,
-      bibleDb,
+      bibleDb:
+        bibleDb && !bibleDatabaseCleanupBlocked
+          ? bibleDb
+          : undefined,
       bibleDbProgress: currentBibleDbProgress,
       bibleStartupFailure: activeBibleStartupFailure,
       logout: _logout,
@@ -2900,6 +5179,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     [
       db,
       databaseSessionKey,
+      databaseCleanupBlocked,
+      savedContentAvailable,
+      bibleDatabaseCleanupBlocked,
       bootstrapReady,
       canCreateBootstrapDocuments,
       bibleDb,

@@ -9,6 +9,7 @@ import {
   DbStartupLoadingDetails,
   DbStartupFailurePanel,
   getStartupStageLabel,
+  isRecoveryStartupStage,
 } from "./DbStartupStatusUi";
 import Button from "../Button/Button";
 import type {
@@ -20,6 +21,7 @@ import type {
 
 type ControllerLoadingOverlayProps = {
   dbProgress?: number | null;
+  savedContentAvailable?: boolean;
   connectionStatus?: ConnectionStatus;
   startupInfo?: ControllerStartupInfo;
   subscribeToStartupActivity?: StartupActivitySubscription;
@@ -29,6 +31,7 @@ type ControllerLoadingOverlayProps = {
 
 const ControllerLoadingOverlay = ({
   dbProgress = null,
+  savedContentAvailable = false,
   connectionStatus,
   startupInfo,
   subscribeToStartupActivity,
@@ -62,15 +65,73 @@ const ControllerLoadingOverlay = ({
 
   if (dbProgress === 100) {
     if (!failure && connectionStatus?.status !== "retrying" && connectionStatus?.status !== "failed") return null;
+    const isFailure = Boolean(failure) || connectionStatus?.status === "failed";
     return (
       <div
-        role={connectionStatus?.status === "failed" ? "alert" : "status"}
-        className={`fixed top-0 inset-x-0 z-[60] border-b px-4 py-2 text-center text-sm text-white shadow-lg ${connectionStatus?.status === "failed" ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
+        role={isFailure ? "alert" : "status"}
+        className={`fixed top-0 inset-x-0 z-[60] border-b px-4 py-2 text-center text-sm text-white shadow-lg ${isFailure ? "border-red-400/40 bg-red-950" : "border-yellow-400/40 bg-yellow-950"}`}
       >
-        {connectionStatus?.message ||
+        {(connectionStatus?.status === "failed" && connectionStatus.message) ||
+          failure?.message || connectionStatus?.message ||
           (connectionStatus?.status === "failed"
             ? "Sync stopped. Check your connection and reload to try again."
             : "Sync is reconnecting. New changes may be delayed.")}
+      </div>
+    );
+  }
+
+  if (savedContentAvailable) {
+    if (failure) {
+      return (
+        <div
+          role="alert"
+          data-testid="saved-content-startup-status"
+          className="fixed inset-x-0 top-0 z-[60] flex items-center justify-center gap-3 border-b border-red-400/40 bg-red-950 px-4 py-2 text-sm text-white shadow-lg"
+        >
+          <span>{failure.message}</span>
+          <Button
+            onClick={() => window.location.reload()}
+            variant="cta"
+            padding="px-3 py-1"
+          >
+            Reload WorshipSync
+          </Button>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        role="status"
+        data-testid="saved-content-startup-status"
+        className="fixed inset-x-0 top-0 z-[60] flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b border-yellow-400/40 bg-yellow-950 px-4 py-2 text-center text-sm text-white shadow-lg"
+      >
+        <span>Saved content is available while WorshipSync finishes startup.</span>
+        {currentStartupInfo.stage === "synchronizing-database-content" &&
+          dbProgress !== null && (
+            <span>Database sync: {dbProgress}%</span>
+          )}
+        {currentStartupInfo.stage === "processing-content-locally" && (
+          <span>Processing incoming database content locally.</span>
+        )}
+        {isRecoveryStartupStage(currentStartupInfo.stage) && (
+          <span>{getStartupStageLabel(currentStartupInfo.stage)}.</span>
+        )}
+        {connectionStatus?.status === "retrying" && (
+          <span>Reconnecting to the server. WorshipSync will automatically try again.</span>
+        )}
+        {showSlowStartupMessage && connectionStatus?.status !== "retrying" && (
+          <>
+            <span>WorshipSync hasn&apos;t reported progress for a while. You can retry startup.</span>
+            <Button
+              onClick={() => window.location.reload()}
+              variant="cta"
+              padding="px-3 py-1"
+            >
+              Retry startup
+            </Button>
+          </>
+        )}
       </div>
     );
   }
@@ -100,7 +161,20 @@ const ControllerLoadingOverlay = ({
                 Reconnecting to the server… WorshipSync will automatically try again.
               </p>
             )}
-            {dbProgress !== null && dbProgress < 100 && (
+            {dbProgress !== null && dbProgress < 100 &&
+              currentStartupInfo.stage === "processing-content-locally" && (
+              <p role="status" className="text-xs text-gray-300">
+                Processing incoming database content locally.
+              </p>
+            )}
+            {isRecoveryStartupStage(currentStartupInfo.stage) && (
+              <p role="status" className="text-xs text-gray-300">
+                {getStartupStageLabel(currentStartupInfo.stage)}.
+              </p>
+            )}
+            {dbProgress !== null && dbProgress < 100 &&
+              currentStartupInfo.stage !== "processing-content-locally" &&
+              !isRecoveryStartupStage(currentStartupInfo.stage) && (
               <p className="text-xs text-gray-400">
                 Database sync: {dbProgress}%
               </p>

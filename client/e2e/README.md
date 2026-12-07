@@ -1,3 +1,7 @@
+# Local database ownership multi-tab regression
+
+From `client/`, run `npm run test:e2e:local-database-ownership`. The suite bundles the production `localDatabaseOwnership` module into a local Chromium fixture, opens two pages in one browser context, and exercises simultaneous cleanup-token registration, shared-lease blocking, ready/finish transitions under an exclusive lock, successor admission, and the failed-recovery finalization race where a second tab remains blocked until the first tab's protected operation settles. It uses disposable database names in local storage, needs the existing root Playwright dependency and Chromium, and requires no account or server.
+
 # Schedules performance browser check
 
 From the repository root, `npm run test:e2e:all` includes all authenticated Playwright and standalone client browser suites, including this performance check. See [aggregate test commands](../../docs/testing/aggregate-test-commands.md) for the complete inventory and reporting behavior.

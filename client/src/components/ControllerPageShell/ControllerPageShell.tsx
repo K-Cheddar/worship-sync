@@ -15,6 +15,7 @@ type ControllerPageShellProps = {
   user?: string;
   churchName?: string;
   dbProgress?: number | null;
+  savedContentAvailable?: boolean;
   connectionStatus?: ConnectionStatus;
   startupInfo?: ControllerStartupInfo;
   subscribeToStartupActivity?: StartupActivitySubscription;
@@ -30,6 +31,7 @@ const ControllerPageShell = ({
   user,
   churchName,
   dbProgress,
+  savedContentAvailable = false,
   connectionStatus,
   startupInfo,
   subscribeToStartupActivity,
@@ -40,6 +42,8 @@ const ControllerPageShell = ({
   layoutRef,
 }: ControllerPageShellProps) => {
   const isStartupLoading = dbProgress !== 100;
+  const isSavedContentReadOnly =
+    startupInfo?.failure?.savedContentAvailable === true;
 
   return (
     <ThumbnailPreviewModeProvider>
@@ -54,6 +58,7 @@ const ControllerPageShell = ({
       >
         <ControllerLoadingOverlay
           dbProgress={dbProgress}
+          savedContentAvailable={savedContentAvailable}
           connectionStatus={connectionStatus}
           startupInfo={startupInfo}
           subscribeToStartupActivity={subscribeToStartupActivity}
@@ -62,7 +67,7 @@ const ControllerPageShell = ({
         />
         <div
           data-testid="controller-interaction-layer"
-          inert={isStartupLoading}
+          inert={isStartupLoading || isSavedContentReadOnly}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           <Toolbar

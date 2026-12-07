@@ -14,6 +14,7 @@ import { itemListSlice } from "../store/itemListSlice";
 import { itemListsSlice } from "../store/itemListsSlice";
 import { PREFERENCES_POUCH_ID, QUICK_LINKS_POUCH_ID, MONITOR_SETTINGS_POUCH_ID, getControllerMediaRouteFoldersDocId } from "../types";
 import type { ItemList } from "../types";
+import { setTestLockManager, TestLockManager } from "../test/mocks/lockManager";
 
 const mockDocs = new Map<string, Record<string, unknown>>();
 const mockPut = jest.fn(async (doc: Record<string, unknown>) => {
@@ -27,6 +28,8 @@ const mockGet = jest.fn(async (id: string) => {
 });
 const mockPulls: Array<{ emit: (event: string, value?: unknown) => void }> = [];
 const mockChangeFeeds: Array<{ emit: (event: string, value?: unknown) => void }> = [];
+let nextTestChurchId = 0;
+let currentTestChurchId = "";
 const applicationPuts = () => mockPut.mock.calls.filter(([doc]) => !String(doc._id).startsWith("_local/"));
 // The default Jest mapper replaces controllerInfo for component tests. These
 // consumers must share the actual provider/context to exercise early DB access.
@@ -103,18 +106,35 @@ const seedSaved = () => {
   const routeId = getControllerMediaRouteFoldersDocId("presentation");
   mockDocs.set(routeId, { _id: routeId, controllerProfileId: "presentation", mediaRouteFolders: { "controller-default": "saved-folder" } });
 };
-const mount = () => render(<Provider store={store}><GlobalInfoContext.Provider value={createMockGlobalContext({ firebaseDb: undefined }) as never}>
+const mount = () => render(<Provider store={store}><GlobalInfoContext.Provider value={createMockGlobalContext({
+  firebaseDb: undefined,
+  churchId: currentTestChurchId,
+  database: currentTestChurchId,
+}) as never}>
   <MemoryRouter initialEntries={["/controller"]}><ToastProvider><ControllerInfoProvider><Consumers /></ControllerInfoProvider></ToastProvider></MemoryRouter>
 </GlobalInfoContext.Provider></Provider>);
 
 describe("controller bootstrap production consumers", () => {
+  let previousLocksDescriptor: PropertyDescriptor | undefined;
+
   beforeEach(() => {
+    previousLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+    setTestLockManager(new TestLockManager() as unknown as LockManager);
     store.dispatch({ type: "RESET" });
     mockDocs.clear(); mockPut.mockClear(); mockGet.mockClear(); mockPulls.length = 0;
     mockChangeFeeds.length = 0;
-    globalFireDbInfo.churchId = "church-1";
+    currentTestChurchId = `controller-bootstrap-${++nextTestChurchId}`;
+    globalFireDbInfo.churchId = currentTestChurchId;
     global.fetch = jest.fn().mockResolvedValue({ headers: { get: () => "application/json" }, json: async () => ({ success: true }) });
     global.BroadcastChannel = jest.fn(() => ({ close: jest.fn(), postMessage: jest.fn(), addEventListener: jest.fn(), removeEventListener: jest.fn() })) as unknown as typeof BroadcastChannel;
+  });
+
+  afterEach(() => {
+    if (previousLocksDescriptor) {
+      Object.defineProperty(navigator, "locks", previousLocksDescriptor);
+    } else {
+      delete (navigator as unknown as Record<string, unknown>).locks;
+    }
   });
   it("shows delayed remote outlines, details, preferences and scoped routes without navigation or default writes", async () => {
     mount();
