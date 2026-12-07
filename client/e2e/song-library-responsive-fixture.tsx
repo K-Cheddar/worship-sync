@@ -163,6 +163,7 @@ const Fixture = () => {
   const [searchValue, setSearchValue] = useState("");
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [songForPlan, setSongForPlan] = useState<DBItem | null>(null);
+  const [songDetailsOpen, setSongDetailsOpen] = useState(false);
   const usageContext: LibraryUsageContext = standalone
     ? "standalone-song-library"
     : "controller-item-library";
@@ -203,13 +204,14 @@ const Fixture = () => {
                       libraryFilter={standalone ? "timer" : libraryFilter}
                       onLibraryFilterChange={standalone ? undefined : setLibraryFilter}
                       hideHeading={standalone}
+                      onSongDetailsVisibilityChange={standalone ? setSongDetailsOpen : undefined}
                       onAddSongToServicePlan={globalInfo.canEditServices ? setSongForPlan : undefined}
                     />
                   )}
                 </div>
                 {standalone && !creationMode ? (
                   <GlobalInfoContext.Provider value={{ ...globalInfo, loginState: "success", canViewServices: true } as any}>
-                    <PrimaryNavigation />
+                    <PrimaryNavigation hidden={songDetailsOpen || Boolean(songForPlan)} />
                   </GlobalInfoContext.Provider>
                 ) : null}
                 <AddSongToServicePlanDialog

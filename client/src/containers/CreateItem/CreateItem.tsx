@@ -185,6 +185,7 @@ const CreateItem = ({
   drawerPortalContainer,
 }: CreateItemProps = {}) => {
   const isEmbedded = variant === "embedded";
+  const isStandaloneSongLibraryCreate = isEmbedded && embeddedType === "song" && draftContext === "song-library";
   const createItemDraft = useSelector((state: RootState) => state.createItem);
   const reduxStore = useStore<RootState>();
   const list = useSelector(selectItemEntries);
@@ -238,6 +239,8 @@ const CreateItem = ({
   const [isImportingLyrics, setIsImportingLyrics] = useState(false);
   const [mobileSongTab, setMobileSongTab] =
     useState<MobileSongTab>("create");
+  const lyricsEntryRef = useRef<HTMLTextAreaElement>(null);
+  const [creationMethodNotice, setCreationMethodNotice] = useState("");
   // Seeded from the controller in front of the operator, so a new item lands on
   // that controller's screens rather than the presentation controller's.
   const displayOutputsForCreate = useSelector(selectDisplayOutputs);
@@ -1268,6 +1271,50 @@ const CreateItem = ({
   const customTextLabel = isEmbedded ? "Text" : "Text (optional)";
   const isCompactCustomText = selectedType === "free" && !isEmbedded;
 
+  const songTxtImportControl = (
+    <SongTxtImport
+      key={`${createItemDraft.draftId}:${db?.name ?? "local"}`}
+      hasDraft={Boolean(itemName.trim() || text.trim() || songArtist.trim() || songAlbum.trim() || songMetadata)}
+      disabled={!canCreateSongContent}
+      buttonVariant={isStandaloneSongLibraryCreate ? "secondary" : "primary"}
+      onApply={imported => {
+        updateCreateItemDraft({
+          name: imported.title,
+          text: imported.lyrics,
+          songArtist: imported.metadata.artistName,
+          songAlbum: "",
+          songMetadata: imported.metadata,
+          lyricsImportCandidates: [],
+          lyricsImportError: "",
+        });
+        setDuplicateReview(false);
+      }}
+    />
+  );
+
+  const enterOrPasteLyrics = () => {
+    setCreationMethodNotice("");
+    setMobileSongTab("create");
+    window.requestAnimationFrame(() => {
+      const lyricsEntry = lyricsEntryRef.current;
+      lyricsEntry?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      lyricsEntry?.focus({ preventScroll: true });
+    });
+  };
+
+  const findLyricsOnline = () => {
+    setMobileSongTab("create");
+    if (!itemName.trim()) {
+      setCreationMethodNotice("Enter a song name first, then search online for lyrics.");
+      const titleInput = document.getElementById("create-song-name");
+      titleInput?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      titleInput?.focus({ preventScroll: true });
+      return;
+    }
+    setCreationMethodNotice("");
+    void importLyricsFromLrclib();
+  };
+
   const lyricsImportPanel = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-x-hidden">
       <div className="flex items-start justify-between gap-2">
@@ -1787,6 +1834,22 @@ const CreateItem = ({
             {heading}
           </h2>
         ) : null}
+        {isStandaloneSongLibraryCreate && selectedType === "song" ? (
+          <section aria-label="Song creation methods" className="mx-4 mb-1 shrink-0 border-b border-gray-700 pb-3">
+            <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-gray-400">Start your song</p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <Button type="button" variant="secondary" className="min-h-11 justify-center" disabled={!canCreateSongContent} onClick={enterOrPasteLyrics}>
+                Enter or paste lyrics
+              </Button>
+              <Button type="button" variant="secondary" className="min-h-11 justify-center" disabled={!canCreateSongContent || isImportingLyrics} onClick={findLyricsOnline}>
+                {isImportingLyrics ? "Searching online…" : "Find lyrics online"}
+              </Button>
+              <div className="min-w-0">{songTxtImportControl}</div>
+            </div>
+            <p className="mt-2 text-xs text-gray-400">Online and TXT lyrics return to this form for review before you create the song.</p>
+            {creationMethodNotice ? <p className="mt-2 text-sm text-amber-200" role="status">{creationMethodNotice}</p> : null}
+          </section>
+        ) : null}
         <div
           className={cn(
             "flex min-h-0 w-full min-w-0 flex-1 flex-col gap-3 overflow-x-hidden px-4 pb-2 pt-2",
@@ -1829,6 +1892,7 @@ const CreateItem = ({
           >
             <div className="flex shrink-0 flex-col gap-2">
               <Input
+                id={isStandaloneSongLibraryCreate ? "create-song-name" : undefined}
                 value={itemName}
                 onChange={(val) => updateCreateItemDraft({ name: val as string })}
                 label={selectedType === "song" ? "Song name" : "Item Name"}
@@ -1921,33 +1985,24 @@ const CreateItem = ({
                   </div>
                 </div>
                 <div className="space-y-2 rounded-md p-3">
-                  <SongTxtImport
-                    key={`${createItemDraft.draftId}:${db?.name ?? "local"}`}
-                    hasDraft={Boolean(itemName.trim() || text.trim() || songArtist.trim() || songAlbum.trim() || songMetadata)}
-                    disabled={!canCreateSongContent}
-                    onApply={imported => {
-                      updateCreateItemDraft({
-                        name: imported.title, text: imported.lyrics,
-                        songArtist: imported.metadata.artistName, songAlbum: "",
-                        songMetadata: imported.metadata,
-                        lyricsImportCandidates: [], lyricsImportError: "",
-                      });
-                      setDuplicateReview(false);
-                    }}
-                  />
-                  <Button
-                    variant="primary"
-                    className="w-full justify-center"
-                    svg={Import}
-                    color="#22d3ee"
-                    onClick={importLyricsFromLrclib}
-                    disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
-                  >
-                    {isImportingLyrics ? "Searching online..." : "Find lyrics online"}
-                  </Button>
-                  <p className="text-xs text-gray-400">
-                    Search by song name, artist, and album. Review results before adding lyrics, or paste lyrics below.
-                  </p>
+                  {!isStandaloneSongLibraryCreate ? songTxtImportControl : null}
+                  {!isStandaloneSongLibraryCreate ? (
+                    <>
+                      <Button
+                        variant="primary"
+                        className="w-full justify-center"
+                        svg={Import}
+                        color="#22d3ee"
+                        onClick={importLyricsFromLrclib}
+                        disabled={!canCreateSongContent || !itemName.trim() || isImportingLyrics}
+                      >
+                        {isImportingLyrics ? "Searching online..." : "Find lyrics online"}
+                      </Button>
+                      <p className="text-xs text-gray-400">
+                        Search by song name, artist, and album. Review results before adding lyrics, or paste lyrics below.
+                      </p>
+                    </>
+                  ) : null}
                   {songMetadata && (
                     <p className="text-sm text-cyan-300">
                       Imported: {songMetadata.artistName} -{" "}
@@ -1963,6 +2018,8 @@ const CreateItem = ({
 
             {!hideFreeFormPasteText && (selectedType === "song" || selectedType === "free") && (
               <TextArea
+                {...(selectedType === "song" ? { id: "create-song-lyrics" } : {})}
+                ref={selectedType === "song" ? lyricsEntryRef : undefined}
                 textareaClassName={
                   isCompactCustomText
                     ? "min-h-24 max-h-[40vh] overflow-y-auto rounded-md"

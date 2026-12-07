@@ -5,6 +5,9 @@ import type { ServicePlan, ServicePlanPayload } from "../../types/servicePlan";
 import {
   attachSongToServicePlan,
   createServicePlanSongAttachmentIntent,
+  findServicePlanSongAttachment,
+  ServicePlanSongAttachmentError,
+  type ServicePlanSongAttachmentDestination,
   type ServicePlanSongQuickAttachDependencies,
 } from "./servicePlanSongQuickAttach";
 
@@ -23,17 +26,21 @@ const plan = (overrides: Partial<ServicePlan> = {}): ServicePlan => ({
   date: "2026-12-20",
   name: "Sunday Worship",
   revision: 3,
-  sections: [{
-    id: "music",
-    name: "Music",
-    phase: "main",
-    elements: [],
-  }],
+  sections: [{ id: "music", name: "Music", phase: "main", elements: [] }],
   ...overrides,
 });
 
-const makeIntent = (sectionId = "music") =>
-  createServicePlanSongAttachmentIntent("church-1", "plan-1", sectionId, () => "stable-id");
+let idSequence = 0;
+const makeIntent = (
+  destination: ServicePlanSongAttachmentDestination = { kind: "existing-section", sectionId: "music" },
+) => createServicePlanSongAttachmentIntent(
+  "owner-1",
+  "church-1",
+  "plan-1",
+  song._id,
+  destination,
+  () => `stable-id-${++idSequence}`,
+);
 
 const dependencies = (
   overrides: Partial<ServicePlanSongQuickAttachDependencies> = {},
@@ -48,30 +55,75 @@ const dependencies = (
 });
 
 describe("attachSongToServicePlan", () => {
-  it("adds a saved library reference as a new item in the selected section", async () => {
-    const api = dependencies();
+  beforeEach(() => { idSequence = 0; });
+
+  it("adds one saved library reference inside the selected section with the existing payload fields", async () => {
+    const sourceImport = {
+      source: "servicePlanning" as const,
+      sourceUrl: "https://serviceplanning.example/plans/1",
+      loadedAt: "2026-01-01T00:00:00.000Z",
+      planLabel: "Imported plan",
+      accountLabel: "Original account",
+      importedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const section = {
+      id: "music",
+      name: "Music",
+      phase: "main" as const,
+      sourcePlanningManaged: true,
+      elements: [{
+        id: "existing-item",
+        type: "free" as const,
+        title: plainTextToRichText("Welcome"),
+        notes: plainTextToRichText("Band: Tune in"),
+      }],
+    };
+    const original = plan({
+      serviceIds: ["service-1", "service-2"],
+      groupId: "combined-service",
+      startsAt: "2026-12-20T15:00:00.000Z",
+      timezone: "America/New_York",
+      sourceImport,
+      clonedFromPlanKey: "template-plan",
+      sections: [section],
+    });
+    const api = dependencies({ loadPlan: jest.fn(async () => ({ success: true, servicePlan: original })) });
     const intent = makeIntent();
     const savedPlan = await attachSongToServicePlan(song, intent, api);
 
     expect(api.savePlan).toHaveBeenCalledWith("church-1", "plan-1", expect.objectContaining({
       baseRevision: 3,
       saveOperationId: intent.operationId,
+      serviceId: "service-1",
+      serviceIds: ["service-1", "service-2"],
+      groupId: "combined-service",
+      date: original.date,
+      name: original.name,
+      startsAt: original.startsAt,
+      timezone: original.timezone,
+      sourceImport,
+      clonedFromPlanKey: "template-plan",
       sections: [expect.objectContaining({
         id: "music",
-        elements: [expect.objectContaining({
-          id: intent.elementId,
-          title: plainTextToRichText(song.name),
-          songRefs: [expect.objectContaining({
-            id: intent.referenceId,
-            kind: "library",
-            songId: song._id,
-            songName: song.name,
-            key: "G",
-          })],
-        })],
+        sourcePlanningManaged: true,
+        elements: [
+          section.elements[0],
+          expect.objectContaining({
+            id: intent.elementId,
+            title: plainTextToRichText(song.name),
+            songRefs: [expect.objectContaining({
+              id: intent.referenceId,
+              kind: "library",
+              songId: song._id,
+              songName: song.name,
+              key: "G",
+            })],
+          }),
+        ],
       })],
     }));
     expect(savedPlan.revision).toBe(4);
+    expect(original.sections).toEqual([section]);
   });
 
   it("rebases once after a revision conflict and preserves another editor's section", async () => {
@@ -99,13 +151,13 @@ describe("attachSongToServicePlan", () => {
     const saved = await attachSongToServicePlan(song, makeIntent(), dependencies({ loadPlan, savePlan }));
 
     expect(savePlan).toHaveBeenCalledTimes(2);
-    const rebasedPayload = savePlan.mock.calls[1][2];
+    const rebasedPayload = jest.mocked(savePlan).mock.calls[1][2];
     expect(rebasedPayload.baseRevision).toBe(4);
     expect(rebasedPayload.sections[1]).toEqual(latest.sections[1]);
     expect(saved.revision).toBe(5);
   });
 
-  it("recognizes the same occurrence after a lost save response", async () => {
+  it("reconciles an uncertain save against the same stable reference", async () => {
     const intent = makeIntent();
     const committed = plan({
       revision: 4,
@@ -131,13 +183,13 @@ describe("attachSongToServicePlan", () => {
     expect(savePlan).toHaveBeenCalledTimes(1);
   });
 
-  it("reuses the same occurrence IDs when retrying after a failed save with no commit", async () => {
+  it("keeps all occurrence IDs after a definite pre-commit failure and retry", async () => {
     const intent = makeIntent();
     const submittedPayloads: (ServicePlanPayload & { saveOperationId?: string })[] = [];
     const api = dependencies({
       savePlan: jest.fn(async (_churchId: string, _planKey: string, payload: ServicePlanPayload & { saveOperationId?: string }) => {
         submittedPayloads.push(payload);
-        if (submittedPayloads.length === 1) throw new Error("Connection failed before save");
+        if (submittedPayloads.length === 1) throw new AuthApiError("Permission changed", { status: 403 });
         return {
           success: true,
           servicePlan: plan({ sections: payload.sections, revision: 4 }),
@@ -145,27 +197,90 @@ describe("attachSongToServicePlan", () => {
       }),
     });
 
-    await expect(attachSongToServicePlan(song, intent, api)).rejects.toThrow("Connection failed before save");
+    await expect(attachSongToServicePlan(song, intent, api)).rejects.toMatchObject({ outcome: "pre-commit-failure" });
     const saved = await attachSongToServicePlan(song, intent, api);
 
     expect(saved.revision).toBe(4);
     expect(submittedPayloads).toHaveLength(2);
     expect(submittedPayloads.map((payload) => payload.saveOperationId)).toEqual([intent.operationId, intent.operationId]);
-    expect(submittedPayloads.map((payload) => payload.sections[0].elements[0].id)).toEqual([intent.elementId, intent.elementId]);
-    expect(submittedPayloads.map((payload) => payload.sections[0].elements[0].songRefs?.[0].id)).toEqual([intent.referenceId, intent.referenceId]);
+    expect(submittedPayloads.map((payload) => payload.sections[0].elements.at(-1)?.id)).toEqual([intent.elementId, intent.elementId]);
+    expect(submittedPayloads.map((payload) => payload.sections[0].elements.at(-1)?.songRefs?.[0].id))
+      .toEqual([intent.referenceId, intent.referenceId]);
   });
 
-  it("does not report success when neither the save response nor latest plan contains the song", async () => {
-    const api = dependencies({
-      savePlan: jest.fn(async () => ({ success: true, servicePlan: plan() })),
+  it("creates the Service section only for an explicitly empty-plan destination", async () => {
+    const emptyPlan = plan({ sections: [] });
+    const loadPlan = jest.fn(async () => ({ success: true, servicePlan: emptyPlan }));
+    const api = dependencies({ loadPlan });
+    const intent = makeIntent({ kind: "initially-empty-plan", sectionId: "" });
+
+    await attachSongToServicePlan(song, intent, api);
+
+    const payload = jest.mocked(api.savePlan).mock.calls[0][2];
+    expect(payload.sections[0]).toMatchObject({
+      id: intent.sectionId,
+      name: "Service",
+      elements: [expect.objectContaining({ id: intent.elementId })],
     });
-
-    await expect(attachSongToServicePlan(song, makeIntent(), api))
-      .rejects.toThrow(/without confirming the song/i);
-    expect(api.loadPlan).toHaveBeenCalledTimes(2);
   });
 
-  it("does not save after the active account or church changes during the read", async () => {
+  it.each([
+    ["while other sections remain", [
+      { id: "reading", name: "Reading", elements: [] },
+    ]],
+    ["leaving the plan empty", []],
+  ])("does not recreate a deleted selected section %s", async (_label, remainingSections) => {
+    const latest = plan({ revision: 4, sections: remainingSections });
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: plan({
+        sections: [plan().sections[0], { id: "reading", name: "Reading", elements: [] }],
+      }) })
+      .mockResolvedValueOnce({ success: true, servicePlan: latest });
+    const savePlan = jest.fn().mockRejectedValue(new AuthApiError("Revision changed", { status: 409 }));
+
+    await expect(attachSongToServicePlan(song, makeIntent(), dependencies({ loadPlan, savePlan })))
+      .rejects.toMatchObject({ outcome: "destination-invalidated" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a new section choice when another planner adds sections to an initially empty plan", async () => {
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: plan({ sections: [] }) })
+      .mockResolvedValueOnce({ success: true, servicePlan: plan({ revision: 4 }) });
+    const savePlan = jest.fn().mockRejectedValue(new AuthApiError("Revision changed", { status: 409 }));
+
+    await expect(attachSongToServicePlan(
+      song,
+      makeIntent({ kind: "initially-empty-plan", sectionId: "" }),
+      dependencies({ loadPlan, savePlan }),
+    )).rejects.toMatchObject({ outcome: "destination-invalidated" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a new occurrence when an unresolved earlier reference appears", async () => {
+    const earlier = makeIntent();
+    const later = makeIntent({ kind: "existing-section", sectionId: "reading" });
+    const currentPlan = plan({
+      sections: [{
+        id: "music",
+        name: "Music",
+        elements: [{
+          id: earlier.elementId,
+          type: "song",
+          title: plainTextToRichText(song.name),
+          songRefs: [{ id: earlier.referenceId, kind: "library", songId: song._id, songName: song.name }],
+        }],
+      }, { id: "reading", name: "Reading", elements: [] }],
+    });
+    const api = dependencies({ loadPlan: jest.fn(async () => ({ success: true, servicePlan: currentPlan })) });
+
+    const saved = await attachSongToServicePlan(song, later, api, { priorReferenceIds: [earlier.referenceId] });
+
+    expect(findServicePlanSongAttachment(saved, song._id, [earlier.referenceId])?.sectionName).toBe("Music");
+    expect(api.savePlan).not.toHaveBeenCalled();
+  });
+
+  it("does not write when the selected plan read completes after its owner retires", async () => {
     let ownerIsCurrent = true;
     const loadPlan = jest.fn(async () => {
       ownerIsCurrent = false;
@@ -177,23 +292,14 @@ describe("attachSongToServicePlan", () => {
       loadPlan,
       savePlan: savePlan as never,
       isOwnerCurrent: () => ownerIsCurrent,
-    }))).rejects.toThrow(/account or church changed/i);
+    }))).rejects.toMatchObject({ outcome: "owner-retired" });
     expect(savePlan).not.toHaveBeenCalled();
   });
 
-  it("uses the existing Service section when an empty plan needs a destination", async () => {
-    const emptyPlan = plan({ sections: [] });
-    const loadPlan = jest.fn(async () => ({ success: true, servicePlan: emptyPlan }));
-    const api = dependencies({ loadPlan });
-    const intent = makeIntent("");
-
-    await attachSongToServicePlan(song, intent, api);
-
-    const payload = jest.mocked(api.savePlan).mock.calls[0][2];
-    expect(payload.sections[0]).toMatchObject({
-      id: intent.sectionId,
-      name: "Service",
-      elements: [expect.objectContaining({ id: intent.elementId })],
-    });
+  it("does not treat a different song identity as the original attachment", async () => {
+    const intent = makeIntent();
+    const otherSong = { ...song, _id: "song-2" };
+    await expect(attachSongToServicePlan(otherSong, intent, dependencies()))
+      .rejects.toBeInstanceOf(ServicePlanSongAttachmentError);
   });
 });

@@ -1,4 +1,5 @@
 import {
+  AuthApiError,
   getServicePlan,
   saveServicePlan,
 } from "../../api/auth";
@@ -18,9 +19,17 @@ import {
 } from "./servicePlanDraftUtils";
 import { getServicePlanSongReferencesUpdate } from "./servicePlanSongAttachmentUtils";
 
+export type ServicePlanSongAttachmentDestination =
+  | { kind: "existing-section"; sectionId: string }
+  | { kind: "initially-empty-plan"; sectionId: string };
+
 export type ServicePlanSongAttachmentIntent = {
+  ownerKey: string;
   churchId: string;
   planKey: string;
+  songId: string;
+  destination: ServicePlanSongAttachmentDestination;
+  /** Materialized section ID, including the generated ID for an empty plan. */
   sectionId: string;
   elementId: string;
   referenceId: string;
@@ -28,58 +37,146 @@ export type ServicePlanSongAttachmentIntent = {
 };
 
 export const createServicePlanSongAttachmentIntent = (
+  ownerKey: string,
   churchId: string,
   planKey: string,
-  sectionId: string,
+  songId: string,
+  destination: ServicePlanSongAttachmentDestination,
   createId: () => string,
-): ServicePlanSongAttachmentIntent => ({
-  churchId,
-  planKey,
-  sectionId: sectionId || `section-${createId()}`,
-  elementId: `song-item-${createId()}`,
-  referenceId: `song-ref-${createId()}`,
-  operationId: `song-attach-${createId()}`,
-});
+): ServicePlanSongAttachmentIntent => {
+  const sectionId = destination.kind === "initially-empty-plan"
+    ? `section-${createId()}`
+    : destination.sectionId;
+  return {
+    ownerKey,
+    churchId,
+    planKey,
+    songId,
+    destination: { ...destination, sectionId },
+    sectionId,
+    elementId: `song-item-${createId()}`,
+    referenceId: `song-ref-${createId()}`,
+    operationId: `song-attach-${createId()}`,
+  };
+};
+
+export type ServicePlanSongAttachmentErrorOutcome =
+  | "not-attempted"
+  | "pre-commit-failure"
+  | "uncertain"
+  | "destination-invalidated"
+  | "owner-retired";
+
+export class ServicePlanSongAttachmentError extends Error {
+  outcome: ServicePlanSongAttachmentErrorOutcome;
+
+  constructor(message: string, outcome: ServicePlanSongAttachmentErrorOutcome) {
+    super(message);
+    this.name = "ServicePlanSongAttachmentError";
+    this.outcome = outcome;
+  }
+}
 
 export type ServicePlanSongQuickAttachDependencies = {
   loadPlan: typeof getServicePlan;
   savePlan: typeof saveServicePlan;
-  isOwnerCurrent: () => boolean;
+  isOwnerCurrent: (intent: ServicePlanSongAttachmentIntent) => boolean;
+  beforeSave?: () => void;
+};
+
+export type ServicePlanSongAttachmentLocation = {
+  referenceId: string;
+  sectionId: string;
+  sectionName: string;
+};
+
+export const findServicePlanSongAttachment = (
+  plan: ServicePlan,
+  songId: string,
+  referenceIds: string[],
+): ServicePlanSongAttachmentLocation | null => {
+  const referenceIdSet = new Set(referenceIds);
+  for (const section of plan.sections) {
+    for (const element of section.elements) {
+      const reference = getServicePlanElementSongRefs(element).find((candidate) =>
+        candidate.kind === "library" && candidate.songId === songId &&
+        Boolean(candidate.id && referenceIdSet.has(candidate.id)),
+      );
+      if (reference?.id) {
+        return {
+          referenceId: reference.id,
+          sectionId: section.id,
+          sectionName: section.name,
+        };
+      }
+    }
+  }
+  return null;
 };
 
 const getPlan = async (
-  churchId: string,
-  planKey: string,
+  intent: ServicePlanSongAttachmentIntent,
   dependencies: ServicePlanSongQuickAttachDependencies,
+  afterWriteAttempt: boolean,
 ) => {
-  if (!dependencies.isOwnerCurrent()) {
-    throw new Error("Your account or church changed. Reopen the song to attach it.");
+  const failureOutcome = afterWriteAttempt ? "uncertain" : "not-attempted";
+  if (!dependencies.isOwnerCurrent(intent)) {
+    throw new ServicePlanSongAttachmentError(
+      "Your account or church changed. Reopen the song to attach it.",
+      "owner-retired",
+    );
   }
-  const result = await dependencies.loadPlan(churchId, planKey);
-  if (!dependencies.isOwnerCurrent()) {
-    throw new Error("Your account or church changed. Reopen the song to attach it.");
+
+  let result;
+  try {
+    result = await dependencies.loadPlan(intent.churchId, intent.planKey);
+  } catch (error) {
+    throw new ServicePlanSongAttachmentError(
+      error instanceof Error ? error.message : "This service plan could not be loaded.",
+      dependencies.isOwnerCurrent(intent) ? failureOutcome : "owner-retired",
+    );
   }
+
+  if (!dependencies.isOwnerCurrent(intent)) {
+    throw new ServicePlanSongAttachmentError(
+      "Your account or church changed. Reopen the song to attach it.",
+      "owner-retired",
+    );
+  }
+
   const plan = result.servicePlan;
-  if (!plan || plan.planKey !== planKey || plan.churchId !== churchId) {
-    throw new Error("This service plan is no longer available. Choose another plan.");
+  if (!plan || plan.planKey !== intent.planKey || plan.churchId !== intent.churchId) {
+    throw new ServicePlanSongAttachmentError(
+      "This service plan is no longer available. Choose another plan.",
+      afterWriteAttempt ? "uncertain" : "not-attempted",
+    );
   }
   return plan;
 };
 
-const hasAttachment = (
-  plan: ServicePlan,
-  songId: string,
-  referenceId: string,
-) => plan.sections.some((section) => section.elements.some((element) =>
-  getServicePlanElementSongRefs(element).some((reference) =>
-    reference.kind === "library" &&
-    reference.songId === songId &&
-    reference.id === referenceId,
-  ),
-));
-
 const isRevisionConflict = (error: unknown) =>
   Boolean(error && typeof error === "object" && "status" in error && error.status === 409);
+
+const isConfirmedPreCommitFailure = (error: unknown) =>
+  error instanceof AuthApiError && [400, 401, 403, 404, 409, 422].includes(error.status ?? 0);
+
+const assertDestinationIsCurrent = (
+  plan: ServicePlan,
+  intent: ServicePlanSongAttachmentIntent,
+) => {
+  if (intent.destination.kind === "initially-empty-plan") {
+    if (plan.sections.length === 0) return;
+    throw new ServicePlanSongAttachmentError(
+      "This plan now has sections. Choose a section before attaching the song.",
+      "destination-invalidated",
+    );
+  }
+  if (plan.sections.some((section) => section.id === intent.destination.sectionId)) return;
+  throw new ServicePlanSongAttachmentError(
+    "The selected section was removed. Choose a current section before attaching the song.",
+    "destination-invalidated",
+  );
+};
 
 const toPayload = (
   plan: ServicePlan,
@@ -99,19 +196,17 @@ const toPayload = (
 
 const appendSongToSection = (
   plan: ServicePlan,
-  sectionId: string,
+  intent: ServicePlanSongAttachmentIntent,
   song: DBItem,
-  referenceId: string,
-  elementId: string,
-): ServicePlanSection[] => {
+) => {
   const songReference: ServicePlanSongReference = {
     ...libraryServicePlanSongRef(song),
-    id: referenceId,
+    id: intent.referenceId,
   };
   const emptySongElement = createEmptyServicePlanElement("song");
   const newElement = {
     ...emptySongElement,
-    id: elementId,
+    id: intent.elementId,
     title: plainTextToRichText(song.name),
     ...getServicePlanSongReferencesUpdate(
       emptySongElement,
@@ -119,32 +214,23 @@ const appendSongToSection = (
     ),
   };
 
-  if (!plan.sections.length) {
-    const section = {
+  if (intent.destination.kind === "initially-empty-plan") {
+    return [{
       ...createEmptyServicePlanSection("Service"),
-      id: sectionId,
+      id: intent.sectionId,
       elements: [newElement],
-    };
-    return [section];
+    }];
   }
 
-  let sectionFound = false;
-  const sections = plan.sections.map((section) => {
-    if (section.id !== sectionId) return section;
-    sectionFound = true;
-    return { ...section, elements: [...section.elements, newElement] };
-  });
-  if (!sectionFound) {
-    throw new Error("This section changed while you were choosing a destination. Review the plan and try again.");
-  }
-  return sections;
+  return plan.sections.map((section) => section.id === intent.destination.sectionId
+    ? { ...section, elements: [...section.elements, newElement] }
+    : section);
 };
 
 /**
- * Add one library song as a new plan item. Each retry uses the same occurrence
- * IDs, so an acknowledged-but-lost response cannot create a duplicate. A
- * revision conflict reloads the full plan and reapplies the local addition,
- * preserving unrelated changes made by another editor.
+ * Add one library song as a new plan item. A retry reuses the same intent and
+ * checks the original and superseded reference IDs before writing. Revision
+ * conflicts rebase onto the latest plan while preserving unrelated edits.
  */
 export const attachSongToServicePlan = async (
   song: DBItem,
@@ -154,48 +240,117 @@ export const attachSongToServicePlan = async (
     savePlan: saveServicePlan,
     isOwnerCurrent: () => true,
   },
+  options: { priorReferenceIds?: string[] } = {},
 ): Promise<ServicePlan> => {
-  if (song.type !== "song" || !song.name.trim()) {
-    throw new Error("Choose a saved song before attaching it.");
+  if (song.type !== "song" || !song.name.trim() || song._id !== intent.songId) {
+    throw new ServicePlanSongAttachmentError(
+      "Choose the saved song this attachment was started for.",
+      "not-attempted",
+    );
   }
-  let plan = await getPlan(intent.churchId, intent.planKey, dependencies);
+
+  const referenceIds = [intent.referenceId, ...(options.priorReferenceIds ?? [])];
+  let plan = await getPlan(intent, dependencies, false);
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    if (hasAttachment(plan, song._id, intent.referenceId)) return plan;
-    const sections = appendSongToSection(
-      plan,
-      intent.sectionId,
-      song,
-      intent.referenceId,
-      intent.elementId,
-    );
+    if (findServicePlanSongAttachment(plan, song._id, referenceIds)) return plan;
+    assertDestinationIsCurrent(plan, intent);
+
     const baseRevision = Number.isSafeInteger(plan.revision) && (plan.revision ?? 0) >= 0
       ? plan.revision ?? 0
       : 0;
 
-    if (!dependencies.isOwnerCurrent()) {
-      throw new Error("Your account or church changed. Reopen the song to attach it.");
+    if (!dependencies.isOwnerCurrent(intent)) {
+      throw new ServicePlanSongAttachmentError(
+        "Your account or church changed. Reopen the song to attach it.",
+        "owner-retired",
+      );
     }
+
     try {
-      const response = await dependencies.savePlan(
+      dependencies.beforeSave?.();
+    } catch (error) {
+      throw new ServicePlanSongAttachmentError(
+        error instanceof Error ? error.message : "Could not save attachment recovery details.",
+        "not-attempted",
+      );
+    }
+
+    let response;
+    try {
+      response = await dependencies.savePlan(
         intent.churchId,
         intent.planKey,
-        { ...toPayload(plan, sections), baseRevision, saveOperationId: intent.operationId },
+        {
+          ...toPayload(plan, appendSongToSection(plan, intent, song)),
+          baseRevision,
+          saveOperationId: intent.operationId,
+        },
       );
-      if (!dependencies.isOwnerCurrent()) {
-        throw new Error("The plan was saved, but your account or church changed before confirmation.");
-      }
-      if (hasAttachment(response.servicePlan, song._id, intent.referenceId)) {
-        return response.servicePlan;
-      }
-      throw new Error("The plan save completed without confirming the song. Reopen the plan to review it.");
     } catch (saveError) {
-      const latest = await getPlan(intent.churchId, intent.planKey, dependencies);
-      if (hasAttachment(latest, song._id, intent.referenceId)) return latest;
-      if (!isRevisionConflict(saveError) || attempt > 0) throw saveError;
-      plan = latest;
+      let latest: ServicePlan | null = null;
+      try {
+        latest = await getPlan(intent, dependencies, true);
+      } catch (readError) {
+        if (readError instanceof ServicePlanSongAttachmentError && readError.outcome === "owner-retired") {
+          throw readError;
+        }
+        if (!isConfirmedPreCommitFailure(saveError)) {
+          throw new ServicePlanSongAttachmentError(
+            saveError instanceof Error ? saveError.message : "The attachment result is still being checked.",
+            "uncertain",
+          );
+        }
+      }
+
+      if (latest && findServicePlanSongAttachment(latest, song._id, referenceIds)) return latest;
+
+      if (isRevisionConflict(saveError) && latest) {
+        try {
+          assertDestinationIsCurrent(latest, intent);
+        } catch (error) {
+          throw error;
+        }
+        if (attempt === 0) {
+          plan = latest;
+          continue;
+        }
+      }
+
+      if (isConfirmedPreCommitFailure(saveError)) {
+        throw new ServicePlanSongAttachmentError(
+          saveError instanceof Error ? saveError.message : "The plan was not changed. You can retry the attachment.",
+          "pre-commit-failure",
+        );
+      }
+
+      throw new ServicePlanSongAttachmentError(
+        saveError instanceof Error ? saveError.message : "The attachment result is uncertain. Reload the plan before trying again.",
+        "uncertain",
+      );
     }
+
+    if (!dependencies.isOwnerCurrent(intent)) {
+      throw new ServicePlanSongAttachmentError(
+        "The plan save may have completed, but this dialog session has ended. Reopen the song to check the saved plan.",
+        "owner-retired",
+      );
+    }
+
+    if (findServicePlanSongAttachment(response.servicePlan, song._id, referenceIds)) {
+      return response.servicePlan;
+    }
+
+    const latest = await getPlan(intent, dependencies, true);
+    if (findServicePlanSongAttachment(latest, song._id, referenceIds)) return latest;
+    throw new ServicePlanSongAttachmentError(
+      "The plan save completed without confirming the song. Reload the plan before trying again.",
+      "uncertain",
+    );
   }
 
-  throw new Error("The plan changed while saving. Review the current plan and try again.");
+  throw new ServicePlanSongAttachmentError(
+    "The plan changed while saving. Review the current plan and try again.",
+    "pre-commit-failure",
+  );
 };

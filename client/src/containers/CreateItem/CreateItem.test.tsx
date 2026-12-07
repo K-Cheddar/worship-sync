@@ -1297,6 +1297,10 @@ describe("CreateItem", () => {
 
   it("asks before external lyrics replace lyrics already entered in the draft", async () => {
     const user = userEvent.setup();
+    const requestAnimationFrame = jest.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      callback(0);
+      return 1;
+    });
     mockedResolveLrclibImport.mockResolvedValue({
       match: {
         source: "lrclib",
@@ -1315,7 +1319,12 @@ describe("CreateItem", () => {
       text: "Lyrics already entered",
       songArtist: "My artist note",
     } });
-    renderCreateItem({ store });
+    renderEmbeddedSongCreate({ store });
+
+    await user.click(screen.getByRole("button", { name: "Enter or paste lyrics" }));
+    requestAnimationFrame.mockRestore();
+    expect(screen.getByLabelText("Lyrics:")).toHaveValue("Lyrics already entered");
+    expect(store.getState().createItem.songArtist).toBe("My artist note");
 
     await user.click(screen.getByRole("button", { name: "Find lyrics online" }));
 

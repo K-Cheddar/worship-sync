@@ -12,10 +12,12 @@ export default function SongTxtImport({
   hasDraft,
   onApply,
   disabled = false,
+  buttonVariant = "primary",
 }: {
   hasDraft: boolean;
   onApply: (draft: TxtDraft) => void;
   disabled?: boolean;
+  buttonVariant?: "primary" | "secondary" | "tertiary";
 }) {
   const input = useRef<HTMLInputElement>(null);
   const active = useRef(false);
@@ -81,8 +83,8 @@ export default function SongTxtImport({
         }}
       />
       <Button
-        variant="primary"
-        className="w-full justify-center"
+        variant={buttonVariant}
+        className="min-h-11 w-full justify-center"
         disabled={pending}
         onClick={() => input.current?.click()}
       >

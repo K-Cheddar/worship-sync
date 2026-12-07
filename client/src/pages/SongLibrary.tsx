@@ -104,6 +104,7 @@ const SongLibrary = () => {
     planAttachmentRequest?.ownerKey === planAttachmentOwnerKey
     ? planAttachmentRequest.song
     : null;
+  const showPrimaryNavigationBar = showPrimaryNavigation && !activePlanAttachmentSong;
   const currentPlanAttachmentNotice = planAttachmentNotice?.ownerKey === planAttachmentOwnerKey
     ? planAttachmentNotice
     : null;
@@ -321,7 +322,7 @@ const SongLibrary = () => {
           });
         }}
       />
-      <PrimaryNavigation hidden={!showPrimaryNavigation} />
+      <PrimaryNavigation hidden={!showPrimaryNavigationBar} />
     </main>
   );
 };

@@ -48,11 +48,21 @@ try {
       { id: "reading", name: "Reading", phase: "main", elements: [] },
     ],
   };
+  let failNextPlanListRequest = false;
   await page.route("**/api/churches/responsive-fixture-church/service-plans**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     const planRoute = url.pathname.endsWith("/responsive-plan");
     if (request.method() === "GET" && !planRoute) {
+      if (failNextPlanListRequest) {
+        failNextPlanListRequest = false;
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "Temporary plan-list failure" }),
+        });
+        return;
+      }
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -149,16 +159,49 @@ try {
   await page.getByText("John Newton").waitFor();
   await page.waitForTimeout(250);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-details-metadata-390.png"), fullPage: true });
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+
+  const drawerAttachButton = page.getByRole("button", { name: "Add to service plan" });
+  await drawerAttachButton.click();
+  const nestedAttachDialog = page.getByRole("dialog", { name: /Add Amazing Grace to a service plan/ });
+  await nestedAttachDialog.getByRole("combobox", { name: "Add to section:" }).waitFor();
+  assert.equal(await page.locator("[role=dialog]").count(), 2, "the attachment modal composes above the open details drawer");
+  assert.equal(await primaryNavigation.isVisible(), false, "primary navigation stays suppressed while the nested modal is open");
+  assert.equal(await page.getByTestId("primary-navigation").count(), 0, "the attachment surface removes primary navigation from the rendered stack");
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-768.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-details-add-to-plan-1280.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.keyboard.press("Escape");
+  await nestedAttachDialog.waitFor({ state: "hidden" });
+  await page.getByRole("heading", { name: "Song details" }).waitFor();
+  assert.equal(await primaryNavigation.isVisible(), false, "closing the attachment modal leaves the details drawer focused");
+  assert.equal(await page.getByTestId("primary-navigation").count(), 0, "navigation stays hidden while the details drawer remains open");
+  assert.equal(await drawerAttachButton.evaluate((element) => document.activeElement === element), true, "focus returns to the details drawer action");
+  await page.keyboard.press("Escape");
+  await page.getByRole("heading", { name: "Song details" }).waitFor({ state: "hidden" });
+  assert.equal(await page.getByTestId("primary-navigation").count(), 1, "a second Escape closes the details drawer and restores navigation");
 
   await page.getByRole("button", { name: "Actions for Amazing Grace" }).click();
+  failNextPlanListRequest = true;
   await page.getByRole("menuitem", { name: "Add to service plan" }).click();
   const attachDialog = page.getByRole("dialog", { name: /Add Amazing Grace to a service plan/ });
+  await attachDialog.getByRole("alert").waitFor();
+  await page.waitForTimeout(250);
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-plan-retry-390.png"), fullPage: true });
+  await attachDialog.getByRole("button", { name: "Retry loading plans" }).click();
   await attachDialog.getByText(/Sunday Worship/).waitFor();
   await attachDialog.getByRole("combobox", { name: "Add to section:" }).waitFor();
+  assert.equal(await page.getByTestId("primary-navigation").count(), 0, "navigation is hidden during row-menu plan selection");
   await page.waitForTimeout(250);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-add-to-plan-390.png"), fullPage: true });
   assert.equal(await primaryNavigation.isVisible(), false, "service-plan selection suppresses primary navigation");
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-add-to-plan-768.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-add-to-plan-1280.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
   await attachDialog.getByRole("button", { name: "Add to plan" }).click();
   await attachDialog.getByText("Song added to the service plan").waitFor();
   const attachedSong = savedPlan.sections.flatMap((section) => section.elements)
@@ -168,6 +211,7 @@ try {
   await attachDialog.getByRole("button", { name: "Done" }).click();
   await page.getByRole("heading", { name: "Song Library" }).waitFor();
   assert.equal(await primaryNavigation.isVisible(), true, "primary navigation returns when the modal closes");
+  assert.equal(await page.getByTestId("primary-navigation").count(), 1, "primary navigation returns to the library after closing");
 
   await page.getByRole("button", { name: "Select" }).click();
   await page.getByRole("button", { name: "Select all" }).click();
@@ -292,6 +336,11 @@ try {
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
   await page.getByRole("textbox").first().waitFor({ timeout: 5000 });
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-390.png"), fullPage: true });
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-768.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.screenshot({ path: resolve(screenshotDir, "song-library-create-manual-1280.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.setViewportSize({ width: 390, height: 500 });
   await page.screenshot({ path: resolve(screenshotDir, "song-library-create-short-390x500.png"), fullPage: true });
 
