@@ -395,6 +395,7 @@ export const withExclusiveLocalDatabaseLock = async <T>(
   timeoutMs: number,
   operation: () => Promise<T>,
   signal?: AbortSignal,
+  options: { foregroundAware?: boolean } = {},
 ): Promise<ExclusiveDatabaseLockResult<T>> => {
   const locks = getLockManager();
   if (!locks) return { acquired: false, reason: "unsupported" };
@@ -403,15 +404,69 @@ export const withExclusiveLocalDatabaseLock = async <T>(
   const abortController = new AbortController();
   let acquired = false;
   let timedOut = false;
+  let remainingMs = Math.max(0, timeoutMs);
+  let foregroundStartedAt: number | null = null;
+  let wallClockStartedAt: number | null = null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   const abortRequest = () => {
     if (!acquired) abortController.abort();
   };
   signal?.addEventListener("abort", abortRequest, { once: true });
-  const timeout = setTimeout(() => {
-    if (acquired) return;
-    timedOut = true;
-    abortController.abort();
-  }, timeoutMs);
+  const stopAcquisitionTimer = (countElapsed = true) => {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+      timeout = undefined;
+    }
+    if (foregroundStartedAt !== null) {
+      if (countElapsed) {
+        remainingMs = Math.max(0, remainingMs - (performance.now() - foregroundStartedAt));
+      }
+      foregroundStartedAt = null;
+      wallClockStartedAt = null;
+    }
+  };
+  const startAcquisitionTimer = () => {
+    if (acquired || foregroundStartedAt !== null) return;
+    if (
+      options.foregroundAware &&
+      typeof document !== "undefined" &&
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+    foregroundStartedAt = performance.now();
+    wallClockStartedAt = Date.now();
+    const scheduledFor = remainingMs;
+    timeout = setTimeout(() => {
+      const now = Date.now();
+      const elapsed = now - (wallClockStartedAt ?? now);
+      const lateBy = Math.max(0, elapsed - scheduledFor);
+      if (
+        options.foregroundAware &&
+        typeof document !== "undefined" &&
+        document.visibilityState !== "visible"
+      ) {
+        stopAcquisitionTimer(false);
+        return;
+      }
+      if (options.foregroundAware && lateBy > 1_000) {
+        stopAcquisitionTimer(false);
+        remainingMs = timeoutMs;
+        startAcquisitionTimer();
+        return;
+      }
+      timedOut = true;
+      abortController.abort();
+    }, remainingMs);
+  };
+  const onVisibilityChange = () => {
+    if (document.visibilityState === "visible") startAcquisitionTimer();
+    else stopAcquisitionTimer();
+  };
+  if (options.foregroundAware && typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  startAcquisitionTimer();
   try {
     const value = await locks.request(
       lockKey(databaseName),
@@ -421,7 +476,7 @@ export const withExclusiveLocalDatabaseLock = async <T>(
           throw new DOMException("Lock acquisition aborted", "AbortError");
         }
         acquired = true;
-        clearTimeout(timeout);
+        stopAcquisitionTimer();
         return operation();
       },
     );
@@ -433,7 +488,10 @@ export const withExclusiveLocalDatabaseLock = async <T>(
     }
     throw error;
   } finally {
-    clearTimeout(timeout);
+    stopAcquisitionTimer();
+    if (options.foregroundAware && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
     signal?.removeEventListener("abort", abortRequest);
   }
 };

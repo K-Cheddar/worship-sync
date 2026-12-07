@@ -23,6 +23,15 @@ declare global {
       releaseLease: (databaseName: string) => void;
       cleanupFinishedWhileExclusive: boolean;
       releaseExclusive: (() => void) | null;
+      failedRecoveryFinalizationStarted: boolean;
+      releaseFailedRecoveryFinalization: (() => void) | null;
+      failedRecoveryOutcome: boolean | null;
+      destructionAttempts: number;
+      nextRecoveryObservedPending: boolean;
+      startFailedRecoveryFinalization: (
+        databaseName: string,
+        cleanup: Awaited<ReturnType<typeof beginLocalDatabaseCleanup>>,
+      ) => void;
       runAbandonedPushFixture: (databaseName: string, remoteName: string) => Promise<{
         result: {
           status?: string;
@@ -57,6 +66,37 @@ window.localDatabaseOwnership = {
   },
   cleanupFinishedWhileExclusive: false,
   releaseExclusive: null,
+  failedRecoveryFinalizationStarted: false,
+  releaseFailedRecoveryFinalization: null,
+  failedRecoveryOutcome: null,
+  destructionAttempts: 0,
+  nextRecoveryObservedPending: false,
+  startFailedRecoveryFinalization: (databaseName, cleanup) => {
+    window.localDatabaseOwnership.failedRecoveryFinalizationStarted = false;
+    window.localDatabaseOwnership.releaseFailedRecoveryFinalization = null;
+    window.localDatabaseOwnership.failedRecoveryOutcome = null;
+    const operation = withExclusiveLocalDatabaseLock(databaseName, 2_000, async () => {
+      const current = getPendingLocalDatabaseCleanup(databaseName);
+      if (current?.token !== cleanup.token || current.status !== "pending") return false;
+      try {
+        throw new Error("Synthetic push replication failure");
+      } catch {
+        // The failed push leaves the durable cleanup barrier pending.
+      } finally {
+        window.localDatabaseOwnership.failedRecoveryFinalizationStarted = true;
+        await new Promise<void>((resolve) => {
+          window.localDatabaseOwnership.releaseFailedRecoveryFinalization = resolve;
+        });
+      }
+      return false;
+    });
+    void operation.then((result) => {
+      window.localDatabaseOwnership.failedRecoveryOutcome =
+        result.acquired ? result.value : null;
+    }).catch(() => {
+      window.localDatabaseOwnership.failedRecoveryOutcome = null;
+    });
+  },
   runAbandonedPushFixture: async (databaseName, remoteName) => {
     await new PouchDB(databaseName).destroy().catch(() => undefined);
     const local = new PouchDB(databaseName);

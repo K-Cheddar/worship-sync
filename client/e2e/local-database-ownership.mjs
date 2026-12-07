@@ -116,6 +116,58 @@ try {
     window.localDatabaseOwnership.getPendingLocalDatabaseCleanup(name), databaseName), null);
   assert.equal(await successor, true);
 
+  const failedRecoveryDatabaseName = `worship-sync-browser-failed-recovery-${suffix}`;
+  const failedCleanup = await firstTab.evaluate(async (name) => {
+    const record = await window.localDatabaseOwnership.beginLocalDatabaseCleanup(
+      name,
+      "logout",
+      "original-owner",
+    );
+    window.localDatabaseOwnership.startFailedRecoveryFinalization(name, record);
+    return record;
+  }, failedRecoveryDatabaseName);
+  await firstTab.waitForFunction(() =>
+    window.localDatabaseOwnership.failedRecoveryFinalizationStarted);
+
+  const blockedDestruction = await secondTab.evaluate(async (name) =>
+    window.localDatabaseOwnership.withExclusiveLocalDatabaseLock(name, 200, async () => {
+      window.localDatabaseOwnership.destructionAttempts += 1;
+      return "destroyed";
+    }), failedRecoveryDatabaseName);
+  assert.deepEqual(blockedDestruction, { acquired: false, reason: "timeout" });
+  assert.equal(await secondTab.evaluate(() =>
+    window.localDatabaseOwnership.destructionAttempts), 0,
+  "a second tab must not begin destruction while failed recovery finalization is pending");
+  const unrelatedLock = await secondTab.evaluate(async (name) =>
+    window.localDatabaseOwnership.withExclusiveLocalDatabaseLock(name, 1_000, async () => "available"),
+  `${failedRecoveryDatabaseName}-unrelated`);
+  assert.deepEqual(unrelatedLock, { acquired: true, value: "available" });
+
+  await firstTab.evaluate(() => {
+    window.localDatabaseOwnership.releaseFailedRecoveryFinalization?.();
+  });
+  await firstTab.waitForFunction(() =>
+    window.localDatabaseOwnership.failedRecoveryOutcome === false);
+  assert.deepEqual(await firstTab.evaluate((name) =>
+    window.localDatabaseOwnership.getPendingLocalDatabaseCleanup(name), failedRecoveryDatabaseName),
+  failedCleanup);
+
+  const retryAfterFinalization = await secondTab.evaluate(async (name) =>
+    window.localDatabaseOwnership.withExclusiveLocalDatabaseLock(name, 1_000, async () => {
+      const current = window.localDatabaseOwnership.getPendingLocalDatabaseCleanup(name);
+      if (current?.status === "pending") {
+        window.localDatabaseOwnership.nextRecoveryObservedPending = true;
+        return current.status;
+      }
+      window.localDatabaseOwnership.destructionAttempts += 1;
+      return current?.status ?? "missing";
+    }), failedRecoveryDatabaseName);
+  assert.deepEqual(retryAfterFinalization, { acquired: true, value: "pending" });
+  assert.equal(await secondTab.evaluate(() =>
+    window.localDatabaseOwnership.nextRecoveryObservedPending), true);
+  assert.equal(await secondTab.evaluate(() =>
+    window.localDatabaseOwnership.destructionAttempts), 0);
+
   const recoveryDatabaseName = `worship-sync-browser-push-${suffix}`;
   const remoteRevisions = new Map([
     ["song", new Map([["3-winner", {

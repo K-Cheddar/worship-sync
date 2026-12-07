@@ -9,6 +9,7 @@ import {
   DbStartupLoadingDetails,
   DbStartupFailurePanel,
   getStartupStageLabel,
+  isRecoveryStartupStage,
 } from "./DbStartupStatusUi";
 import Button from "../Button/Button";
 import type {
@@ -113,8 +114,8 @@ const ControllerLoadingOverlay = ({
         {currentStartupInfo.stage === "processing-content-locally" && (
           <span>Processing incoming database content locally.</span>
         )}
-        {currentStartupInfo.stage === "recovering-local-storage" && (
-          <span>Recovering local database access.</span>
+        {isRecoveryStartupStage(currentStartupInfo.stage) && (
+          <span>{getStartupStageLabel(currentStartupInfo.stage)}.</span>
         )}
         {connectionStatus?.status === "retrying" && (
           <span>Reconnecting to the server. WorshipSync will automatically try again.</span>
@@ -166,14 +167,14 @@ const ControllerLoadingOverlay = ({
                 Processing incoming database content locally.
               </p>
             )}
-            {currentStartupInfo.stage === "recovering-local-storage" && (
+            {isRecoveryStartupStage(currentStartupInfo.stage) && (
               <p role="status" className="text-xs text-gray-300">
-                Recovering local database access.
+                {getStartupStageLabel(currentStartupInfo.stage)}.
               </p>
             )}
             {dbProgress !== null && dbProgress < 100 &&
               currentStartupInfo.stage !== "processing-content-locally" &&
-              currentStartupInfo.stage !== "recovering-local-storage" && (
+              !isRecoveryStartupStage(currentStartupInfo.stage) && (
               <p className="text-xs text-gray-400">
                 Database sync: {dbProgress}%
               </p>

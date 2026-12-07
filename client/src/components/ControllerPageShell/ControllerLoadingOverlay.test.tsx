@@ -136,6 +136,26 @@ describe("ControllerLoadingOverlay", () => {
     );
   });
 
+  it.each([
+    ["waiting-for-database-ownership", "Waiting for database ownership"],
+    ["verifying-original-session", "Verifying the original saved session"],
+    ["recovering-saved-changes", "Recovering saved local changes"],
+    ["finalizing-recovery", "Finalizing recovery"],
+    ["completing-database-cleanup", "Completing required database cleanup"],
+  ] as const)("shows the %s recovery phase without a stale percentage", (stage, label) => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={87}
+        savedContentAvailable
+        startupInfo={makeStartupInfo({ stage })}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      />,
+    );
+
+    expect(screen.getByTestId("saved-content-startup-status")).toHaveTextContent(label);
+    expect(screen.queryByText("Database sync: 87%")).toBeNull();
+  });
+
   it("clears the slow-startup note when delayed initialization succeeds", () => {
     const connectionStatus = { status: "connected" as const, retryCount: 0 };
     const { rerender } = render(
@@ -228,6 +248,27 @@ describe("ControllerLoadingOverlay", () => {
       "Couldn't open the local database",
     );
     expect(screen.getByRole("button", { name: "Reload WorshipSync" })).toBeEnabled();
+  });
+
+  it("keeps reload unavailable while a failed handle close still owns the database lock", () => {
+    render(
+      <ControllerLoadingOverlay
+        dbProgress={null}
+        startupInfo={makeStartupInfo({
+          stage: "failed",
+          failure: {
+            kind: "local-storage",
+            message: "This tab still owns database protection. Keep it open and contact support.",
+            diagnostic: "PouchDB close rejected",
+            allowReload: false,
+          },
+        })}
+        connectionStatus={{ status: "failed", retryCount: 0 }}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't open the local database");
+    expect(screen.queryByRole("button", { name: "Reload WorshipSync" })).toBeNull();
   });
 
   it("keeps post-startup connection warnings non-blocking", () => {

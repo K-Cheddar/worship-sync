@@ -12,6 +12,7 @@ import { setTestLockManager, TestLockManager } from "../test/mocks/lockManager";
 
 describe("local database ownership", () => {
   let previousLocksDescriptor: PropertyDescriptor | undefined;
+  let previousVisibilityDescriptor: PropertyDescriptor | undefined;
 
   const setLockManager = setTestLockManager;
 
@@ -31,6 +32,12 @@ describe("local database ownership", () => {
     localStorage.clear();
     resetLocalDatabaseOwnershipBlocksForTests();
     jest.useRealTimers();
+    if (previousVisibilityDescriptor) {
+      Object.defineProperty(document, "visibilityState", previousVisibilityDescriptor);
+    } else {
+      delete (document as unknown as { visibilityState?: DocumentVisibilityState }).visibilityState;
+    }
+    previousVisibilityDescriptor = undefined;
   });
 
   it("persists a pending cleanup barrier until the exact token completes", async () => {
@@ -223,5 +230,56 @@ describe("local database ownership", () => {
     await expect(result).resolves.toEqual({ acquired: false, reason: "timeout" });
     expect(operation).not.toHaveBeenCalled();
     release();
+  });
+
+  it("pauses foreground-aware exclusive acquisition while hidden and cancels it after a fresh visible window", async () => {
+    jest.useFakeTimers();
+    previousVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visibilityState: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+    const databaseName = "worship-sync-foreground-lock-timeout";
+    let releaseBlocker!: () => void;
+    let blockerAcquired = false;
+    const blockerGate = new Promise<void>((resolve) => { releaseBlocker = resolve; });
+    const blocker = navigator.locks.request(
+      `worship-sync:local-db-owner:v1:${encodeURIComponent(databaseName)}`,
+      { mode: "exclusive" },
+      async () => {
+        blockerAcquired = true;
+        await blockerGate;
+      },
+    );
+    await Promise.resolve();
+    expect(blockerAcquired).toBe(true);
+
+    const operation = jest.fn(async () => "destroyed");
+    const acquisition = withExclusiveLocalDatabaseLock(
+      databaseName,
+      1_000,
+      operation,
+      undefined,
+      { foregroundAware: true },
+    );
+    visibilityState = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(operation).not.toHaveBeenCalled();
+
+    visibilityState = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    jest.setSystemTime(Date.now() + 60_000);
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(operation).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(999);
+    expect(operation).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await expect(acquisition).resolves.toEqual({ acquired: false, reason: "timeout" });
+    expect(operation).not.toHaveBeenCalled();
+
+    releaseBlocker();
+    await blocker;
   });
 });

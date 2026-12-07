@@ -330,3 +330,70 @@ Normal provider unmount now retires handles and subscriptions without registerin
 Regression coverage in this pass includes exact-owner success and server-response mismatch, Unicode permission-key canonicalization, logout/account/church/permission/operator retirement during active recovery, account change while the exclusive lock is queued, cancellation and late completion, cleanup-token replacement, denied/partial writes and retry, local/remote close rejection and stalls, readiness persistence failure, recovery timeout, abandoned-recovery unmount, pending initial-pull unmount, accepted-save unmount, warm remount, and security logout followed by unmount. The real Chromium test exercises PouchDB and IndexedDB with a saved unsynchronized revision, two conflicting leaves, a pre-existing remote winner, filtered media, and a repeated checkpoint-free push. It confirms no remote pull occurs and an already-present remote revision is not resent.
 
 Automated totals, build results, and residual verification limits are recorded in §18 above. Staging validation and physical-device acceptance remain separate gates; this hotfix is not described as production-ready.
+
+## 20. Final pre-staging recovery corrections (December 7, 2026)
+
+### Review findings and behavior change
+
+The final review found two remaining recovery issues. First, failure finalization could outlive the exclusive-lock callback if a handle close rejected or remained unresolved, allowing another tab to begin work while recovery still owned database handles. Second, the aggregate recovery deadline could reject a slow but steadily progressing push even when no individual operation was stalled.
+
+Recovery now acquires the exclusive lock before checking the token and owner, performs the exact-owner session check and push within that lock, validates the result, and closes every recovery handle from an inner `finally` before the protected callback can finish. A failed or incomplete push leaves the cleanup barrier pending. Readiness is persisted only after preservation is verified and all required handles have confirmed closure. A rejected close is not treated as closure: the original lifecycle retains the handle reference and its exclusive callback stays pending for the rest of that browser context. A close or other operation that exceeds its foreground deadline reports a failure to the user, but the callback continues waiting for actual settlement while retaining the lock. A retired owner cannot mark the token ready.
+
+The startup panel now follows that ownership state. Reload is unavailable while an operation is unresolved. Once late settlement and safe finalization let the operation release its lock, the panel enables a retry for the same authorized owner. A rejected close that never confirms retirement stays in a terminal protected state with instructions to keep the tab open and contact support; it does not offer a reload action that would release the lock.
+
+The aggregate recovery deadline was removed. Waiting for exclusive ownership remains bounded to 30 seconds of foreground time, and each session verification, local/remote database initialization, cancellation/settlement, handle close, readiness write, and physical-destruction operation has its own 30-second foreground deadline. These are user-facing limits, not claims that an underlying operation was aborted. On timeout, new recovery work stops, the cleanup barrier remains, and ownership is held until the operation settles and finalization is safe.
+
+### Recovery timing and progress signals
+
+The push-only replication inactivity budget is 120 seconds of visible foreground time with no meaningful progress. This matches the existing local database write-stall window; it does not extend the per-operation deadlines or change replication throughput settings. The watchdog starts after lock acquisition and handle initialization, so waiting for ownership is not counted as replication time.
+
+Inspection of the installed PouchDB 9 replication implementation confirmed that each completed batch emits a `checkpoint` event carrying the batch sequence even when recovery checkpoint persistence is disabled. Recovery also accepts a `change` event only when cumulative `docs_written` increases. These completed-batch and advancing-write signals reset the inactivity timer. Timer ticks, rerenders, unchanged status, request initiation, `active`/`paused`, `start_next_batch`, `pending_batch`, and `revs_diff` events do not. Thus checkpoint-free retry keeps its prior semantics while a push that makes verified progress may continue beyond 30 seconds overall.
+
+Foreground-aware waits pause while the document is hidden. If the browser resumes after a delayed timer, the timer gets a fresh foreground window instead of treating suspension as an immediate stall. Existing transaction-specific write-stall detection is unchanged. Recovery UI reports the current stage without carrying over a stale synchronization percentage or inventing an estimate.
+
+The earlier §19 statement that the local/remote `info()` pair was removed needs a precise reading: `info()` remains as a bounded initialization operation after opening each PouchDB handle. It is not evidence that remote revisions were preserved. Preservation is established only by a complete, validated push result, with no denied rows or partial failures, followed by safe finalization.
+
+### Ownership, data, and regression coverage
+
+The recovery still binds every request and readiness transition to the original church, account, database, session kind, device, workstation operator, role, access, permissions, lifecycle generation, and cleanup token. Authorization changes abort requests and prevent replacement credentials from being used. Recovery remains a one-way push; conflicting revision leaves, revision IDs, bodies, and ancestry remain under native PouchDB handling. The guarantee covers locally committed PouchDB revisions, not volatile drafts that never reached local storage. Ordinary provider unmount remains non-destructive, and warm verified database reuse and the bootstrap-verification gate are unchanged.
+
+Provider tests now cover initialization failure, rejected and invalid/partial replication, permission denial, owner retirement, lock acquisition timeout, local/remote close rejection, local/remote close timeout and late settlement, reload-action state, readiness/destruction deadlines, multi-minute meaningful progress, misleading activity events, hidden/resumed timing, and unrelated database access. The actual Chromium two-page test uses Web Locks and IndexedDB to hold Tab B outside exclusive cleanup while Tab A's failed-recovery finalization is unresolved; it verifies that the unrelated database remains available and the pending barrier remains after safe release. The existing real PouchDB push fixture continues to cover persisted revisions, conflicting leaves, filtering, and checkpoint-free retry.
+
+### Final automated verification
+
+- Focused recovery, ownership, and loading-overlay suites: **103/103 passed**.
+- Full client suite with four workers: **848 suites passed, 1 skipped; 10,317 passed, 2 skipped, 0 failed** (10,319 tests).
+- Full server suite: **1,502 passed, 89 skipped, 0 failed** (1,591 tests across 115 files).
+- TypeScript check passed; strict lint passed with zero warnings.
+- Real Chromium two-page Web Locks and IndexedDB/PouchDB recovery check passed.
+- Production web, Heroku-mode, and Electron builds passed. Vite reported the existing mixed static/dynamic import and large-chunk warnings; no build errors occurred.
+- Windows installer produced at `client/dist/WorshipSync-Setup-2.54.0.exe` (318,577,446 bytes) with publishing disabled. The normal combined script first failed while resolving the Electron Vite config because this host denied access to `../../../..`. Packaging then succeeded from the already-built renderer and the exact cached Electron 41.10.7 distribution using a temporary config under the ignored client build cache. No release was published and no source maps were uploaded.
+- `git diff --check` passed; Git reported only its expected LF-to-CRLF working-tree conversion notices.
+
+### Separate acceptance statuses
+
+| Acceptance area | Status |
+| --- | --- |
+| Failed-recovery ownership protection | **Pass in lifecycle regressions and the actual Chromium Web Locks race; unresolved work retains exclusive ownership.** |
+| Recovery finalization correctness | **Pass for success, rejection, timeout, late settlement, and rejected-close protection; readiness follows confirmed closure only.** |
+| Recovery inactivity detection | **Pass in deterministic progress/inactivity tests, including several minutes of progress and misleading events; device timing remains for staging.** |
+| Individual operation deadlines | **Pass in deterministic stage and lock timeout tests; timeouts preserve ownership until actual settlement.** |
+| Cross-tab recovery serialization | **Pass in the two-page Chromium Web Locks fixture; complete provider recovery across target mobile runtimes remains for staging.** |
+| Authorization fencing | **Pass in provider and server owner-binding tests; no replacement-owner credentials are used.** |
+| Data preservation | **Pass for locally committed revisions, including revision identity, bodies, ancestry, and conflicts; volatile drafts are not claimed.** |
+| Non-destructive provider unmount | **Pass in ordinary unmount, warm remount, pending save, and interrupted recovery coverage.** |
+| Saved-content availability | **Pass in provider/page-shell coverage; controller writes and bootstrap remain gated by verification.** |
+| Automated verification | **Pass: client/server suites, type check, strict lint, Chromium recovery, three application builds, and the Windows installer.** |
+| Staging readiness | **Ready for controlled staging validation; no staging endpoint or representative full-church dataset was available during this work.** |
+| Physical-device acceptance | **Not run: Android phone, T65 tablet, iPhone/WebKit, desktop browser, and packaged Windows Electron startup remain.** |
+| Production readiness | **Incomplete; staging and target-runtime acceptance remain required. No production database was accessed or changed.** |
+
+### Controlled staging validation plan
+
+1. Deploy this candidate only to an isolated staging environment with a representative full-church dataset and test accounts. Keep production v2.54.0 unchanged for a paired baseline; do not use production data.
+2. Measure fresh startup on an Android phone, T65 Android tablet, iPhone, desktop browser, and packaged Windows Electron. Record saved-content visibility, initial content-sync completion, controller-operation readiness, Bible readiness, peak/settled memory where supported, long main-thread tasks, and replication retries.
+3. Repeat warm startup after normal reload, browser restart, and provider remount. Confirm verified local content and checkpoints are reused and writes stay gated until verification.
+4. Exercise explicit logout and sign-in, same-owner cleanup recovery, account and church switching, multiple tabs, interrupted cleanup, hidden/background and resume, temporary network loss, and a push lasting over 30 seconds while meaningful progress continues. Confirm a different owner remains blocked and one tab cannot destroy or recover while another retains unresolved ownership.
+5. Capture existing startup/recovery diagnostics and outcomes. Compare v2.54.0 and the candidate under equivalent devices, accounts, data, and network conditions. Include time until saved content appears, full initial-sync time, controller and Bible readiness, retries, recovery attempts/outcomes, memory, and long tasks in the staging report.
+
+Staging is the next milestone. Keep physical-device and production acceptance open until these measurements and recovery/security scenarios pass on the listed runtimes.
