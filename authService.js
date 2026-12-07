@@ -1201,12 +1201,14 @@ const revokeHumanApiCredentialByBearerHeader = async (req) => {
     }
     try {
       for (const [targetId, target] of targetRecords) {
-        fenceOperations.set(targetId, await restrictiveAuthorizationFences.begin({
+        const operation = await restrictiveAuthorizationFences.begin({
           kind: "applicationCredential",
           churchId: target.churchId,
           subjectId: target.applicationCredentialId,
           documentId: targetId,
-        }));
+        });
+        if (!operation) throw authorizationStateUnavailable();
+        fenceOperations.set(targetId, operation);
       }
     } catch (error) {
       await Promise.all([...fenceOperations.values()].filter(Boolean).map((operation) =>
@@ -1495,6 +1497,7 @@ const confirmHumanCredentialHandover = async ({
           documentId: initialChild.parentCredentialId,
         })
       : null;
+    if (initialParent && !fenceOperation) throw authorizationStateUnavailable();
     const credentials = db.collection(COLLECTIONS.humanApiCredentials);
     const childRef = credentials.doc(childId);
     let result;
@@ -2064,6 +2067,7 @@ const updateDeviceAuthorization = async ({
         collectionName,
       })
     : null;
+  if (db && !fenceOperation) throw authorizationStateUnavailable();
   let result;
   if (db) {
     try {
@@ -6213,6 +6217,7 @@ const removeChurchMembership = async ({ churchId, userId, actorUid }) => {
   const fenceOperation = db
     ? await restrictiveAuthorizationFences.begin({ kind: "membership", churchId, subjectId: membershipId })
     : null;
+  if (db && !fenceOperation) throw authorizationStateUnavailable();
   const buildAuditEvents = (memberIds, wasAdmin, permissionsRevision) => [
     ...(wasAdmin
       ? [
@@ -6428,6 +6433,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
   const fenceOperation = db
     ? await restrictiveAuthorizationFences.begin({ kind: "membership", churchId, subjectId: membershipId })
     : null;
+  if (db && !fenceOperation) throw authorizationStateUnavailable();
   if (db) {
     let result;
     try {
@@ -11478,6 +11484,7 @@ export const authHandlers = {
             subjectId: deviceId,
           })
         : null;
+      if (db && !fenceOperation) throw authorizationStateUnavailable();
       const committed = db
         ? await (async () => {
             try {

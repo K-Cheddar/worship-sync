@@ -9,6 +9,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { getDatabase } from "firebase-admin/database";
+import { buildAuthorizationOutboxEvent } from "./authorizationRevisions.js";
 import * as auth from "../authService.js";
 
 const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
@@ -89,12 +91,36 @@ const requestJson = async (instance, route, { method = "GET", token, csrfToken, 
   return { status: response.status, body: await response.json() };
 };
 
+const waitForCredentialLifetimeDelivery = async (db, credential) => {
+  const eventId = buildAuthorizationOutboxEvent({
+    kind: "applicationCredential",
+    churchId: credential.churchId,
+    subjectId: credential.applicationCredentialId,
+    revision: Number.isSafeInteger(credential.authorizationRevision)
+      ? credential.authorizationRevision : 1,
+    record: { lifetimeRevision: credential.lifetimeRevision },
+  }).eventId;
+  const eventRef = db.collection(auth.COLLECTIONS.authorizationOutbox).doc(eventId);
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const event = await eventRef.get();
+    if (event.exists && event.get("status") === "delivered") return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const event = await eventRef.get();
+  assert.equal(event.get("status"), "delivered", `credential lifetime event ${eventId} must be delivered`);
+};
+
 test("durable human credential survives an independent server restart and shared-instance revocation", {
   skip: !enabled,
 }, async (t) => {
   assert.equal(projectId, "demo-worshipsync", "must use the isolated demo project");
-  const firebaseApp = initializeApp({ projectId }, `human-credential-restart-test-${++appCounter}-${randomUUID()}`);
+  const firebaseApp = initializeApp({
+    projectId,
+    databaseURL: `https://${process.env.RTDB_NAMESPACE || "demo-worshipsync-default-rtdb"}.firebaseio.com`,
+  }, `human-credential-restart-test-${++appCounter}-${randomUUID()}`);
   const db = getFirestore(firebaseApp);
+  const rtdb = getDatabase(firebaseApp);
   auth.setServerFirestoreForTests(db);
   const suffix = randomUUID().replaceAll("-", "");
   const churchId = `human_restart_${suffix}`;
@@ -106,6 +132,16 @@ test("durable human credential survives an independent server restart and shared
   t.after(async () => {
     await Promise.all(servers.map(stopInstance));
     auth.setServerFirestoreForTests(null);
+    const credentials = await Promise.all(credentialIds.map(async (id) =>
+      (await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(id).get()).data(),
+    ));
+    await Promise.all([
+      rtdb.ref(`churches/${churchId}`).remove(),
+      ...credentials.filter(Boolean).map((credential) => credential.applicationCredentialId)
+        .filter(Boolean).map((credentialId) =>
+          rtdb.ref(`authorization/restrictiveFences/applicationCredential/${credentialId}`).remove(),
+        ),
+    ]);
     const childCredentials = await db.collection(auth.COLLECTIONS.humanApiCredentials)
       .where("parentCredentialId", "==", credentialIds[0])
       .get();
@@ -235,8 +271,10 @@ test("durable human credential survives an independent server restart and shared
   assert.equal(mutation.status, 200);
   const renewedRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
   assert.notEqual(renewedRecord.get("lastActivityAt"), oldActivityAt);
+  await waitForCredentialLifetimeDelivery(db, renewedRecord.data());
   const dueRenewalOperations = await requestJson(instanceB, "/__test/operation-counts");
-  assert.equal(dueRenewalOperations.body.transactionCalls, 1);
+  // One lifetime transaction plus the outbox claim and delivery acknowledgement.
+  assert.equal(dueRenewalOperations.body.transactionCalls, 3);
 
   await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).update({ lastActivityAt: oldActivityAt });
   await requestJson(instanceB, "/__test/operation-counts/reset", { method: "POST", body: {} });
@@ -246,9 +284,12 @@ test("durable human credential survives an independent server restart and shared
     requestJson(instanceB, "/api/test/authenticated", { token: tokenA, activityAt }),
   ));
   assert.ok(concurrentRenewals.every((result) => result.status === 200 && result.body.authenticated));
+  const concurrentRenewedRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
+  await waitForCredentialLifetimeDelivery(db, concurrentRenewedRecord.data());
   const concurrentRenewalOperations = await requestJson(instanceB, "/__test/operation-counts");
-  assert.equal(concurrentRenewalOperations.body.transactionCalls, 2);
-  const concurrentActivityRecord = await db.collection(auth.COLLECTIONS.humanApiCredentials).doc(tokenAId).get();
+  // Two request transactions plus one outbox claim and its delivery acknowledgement.
+  assert.equal(concurrentRenewalOperations.body.transactionCalls, 4);
+  const concurrentActivityRecord = concurrentRenewedRecord;
   const persistedActivityAt = concurrentActivityRecord.get("lastActivityAt");
   const persistedActivityAtMs = typeof persistedActivityAt?.toMillis === "function"
     ? persistedActivityAt.toMillis()

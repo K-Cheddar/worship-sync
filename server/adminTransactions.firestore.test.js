@@ -8,6 +8,7 @@ import test from "node:test";
 import { createHash, randomUUID } from "node:crypto";
 import { deleteApp, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { getDatabase } from "firebase-admin/database";
 import * as auth from "../authService.js";
 
 if (process.env.FIRESTORE_EMULATOR_REQUIRED === "true" && !process.env.FIRESTORE_EMULATOR_HOST) {
@@ -37,12 +38,39 @@ const call = async (handler, context, { params = {}, body = {} } = {}) => {
 
 const createEmulator = async () => {
   const app = initializeApp(
-    { projectId: process.env.GCLOUD_PROJECT || "worshipsync-admin-transaction-tests" },
+    {
+      projectId: process.env.GCLOUD_PROJECT || "worshipsync-admin-transaction-tests",
+      databaseURL: `https://${process.env.RTDB_NAMESPACE || "worshipsync-admin-transaction-tests-default-rtdb"}.firebaseio.com`,
+    },
     `admin-transaction-test-${++counter}-${randomUUID()}`,
   );
   const db = getFirestore(app);
+  const rtdb = getDatabase(app);
   auth.setServerFirestoreForTests(db);
-  return { app, db };
+  auth.setServerRealtimeDatabaseForTests(rtdb);
+  return { app, db, rtdb };
+};
+
+const cleanupEmulator = async ({ app, db, rtdb, churchId }) => {
+  auth.setServerFirestoreForTests(null);
+  auth.setServerRealtimeDatabaseForTests(null);
+  await rtdb.ref(`churches/${churchId}`).remove();
+  const membershipIds = await db.collection(C.memberships)
+    .where("churchId", "==", churchId)
+    .get();
+  await Promise.all(membershipIds.docs.map((document) =>
+    rtdb.ref(`authorization/restrictiveFences/membership/${document.id}`).remove(),
+  ));
+  for (const collection of [
+    C.users, C.memberships, C.securityEvents, C.churches,
+    C.authorizationOutbox, C.authorizationFenceOperations, C.adminRecoveryRequests, C.teams,
+  ]) {
+    const snapshot = await db.collection(collection)
+      .where("churchId", "==", churchId)
+      .get();
+    await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
+  }
+  await deleteApp(app);
 };
 
 const seedChurch = async (db, churchId, userIds) => {
@@ -97,21 +125,14 @@ const adminContext = async (churchId, userId) => {
 test("Firestore emulator enforces final-admin invariant across concurrent reductions and commits audit atomically", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
-  const { app, db } = await createEmulator();
+  const { app, db, rtdb } = await createEmulator();
   const churchId = `admin_tx_${randomUUID().replaceAll("-", "")}`;
   const adminAId = `${churchId}_adminA`;
   const adminBId = `${churchId}_adminB`;
   const memberAId = `${churchId}_memberA`;
   const memberBId = `${churchId}_memberB`;
   t.after(async () => {
-    auth.setServerFirestoreForTests(null);
-    for (const collection of [C.users, C.memberships, C.securityEvents, C.churches]) {
-      const snapshot = await db.collection(collection)
-        .where("churchId", "==", churchId)
-        .get();
-      await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
-    }
-    await deleteApp(app);
+    await cleanupEmulator({ app, db, rtdb, churchId });
   });
   await seedChurch(db, churchId, [adminAId, adminBId, memberAId, memberBId]);
   const adminA = await adminContext(churchId, adminAId);
@@ -121,8 +142,8 @@ test("Firestore emulator enforces final-admin invariant across concurrent reduct
     call(authHandlers.removeAdmin, adminA, { params: { userId: adminBId } }),
     call(authHandlers.removeMember, adminB, { params: { userId: adminAId } }),
   ]);
-  assert.equal(concurrent.filter((result) => result.statusCode === 200).length, 1);
-  assert.ok(concurrent.every((result) => [200, 400, 404].includes(result.statusCode)));
+  assert.equal(concurrent.filter((result) => [200, 202].includes(result.statusCode)).length, 1);
+  assert.ok(concurrent.every((result) => [200, 202, 400, 404].includes(result.statusCode)));
   let memberships = await db.collection(C.memberships)
     .where("churchId", "==", churchId)
     .where("status", "==", "active")
@@ -141,7 +162,7 @@ test("Firestore emulator enforces final-admin invariant across concurrent reduct
     call(authHandlers.removeMember, soleAdmin, { params: { userId: memberAId } }),
     call(authHandlers.removeMember, soleAdmin, { params: { userId: memberBId } }),
   ]);
-  assert.deepEqual(memberRemovals.map((result) => result.statusCode), [200, 200]);
+  assert.ok(memberRemovals.every((result) => [200, 202].includes(result.statusCode)));
   church = await db.collection(C.churches).doc(churchId).get();
   assert.equal(church.get("adminCount"), 1);
 
@@ -161,19 +182,12 @@ test("Firestore emulator enforces final-admin invariant across concurrent reduct
 test("Firestore emulator rolls back a membership mutation when its in-transaction audit write fails", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
-  const { app, db } = await createEmulator();
+  const { app, db, rtdb } = await createEmulator();
   const churchId = `admin_audit_fail_${randomUUID().replaceAll("-", "")}`;
   const adminAId = `${churchId}_adminA`;
   const adminBId = `${churchId}_adminB`;
   t.after(async () => {
-    auth.setServerFirestoreForTests(null);
-    for (const collection of [C.users, C.memberships, C.securityEvents, C.churches]) {
-      const snapshot = await db.collection(collection)
-        .where("churchId", "==", churchId)
-        .get();
-      await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
-    }
-    await deleteApp(app);
+    await cleanupEmulator({ app, db, rtdb, churchId });
   });
   await seedChurch(db, churchId, [adminAId, adminBId]);
   const adminA = await adminContext(churchId, adminAId);
@@ -218,19 +232,12 @@ test("Firestore emulator rolls back a membership mutation when its in-transactio
 test("Firestore emulator serializes competing admin reductions and preserves one active admin", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
-  const { app, db } = await createEmulator();
+  const { app, db, rtdb } = await createEmulator();
   const churchId = `admin_demotion_race_${randomUUID().replaceAll("-", "")}`;
   const adminAId = `${churchId}_adminA`;
   const adminBId = `${churchId}_adminB`;
   t.after(async () => {
-    auth.setServerFirestoreForTests(null);
-    for (const collection of [C.users, C.memberships, C.securityEvents, C.churches]) {
-      const snapshot = await db.collection(collection)
-        .where("churchId", "==", churchId)
-        .get();
-      await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
-    }
-    await deleteApp(app);
+    await cleanupEmulator({ app, db, rtdb, churchId });
   });
   await seedChurch(db, churchId, [adminAId, adminBId]);
   const adminA = await adminContext(churchId, adminAId);
@@ -240,8 +247,8 @@ test("Firestore emulator serializes competing admin reductions and preserves one
     call(authHandlers.removeAdmin, adminA, { params: { userId: adminBId } }),
     call(authHandlers.removeAdmin, adminB, { params: { userId: adminAId } }),
   ]);
-  assert.equal(attempts.filter((result) => result.statusCode === 200).length, 1);
-  assert.ok(attempts.every((result) => [200, 400, 404].includes(result.statusCode)));
+  assert.equal(attempts.filter((result) => [200, 202].includes(result.statusCode)).length, 1);
+  assert.ok(attempts.every((result) => [200, 202, 400, 404].includes(result.statusCode)));
 
   const remainingMemberships = await db.collection(C.memberships)
     .where("churchId", "==", churchId)
@@ -267,19 +274,12 @@ test("Firestore emulator serializes competing admin reductions and preserves one
 test("Firestore transaction rejects a stale reduction that would remove the final active admin", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
-  const { app, db } = await createEmulator();
+  const { app, db, rtdb } = await createEmulator();
   const churchId = `admin_final_stale_${randomUUID().replaceAll("-", "")}`;
   const adminAId = `${churchId}_adminA`;
   const adminBId = `${churchId}_adminB`;
   t.after(async () => {
-    auth.setServerFirestoreForTests(null);
-    for (const collection of [C.users, C.memberships, C.securityEvents, C.churches]) {
-      const snapshot = await db.collection(collection)
-        .where("churchId", "==", churchId)
-        .get();
-      await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
-    }
-    await deleteApp(app);
+    await cleanupEmulator({ app, db, rtdb, churchId });
   });
   await seedChurch(db, churchId, [adminAId, adminBId]);
   const adminA = await adminContext(churchId, adminAId);
@@ -315,7 +315,7 @@ test("Firestore transaction rejects a stale reduction that would remove the fina
 test("Firestore emulator preserves the existing admin recovery promotion and accurate count", {
   skip: !process.env.FIRESTORE_EMULATOR_HOST,
 }, async (t) => {
-  const { app, db } = await createEmulator();
+  const { app, db, rtdb } = await createEmulator();
   const churchId = `admin_recovery_${randomUUID().replaceAll("-", "")}`;
   const userId = `${churchId}_member`;
   const membershipId = `${churchId}_${userId}`;
@@ -325,25 +325,12 @@ test("Firestore emulator preserves the existing admin recovery promotion and acc
   const token = `${churchId}_recovery-token`;
   const tokenHash = createHash("sha256").update(token).digest("hex");
   t.after(async () => {
-    auth.setServerFirestoreForTests(null);
-    for (const collection of [
-      C.users,
-      C.memberships,
-      C.securityEvents,
-      C.churches,
-      C.adminRecoveryRequests,
-      C.teams,
-    ]) {
-      const snapshot = await db.collection(collection)
-        .where("churchId", "==", churchId)
-        .get();
-      await Promise.all(snapshot.docs.map((document) => document.ref.delete()));
-    }
     await Promise.all([
+      db.collection(C.adminRecoveryRequests).doc(requestId).delete(),
       db.collection(C.teams).doc(mediaTeamId).delete(),
       db.collection(C.teams).doc(foreignTeamId).delete(),
     ]);
-    await deleteApp(app);
+    await cleanupEmulator({ app, db, rtdb, churchId });
   });
   await db.collection(C.churches).doc(churchId).set({
     churchId,

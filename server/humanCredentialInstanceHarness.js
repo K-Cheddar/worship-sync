@@ -2,6 +2,7 @@ import express from "express";
 import session from "express-session";
 import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { getDatabase } from "firebase-admin/database";
 
 if (process.env.WORSHIPSYNC_AUTH_LIFECYCLE_HARNESS !== "1") {
   throw new Error("The human credential process harness is test-only.");
@@ -13,10 +14,14 @@ process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
 
 const auth = await import("../authService.js");
 const firebaseApp = initializeApp(
-  { projectId: "demo-worshipsync" },
+  {
+    projectId: "demo-worshipsync",
+    databaseURL: `https://${process.env.RTDB_NAMESPACE || "demo-worshipsync-default-rtdb"}.firebaseio.com`,
+  },
   `human-credential-harness-${process.pid}`,
 );
 const firestore = getFirestore(firebaseApp);
+const realtimeDatabase = getDatabase(firebaseApp);
 let transactionCalls = 0;
 let revokeBeforeNextTransaction = null;
 let transactionBarrier = null;
@@ -49,6 +54,7 @@ const firestoreForAuth = new Proxy(firestore, {
   },
 });
 auth.setServerFirestoreForTests(firestoreForAuth);
+auth.setServerRealtimeDatabaseForTests(realtimeDatabase);
 
 const app = express();
 app.use(express.json());
@@ -168,6 +174,7 @@ const server = app.listen(0, "127.0.0.1", () => {
 const shutdown = async () => {
   server.close();
   auth.setServerFirestoreForTests(null);
+  auth.setServerRealtimeDatabaseForTests(null);
   await deleteApp(firebaseApp).catch(() => {});
   process.exit(0);
 };

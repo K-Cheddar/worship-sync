@@ -494,6 +494,23 @@ test("an access save racing with demotion cannot restore the administrator's glo
   assert.equal((await getDoc(C.memberships, `${churchId}_${target.userId}`)).permissions.teams, "none");
 });
 
+test("a restrictive membership change fails closed when no RTDB fence can be established", async () => {
+  const { churchId, admins, readTarget, save } = await concurrentAccessFixture(true);
+  const target = await readTarget(admins[0]);
+  const before = await getDoc(C.memberships, `${churchId}_target`);
+  auth.setServerRealtimeDatabaseForTests(null);
+
+  const result = await save(admins[0], target, {
+    ...target.permissions,
+    teams: "none",
+    teamScopes: {},
+  }, "none");
+
+  assert.equal(result.statusCode, 503);
+  assert.equal(result.payload.code, "AUTHORIZATION_UNAVAILABLE");
+  assert.deepEqual(await getDoc(C.memberships, `${churchId}_target`), before);
+});
+
 test("bootstrap offers team email settings only for active scopes and an account email", async () => {
   const { churchId, media, archived, foreign } = await teams();
   const lead = await account(churchId, "noemail", "admin", {
@@ -530,6 +547,7 @@ test("Firestore role transactions retain valid scopes and replace privilege maps
   }));
   db.getAll = () => { throw new Error("role transactions must read scopes with transaction.get"); };
   auth.setServerFirestoreForTests(db);
+  auth.setServerRealtimeDatabaseForTests(makeRealtimeDatabase());
   const owner = { churchId, session: { ...session(), auth: { sessionKind: "human", userId: "owner", churchId, issuedAt: Date.now() } }, headers: {} };
   owner.headers["x-csrf-token"] = (await call(authHandlers.getAuthMe, owner)).payload.csrfToken;
   assert.equal((await call(authHandlers.makeAdmin, owner, { params: { userId: "lead" } })).statusCode, 200);
