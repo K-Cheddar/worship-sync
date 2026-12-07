@@ -131,6 +131,9 @@ export type SongV2WriteResumeRecord = {
   cause: { status?: number; name?: string; message?: string } | string;
   state: unknown;
   progress: SongV2WriteProgress;
+  /** Existing-song editor binding; required before a persisted edit can resume. */
+  editIntentSignature?: string;
+  editBaselineSignature?: string;
 };
 
 export const serializeSongV2WriteError = (error: SongV2WriteError): SongV2WriteResumeRecord => {

@@ -10,6 +10,7 @@ import ControllerInfoProvider, {
   ControllerInfoContext,
   nextSyncBatchSize,
   scheduleSongV2CleanupMaintenance,
+  setGlobalContentDatabase,
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
@@ -22,6 +23,7 @@ import * as couchDbCredentials from "../utils/couchDbCredentials";
 import * as runtimeEnvironment from "../utils/environment";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
+import { getActiveContentDatabaseOwner } from "../store/deferredItemMutations";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -78,6 +80,27 @@ let completeInitialPullAutomatically = true;
 let localPouchConstructorFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
+
+describe("content database owner identity", () => {
+  afterEach(() => setGlobalContentDatabase(undefined));
+
+  it("stays stable when the same account and church database is reopened", () => {
+    const scope = { churchId: "church-a", accountId: "account-a", databaseKey: "church-db-a" };
+    const openedDatabase = { name: "worship-sync-church-db-a" } as PouchDB.Database;
+    setGlobalContentDatabase(openedDatabase, scope);
+    const firstOwner = getActiveContentDatabaseOwner();
+
+    setGlobalContentDatabase(undefined);
+    const reopenedDatabase = { name: "worship-sync-church-db-a" } as PouchDB.Database;
+    setGlobalContentDatabase(reopenedDatabase, scope);
+    const reopenedOwner = getActiveContentDatabaseOwner();
+
+    expect(reopenedOwner).toEqual(firstOwner);
+    expect(reopenedOwner?.scopeId).toBe(JSON.stringify([
+      "church-a", "account-a", "church-db-a", "worship-sync-church-db-a",
+    ]));
+  });
+});
 
 const createSyncHandle = (completeAfterSetup = false) => {
   const listeners = new Map<string, (value?: any) => void>();

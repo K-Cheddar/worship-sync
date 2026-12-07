@@ -77,10 +77,40 @@ describe("saveSongLibraryEdit", () => {
       snapshot: {} as songPersistence.SongV2Snapshot,
       ...partialProgress,
     });
+    const boundResumeRecord = {
+      ...resumeRecord,
+      editIntentSignature: getSongLibraryEditIntentSignature({
+        arrangements: desired.arrangements,
+        selectedArrangement: desired.selectedArrangement,
+        songMetadata: desired.songMetadata,
+      }),
+      editBaselineSignature: getSongLibraryBaselineSignature(baseline),
+    };
 
-    await expect(saveSongLibraryEdit({ db, baseline, desired, recoveryRetry: resumeRecord })).resolves.toBe(saved);
+    await expect(saveSongLibraryEdit({ db, baseline, desired, recoveryRetry: boundResumeRecord })).resolves.toBe(saved);
 
     expect(resumeSpy).toHaveBeenCalledWith(db, expect.any(songV2Writer.SongV2WriteError));
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not resume persisted partial progress for a different baseline or intent", async () => {
+    const baseline = song();
+    const desired = song();
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write");
+    const saveSpy = jest.spyOn(songPersistence, "saveSong");
+
+    await expect(saveSongLibraryEdit({
+      db,
+      baseline,
+      desired,
+      recoveryRetry: {
+        ...resumeRecord,
+        editIntentSignature: "different-draft",
+        editBaselineSignature: getSongLibraryBaselineSignature(baseline),
+      },
+    })).rejects.toMatchObject({ code: "SONG_V2_RECOVERY_INTENT_MISMATCH", status: 409 });
+
+    expect(resumeSpy).not.toHaveBeenCalled();
     expect(saveSpy).not.toHaveBeenCalled();
   });
 

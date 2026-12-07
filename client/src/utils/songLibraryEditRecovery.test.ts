@@ -65,6 +65,21 @@ describe("song library edit recovery", () => {
     await expect(listSongLibraryEditRecoveries(ownerA, "song-a")).resolves.toHaveLength(2);
   });
 
+  it("recovers a local edit after the recovery module is reloaded for an app restart", async () => {
+    const id = createSongLibraryEditRecoveryId(ownerA, "song-a");
+    const saved = await putSongLibraryEditRecovery(draft(id, ownerA), 0);
+    expect(saved?.revision).toBe(1);
+
+    let reopenedRecovery!: typeof import("./songLibraryEditRecovery");
+    jest.isolateModules(() => {
+      reopenedRecovery = require("./songLibraryEditRecovery") as typeof import("./songLibraryEditRecovery");
+    });
+
+    await expect(reopenedRecovery.listSongLibraryEditRecoveries(ownerA, "song-a")).resolves.toEqual([
+      expect.objectContaining({ id, revision: 1, baselineSong: expect.objectContaining({ _id: "song-a", _rev: "2-local" }) }),
+    ]);
+  });
+
   it("rejects a stale writer and protects a newer recovery revision from stale delete", async () => {
     const id = createSongLibraryEditRecoveryId(ownerA, "song-a");
     const created = await putSongLibraryEditRecovery(draft(id), 0);

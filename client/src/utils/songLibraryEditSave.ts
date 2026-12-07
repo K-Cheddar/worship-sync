@@ -11,6 +11,8 @@ export type PendingSongV2EditRetry = {
   error: SongV2WriteError;
   intentSignature: string;
   baselineSignature: string;
+  ownerIdentity?: string | null;
+  database?: PouchDB.Database;
 };
 
 export const getSongLibraryEditIntentSignature = (intent: {
@@ -51,6 +53,14 @@ export const saveSongLibraryEdit = async (args: {
   });
   const baselineSignature = getSongLibraryBaselineSignature(args.baseline);
   if (args.recoveryRetry) {
+    if (!args.recoveryRetry.editIntentSignature || !args.recoveryRetry.editBaselineSignature ||
+      args.recoveryRetry.editIntentSignature !== intentSignature ||
+      args.recoveryRetry.editBaselineSignature !== baselineSignature) {
+      throw Object.assign(
+        new Error("The interrupted song save belongs to a different draft or saved version. Review the current song before saving again."),
+        { code: "SONG_V2_RECOVERY_INTENT_MISMATCH", status: 409 },
+      );
+    }
     const error = restoreSongV2WriteError(args.recoveryRetry);
     return (await resumeSongV2Write(args.db, error)).song;
   }

@@ -24,7 +24,7 @@ import {
   type PendingSongV2EditRetry,
 } from "../../utils/songLibraryEditSave";
 import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
-import type { Arrangment, DBItem, SongAudio, SongMetadata } from "../../types";
+import type { Arrangment, DBItem, ItemContentOwner, SongAudio, SongMetadata } from "../../types";
 
 type ServicePlanSongDetailsPanelProps = {
   song: DBItem;
@@ -133,18 +133,32 @@ const ServicePlanSongDetailsPanel = ({ song, canEdit = false, onEditingChange }:
     selectedArrangement,
     songMetadata,
     pendingSongV2Write,
+    contentOwner,
   }: {
     baselineSong: DBItem;
     arrangements: Arrangment[];
     selectedArrangement: number;
     songMetadata?: SongMetadata;
     pendingSongV2Write?: SongV2WriteResumeRecord;
+    contentOwner?: ItemContentOwner | null;
   }) => {
     if (!canEditRef.current) {
       throw new Error("Your editing access changed. Your local draft is still available on this device.");
     }
     if (!db) throw new Error("The song library is not available. Try again.");
     const ownerAtStart = getActiveContentDatabaseOwner();
+    const sameOwner = (left: ItemContentOwner | null, right: ItemContentOwner | null) =>
+      left === null || right === null
+        ? left === right
+        : left.scopeId === right.scopeId && left.databaseKey === right.databaseKey &&
+          left.churchId === right.churchId && left.accountId === right.accountId;
+    if (!sameOwner(contentOwner ?? null, ownerAtStart) || persistenceScopeRef.current.db !== db ||
+      persistenceScopeRef.current.churchId !== churchId) {
+      throw new Error("The song library changed while this editor was open. Keep the draft and reopen the song.");
+    }
+    const retryOwnerIdentity = ownerAtStart
+      ? JSON.stringify([ownerAtStart.scopeId, ownerAtStart.databaseKey, ownerAtStart.churchId, ownerAtStart.accountId ?? null])
+      : null;
     const next: DBItem = {
       ...baselineSong,
       arrangements,
@@ -156,7 +170,8 @@ const ServicePlanSongDetailsPanel = ({ song, canEdit = false, onEditingChange }:
     // can distinguish authored intent from changes saved during editing.
     const intentSignature = getSongLibraryEditIntentSignature({ arrangements, selectedArrangement, songMetadata });
     const baselineSignature = getSongLibraryBaselineSignature(baselineSong);
-    if (partialLyricsWriteRef.current && partialLyricsWriteRef.current.baselineSignature !== baselineSignature) {
+    if (partialLyricsWriteRef.current && (partialLyricsWriteRef.current.baselineSignature !== baselineSignature ||
+      partialLyricsWriteRef.current.ownerIdentity !== retryOwnerIdentity || partialLyricsWriteRef.current.database !== db)) {
       partialLyricsWriteRef.current = null;
     }
     let saved: DBItem;
@@ -171,19 +186,20 @@ const ServicePlanSongDetailsPanel = ({ song, canEdit = false, onEditingChange }:
       partialLyricsWriteRef.current = null;
     } catch (error) {
       if (hasSongV2PartialEditProgress(error)) {
-        partialLyricsWriteRef.current = { error, intentSignature, baselineSignature };
+        partialLyricsWriteRef.current = {
+          error,
+          intentSignature,
+          baselineSignature,
+          ownerIdentity: retryOwnerIdentity,
+          database: db,
+        };
       }
       throw error;
     }
     const activeOwner = getActiveContentDatabaseOwner();
-    const sameOwner = ownerAtStart === null
-      ? activeOwner === null
-      : Boolean(activeOwner && activeOwner.scopeId === ownerAtStart.scopeId &&
-        activeOwner.databaseKey === ownerAtStart.databaseKey &&
-        activeOwner.churchId === ownerAtStart.churchId &&
-        activeOwner.accountId === ownerAtStart.accountId);
+    const ownerStillMatches = sameOwner(ownerAtStart, activeOwner) && sameOwner(contentOwner ?? null, activeOwner);
     if (!mountedRef.current || persistenceScopeRef.current.db !== db ||
-      persistenceScopeRef.current.churchId !== churchId || !sameOwner) return null;
+      persistenceScopeRef.current.churchId !== churchId || !ownerStillMatches) return null;
     dispatch(applyItemDocumentChange({ id: saved._id, doc: songToLibraryProjection(saved) }));
     broadcastItemUpdate(saved);
     return saved;

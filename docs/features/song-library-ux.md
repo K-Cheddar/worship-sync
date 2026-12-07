@@ -4,7 +4,7 @@
 
 **Approval source:** The Phase 1 Mobile & Song Library UX Improvements request, December 4, 2026, and the Phase 3 Mobile & Song Library UX Improvements request, December 6, 2026.
 
-**Last reviewed:** 2026-12-06
+**Last reviewed:** 2026-12-07
 
 ## Purpose and operator workflow
 
@@ -76,6 +76,13 @@ The December 7, 2026 Phase 4 request confirms the following editing behavior whi
 - **Interruption and partial writes:** A pending save blocks repeat submission and fixes the submitted snapshot until completion. Failure keeps the local edits. Existing Song V2 write progress is preserved and retry resumes acknowledged writer steps. A stale song/database/owner callback cannot report success for another editing session.
 - **Conflict review:** A content conflict keeps the local draft and requires an explicit choice. The operator may keep editing or load the current saved song after confirming local recovery; loading starts a new editing baseline and leaves the previous draft as a separate recovery copy. A temporary network/database error is not automatically called a content conflict.
 - **Shared surfaces:** Browser, PWA, Capacitor, tablet, desktop, and Electron builds use the same responsive editor. Native lifecycle hooks only add app background and back integration. Desktop and controller save semantics remain distinct, and library editing cannot change current presentation output.
+- **Owner-bound editor session:** An existing-song editor stays bound to the original song, logical database, church, account/session, and permission state for that opening. If the active owner changes, preserve recovery under its original owner and block further writes from the retired editor, including when the same song ID exists in another database. Temporary database unavailability keeps the loaded editor read-only and is distinct from an owner change. Recovery identity remains stable when the same account and church reopen the application.
+- **Serialized recovery lifecycle:** Debounced, lifecycle, page-dismissal, and save-preparation recovery writes share one ordered queue with explicit discard and successful-save cleanup. Every acknowledgement and deletion applies to the exact recovery ID and revision submitted. A stale acknowledgement cannot mark newer edits protected; a terminal discard or confirmed save cannot be undone by a queued write; an independently changed recovery remains available for review.
+- **Pending-save dismissal:** Close, Escape, browser back, native back, parent dismissal, and route transitions cannot launch a conflicting discard or imply that a submitted song write was cancelled. Repeated save activation is blocked. Nested editor overlays close before the editor and restore focus to their trigger.
+- **Exact interrupted Song V2 intent:** A resumed partial write is tied to the same song, owner/database, saved baseline, and edited intent. Previously acknowledged writer steps are not repeated. A changed baseline or edit requires conflict review, and local recovery remains intact when retry or recovery storage fails. No song schema change is introduced.
+- **Attachment owner checkpoint:** Direct service-plan attachment revalidates account, church, permission, route/dialog session, and operation identity immediately after each awaited recovery checkpoint and before each plan write, including after a conflict rebase.
+- **Overlay ownership:** Ordinary app dialogs remain below floating-window surfaces; editor-owned and nested dialogs use the editor or floating-window overlay host. Existing focus, dropdown, context-menu, backdrop, busy-state, and presentation behavior remains under the shared Modal and overlay conventions.
+- **Attachment lock support:** Attachment recovery requires Web Locks in a secure context and fails closed when the capability is missing. Current supported native minimums include WebView versions without Web Locks, so this remains an explicit Phase 5 runtime-support decision; do not substitute a localStorage lock. See the Phase 4 roadmap for platform evidence and the IndexedDB migration option.
 
 No song or service-plan schema change, new synchronization engine, or new general mutation framework is authorized by Phase 4.
 
@@ -133,6 +140,13 @@ No song or service-plan schema change, new synchronization engine, or new genera
 | Delayed save and edits during submission | Prevent duplicate submission and hold the form snapshot until save resolves; a failed write keeps the draft | responsive browser suite |
 | Existing-song revision conflict | Preserve local edits, load the current revision only on request, and keep the earlier draft in a separate recovery record | responsive browser suite; `songV2Writer.test.ts` |
 | Song V2 interrupted write | Retry only the writer's unacknowledged progress and retain the saved draft across interruption | `songV2Writer.test.ts`; `songLibraryEditSave.test.ts` |
+| Existing-song editor owner changes while mounted | Retain the loaded draft and recovery under the original owner; block new writes after account, church, database, or permission changes, including equal song IDs | `LyricsEditor.test.tsx`; `LyricsEditor.v2Hydration.test.tsx`; `songLibraryEditRecovery.test.ts` |
+| Recovery acknowledgement arrives after another edit | Do not label the newer snapshot protected until its own write is acknowledged | `LyricsEditor.test.tsx` |
+| Queued recovery followed by discard or successful save | Drain the in-flight write, then compare-and-delete its exact acknowledged revision; do not recreate terminal drafts | `LyricsEditor.test.tsx`; `songLibraryEditRecovery.test.ts` |
+| Browser/native back during song save | Keep the editor open, block repeat save/discard, and explain the pending operation | `LyricsEditor.test.tsx` |
+| Interrupted Song V2 retry no longer matches its intent | Preserve progress for review and reject retry against a changed owner, baseline, or editing snapshot | `songLibraryEditSave.test.ts`; `songV2Writer.test.ts` |
+| Attachment owner retires during an awaited recovery checkpoint | Do not initiate a plan write under the retired account, church, permission, route, dialog, or rebased workflow | `servicePlanSongQuickAttach.test.ts` |
+| App dialog composes with floating windows | Keep unrelated dialogs under floating windows and keep nested editor dialogs in their owning overlay layer | `Modal.test.tsx`; `test:e2e:song-library-responsive` |
 
 ## Implementation references
 

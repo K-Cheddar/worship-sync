@@ -11,7 +11,6 @@ import Button from "../Button/Button";
 import { X } from "lucide-react";
 import { cn } from "@/utils/cnHelper";
 import { OverlayPortalProvider, useOverlayPortalContainer } from "@/components/FloatingWindow/FloatingWindowPortalContext";
-import { FLOATING_WINDOW_DOCK_Z } from "@/components/FloatingWindow/FloatingWindowZIndexContext";
 
 interface ModalProps {
   isOpen: boolean;
@@ -86,9 +85,9 @@ const Modal = ({
   const handleClose = () => { if (!busy) onClose(); };
 
   const zIndexClass = zIndexLevel === 2 ? "z-[55]" : "z-50";
-  const portalZIndex = overlayPortalContainer
-    ? (zIndexLevel === 2 ? 55 : 50)
-    : FLOATING_WINDOW_DOCK_Z + zIndexLevel;
+  // Unowned application dialogs stay in the application overlay layer.
+  // FloatingWindow descendants inherit their window host and stacking order.
+  const portalZIndex = zIndexLevel === 2 ? 55 : 50;
 
   return (
     <Dialog open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>

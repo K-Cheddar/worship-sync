@@ -159,7 +159,7 @@ test("confirming a nested deletion closes only its confirmation and restores foc
   expect(screen.getByRole("button", { name: "Delete media" })).toHaveFocus();
 });
 
-test("page dialogs own nested select portals above the floating-window dock", async () => {
+test("unowned page dialogs stay in the application layer below unrelated floating windows", async () => {
   const user = userEvent.setup();
   const Example = () => {
     const [open, setOpen] = useState(false);
@@ -177,8 +177,10 @@ test("page dialogs own nested select portals above the floating-window dock", as
   await user.click(trigger);
   const dialog = screen.getByRole("dialog", { name: "Page dialog" });
   const host = screen.getByTestId("modal-overlay-host");
+  const floatingWindow = screen.getByTestId("floating-window");
   expect(within(host).getByRole("dialog", { name: "Page dialog" })).toBe(dialog);
-  expect(host).toHaveStyle({ zIndex: 10001 });
+  expect(host).toHaveStyle({ zIndex: 50 });
+  expect(Number(host.style.zIndex)).toBeLessThan(Number(floatingWindow.style.zIndex));
   await user.click(screen.getByRole("combobox", { name: "Choice:" }));
   await user.click(within(host).getByRole("option", { name: "Second" }));
   expect(screen.getByRole("combobox")).toHaveTextContent("Second");

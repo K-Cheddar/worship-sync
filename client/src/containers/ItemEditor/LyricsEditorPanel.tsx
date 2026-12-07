@@ -50,6 +50,10 @@ import {
   SongV2WriteError,
   type SongV2WriteResumeRecord,
 } from "../../utils/songV2Writer";
+import {
+  getSongLibraryBaselineSignature,
+  getSongLibraryEditIntentSignature,
+} from "../../utils/songLibraryEditSave";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { RootState } from "../../store/store";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
@@ -108,9 +112,13 @@ type LyricsEditorPanelProps = {
     selectedArrangement: number;
     songMetadata?: SongMetadata;
     pendingSongV2Write?: SongV2WriteResumeRecord;
+    contentOwner?: ItemContentOwner | null;
   }) => Promise<DBItem | null | void>;
   canEdit?: boolean;
   recoveryOwner?: ItemContentOwner | null;
+  ownerStatus?: "active" | "unavailable" | "changed";
+  onSavePendingChange?: (pending: boolean) => void;
+  parentDismissBlocked?: boolean;
 };
 
 const LyricsEditorPanel = ({
@@ -119,10 +127,15 @@ const LyricsEditorPanel = ({
   onSaveLyrics,
   canEdit = true,
   recoveryOwner = null,
+  ownerStatus = "active",
+  onSavePendingChange,
+  parentDismissBlocked = false,
 }: LyricsEditorPanelProps) => {
   const controllerItem = useSelector((state: RootState) => state.undoable.present.item);
   const item = librarySong ?? controllerItem;
   const isLibraryEditor = Boolean(librarySong);
+  const canEditSession = canEdit && (!isLibraryEditor || ownerStatus === "active");
+  const canSaveToLibrary = canEditSession;
   const librarySongId = librarySong?._id;
   const { allSongDocs } = useSelector((state: RootState) => state.allDocs);
   const isItemCacheLoading = useSelector((state: RootState) => !state.allDocs.isInitialized);
@@ -238,15 +251,25 @@ const LyricsEditorPanel = ({
   const [activeRecoveryId, setActiveRecoveryId] = useState<string | null>(null);
   const [isDiscardRecoveryOpen, setIsDiscardRecoveryOpen] = useState(false);
   const [recoveryDiscardTarget, setRecoveryDiscardTarget] = useState<SongLibraryEditRecovery | null>(null);
+  const [isRecoveryActionPending, setIsRecoveryActionPending] = useState(false);
+  const [dismissBlockedMessage, setDismissBlockedMessage] = useState<string | null>(null);
   const libraryBaselineSongRef = useRef<DBItem | null>(librarySong);
   const recoverySessionIdRef = useRef<string | null>(null);
   const lastLibraryPropRevisionRef = useRef(librarySong?._rev);
-  const recoveryRevisionRef = useRef(0);
+  const recoveryRevisionsByIdRef = useRef(new Map<string, number>());
+  const recoverySessionGenerationRef = useRef(0);
+  const draftRevisionRef = useRef(0);
   const recoveryWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
   const panelMountedRef = useRef(true);
   const saveRecoveryDraftRef = useRef<() => Promise<boolean>>(async () => false);
   const closeEditorRef = useRef<() => void>(() => undefined);
+  const nestedOverlayOpenRef = useRef(false);
+  const saveInFlightRef = useRef(false);
+  const recoveryTerminalRef = useRef<"active" | "discarding" | "discarded" | "saved" | "draft-protected">("active");
+  const closeActionInFlightRef = useRef(false);
+  const recoveryActionInFlightRef = useRef(false);
   const hasPendingChangesRef = useRef(false);
+  const parentDismissRequestHandledRef = useRef(false);
   const historyGuardRef = useRef<{ token: string; url: string; state: unknown } | null>(null);
   const [localSongMetadata, setLocalSongMetadata] = useState<
     SongMetadata | undefined
@@ -321,6 +344,8 @@ const LyricsEditorPanel = ({
       ? localDefaultArrangementId !== baselineSelectedArrangementIdRef.current
       : localSelectedArrangementId !== baselineSelectedArrangementIdRef.current);
   hasPendingChangesRef.current = hasPendingChanges;
+  nestedOverlayOpenRef.current = showConfirmModal || showImportDrawer || addArrangementOpen ||
+    isArrangementManagerOpen || isRecoveryPickerOpen || isDiscardRecoveryOpen || isConflictReviewOpen;
   const itemRevision = ("baseItem" in item ? item.baseItem?._rev : undefined) ??
     ("_rev" in item ? item._rev : undefined);
 
@@ -330,6 +355,7 @@ const LyricsEditorPanel = ({
       nextSelectedArrangement: number,
       nextSongMetadata?: SongMetadata,
     ) => {
+      draftRevisionRef.current += 1;
       const normalizedArrangements = ensureArrangementIds(nextArrangements);
       const boundedSelectedArrangement = Math.min(
         Math.max(nextSelectedArrangement, 0),
@@ -350,9 +376,20 @@ const LyricsEditorPanel = ({
     []
   );
 
+  const beginRecoverySessionForNewEdits = useCallback(() => {
+    if (recoveryTerminalRef.current !== "saved" && recoveryTerminalRef.current !== "discarded" &&
+      recoveryTerminalRef.current !== "draft-protected") return;
+    recoveryTerminalRef.current = "active";
+    recoverySessionIdRef.current = null;
+    recoverySessionGenerationRef.current += 1;
+    setActiveRecoveryId(null);
+  }, []);
+
   const updateLocalArrangements = useCallback(
     (value: SetStateAction<Arrangment[]>) => {
-      if (!canEdit || isSaving || partialWritePending) return;
+      if (!canEditSession || isSaving || saveInFlightRef.current || partialWritePending) return;
+      beginRecoverySessionForNewEdits();
+      draftRevisionRef.current += 1;
       setSaveFeedback("idle");
       acceptedLocalDraftRef.current = true;
       setHasArrangementChanges(true);
@@ -384,17 +421,24 @@ const LyricsEditorPanel = ({
         return normalizedArrangements;
       });
     },
-    [canEdit, isSaving, localSelectedArrangement, partialWritePending]
+    [beginRecoverySessionForNewEdits, canEditSession, isSaving, localSelectedArrangement, partialWritePending]
   );
 
   const saveRecoveryDraft = useCallback(async (
     pendingWriteOverride?: SongV2WriteResumeRecord,
   ): Promise<boolean> => {
-    if (!isLibraryEditor || !recoveryOwner || !hasPendingChanges) return false;
+    if (!isLibraryEditor || !recoveryOwner || !hasPendingChanges || recoveryTerminalRef.current !== "active") return false;
     const baselineSong = libraryBaselineSongRef.current;
     if (!baselineSong) return false;
-    const recoveryId = activeRecoveryId ?? recoverySessionIdRef.current ?? createSongLibraryEditRecoveryId(recoveryOwner, baselineSong._id);
-    recoverySessionIdRef.current = recoveryId;
+    let recoveryId = recoverySessionIdRef.current;
+    if (!recoveryId) {
+      recoveryId = createSongLibraryEditRecoveryId(recoveryOwner, baselineSong._id);
+      recoverySessionIdRef.current = recoveryId;
+      recoverySessionGenerationRef.current += 1;
+      recoveryRevisionsByIdRef.current.set(recoveryId, 0);
+    }
+    const sessionGeneration = recoverySessionGenerationRef.current;
+    const draftRevision = draftRevisionRef.current;
     const snapshot = {
       id: recoveryId,
       owner: recoveryOwner,
@@ -407,33 +451,39 @@ const LyricsEditorPanel = ({
       ...((pendingWriteOverride ?? pendingSongV2Write)
         ? { pendingSongV2Write: pendingWriteOverride ?? pendingSongV2Write ?? undefined }
         : {}),
-      revision: recoveryRevisionRef.current,
+      revision: recoveryRevisionsByIdRef.current.get(recoveryId) ?? 0,
       updatedAt: new Date().toISOString(),
     } satisfies SongLibraryEditRecovery;
 
     setRecoveryFeedback("saving");
     const queuedWrite = recoveryWriteQueueRef.current.then(async () => {
-      const saved = await putSongLibraryEditRecovery(snapshot, recoveryRevisionRef.current);
+      if (recoveryTerminalRef.current !== "active") return false;
+      const expectedRevision = recoveryRevisionsByIdRef.current.get(recoveryId!) ?? 0;
+      const saved = await putSongLibraryEditRecovery({ ...snapshot, revision: expectedRevision }, expectedRevision);
       if (!saved) {
-        if (panelMountedRef.current) setRecoveryFeedback("conflict");
+        if (panelMountedRef.current && recoverySessionGenerationRef.current === sessionGeneration &&
+          recoverySessionIdRef.current === recoveryId) setRecoveryFeedback("conflict");
         return false;
       }
-      recoveryRevisionRef.current = saved.revision;
-      if (panelMountedRef.current) {
+      recoveryRevisionsByIdRef.current.set(saved.id, saved.revision);
+      if (panelMountedRef.current && recoverySessionGenerationRef.current === sessionGeneration &&
+        recoverySessionIdRef.current === recoveryId) {
         setActiveRecoveryId(saved.id);
-        setRecoveryFeedback("saved");
+        setRecoveryFeedback(draftRevision === draftRevisionRef.current ? "saved" : "saving");
       }
       return true;
     });
     const handledWrite = queuedWrite.catch((error) => {
-      console.error("Could not protect song edits on this device:", error);
-      if (panelMountedRef.current) setRecoveryFeedback("error");
+      console.error("Could not protect song edits on this device:", error instanceof Error
+        ? `${error.name}: ${error.message}`
+        : error);
+      if (panelMountedRef.current && recoverySessionGenerationRef.current === sessionGeneration &&
+        recoverySessionIdRef.current === recoveryId) setRecoveryFeedback("error");
       return false;
     });
     recoveryWriteQueueRef.current = handledWrite.then(() => undefined);
     return handledWrite;
   }, [
-    activeRecoveryId,
     hasPendingChanges,
     isLibraryEditor,
     localArrangements,
@@ -450,7 +500,9 @@ const LyricsEditorPanel = ({
     panelMountedRef.current = true;
     return () => {
       panelMountedRef.current = false;
-      void saveRecoveryDraftRef.current();
+      if (hasPendingChangesRef.current && recoveryTerminalRef.current === "active") {
+        void saveRecoveryDraftRef.current();
+      }
     };
   }, [isLibraryEditor]);
 
@@ -460,6 +512,7 @@ const LyricsEditorPanel = ({
     void listSongLibraryEditRecoveries(recoveryOwner, librarySongId)
       .then((records) => {
         if (cancelled || records.length === 0) return;
+        records.forEach((record) => recoveryRevisionsByIdRef.current.set(record.id, record.revision));
         setRecoveries(records);
         setIsRecoveryPickerOpen(true);
       })
@@ -637,7 +690,7 @@ const LyricsEditorPanel = ({
   // Handle beforeunload event for page navigation/reload
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasPendingChanges) {
+      if (hasPendingChanges || saveInFlightRef.current) {
         e.preventDefault();
         e.returnValue =
           "You have unsaved changes. Are you sure you want to leave?";
@@ -1002,6 +1055,7 @@ const LyricsEditorPanel = ({
 
   // Handle confirmation modal actions
   const handleConfirmAction = useCallback(() => {
+    if (saveInFlightRef.current) return;
     if (pendingAction) {
       pendingAction();
       setPendingAction(null);
@@ -1010,11 +1064,19 @@ const LyricsEditorPanel = ({
   }, [pendingAction]);
 
   const handleCancelAction = useCallback(() => {
+    if (closeActionInFlightRef.current) return;
     setPendingAction(null);
     setShowConfirmModal(false);
   }, []);
 
   const handleCloseWithConfirmation = useCallback(() => {
+    if (saveInFlightRef.current || closeActionInFlightRef.current || recoveryActionInFlightRef.current) {
+      setDismissBlockedMessage(saveInFlightRef.current
+        ? "A song save is still running on this device. Keep this editor open until it finishes."
+        : "A recovery action is still running. Keep this editor open until it finishes.");
+      return;
+    }
+    setDismissBlockedMessage(null);
     if (hasPendingChanges) {
       setPendingAction(() => () => {
         resetLocalEditorState(arrangements, selectedArrangement, songMetadata);
@@ -1045,6 +1107,28 @@ const LyricsEditorPanel = ({
   ]);
 
   closeEditorRef.current = handleCloseWithConfirmation;
+
+  useEffect(() => {
+    if (!parentDismissBlocked) {
+      parentDismissRequestHandledRef.current = false;
+      return;
+    }
+    if (parentDismissRequestHandledRef.current) return;
+    parentDismissRequestHandledRef.current = true;
+    handleCloseWithConfirmation();
+  }, [handleCloseWithConfirmation, parentDismissBlocked]);
+
+  useEffect(() => {
+    const handleEditorEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || nestedOverlayOpenRef.current) return;
+      // Let Radix and floating-window overlays consume Escape first.
+      window.setTimeout(() => {
+        if (!event.defaultPrevented && !nestedOverlayOpenRef.current) closeEditorRef.current();
+      }, 0);
+    };
+    window.addEventListener("keydown", handleEditorEscape);
+    return () => window.removeEventListener("keydown", handleEditorEscape);
+  }, []);
 
   useEffect(() => {
     if (!isLibraryEditor) return;
@@ -1214,9 +1298,18 @@ const LyricsEditorPanel = ({
   const onClose = handleCloseWithConfirmation;
 
   const restoreRecovery = useCallback((record: SongLibraryEditRecovery) => {
+    if (!recoveryOwner || record.itemId !== librarySongId || record.baselineSong._id !== librarySongId ||
+      record.owner.scopeId !== recoveryOwner.scopeId || record.owner.databaseKey !== recoveryOwner.databaseKey ||
+      record.owner.churchId !== recoveryOwner.churchId || record.owner.accountId !== recoveryOwner.accountId) {
+      setSaveErrorMessage("This recovery copy belongs to a different song library. Keep it and reopen the song in its original account.");
+      return;
+    }
     libraryBaselineSongRef.current = record.baselineSong;
     recoverySessionIdRef.current = record.id;
-    recoveryRevisionRef.current = record.revision;
+    recoveryRevisionsByIdRef.current.set(record.id, record.revision);
+    recoverySessionGenerationRef.current += 1;
+    recoveryTerminalRef.current = "active";
+    draftRevisionRef.current += 1;
     setActiveRecoveryId(record.id);
     const restoredArrangements = ensureArrangementIds(record.arrangements);
     setLocalArrangements(restoredArrangements);
@@ -1239,7 +1332,7 @@ const LyricsEditorPanel = ({
     setIsRecoveryPickerOpen(false);
     setRecoveryFeedback("saved");
     setSaveFeedback("idle");
-  }, []);
+  }, [librarySongId, recoveryOwner]);
 
   const loadCurrentConflictSong = useCallback(async () => {
     const baseline = libraryBaselineSongRef.current;
@@ -1271,38 +1364,55 @@ const LyricsEditorPanel = ({
   }, [db, recoveryOwner]);
 
   const loadCurrentConflictSongIntoEditor = useCallback(async () => {
-    if (!conflictCurrentSong) return;
-    if (hasPendingChanges && !(await saveRecoveryDraft())) {
-      setSaveErrorMessage("The current song version was not loaded because the draft recovery copy could not be confirmed.");
-      return;
+    if (!conflictCurrentSong || recoveryActionInFlightRef.current || saveInFlightRef.current) return;
+    recoveryActionInFlightRef.current = true;
+    setIsRecoveryActionPending(true);
+    try {
+      if (hasPendingChanges && !(await saveRecoveryDraft())) {
+        setSaveErrorMessage("The current song version was not loaded because the draft recovery copy could not be confirmed.");
+        return;
+      }
+      recoveryTerminalRef.current = "draft-protected";
+      await recoveryWriteQueueRef.current;
+      libraryBaselineSongRef.current = conflictCurrentSong;
+      lastLibraryPropRevisionRef.current = conflictCurrentSong._rev;
+      resetLocalEditorState(
+        conflictCurrentSong.arrangements,
+        conflictCurrentSong.selectedArrangement ?? 0,
+        conflictCurrentSong.songMetadata,
+      );
+      // The previous draft stays under its own recovery id and remains available
+      // for an explicit restore; this editor starts a fresh draft session.
+      setActiveRecoveryId(null);
+      recoverySessionIdRef.current = null;
+      setPendingSongV2Write(null);
+      setPartialWritePending(false);
+      setConflictCurrentSong(null);
+      setIsConflictReviewOpen(false);
+      setSaveFeedback("idle");
+      setSaveErrorMessage(null);
+      setRecoveryFeedback("saved");
+      recoverySessionGenerationRef.current += 1;
+      recoveryTerminalRef.current = "active";
+      draftRevisionRef.current += 1;
+    } catch (error) {
+      recoveryTerminalRef.current = "active";
+      setSaveErrorMessage(error instanceof Error ? error.message : "The current song version could not be loaded.");
+    } finally {
+      recoveryActionInFlightRef.current = false;
+      setIsRecoveryActionPending(false);
     }
-    libraryBaselineSongRef.current = conflictCurrentSong;
-    lastLibraryPropRevisionRef.current = conflictCurrentSong._rev;
-    resetLocalEditorState(
-      conflictCurrentSong.arrangements,
-      conflictCurrentSong.selectedArrangement ?? 0,
-      conflictCurrentSong.songMetadata,
-    );
-    // The previous draft stays under its own recovery id and remains available
-    // for an explicit restore; this editor starts a fresh draft session.
-    setActiveRecoveryId(null);
-    recoverySessionIdRef.current = null;
-    recoveryRevisionRef.current = 0;
-    setPendingSongV2Write(null);
-    setPartialWritePending(false);
-    setConflictCurrentSong(null);
-    setIsConflictReviewOpen(false);
-    setSaveFeedback("idle");
-    setSaveErrorMessage(null);
-    setRecoveryFeedback("saved");
   }, [conflictCurrentSong, hasPendingChanges, resetLocalEditorState, saveRecoveryDraft]);
 
   const discardRecovery = useCallback(async (record: SongLibraryEditRecovery) => {
-    if (!recoveryOwner) return;
+    if (!recoveryOwner || recoveryActionInFlightRef.current || saveInFlightRef.current) return;
+    recoveryActionInFlightRef.current = true;
+    setIsRecoveryActionPending(true);
     try {
       const removed = await deleteSongLibraryEditRecovery(record.id, recoveryOwner, record.revision);
       if (!removed) throw new Error("This recovery copy changed in another WorshipSync window. Refresh the recovery list and try again.");
       const remaining = recoveries.filter(({ id }) => id !== record.id);
+      recoveryRevisionsByIdRef.current.delete(record.id);
       setRecoveries(remaining);
       if (remaining.length === 0) setIsRecoveryPickerOpen(false);
       setIsDiscardRecoveryOpen(false);
@@ -1310,11 +1420,77 @@ const LyricsEditorPanel = ({
     } catch (error) {
       setRecoveryFeedback("error");
       setSaveErrorMessage(error instanceof Error ? error.message : "Could not remove this recovery copy.");
+      const latest = await listSongLibraryEditRecoveries(recoveryOwner, record.itemId).catch(() => null);
+      if (latest) setRecoveries(latest);
+    } finally {
+      recoveryActionInFlightRef.current = false;
+      setIsRecoveryActionPending(false);
     }
   }, [recoveries, recoveryOwner]);
 
+  const discardActiveDraftAndClose = async () => {
+    if (saveInFlightRef.current || closeActionInFlightRef.current || recoveryActionInFlightRef.current) return;
+    if (!isLibraryEditor) {
+      handleConfirmAction();
+      return;
+    }
+    closeActionInFlightRef.current = true;
+    setIsRecoveryActionPending(true);
+    recoveryTerminalRef.current = "discarding";
+    try {
+      await recoveryWriteQueueRef.current;
+      const recoveryId = activeRecoveryId ?? recoverySessionIdRef.current;
+      if (recoveryId && recoveryOwner) {
+        const revision = recoveryRevisionsByIdRef.current.get(recoveryId);
+        const removed = revision !== undefined && await deleteSongLibraryEditRecovery(recoveryId, recoveryOwner, revision);
+        if (!removed) {
+          throw new Error("This recovery copy changed in another window. Keep editing and review the newer recovery before discarding.");
+        }
+        recoveryRevisionsByIdRef.current.delete(recoveryId);
+        setRecoveries((current) => current.filter(({ id }) => id !== recoveryId));
+      }
+      recoveryTerminalRef.current = "discarded";
+      recoverySessionGenerationRef.current += 1;
+      handleConfirmAction();
+    } catch (error) {
+      recoveryTerminalRef.current = "active";
+      setRecoveryFeedback("conflict");
+      setSaveErrorMessage(error instanceof Error ? error.message : "Could not discard this recovery copy.");
+      if (recoveryOwner && librarySongId) {
+        const latest = await listSongLibraryEditRecoveries(recoveryOwner, librarySongId).catch(() => null);
+        if (latest) {
+          setRecoveries(latest);
+          setIsRecoveryPickerOpen(latest.length > 0);
+        }
+      }
+    } finally {
+      closeActionInFlightRef.current = false;
+      setIsRecoveryActionPending(false);
+    }
+  };
+
+  const saveDraftAndClose = async () => {
+    if (!isLibraryEditor || saveInFlightRef.current || closeActionInFlightRef.current || recoveryActionInFlightRef.current) return;
+    closeActionInFlightRef.current = true;
+    setIsRecoveryActionPending(true);
+    try {
+      if (hasPendingChanges && !(await saveRecoveryDraft())) {
+        setSaveErrorMessage("WorshipSync could not confirm the recovery copy. Keep editing and try again.");
+        return;
+      }
+      recoveryTerminalRef.current = "draft-protected";
+      await recoveryWriteQueueRef.current;
+      setShowConfirmModal(false);
+      setPendingAction(null);
+      onLibraryClose?.();
+    } finally {
+      closeActionInFlightRef.current = false;
+      setIsRecoveryActionPending(false);
+    }
+  };
+
   const save = async () => {
-    if (isSaving || (isLibraryEditor && !canEdit)) return;
+    if (saveInFlightRef.current || isSaving || (isLibraryEditor && !canSaveToLibrary)) return;
     const _arrangements = [...localArrangements];
 
     _arrangements[localSelectedArrangement] = {
@@ -1336,7 +1512,10 @@ const LyricsEditorPanel = ({
 
     if (isLibraryEditor) {
       if (!onSaveLyrics) return;
+      saveInFlightRef.current = true;
+      onSavePendingChange?.(true);
       setIsSaving(true);
+      setDismissBlockedMessage(null);
       setSaveFeedback("idle");
       setSaveErrorMessage(null);
       try {
@@ -1351,6 +1530,7 @@ const LyricsEditorPanel = ({
           selectedArrangement: persistedSelectedArrangement,
           songMetadata: localSongMetadata,
           pendingSongV2Write: pendingSongV2Write ?? undefined,
+          contentOwner: recoveryOwner,
         });
         if (!savedSong) {
           throw new Error("The song was saved in another workspace state. Reopen it to confirm the current version.");
@@ -1365,22 +1545,37 @@ const LyricsEditorPanel = ({
         setPendingSongV2Write(null);
         setSaveErrorMessage(null);
         const recoveryIdToClear = activeRecoveryId ?? recoverySessionIdRef.current;
+        recoveryTerminalRef.current = "saved";
+        await recoveryWriteQueueRef.current;
         if (recoveryOwner && recoveryIdToClear) {
           try {
-            const removed = await deleteSongLibraryEditRecovery(recoveryIdToClear, recoveryOwner, recoveryRevisionRef.current);
+            const revision = recoveryRevisionsByIdRef.current.get(recoveryIdToClear);
+            const removed = revision !== undefined && await deleteSongLibraryEditRecovery(recoveryIdToClear, recoveryOwner, revision);
             if (removed) {
               setRecoveries((current) => current.filter(({ id }) => id !== recoveryIdToClear));
               setActiveRecoveryId(null);
               recoverySessionIdRef.current = null;
-              recoveryRevisionRef.current = 0;
+              recoveryRevisionsByIdRef.current.delete(recoveryIdToClear);
+              recoverySessionGenerationRef.current += 1;
               setRecoveryFeedback("idle");
             } else {
               setRecoveryFeedback("conflict");
+              const currentRecoveries = await listSongLibraryEditRecoveries(recoveryOwner, baselineSong!._id);
+              setRecoveries(currentRecoveries);
+              setIsRecoveryPickerOpen(currentRecoveries.length > 0);
             }
           } catch (error) {
             setRecoveryFeedback("conflict");
             console.error("Song saved, but its recovery copy could not be cleared:", error);
+            setSaveErrorMessage("Saved on this device. The older recovery copy could not be cleared; review it before restoring.");
+            const currentRecoveries = await listSongLibraryEditRecoveries(recoveryOwner, baselineSong!._id).catch(() => null);
+            if (currentRecoveries) {
+              setRecoveries(currentRecoveries);
+              setIsRecoveryPickerOpen(currentRecoveries.length > 0);
+            }
           }
+        } else {
+          recoverySessionGenerationRef.current += 1;
         }
       } catch (error) {
         console.error("Error saving song lyrics:", error);
@@ -1391,7 +1586,8 @@ const LyricsEditorPanel = ({
         const errorCode = typeof error === "object" && error !== null && "code" in error
           ? String((error as { code?: unknown }).code)
           : "";
-        const isConflict = errorStatus === 409 || errorCode === "LEGACY_SONG_CONCURRENT_EDIT" || errorCode === "SONG_V2_VERSION_TRANSITION";
+        const isConflict = errorStatus === 409 || errorCode === "LEGACY_SONG_CONCURRENT_EDIT" ||
+          errorCode === "SONG_V2_VERSION_TRANSITION" || errorCode === "SONG_V2_RECOVERY_INTENT_MISMATCH";
         const progress = typeof error === "object" && error !== null && "progress" in error
           ? (error as { progress?: { written?: unknown[]; created?: unknown[]; deleted?: unknown[] } }).progress
           : undefined;
@@ -1407,7 +1603,15 @@ const LyricsEditorPanel = ({
           setPartialWritePending(true);
           setSaveErrorMessage("Some song documents were written on this device, but the save did not finish. Your draft is still protected. Review the saved song before retrying.");
           if (error instanceof SongV2WriteError && error.status !== 409) {
-            const resumeRecord = serializeSongV2WriteError(error);
+            const resumeRecord = {
+              ...serializeSongV2WriteError(error),
+              editIntentSignature: getSongLibraryEditIntentSignature({
+                arrangements: formattedItem.arrangements,
+                selectedArrangement: persistedSelectedArrangement,
+                songMetadata: localSongMetadata,
+              }),
+              editBaselineSignature: getSongLibraryBaselineSignature(baselineSong!),
+            };
             setPendingSongV2Write(resumeRecord);
             const recoverySaved = await saveRecoveryDraft(resumeRecord);
             if (!recoverySaved) {
@@ -1420,7 +1624,9 @@ const LyricsEditorPanel = ({
           setSaveErrorMessage(error instanceof Error ? error.message : "Could not save this song. Your edits are still here.");
         }
       } finally {
+        saveInFlightRef.current = false;
         setIsSaving(false);
+        onSavePendingChange?.(false);
       }
       return;
     }
@@ -1436,14 +1642,19 @@ const LyricsEditorPanel = ({
   };
 
   const selectArrangement = (arrangementId: string) => {
+    if (!canEditSession || isSaving || partialWritePending) return;
     if (!localArrangements.some(({ id }) => id === arrangementId)) return;
+    if (hasPendingChanges) draftRevisionRef.current += 1;
     setLocalSelectedArrangementId(arrangementId);
     setSaveFeedback("idle");
     setSelectedSectionId(null);
   };
 
   const chooseDefaultArrangement = (arrangementId: string) => {
-    if (!canEdit || isSaving || partialWritePending) return;
+    if (!canEditSession || isSaving || partialWritePending) return;
+    if (arrangementId === localDefaultArrangementId) return;
+    beginRecoverySessionForNewEdits();
+    draftRevisionRef.current += 1;
     setLocalDefaultArrangementId(arrangementId);
     setSaveFeedback("idle");
   };
@@ -1457,7 +1668,7 @@ const LyricsEditorPanel = ({
   };
 
   const openAddArrangement = () => {
-    if (!canEdit || isSaving || partialWritePending) return;
+    if (!canEditSession || isSaving || partialWritePending) return;
     if (!isMobile) {
       const rect = addArrangementButtonRef.current?.getBoundingClientRect();
       if (rect) {
@@ -1490,7 +1701,7 @@ const LyricsEditorPanel = ({
       <Button
         variant="primary"
         className="min-h-11 w-full justify-center"
-        disabled={!canEdit || !newArrangementName.trim() || isSaving || partialWritePending}
+        disabled={!canEditSession || !newArrangementName.trim() || isSaving || partialWritePending}
         onClick={() => {
           handleAddNewArrangement(newArrangementName.trim(), newArrangementLyrics);
           setAddArrangementOpen(false);
@@ -1517,7 +1728,7 @@ const LyricsEditorPanel = ({
           onSetDefault={isLibraryEditor
             ? () => chooseDefaultArrangement(arrangement.id || "")
             : undefined}
-          disabled={!canEdit || isSaving || partialWritePending}
+          disabled={!canEditSession || isSaving || partialWritePending}
           setSelectedArrangement={(arrangementId) => {
             const targetId = arrangementId ?? arrangement.id;
             if (targetId) selectArrangement(targetId);
@@ -1639,10 +1850,10 @@ const LyricsEditorPanel = ({
                   className="min-h-11 shrink-0 justify-center gap-2 px-3"
                   svg={isSaving ? undefined : Save}
                   isLoading={isSaving}
-          disabled={!canEdit || isSaving || !hasPendingChanges}
+              disabled={!canSaveToLibrary || isSaving || !hasPendingChanges}
                   onClick={() => void save()}
                 >
-                  {isSaving ? "Saving" : partialWritePending ? "Retry save" : "Save"}
+                  {isSaving ? "Saving" : pendingSongV2Write ? "Resume interrupted save" : partialWritePending ? "Retry save" : "Save"}
                 </Button>
               </div>
               <div className="flex min-h-5 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs" aria-live="polite">
@@ -1655,7 +1866,11 @@ const LyricsEditorPanel = ({
                   saveFeedback === "error" || recoveryFeedback === "error" || recoveryFeedback === "conflict"
                     ? "text-amber-200" : "text-gray-300",
                 )}>
-                  {!canEdit && hasPendingChanges
+                  {isLibraryEditor && ownerStatus === "changed"
+                    ? "Song library changed. Reopen this song before editing."
+                    : isLibraryEditor && ownerStatus === "unavailable"
+                      ? "Song library is temporarily unavailable. Your existing draft is read-only until it returns."
+                      : !canEdit && hasPendingChanges
                     ? "Editing access changed - draft retained"
                     : isSaving
                       ? "Saving song..."
@@ -1703,6 +1918,16 @@ const LyricsEditorPanel = ({
             {workspaceSyncNotice}
           </p>
         ) : null}
+        {dismissBlockedMessage && !parentDismissBlocked ? (
+          <p role="alert" className="shrink-0 border-b border-amber-400/20 bg-amber-950/45 px-4 py-2 text-sm text-amber-100">
+            {dismissBlockedMessage}
+          </p>
+        ) : null}
+        {parentDismissBlocked ? (
+          <p role="alert" className="shrink-0 border-b border-amber-400/20 bg-amber-950/45 px-4 py-2 text-sm text-amber-100">
+            This view tried to close while the editor had unfinished work. The editor will stay open so you can review or recover it.
+          </p>
+        ) : null}
 
         {isMobile ? (
           <div className="shrink-0 px-3 py-2">
@@ -1723,7 +1948,7 @@ const LyricsEditorPanel = ({
         ) : null}
 
         <fieldset
-          disabled={!canEdit || isSaving || partialWritePending}
+          disabled={!canEditSession || isSaving || partialWritePending}
           aria-busy={isSaving || undefined}
           className={cn("m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0", isMobile ? "px-3 pb-[env(safe-area-inset-bottom)]" : "")}
         >
@@ -1736,7 +1961,7 @@ const LyricsEditorPanel = ({
                       <LyricSectionTools
                         collapsible
                         isMobile
-                        disabled={!canEdit || isSaving || partialWritePending}
+                        disabled={!canEditSession || isSaving || partialWritePending}
                         addNewSectionsToSongOrder={addNewSectionsToSongOrder}
                         onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
                         onAddEmptySection={handleAddEmptySection}
@@ -1802,7 +2027,7 @@ const LyricsEditorPanel = ({
               <aside className="flex h-full min-h-0 min-w-0 max-w-64 flex-col gap-3 overflow-hidden pl-4 pt-4">
                 <div className="shrink-0">
                   <LyricSectionTools
-                    disabled={!canEdit || isSaving || partialWritePending}
+                    disabled={!canEditSession || isSaving || partialWritePending}
                     addNewSectionsToSongOrder={addNewSectionsToSongOrder}
                     onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
                     onAddEmptySection={handleAddEmptySection}
@@ -1821,7 +2046,7 @@ const LyricsEditorPanel = ({
                     truncate
                     iconSize="sm"
                     className="min-h-10 rounded-md border border-gray-500 px-2 py-1 text-xs"
-                    disabled={!canEdit || isSaving || partialWritePending}
+                    disabled={!canEditSession || isSaving || partialWritePending}
                     onClick={openAddArrangement}
                   >
                     Add new
@@ -1874,9 +2099,9 @@ const LyricsEditorPanel = ({
                     svg={Save}
                     iconSize="sm"
                     onClick={() => void save()}
-                    disabled={!canEdit || isSaving || (isLibraryEditor && !hasPendingChanges)}
+                    disabled={!canSaveToLibrary || isSaving || (isLibraryEditor && !hasPendingChanges)}
                   >
-                    {isSaving ? "Saving" : partialWritePending ? "Retry save" : "Save"}
+                    {isSaving ? "Saving" : pendingSongV2Write ? "Resume interrupted save" : partialWritePending ? "Retry save" : "Save"}
                   </Button>
                 </div>
                 {isLibraryEditor && saveFeedback === "saved" ? (
@@ -1915,7 +2140,7 @@ const LyricsEditorPanel = ({
                 variant="primary"
                 svg={Plus}
                 className="min-h-11 shrink-0 justify-center"
-                disabled={!canEdit || isSaving || partialWritePending}
+                disabled={!canEditSession || isSaving || partialWritePending}
                 onClick={openAddArrangement}
               >
                 New
@@ -1964,43 +2189,33 @@ const LyricsEditorPanel = ({
           size="sm"
           contentPadding="pt-0 pb-4 px-4"
           showCloseButton={false}
+          busy={isRecoveryActionPending}
         >
           <p className="mb-6">
             {isLibraryEditor
               ? "Your edits have not been saved to the church song library. Save a draft on this device before leaving, or discard the edits."
               : "You have unsaved changes. Are you sure you want to discard them?"}
           </p>
+          {saveErrorMessage ? <p role="alert" className="mb-4 text-sm text-amber-200">{saveErrorMessage}</p> : null}
           <div className="flex flex-wrap justify-center gap-3">
-            <Button variant="secondary" onClick={handleCancelAction} className="min-h-11 text-base">Keep editing</Button>
+            <Button variant="secondary" disabled={isRecoveryActionPending} onClick={handleCancelAction} className="min-h-11 text-base">Keep editing</Button>
             {isLibraryEditor ? (
               <Button
                 variant="primary"
                 className="min-h-11 text-base"
-                onClick={async () => {
-                  if (hasPendingChanges && !(await saveRecoveryDraft())) return;
-                  setShowConfirmModal(false);
-                  setPendingAction(null);
-                  onLibraryClose?.();
-                }}
+                disabled={isRecoveryActionPending}
+                onClick={() => void saveDraftAndClose()}
               >
-                Save draft and close
+                {isRecoveryActionPending ? "Saving draft..." : "Save draft and close"}
               </Button>
             ) : null}
             <Button
               variant="destructive"
-              onClick={async () => {
-                if (isLibraryEditor && activeRecoveryId && recoveryOwner) {
-                  const removed = await deleteSongLibraryEditRecovery(activeRecoveryId, recoveryOwner, recoveryRevisionRef.current);
-                  if (!removed) {
-                    setRecoveryFeedback("conflict");
-                    return;
-                  }
-                }
-                handleConfirmAction();
-              }}
+              disabled={isRecoveryActionPending}
+              onClick={() => void discardActiveDraftAndClose()}
               className="min-h-11 text-base"
             >
-              Discard edits
+              {isRecoveryActionPending ? "Discarding..." : "Discard edits"}
             </Button>
           </div>
         </Modal>
@@ -2011,6 +2226,7 @@ const LyricsEditorPanel = ({
           title="Unfinished song edits found"
           size="md"
           description="Choose a local draft to restore or continue with the saved song. Drafts are kept on this device and are not applied automatically."
+          busy={isRecoveryActionPending}
         >
           <div className="flex max-h-[65dvh] flex-col gap-3 overflow-y-auto">
             <p className="text-sm text-gray-300">
@@ -2027,13 +2243,13 @@ const LyricsEditorPanel = ({
                   <Button variant="secondary" className="min-h-10" onClick={() => {
                     setRecoveryDiscardTarget(record);
                     setIsDiscardRecoveryOpen(true);
-                  }}>Discard draft</Button>
-                  <Button variant="primary" className="min-h-10" onClick={() => restoreRecovery(record)}>Restore draft</Button>
+                  }} disabled={isRecoveryActionPending}>Discard draft</Button>
+                  <Button variant="primary" className="min-h-10" disabled={isRecoveryActionPending} onClick={() => restoreRecovery(record)}>Restore draft</Button>
                 </div>
               </article>
             ))}
             <div className="flex justify-end border-t border-gray-700 pt-3">
-              <Button variant="tertiary" className="min-h-10" onClick={() => setIsRecoveryPickerOpen(false)}>Continue with saved song</Button>
+              <Button variant="tertiary" className="min-h-10" disabled={isRecoveryActionPending} onClick={() => setIsRecoveryPickerOpen(false)}>Continue with saved song</Button>
             </div>
           </div>
         </Modal>
@@ -2046,11 +2262,12 @@ const LyricsEditorPanel = ({
           }}
           title="Discard this recovery draft?"
           size="sm"
+          busy={isRecoveryActionPending}
         >
           <p className="mb-4 text-sm text-gray-200">This removes the selected local recovery copy. It does not change the church song library.</p>
           <div className="flex justify-end gap-3">
-            <Button variant="secondary" onClick={() => setIsDiscardRecoveryOpen(false)}>Keep draft</Button>
-            <Button variant="destructive" disabled={!recoveryDiscardTarget} onClick={() => recoveryDiscardTarget && void discardRecovery(recoveryDiscardTarget)}>Discard recovery copy</Button>
+            <Button variant="secondary" disabled={isRecoveryActionPending} onClick={() => setIsDiscardRecoveryOpen(false)}>Keep draft</Button>
+            <Button variant="destructive" disabled={!recoveryDiscardTarget || isRecoveryActionPending} onClick={() => recoveryDiscardTarget && void discardRecovery(recoveryDiscardTarget)}>{isRecoveryActionPending ? "Discarding..." : "Discard recovery copy"}</Button>
           </div>
         </Modal>
 

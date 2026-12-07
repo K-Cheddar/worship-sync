@@ -296,6 +296,71 @@ describe("attachSongToServicePlan", () => {
     expect(savePlan).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "account change",
+    "church change",
+    "permission reduction",
+    "route dismissal",
+    "same-account dialog replacement",
+  ])("does not start a plan write after the recovery checkpoint during %s", async () => {
+    let ownerIsCurrent = true;
+    let checkpointStarted!: () => void;
+    let releaseCheckpoint!: () => void;
+    const started = new Promise<void>((resolve) => { checkpointStarted = resolve; });
+    const checkpoint = new Promise<void>((resolve) => { releaseCheckpoint = resolve; });
+    const savePlan = jest.fn();
+    const request = attachSongToServicePlan(song, makeIntent(), dependencies({
+      savePlan: savePlan as never,
+      isOwnerCurrent: () => ownerIsCurrent,
+      beforeSave: async () => {
+        checkpointStarted();
+        await checkpoint;
+      },
+    }));
+
+    await started;
+    ownerIsCurrent = false;
+    releaseCheckpoint();
+
+    await expect(request).rejects.toMatchObject({ outcome: "owner-retired" });
+    expect(savePlan).not.toHaveBeenCalled();
+  });
+
+  it("revalidates retirement during the next recovery checkpoint after a conflict rebase", async () => {
+    let ownerIsCurrent = true;
+    let checkpointCount = 0;
+    let secondCheckpointStarted!: () => void;
+    let releaseSecondCheckpoint!: () => void;
+    const started = new Promise<void>((resolve) => { secondCheckpointStarted = resolve; });
+    const secondCheckpoint = new Promise<void>((resolve) => { releaseSecondCheckpoint = resolve; });
+    const latestPlan = plan({ revision: 4, name: "Latest plan" });
+    const loadPlan = jest.fn()
+      .mockResolvedValueOnce({ success: true, servicePlan: plan() })
+      .mockResolvedValueOnce({ success: true, servicePlan: latestPlan });
+    const savePlan = jest.fn()
+      .mockRejectedValueOnce(new AuthApiError("Revision changed", { status: 409 }));
+    const request = attachSongToServicePlan(song, makeIntent(), dependencies({
+      loadPlan,
+      savePlan,
+      isOwnerCurrent: () => ownerIsCurrent,
+      beforeSave: async () => {
+        checkpointCount += 1;
+        if (checkpointCount === 2) {
+          secondCheckpointStarted();
+          await secondCheckpoint;
+        }
+      },
+    }));
+
+    await started;
+    ownerIsCurrent = false;
+    releaseSecondCheckpoint();
+
+    await expect(request).rejects.toMatchObject({ outcome: "owner-retired" });
+    expect(savePlan).toHaveBeenCalledTimes(1);
+    expect(savePlan.mock.calls[0][2].baseRevision).toBe(3);
+  });
+
   it("does not treat a different song identity as the original attachment", async () => {
     const intent = makeIntent();
     const otherSong = { ...song, _id: "song-2" };

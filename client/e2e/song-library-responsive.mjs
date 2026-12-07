@@ -482,10 +482,14 @@ try {
   await unsavedDialog.waitFor();
   await waitForOpenDialog(editorPage);
   const dialogLayers = await editorPage.evaluate(() => ({
-    dialog: Number.parseInt(getComputedStyle(document.querySelector("[data-slot=dialog-content]")).zIndex, 10),
-    editor: Number.parseInt(getComputedStyle(document.querySelector("#controller-main > div")).zIndex, 10),
+    dialogOwner: Number.parseInt(getComputedStyle(
+      document.querySelector("[data-slot=dialog-content]").closest("[data-testid=lyrics-editor-overlay-host]"),
+    ).zIndex, 10),
+    editor: Number.parseInt(getComputedStyle(
+      document.querySelector("#controller-main > div:not([data-testid=lyrics-editor-overlay-host])"),
+    ).zIndex, 10),
   }));
-  assert(dialogLayers.dialog > dialogLayers.editor, "the unsaved-changes dialog stacks above the editor surface");
+  assert(dialogLayers.dialogOwner > dialogLayers.editor, "the editor-owned dialog host stacks above the editor surface");
   await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-unsaved-confirmation-390.png"), fullPage: true });
   await unsavedDialog.getByRole("button", { name: "Save draft and close" }).click();
   await editorPage.waitForTimeout(300);

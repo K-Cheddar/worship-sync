@@ -276,6 +276,16 @@ export const attachSongToServicePlan = async (
       );
     }
 
+    // Recovery persistence can wait on IndexedDB or another window's lock.
+    // Revalidate the originating dialog/session after that checkpoint so a
+    // retired owner cannot start a new plan mutation.
+    if (!dependencies.isOwnerCurrent(intent)) {
+      throw new ServicePlanSongAttachmentError(
+        "Your account or church changed. Reopen the song to attach it.",
+        "owner-retired",
+      );
+    }
+
     let response;
     try {
       response = await dependencies.savePlan(

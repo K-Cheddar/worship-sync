@@ -1,7 +1,7 @@
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { loadSong } from "../../utils/songPersistence";
 import Button from "../../components/Button/Button";
-import { useContext, useEffect, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSelector, useDispatch } from "../../hooks";
 import { setIsLyricsEditorOpen } from "../../store/itemSlice";
@@ -12,6 +12,16 @@ import type { Arrangment, DBItem, SongMetadata } from "../../types";
 import type { ItemContentOwner } from "../../types";
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
 import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
+import { OverlayPortalProvider, useOverlayPortalContainer } from "../../components/FloatingWindow/FloatingWindowPortalContext";
+
+const sameContentOwner = (left: ItemContentOwner | null, right: ItemContentOwner | null) =>
+  Boolean(left && right && left.scopeId === right.scopeId &&
+    left.databaseKey === right.databaseKey && left.churchId === right.churchId &&
+    left.accountId === right.accountId);
+
+const contentOwnerKey = (owner: ItemContentOwner | null) => owner
+  ? JSON.stringify([owner.scopeId, owner.databaseKey, owner.churchId, owner.accountId ?? null])
+  : "unavailable";
 
 type LyricsEditorProps = {
   /**
@@ -28,6 +38,7 @@ type LyricsEditorProps = {
     selectedArrangement: number;
     songMetadata?: SongMetadata;
     pendingSongV2Write?: SongV2WriteResumeRecord;
+    contentOwner?: ItemContentOwner | null;
   }) => Promise<DBItem | null | void>;
 };
 
@@ -47,13 +58,57 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   const dispatch = useDispatch();
   const [panelReady, setPanelReady] = useState(false);
   const { db } = useContext(ControllerInfoContext) || {};
-  const recoveryOwner: ItemContentOwner | null = getActiveContentDatabaseOwner();
-  const [libraryLoad, setLibraryLoad] = useState<{
-    songId: string; db: PouchDB.Database | undefined; song?: DBItem; error?: string;
-  } | null>(null);
-
   const isLibraryEditor = Boolean(song);
-  const editorIsOpen = isLibraryEditor ? Boolean(isOpen) : controllerIsEditMode;
+  const [savePending, setSavePending] = useState(false);
+  const [, setParentDismissRevision] = useState(0);
+  const wasControlledOpenRef = useRef(false);
+  const parentDismissAcceptedRef = useRef(false);
+  const parentDismissBlockedRef = useRef(false);
+  if (isLibraryEditor) {
+    if (isOpen && !wasControlledOpenRef.current) {
+      parentDismissAcceptedRef.current = false;
+      parentDismissBlockedRef.current = false;
+    } else if (!isOpen && wasControlledOpenRef.current && !parentDismissAcceptedRef.current) {
+      parentDismissBlockedRef.current = true;
+    }
+    wasControlledOpenRef.current = Boolean(isOpen);
+  }
+  const editorIsOpen = isLibraryEditor
+    ? Boolean(isOpen) || savePending || parentDismissBlockedRef.current
+    : controllerIsEditMode;
+  const parentDismissBlocked = parentDismissBlockedRef.current;
+  const recoveryOwner: ItemContentOwner | null = getActiveContentDatabaseOwner();
+  const sessionOwnerRef = useRef<ItemContentOwner | null>(null);
+  const sessionOpenRef = useRef(false);
+  if (!editorIsOpen) {
+    sessionOpenRef.current = false;
+    sessionOwnerRef.current = null;
+  } else if (!sessionOpenRef.current) {
+    sessionOpenRef.current = true;
+    sessionOwnerRef.current = recoveryOwner;
+  } else if (!sessionOwnerRef.current && recoveryOwner) {
+    // Bind once initial account/database readiness arrives, but never rebind an
+    // already-owned editor when a different account becomes active.
+    sessionOwnerRef.current = recoveryOwner;
+  }
+  const sessionOwner = sessionOwnerRef.current;
+  const ownerStatus: "active" | "unavailable" | "changed" = recoveryOwner
+    ? sameContentOwner(sessionOwner, recoveryOwner) ? "active" : "changed"
+    : "unavailable";
+  const sessionOwnerKey = contentOwnerKey(sessionOwner);
+  const inheritedOverlayHost = useOverlayPortalContainer();
+  const [editorOverlayHost, setEditorOverlayHost] = useState<HTMLDivElement | null>(null);
+  const handleSavePendingChange = (pending: boolean) => setSavePending(pending);
+  const handlePanelClose = () => {
+    parentDismissAcceptedRef.current = true;
+    parentDismissBlockedRef.current = false;
+    setParentDismissRevision((revision) => revision + 1);
+    setSavePending(false);
+    onClose?.();
+  };
+  const [libraryLoad, setLibraryLoad] = useState<{
+    songId: string; db: PouchDB.Database | undefined; ownerKey: string; song?: DBItem; error?: string;
+  } | null>(null);
 
   const v2SongId = song?.docType === "song-v2-root" ? song._id : undefined;
   useEffect(() => {
@@ -61,20 +116,27 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
       setLibraryLoad(null);
       return;
     }
+    // A temporarily unavailable database keeps the loaded editor mounted and
+    // read-only. A newly active owner clears the old owner's loaded song.
+    if (!db || !recoveryOwner) return;
+    if (isLibraryEditor && ownerStatus !== "active") {
+      setLibraryLoad(null);
+      return;
+    }
     let cancelled = false;
     setLibraryLoad(null);
+    const loadingOwnerKey = sessionOwnerKey;
     const hydrate = async () => {
       try {
-        if (!db) throw new Error("The song library is not available. Close and try again.");
         const hydrated = await loadSong(db, v2SongId);
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, song: hydrated });
+        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, song: hydrated });
       } catch {
-        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, error: "Could not load this song. Close and try again." });
+        if (!cancelled) setLibraryLoad({ songId: v2SongId, db, ownerKey: loadingOwnerKey, error: "Could not load this song. Close and try again." });
       }
     };
     void hydrate();
     return () => { cancelled = true; };
-  }, [db, editorIsOpen, v2SongId]);
+  }, [db, editorIsOpen, isLibraryEditor, ownerStatus, recoveryOwner, sessionOwnerKey, v2SongId]);
 
   useEffect(() => {
     if (isLibraryEditor) return;
@@ -98,31 +160,43 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
     return null;
   }
 
-  const exactLoad = libraryLoad?.songId === v2SongId && libraryLoad?.db === db ? libraryLoad : null;
+  const databaseTemporarilyUnavailable = !db || !recoveryOwner;
+  const exactLoad = libraryLoad && libraryLoad.songId === v2SongId && libraryLoad.ownerKey === sessionOwnerKey &&
+    (libraryLoad.db === db || databaseTemporarilyUnavailable) ? libraryLoad : null;
   let panel;
-  if (v2SongId && exactLoad?.error) {
+  if (isLibraryEditor && ownerStatus === "changed") {
+    panel = (
+      <div role="alert" className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-homepage-canvas p-6 text-center">
+        <p>The song library changed while this editor was open. Your draft remains with its original account. Close this editor and reopen the song in the active library.</p>
+        <Button onClick={handlePanelClose}>Close</Button>
+      </div>
+    );
+  } else if (v2SongId && exactLoad?.error) {
     panel = (
       <div role="alert" className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-4 bg-homepage-canvas">
         <p>{exactLoad.error}</p>
-        <Button onClick={onClose}>Close</Button>
+        <Button onClick={handlePanelClose}>Close</Button>
       </div>
     );
   } else if (!panelReady || (v2SongId && !exactLoad?.song)) {
     panel = (
       <>
         <LyricsEditorLoadingSkeleton />
-        {v2SongId ? <Button className="absolute right-2 top-2 z-40" onClick={onClose}>Close</Button> : null}
+        {v2SongId ? <Button className="absolute right-2 top-2 z-40" onClick={handlePanelClose}>Close</Button> : null}
       </>
     );
   } else {
     panel = (
       <LyricsEditorPanel
-        key={song?._id ?? "controller"}
+        key={isLibraryEditor ? JSON.stringify([song?._id ?? "", sessionOwnerKey]) : "controller"}
         song={v2SongId ? exactLoad?.song : song}
-        onClose={onClose}
+        onClose={handlePanelClose}
         onSaveLyrics={onSaveLyrics}
+        onSavePendingChange={handleSavePendingChange}
         canEdit={canEdit}
-        recoveryOwner={recoveryOwner}
+        recoveryOwner={sessionOwner}
+        ownerStatus={ownerStatus}
+        parentDismissBlocked={parentDismissBlocked}
       />
     );
   }
@@ -132,7 +206,23 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   if (isLibraryEditor && typeof document !== "undefined") {
     const editorContainer =
       document.getElementById("controller-main") ?? document.body;
-    return createPortal(panel, editorContainer);
+    const panelWithOwnedOverlays = inheritedOverlayHost || !editorOverlayHost
+      ? panel
+      : <OverlayPortalProvider container={editorOverlayHost}>{panel}</OverlayPortalProvider>;
+    return createPortal(
+      <>
+        {!inheritedOverlayHost ? (
+          <div
+            ref={setEditorOverlayHost}
+            data-testid="lyrics-editor-overlay-host"
+            className="pointer-events-none fixed inset-0 isolate"
+            style={{ zIndex: 71 }}
+          />
+        ) : null}
+        {panelWithOwnedOverlays}
+      </>,
+      editorContainer,
+    );
   }
 
   return panel;
