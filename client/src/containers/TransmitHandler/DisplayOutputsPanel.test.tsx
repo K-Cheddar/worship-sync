@@ -8,19 +8,40 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
-import { configureStore } from "@reduxjs/toolkit";
+import { combineReducers, configureStore } from "@reduxjs/toolkit";
 import DisplayOutputsPanel from "./DisplayOutputsPanel";
 import { presentationSlice } from "../../store/presentationSlice";
+import { controllerProfilesSlice, setControllerProfilesFromRemote } from "../../store/controllerProfilesSlice";
+import { displayMirrorSettingsSlice, setDisplayMirrorSettingsForChurch } from "../../store/displayMirrorSettingsSlice";
+import { toggleControllerOutput, type ControllerProfile } from "../../utils/controllerProfiles";
+import type { DisplayOutput } from "../../utils/displayOutputs";
 import {
   displayOutputsSlice,
   setDisplayOutputsFromRemote,
 } from "../../store/displayOutputsSlice";
 
 const writeDisplayOutputs = jest.fn().mockResolvedValue(true);
+const writeExplicitMirrorSetting = jest.fn().mockResolvedValue(true);
+const cleanMirrorReferences = jest.fn().mockResolvedValue(true);
+const writeAssignment = jest.fn();
+const writeMirrorSource = jest.fn();
+const writePreferredMirror = jest.fn();
 const showToast = jest.fn();
 
 jest.mock("../../utils/displayOutputsWriter", () => ({
   writeDisplayOutputs: (...args: unknown[]) => writeDisplayOutputs(...args),
+}));
+
+jest.mock("../../utils/displayMirrorSettingsWriter", () => ({
+  createExplicitEmptyMirrorSetting: () => ({ configured: true, sourceIds: [], preferredSourceId: "" }),
+  writeExplicitEmptyDisplayMirrorSetting: (...args: unknown[]) => writeExplicitMirrorSetting(...args),
+  removeDisplayMirrorOutputReferences: (...args: unknown[]) => cleanMirrorReferences(...args),
+  writeDisplayMirrorSource: (...args: unknown[]) => writeMirrorSource(...args),
+  writePreferredMirrorSource: (...args: unknown[]) => writePreferredMirror(...args),
+}));
+
+jest.mock("../../utils/controllerProfilesWriter", () => ({
+  writeControllerOutputAssignment: (...args: unknown[]) => writeAssignment(...args),
 }));
 
 jest.mock("../../store/store", () => ({
@@ -32,11 +53,7 @@ jest.mock("../../context/toastContext", () => ({
 }));
 
 jest.mock("../../context/globalInfo", () => ({
-  GlobalInfoContext: {
-    Provider: ({ children }: { children: React.ReactNode }) => children,
-    Consumer: () => null,
-    displayName: "GlobalInfoContext",
-  },
+  GlobalInfoContext: require("react").createContext({ firebaseDb: {}, churchId: "church", churchBranding: { colors: [] } }),
 }));
 
 const REGISTRY = {
@@ -47,13 +64,30 @@ const REGISTRY = {
 };
 
 const createStore = () => {
-  const store = configureStore({
-    reducer: {
-      presentation: presentationSlice.reducer,
-      displayOutputs: displayOutputsSlice.reducer,
-    },
+  const combined = combineReducers({
+    presentation: presentationSlice.reducer,
+    displayOutputs: displayOutputsSlice.reducer,
+    controllerProfiles: controllerProfilesSlice.reducer,
+    displayMirrorSettings: displayMirrorSettingsSlice.reducer,
   });
+  const reducer = (state: ReturnType<typeof combined> | undefined, action: { type: string }) => {
+    const next = combined(state, action as never);
+    if (!state || state.displayOutputs !== next.displayOutputs) {
+      const outputSlots = next.displayOutputs.list
+        .filter((output) => output.type === "projector" || output.type === "monitor" || output.type === "stream")
+        .map((output) => ({ id: output.id, type: output.type as "projector" | "monitor" | "stream" }));
+      return { ...next, presentation: presentationSlice.reducer(next.presentation, { type: "presentation/syncOutputSlots", payload: outputSlots }) };
+    }
+    return next;
+  };
+  const store = configureStore({ reducer });
   store.dispatch(setDisplayOutputsFromRemote(REGISTRY));
+  store.dispatch(setControllerProfilesFromRemote([
+    { id: "presentation", type: "presentation", name: "Presentation", order: 0, enabled: true, outputIds: ["projector", "monitor", "stream"], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "presentation" },
+    { id: "overlay", type: "overlay", name: "Overlay", order: 1, enabled: true, outputIds: ["stream"], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "overlay" },
+    { id: "ctrl_visual", type: "aux-presentation", name: "Visual Technician", order: 2, enabled: true, outputIds: [], outputsConfigured: true, defaultSendOutputIds: [], outlineScope: "ctrl_visual" },
+  ]));
+  store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church", data: null }));
   return store;
 };
 
@@ -66,6 +100,34 @@ const renderPanel = (store: ReturnType<typeof createStore>) =>
 
 beforeEach(() => {
   writeDisplayOutputs.mockClear().mockResolvedValue(true);
+  writeExplicitMirrorSetting.mockClear().mockResolvedValue(true);
+  cleanMirrorReferences.mockClear().mockResolvedValue(true);
+  writeAssignment.mockReset();
+  writeAssignment.mockImplementation(async (
+    _db: unknown,
+    _churchId: unknown,
+    profile: ControllerProfile,
+    outputId: string,
+    assigned: boolean,
+    outputs: DisplayOutput[],
+  ) => ({
+    ...profile,
+    outputIds: toggleControllerOutput(profile, outputs, outputId, assigned),
+    outputsConfigured: true,
+  }));
+  writeMirrorSource.mockReset().mockImplementation(async (
+    _db: unknown,
+    _churchId: unknown,
+    _destination: DisplayOutput,
+    sourceId: string,
+    allowed: boolean,
+  ) => ({ configured: true, sourceIds: allowed ? [sourceId] : [], preferredSourceId: "" }));
+  writePreferredMirror.mockReset().mockImplementation(async (
+    _db: unknown,
+    _churchId: unknown,
+    _destination: DisplayOutput,
+    sourceId: string,
+  ) => ({ configured: true, sourceIds: [sourceId], preferredSourceId: sourceId }));
   showToast.mockClear();
 });
 
@@ -139,6 +201,34 @@ describe("DisplayOutputsPanel", () => {
       .getState()
       .displayOutputs.list.find((output) => output.name === "Lobby");
     expect(store.getState().presentation.outputs[added!.id]).toBeDefined();
+  });
+
+  it("shows controller choices before adding and persists an explicit initial assignment", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    renderPanel(store);
+    const assignmentGroup = screen.getByRole("group", { name: "Initial controller assignment" });
+    const visualAssignment = within(assignmentGroup).getByRole("switch", { name: /Visual Technician/ });
+    expect(visualAssignment).not.toBeChecked();
+    await user.click(visualAssignment);
+    await user.type(screen.getByLabelText("New display name"), "Lobby");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    const added = store.getState().displayOutputs.list.find((output) => output.name === "Lobby");
+    await waitFor(() => expect(writeAssignment).toHaveBeenCalled());
+    expect(added).toBeDefined();
+    expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).toContain(added!.id);
+  });
+
+  it("assigns and unassigns an existing display from its card", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    renderPanel(store);
+    const assignment = screen.getByRole("switch", { name: "Visual Technician controls Main" });
+    expect(assignment).not.toBeChecked();
+    await user.click(assignment);
+    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).toContain("projector"));
+    await user.click(assignment);
+    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).not.toContain("projector"));
   });
 
   it("hides an output from controllers without deleting it", async () => {
@@ -240,7 +330,7 @@ describe("DisplayOutputsPanel", () => {
     expect(screen.getByLabelText("Clock size for Stage")).toBeInTheDocument();
 
     const stageRow = screen.getAllByRole("listitem")[1];
-    await user.click(within(stageRow).getAllByRole("switch")[1]);
+    await user.click(within(stageRow).getByRole("switch", { name: /Clock/ }));
 
     // Turning Clock off must take its size control with it, or the panel offers
     // a control that cannot do anything.
@@ -319,6 +409,8 @@ describe("before the church's registry has loaded", () => {
       reducer: {
         presentation: presentationSlice.reducer,
         displayOutputs: displayOutputsSlice.reducer,
+        controllerProfiles: controllerProfilesSlice.reducer,
+        displayMirrorSettings: displayMirrorSettingsSlice.reducer,
       },
     });
 

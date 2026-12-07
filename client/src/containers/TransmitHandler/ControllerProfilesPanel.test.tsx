@@ -11,13 +11,18 @@ import {
   controllerProfilesSlice,
   setControllerProfilesFromRemote,
 } from "../../store/controllerProfilesSlice";
+import { toggleControllerOutput, type ControllerProfile } from "../../utils/controllerProfiles";
+import type { DisplayOutput } from "../../utils/displayOutputs";
 
 const writeControllerProfiles = jest.fn().mockResolvedValue(true);
+const writeControllerOutputAssignment = jest.fn();
 const showToast = jest.fn();
 
 jest.mock("../../utils/controllerProfilesWriter", () => ({
   writeControllerProfiles: (...args: unknown[]) =>
     writeControllerProfiles(...args),
+  writeControllerOutputAssignment: (...args: unknown[]) =>
+    writeControllerOutputAssignment(...args),
 }));
 
 jest.mock("../../context/toastContext", () => ({
@@ -25,11 +30,7 @@ jest.mock("../../context/toastContext", () => ({
 }));
 
 jest.mock("../../context/globalInfo", () => ({
-  GlobalInfoContext: {
-    Provider: ({ children }: { children: React.ReactNode }) => children,
-    Consumer: () => null,
-    displayName: "GlobalInfoContext",
-  },
+  GlobalInfoContext: require("react").createContext({ firebaseDb: {}, churchId: "church", churchBranding: { colors: [] } }),
 }));
 
 /** A church with the built-ins plus one custom projector that has been retired. */
@@ -91,6 +92,20 @@ const defaultsGroup = (controller = "Visual Technician") =>
 
 beforeEach(() => {
   writeControllerProfiles.mockClear();
+  writeControllerOutputAssignment.mockReset().mockImplementation(
+    async (
+      _db: unknown,
+      _churchId: unknown,
+      profile: ControllerProfile,
+      outputId: string,
+      assigned: boolean,
+      outputs: DisplayOutput[],
+    ) => ({
+      ...profile,
+      outputIds: toggleControllerOutput(profile, outputs, outputId, assigned),
+      outputsConfigured: true,
+    }),
+  );
   showToast.mockClear();
 });
 
@@ -215,7 +230,7 @@ describe("assigning a display", () => {
       .getState()
       .controllerProfiles.list.find((p) => p.id === "ctrl_visual");
     expect(profile?.outputIds).toEqual(["out_lobby"]);
-    await waitFor(() => expect(writeControllerProfiles).toHaveBeenCalled());
+    await waitFor(() => expect(writeControllerOutputAssignment).toHaveBeenCalled());
   });
 
   it("leaves the main controller's own displays alone", async () => {

@@ -19,7 +19,6 @@ import {
   setControllerProfileDescription,
   setControllerProfileEnabled,
   setControllerProfileHomeIcon,
-  setControllerProfileOutputs,
 } from "../../store/controllerProfilesSlice";
 import { RootState } from "../../store/store";
 import {
@@ -29,7 +28,7 @@ import {
   getDefaultControllerProfileDescription,
   isBuiltInControllerId,
   getControllerProfilesInNavigationOrder,
-  toggleControllerOutput,
+  controllerOwnsOutput,
 } from "../../utils/controllerProfiles";
 import {
   CONTROLLER_RECOMMENDED_ICON_GROUPS,
@@ -39,6 +38,7 @@ import {
 import { writeControllerProfiles } from "../../utils/controllerProfilesWriter";
 import { isPushOutputType } from "../../utils/displayOutputs";
 import { buildShareableHashRouterUrl } from "../../utils/environment";
+import useControllerOutputAssignment from "./useControllerOutputAssignment";
 
 const SAVE_ERROR =
   "Couldn't save that controller. Check your connection and try again.";
@@ -67,6 +67,8 @@ const ControllerProfilesPanel = () => {
   const isLoaded = useSelector(
     (state: RootState) => state.controllerProfiles?.isLoaded ?? false,
   );
+  const { assignOutput, isPending, outputsLoaded } =
+    useControllerOutputAssignment();
 
   const [pendingName, setPendingName] = useState<Record<string, string>>({});
   const [pendingDescription, setPendingDescription] = useState<
@@ -121,11 +123,12 @@ const ControllerProfilesPanel = () => {
 
   const withPersist = useCallback(
     (action: Parameters<typeof dispatch>[0]) => {
+      if (!isLoaded) return;
       const previous = selectControllerProfiles(store.getState());
       dispatch(action);
       void persist(previous);
     },
-    [dispatch, persist, store],
+    [dispatch, isLoaded, persist, store],
   );
 
   const auxProfiles = profiles.filter((p) => p.type === "aux-presentation");
@@ -154,7 +157,6 @@ const ControllerProfilesPanel = () => {
     const drivenIds = new Set(
       getControllerOutputs(profile, pushOutputs).map((o) => o.id),
     );
-    const assignedIds = new Set(profile.outputIds);
     const defaults = new Set(profile.defaultSendOutputIds);
     const controllerUrl = buildShareableHashRouterUrl(
       getControllerPath(profile),
@@ -311,26 +313,25 @@ const ControllerProfilesPanel = () => {
                   <div key={output.id} className="flex flex-col">
                     <Toggle
                       label={output.name}
-                      disabled={!output.enabled}
-                      value={
-                        output.enabled
-                          ? drivenIds.has(output.id)
-                          : assignedIds.has(output.id)
+                      disabled={
+                        !output.enabled || !isLoaded || !outputsLoaded ||
+                        isPending(profile.id, output.id)
                       }
+                      value={controllerOwnsOutput(profile, output.id)}
                       onChange={(value) =>
-                        withPersist(
-                          setControllerProfileOutputs({
-                            id: profile.id,
-                            outputIds: toggleControllerOutput(
-                              profile,
-                              pushOutputs,
-                              output.id,
-                              value,
-                            ),
-                          }),
+                        void assignOutput(
+                          profile.id,
+                          output.id,
+                          value,
+                          "Couldn't update that controller's displays. Check your connection and try again.",
                         )
                       }
                     />
+                    {isPending(profile.id, output.id) && (
+                      <span role="status" className="pl-1 text-xs text-gray-400">
+                        Saving assignment...
+                      </span>
+                    )}
                     {!output.enabled && (
                       <span className="pl-1 text-xs text-gray-400">
                         Turned off &mdash; enable it under Displays
@@ -351,7 +352,11 @@ const ControllerProfilesPanel = () => {
               })}
             </div>
           )}
-          {drivenIds.size === 0 && (
+          {!profile.enabled ? (
+            <p className="text-xs text-gray-400">
+              This controller is disabled. Its display assignments stay saved.
+            </p>
+          ) : drivenIds.size === 0 && (
             <p className="text-xs text-amber-300">
               This controller drives no displays and cannot send anything.
               Pick at least one.
@@ -405,6 +410,16 @@ const ControllerProfilesPanel = () => {
 
   return (
     <section className="flex w-full max-w-4xl flex-col gap-6">
+      {!isLoaded && (
+        <p role="status" className="text-sm text-gray-400">
+          Loading this church&apos;s controllers...
+        </p>
+      )}
+      <fieldset
+        className="contents"
+        disabled={!isLoaded}
+        aria-busy={!isLoaded}
+      >
       <div className="flex flex-col gap-1">
         <p className="text-sm text-gray-300">
           A controller is an operator surface with its own outlines and its own
@@ -446,6 +461,7 @@ const ControllerProfilesPanel = () => {
           {auxProfiles.map(renderProfile)}
         </ul>
       </div>
+      </fieldset>
     </section>
   );
 };

@@ -576,27 +576,26 @@ export const toggleControllerOutput = (
   outputId: string,
   next: boolean,
 ): string[] => {
-  const live = getControllerOutputs(profile, outputs).map(
-    (output) => output.id,
-  );
-  const updated = next
-    ? live.includes(outputId)
-      ? live
-      : [...live, outputId]
-    : live.filter((id) => id !== outputId);
-
-  const representable = new Set(
+  const pushOutputIds = new Set(
     outputs
-      .filter(
-        (output) =>
-          output.enabled &&
-          (PUSH_OUTPUT_TYPES as readonly string[]).includes(output.type),
+      .filter((output) =>
+        (PUSH_OUTPUT_TYPES as readonly string[]).includes(output.type),
       )
       .map((output) => output.id),
   );
-  const preserved = profile.outputIds.filter((id) => !representable.has(id));
-
-  return [...preserved, ...updated];
+  // Use the assignment itself even when the controller or display is disabled.
+  // The operator is configuring future access; a disabled profile must not lose
+  // every other assignment when one display is edited.
+  const current = getEffectiveOutputIds(profile).filter((id) =>
+    pushOutputIds.has(id),
+  );
+  const updated = next
+    ? current.includes(outputId)
+      ? current
+      : [...current, outputId]
+    : current.filter((id) => id !== outputId);
+  const preserved = profile.outputIds.filter((id) => !pushOutputIds.has(id));
+  return [...updated, ...preserved];
 };
 
 /** May this controller drive the display? */

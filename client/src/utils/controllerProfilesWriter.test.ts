@@ -1,14 +1,20 @@
 import { type Database } from "firebase/database";
-import { writeControllerProfiles } from "./controllerProfilesWriter";
+import {
+  writeControllerOutputAssignment,
+  writeControllerProfiles,
+} from "./controllerProfilesWriter";
 import { getDefaultControllerProfiles } from "./controllerProfiles";
 
 const setMock = jest.fn().mockResolvedValue(undefined);
 const updateMock = jest.fn().mockResolvedValue(undefined);
+const runTransactionMock = jest.fn();
 
 jest.mock("firebase/database", () => ({
   ref: (_db: unknown, path: string) => ({ path }),
   set: (target: unknown, value: unknown) => setMock(target, value),
   update: (target: unknown, value: unknown) => updateMock(target, value),
+  runTransaction: (target: unknown, updateValue: (current: unknown) => unknown) =>
+    runTransactionMock(target, updateValue),
 }));
 
 const db = {} as Database;
@@ -16,6 +22,7 @@ const db = {} as Database;
 beforeEach(() => {
   setMock.mockClear().mockResolvedValue(undefined);
   updateMock.mockClear().mockResolvedValue(undefined);
+  runTransactionMock.mockReset();
 });
 
 describe("persisting controller profiles", () => {
@@ -39,11 +46,59 @@ describe("persisting controller profiles", () => {
     const [target, payload] = updateMock.mock.calls[0];
     expect(target.path).toBe("churches/church-1/data/controllerProfiles");
     expect(payload).toEqual({
-      presentation: expect.objectContaining({
-        icon: "captions",
-        iconColor: "teal",
-        homeIcon: { source: "tabler", name: "device-desktop", color: "#12abef" },
-      }),
+      "presentation/icon": "captions",
+      "presentation/iconColor": "teal",
+      "presentation/homeIcon": { source: "tabler", name: "device-desktop", color: "#12abef" },
+    });
+  });
+
+  it("updates one display assignment from the latest profile without replacing other settings", async () => {
+    const profile = {
+      ...getDefaultControllerProfiles()[0],
+      id: "ctrl_lobby",
+      type: "aux-presentation" as const,
+      name: "Lobby",
+      outputIds: ["out_lobby", "out_retired"],
+      outputsConfigured: true,
+      defaultSendOutputIds: ["out_lobby"],
+    };
+    const latest = {
+      ...profile,
+      name: "Lobby team",
+      description: "Renamed on another client",
+    };
+    runTransactionMock.mockImplementation(async (
+      target: unknown,
+      updater: (current: unknown) => unknown,
+    ) => {
+      const updated = updater(latest);
+      return {
+        committed: true,
+        snapshot: { val: () => updated },
+        target,
+      };
+    });
+
+    const saved = await writeControllerOutputAssignment(
+      db,
+      "church-1",
+      profile,
+      "out_lobby",
+      false,
+      [{ id: "out_lobby", type: "projector", name: "TVs", order: 0, enabled: true }],
+    );
+
+    expect(runTransactionMock).toHaveBeenCalledTimes(1);
+    expect(runTransactionMock.mock.calls[0][0]).toMatchObject({
+      path: "churches/church-1/data/controllerProfiles/ctrl_lobby",
+    });
+    expect(saved).toMatchObject({
+      id: "ctrl_lobby",
+      name: "Lobby team",
+      description: "Renamed on another client",
+      outputIds: ["out_retired"],
+      outputsConfigured: true,
+      defaultSendOutputIds: [],
     });
   });
 });

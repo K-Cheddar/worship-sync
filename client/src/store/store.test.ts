@@ -3859,6 +3859,17 @@ describe("store module", () => {
     localStorage.clear();
   });
 
+  it("does not publish blank presentation state during initialization or controller reset", async () => {
+    const { store, updateMock } = loadStoreWithPresentationSync();
+    await waitForListenerDelay();
+    expect(updateMock).not.toHaveBeenCalled();
+
+    store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
+    await waitForListenerDelay();
+
+    expect(updateMock).not.toHaveBeenCalled();
+  });
+
   it("repairs an unmatched service plan song when song docs load later", async () => {
     let storeModule: any;
     let allDocsSliceModule: any;
@@ -8257,7 +8268,15 @@ describe("store module", () => {
       writePresentationSnapshotToFirebase(store.getState()),
     ).resolves.toBe(true);
 
-    expect(updateMock).toHaveBeenCalledTimes(2);
+    // Each snapshot now updates both the legacy built-in values and the
+    // versioned output metadata used by compatible mirror receivers. The first
+    // legacy write rejects, then the retry sends legacy plus output metadata.
+    expect(updateMock).toHaveBeenCalledTimes(3);
+    expect(updateMock.mock.calls.map(([path]) => path)).toEqual([
+      "churches/church-main/data/presentation",
+      "churches/church-main/data/presentation",
+      "churches/church-main/data/presentation/outputs",
+    ]);
   });
 
   it("pushes the current stream snapshot when stream transmission turns on", async () => {

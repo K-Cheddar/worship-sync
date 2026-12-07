@@ -35,14 +35,13 @@ import {
   setDisplayOutputEnabled,
   setDisplayOutputSettings,
 } from "../../store/displayOutputsSlice";
-import { syncOutputSlots } from "../../store/presentationSlice";
+import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
 import { clearRemoteOutputState, RootState } from "../../store/store";
 import {
   DISPLAY_OUTPUT_TYPE_LABELS,
   DisplayOutput,
   DisplayOutputType,
   PUSH_OUTPUT_TYPES,
-  PushOutputType,
   getBoardCapableOutputs,
   getDisplayOutputScreenPath,
   isBuiltInOutputId,
@@ -60,6 +59,16 @@ import {
   resolveDisplaySettings,
   resolveOutputDefaults,
 } from "../../utils/displaySettings";
+import DisplayControllerAssignments from "./DisplayControllerAssignments";
+import DisplayMirrorSources from "./DisplayMirrorSources";
+import useControllerOutputAssignment from "./useControllerOutputAssignment";
+import {
+  createExplicitEmptyMirrorSetting,
+  removeDisplayMirrorOutputReferences,
+  writeExplicitEmptyDisplayMirrorSetting,
+} from "../../utils/displayMirrorSettingsWriter";
+import { updateDisplayMirrorSettingLocal } from "../../store/displayMirrorSettingsSlice";
+import useDisplayMirrorSettings from "./useDisplayMirrorSettings";
 
 /** Route a screen opens to render a given output. */
 const getScreenPath = getDisplayOutputScreenPath;
@@ -93,6 +102,12 @@ const DisplayOutputsPanel = () => {
   const { firebaseDb, churchId } = useContext(GlobalInfoContext) || {};
 
   const outputs = useSelector(selectDisplayOutputs);
+  const controllerProfiles = useSelector(selectControllerProfiles);
+  const areControllerProfilesLoaded = useSelector(
+    (state) => state.controllerProfiles?.isLoaded ?? false,
+  );
+  const { assignOutput } = useControllerOutputAssignment();
+  const mirrorSettings = useDisplayMirrorSettings();
   // Before the first remote read, `outputs` is the shipped built-in list rather
   // than this church's registry. Persisting from that state overwrites real
   // names, order, and enabled flags — live routing — so nothing may write yet.
@@ -169,6 +184,8 @@ const DisplayOutputsPanel = () => {
 
   const [newType, setNewType] = useState<DisplayOutputType>("projector");
   const [newName, setNewName] = useState("");
+  const [newControllerIds, setNewControllerIds] = useState<string[]>([]);
+  const [isAddingDisplay, setIsAddingDisplay] = useState(false);
   const [displayPendingRemoval, setDisplayPendingRemoval] =
     useState<DisplayOutput | null>(null);
   const [isRemovingDisplay, setIsRemovingDisplay] = useState(false);
@@ -227,18 +244,6 @@ const DisplayOutputsPanel = () => {
       const previous = pendingPrevious ?? store.getState().displayOutputs.list;
       dispatch(action);
       const next = store.getState().displayOutputs.list;
-      // Presentation slots follow the registry so a new output can take content
-      // immediately, without waiting for the Firebase round trip.
-      dispatch(
-        syncOutputSlots(
-          next
-            .filter((output) => isPushOutputType(output.type))
-            .map((output) => ({
-              id: output.id,
-              type: output.type as PushOutputType,
-            })),
-        ),
-      );
       return queueRegistryWrite(next, previous, failureMessage);
     },
     [dispatch, isRegistryLoaded, queueRegistryWrite, store],
@@ -286,13 +291,76 @@ const DisplayOutputsPanel = () => {
   // A half-typed size must still reach Firebase if the operator closes the tab.
   useEffect(() => flushPendingWrite, [flushPendingWrite]);
 
-  const handleAdd = useCallback(() => {
-    void applyAndPersist(
-      addDisplayOutput({ type: newType, name: newName }),
-      "Couldn't add that display. Check your connection and try again.",
-    );
-    setNewName("");
-  }, [applyAndPersist, newName, newType]);
+  const handleAdd = useCallback(async () => {
+    if (!isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
+    setIsAddingDisplay(true);
+    const addAction = addDisplayOutput({ type: newType, name: newName });
+    const outputId = addAction.payload.id;
+    try {
+      // Create an explicit empty sidecar before the display is visible to other
+      // clients. New displays must not inherit the legacy all-same-type default.
+      const mirrorSettingSaved = await writeExplicitEmptyDisplayMirrorSetting(
+        firebaseDb,
+        churchId,
+        outputId,
+      );
+      if (!mirrorSettingSaved) {
+        showToast("Couldn't initialize mirror settings for that display. Check your connection and try again.", "error");
+        return;
+      }
+      dispatch(updateDisplayMirrorSettingLocal({
+        churchId: churchId ?? "",
+        outputId,
+        setting: createExplicitEmptyMirrorSetting(),
+      }));
+      const registrySaved = await applyAndPersist(
+        addAction,
+        "Couldn't add that display. Check your connection and try again.",
+      );
+      if (!registrySaved) {
+        dispatch(removeDisplayOutput(outputId));
+        await removeDisplayMirrorOutputReferences(
+          firebaseDb,
+          churchId,
+          outputId,
+          store.getState().displayOutputs.list,
+        );
+        return;
+      }
+      for (const profileId of newControllerIds) {
+        const profile = controllerProfiles.find((candidate) => candidate.id === profileId);
+        if (!profile) continue;
+        await assignOutput(
+          profileId,
+          outputId,
+          true,
+          `The display was added, but its assignment to ${profile.name} could not be saved. Assign it from the display card.`,
+        );
+        // The shared assignment hook reports partial failures with the target
+        // controller's name. A failed assignment never updates the local list.
+      }
+      setNewName("");
+      setNewControllerIds([]);
+    } finally {
+      setIsAddingDisplay(false);
+    }
+  }, [
+    applyAndPersist,
+    areControllerProfilesLoaded,
+    assignOutput,
+    churchId,
+    controllerProfiles,
+    dispatch,
+    firebaseDb,
+    isAddingDisplay,
+    isRegistryLoaded,
+    newControllerIds,
+    newName,
+    newType,
+    mirrorSettings.ready,
+    showToast,
+    store,
+  ]);
 
   const handleRemove = useCallback(
     async (outputId: string) => {
@@ -307,8 +375,17 @@ const DisplayOutputsPanel = () => {
       // has to be cleared explicitly or updateOutputsFromRemote would recreate
       // the slot on other machines.
       await clearRemoteOutputState(outputId);
+      const mirrorCleaned = await removeDisplayMirrorOutputReferences(
+        firebaseDb,
+        churchId,
+        outputId,
+        store.getState().displayOutputs.list,
+      );
+      if (!mirrorCleaned) {
+        showToast("Display removed, but its saved mirror references could not be cleaned up.", "error");
+      }
     },
-    [applyAndPersist],
+    [applyAndPersist, churchId, firebaseDb, showToast, store],
   );
 
   const handleConfirmRemove = useCallback(async () => {
@@ -576,6 +653,9 @@ const DisplayOutputsPanel = () => {
                     </div>
                   </div>
 
+                  <DisplayControllerAssignments output={output} />
+                  <DisplayMirrorSources output={output} />
+
                   {getApplicableSettingKeys(output.type).length > 0 &&
                     (() => {
                       const applicable = getApplicableSettingKeys(output.type);
@@ -754,8 +834,33 @@ const DisplayOutputsPanel = () => {
               placeholder="Lobby"
               onChange={(value) => setNewName(String(value))}
             />
-            <Button onClick={handleAdd}>Add</Button>
+            <Button onClick={() => void handleAdd()} disabled={!areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay}>
+              {isAddingDisplay ? "Adding..." : "Add"}
+            </Button>
           </div>
+          <fieldset
+            className="mt-3 flex flex-wrap gap-x-4 gap-y-2 border-0 p-0"
+            aria-label="Initial controller assignment"
+            disabled={!areControllerProfilesLoaded || isAddingDisplay}
+          >
+            <legend className="mb-2 text-xs font-semibold text-gray-200">Assign to controllers (optional)</legend>
+            {!areControllerProfilesLoaded && (
+              <p className="text-[11px] text-gray-400" role="status">Loading controller assignments...</p>
+            )}
+            {controllerProfiles.map((profile) => (
+              <Toggle
+                key={profile.id}
+                label={`${profile.name}${profile.enabled ? "" : " (disabled)"}`}
+                labelClassName="text-xs"
+                value={newControllerIds.includes(profile.id)}
+                onChange={(assigned) => setNewControllerIds((current) =>
+                  assigned
+                    ? [...new Set([...current, profile.id])]
+                    : current.filter((id) => id !== profile.id),
+                )}
+              />
+            ))}
+          </fieldset>
         </div>
       </fieldset>
       {displayPendingRemoval && (

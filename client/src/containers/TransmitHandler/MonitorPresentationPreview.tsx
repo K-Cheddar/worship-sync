@@ -26,6 +26,8 @@ type MonitorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  /** Render this display's staged slot instead of its mirrored source. */
+  resolveOwnOutput?: boolean;
 };
 
 const MonitorPresentationPreview = memo(
@@ -41,12 +43,13 @@ const MonitorPresentationPreview = memo(
     outputId = "monitor",
     name = "Monitor",
     footer,
+    resolveOwnOutput = false,
   }: MonitorPresentationPreviewProps) => {
     const info = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").info,
+      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).info,
     );
     const prevInfo = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").prevInfo,
+      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).prevInfo,
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "monitor").isTransmitting,
@@ -61,7 +64,7 @@ const MonitorPresentationPreview = memo(
     // When the monitor is swapped to a discussion board, the preview should show
     // the board too so it matches what's actually on the monitor.
     const monitorBoardAliasId = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").boardAliasId,
+      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).boardAliasId,
     );
 
     return (

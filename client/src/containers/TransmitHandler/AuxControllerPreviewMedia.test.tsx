@@ -300,7 +300,7 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
-    const stagedCard = screen.getByTestId("aux-staged-preview");
+    const stagedCard = screen.getByTestId("staged-preview-out_lobby");
     const stagedVideo = (await within(stagedCard).findByTestId(
       "hls-video-player",
     )) as HTMLVideoElement;
@@ -409,11 +409,7 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
-    const projectorCard = screen.getByTestId("aux-projector-preview");
-    const stagedCard = screen.getByTestId("aux-staged-preview");
-    const projectorLocalVideo = within(projectorCard).getByTestId(
-      "current-lane-local-video",
-    );
+    const stagedCard = screen.getByTestId("staged-preview-out_lobby");
     const stagedVideo = (await within(stagedCard).findByTestId(
       "hls-video-player",
     )) as HTMLVideoElement;
@@ -432,44 +428,29 @@ describe("Aux Controller preview video continuity", () => {
     fireEvent.loadedMetadata(stagedVideo);
     playhead = 18.25;
     seek.mockClear();
-    await waitFor(() => expect(mockSubscribeRealtime).toHaveBeenCalled());
-    const projectorBaseline = activeRealtimeOutputCount(
-      "main-local-video",
-      "projector",
-    );
-    expect(projectorBaseline).toBeGreaterThan(0);
+    let destinationBaseline = 0;
 
     for (let cycle = 0; cycle < 3; cycle += 1) {
       await user.click(screen.getByRole("button", { name: "Mirror Main" }));
       expect(stagedCard).not.toHaveAttribute("hidden");
-      expect(within(projectorCard).getByTestId("current-lane-local-video")).toBe(
-        projectorLocalVideo,
-      );
+      await screen.findByTestId("current-lane-local-video");
+      await waitForRealtimeOutputCount("main-local-video", "out_lobby", 1);
+      destinationBaseline ||= activeRealtimeOutputCount("main-local-video", "out_lobby");
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
         stagedVideo,
       );
       expect(stagedVideo.currentTime).toBeCloseTo(18.25, 2);
       expect(seek).not.toHaveBeenCalled();
       expect(load.mock.contexts).not.toContain(stagedVideo);
-      await waitForRealtimeOutputCount("main-local-video", "projector", 0);
-
       await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
       expect(stagedCard).toHaveAttribute("hidden");
-      expect(within(projectorCard).getByTestId("current-lane-local-video")).toBe(
-        projectorLocalVideo,
-      );
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
         stagedVideo,
       );
       expect(stagedVideo.currentTime).toBeCloseTo(18.25, 2);
       expect(seek).not.toHaveBeenCalled();
       expect(load.mock.contexts).not.toContain(stagedVideo);
-      await waitForRealtimeOutputCount(
-        "main-local-video",
-        "projector",
-        projectorBaseline,
-      );
-      expect(projectorCard).toBe(screen.getByTestId("aux-projector-preview"));
+      await waitForRealtimeOutputCount("main-local-video", "out_lobby", destinationBaseline);
     }
   }, 30_000);
 });
@@ -496,7 +477,11 @@ const waitForRealtimeOutputCount = async (
   expectedCount: number,
 ) =>
   waitFor(
-    () =>
-      expect(activeRealtimeOutputCount(sourceId, outputId)).toBe(expectedCount),
+    () => {
+      const activeCount = activeRealtimeOutputCount(sourceId, outputId);
+      if (activeCount !== expectedCount) {
+        throw new Error(`${sourceId}/${outputId}: expected ${expectedCount} active subscriptions, got ${activeCount}.`);
+      }
+    },
     { timeout: 1_000 },
   );

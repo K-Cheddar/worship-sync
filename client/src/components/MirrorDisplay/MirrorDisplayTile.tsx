@@ -1,11 +1,14 @@
-import { type ReactNode, useMemo } from "react";
+import { cloneElement, isValidElement, type ReactElement, type ReactNode, useMemo } from "react";
 import cn from "classnames";
 import { Link2, Link2Off } from "lucide-react";
 import Button from "../Button/Button";
 import { useDispatch, useSelector } from "../../hooks";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import Select from "../Select/Select";
 import {
   selectOutputFollowing,
+  selectOutputFollowingName,
+  selectOutputMirrorPending,
   setOutputFollowing,
 } from "../../store/presentationSlice";
 import type { RootState } from "../../store/store";
@@ -15,8 +18,11 @@ type MirrorDisplayTileProps = {
   outputId: string;
   /** Displays it may mirror; normally every other projector of the same kind. */
   sourceOutputIds: string[];
+  /** Preferred quick action; falls back to the first configured source. */
+  preferredSourceId?: string;
   className?: string;
   stagedPreview?: ReactNode;
+  stagedPreviewActive?: boolean;
 };
 
 /**
@@ -33,13 +39,21 @@ type MirrorDisplayTileProps = {
 const MirrorDisplayTile = ({
   outputId,
   sourceOutputIds,
+  preferredSourceId = "",
   className,
   stagedPreview,
+  stagedPreviewActive = true,
 }: MirrorDisplayTileProps) => {
   const dispatch = useDispatch();
   const outputs = useSelector(selectDisplayOutputs);
   const followingId = useSelector((state: RootState) =>
     selectOutputFollowing(state, outputId),
+  );
+  const followingName = useSelector((state: RootState) =>
+    selectOutputFollowingName(state, outputId),
+  );
+  const isFollowingPending = useSelector((state: RootState) =>
+    selectOutputMirrorPending(state, outputId),
   );
   const output = outputs.find((candidate) => candidate.id === outputId);
 
@@ -51,9 +65,19 @@ const MirrorDisplayTile = ({
     [outputs, sourceOutputIds],
   );
   const followingSource = outputs.find((output) => output.id === followingId);
-  const followingSourceAvailable = sources.some(
+  const followingSourceAllowed = sources.some(
     (source) => source.id === followingId,
   );
+  const followingSourceExists = Boolean(followingSource);
+  const followingSourceName = followingSource?.name ?? followingName ?? followingId;
+  const preferredSource =
+    sources.find((source) => source.id === preferredSourceId) ?? sources[0];
+  const stagedPreviewContent = isValidElement(stagedPreview)
+    ? cloneElement(
+        stagedPreview as ReactElement<{ isVisible?: boolean }>,
+        { isVisible: stagedPreviewActive && Boolean(followingId) },
+      )
+    : stagedPreview;
 
   if (sources.length === 0 && !followingId) return null;
 
@@ -63,75 +87,111 @@ const MirrorDisplayTile = ({
         "flex min-h-10 w-full flex-col items-center gap-2",
         className,
       )}
+      aria-busy={isFollowingPending}
     >
-      <div className="flex w-full flex-wrap items-center gap-2">
-        {sources.map((source) => (
+      <div className="flex w-full items-center gap-2">
+        {preferredSource && (
           <Button
-            key={source.id}
-            svg={followingId === source.id ? Link2Off : Link2}
-            variant={followingId === source.id ? "secondary" : "tertiary"}
+            svg={Link2}
+            variant={followingId === preferredSource.id ? "secondary" : "tertiary"}
             className="min-w-0 flex-1 justify-center text-sm"
-            aria-pressed={followingId === source.id}
+            aria-pressed={followingId === preferredSource.id}
+            disabled={isFollowingPending}
             onClick={() =>
               dispatch(
                 setOutputFollowing({
                   outputId,
-                  followingOutputId: followingId === source.id ? "" : source.id,
+                  followingOutputId: preferredSource.id,
+                  followingOutputName: preferredSource.name,
                 }),
               )
             }
           >
-            {followingId === source.id
-              ? "Stop mirroring"
-              : `Mirror ${source.name}`}
+            {`Mirror ${preferredSource.name}`}
           </Button>
-        ))}
-        {followingId && !followingSourceAvailable && (
+        )}
+        {sources.length > 1 && (
+          <Select
+            className="w-12 shrink-0"
+            hideLabel
+            aria-label={`Choose mirror source for ${output?.name ?? outputId}`}
+            value={preferredSource?.id ?? ""}
+            options={sources.map((source) => ({ value: source.id, label: source.name }))}
+            disabled={isFollowingPending}
+            onChange={(sourceId) => {
+              const source = sources.find((candidate) => candidate.id === sourceId);
+              if (source) {
+                dispatch(
+                  setOutputFollowing({
+                    outputId,
+                    followingOutputId: source.id,
+                    followingOutputName: source.name,
+                  }),
+                );
+              }
+            }}
+            placeholder="Source"
+          />
+        )}
+        {followingId && (
           <Button
             svg={Link2Off}
             variant="secondary"
-            className="min-w-0 flex-1 justify-center text-sm"
+            className="shrink-0 justify-center text-sm"
+            aria-label="Stop mirroring"
+            aria-pressed={Boolean(followingId)}
+            disabled={isFollowingPending}
             onClick={() =>
-              dispatch(
-                setOutputFollowing({ outputId, followingOutputId: "" }),
-              )
+              dispatch(setOutputFollowing({ outputId, followingOutputId: "" }))
             }
           >
-            Stop mirroring
+            Stop
           </Button>
         )}
       </div>
+      {isFollowingPending && (
+        <p className="w-full text-xs text-gray-300" role="status" aria-live="polite">
+          Saving mirror change…
+        </p>
+      )}
       {followingId && (
         <div className="w-full" data-testid={`mirror-status-${outputId}`}>
           <div
             className={cn(
               "flex items-center gap-2 text-xs",
-              followingSourceAvailable ? "text-gray-300" : "text-amber-300",
+              followingSourceAllowed ? "text-gray-300" : "text-amber-300",
             )}
           >
-            {followingSourceAvailable ? (
+            {followingSourceAllowed ? (
               <>
-                <span className="rounded bg-cyan-900/60 px-1.5 py-0.5 font-semibold uppercase tracking-wide text-cyan-100">
-                  Mirroring {followingSource?.name}
+                <span className="rounded bg-cyan-900/60 px-1.5 py-0.5 font-semibold text-cyan-100">
+                  Mirroring {followingSourceName}
                 </span>
-                <span>Following {followingSource?.name}</span>
+                <span>
+                  {`Following ${followingSourceName}`}
+                </span>
               </>
+            ) : followingSourceExists ? (
+              <span>
+                {`${followingSourceName} is disabled or no longer allowed. Stop to restore staged content.`}
+              </span>
             ) : (
               <span>
-                Mirror source unavailable: {followingSource?.name ?? followingId}
+                Mirror source unavailable: {followingSourceName}
               </span>
             )}
           </div>
-          {output?.type === "projector" && stagedPreview ? (
-            <div
-              className="mt-2 w-full"
-              data-testid={`staged-preview-${outputId}`}
-            >
-              {stagedPreview}
-            </div>
-          ) : null}
         </div>
       )}
+      {stagedPreview ? (
+        <div
+          className="mt-2 w-full"
+          data-testid={`staged-preview-${outputId}`}
+          hidden={!followingId}
+        >
+          {stagedPreviewContent}
+        </div>
+      ) : null}
     </div>
   );
 };

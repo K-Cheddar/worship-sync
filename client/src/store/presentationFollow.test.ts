@@ -22,7 +22,7 @@ import reducer, {
  */
 
 const baseState = (): PresentationState => {
-  let state: PresentationState = { outputs: {} };
+  let state: PresentationState = { outputs: {}, pendingMirrorChanges: {} };
   state = reducer(
     state,
     syncOutputSlots([
@@ -147,8 +147,9 @@ describe("resolving a followed display", () => {
     expect(first).toBe(state.outputs.projector);
   });
 
-  it("falls back to its own content if the source display disappears", () => {
+  it("retains the last source frame if the source display disappears", () => {
     let state = baseState();
+    state = send(state, "Source frame", ["out_cafe"]);
     state = send(state, "Lobby Notice", ["out_lobby"]);
     state = follow(state, "out_lobby", "out_cafe");
     state = reducer(
@@ -159,8 +160,11 @@ describe("resolving a followed display", () => {
         { id: "stream", type: "stream" },
       ]),
     ) as PresentationState;
+    // Keep the last source frame until mirroring is explicitly stopped; a
+    // missing source must not unexpectedly expose the destination's staged
+    // content while it is still marked as mirroring.
     expect(selectResolvedOutputSlot(wrap(state), "out_lobby").info.name).toBe(
-      "Lobby Notice",
+      "Source frame",
     );
   });
 

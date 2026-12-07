@@ -29,6 +29,8 @@ type StreamPresentationPreviewProps = {
   showFocusedStreamControls: boolean;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  /** Render this display's staged slot instead of its mirrored source. */
+  resolveOwnOutput?: boolean;
 };
 
 const StreamPresentationPreview = memo(
@@ -46,14 +48,15 @@ const StreamPresentationPreview = memo(
     outputId = "stream",
     name = "Stream",
     footer,
+    resolveOwnOutput = false,
   }: StreamPresentationPreviewProps) => {
     const globalInfo = useContext(GlobalInfoContext);
     const hiddenStatus = globalInfo?.contentHiddenByOutput?.[outputId];
     const info = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "stream").info,
+      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "stream") : selectResolvedOutputSlot(state, outputId, "stream")).info,
     );
     const prevInfo = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "stream").prevInfo,
+      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "stream") : selectResolvedOutputSlot(state, outputId, "stream")).prevInfo,
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "stream").isTransmitting,
