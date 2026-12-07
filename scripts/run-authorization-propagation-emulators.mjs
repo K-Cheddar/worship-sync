@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const projectId = "demo-worshipsync-authz";
+const projectId = "demo-worshipsync";
 const firebaseCommand = process.platform === "win32" ? "firebase.cmd" : "firebase";
 const cliConfig = path.join(os.tmpdir(), "worship-sync-authz-firebase-cli");
 const args = [
@@ -12,7 +12,7 @@ const args = [
   "--only", "firestore,database,auth",
   "--project", projectId,
   "--config", "firebase.authz-emulator.json",
-  '"node --test server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js"',
+  '"node --import tsx --test server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js"',
 ];
 const env = {
   ...process.env,

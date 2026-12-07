@@ -17,7 +17,7 @@ for (const ruleset of ["baseline", "candidate"]) {
     "--project", projectId,
     "--config", config,
   ];
-  const commandLine = `${firebaseCommand} --yes firebase-tools@14.4.0 ${args.join(" ")} "node --test server/rtdbRulesEmulator.test.js"`;
+  const commandLine = `${firebaseCommand} --yes firebase-tools@14.4.0 ${args.join(" ")} "node --import tsx --test server/rtdbRulesEmulator.test.js"`;
   const result = spawnSync(process.platform === "win32" ? "powershell.exe" : "sh",
     process.platform === "win32" ? ["-NoProfile", "-Command", commandLine] : ["-lc", commandLine], {
     cwd: root,

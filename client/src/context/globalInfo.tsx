@@ -141,6 +141,8 @@ import {
 import { getChurchDataPath } from "../utils/firebasePaths";
 import { nestSlashPathOutputs } from "../utils/nestSlashPathOutputs";
 import { recordPresentationDiagnostic } from "../utils/presentationDiagnostics";
+import { subscribeServiceTimesRealtime } from "../utils/serviceTimesRealtime";
+import type { ServicePersistenceMode } from "../utils/serviceTimesPersistence";
 import { withBootstrapTimeout } from "../utils/bootstrapTimeout";
 import { MAX_INITIAL_SESSION_RETRIES } from "../constants";
 import { backoff } from "../utils/generalUtils";
@@ -532,6 +534,7 @@ type globalFireBaseInfoType = {
     /** Services-management writes for service definitions and planning data. */
     serviceManagement: boolean;
   };
+  servicePersistenceMode: ServicePersistenceMode;
   user: string;
   database: string;
   churchId: string;
@@ -547,6 +550,7 @@ export const globalFireDbInfo: globalFireBaseInfoType = {
     serviceRuntime: false,
     serviceManagement: false,
   },
+  servicePersistenceMode: "legacy",
   user: "Demo",
   database: "demo",
   churchId: "",
@@ -558,6 +562,7 @@ let observedWriteAuthority = JSON.stringify([
   globalFireDbInfo.database,
   globalFireDbInfo.churchId,
   globalFireDbInfo.writeCapabilities,
+  globalFireDbInfo.servicePersistenceMode,
 ]);
 
 export const getWriteAuthorityRevision = () => writeAuthorityRevision;
@@ -568,6 +573,7 @@ const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeC
     globalFireDbInfo.database,
     globalFireDbInfo.churchId,
     capabilities,
+    globalFireDbInfo.servicePersistenceMode,
   ]);
   const authorityChanged = nextAuthority !== observedWriteAuthority;
   observedWriteAuthority = nextAuthority;
@@ -576,6 +582,20 @@ const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeC
     writeAuthorityRevision += 1;
     notifyFirebaseWriteSessionChanged();
   }
+};
+
+export const setGlobalServicePersistenceMode = (mode: ServicePersistenceMode) => {
+  if (globalFireDbInfo.servicePersistenceMode === mode) return;
+  globalFireDbInfo.servicePersistenceMode = mode;
+  writeAuthorityRevision += 1;
+  observedWriteAuthority = JSON.stringify([
+    globalFireDbInfo.user,
+    globalFireDbInfo.database,
+    globalFireDbInfo.churchId,
+    globalFireDbInfo.writeCapabilities,
+    globalFireDbInfo.servicePersistenceMode,
+  ]);
+  notifyFirebaseWriteSessionChanged();
 };
 
 const setGlobalFirebaseDatabase = (database: Database | undefined) => {
@@ -1029,6 +1049,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.user = "";
       globalFireDbInfo.database = "";
       globalFireDbInfo.churchId = "";
+      setGlobalServicePersistenceMode("legacy");
       globalFireDbInfo.canWriteSongContent = false;
       setGlobalWriteCapabilities({
         presentation: false,
@@ -1102,6 +1123,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     globalFireDbInfo.user = toolbarDisplayName;
     globalFireDbInfo.database = bootstrap.database || "demo";
     globalFireDbInfo.churchId = bootstrap.churchId || "";
+    setGlobalServicePersistenceMode("loading");
     globalFireDbInfo.canWriteSongContent = bootstrap.sessionKind !== "display" &&
       canEditSongContent(normalizedControllerAccess);
     const hasSharedWriteSession =
@@ -1113,11 +1135,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     setGlobalWriteCapabilities({
       presentation: canWriteControllerData,
       timers: canWriteControllerData,
-      serviceRuntime: canWriteControllerData,
+      serviceRuntime:
+        canWriteControllerData ||
+        (hasSharedWriteSession && bootstrap.role === "admin"),
       serviceManagement:
         hasSharedWriteSession &&
         (bootstrap.role === "admin" ||
-          bootstrap.permissions?.teams === "edit" ||
           bootstrap.permissions?.services === "edit"),
     });
     if (bootstrap.sessionKind === "human") {
@@ -2460,6 +2483,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             ? getChurchDataPath(churchId, "services")
             : getChurchDataPath(churchId, "presentation", key);
 
+        if (key === "serviceTimes") {
+          continue;
+        }
+
         // Recover from permission_denied (same as the timer/instance listeners)
         // so presentation sync can't be permanently cancelled by the startup
         // auth race and left stale until a reconnect.
@@ -2566,15 +2593,38 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           },
         );
       }
+      const serviceReader = sessionKind === "display"
+        ? "paired-display"
+        : canViewServices
+          ? "application"
+          : access !== "none"
+            ? "operational"
+            : undefined;
+      onValueRef.current.serviceTimes = serviceReader
+        ? subscribeServiceTimesRealtime({
+          db: firebaseDb,
+          churchId,
+          reader: serviceReader,
+          onServices: (services) => {
+            if (listenerGeneration !== presentationListenerGenerationRef.current) return;
+            if (globalFireDbInfo.churchId !== churchId) return;
+            updateFromRemote({ serviceTimes: services });
+          },
+          onMode: setGlobalServicePersistenceMode,
+        })
+        : undefined;
     }
     recordStartupDiagnostic("firebase", "presentation-subscriptions.started", {
       count: Object.values(onValueRef.current).filter(Boolean).length,
     });
   }, [
     churchId,
+    access,
+    canViewServices,
     firebaseDb,
     isSharedDataScopeReady,
     sharedDataSessionScope,
+    sessionKind,
     updateFromRemote,
     clearPresentationFirebaseListeners,
   ]);
