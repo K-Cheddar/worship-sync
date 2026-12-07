@@ -24196,6 +24196,11 @@ export const createTeamsAuthHandlers = ({
           ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" ? { metrics: result.metrics } : {}),
         });
       } catch (error) {
+        if (error?.code === "AUTH_CSRF_MISMATCH") {
+          return res.status(error.statusCode || 403).json(serializeAuthError(error, {
+            errorMessage: "Could not verify this request.",
+          }));
+        }
         const scopedCodes = new Set([
           "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE",
           "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED",
