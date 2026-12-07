@@ -53,6 +53,7 @@ const mockPouchInstances: Array<{
   changes: jest.Mock;
   sync: jest.Mock;
   replicate: { to: jest.Mock };
+  constructorOptions: Record<string, unknown>;
 }> = [];
 let mockLocalItemDocs: Array<Record<string, unknown>> = [];
 const liveSyncHandles: Array<{
@@ -63,15 +64,27 @@ const liveSyncBatchSizes: number[] = [];
 const liveSyncOwners: string[] = [];
 const liveSyncOptions: Array<Record<string, unknown>> = [];
 const replicationCalls: Array<{ name: string; options?: Record<string, unknown> }> = [];
-const initialPullHandles: Array<{ emit: (event: string, value?: any) => void }> = [];
+const abandonedRecoveryCalls: Array<{
+  databaseName: string;
+  remoteName: string;
+  options?: Record<string, unknown>;
+  handle: ReturnType<typeof createSyncHandle>;
+}> = [];
+const initialPullHandles: Array<{
+  cancel: jest.Mock;
+  emit: (event: string, value?: any) => void;
+}> = [];
 const changeFeedHandles: Array<{
   databaseName: string;
   emit: (event: string, value?: any) => void;
 }> = [];
 let completeInitialPullAutomatically = true;
+let completeAbandonedCleanupAutomatically = true;
+let abandonedRecoveryCompletionValue: Record<string, unknown> | null = null;
 let localPouchConstructorFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 let deferredLocalDatabaseInfo: Promise<unknown> | null = null;
+let deferredLocalDatabaseInfoName: string | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
 const mockLocalDocsByName = new Map<string, Map<string, Record<string, unknown>>>();
 
@@ -82,15 +95,28 @@ const clearLocalDatabaseCleanupMarkers = () => {
   }
 };
 
-const createSyncHandle = (completeAfterSetup = false) => {
+const createSyncHandle = (completeAfterSetup = false, completionValue: unknown = {}) => {
   const listeners = new Map<string, (value?: any) => void>();
-  let handle: { cancel: jest.Mock; catch: jest.Mock; on: jest.Mock; emit: (event: string, value?: any) => void };
+  let handle: {
+    cancel: jest.Mock;
+    catch: jest.Mock;
+    then: jest.Mock;
+    on: jest.Mock;
+    emit: (event: string, value?: any) => void;
+  };
   handle = {
     cancel: jest.fn(),
     catch: jest.fn((handler?: (reason: unknown) => unknown) => Promise.resolve().catch(handler)),
+    then: jest.fn((resolve?: (value: unknown) => unknown, reject?: (error: unknown) => unknown) => {
+      handle.on("complete", (value?: any) => resolve?.(value));
+      handle.on("error", (error: unknown) => reject?.(error));
+      return handle;
+    }),
     on: jest.fn((event: string, listener: (value?: any) => void) => {
       listeners.set(event, listener);
-      if (event === "complete" && completeAfterSetup) setTimeout(() => listener({}), 0);
+      if (event === "complete" && completeAfterSetup) {
+        setTimeout(() => listener(completionValue), 0);
+      }
       return handle;
     }),
     emit: (event: string, value?: any) => listeners.get(event)?.(value),
@@ -98,8 +124,23 @@ const createSyncHandle = (completeAfterSetup = false) => {
   return handle;
 };
 
+const mockCouchSessionFetch = (ownerKey?: string) => {
+  (global.fetch as jest.Mock).mockImplementation(async (_input, init) => {
+    const requestHeaders = (init as RequestInit | undefined)?.headers as
+      | Record<string, string>
+      | undefined;
+    const responseOwnerKey = ownerKey ?? requestHeaders?.["X-WorshipSync-Database-Owner"];
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true, ownerKey: responseOwnerKey }),
+    };
+  });
+};
+
 jest.mock("pouchdb-browser", () => {
-  const PouchDBMock = jest.fn().mockImplementation((name: string) => {
+  const PouchDBMock = jest.fn().mockImplementation((name: string, constructorOptions: Record<string, unknown> = {}) => {
     if (name === localPouchConstructorFailureName) {
       throw new Error("Local PouchDB initialization failed");
     }
@@ -110,6 +151,7 @@ jest.mock("pouchdb-browser", () => {
     const originalBulkDocs = jest.fn().mockResolvedValue([]);
     const instance = {
       name,
+      constructorOptions,
       close: jest.fn().mockResolvedValue(undefined),
       get: jest.fn(async (id: string) => {
         if (
@@ -127,7 +169,11 @@ jest.mock("pouchdb-browser", () => {
         if (!doc) throw Object.assign(new Error("missing"), { status: 404, name: "not_found" });
         return { ...doc };
       }),
-      info: jest.fn().mockImplementation(() => deferredLocalDatabaseInfo ?? Promise.resolve({ db_name: name, doc_count: 0 })),
+      info: jest.fn().mockImplementation(() =>
+        deferredLocalDatabaseInfo && (!deferredLocalDatabaseInfoName || deferredLocalDatabaseInfoName === name)
+          ? deferredLocalDatabaseInfo
+          : Promise.resolve({ db_name: name, doc_count: 0 }),
+      ),
       put: jest.fn(async (doc: Record<string, unknown>) => {
         const stored = { ...doc, _rev: "1-local" };
         localDocs.set(String(doc._id), stored);
@@ -146,9 +192,33 @@ jest.mock("pouchdb-browser", () => {
         return handle;
       }),
       replicate: {
-        to: jest.fn((_target: unknown, options?: Record<string, unknown>) => {
+        to: jest.fn((target: { name?: string }, options?: Record<string, unknown>) => {
+          const isAbandonedCleanupRecovery =
+            options?.retry === false && options?.checkpoint === false;
+          const completion = abandonedRecoveryCompletionValue ?? {
+            status: "complete",
+            ok: true,
+            docs_written: 0,
+            doc_write_failures: 0,
+            errors: [],
+            last_seq: 0,
+          };
+          const handle = createSyncHandle(
+            isAbandonedCleanupRecovery
+              ? completeAbandonedCleanupAutomatically
+              : completeInitialPullAutomatically,
+            completion,
+          );
+          if (isAbandonedCleanupRecovery) {
+            abandonedRecoveryCalls.push({
+              databaseName: name,
+              remoteName: target?.name ?? "",
+              options,
+              handle,
+            });
+            return handle;
+          }
           replicationCalls.push({ name, options });
-          const handle = createSyncHandle(completeInitialPullAutomatically);
           if (!name.includes("bibles")) initialPullHandles.push(handle);
           return handle;
         }),
@@ -207,12 +277,7 @@ describe("ControllerInfoProvider", () => {
   );
 
   const resolveCouchSession = () => {
-    (global.fetch as jest.Mock).mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => "application/json" },
-      json: async () => ({ success: true }),
-    });
+    mockCouchSessionFetch();
   };
 
   beforeEach(() => {
@@ -226,12 +291,16 @@ describe("ControllerInfoProvider", () => {
     liveSyncOwners.length = 0;
     liveSyncOptions.length = 0;
     replicationCalls.length = 0;
+    abandonedRecoveryCalls.length = 0;
     initialPullHandles.length = 0;
     changeFeedHandles.length = 0;
     completeInitialPullAutomatically = true;
+    completeAbandonedCleanupAutomatically = true;
+    abandonedRecoveryCompletionValue = null;
     localPouchConstructorFailureName = null;
     deferredLocalItemSnapshot = null;
     deferredLocalDatabaseInfo = null;
+    deferredLocalDatabaseInfoName = null;
     verifiedCheckpointDatabaseNames.clear();
     mockLocalDocsByName.clear();
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
@@ -516,6 +585,8 @@ describe("controller replication 413 batch policy", () => {
 
   beforeEach(() => {
     clearLocalDatabaseCleanupMarkers();
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
     previousLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
     setTestLockManager(new TestLockManager() as unknown as LockManager);
     mockLocalItemDocs = [];
@@ -525,12 +596,16 @@ describe("controller replication 413 batch policy", () => {
     liveSyncOwners.length = 0;
     liveSyncOptions.length = 0;
     replicationCalls.length = 0;
+    abandonedRecoveryCalls.length = 0;
     initialPullHandles.length = 0;
     changeFeedHandles.length = 0;
     completeInitialPullAutomatically = true;
+    completeAbandonedCleanupAutomatically = true;
+    abandonedRecoveryCompletionValue = null;
     localPouchConstructorFailureName = null;
     deferredLocalItemSnapshot = null;
     deferredLocalDatabaseInfo = null;
+    deferredLocalDatabaseInfoName = null;
     verifiedCheckpointDatabaseNames.clear();
     global.fetch = jest.fn() as jest.Mock;
     (global as unknown as { BroadcastChannel: typeof BroadcastChannel }).BroadcastChannel =
@@ -544,6 +619,8 @@ describe("controller replication 413 batch policy", () => {
 
   afterEach(() => {
     clearLocalDatabaseCleanupMarkers();
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("off");
+    jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
     if (previousLocksDescriptor) {
       Object.defineProperty(navigator, "locks", previousLocksDescriptor);
     } else {
@@ -1074,6 +1151,7 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(initialPullHandles).toHaveLength(1));
     const databaseName = "worship-sync-storage-verify-timeout";
     const originalDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    deferredLocalDatabaseInfoName = "worship-sync-storage-verify-timeout";
     deferredLocalDatabaseInfo = new Promise(() => undefined);
     jest.useFakeTimers();
 
@@ -1106,14 +1184,10 @@ describe("controller replication 413 batch policy", () => {
 
   it("closes a late recovery database without adopting it after the church changes", async () => {
     completeInitialPullAutomatically = false;
+    deferredLocalDatabaseInfoName = "worship-sync-stale-recovery-a";
     let finishVerification!: (info: unknown) => void;
     deferredLocalDatabaseInfo = new Promise((resolve) => { finishVerification = resolve; });
-    (global.fetch as jest.Mock).mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => "application/json" },
-      json: async () => ({ success: true }),
-    });
+    mockCouchSessionFetch();
     const tree = (church: string) => (
       <Provider store={store}>
         <GlobalInfoContext.Provider value={createMockGlobalContext({
@@ -1157,6 +1231,7 @@ describe("controller replication 413 batch policy", () => {
 
   it("closes an unverified recovery database when the provider unmounts", async () => {
     completeInitialPullAutomatically = false;
+    deferredLocalDatabaseInfoName = "worship-sync-unmount-during-recovery";
     let finishVerification!: (info: unknown) => void;
     deferredLocalDatabaseInfo = new Promise((resolve) => { finishVerification = resolve; });
     (global.fetch as jest.Mock).mockResolvedValue({
@@ -1286,13 +1361,13 @@ describe("controller replication 413 batch policy", () => {
     expect(globalContext.logout).toHaveBeenCalledTimes(1);
     expect(localDb.destroy).not.toHaveBeenCalled();
     expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    view.unmount();
     await act(async () => {
       finishWrite([]);
       await expect(pendingWrite).rejects.toMatchObject({ name: "AbortError" });
     });
     await waitFor(() => expect(localDb.destroy).toHaveBeenCalledTimes(1), { timeout: 5_000 });
     expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
-    view.unmount();
   });
 
   it.each([
@@ -1414,6 +1489,9 @@ describe("controller replication 413 batch policy", () => {
         "deferred-destroy-church",
         "old-owner",
         "deferred-destroy-church",
+        "workstation",
+        "",
+        "test-user",
         "full",
         "admin",
         { teams: "edit" },
@@ -1539,17 +1617,15 @@ describe("controller replication 413 batch policy", () => {
       churchId,
       "same-owner",
       churchId,
+      "workstation",
+      "",
+      "test-user",
       "full",
       "admin",
       { teams: "edit" },
     ]);
     const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
-    (global.fetch as jest.Mock).mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => "application/json" },
-      json: async () => ({ success: true }),
-    });
+    mockCouchSessionFetch();
 
     const view = render(
       <Provider store={store}>
@@ -1568,10 +1644,20 @@ describe("controller replication 413 batch policy", () => {
     );
 
     await waitFor(() => expect(initialPullHandles).toHaveLength(1));
-    expect(liveSyncOptions.some((options) =>
-      options.retry === false &&
-      JSON.stringify(options.selector) === JSON.stringify({ _id: { $ne: "media" } }),
-    )).toBe(true);
+    expect(abandonedRecoveryCalls).toHaveLength(1);
+    expect(abandonedRecoveryCalls[0].databaseName).toBe(databaseName);
+    expect(abandonedRecoveryCalls[0].options).toMatchObject({
+      retry: false,
+      checkpoint: false,
+      style: "all_docs",
+      batch_size: 150,
+      batches_limit: 15,
+      selector: { _id: { $ne: "media" } },
+    });
+    expect(abandonedRecoveryCalls[0].remoteName).toContain(databaseName);
+    expect(mockPouchInstances
+      .filter((instance) => instance.name !== databaseName && instance.name.includes(databaseName))
+      .every((instance) => instance.info.mock.calls.length === 0)).toBe(true);
     expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
     expect(mockPouchInstances
       .filter((instance) => instance.name === databaseName)
@@ -1580,6 +1666,759 @@ describe("controller replication 413 batch policy", () => {
     expect(screen.getByTestId("startup-failure")).toBeEmptyDOMElement();
     expect(cleanup.status).toBe("pending");
     view.unmount();
+  });
+
+  it("keeps abandoned cleanup pending when the CouchDB session response belongs to another owner", async () => {
+    const churchId = "mismatched-couch-session-owner";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "original-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    mockCouchSessionFetch(JSON.stringify([
+      churchId,
+      "replacement-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]));
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "original-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("startup-failure")).not.toBeEmptyDOMElement());
+    expect((global.fetch as jest.Mock).mock.calls.some(([url, init]) => {
+      const headers = (init as RequestInit | undefined)?.headers as
+        | Record<string, string>
+        | undefined;
+      return url === "/api/getDbSession" &&
+        headers?.["X-WorshipSync-Database-Owner"] === ownerKey;
+    })).toBe(true);
+    expect(abandonedRecoveryCalls).toHaveLength(0);
+    expect(mockPouchInstances.some((instance) => instance.name === databaseName)).toBe(false);
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    view.unmount();
+  });
+
+  it.each([
+    ["logout", { loginState: "loggedOut" }],
+    ["account switch", { userId: "replacement-owner" }],
+    ["church switch", { churchId: "replacement-recovery-church", database: "replacement-recovery-church" }],
+    ["permission revocation", { access: "view", permissions: { teams: "view" } }],
+    ["workstation operator switch", { user: "replacement-operator" }],
+  ])("retires active abandoned recovery on %s without using replacement credentials", async (_change, changes) => {
+    const churchId = "active-recovery-owner";
+    const databaseName = `worship-sync-${churchId}`;
+    const originalOwnerKey = JSON.stringify([
+      churchId,
+      "original-owner",
+      churchId,
+      "workstation",
+      "",
+      "original-operator",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", originalOwnerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const tree = (overrides: Record<string, unknown> = {}) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "original-owner",
+          user: "original-operator",
+          ...overrides,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree());
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(1));
+    const recovery = abandonedRecoveryCalls[0];
+    const remoteDb = mockPouchInstances.find((instance) =>
+      instance.name !== databaseName && instance.name.includes(databaseName),
+    )!;
+
+    view.rerender(tree(changes));
+    await waitFor(() => expect(recovery.handle.cancel).toHaveBeenCalled());
+    await expect((remoteDb.constructorOptions.fetch as typeof fetch)("/api/_changes"))
+      .rejects.toMatchObject({ name: "AbortError" });
+    expect((global.fetch as jest.Mock).mock.calls
+      .filter(([url]) => url === "/api/_changes")).toHaveLength(0);
+
+    await act(async () => {
+      recovery.handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 4,
+        doc_write_failures: 0,
+        errors: [],
+        last_seq: 4,
+      });
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    expect(mockPouchInstances
+      .filter((instance) => instance.name === databaseName)
+      .every((instance) => instance.destroy.mock.calls.length === 0)).toBe(true);
+    view.unmount();
+  });
+
+  it("cancels a waiting abandoned recovery lock when the account changes", async () => {
+    const churchId = "locked-abandoned-recovery";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "original-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    mockCouchSessionFetch();
+
+    let releaseLock!: () => void;
+    let acquiredLock = false;
+    const lockHeld = new Promise<void>((resolve) => { releaseLock = resolve; });
+    const lockManager = navigator.locks;
+    const lockRequest = lockManager.request(
+      `worship-sync:local-db-owner:v1:${encodeURIComponent(databaseName)}`,
+      { mode: "exclusive" },
+      async () => {
+        acquiredLock = true;
+        await lockHeld;
+      },
+    );
+    await waitFor(() => expect(acquiredLock).toBe(true));
+
+    const tree = (userId: string) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree("original-owner"));
+    await waitFor(() => expect((global.fetch as jest.Mock).mock.calls.some(([url, init]) =>
+      url === "/api/getDbSession" && Boolean((init as RequestInit | undefined)?.headers),
+    )).toBe(true));
+    view.rerender(tree("replacement-owner"));
+    releaseLock();
+    await lockRequest;
+    await act(async () => { for (let index = 0; index < 20; index += 1) await Promise.resolve(); });
+    expect(abandonedRecoveryCalls).toHaveLength(0);
+    expect(mockPouchInstances.some((instance) => instance.name === databaseName)).toBe(false);
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    view.unmount();
+  });
+
+  it("cancels abandoned recovery on normal provider unmount and keeps the cleanup barrier", async () => {
+    const churchId = "unmount-abandoned-cleanup";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "same-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(1));
+    const recovery = abandonedRecoveryCalls[0];
+    const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const remoteDb = mockPouchInstances.find((instance) =>
+      instance.name !== databaseName && instance.name.includes(databaseName),
+    )!;
+
+    view.unmount();
+    await waitFor(() => expect(recovery.handle.cancel).toHaveBeenCalled());
+    await act(async () => {
+      recovery.handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 1,
+        doc_write_failures: 0,
+        errors: [],
+        last_seq: 1,
+      });
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(localDb.close).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => expect(remoteDb.close).toHaveBeenCalledTimes(1));
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    expect(localDb.destroy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a replacement cleanup token pending after the old recovery completes late", async () => {
+    const churchId = "replacement-cleanup-token";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "same-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(1));
+    const originalToken = getPendingLocalDatabaseCleanup(databaseName)!.token;
+    const cleanupKey = `worship-sync:local-db-cleanup:v1:${encodeURIComponent(databaseName)}`;
+    localStorage.removeItem(cleanupKey);
+    const replacement = await beginLocalDatabaseCleanup(databaseName, "permission-change", ownerKey);
+    expect(replacement.token).not.toBe(originalToken);
+
+    await act(async () => {
+      abandonedRecoveryCalls[0].handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 1,
+        doc_write_failures: 0,
+        errors: [],
+        last_seq: 1,
+      });
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({
+      token: replacement.token,
+      status: "pending",
+    });
+    expect(mockPouchInstances
+      .filter((instance) => instance.name === databaseName)
+      .every((instance) => instance.destroy.mock.calls.length === 0)).toBe(true);
+    view.unmount();
+  });
+
+  it("leaves abandoned cleanup pending after denied or partially failed local revision writes", async () => {
+    const churchId = "failed-abandoned-recovery";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "same-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(1));
+    const recovery = abandonedRecoveryCalls[0];
+    await act(async () => {
+      recovery.handle.emit("denied", { id: "private-local-edit", status: 403 });
+      recovery.handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 2,
+        doc_write_failures: 1,
+        errors: [{ id: "private-local-edit", status: 403 }],
+        last_seq: 2,
+      });
+      for (let index = 0; index < 12; index += 1) await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("startup-failure")).not.toBeEmptyDOMElement());
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({
+      token: cleanup.token,
+      status: "pending",
+    });
+    expect(mockPouchInstances
+      .filter((instance) => instance.name === databaseName)
+      .every((instance) => instance.destroy.mock.calls.length === 0)).toBe(true);
+    view.unmount();
+    completeAbandonedCleanupAutomatically = true;
+    const { unmount: unmountRetry } = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(2));
+    await waitFor(() => expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull());
+    expect(abandonedRecoveryCalls[1].options).toMatchObject({ checkpoint: false, retry: false });
+    unmountRetry();
+  });
+
+  it.each(["local", "remote"])("keeps cleanup pending when the %s recovery handle fails to close", async (handleName) => {
+    const churchId = `recovery-${handleName}-close-failure`;
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "same-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(abandonedRecoveryCalls).toHaveLength(1));
+    const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const remoteDb = mockPouchInstances.find((instance) =>
+      instance.name !== databaseName && instance.name.includes(databaseName),
+    )!;
+    const failedHandle = handleName === "local" ? localDb : remoteDb;
+    failedHandle.close.mockRejectedValueOnce(new Error("recovery handle close failed"));
+    await act(async () => {
+      abandonedRecoveryCalls[0].handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 1,
+        doc_write_failures: 0,
+        errors: [],
+        last_seq: 1,
+      });
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("startup-failure")).not.toBeEmptyDOMElement());
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({
+      token: cleanup.token,
+      status: "pending",
+    });
+    expect(localDb.destroy).not.toHaveBeenCalled();
+    expect(localDb.close).toHaveBeenCalled();
+    expect(remoteDb.close).toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it.each(["local", "remote"])(
+    "keeps abandoned cleanup protected while the %s recovery handle close stalls",
+    async (handleName) => {
+      jest.useFakeTimers();
+      const churchId = `recovery-${handleName}-close-stall`;
+      const databaseName = `worship-sync-${churchId}`;
+      const ownerKey = JSON.stringify([
+        churchId,
+        "same-owner",
+        churchId,
+        "workstation",
+        "",
+        "test-user",
+        "full",
+        "admin",
+        { teams: "edit" },
+      ]);
+      const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+      completeAbandonedCleanupAutomatically = false;
+      mockCouchSessionFetch();
+      const view = render(
+        <Provider store={store}>
+          <GlobalInfoContext.Provider value={createMockGlobalContext({
+            loginState: "success",
+            sessionKind: "workstation",
+            churchId,
+            database: churchId,
+            userId: "same-owner",
+          }) as any}>
+            <MemoryRouter initialEntries={["/workstation/operator"]}>
+              <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+            </MemoryRouter>
+          </GlobalInfoContext.Provider>
+        </Provider>,
+      );
+      await act(async () => {
+        for (let index = 0; index < 80; index += 1) await Promise.resolve();
+      });
+      expect(abandonedRecoveryCalls).toHaveLength(1);
+      const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+      const remoteDb = mockPouchInstances.find((instance) =>
+        instance.name !== databaseName && instance.name.includes(databaseName),
+      )!;
+      const stalledHandle = handleName === "local" ? localDb : remoteDb;
+      let finishClose!: () => void;
+      stalledHandle.close.mockImplementationOnce(() => new Promise((resolve) => {
+        finishClose = () => resolve(undefined);
+      }));
+
+      await act(async () => {
+        abandonedRecoveryCalls[0].handle.emit("complete", {
+          status: "complete",
+          ok: true,
+          docs_written: 1,
+          doc_write_failures: 0,
+          errors: [],
+          last_seq: 1,
+        });
+        for (let index = 0; index < 20; index += 1) await Promise.resolve();
+      });
+      expect(stalledHandle.close).toHaveBeenCalledTimes(1);
+      expect(stalledHandle.destroy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+        for (let index = 0; index < 20; index += 1) await Promise.resolve();
+      });
+      expect(screen.getByTestId("startup-failure")).not.toBeEmptyDOMElement();
+      expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({
+        token: cleanup.token,
+        status: "pending",
+      });
+      expect(localDb.destroy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        finishClose();
+        for (let index = 0; index < 40; index += 1) await Promise.resolve();
+      });
+      expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({
+        token: cleanup.token,
+        status: "pending",
+      });
+      expect(localDb.destroy).not.toHaveBeenCalled();
+      view.unmount();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    },
+  );
+
+  it("preserves a verified database as a warm startup base after normal provider unmount", async () => {
+    const churchId = "warm-provider-remount";
+    const databaseName = `worship-sync-${churchId}`;
+    mockCouchSessionFetch();
+    const tree = () => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+
+    const { unmount: unmountFirstMount } = render(tree());
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes"));
+    const firstDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    verifiedCheckpointDatabaseNames.add(databaseName);
+
+    unmountFirstMount();
+    await waitFor(() => expect(firstDb.close).toHaveBeenCalledTimes(1));
+    expect(firstDb.destroy).not.toHaveBeenCalled();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
+
+    const { unmount: unmountSecondMount } = render(tree());
+    await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("yes"));
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === databaseName))
+      .toHaveLength(2));
+    expect(initialPullHandles).toHaveLength(2);
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
+    expect(firstDb.destroy).not.toHaveBeenCalled();
+    unmountSecondMount();
+  });
+
+  it("waits for an accepted local save on normal unmount without creating a cleanup barrier", async () => {
+    const churchId = "unmount-with-pending-save";
+    const databaseName = `worship-sync-${churchId}`;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes"));
+    const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    let finishWrite!: (rows: unknown[]) => void;
+    localDb.originalBulkDocs.mockImplementationOnce(() => new Promise((resolve) => {
+      finishWrite = resolve;
+    }));
+    const docs = Array.from({ length: 51 }, (_, index) => ({
+      _id: "unmount-pending-revision-group",
+      _rev: `1000-unmount-${index}`,
+      _revisions: {
+        start: 1000,
+        ids: Array.from({ length: 1000 }, (_, depth) => `unmount-${depth}-${index}`),
+      },
+    }));
+    const pendingWrite = localDb.bulkDocs({ docs, new_edits: false });
+    await waitFor(() => expect(localDb.originalBulkDocs).toHaveBeenCalledTimes(1));
+
+    view.unmount();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
+    expect(localDb.destroy).not.toHaveBeenCalled();
+    expect(localDb.close).not.toHaveBeenCalled();
+    await act(async () => {
+      finishWrite([]);
+      await expect(pendingWrite).resolves.toEqual([]);
+    });
+    await waitFor(() => expect(localDb.close).toHaveBeenCalledTimes(1));
+    expect(localDb.destroy).not.toHaveBeenCalled();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
+  });
+
+  it("keeps the Bible database when its provider unmounts normally", async () => {
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("bible-only");
+    const churchId = "bible-provider-unmount";
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(replicationCalls).toHaveLength(1));
+    expect(replicationCalls[0].name).toContain("bibles");
+    const bibleDatabase = mockPouchInstances.find((instance) => instance.name === "worship-sync-bibles")!;
+
+    view.unmount();
+
+    await waitFor(() => expect(bibleDatabase.close).toHaveBeenCalledTimes(1));
+    expect(bibleDatabase.destroy).not.toHaveBeenCalled();
+    expect(getPendingLocalDatabaseCleanup(bibleDatabase.name)).toBeNull();
+  });
+
+  it("cancels a pending initial pull on normal unmount without losing its database", async () => {
+    const churchId = "unmount-pending-initial-pull";
+    const databaseName = `worship-sync-${churchId}`;
+    completeInitialPullAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(initialPullHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const initialPull = initialPullHandles[0];
+
+    view.unmount();
+    await waitFor(() => expect(initialPull.cancel).toHaveBeenCalled());
+    await waitFor(() => expect(localDb.close).toHaveBeenCalledTimes(1));
+    expect(localDb.destroy).not.toHaveBeenCalled();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toBeNull();
+    await act(async () => {
+      initialPull.emit("complete", { status: "complete", docs_written: 10, last_seq: 10 });
+      for (let index = 0; index < 10; index += 1) await Promise.resolve();
+    });
+    expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(false);
+  });
+
+  it("reports a bounded recovery timeout and keeps ownership until replication settles", async () => {
+    jest.useFakeTimers();
+    const churchId = "abandoned-recovery-timeout";
+    const databaseName = `worship-sync-${churchId}`;
+    const ownerKey = JSON.stringify([
+      churchId,
+      "same-owner",
+      churchId,
+      "workstation",
+      "",
+      "test-user",
+      "full",
+      "admin",
+      { teams: "edit" },
+    ]);
+    await beginLocalDatabaseCleanup(databaseName, "logout", ownerKey);
+    completeAbandonedCleanupAutomatically = false;
+    mockCouchSessionFetch();
+    const view = render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          loginState: "success",
+          sessionKind: "workstation",
+          churchId,
+          database: churchId,
+          userId: "same-owner",
+        }) as any}>
+          <MemoryRouter initialEntries={["/workstation/operator"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await act(async () => {
+      for (let index = 0; index < 80; index += 1) await Promise.resolve();
+    });
+    expect(abandonedRecoveryCalls).toHaveLength(1);
+    const recovery = abandonedRecoveryCalls[0];
+    const localDb = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    recovery.handle.cancel.mockImplementation(() => new Promise(() => undefined));
+    await act(async () => { await jest.advanceTimersByTimeAsync(30_000); });
+    expect(screen.getByTestId("startup-failure")).not.toBeEmptyDOMElement();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    expect(localDb.close).not.toHaveBeenCalled();
+    expect(localDb.destroy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      recovery.handle.emit("complete", {
+        status: "complete",
+        ok: true,
+        docs_written: 1,
+        doc_write_failures: 0,
+        errors: [],
+        last_seq: 1,
+      });
+      for (let index = 0; index < 20; index += 1) await Promise.resolve();
+    });
+    expect(localDb.close).toHaveBeenCalledTimes(1);
+    expect(localDb.destroy).not.toHaveBeenCalled();
+    expect(getPendingLocalDatabaseCleanup(databaseName)).toMatchObject({ status: "pending" });
+    view.unmount();
+    jest.clearAllTimers();
+    jest.useRealTimers();
   });
 
   it("keeps a previously verified local database ready while the server is unavailable", async () => {

@@ -36,6 +36,7 @@ import {
   setDoc,
 } from "./authService.js";
 import { createAppSessionGuards } from "./server/appSessionGuards.js";
+import { getDatabaseSessionOwnerKey } from "./server/databaseSessionOwner.js";
 import { createLyricsImportService } from "./lyricsImport.js";
 import {
   BOARD_DB_NAME,
@@ -4048,11 +4049,36 @@ app.all("/api/mux/*path", (_req, res) =>
 
 app.get("/api/getDbSession", async (req, res) => {
   try {
+    const expectedOwnerKey = req.get("X-WorshipSync-Database-Owner");
+    let bootstrap = null;
+
+    try {
+      bootstrap = await resolveRequestBootstrap(req);
+    } catch (error) {
+      if (expectedOwnerKey) {
+        return res.status(401).json({
+          success: false,
+          failureKind: "authentication",
+          message: "The original database owner could not be verified.",
+        });
+      }
+      console.error("Error verifying app session for CouchDB:", error?.message || error);
+    }
+
+    const currentOwnerKey = getDatabaseSessionOwnerKey(bootstrap);
+
+    if (expectedOwnerKey && currentOwnerKey !== expectedOwnerKey) {
+      return res.status(409).json({
+        success: false,
+        failureKind: "authentication",
+        message: "The active session no longer matches the original database owner.",
+      });
+    }
+
     // New churches need an empty CouchDB content DB before the client can
     // finish initial replication. Ensure it here so already-created churches
     // without a remote DB recover on the next controller open.
     try {
-      const bootstrap = await resolveRequestBootstrap(req);
       const contentDatabaseKey = String(bootstrap?.database || "").trim();
       if (contentDatabaseKey) {
         await ensureWorshipSyncContentDatabase(contentDatabaseKey);
@@ -4125,6 +4151,7 @@ app.get("/api/getDbSession", async (req, res) => {
     res.json({
       success: true,
       message: "New session established",
+      ...(currentOwnerKey ? { ownerKey: currentOwnerKey } : {}),
     });
   } catch (error) {
     console.error("Error getting CouchDB session:", error);

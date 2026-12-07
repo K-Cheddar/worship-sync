@@ -179,6 +179,31 @@ describe("local database ownership", () => {
     lease.release();
   });
 
+  it("keeps cleanup pending when readiness persistence fails", async () => {
+    const databaseName = "worship-sync-readiness-write-failure";
+    const cleanup = await beginLocalDatabaseCleanup(databaseName, "logout", "owner-a");
+    const key = `worship-sync:local-db-cleanup:v1:${encodeURIComponent(databaseName)}`;
+    const originalSetItem = Storage.prototype.setItem;
+    const setItem = jest.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+      this: Storage,
+      storageKey: string,
+      value: string,
+    ) {
+      if (storageKey === key && JSON.parse(value).status === "ready-to-destroy") {
+        throw new Error("storage unavailable");
+      }
+      return originalSetItem.call(this, storageKey, value);
+    });
+
+    await expect(markLocalDatabaseCleanupReady(cleanup)).rejects.toMatchObject({ reason: "storage" });
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+      token: cleanup.token,
+      status: "pending",
+    });
+    await expect(acquireLocalDatabaseUseLease(databaseName)).rejects.toMatchObject({ reason: "storage" });
+    setItem.mockRestore();
+  });
+
   it("reports an exclusive lock timeout without running database destruction", async () => {
     jest.useFakeTimers();
     let release!: () => void;

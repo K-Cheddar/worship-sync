@@ -27,12 +27,14 @@ const server = await preview({
 const address = server.httpServer.address();
 if (!address || typeof address === "string") throw new Error("Vite preview did not bind an HTTP port");
 const origin = `http://127.0.0.1:${address.port}/e2e/local-database-ownership-fixture.html`;
+const originRoot = new URL(origin).origin;
 const browser = await chromium.launch({ headless: true });
 
 try {
   const context = await browser.newContext();
   const firstTab = await context.newPage();
   const secondTab = await context.newPage();
+  firstTab.on("pageerror", (error) => console.error("Chromium page error:", error));
   await Promise.all([firstTab.goto(origin), secondTab.goto(origin)]);
   const browserLocksAvailable = await firstTab.evaluate(() => Boolean(navigator.locks));
   assert.equal(browserLocksAvailable, true, "Chromium localhost must expose Web Locks in a secure context");
@@ -113,8 +115,129 @@ try {
   assert.equal(await secondTab.evaluate((name) =>
     window.localDatabaseOwnership.getPendingLocalDatabaseCleanup(name), databaseName), null);
   assert.equal(await successor, true);
+
+  const recoveryDatabaseName = `worship-sync-browser-push-${suffix}`;
+  const remoteRevisions = new Map([
+    ["song", new Map([["3-winner", {
+      _id: "song",
+      _rev: "3-winner",
+      _revisions: { start: 3, ids: ["winner", "common", "root"] },
+      title: "winning local revision",
+    }]])],
+  ]);
+  const remoteBulkDocuments = [];
+  const remoteRevisionsDiffRequests = [];
+  const remoteChangesRequests = [];
+  const unexpectedRemoteRequests = [];
+  await firstTab.route(`${originRoot}/fake-couch/**`, async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const routePath = url.pathname.slice("/fake-couch/".length);
+    const normalizedRoutePath = routePath.replace(/\/+$/, "");
+    const responseHeaders = { "content-type": "application/json" };
+    if (request.method() === "OPTIONS") {
+      await route.fulfill({ status: 204, headers: responseHeaders, body: "" });
+      return;
+    }
+    if (request.method() === "GET" && !normalizedRoutePath.includes("/")) {
+      await route.fulfill({
+        status: 200,
+        headers: responseHeaders,
+        body: JSON.stringify({
+          db_name: normalizedRoutePath,
+          doc_count: 1,
+          update_seq: 1,
+          uuid: "local-recovery-fixture",
+        }),
+      });
+      return;
+    }
+    if (request.method() === "PUT" && !normalizedRoutePath.includes("/")) {
+      await route.fulfill({ status: 201, headers: responseHeaders, body: JSON.stringify({ ok: true }) });
+      return;
+    }
+    if (request.method() === "GET" && normalizedRoutePath.endsWith("/_session")) {
+      await route.fulfill({
+        status: 200,
+        headers: responseHeaders,
+        body: JSON.stringify({ ok: true, userCtx: { name: "fixture", roles: [] } }),
+      });
+      return;
+    }
+    if (request.method() === "POST" && normalizedRoutePath.endsWith("/_revs_diff")) {
+      const body = request.postDataJSON();
+      remoteRevisionsDiffRequests.push(body);
+      const diff = {};
+      for (const [id, revisions] of Object.entries(body)) {
+        const known = remoteRevisions.get(id) ?? new Map();
+        const missing = (Array.isArray(revisions) ? revisions : [])
+          .map((entry) => typeof entry === "string" ? entry : entry?.rev)
+          .filter((rev) => typeof rev === "string" && !known.has(rev));
+        if (missing.length) diff[id] = { missing, possible_ancestors: [] };
+      }
+      await route.fulfill({ status: 200, headers: responseHeaders, body: JSON.stringify(diff) });
+      return;
+    }
+    if (request.method() === "POST" && normalizedRoutePath.endsWith("/_bulk_docs")) {
+      const body = request.postDataJSON();
+      const documents = Array.isArray(body?.docs) ? body.docs : [];
+      remoteBulkDocuments.push(...documents);
+      const rows = documents.map((doc) => {
+        const revisions = remoteRevisions.get(doc._id) ?? new Map();
+        revisions.set(doc._rev, structuredClone(doc));
+        remoteRevisions.set(doc._id, revisions);
+        return { ok: true, id: doc._id, rev: doc._rev };
+      });
+      await route.fulfill({ status: 201, headers: responseHeaders, body: JSON.stringify(rows) });
+      return;
+    }
+    if (normalizedRoutePath.endsWith("/_changes")) {
+      remoteChangesRequests.push({ method: request.method(), path: normalizedRoutePath });
+      await route.fulfill({
+        status: 200,
+        headers: responseHeaders,
+        body: JSON.stringify({ results: [], last_seq: 1, pending: 0 }),
+      });
+      return;
+    }
+    unexpectedRemoteRequests.push({ method: request.method(), path: normalizedRoutePath });
+    await route.fulfill({
+      status: 404,
+      headers: responseHeaders,
+      body: JSON.stringify({ error: "not_found", reason: "Unexpected fixture request" }),
+    });
+  });
+  const realRecovery = await firstTab.evaluate(({ localName, remoteUrl }) =>
+    window.localDatabaseOwnership.runAbandonedPushFixture(localName, remoteUrl), {
+    localName: recoveryDatabaseName,
+    remoteUrl: `${originRoot}/fake-couch/${recoveryDatabaseName}`,
+  });
+  assert.equal(realRecovery.result.status, "complete", JSON.stringify({
+    failure: realRecovery.failure,
+    unexpectedRemoteRequests,
+    revisionsDiffCalls: remoteRevisionsDiffRequests.length,
+    bulkDocumentCount: remoteBulkDocuments.length,
+  }));
+  assert.equal(realRecovery.result.doc_write_failures, 0);
+  assert.equal(realRecovery.retryResult.status, "complete");
+  assert.equal(realRecovery.retryResult.docs_written, 0, "an interrupted retry must skip remote revisions already present");
+  assert.equal(realRecovery.retryResult.doc_write_failures, 0);
+  assert.equal(realRecovery.localLeaves.length, 2, "both local conflicting leaves must remain present");
+  assert.deepEqual(new Set(realRecovery.localLeaves.map(({ rev }) => rev)), new Set(["3-winner", "3-losing"]));
+  assert.deepEqual(new Set(realRecovery.localLeaves.map(({ title }) => title)), new Set([
+    "winning local revision",
+    "conflicting local revision",
+  ]));
+  assert.equal(remoteRevisions.get("song")?.size, 2, "the existing winner and missing conflict leaf must both be preserved remotely");
+  assert.equal(remoteRevisions.get("unsynced-local-edit")?.get("1-local")?.title, "saved before recovery");
+  assert.equal(remoteRevisions.has("media"), false, "the existing media exclusion must remain in force");
+  assert.equal(remoteChangesRequests.length, 0, "push-only recovery must not pull remote database contents");
+  assert.equal(remoteRevisionsDiffRequests.length, 2, "checkpoint-free retries must recheck local leaves with revs_diff");
+  assert.deepEqual(unexpectedRemoteRequests, []);
+  assert.equal(remoteBulkDocuments.some((doc) => doc._id === "song" && doc._rev === "3-losing"), true);
+  assert.equal(remoteBulkDocuments.find((doc) => doc._id === "song" && doc._rev === "3-losing")?._revisions?.ids?.[1], "common");
   await context.close();
-  console.log("PASS real Chromium multi-page Web Locks, cleanup-token convergence, lease retirement, and successor admission");
+  console.log("PASS Chromium Web Locks plus real IndexedDB PouchDB push recovery, conflict leaves, and retry verification");
 } finally {
   await browser.close();
   await server.close();

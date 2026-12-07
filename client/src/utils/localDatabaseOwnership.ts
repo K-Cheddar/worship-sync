@@ -270,7 +270,9 @@ export const beginLocalDatabaseCleanup = async (
 
 export const markLocalDatabaseCleanupReady = async (
   cleanup: PendingLocalDatabaseCleanup,
+  isAuthorized: () => boolean = () => true,
 ) => withCoordinationLock(cleanup.databaseName, () => {
+  if (!isAuthorized()) return false;
   const current = readStoredCleanupRecord(cleanup.databaseName);
   if (current?.token !== cleanup.token) return false;
   if (current.status === "ready-to-destroy") {
@@ -385,20 +387,26 @@ export const acquireLocalDatabaseUseLease = async (
 
 export type ExclusiveDatabaseLockResult<T> =
   | { acquired: true; value: T }
-  | { acquired: false; reason: "unsupported" | "timeout" };
+  | { acquired: false; reason: "unsupported" | "timeout" | "cancelled" };
 
 /** Run cleanup only after every authorized tab releases its shared database lease. */
 export const withExclusiveLocalDatabaseLock = async <T>(
   databaseName: string,
   timeoutMs: number,
   operation: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<ExclusiveDatabaseLockResult<T>> => {
   const locks = getLockManager();
   if (!locks) return { acquired: false, reason: "unsupported" };
+  if (signal?.aborted) return { acquired: false, reason: "cancelled" };
 
   const abortController = new AbortController();
   let acquired = false;
   let timedOut = false;
+  const abortRequest = () => {
+    if (!acquired) abortController.abort();
+  };
+  signal?.addEventListener("abort", abortRequest, { once: true });
   const timeout = setTimeout(() => {
     if (acquired) return;
     timedOut = true;
@@ -419,11 +427,13 @@ export const withExclusiveLocalDatabaseLock = async <T>(
     );
     return { acquired: true, value };
   } catch (error) {
+    if (signal?.aborted) return { acquired: false, reason: "cancelled" };
     if (timedOut || abortController.signal.aborted) {
       return { acquired: false, reason: "timeout" };
     }
     throw error;
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortRequest);
   }
 };
