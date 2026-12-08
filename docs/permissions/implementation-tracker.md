@@ -255,14 +255,14 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Description:** Replace free-text position grouping labels as resource identities with stable church/team-owned categories while preserving the existing position and schedule records.
 - **Priority:** High prerequisite for scoped leadership and AUTH-004 grant mapping.
 - **Implementation status:** Implemented on `in-progress-4`; isolated category collection, authoritative position references, guarded management operations, legacy migration CLI, bootstrap/schedule/export projections, and AUTH-003 evaluator integration are complete for isolated development.
-- **Verification status:** Focused client tests passed **21/21**. Required Firestore emulator suites passed **10/10**, including category permissions/lifecycle, transaction-time membership recheck, dry-run/resume/idempotence, exact-label ambiguity, concurrent legacy-label changes, and scoped schedule category ownership. Client ESLint and TypeScript checks passed. Emulator operation measurements are recorded in the [migration runbook](team-categories-migration.md). Full CI on the final pushed commit is pending.
+- **Verification status:** Focused client tests passed **21/21**; selected legacy Teams API regressions passed **7/7**; required Firestore emulator suites passed **10/10**, including category permissions/lifecycle, transaction-time membership recheck, dry-run/resume/idempotence, exact-label ambiguity, concurrent legacy-label changes, and scoped schedule category ownership. Full Checks workflow [#571](https://github.com/K-Cheddar/worship-sync/actions/runs/47980053569) passed on implementation commit `3f5026fc`: four client Jest shards, **1,754/1,754** server tests, emulator integrations, candidate RTDB rules **19/19**, lint, TypeScript, and Heroku/Electron builds. Emulator operation measurements are recorded in the [migration runbook](team-categories-migration.md).
 - **Deployment status:** Not deployed. The migration tool was not run against a remote project; production category migration and granular enforcement remain disabled.
 - **Dependencies:** AUTH-001, AUTH-002 membership state, and the AUTH-003 scoped mutation prototype. This implementation does not create category grants.
 - **Acceptance:** Stable immutable category IDs; same-team/church checks; archived categories do not authorize; no cross-team position move with a category; ambiguous normalized labels stay separate and flagged; position IDs, qualifications, assignments, and schedules remain unchanged.
 - **Source evidence:** [category migration and compatibility runbook](team-categories-migration.md), [schedule mutation prototype](schedule-mutation-prototype.md), `server/teamCategories.js`, `server/teamsAuthHandlers.js`, `client/src/pages/Teams/managers/PositionManager.tsx`.
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** Full CI evidence on the final pushed commit; no production rollout is part of this increment.
-- **Relevant commits:** Pending final commit.
+- **Blockers:** None for isolated development. Production category migration and granular enforcement are outside this increment.
+- **Relevant commits:** `beb2fd13` (stable team categories), `3f5026fc` (legacy store and identity compatibility).
 
 ## AUTH-004 — Permission migration infrastructure
 
