@@ -83,7 +83,12 @@ import {
   type StartupDatabaseKind,
   type StartupReplicationRun,
 } from "../utils/startupDiagnostics";
-import { installBoundedRevisionWrites } from "../utils/revisionReplication";
+import {
+  BOUNDED_REVISION_MIN_LEAVES,
+  BOUNDED_REVISION_MIN_METADATA_COMPLEXITY,
+  installBoundedRevisionWrites,
+  type RevisionBatchComplexity,
+} from "../utils/revisionReplication";
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -1085,15 +1090,17 @@ const ControllerInfoProvider = ({ children }: any) => {
       remoteDb: PouchDB.Database,
       churchKey: string,
     ) => {
-      contentSyncActivityRef.current?.release();
-      contentDatabaseSessionRef.current?.invalidateLiveReplication();
+      const generation = ++syncGenerationRef.current;
+      const previousActivity = contentSyncActivityRef.current;
       const syncActivity = trackContentReplication(localDb.name);
       contentSyncActivityRef.current = syncActivity;
+      previousActivity?.release();
+      contentDatabaseSessionRef.current?.invalidateLiveReplication();
       contentLiveSyncDiagnosticRunRef.current?.finish("replaced");
       contentLiveSyncDiagnosticRunRef.current = null;
-      syncRef.current?.cancel();
+      const previousSync = syncRef.current;
       syncRef.current = null;
-      const generation = ++syncGenerationRef.current;
+      previousSync?.cancel();
       let authRecovery: Promise<void> | null = null;
 
       const startLiveSync = () => {
@@ -1117,8 +1124,13 @@ const ControllerInfoProvider = ({ children }: any) => {
         contentLiveSyncDiagnosticRunRef.current = diagnosticRun;
         const liveSync = localDb.sync(remoteDb, syncOptions);
         syncRef.current = liveSync;
+        const isCurrentAttempt = () =>
+          generation === syncGenerationRef.current &&
+          activeDatabaseKeyRef.current === churchKey &&
+          syncRef.current === liveSync;
         liveSync
           .on("change", (event) => {
+            if (!isCurrentAttempt()) return;
             const changeDocs = (event as { change?: { docs?: unknown[] } })
               ?.change?.docs;
             diagnosticRun.recordBatch(changeDocs?.length ?? 0);
@@ -1140,17 +1152,17 @@ const ControllerInfoProvider = ({ children }: any) => {
             }
           })
           .on("active", () => {
+            if (!isCurrentAttempt()) return;
             recordStartupDiagnostic("content", "live-sync.active");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
-            if (syncRef.current === liveSync) {
-              setConnectionStatus({
-                status: "connected",
-                retryCount: syncRetryRef.current,
-              });
-            }
+            setConnectionStatus({
+              status: "connected",
+              retryCount: syncRetryRef.current,
+            });
           })
           .on("paused", (error?: unknown) => {
+            if (!isCurrentAttempt()) return;
             if (error) {
               diagnosticRun.recordRetry((error as { status?: number }).status);
               contentDatabaseSessionRef.current?.invalidateLiveReplication();
@@ -1158,39 +1170,44 @@ const ControllerInfoProvider = ({ children }: any) => {
               contentDatabaseSessionRef.current?.markLiveReplicationComplete();
             }
             syncActivity.setBusy(Boolean(error));
-            if (syncRef.current === liveSync) {
-              if (error) {
-                setConnectionStatus((current) =>
-                  current.status === "failed"
-                    ? current
-                    : {
-                        status: "retrying",
-                        retryCount: Math.max(syncRetryRef.current, 1),
-                      },
-                );
-              } else {
-                syncRetryRef.current = 0;
-                setConnectionStatus({ status: "connected", retryCount: 0 });
-              }
+            if (error) {
+              setConnectionStatus((current) =>
+                current.status === "failed"
+                  ? current
+                  : {
+                      status: "retrying",
+                      retryCount: Math.max(syncRetryRef.current, 1),
+                    },
+              );
+            } else {
+              syncRetryRef.current = 0;
+              setConnectionStatus({ status: "connected", retryCount: 0 });
             }
           })
           .on("denied", (error: any) => {
+            if (!isCurrentAttempt()) return;
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             void handleSyncError(error, liveSync);
           })
           .on("error", (error: any) => {
+            if (!isCurrentAttempt()) return;
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
             void handleSyncError(error, liveSync);
           })
           .on("complete", () => {
+            if (!isCurrentAttempt()) return;
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             diagnosticRun.finish("complete");
             if (contentLiveSyncDiagnosticRunRef.current === diagnosticRun) {
               contentLiveSyncDiagnosticRunRef.current = null;
             }
+            syncRef.current = null;
             syncActivity.release();
+            if (contentSyncActivityRef.current === syncActivity) {
+              contentSyncActivityRef.current = null;
+            }
           });
       };
 
@@ -1214,6 +1231,10 @@ const ControllerInfoProvider = ({ children }: any) => {
               failureReason: "push-too-large",
               message,
             });
+            syncActivity.release();
+            if (contentSyncActivityRef.current === syncActivity) {
+              contentSyncActivityRef.current = null;
+            }
             return;
           }
           syncBatchSizeRef.current = nextSyncBatchSize(
@@ -1260,6 +1281,10 @@ const ControllerInfoProvider = ({ children }: any) => {
                   failureReason: "replication",
                   message,
                 });
+                syncActivity.release();
+                if (contentSyncActivityRef.current === syncActivity) {
+                  contentSyncActivityRef.current = null;
+                }
                 return;
               }
               await backoff(retryCount);
@@ -1289,6 +1314,10 @@ const ControllerInfoProvider = ({ children }: any) => {
           failureReason: "replication",
           message: `Sync stopped: ${detail}. Check your connection and reload to try again.`,
         });
+        syncActivity.release();
+        if (contentSyncActivityRef.current === syncActivity) {
+          contentSyncActivityRef.current = null;
+        }
       };
 
       startLiveSync();
@@ -1299,13 +1328,16 @@ const ControllerInfoProvider = ({ children }: any) => {
   const pullFromRemote = useCallback(() => {
     const remote = remoteDbRef.current;
     if (!db || !remote || !isAuthenticatedSession) return;
-    manualContentPullRef.current?.cancel();
-    manualContentPullActivityRef.current?.release();
+    const previousPull = manualContentPullRef.current;
+    const previousActivity = manualContentPullActivityRef.current;
     const activity = trackContentReplication(db.name);
     manualContentPullActivityRef.current = activity;
+    previousPull?.cancel();
+    previousActivity?.release();
     const pull = remote.replicate
       .to(db, { retry: false, selector: { _id: { $ne: "media" } } })
       .on("change", (info: any) => {
+        if (manualContentPullActivityRef.current !== activity) return;
         if (info.docs?.length) {
           updater.current.dispatchEvent(
             new CustomEvent("update", { detail: info.docs }),
@@ -1538,6 +1570,15 @@ const ControllerInfoProvider = ({ children }: any) => {
     const protectContentDatabase = (localDb: PouchDB.Database) => {
       installBoundedRevisionWrites(localDb as unknown as {
         bulkDocs: (...args: unknown[]) => Promise<unknown[]>;
+      }, {
+        getBoundedWriteScheduling: (summary: RevisionBatchComplexity) => {
+          const session = contentDatabaseSessionRef.current;
+          const expensiveBatch = summary.maxLeafCountPerDocument >= BOUNDED_REVISION_MIN_LEAVES ||
+            summary.estimatedMetadataComplexity >= BOUNDED_REVISION_MIN_METADATA_COMPLEXITY;
+          return expensiveBatch && session && hasSuccessfulInitialContentReplication(localDb.name, session.token)
+            ? "paced"
+            : "none";
+        },
       });
     };
     const setupDb = async () => {

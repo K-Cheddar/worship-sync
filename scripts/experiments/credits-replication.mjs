@@ -56,26 +56,54 @@ const ordinaryFixture = () => Array.from({ length: 150 }, (_, index) => {
     title: `Ordinary fixture ${index}`,
   };
 });
+const ordinaryDeletionCount = Number(process.env.BENCH_DELETION_COUNT || "2266");
+assert.ok(Number.isSafeInteger(ordinaryDeletionCount) && ordinaryDeletionCount > 0,
+  "BENCH_DELETION_COUNT must be a positive integer.");
+const ordinaryDeletionFixture = () => Array.from({ length: ordinaryDeletionCount }, (_, index) => {
+  const ids = Array.from({ length: 5 }, (_, depth) => hash(`ordinary-deletion/${index}/${depth}`).slice(0, 32));
+  return {
+    _id: `ordinary-deleted-fixture-${index}`,
+    _rev: `5-${ids[0]}`,
+    _revisions: { start: 5, ids },
+    docType: "song",
+    title: `Ordinary deletion fixture ${index}`,
+  };
+});
 const workload = process.env.BENCH_WORKLOAD || "complex";
-assert.ok(["complex", "ordinary", "mixed"].includes(workload), "BENCH_WORKLOAD must be complex, ordinary, or mixed.");
+assert.ok(["complex", "ordinary", "mixed", "ordinary-deletions"].includes(workload),
+  "BENCH_WORKLOAD must be complex, ordinary, mixed, or ordinary-deletions.");
 const scenario = process.env.BENCH_SCENARIO || "fresh";
 assert.ok(["fresh", "established-catchup", "established-live", "established-reconnect", "established-interrupted"].includes(scenario),
   "BENCH_SCENARIO must be fresh or an established-* lifecycle.");
+assert.ok(scenario !== "fresh" || workload !== "ordinary-deletions",
+  "The ordinary-deletions workload requires an established scenario so it can seed live documents, then apply tombstones.");
+assert.ok(!scenario.startsWith("established-") || localFixtureMode,
+  "Established scenarios require BENCH_LOCAL_FIXTURE=1 and a local export; no remote database will be created or changed.");
+assert.ok(!(scenario.startsWith("established-") && workload === "ordinary"),
+  "The ordinary workload has no deterministic changes to reconcile; use fresh or ordinary-deletions.");
 const writeLimits = (process.env.BENCH_WRITE_LIMITS || "0,1,2,4,8")
   .split(",")
   .map(value => Number(value.trim()));
 assert.ok(writeLimits.length > 0 && writeLimits.every(value => Number.isSafeInteger(value) && value >= 0),
   "BENCH_WRITE_LIMITS must be a comma-separated list of nonnegative integers.");
+const writeSchedule = process.env.BENCH_WRITE_SCHEDULE || "none";
+assert.ok(["none", "event-loop", "paced"].includes(writeSchedule),
+  "BENCH_WRITE_SCHEDULE must be none, event-loop, or paced.");
+assert.ok(writeSchedule === "none" || writeLimits.every(value => value > 0),
+  "Cooperative scheduling requires a positive bounded write limit.");
 const interruptWriteLimit = Number(process.env.BENCH_INTERRUPT_LIMIT || "4");
 assert.ok(Number.isSafeInteger(interruptWriteLimit) && interruptWriteLimit > 0);
 const docs = workload === "ordinary"
   ? ordinaryFixture()
-  : workload === "mixed" ? [...fixtureDocs, ...ordinaryFixture()] : fixtureDocs;
+  : workload === "ordinary-deletions"
+    ? ordinaryDeletionFixture()
+    : workload === "mixed" ? [...fixtureDocs, ...ordinaryFixture()] : fixtureDocs;
 const ids = [...new Set(docs.map(doc => doc._id))];
-const id = workload === "ordinary" ? docs[0]._id : fixtureDocs[0]._id;
+const id = workload === "ordinary" || workload === "ordinary-deletions" ? docs[0]._id : fixtureDocs[0]._id;
 assert.ok(docs.length > 0 && docs.every(doc => doc._id && doc._revisions));
 const docPath = "/" + encodeURIComponent(id);
 const docsByIdRevision = new Map(docs.map(doc => [`${doc._id}::${doc._rev}`, doc]));
+const originalRevisionAncestries = docs.map(({ _id, _rev, _revisions }) => ({ _id, _rev, _revisions }));
 const chooseWinner = (revisions) => revisions.reduce((winner, doc) => {
   if (!winner) return doc;
   const generation = Number(doc._rev.split("-", 1)[0]);
@@ -391,9 +419,52 @@ function resolveConflictsWithDeletionRevisions(documents, revisionLimit = 20) {
   return { documents: resolved, deletedConflictCount, revisionLimit };
 }
 
+function resolveOrdinaryDocumentsWithDeletionRevisions(documents, revisionLimit = 20) {
+  const resolved = documents.map(document => {
+    const previousGeneration = Number(document._rev.split("-", 1)[0]);
+    const previousHash = document._rev.slice(document._rev.indexOf("-") + 1);
+    const nextGeneration = previousGeneration + 1;
+    const nextHash = hash(`ordinary-deletion/${document._id}/${document._rev}`).slice(0, 32);
+    const ancestry = [nextHash, ...document._revisions.ids].slice(0, revisionLimit);
+    assert.equal(ancestry[1], previousHash, "An ordinary tombstone must descend from its prior live revision.");
+    return {
+      _id: document._id,
+      _rev: `${nextGeneration}-${nextHash}`,
+      _deleted: true,
+      _revisions: { start: nextGeneration, ids: ancestry },
+    };
+  });
+  return { documents: resolved, deletedConflictCount: resolved.length, revisionLimit };
+}
+
+const compactedHistoryLimit = Number(process.env.BENCH_REMOTE_REVS_LIMIT || "20");
+assert.ok(Number.isSafeInteger(compactedHistoryLimit) && compactedHistoryLimit > 0);
+const localRevisionLimit = Number(process.env.BENCH_LOCAL_REVS_LIMIT || "1000");
+assert.ok(Number.isSafeInteger(localRevisionLimit) && localRevisionLimit > 0);
+const establishedResolution = workload === "ordinary-deletions"
+  ? resolveOrdinaryDocumentsWithDeletionRevisions(docs, compactedHistoryLimit)
+  : resolveConflictsWithDeletionRevisions(docs, compactedHistoryLimit);
+const changesForId = (documents, documentId) => documents
+  .filter(document => document._id === documentId)
+  .map(document => ({ rev: document._rev }));
+const changedDocumentIds = ids.filter(documentId => !isDeepStrictEqual(
+  changesForId(docs, documentId),
+  changesForId(establishedResolution.documents, documentId),
+));
+if (scenario.startsWith("established-")) {
+  assert.ok(changedDocumentIds.length > 0,
+    "The established fixture must publish deterministic changed document IDs before reconciliation.");
+}
+
 async function measureEstablished(browser, label, writeLimit = 0) {
   const context = await browser.newContext();
   const checkpoints = new Map();
+  const checkpointWrites = [];
+  let measurementPhase = "setup";
+  let checkpointValuesBeforeReconciliation = [];
+  let checkpointValuesAtInterruption = null;
+  let checkpointValuesBeforeWarmPull = [];
+  const warmPullSinceValues = [];
   const sourceDocsByRevision = new Map();
   const sourceKnownRevisions = new Set();
   const feedWaiters = new Set();
@@ -403,10 +474,15 @@ async function measureEstablished(browser, label, writeLimit = 0) {
   const requestCounts = { changesRequests: 0, changeFeedRows: 0, remoteRevsDiffRequests: 0,
     bulkGetRequests: 0, revisionBodiesServed: 0 };
   let liveResolutionPending = false;
+  const checkpointSequenceSnapshot = () => [...checkpoints.values()]
+    .map(document => document.last_seq)
+    .filter(sequence => sequence !== undefined && sequence !== null)
+    .map(String)
+    .sort();
   const applyRemoteResolution = () => {
-    sourceDocuments = resolvedFixture.documents;
+    sourceDocuments = establishedResolution.documents;
     rebuildRevisionIndex();
-    appendChange(id);
+    changedDocumentIds.forEach(appendChange);
   };
   const rebuildRevisionIndex = () => {
     sourceDocsByRevision.clear();
@@ -453,9 +529,6 @@ async function measureEstablished(browser, label, writeLimit = 0) {
   });
   for (const documentId of ids) appendChange(documentId);
   rebuildRevisionIndex();
-  const compactedHistoryLimit = Number(process.env.BENCH_REMOTE_REVS_LIMIT || "20");
-  assert.ok(Number.isSafeInteger(compactedHistoryLimit) && compactedHistoryLimit > 0);
-  const resolvedFixture = resolveConflictsWithDeletionRevisions(docs, compactedHistoryLimit);
   const incomingMethod = scenario === "established-live" ? "live" : "pull";
   const replicationOptions = {
     batch_size: Number(process.env.BENCH_BATCH_SIZE || "150"),
@@ -481,6 +554,20 @@ async function measureEstablished(browser, label, writeLimit = 0) {
     const suffix = url.pathname.slice(marker + database.length + 1);
     const method = route.request().method();
     const json = (body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (suffix === "_bench-phase/before-reconcile") {
+      checkpointValuesBeforeReconciliation = checkpointSequenceSnapshot();
+      measurementPhase = "reconcile";
+      return json({ ok: true });
+    }
+    if (suffix === "_bench-phase/after-interruption") {
+      checkpointValuesAtInterruption = checkpointSequenceSnapshot();
+      return json({ ok: true });
+    }
+    if (suffix === "_bench-phase/warm") {
+      checkpointValuesBeforeWarmPull = checkpointSequenceSnapshot();
+      measurementPhase = "warm";
+      return json({ ok: true });
+    }
     if (!suffix || suffix === "/") {
       return json({ db_name: database, doc_count: new Set(sourceDocuments.map(document => document._id)).size,
         update_seq: sourceSequence, uuid: "established-lifecycle-fixture", compact_running: false });
@@ -488,6 +575,7 @@ async function measureEstablished(browser, label, writeLimit = 0) {
     if (suffix.startsWith("_changes")) {
       requestCounts.changesRequests += 1;
       const sinceText = url.searchParams.get("since") || "0";
+      if (measurementPhase === "warm") warmPullSinceValues.push(sinceText);
       const since = Number(sinceText === "now" ? sourceSequence : sinceText);
       if (liveResolutionPending) {
         liveResolutionPending = false;
@@ -531,6 +619,7 @@ async function measureEstablished(browser, label, writeLimit = 0) {
         const body = await route.request().postDataJSON();
         const stored = { ...body, _rev: `0-${checkpoints.size + 1}` };
         checkpoints.set(localId, stored);
+        if (body.last_seq !== undefined) checkpointWrites.push(String(body.last_seq));
         return json({ ok: true, id: body._id, rev: stored._rev }, 201);
       }
     }
@@ -564,25 +653,27 @@ async function measureEstablished(browser, label, writeLimit = 0) {
     await page.goto(origin.href);
     await page.addScriptTag({ content: bundle });
     await page.addScriptTag({ content: revisionBundle });
-    const warmState = await page.evaluate(async ({ databaseUrl, replicationOptions, id, offlineEdit }) => {
-      const target = new PouchDB("established");
+    const warmState = await page.evaluate(async ({ databaseUrl, replicationOptions, id, offlineEdit, localRevisionLimit }) => {
+      const target = new PouchDB("established", { revs_limit: localRevisionLimit });
       const remote = new PouchDB(databaseUrl);
       const initial = await remote.replicate.to(target, replicationOptions);
       const original = await target.get(id, { conflicts: true });
       const localEditRevision = await target.put(offlineEdit);
       return { adapter: target.type(), initialWrites: initial.docs_written, initialFailures: initial.doc_write_failures,
         initialLeaves: (original._conflicts?.length ?? 0) + 1, localEditRevision: localEditRevision.rev };
-    }, { databaseUrl, replicationOptions, id, offlineEdit });
+    }, { databaseUrl, replicationOptions, id, offlineEdit, localRevisionLimit });
     assert.equal(warmState.adapter, "idb");
     assert.equal(warmState.initialFailures, 0);
     assert.equal(warmState.initialLeaves, docs.filter(document => document._id === id).length);
     const requestCountsBeforeReconciliation = { ...requestCounts };
+    const sourceSequenceBeforeResolution = sourceSequence;
 
     if (scenario === "established-live") liveResolutionPending = true;
     else applyRemoteResolution();
-    const startingSourceSequence = sourceSequence;
+    const startingSourceSequence = sourceSequenceBeforeResolution;
     const result = await page.evaluate(async ({ databaseUrl, replicationOptions, writeLimit, scenario, incomingMethod,
-      id, localEditId, offlineEdit, expectedDocuments, startingSourceSequence }) => {
+      writeSchedule, localRevisionLimit, id, localEditId, offlineEdit, expectedOfflineEditRevision,
+      expectedDocuments, originalRevisionAncestries, remoteRevisionLimit, changedDocumentIds, startingSourceSequence }) => {
       const assert = {
         equal(actual, expected, message) {
           if (actual !== expected) throw Error(message ?? `Expected ${String(actual)} to equal ${String(expected)}.`);
@@ -599,11 +690,14 @@ async function measureEstablished(browser, label, writeLimit = 0) {
         if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
         return value;
       };
-      const target = new PouchDB("established");
+      const target = new PouchDB("established", { revs_limit: localRevisionLimit });
       const remote = new PouchDB(databaseUrl);
-      let failNextTransaction = scenario === "established-interrupted";
+      let failNextTransaction = scenario === "established-interrupted" || scenario === "established-reconnect";
+      let interruptedAttemptResult = null;
       const metrics = { peakMiB: 0, startMiB: 0, safeJsonParse: 0, safeJsonStringify: 0,
         settledMiB: 0, longTaskCount: 0, maxLongTaskMs: 0, totalLongTaskMs: 0,
+        eventLoopProbeSamples: 0, eventLoopProbeMaxDelayMs: 0, eventLoopProbeP95DelayMs: 0,
+        scheduledYieldCount: 0,
         writeTransactions: 0, maxWriteTransactionSize: 0, boundedTransactions: 0, boundedRevisionWrites: 0,
         totalWriteDurationMs: 0, maxWriteDurationMs: 0, localRevsDiffCalls: 0,
         localRevsDiffDocumentCount: 0, localRevsDiffDurationMs: 0 };
@@ -636,6 +730,12 @@ async function measureEstablished(browser, label, writeLimit = 0) {
       const boundedWriter = writeLimit
         ? RevisionReplication.installBoundedRevisionWrites(target, {
           writeLimit,
+          getBoundedWriteScheduling: summary => {
+            const expensiveBatch = summary.maxLeafCountPerDocument >= 8 || summary.estimatedMetadataComplexity >= 8_000;
+            if (!expensiveBatch || writeSchedule === "none") return "none";
+            metrics.scheduledYieldCount += 1;
+            return writeSchedule;
+          },
           onTransaction: (_token, transaction) => {
             if (!transaction.bounded) return;
             metrics.boundedTransactions += 1;
@@ -648,27 +748,45 @@ async function measureEstablished(browser, label, writeLimit = 0) {
       const sample = () => {
         metrics.peakMiB = Math.max(metrics.peakMiB, performance.memory.usedJSHeapSize / 1048576);
       };
-      const longTasks = new PerformanceObserver(entries => {
-        for (const entry of entries.getEntries()) {
+      const recordLongTasks = entries => {
+        const taskEntries = Array.isArray(entries) ? entries : entries.getEntries();
+        for (const entry of taskEntries) {
           metrics.longTaskCount += 1;
           metrics.totalLongTaskMs += entry.duration;
           metrics.maxLongTaskMs = Math.max(metrics.maxLongTaskMs, entry.duration);
         }
-      });
+      };
+      const longTasks = new PerformanceObserver(recordLongTasks);
       longTasks.observe({ type: "longtask" });
+      const eventLoopProbeDelays = [];
+      let nextEventLoopProbeAt = performance.now() + 25;
+      const eventLoopProbe = setInterval(() => {
+        const now = performance.now();
+        const delay = Math.max(0, now - nextEventLoopProbeAt);
+        eventLoopProbeDelays.push(delay);
+        metrics.eventLoopProbeSamples += 1;
+        metrics.eventLoopProbeMaxDelayMs = Math.max(metrics.eventLoopProbeMaxDelayMs, delay);
+        nextEventLoopProbeAt = now + 25;
+      }, 25);
       if (window.gc) window.gc();
       metrics.startMiB = performance.memory.usedJSHeapSize / 1048576;
       window.measureCodec = (name, ms) => { metrics[name] += ms; sample(); };
       sample();
       const timer = setInterval(sample, 20);
       const startedAt = performance.now();
+      const setFixturePhase = async phase => {
+        const response = await fetch(`${databaseUrl}/_bench-phase/${phase}`);
+        if (!response.ok) throw Error(`Could not mark benchmark phase ${phase}: ${response.status}`);
+      };
       let run;
       let interrupted = false;
       try {
+        await setFixturePhase("before-reconcile");
         if (incomingMethod === "live") {
           let sawResolvedPull = false;
           const liveEventTrace = [];
           const live = target.sync(remote, { ...replicationOptions, retry: false, live: true });
+          const pullResult = live.pull;
           await new Promise((resolve, reject) => {
             const timeout = setTimeout(() => reject(Error(`live reconciliation timed out: ${JSON.stringify({
               events: liveEventTrace, metrics, peakMiB: performance.memory.usedJSHeapSize / 1048576,
@@ -694,33 +812,43 @@ async function measureEstablished(browser, label, writeLimit = 0) {
             });
           });
           live.cancel();
-          run = { docs_written: metrics.boundedRevisionWrites, doc_write_failures: 0, last_seq: startingSourceSequence };
+          run = await pullResult;
         } else if (failNextTransaction) {
           try {
             await remote.replicate.to(target, replicationOptions);
           } catch (error) {
             if (!String(error).includes("injected after a committed target write")) throw error;
             interrupted = true;
+            interruptedAttemptResult = error.result ?? null;
           }
           assert.ok(interrupted, "The interruption fixture must stop after a committed target write.");
+          await setFixturePhase("after-interruption");
           run = await remote.replicate.to(target, replicationOptions);
         } else {
           run = await remote.replicate.to(target, replicationOptions);
         }
       } finally {
         clearInterval(timer);
+        clearInterval(eventLoopProbe);
+        recordLongTasks(longTasks.takeRecords());
+        longTasks.disconnect();
         delete window.measureCodec;
       }
+      eventLoopProbeDelays.sort((a, b) => a - b);
+      metrics.eventLoopProbeP95DelayMs = eventLoopProbeDelays.length
+        ? eventLoopProbeDelays[Math.min(eventLoopProbeDelays.length - 1, Math.ceil(eventLoopProbeDelays.length * 0.95) - 1)]
+        : 0;
       const durationMs = performance.now() - startedAt;
       sample();
+      await setFixturePhase("warm");
       const warmStart = performance.now();
       const warm = await remote.replicate.to(target, replicationOptions);
       const warmMs = performance.now() - warmStart;
       if (window.gc) window.gc();
       metrics.settledMiB = performance.memory.usedJSHeapSize / 1048576;
-      longTasks.disconnect();
       boundedWriter?.restore();
-      const winner = await target.get(id, { conflicts: true });
+      const expectedWinningLeaves = expectedDocuments.filter(document => document._id === id && !document._deleted);
+      const winner = expectedWinningLeaves.length ? await target.get(id, { conflicts: true }) : null;
       const localEdit = await target.get(localEditId);
       const info = await remote.info();
       const open = indexedDB.open("_pouch_established");
@@ -738,7 +866,7 @@ async function measureEstablished(browser, label, writeLimit = 0) {
         const [revisionHash, , children] = current.node;
         if (children.length === 0) {
           const ids = [];
-          for (let item = current; item && ids.length < 1_000; item = item.parent) ids.push(item.node[0]);
+          for (let item = current; item && ids.length < localRevisionLimit; item = item.parent) ids.push(item.node[0]);
           paths[`${current.documentId}::${current.pos}-${revisionHash}`] = { start: current.pos, ids };
         }
         children.forEach(node => stack.push({ documentId: current.documentId, node, pos: current.pos + 1, parent: current }));
@@ -752,39 +880,126 @@ async function measureEstablished(browser, label, writeLimit = 0) {
         const revision = _doc_id_rev.slice(separator + 2);
         return [{ ...body, _id: documentId, _rev: revision, _revisions: path }];
       });
-      const currentLeaves = leaves.filter(document => document._id === id);
-      const expectedLeaves = expectedDocuments.filter(document => document._id === id);
-      const actualByRevision = new Map(currentLeaves.map(document => [document._rev, document]));
-      assert.equal(currentLeaves.length, expectedLeaves.length, "All live and deleted conflict leaves must remain in the established local tree.");
-      for (const expected of expectedLeaves) {
-        const actual = actualByRevision.get(expected._rev);
-        assert.ok(actual, `Missing reconciled leaf ${expected._rev}`);
+      const fixtureLeaves = leaves.filter(document => document._id !== localEditId);
+      const actualByRevision = new Map(fixtureLeaves.map(document => [`${document._id}::${document._rev}`, document]));
+      const originalAncestryByRevision = new Map(originalRevisionAncestries.map(document => [
+        `${document._id}::${document._rev}`,
+        document._revisions,
+      ]));
+      assert.deepEqual(
+        [...new Set(fixtureLeaves.map(document => document._id))].sort(),
+        [...new Set(expectedDocuments.map(document => document._id))].sort(),
+        "Every changed and unchanged fixture document must remain in the established local tree.",
+      );
+      assert.equal(fixtureLeaves.length, expectedDocuments.length,
+        "Every fixture leaf must be present, with no unresolved branch resurrected.");
+      for (const expected of expectedDocuments) {
+        const actual = actualByRevision.get(`${expected._id}::${expected._rev}`);
+        assert.ok(actual, `Missing reconciled leaf ${expected._id} ${expected._rev}`);
         assert.equal(Boolean(actual._deleted), Boolean(expected._deleted));
-        if (expected._deleted) {
-          assert.equal(actual._revisions.ids[1], expected._revisions.ids[1], "Deletion revisions must remain attached to their original losing branch.");
-        } else {
-          assert.deepEqual(canonical({ ...actual, _revisions: undefined }), canonical({ ...expected, _revisions: undefined }));
+        assert.deepEqual(canonical({ ...actual, _revisions: undefined }), canonical({ ...expected, _revisions: undefined }));
+        const expectedHistory = expected._revisions?.ids ?? [];
+        const actualHistory = actual._revisions?.ids ?? [];
+        assert.equal(actual._revisions?.start, expected._revisions?.start,
+          `Revision ancestry must keep the correct start generation for ${expected._id} ${expected._rev}.`);
+        const originalPath = expected._deleted
+          ? (() => {
+            const parentGeneration = Number(expected._revisions.start) - 1;
+            const parentHash = expectedHistory[1];
+            const parentRevision = `${parentGeneration}-${parentHash}`;
+            const parentAncestry = originalAncestryByRevision.get(`${expected._id}::${parentRevision}`);
+            assert.ok(parentAncestry, `The incoming deletion must descend from an original fixture leaf for ${expected._id}.`);
+            const sourcePath = [expectedHistory[0], ...parentAncestry.ids];
+            assert.deepEqual(expectedHistory, sourcePath.slice(0, remoteRevisionLimit),
+              `The incoming deletion ancestry must match its source leaf through the remote revision limit for ${expected._id}.`);
+            return sourcePath;
+          })()
+          : originalAncestryByRevision.get(`${expected._id}::${expected._rev}`)?.ids ?? [];
+        const expectedStoredHistory = originalPath.slice(0, localRevisionLimit);
+        assert.deepEqual(actualHistory, expectedStoredHistory,
+          `Stored ancestry must match the original fixture and incoming deletion path through the local revision limit for ${expected._id} ${expected._rev}.`);
+      }
+      if (winner) {
+        const expectedLeavesForWinner = expectedDocuments.filter(document => document._id === id);
+        assert.equal(winner._rev, expectedWinningLeaves[0]._rev);
+        assert.equal(winner._conflicts?.filter(revision => !expectedLeavesForWinner.some(document => document._rev === revision && document._deleted)).length ?? 0, 0,
+          "Resolved losing branches must not return as live conflicts.");
+      } else {
+        try {
+          await target.get(id);
+          throw Error("A fully deleted ordinary document unexpectedly has a live winner.");
+        } catch (error) {
+          if (error.message === "A fully deleted ordinary document unexpectedly has a live winner.") throw error;
+          assert.equal(error.status, 404);
         }
       }
-      assert.equal(winner._rev, expectedLeaves.find(document => !document._deleted)._rev);
-      assert.equal(winner._conflicts?.filter(revision => !expectedLeaves.some(document => document._rev === revision && document._deleted)).length ?? 0, 0,
-        "Resolved losing branches must not return as live conflicts.");
+      assert.equal(localEdit._rev, expectedOfflineEditRevision,
+        "The established offline edit must retain its original local revision.");
       assert.deepEqual({ ...localEdit, _rev: undefined }, { ...offlineEdit, _rev: undefined });
       assert.equal(warm.doc_write_failures, 0);
       assert.equal(warm.docs_written, 0, "A warm restart must not rewrite reconciled revisions.");
       assert.equal(warm.last_seq, info.update_seq, "The final pull checkpoint must match the fixture update sequence.");
+      assert.ok(warm.last_seq !== undefined && warm.last_seq !== null, "The warm pull must settle at a durable source sequence.");
       assert.equal(run.doc_write_failures, 0);
       assert.equal(target.type(), "idb");
-      return { ...metrics, durationMs, warmMs, leaves: currentLeaves.length, deletedLeaves: currentLeaves.filter(document => document._deleted).length,
+      return { ...metrics, durationMs, warmMs, leaves: fixtureLeaves.length,
+        deletedLeaves: fixtureLeaves.filter(document => document._deleted).length,
         initialWrites: run.docs_written, warmWrites: warm.docs_written, lastSeq: run.last_seq, sourceSeq: info.update_seq,
-        adapter: target.type(), winnerRevision: winner._rev, preservedOfflineEdit: true, interrupted, allLeavesVerified: true };
+        localEditRevision: localEdit._rev, interruptedAttemptWrites: interruptedAttemptResult?.docs_written ?? null,
+        adapter: target.type(), winnerRevision: winner?._rev ?? null, preservedOfflineEdit: true, interrupted,
+        allLeavesVerified: true, writeSchedule };
     }, { databaseUrl, replicationOptions, writeLimit, scenario, incomingMethod, id, localEditId, offlineEdit,
-      expectedDocuments: resolvedFixture.documents, startingSourceSequence });
+      writeSchedule, localRevisionLimit, expectedOfflineEditRevision: warmState.localEditRevision,
+      expectedDocuments: establishedResolution.documents, originalRevisionAncestries,
+      remoteRevisionLimit: compactedHistoryLimit, changedDocumentIds, startingSourceSequence });
+    assert.ok(checkpointValuesBeforeReconciliation.includes(String(sourceSequenceBeforeResolution)),
+      "The established target must begin from its durable baseline checkpoint.");
+    const durableCheckpointUsedByWarmPull = warmPullSinceValues[0] ?? null;
+    assert.ok(durableCheckpointUsedByWarmPull !== null &&
+      checkpointValuesBeforeWarmPull.includes(String(durableCheckpointUsedByWarmPull)),
+    `The warm pull must start at a durable checkpoint captured before it begins: ${JSON.stringify({
+      settledPullSequence: result.lastSeq,
+      checkpoints: checkpointValuesBeforeWarmPull,
+      warmPullSince: warmPullSinceValues,
+      sourceSequence: result.sourceSeq,
+    })}`);
+    if (scenario !== "established-live") {
+      assert.equal(String(durableCheckpointUsedByWarmPull), String(result.lastSeq),
+        "A completed one-shot pull must resume from its settled result checkpoint.");
+    }
+    if (result.interrupted) {
+      assert.ok(checkpointValuesAtInterruption,
+        "The interrupted attempt must capture the durable checkpoint before resumption.");
+      assert.deepEqual(checkpointValuesAtInterruption, checkpointValuesBeforeReconciliation,
+        "A failed incoming write must leave the previous durable checkpoint eligible for replay.");
+      assert.ok(checkpointWrites.some(sequence => sequence === String(result.lastSeq)),
+        "The resumed attempt must persist its final checkpoint.");
+    }
+    let sourceOfflineEditVerified = false;
+    if (scenario === "established-live") {
+      const sourceOfflineEdit = sourceDocuments.find(document =>
+        document._id === localEditId && !document._deleted);
+      assert.ok(sourceOfflineEdit, "Live sync must publish the offline edit to the fixture source.");
+      assert.equal(sourceOfflineEdit._rev, result.localEditRevision,
+        "Live sync must publish the local edit's actual revision to the fixture source.");
+      assert.deepEqual(
+        canonical({ ...sourceOfflineEdit, _rev: undefined, _revisions: undefined }),
+        canonical({ ...offlineEdit, _rev: undefined, _revisions: undefined }),
+        "Live sync must publish the local edit's actual body to the fixture source.",
+      );
+      sourceOfflineEditVerified = true;
+    }
     const reconciliationRequestCounts = Object.fromEntries(Object.entries(requestCounts).map(([name, value]) =>
       [name, value - requestCountsBeforeReconciliation[name]]));
-    console.log(JSON.stringify({ label, scenario, workload, writeLimit, remoteRevisionLimit: compactedHistoryLimit,
-      deletedConflictCount: resolvedFixture.deletedConflictCount, batchSize: replicationOptions.batch_size,
-      batchesLimit: replicationOptions.batches_limit, reconciliationRequestCounts, ...result }));
+    console.log(JSON.stringify({ label, scenario, workload, writeLimit, writeSchedule,
+      remoteRevisionLimit: compactedHistoryLimit, localRevisionLimit,
+      changedDocumentIdCount: changedDocumentIds.length,
+      deletedConflictCount: establishedResolution.deletedConflictCount, batchSize: replicationOptions.batch_size,
+      batchesLimit: replicationOptions.batches_limit, reconciliationRequestCounts,
+      checkpointValuesBeforeReconciliation, checkpointValuesAtInterruption,
+      checkpointValuesBeforeWarmPull, durableCheckpointUsedByWarmPull,
+      warmPullSinceValues, checkpointWriteCount: checkpointWrites.length,
+      sourceOfflineEditVerified, ...result }));
     return result;
   } finally {
     await context.close();

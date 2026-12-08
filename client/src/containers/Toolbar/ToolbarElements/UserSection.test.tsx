@@ -154,6 +154,31 @@ describe("UserSection", () => {
     activity.release();
   });
 
+  it("does not report Synced after a connection failure and shows retry recovery as Syncing", () => {
+    const globalInfo = createMockGlobalInfo();
+    const failedContext = createMockControllerContext({
+      connectionStatus: { status: "failed", retryCount: 3, message: "Sync failed" },
+    });
+    const retryingContext = createMockControllerContext({
+      connectionStatus: { status: "retrying", retryCount: 1 },
+    });
+    const renderSection = (controllerInfo: ReturnType<typeof createMockControllerContext>) => (
+      <GlobalInfoContext.Provider value={globalInfo as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>
+    );
+
+    const view = render(renderSection(failedContext));
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+    expect(screen.queryByText("Syncing...")).not.toBeInTheDocument();
+
+    view.rerender(renderSection(retryingContext));
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    expect(screen.queryByText("Synced")).not.toBeInTheDocument();
+  });
+
   it("does not count displays in the active session total", () => {
     const globalInfo = createMockGlobalInfo({
       user: "Alex Operator",

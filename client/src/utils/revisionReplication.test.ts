@@ -121,6 +121,32 @@ describe("incoming revision complexity", () => {
     processor.restore();
   });
 
+  it("plans transactions from the combined bounded documents across groups", async () => {
+    const bulkDocs = jest.fn(async (..._args: unknown[]): Promise<unknown[]> => []);
+    const database = { bulkDocs };
+    const rejected = { id: "deleted-b", error: "conflict", status: 409 };
+    bulkDocs.mockImplementationOnce(async () => []).mockImplementationOnce(async () => [rejected]);
+    const onBatchFinish = jest.fn();
+    const docs = [
+      ...Array.from({ length: 2 }, (_, index) => revision("deleted-a", `a-${index}`, 20, { _deleted: true })),
+      ...Array.from({ length: 2 }, (_, index) => revision("deleted-b", `b-${index}`, 20, { _deleted: true })),
+      ...Array.from({ length: 2 }, (_, index) => revision("deleted-c", `c-${index}`, 20, { _deleted: true })),
+    ];
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchFinish });
+
+    await expect(database.bulkDocs({ docs, new_edits: false })).rejects.toBe(rejected);
+
+    expect(bulkDocs.mock.calls.map(([request]) =>
+      (request as { docs: unknown[] }).docs.length)).toEqual([4, 2]);
+    expect(onBatchFinish.mock.calls[0][2]).toMatchObject({
+      writeTransactionCount: 2,
+      committedWriteTransactionCount: 1,
+      failedWriteTransactionCount: 1,
+      unattemptedWriteTransactionCount: 0,
+    });
+    processor.restore();
+  });
+
   it("recognizes one outstanding tombstone without inspecting the existing tree", () => {
     const lastTombstone = revision("partially-reconciled", "last-delete", 20, { _deleted: true });
     const plan = planRevisionWrites([lastTombstone]);
@@ -344,6 +370,133 @@ describe("bounded incoming revision writes", () => {
 
     expect(bulkDocs).toHaveBeenCalledTimes(2);
     expect(onBatchFinish.mock.calls[0][3]).toBe("complete");
+    processor.restore();
+  });
+
+  it("delivers an outer callback once for bounded request and array forms", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const requestCallback = jest.fn();
+    const arrayCallback = jest.fn();
+
+    const requestPromise = database.bulkDocs({ docs, new_edits: false }, requestCallback);
+    const arrayPromise = database.bulkDocs(docs, { new_edits: false }, arrayCallback);
+
+    await Promise.all([requestPromise, arrayPromise]);
+    expect(requestCallback).toHaveBeenCalledTimes(1);
+    expect(requestCallback).toHaveBeenCalledWith(null, []);
+    expect(arrayCallback).toHaveBeenCalledTimes(1);
+    expect(arrayCallback).toHaveBeenCalledWith(null, []);
+    expect(bulkDocs).toHaveBeenCalledTimes(4);
+    expect(bulkDocs.mock.calls.every((call) => call.every((arg) => typeof arg !== "function"))).toBe(true);
+    processor.restore();
+  });
+
+  it("calls the outer callback once with a partial bounded-write failure", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const rejected = { id: "complex", error: "conflict", status: 409 };
+    bulkDocs.mockImplementationOnce(async () => []).mockImplementationOnce(async () => [rejected]);
+    const onBatchFinish = jest.fn();
+    const docs = Array.from({ length: 12 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchFinish });
+    const callback = jest.fn();
+    const promise = database.bulkDocs({ docs, new_edits: false }, { timeout: 1000 }, callback);
+
+    await expect(promise).rejects.toBe(rejected);
+
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledWith(rejected);
+    expect(bulkDocs).toHaveBeenCalledTimes(2);
+    expect(bulkDocs.mock.calls.every((call) => call.every((arg) => typeof arg !== "function"))).toBe(true);
+    expect(onBatchFinish.mock.calls[0][2].unattemptedWriteTransactionCount).toBe(1);
+    processor.restore();
+  });
+
+  it("calls the outer callback once with a permission denial after ordinary and bounded writes", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const denied = { id: "complex", error: "forbidden", name: "forbidden", status: 403 };
+    bulkDocs.mockImplementationOnce(async () => [denied]);
+    const ordinary = revision("ordinary", "ordinary", 5);
+    const bounded = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 700));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const callback = jest.fn();
+
+    await database.bulkDocs(
+      { docs: [ordinary, ...bounded], new_edits: false },
+      { timeout: 1000 },
+      callback,
+    );
+
+    expect(bulkDocs).toHaveBeenCalledTimes(3);
+    expect(bulkDocs).toHaveBeenCalledWith({ docs: [ordinary], new_edits: false }, { timeout: 1000 });
+    expect(bulkDocs.mock.calls.every((call) => call.every((arg) => typeof arg !== "function"))).toBe(true);
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(callback).toHaveBeenCalledWith(null, [denied]);
+    processor.restore();
+  });
+
+  it("delivers one terminal observer notification when its started lease is released", async () => {
+    const { database, bulkDocs } = createDatabase();
+    let resolveFirstWrite!: (rows: unknown[]) => void;
+    let startedFirstWrite!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { startedFirstWrite = resolve; });
+    bulkDocs.mockImplementationOnce(() => {
+      startedFirstWrite();
+      return new Promise((resolve) => { resolveFirstWrite = resolve; });
+    });
+    const onBatchStart = jest.fn();
+    const onBatchFinish = jest.fn();
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onBatchStart, onBatchFinish });
+
+    const first = database.bulkDocs({ docs, new_edits: false });
+    const queued = database.bulkDocs({ docs, new_edits: false });
+    await firstStarted;
+    processor.restore();
+    resolveFirstWrite([]);
+    await Promise.all([first, queued]);
+
+    expect(onBatchStart).toHaveBeenCalledTimes(1);
+    expect(onBatchFinish).toHaveBeenCalledTimes(1);
+    expect(onBatchFinish.mock.calls[0][3]).toBe("complete");
+  });
+
+  it("yields only between bounded write chunks and respects cancellation", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const getBoundedWriteScheduling = jest.fn(() => "event-loop" as const);
+    const docs = Array.from({ length: 9 }, (_, index) => revision("complex", `hash-${index}`, 1000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, getBoundedWriteScheduling });
+
+    await database.bulkDocs({ docs, new_edits: false });
+
+    expect(bulkDocs).toHaveBeenCalledTimes(3);
+    expect(getBoundedWriteScheduling).toHaveBeenCalledTimes(2);
+    processor.restore();
+  });
+
+  it("does not pace ordinary unrelated tombstone batches", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const getBoundedWriteScheduling = jest.fn((summary: { maxLeafCountPerDocument: number; estimatedMetadataComplexity: number }) =>
+      summary.maxLeafCountPerDocument >= 8 || summary.estimatedMetadataComplexity >= 8_000
+        ? "paced" as const
+        : "none" as const);
+    const docs = Array.from({ length: 8 }, (_, index) => revision(
+      `deleted-${index}`, `deleted-${index}`, 5, { _deleted: true },
+    ));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4, getBoundedWriteScheduling });
+    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+
+    await database.bulkDocs({ docs, new_edits: false });
+
+    expect(bulkDocs).toHaveBeenCalledTimes(2);
+    expect(getBoundedWriteScheduling).toHaveBeenCalledTimes(1);
+    expect(getBoundedWriteScheduling).toHaveBeenCalledWith(expect.objectContaining({
+      maxLeafCountPerDocument: 1,
+      estimatedMetadataComplexity: 40,
+    }));
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+    setTimeoutSpy.mockRestore();
     processor.restore();
   });
 

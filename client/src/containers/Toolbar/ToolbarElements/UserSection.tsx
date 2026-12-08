@@ -76,7 +76,7 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     exitGuestMode,
     endWorkstationOperatorSession,
   } = useContext(GlobalInfoContext) || {};
-  const { db, isMobile, logout } = useContext(ControllerInfoContext) || {};
+  const { db, isMobile, logout, connectionStatus } = useContext(ControllerInfoContext) || {};
   const chat = useChat();
   const isDemo = loginState === "guest";
   const isLoggedIn = loginState === "success";
@@ -115,7 +115,9 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     useCallback(() => Boolean(databaseName && !isContentReplicationIdle(databaseName)), [databaseName]),
     () => false,
   );
-  const syncPending = anyAutosavePending || isContentReplicationBusy;
+  const syncPending = anyAutosavePending || isContentReplicationBusy ||
+    connectionStatus?.status === "retrying";
+  const syncSettled = !syncPending && connectionStatus?.status === "connected";
 
   useEffect(() => {
     if (sessionKind !== "human") {
@@ -258,11 +260,11 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
             <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
               {syncPending ? (
                 <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
-              ) : (
+              ) : syncSettled ? (
                 <Cloud className="size-3.5 text-emerald-400" aria-label="Synced" />
-              )}
-              <span className={syncPending ? "text-xs text-gray-400" : "text-xs text-emerald-400"}>
-                {syncPending ? "Syncing..." : "Synced"}
+              ) : <span className="size-3.5 shrink-0" aria-hidden />}
+              <span className={`min-w-[3.5rem] text-xs ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}>
+                {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
               </span>
               <span className="max-w-28 truncate text-sm font-semibold">
                 {toolbarFirstName || fullDisplayName || "—"}
@@ -296,14 +298,14 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
                   >
                     {syncPending ? (
                       <Spinner size="xs" className="shrink-0 text-gray-400" />
-                    ) : (
+                    ) : syncSettled ? (
                       <Cloud className="size-3.5 shrink-0 text-emerald-400" />
-                    )}
+                    ) : null}
                   </span>
                   <span
-                    className={`min-w-15 leading-none ${syncPending ? "text-gray-400" : "text-emerald-400"}`}
+                    className={`min-w-15 leading-none ${syncPending ? "text-gray-400" : syncSettled ? "text-emerald-400" : ""}`}
                   >
-                    {syncPending ? "Syncing..." : "Synced"}
+                    {syncPending ? "Syncing..." : syncSettled ? "Synced" : ""}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">

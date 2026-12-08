@@ -191,7 +191,12 @@ export const planRevisionWrites = (
 
 type BulkDocsDatabase = {
   bulkDocs: (...args: unknown[]) => Promise<unknown[]>;
+  info?: (...args: unknown[]) => Promise<unknown>;
 };
+
+export type BoundedWriteScheduling = "none" | "event-loop" | "paced";
+
+export const BOUNDED_WRITE_PACED_DELAY_MS = 16;
 
 export type RevisionWriteTransaction = {
   documentCount: number;
@@ -227,6 +232,7 @@ export type RevisionWriteOptions = {
   ) => void;
   isCancelled?: () => boolean;
   writeLimit?: number;
+  getBoundedWriteScheduling?: (summary: RevisionBatchComplexity) => BoundedWriteScheduling;
 };
 
 type WriterLease = {
@@ -242,6 +248,7 @@ type WriterInstallation = {
   leases: Set<WriterLease>;
   writeQueue: Promise<void>;
   pendingWrites: number;
+  databaseReady: Promise<void> | null;
 };
 
 const activeWriters = new WeakMap<BulkDocsDatabase, WriterInstallation>();
@@ -273,6 +280,7 @@ export const installBoundedRevisionWrites = (
     leases: new Set(),
     writeQueue: Promise.resolve(),
     pendingWrites: 0,
+    databaseReady: null,
   };
 
   const notify = (callback: (() => void) | undefined) => {
@@ -293,6 +301,19 @@ export const installBoundedRevisionWrites = (
     }
     activeWriters.delete(database);
   };
+  const ensureDatabaseReady = () => {
+    if (typeof database.info !== "function") return Promise.resolve();
+    if (!installation.databaseReady) {
+      const readiness = Promise.resolve()
+        .then(() => database.info!())
+        .then(() => undefined);
+      installation.databaseReady = readiness;
+      void readiness.catch(() => {
+        if (installation.databaseReady === readiness) installation.databaseReady = null;
+      });
+    }
+    return installation.databaseReady;
+  };
 
   const processIncomingWrite = async (
     args: unknown[],
@@ -309,12 +330,10 @@ export const installBoundedRevisionWrites = (
     const failedDocumentIds = new Set<string>();
     const plannedWriteTransactionCount = plan.aggregateBatchBounded
       ? Math.ceil(documents.length / installation.writeLimit)
-      : plan.boundedDocuments.length === 0
-        ? documents.length > 0 ? 1 : 0
-        : (plan.ordinaryDocuments.length > 0 ? 1 : 0) + plan.boundedDocuments.reduce(
-          (total, group) => total + Math.ceil(group.documents.length / installation.writeLimit),
-          0,
-        );
+      : (plan.ordinaryDocuments.length > 0 ? 1 : 0) + Math.ceil(
+        plan.boundedDocuments.reduce((total, group) => total + group.documents.length, 0) /
+          installation.writeLimit,
+      );
     const metrics: RevisionWriteMetrics = {
       processingDurationMs: 0,
       writeTransactionCount: 0,
@@ -329,6 +348,7 @@ export const installBoundedRevisionWrites = (
       maxWriteDurationMs: 0,
     };
     const tokens = new Map<WriterLease, unknown>();
+    const startedLeases = new Set<WriterLease>();
     const isCancelled = () => leases.length > 0 && leases.every((lease) => {
       if (lease.cancelled) return true;
       try {
@@ -339,6 +359,7 @@ export const installBoundedRevisionWrites = (
     });
     for (const lease of leases) {
       if (lease.released) continue;
+      startedLeases.add(lease);
       try {
         tokens.set(lease, lease.options.onBatchStart?.(plan.summary, hasBoundedWork));
       } catch {
@@ -389,12 +410,33 @@ export const installBoundedRevisionWrites = (
         }));
       }
     };
+    let finished = false;
     const finish = (outcome: RevisionWriteOutcome) => {
+      if (finished) return;
+      finished = true;
       metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
-      for (const lease of leases) {
-        if (lease.released) continue;
+      for (const lease of startedLeases) {
         notify(() => lease.options.onBatchFinish?.(tokens.get(lease), plan.summary, metrics, outcome));
       }
+    };
+    const yieldBetweenBoundedWrites = async () => {
+      if (isCancelled()) throw cancelledError();
+      let scheduling: BoundedWriteScheduling = "none";
+      for (const lease of startedLeases) {
+        try {
+          const candidate = lease.options.getBoundedWriteScheduling?.(plan.summary);
+          if (candidate === "paced" || (candidate === "event-loop" && scheduling === "none")) {
+            scheduling = candidate;
+          }
+        } catch {
+          // Scheduling is best-effort and must not affect replication correctness.
+        }
+      }
+      const delayMs = scheduling === "paced" ? BOUNDED_WRITE_PACED_DELAY_MS
+        : scheduling === "event-loop" ? 0
+          : null;
+      if (delayMs !== null) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      if (isCancelled()) throw cancelledError();
     };
     const write = async (writeDocuments: IncomingRevisionDocument[], bounded: boolean) => {
       if (writeDocuments.length === 0) return [] as unknown[];
@@ -444,12 +486,14 @@ export const installBoundedRevisionWrites = (
       if (plan.aggregateBatchBounded) {
         for (let index = 0; index < documents.length; index += installation.writeLimit) {
           await write(documents.slice(index, index + installation.writeLimit), true);
+          if (index + installation.writeLimit < documents.length) await yieldBetweenBoundedWrites();
         }
       } else {
         await write(plan.ordinaryDocuments, false);
         const boundedDocuments = plan.boundedDocuments.flatMap((group) => group.documents);
         for (let index = 0; index < boundedDocuments.length; index += installation.writeLimit) {
           await write(boundedDocuments.slice(index, index + installation.writeLimit), true);
+          if (index + installation.writeLimit < boundedDocuments.length) await yieldBetweenBoundedWrites();
         }
       }
       finish("complete");
@@ -462,8 +506,12 @@ export const installBoundedRevisionWrites = (
   };
 
   const wrappedBulkDocs = (...args: unknown[]) => {
-    const payload = args[0];
-    const bulkOptions = args[1] as { new_edits?: unknown } | undefined;
+    const callerCallback = typeof args[args.length - 1] === "function"
+      ? args[args.length - 1] as (error: unknown, result?: unknown[]) => void
+      : null;
+    const writeArgs = callerCallback ? args.slice(0, -1) : args;
+    const payload = writeArgs[0];
+    const bulkOptions = writeArgs[1] as { new_edits?: unknown } | undefined;
     const bulkRequest = !Array.isArray(payload) && payload && typeof payload === "object"
       ? payload as { docs?: unknown; new_edits?: unknown }
       : null;
@@ -479,14 +527,22 @@ export const installBoundedRevisionWrites = (
 
     const leases = [...installation.leases];
     installation.pendingWrites += 1;
-    const queuedWrite = installation.writeQueue.then(() =>
-      processIncomingWrite(args, payload, bulkRequest, incomingDocuments, leases),
-    );
+    const queuedWrite = installation.writeQueue.then(async () => {
+      await ensureDatabaseReady();
+      return processIncomingWrite(writeArgs, payload, bulkRequest, incomingDocuments, leases);
+    });
     installation.writeQueue = queuedWrite.then(() => undefined, () => undefined);
-    return queuedWrite.finally(() => {
+    const result = queuedWrite.finally(() => {
       installation.pendingWrites -= 1;
       maybeRestore();
     });
+    if (callerCallback) {
+      void result.then(
+        (rows) => callerCallback(null, rows),
+        (error) => callerCallback(error),
+      );
+    }
+    return result;
   };
 
   installation.wrappedBulkDocs = wrappedBulkDocs;
