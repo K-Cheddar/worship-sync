@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { useState } from "react";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { Provider } from "react-redux";
 import "../src/index.css";
 import { initializeApp } from "firebase/app";
@@ -325,6 +326,7 @@ const FixtureDisplaySurface = ({
 const FixtureApp = () => {
   const [controllerId, setControllerId] = useState("controller_tvs");
   const [showDisplayConfiguration, setShowDisplayConfiguration] = useState(false);
+  const isRegistryManager = useLocation().pathname === "/controller/display-registry";
   return (
     <Provider store={store}>
       <GlobalInfoContext.Provider value={{ ...globalInfo, access: "full" } as never}>
@@ -357,7 +359,13 @@ const FixtureApp = () => {
                 <TransmitHandler />
                 {showDisplayConfiguration && (
                   <section data-testid="display-configuration" aria-label="Display configuration">
-                    <DisplayOutputsPanel />
+                    {isRegistryManager && (
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <h2>Church display registry</h2>
+                        <Link to="/controller/displays">Back to controller displays</Link>
+                      </div>
+                    )}
+                    <DisplayOutputsPanel scope={isRegistryManager ? "registry" : "controller"} />
                   </section>
                 )}
               </main>
@@ -391,12 +399,12 @@ fixtureWindow.__multiDisplayStore = store;
 fixtureWindow.__multiDisplayReadRemote = async (path) =>
   (await get(ref(firebaseDb, path))).val();
 fixtureWindow.__multiDisplayReplaceRegistry = async (nextOutputs: unknown, nextMirrorSettings: unknown) => {
-  await Promise.all([
-    set(ref(firebaseDb, `${dataPath}/displayOutputs`), nextOutputs),
-    set(ref(firebaseDb, `${dataPath}/displayMirrorSettings`), nextMirrorSettings),
-  ]);
-  store.dispatch(setDisplayOutputsForChurch({ churchId, data: nextOutputs }));
+  // When invalidating a held relation during source restoration, save the
+  // setting first so the registry update cannot briefly resume the old link.
   store.dispatch(setDisplayMirrorSettingsForChurch({ churchId, data: nextMirrorSettings }));
+  await set(ref(firebaseDb, `${dataPath}/displayMirrorSettings`), nextMirrorSettings);
+  await set(ref(firebaseDb, `${dataPath}/displayOutputs`), nextOutputs);
+  store.dispatch(setDisplayOutputsForChurch({ churchId, data: nextOutputs }));
 };
 fixtureWindow.__multiDisplaySetHeldSource = async (name: string) => {
   const current = store.getState().presentation.outputs.out_tvs ?? createOutputSlot("out_tvs", "projector");
@@ -420,4 +428,8 @@ fixtureWindow.__multiDisplayDebug = () => ({
   mirrorSettings: store.getState().displayMirrorSettings,
   outputs: store.getState().presentation.outputs,
 });
-root.render(<FixtureApp />);
+root.render(
+  <MemoryRouter initialEntries={["/aux-controller/controller_tvs/displays"]}>
+    <FixtureApp />
+  </MemoryRouter>,
+);

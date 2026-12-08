@@ -109,6 +109,20 @@ export type ControllerProfile = {
 export const PRESENTATION_CONTROLLER_ID = "presentation";
 export const OVERLAY_CONTROLLER_ID = "overlay";
 
+/** Registered route for a controller profile. */
+export const getControllerRoutePath = (profileId: string): string =>
+  profileId === PRESENTATION_CONTROLLER_ID
+    ? "/controller"
+    : profileId === OVERLAY_CONTROLLER_ID
+      ? "/overlay-controller"
+      : `/aux-controller/${encodeURIComponent(profileId)}`;
+
+/** Displays configuration route, including the Overlay controller's panel link. */
+export const getControllerDisplaysRoutePath = (profileId: string): string =>
+  profileId === OVERLAY_CONTROLLER_ID
+    ? `${getControllerRoutePath(profileId)}?panel=displays`
+    : `${getControllerRoutePath(profileId)}/displays`;
+
 export const getControllerProfileTypeForId = (
   id: string,
 ): ControllerProfileType =>

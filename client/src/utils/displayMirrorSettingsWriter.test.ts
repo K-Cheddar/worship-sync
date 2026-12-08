@@ -1,11 +1,9 @@
 import type { Database } from "firebase/database";
 import type { DisplayOutput } from "./displayOutputs";
-import type { ControllerProfile } from "./controllerProfiles";
 import {
   removeDisplayMirrorOutputReferences,
-  writeDisplayMirrorSource,
+  writeDisplayMirrorSelection,
   writeExplicitEmptyDisplayMirrorSetting,
-  writePreferredMirrorSource,
 } from "./displayMirrorSettingsWriter";
 
 const mockValues = new Map<string, unknown>();
@@ -25,19 +23,6 @@ const outputs: DisplayOutput[] = [
   { id: "stream", type: "stream", name: "Stream", order: 4, enabled: true },
 ];
 const destination = outputs[2];
-const auxProfile: ControllerProfile = {
-  id: "aux-lobby",
-  type: "aux-presentation",
-  name: "Lobby",
-  description: "",
-  order: 0,
-  enabled: true,
-  outputIds: [destination.id],
-  outputsConfigured: true,
-  defaultSendOutputIds: [],
-  outlineScope: "aux-lobby",
-};
-
 beforeEach(() => {
   mockValues.clear();
   mockRunTransaction.mockReset().mockImplementation(async (target, updateFn) => {
@@ -73,55 +58,46 @@ describe("display mirror setting writes", () => {
     ).resolves.toBe(false);
   });
 
-  it("writes a source toggle transactionally from the legacy default", async () => {
-    const saved = await writeDisplayMirrorSource(
-      db,
-      "church",
-      destination,
-      "projector",
-      false,
-      outputs,
-      [auxProfile],
-    );
-    expect(saved).toEqual({ configured: true, sourceIds: ["out_tvs"], preferredSourceId: "" });
-  });
-
-  it("preserves a concurrent preference while adding a configured source", async () => {
+  it("replaces the saved selection in one transaction", async () => {
     mockValues.set("churches/church/data/displayMirrorSettings/out_tv2", {
-      configured: true,
-      sourceIds: ["out_tvs"],
-      preferredSourceId: "out_tvs",
-    });
-    await writeDisplayMirrorSource(db, "church", destination, "projector", true, outputs, [auxProfile]);
-    expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual({
-      configured: true,
-      sourceIds: ["out_tvs", "projector"],
-      preferredSourceId: "out_tvs",
-    });
-    await writePreferredMirrorSource(db, "church", destination, "projector", outputs, [auxProfile]);
-    expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual({
       configured: true,
       sourceIds: ["out_tvs", "projector"],
       preferredSourceId: "projector",
     });
+    const saved = await writeDisplayMirrorSelection(
+      db,
+      "church",
+      destination,
+      "projector",
+      outputs,
+    );
+    expect(saved).toEqual({ configured: true, sourceIds: ["projector"], preferredSourceId: "projector" });
+    expect(mockRunTransaction).toHaveBeenCalledTimes(1);
+    expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual(saved);
+  });
+
+  it("writes explicit None transactionally without starting or stopping a relationship", async () => {
+    const saved = await writeDisplayMirrorSelection(db, "church", destination, "", outputs);
+    expect(saved).toEqual({ configured: true, sourceIds: [], preferredSourceId: "" });
+    expect(mockRunTransaction).toHaveBeenCalledTimes(1);
+    expect(mockValues.get("churches/church/data/displayMirrorSettings/out_tv2")).toEqual(saved);
   });
 
   it("allows a cross-profile source only after an explicit settings write", async () => {
-    const saved = await writeDisplayMirrorSource(
+    const saved = await writeDisplayMirrorSelection(
       db,
       "church",
       destination,
       "monitor",
-      true,
       outputs,
     );
     expect(saved).toEqual({
       configured: true,
       sourceIds: ["monitor"],
-      preferredSourceId: "",
+      preferredSourceId: "monitor",
     });
     await expect(
-      writeDisplayMirrorSource(db, "church", destination, "stream", true, outputs),
+      writeDisplayMirrorSelection(db, "church", destination, "stream", outputs),
     ).resolves.toBeNull();
   });
 

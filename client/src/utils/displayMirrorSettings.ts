@@ -7,8 +7,8 @@ import {
 import { isSupportedDisplayMirrorTypePair } from "./displayMirrorCompatibility";
 
 export type DisplayMirrorSetting = {
-  /** True distinguishes an intentionally empty list from legacy absence. */
-  configured: true;
+  /** False preserves a missing legacy record; true is an explicit saved choice. */
+  configured: boolean;
   sourceIds: string[];
   preferredSourceId: string;
 };
@@ -28,6 +28,7 @@ export const normalizeDisplayMirrorSetting = (
   outputs: DisplayOutput[],
   profiles: ControllerProfile[] = [],
   controllerId?: string,
+  activeSourceId?: string,
 ): DisplayMirrorSetting => {
   const supported = outputs.filter(
     (source) =>
@@ -59,7 +60,7 @@ export const normalizeDisplayMirrorSetting = (
       : auxProfiles;
     // Do not automatically add newly supported cross-type sources to an old
     // church. Only an explicit saved configuration opts into them.
-    const sourceIds = supported
+    const legacySourceIds = supported
       .filter((source) => source.type === destination.type)
       .filter((source) =>
         legacyProfiles.some(
@@ -67,21 +68,33 @@ export const normalizeDisplayMirrorSetting = (
         ),
       )
       .map((source) => source.id);
+    const sourceId =
+      (activeSourceId && legacySourceIds.includes(activeSourceId)
+        ? activeSourceId
+        : legacySourceIds[0]) ?? "";
     return {
-      configured: true,
-      sourceIds,
-      preferredSourceId: "",
+      configured: false,
+      sourceIds: sourceId ? [sourceId] : [],
+      preferredSourceId: sourceId,
     };
   }
   const allowedIds = new Set(supported.map((source) => source.id));
-  const sourceIds = Array.isArray(raw.sourceIds)
+  const validSourceIds = Array.isArray(raw.sourceIds)
     ? [...new Set(raw.sourceIds.filter((id): id is string => typeof id === "string" && allowedIds.has(id)))]
     : [];
   const preferredSourceId =
-    typeof raw.preferredSourceId === "string" && sourceIds.includes(raw.preferredSourceId)
+    typeof raw.preferredSourceId === "string" && validSourceIds.includes(raw.preferredSourceId)
       ? raw.preferredSourceId
       : "";
-  return { configured: true, sourceIds, preferredSourceId };
+  const sourceId =
+    (activeSourceId && validSourceIds.includes(activeSourceId)
+      ? activeSourceId
+      : preferredSourceId || validSourceIds[0]) ?? "";
+  return {
+    configured: true,
+    sourceIds: sourceId ? [sourceId] : [],
+    preferredSourceId: sourceId,
+  };
 };
 
 export const normalizeDisplayMirrorSettings = (
@@ -107,10 +120,12 @@ export const isConfiguredMirrorSource = (
   outputs: DisplayOutput[],
   profiles: ControllerProfile[] = [],
   controllerId?: string,
+  activeSourceId?: string,
 ) => normalizeDisplayMirrorSetting(
   settings,
   destination,
   outputs,
   profiles,
   controllerId,
+  activeSourceId ?? sourceId,
 ).sourceIds.includes(sourceId);

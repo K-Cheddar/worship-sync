@@ -18,6 +18,7 @@ type MonitorPresentationPreviewProps = {
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
+  centerPreview?: boolean;
   readOnly?: boolean;
   isVisible?: boolean;
   suspendPreviewMedia?: boolean;
@@ -38,6 +39,7 @@ const MonitorPresentationPreview = memo(
     isMobile,
     previewScale,
     fillWidth,
+    centerPreview,
     readOnly = false,
     isVisible = true,
     suspendPreviewMedia = false,
@@ -84,6 +86,7 @@ const MonitorPresentationPreview = memo(
         showClockTimer
         previewScale={previewScale}
         fillWidth={fillWidth}
+        centerPreview={centerPreview}
         footer={footer}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}

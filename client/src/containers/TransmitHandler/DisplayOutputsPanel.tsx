@@ -69,7 +69,6 @@ import {
   resolveMirrorRenderSettings,
   resolveOutputDefaults,
 } from "../../utils/displaySettings";
-import DisplayControllerAssignments from "./DisplayControllerAssignments";
 import DisplayMirrorSources from "./DisplayMirrorSources";
 import useControllerOutputAssignment from "./useControllerOutputAssignment";
 import {
@@ -101,11 +100,16 @@ const TYPE_OPTIONS = PUSH_OUTPUT_TYPES.map((type) => ({
   label: DISPLAY_OUTPUT_TYPE_LABELS[type],
 }));
 
+type DisplayOutputsPanelProps = {
+  /** Registry management is a separate route from a controller's assigned displays. */
+  scope?: "controller" | "registry";
+};
+
 /**
  * Configurations tab: name, order, per-display settings, and screen links for
  * every output that can receive presentation content.
  */
-const DisplayOutputsPanel = () => {
+const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps) => {
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const { showToast } = useToast();
@@ -127,6 +131,7 @@ const DisplayOutputsPanel = () => {
   const activeControllerId = useActiveControllerId();
   const activeControllerProfile = useActiveControllerProfile();
   const hasActiveControllerContext = useHasActiveControllerContext();
+  const isRegistryManager = scope === "registry";
   const areControllerProfilesLoaded = useSelector(
     (state) => state.controllerProfiles?.isLoaded ?? false,
   );
@@ -149,15 +154,12 @@ const DisplayOutputsPanel = () => {
     () => outputs.filter((output) => isPushOutputType(output.type)),
     [outputs],
   );
-  const [displayView, setDisplayView] = useState<"controller" | "all">(() =>
-    hasActiveControllerContext ? "controller" : "all",
-  );
-  const isControllerView = hasActiveControllerContext && displayView === "controller";
+  const isControllerView = hasActiveControllerContext && !isRegistryManager;
   const visibleOutputs = useMemo(
-    () => isControllerView
-      ? pushOutputs.filter((output) => controllerOwnsOutput(activeControllerProfile, output.id))
-      : outputs,
-    [activeControllerProfile, isControllerView, outputs, pushOutputs],
+    () => isRegistryManager
+      ? outputs
+      : pushOutputs.filter((output) => controllerOwnsOutput(activeControllerProfile, output.id)),
+    [activeControllerProfile, isRegistryManager, outputs, pushOutputs],
   );
 
   const boardCapableOutputs = useMemo(
@@ -218,21 +220,12 @@ const DisplayOutputsPanel = () => {
 
   const [newType, setNewType] = useState<DisplayOutputType>("projector");
   const [newName, setNewName] = useState("");
-  const [newControllerIdsOverride, setNewControllerIdsOverride] = useState<string[] | null>(null);
-  const defaultNewControllerIds = useMemo(
-    () => hasActiveControllerContext && areControllerProfilesLoaded && activeControllerProfile.enabled
-      ? [activeControllerId]
-      : [],
-    [activeControllerId, activeControllerProfile.enabled, areControllerProfilesLoaded, hasActiveControllerContext],
-  );
-  const newControllerIds = newControllerIdsOverride ?? defaultNewControllerIds;
   const [existingOutputId, setExistingOutputId] = useState("");
   useEffect(() => {
-    setDisplayView(hasActiveControllerContext ? "controller" : "all");
-    setNewControllerIdsOverride(null);
     setExistingOutputId("");
     setNewName("");
-  }, [activeControllerId, churchId, hasActiveControllerContext]);
+    setNewType(activeControllerProfile.type === "overlay" ? "stream" : "projector");
+  }, [activeControllerId, activeControllerProfile.type, churchId]);
   const [isAddingDisplay, setIsAddingDisplay] = useState(false);
   const [displayPendingRemoval, setDisplayPendingRemoval] =
     useState<DisplayOutput | null>(null);
@@ -343,7 +336,7 @@ const DisplayOutputsPanel = () => {
   useEffect(() => flushPendingWrite, [flushPendingWrite]);
 
   const handleAdd = useCallback(async () => {
-    if (!canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
+    if ((!isRegistryManager && !hasActiveControllerContext) || !canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
     setIsAddingDisplay(true);
     const startedFor = { firebaseDb, churchId };
     const addAction = addDisplayOutput({ type: newType, name: newName });
@@ -395,43 +388,41 @@ const DisplayOutputsPanel = () => {
         );
         return;
       }
-      for (const profileId of newControllerIds) {
-        const profile = controllerProfiles.find((candidate) => candidate.id === profileId);
-        if (!profile) continue;
-        await assignOutput(
-          profileId,
+      setNewName("");
+      if (hasActiveControllerContext && !isRegistryManager) {
+        const assigned = await assignOutput(
+          activeControllerId,
           outputId,
           true,
-          `The display was added, but its assignment to ${profile.name} could not be saved. Assign it from the display card.`,
+          `The display was added, but it could not be assigned to ${activeControllerProfile.name}. Use Assign existing to add it.`,
         );
         if (!isCurrentPersistenceOwner(startedFor)) {
           showToast(
-            "The display was saved to the previous church, but its remaining controller assignments were skipped after switching churches.",
+            "The display was saved to the previous church, but its controller assignment was skipped after switching churches.",
             "error",
           );
           return;
         }
-        // The shared assignment hook reports partial failures with the target
-        // controller's name. A failed assignment never updates the local list.
+        if (!assigned) return;
       }
-      setNewName("");
-      setNewControllerIdsOverride(null);
     } finally {
       setIsAddingDisplay(false);
     }
   }, [
     applyAndPersist,
+    activeControllerId,
+    activeControllerProfile.name,
     areControllerProfilesLoaded,
     assignOutput,
     canConfigureDisplays,
     churchId,
-    controllerProfiles,
     dispatch,
     firebaseDb,
     isAddingDisplay,
+    hasActiveControllerContext,
+    isRegistryManager,
     isCurrentPersistenceOwner,
     isRegistryLoaded,
-    newControllerIds,
     newName,
     newType,
     mirrorSettings.ready,
@@ -509,7 +500,7 @@ const DisplayOutputsPanel = () => {
 
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
-      if (displayView !== "all") return;
+      if (!isRegistryManager) return;
       const { active, over } = event;
       if (!over) return;
       const reordered = reorderVisibleOutputIds(
@@ -524,7 +515,7 @@ const DisplayOutputsPanel = () => {
         "Couldn't reorder displays. Check your connection and try again.",
       );
     },
-    [applyAndPersist, displayView, outputs, pushOutputIds],
+    [applyAndPersist, isRegistryManager, outputs, pushOutputIds],
   );
 
   const existingAssignmentCandidates = useMemo(
@@ -646,36 +637,19 @@ const DisplayOutputsPanel = () => {
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col gap-3">
-      {hasActiveControllerContext && (
-        <fieldset className="flex flex-wrap items-center gap-2 border-0 p-0" aria-label="Display view">
-          <legend className="sr-only">Display view</legend>
-          <label className="inline-flex items-center gap-2 rounded border border-white/15 px-2 py-1 text-xs text-gray-200">
-            <input
-              type="radio"
-              name="display-view"
-              value="controller"
-              checked={displayView === "controller"}
-              onChange={() => setDisplayView("controller")}
-            />
-            This controller
-          </label>
-          <label className="inline-flex items-center gap-2 rounded border border-white/15 px-2 py-1 text-xs text-gray-200">
-            <input
-              type="radio"
-              name="display-view"
-              value="all"
-              checked={displayView === "all"}
-              onChange={() => setDisplayView("all")}
-            />
-            All displays
-          </label>
-        </fieldset>
-      )}
       <p className="text-sm text-gray-300">
-        {isControllerView
-          ? `Displays assigned to ${activeControllerProfile.name}. This view only filters the church-wide display list.`
-          : "All church displays, including unassigned, disabled, shared, and pull displays."} Add a display for each screen that needs its own content. A disabled display receives nothing.
+        Add a display for each screen that needs its own content. A disabled display receives nothing.
       </p>
+      {isControllerView && (
+        <Button
+          component="link"
+          to="/controller/display-registry"
+          variant="tertiary"
+          className="self-start"
+        >
+          Manage church display registry
+        </Button>
+      )}
 
       {!isRegistryLoaded && (
         <p className="text-xs text-gray-400" role="status">
@@ -697,7 +671,7 @@ const DisplayOutputsPanel = () => {
         disabled={!isRegistryLoaded || !canConfigureDisplays}
         aria-busy={!isRegistryLoaded}
       >
-        {boardCapableOutputs.length > 1 && (
+        {(isRegistryManager || activeControllerProfile.type === "presentation") && boardCapableOutputs.length > 1 && (
           <div className="rounded-md border border-white/12 bg-black/20 p-3">
             <Select
               className="w-full max-w-xs"
@@ -725,7 +699,7 @@ const DisplayOutputsPanel = () => {
           <div className="rounded-md border border-white/12 bg-black/20 p-3">
             <p className="text-sm font-semibold text-white">Assign an existing display</p>
             <p className="mt-1 text-xs text-gray-300">
-              Add a church display to {activeControllerProfile.name} without creating a duplicate.
+              Add an existing church display to {activeControllerProfile.name}.
             </p>
             <div className="mt-2 flex flex-wrap items-end gap-2">
               <Select
@@ -772,15 +746,15 @@ const DisplayOutputsPanel = () => {
           </div>
         )}
 
-        <DndContext onDragEnd={isControllerView ? undefined : handleDragEnd} sensors={sensors}>
-          <SortableContext items={pushOutputIds}>
+        <DndContext onDragEnd={isRegistryManager ? handleDragEnd : undefined} sensors={sensors}>
+          <SortableContext items={isRegistryManager ? pushOutputIds : []}>
             <ul className="flex flex-col gap-2">
               {visibleOutputs.map((output) => (
                 <SortableDisplayOutputRow
                   key={output.id}
                   id={output.id}
                   name={output.name}
-                  canReorder={canConfigureDisplays && !isControllerView && isPushOutputType(output.type)}
+                  canReorder={canConfigureDisplays && isRegistryManager && isPushOutputType(output.type)}
                 >
                   <div className="flex items-center gap-2">
                     <DisplayNameField
@@ -877,7 +851,11 @@ const DisplayOutputsPanel = () => {
 
                   {isPushOutputType(output.type) ? (
                     <>
-                      <DisplayControllerAssignments output={output} />
+                      {getControllersClaimingOutput(controllerProfiles, output.id, activeControllerId).length > 0 && (
+                        <p className="mt-2 text-xs text-cyan-200">
+                          Also used by {getControllersClaimingOutput(controllerProfiles, output.id, activeControllerId).map((profile) => profile.name).join(", ")}. Display settings are shared.
+                        </p>
+                      )}
                       <DisplayMirrorSources output={output} />
                     </>
                   ) : (
@@ -1052,7 +1030,9 @@ const DisplayOutputsPanel = () => {
         <div className="rounded-md border border-white/12 bg-black/20 p-3">
           <p className="text-sm font-semibold text-white">Add a display</p>
           <p className="mt-1 text-xs text-gray-300">
-            Open the screen link on that machine to point it at the new display.
+            {isControllerView
+              ? "Open the screen link on that machine to point it at the new display."
+              : "New displays added here stay unassigned until a controller adds them."}
           </p>
           <div className="mt-2 flex flex-wrap items-end gap-2">
             <Select
@@ -1070,34 +1050,10 @@ const DisplayOutputsPanel = () => {
               placeholder="Lobby"
               onChange={(value) => setNewName(String(value))}
             />
-            <Button onClick={() => void handleAdd()} disabled={!areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay}>
+            <Button onClick={() => void handleAdd()} disabled={!areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay || (!isControllerView && !isRegistryManager)}>
               {isAddingDisplay ? "Adding..." : "Add"}
             </Button>
           </div>
-          <fieldset
-            className="mt-3 flex flex-wrap gap-x-4 gap-y-2 border-0 p-0"
-            aria-label="Initial controller assignment"
-            disabled={!areControllerProfilesLoaded || isAddingDisplay}
-          >
-            <legend className="mb-2 text-xs font-semibold text-gray-200">Assign to controllers (optional)</legend>
-            {!areControllerProfilesLoaded && (
-              <p className="text-[11px] text-gray-400" role="status">Loading controller assignments...</p>
-            )}
-            {controllerProfiles.map((profile) => (
-              <Toggle
-                key={profile.id}
-                label={`${profile.name}${profile.enabled ? "" : " (disabled)"}`}
-                labelClassName="text-xs"
-                value={newControllerIds.includes(profile.id)}
-                onChange={(assigned) => setNewControllerIdsOverride((current) => {
-                  const selected = current ?? newControllerIds;
-                  return assigned
-                    ? [...new Set([...selected, profile.id])]
-                    : selected.filter((id) => id !== profile.id);
-                })}
-              />
-            ))}
-          </fieldset>
         </div>
       </fieldset>
       {displayPendingRemoval && (
@@ -1107,7 +1063,14 @@ const DisplayOutputsPanel = () => {
           onConfirm={() => void handleConfirmRemove()}
           itemName={displayPendingRemoval.name}
           title="Delete display church-wide"
-          message="Delete this display for every controller?"
+          message={(() => {
+            const assignedElsewhere = controllerProfiles.filter(
+              (profile) => profile.id !== activeControllerId && controllerOwnsOutput(profile, displayPendingRemoval.id),
+            );
+            return assignedElsewhere.length > 0
+              ? `This display is also assigned to ${assignedElsewhere.map((profile) => `${profile.name}${profile.enabled ? "" : " (disabled)"}`).join(", ")}. Delete it for the whole church?`
+              : "Delete this display for the whole church?";
+          })()}
           warningMessage="This removes the display from the church registry, stops it receiving content, and cleans up its presentation and mirror state."
           confirmText="Delete display"
           isConfirming={isRemovingDisplay}

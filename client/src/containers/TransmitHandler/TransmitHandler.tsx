@@ -29,6 +29,7 @@ import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
 import MonitorPresentationPreview from "./MonitorPresentationPreview";
 import StreamPresentationPreview from "./StreamPresentationPreview";
+import MirrorDisplayPreview from "./MirrorDisplayPreview";
 import BoardMonitorPreview from "./BoardMonitorPreview";
 import { useResolvedBoardDisplayAlias } from "../../boards/useResolvedBoardDisplayAlias";
 import {
@@ -136,6 +137,52 @@ const TransmitHandler = ({
       ),
     [ownedOutputs, visibleScreens],
   );
+  const followingOutputIdByOutputId = useSelector((state) => {
+    const following: Record<string, string> = {};
+    for (const slot of Object.values(selectOutputSlots(state))) {
+      following[slot.id] = slot.followingOutputId;
+    }
+    return following;
+  }, shallowEqual);
+  const mirrorSettingByOutputId = useMemo(() => {
+    if (!mirrorSettingsReady) return {};
+    const rawSettings =
+      mirrorSettingsRaw && typeof mirrorSettingsRaw === "object"
+        ? (mirrorSettingsRaw as Record<string, unknown>)
+        : {};
+    return Object.fromEntries(
+      visibleOutputs.map((output) => [
+        output.id,
+        normalizeDisplayMirrorSetting(
+          rawSettings[output.id],
+          output,
+          displayOutputs,
+          controllerProfiles,
+          controllerProfile.id,
+          followingOutputIdByOutputId[output.id],
+        ),
+      ]),
+    );
+  }, [
+    mirrorSettingsReady,
+    mirrorSettingsRaw,
+    visibleOutputs,
+    displayOutputs,
+    controllerProfiles,
+    controllerProfile.id,
+    followingOutputIdByOutputId,
+  ]);
+  const sourcePreviewOwnerById = useMemo(() => {
+    const visibleIds = new Set(visibleOutputs.map((output) => output.id));
+    const owners: Record<string, string> = {};
+    for (const output of visibleOutputs) {
+      const sourceId = mirrorSettingByOutputId[output.id]?.sourceIds[0];
+      if (sourceId && !visibleIds.has(sourceId) && !owners[sourceId]) {
+        owners[sourceId] = output.id;
+      }
+    }
+    return owners;
+  }, [visibleOutputs, mirrorSettingByOutputId]);
 
   // The overlay controller's focused header acts on the first stream output it
   // shows; per-stream control lives on each tile below it.
@@ -507,69 +554,52 @@ const TransmitHandler = ({
                 previews stay out of this list; the active destination resolves its
                 source directly and keeps its own Live and staged state. */}
             {visibleOutputs.map((output) => {
-              const mirrorSetting = mirrorSettingsReady
-                ? normalizeDisplayMirrorSetting(
-                    mirrorSettingsRaw && typeof mirrorSettingsRaw === "object"
-                      ? (mirrorSettingsRaw as Record<string, unknown>)[output.id]
-                      : undefined,
-                    output,
-                    displayOutputs,
-                    controllerProfiles,
-                    controllerProfile.id,
-                  )
-                : null;
-              const stagedPreview =
-                output.type === "projector" ? (
-                  <ProjectorPresentationPreview
-                    outputId={output.id}
-                    name={`Staged for ${output.name}`}
-                    readOnly
-                    renderMode="independent"
-                    quickLinks={[]}
-                    toggleIsTransmitting={() => undefined}
+              const mirrorSetting = mirrorSettingByOutputId[output.id];
+              const sourceOutputId = mirrorSetting?.sourceIds[0] ?? "";
+              const sourceOutput = displayOutputs.find(
+                (candidate) => candidate.id === sourceOutputId,
+              );
+              const sourceIsVisible = visibleOutputs.some(
+                (candidate) => candidate.id === sourceOutputId,
+              );
+              const sourcePreviewOwnerId = sourcePreviewOwnerById[sourceOutputId];
+              const sourcePreview =
+                sourceOutput &&
+                !sourceIsVisible &&
+                sourcePreviewOwnerId === output.id ? (
+                  <MirrorDisplayPreview
+                    output={sourceOutput}
+                    name={`Mirror source: ${sourceOutput.name}`}
+                    renderMode="effective"
                     isMobile={isMobile}
                     previewScale={previewScale}
-                    fillWidth={fillWidth}
-                    centerPreview
                     isVisible={isPreviewActive}
                   />
-                ) : output.type === "monitor" ? (
-                  <MonitorPresentationPreview
-                    outputId={output.id}
-                    name={`Staged for ${output.name}`}
-                    readOnly
-                    renderMode="independent"
-                    quickLinks={[]}
-                    toggleIsTransmitting={() => undefined}
-                    isMobile={isMobile}
-                    previewScale={previewScale}
-                    fillWidth={fillWidth}
-                    isVisible={isPreviewActive}
-                  />
-                ) : (
-                  <StreamPresentationPreview
-                    outputId={output.id}
-                    name={`Staged for ${output.name}`}
-                    readOnly
-                    renderMode="independent"
-                    quickLinks={[]}
-                    toggleIsTransmitting={() => undefined}
-                    variant="default"
-                    showFocusedStreamControls={false}
-                    isMobile={isMobile}
-                    previewScale={previewScale}
-                    fillWidth={fillWidth}
-                    isVisible={isPreviewActive}
-                  />
-                );
+                ) : undefined;
+              const sourcePreviewLocation = sourceIsVisible
+                ? sourceOutput?.name
+                : sourceOutput && sourcePreviewOwnerId !== output.id
+                  ? `the ${sourceOutput.name} preview above`
+                  : undefined;
+              const stagedPreview = (
+                <MirrorDisplayPreview
+                  output={output}
+                  name={`Staged for ${output.name}`}
+                  renderMode="independent"
+                  isMobile={isMobile}
+                  previewScale={previewScale}
+                  isVisible={isPreviewActive}
+                />
+              );
               const displayFooter = !readOnly ? (
                 <MirrorDisplayTile
                   outputId={output.id}
                   controllerId={controllerProfile.id}
-                  sourceOutputIds={mirrorSetting?.sourceIds ?? []}
-                  preferredSourceId={mirrorSetting?.preferredSourceId}
+                  sourceOutputId={sourceOutputId}
+                  sourcePreview={sourcePreview}
+                  sourcePreviewLocation={sourcePreviewLocation}
                   stagedPreview={stagedPreview}
-                  stagedPreviewActive={isPreviewActive}
+                  previewsActive={isPreviewActive}
                 />
               ) : undefined;
               const board = output.id === boardAnchorOutputId ? boardSection : null;

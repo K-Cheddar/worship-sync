@@ -23,8 +23,8 @@ import { RootState } from "../../store/store";
 import {
   ControllerProfile,
   getDefaultControllerProfileDescription,
-  OVERLAY_CONTROLLER_ID,
-  PRESENTATION_CONTROLLER_ID,
+  getControllerRoutePath,
+  getControllerDisplaysRoutePath,
   isBuiltInControllerId,
   getControllerProfilesInNavigationOrder,
   controllerOwnsOutput,
@@ -40,13 +40,6 @@ import { buildShareableHashRouterUrl } from "../../utils/environment";
 
 const SAVE_ERROR =
   "Couldn't save that controller. Check your connection and try again.";
-
-const getControllerPath = (profile: ControllerProfile) =>
-  profile.id === PRESENTATION_CONTROLLER_ID
-    ? "/controller"
-    : profile.id === OVERLAY_CONTROLLER_ID
-      ? "/overlay-controller"
-      : `/aux-controller/${profile.id}`;
 
 /**
  * Controllers tab: administer which operator surfaces exist and how they look.
@@ -137,13 +130,13 @@ const ControllerProfilesPanel = () => {
   const renderProfile = (profile: ControllerProfile) => {
     const fixed = isFixedSurface(profile);
     const controllerUrl = buildShareableHashRouterUrl(
-      getControllerPath(profile),
+      getControllerRoutePath(profile.id),
     );
     const assignedOutputs = pushOutputs.filter((output) =>
       controllerOwnsOutput(profile, output.id),
     );
     const displaysUrl = buildShareableHashRouterUrl(
-      `${getControllerPath(profile)}/displays`,
+      getControllerDisplaysRoutePath(profile.id),
     );
     return (
       <li
@@ -288,7 +281,7 @@ const ControllerProfilesPanel = () => {
             <ul className="flex flex-wrap gap-2 text-xs text-gray-300">
               {assignedOutputs.map((output) => (
                 <li key={output.id} className="rounded bg-white/10 px-2 py-1">
-                  {output.name}{!output.enabled ? " · disabled" : ""}
+                  {output.name}{!output.enabled ? " Â· disabled" : ""}
                 </li>
               ))}
             </ul>

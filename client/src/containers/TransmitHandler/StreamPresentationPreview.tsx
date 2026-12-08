@@ -19,6 +19,7 @@ type StreamPresentationPreviewProps = {
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
+  centerPreview?: boolean;
   readOnly?: boolean;
   isVisible?: boolean;
   suspendPreviewMedia?: boolean;
@@ -41,6 +42,7 @@ const StreamPresentationPreview = memo(
     isMobile,
     previewScale,
     fillWidth,
+    centerPreview,
     readOnly = false,
     isVisible = true,
     suspendPreviewMedia = false,
@@ -115,7 +117,7 @@ const StreamPresentationPreview = memo(
         }
         previewScale={previewScale}
         fillWidth={fillWidth}
-        centerPreview={variant === "overlayStreamFocus"}
+        centerPreview={centerPreview ?? variant === "overlayStreamFocus"}
         footer={footer}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}

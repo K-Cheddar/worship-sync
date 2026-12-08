@@ -482,17 +482,24 @@ describe("mirror controls on an auxiliary controller", () => {
     }
   });
 
-  it("renders owned displays without duplicate source previews", () => {
+  it("renders assigned displays and one read-only preview for an external mirror source", () => {
     const store = createAuxStore();
     renderAuxHandler(store);
-    expect(within(screen.getByTestId("preview-Lobby")).getByRole("button", { name: "Mirror Main (Projector)" })).toBeInTheDocument();
-    expect(
-      screen
-        .getAllByTestId(/^preview-/)
-        .map((preview) => preview.getAttribute("data-testid")),
-    ).toEqual(["preview-Lobby"]);
+    expect(within(screen.getByTestId("preview-Lobby")).getByRole("button", { name: "Mirror Main" })).toBeInTheDocument();
+    expect(screen.getByTestId("preview-Mirror source: Main")).toBeInTheDocument();
+    expect(screen.getAllByTestId("mirror-preview-frame")).toHaveLength(2);
     expect(screen.queryByTestId("preview-Main")).not.toBeInTheDocument();
     expect(screen.queryByTestId("preview-Projector")).not.toBeInTheDocument();
+  });
+
+  it("deduplicates a source preview shared by multiple destination tiles", () => {
+    const store = createTwoOutputAuxStore();
+    renderAuxHandler(store);
+
+    expect(screen.getAllByTestId("preview-Mirror source: Main")).toHaveLength(1);
+    expect(screen.getByTestId("mirror-source-preview-out_annex")).toHaveTextContent(
+      "Inspect the Main preview above",
+    );
   });
 
   it("shows mirror save progress and blocks duplicate mirror actions", () => {
@@ -502,10 +509,10 @@ describe("mirror controls on an auxiliary controller", () => {
 
     const preview = within(screen.getByTestId("preview-Lobby"));
     expect(preview.getByRole("status")).toHaveTextContent("Saving mirror change");
-    expect(preview.getByRole("button", { name: "Mirror Main (Projector)" })).toBeDisabled();
+    expect(preview.getByRole("button", { name: "Mirror Main" })).toBeDisabled();
   });
 
-  it("switches between configured same-type sources without rendering source tiles", async () => {
+  it("shows the configured source preview and starts mirroring with one action", async () => {
     const user = userEvent.setup();
     const store = createAuxStore();
     store.dispatch(setDisplayOutputsFromRemote({
@@ -523,13 +530,17 @@ describe("mirror controls on an auxiliary controller", () => {
     store.dispatch(updatePresentation({
       type: "song", name: "Hall slide", slide: { type: "Verse", name: "Hall slide", id: "hall-slide", boxes: [] }, outputIds: ["projector_hall"],
     }));
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church",
+      data: {
+        out_lobby: { configured: true, sourceIds: ["projector_hall"], preferredSourceId: "projector_hall" },
+      },
+    }));
     renderAuxHandler(store);
-    expect(screen.queryByTestId("preview-Hall Projector")).not.toBeInTheDocument();
-    const picker = within(screen.getByTestId("preview-Lobby")).getByRole("combobox", { name: "Choose mirror source for Lobby" });
-    await user.click(picker);
-    await user.click(screen.getByRole("option", { name: "Hall Projector (Projector)" }));
+    expect(screen.getByTestId("preview-Mirror source: Hall Projector")).toBeInTheDocument();
+    const button = within(screen.getByTestId("preview-Lobby")).getByRole("button", { name: "Mirror Hall Projector" });
+    await user.click(button);
     expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe("projector_hall");
-    expect(picker).toHaveTextContent("Hall Projector (Projector)");
     expect(screen.getByTestId("preview-Lobby")).toHaveAttribute("data-info-name", "Hall slide");
   });
 
@@ -547,15 +558,15 @@ describe("mirror controls on an auxiliary controller", () => {
     );
 
     const preview = within(screen.getByTestId("preview-Lobby"));
-    const mirrorButton = preview.getByRole("button", { name: "Mirror Main (Projector)" });
+    const mirrorButton = preview.getByRole("button", { name: "Mirror Main" });
 
     await user.click(mirrorButton);
 
-    const stopButton = preview.getByRole("button", {
-      name: "Stop mirroring",
-    });
+    const stopButton = preview.getByRole("button", { name: "Stop mirroring" });
+    expect(preview.getAllByRole("button", { name: /^(Mirror Main|Stop mirroring)$/ })).toHaveLength(1);
+    expect(preview.queryByRole("button", { name: "Mirror Main" })).not.toBeInTheDocument();
     expect(preview.getByTestId("mirror-status-out_lobby")).toHaveTextContent(
-      "Mirroring Main (Projector)",
+      "Mirroring Main",
     );
     expect(stopButton).toHaveAttribute("aria-pressed", "true");
     expect(
@@ -565,7 +576,7 @@ describe("mirror controls on an auxiliary controller", () => {
     await user.click(stopButton);
 
     expect(
-      preview.getByRole("button", { name: "Mirror Main (Projector)" }),
+      preview.getByRole("button", { name: "Mirror Main" }),
     ).toHaveAttribute("aria-pressed", "false");
     expect(
       store.getState().presentation.outputs.out_lobby.followingOutputId,
@@ -588,9 +599,16 @@ describe("mirror controls on an auxiliary controller", () => {
     renderAuxHandler(store);
     const auxPreview = screen.getByTestId("preview-Lobby");
     const preview = within(auxPreview);
-    await user.click(preview.getByRole("button", { name: "Mirror Main (Projector)" }));
-    expect(auxPreview).toHaveAttribute("data-info-name", "Source slide");
+    expect(screen.getByTestId("preview-Mirror source: Main")).toBeInTheDocument();
     const stagedPreview = screen.getByTestId("staged-Staged for Lobby");
+    const stagedPreviewNode = stagedPreview;
+    expect(screen.getByTestId("mirror-source-preview-out_lobby")).not.toHaveAttribute("hidden");
+    expect(screen.getByTestId("staged-preview-out_lobby")).toHaveAttribute("hidden");
+    await user.click(preview.getByRole("button", { name: "Mirror Main" }));
+    expect(auxPreview).toHaveAttribute("data-info-name", "Source slide");
+    expect(screen.getByTestId("mirror-source-preview-out_lobby")).toHaveAttribute("hidden");
+    expect(screen.getByTestId("staged-preview-out_lobby")).not.toHaveAttribute("hidden");
+    expect(screen.getByTestId("staged-Staged for Lobby")).toBe(stagedPreviewNode);
     expect(stagedPreview).toHaveAttribute("data-info-name", "Lobby slide");
     expect(stagedPreview).toHaveAttribute("data-video-position", "7");
     act(() => store.dispatch(updatePresentation({
@@ -602,6 +620,9 @@ describe("mirror controls on an auxiliary controller", () => {
     expect(stagedPreview).toHaveAttribute("data-video-position", "7");
     await user.click(preview.getByRole("button", { name: "Stop mirroring" }));
     expect(auxPreview).toHaveAttribute("data-info-name", "Lobby slide");
+    expect(screen.getByTestId("mirror-source-preview-out_lobby")).not.toHaveAttribute("hidden");
+    expect(screen.getByTestId("staged-preview-out_lobby")).toHaveAttribute("hidden");
+    expect(screen.getByTestId("staged-Staged for Lobby")).toBe(stagedPreviewNode);
     expect(screen.queryByTestId("preview-Projector")).not.toBeInTheDocument();
   });
 
@@ -610,12 +631,12 @@ describe("mirror controls on an auxiliary controller", () => {
     const store = createAuxStore();
     renderAuxHandler(store);
     const preview = within(screen.getByTestId("preview-Lobby"));
-    await user.click(preview.getByRole("button", { name: "Mirror Main (Projector)" }));
+    await user.click(preview.getByRole("button", { name: "Mirror Main" }));
     act(() => store.dispatch(setDisplayOutputsFromRemote({
       ...REGISTRY,
       projector: { ...REGISTRY.projector, enabled: false },
     })));
-    expect(preview.getByTestId("mirror-status-out_lobby")).toHaveTextContent("Main (Projector) is disabled or no longer allowed.");
+    expect(preview.getByTestId("mirror-status-out_lobby")).toHaveTextContent("The source is unavailable.");
     await user.click(preview.getByRole("button", { name: "Stop mirroring" }));
     expect(store.getState().presentation.outputs.out_lobby.followingOutputId).toBe("");
   });
@@ -634,8 +655,9 @@ describe("mirror controls on an auxiliary controller", () => {
     }));
     renderHandler(store);
     const preview = within(screen.getByTestId("preview-Main"));
-    expect(preview.getByRole("button", { name: "Mirror Stage (Monitor)" })).toBeInTheDocument();
-    expect(preview.getByRole("combobox", { name: "Choose mirror source for Main" })).toBeInTheDocument();
+    expect(preview.getByRole("button", { name: "Mirror Stage" })).toBeInTheDocument();
+    expect(preview.getByText("Inspect Stage in its display preview.")).toBeInTheDocument();
+    expect(preview.queryByRole("combobox")).not.toBeInTheDocument();
   });
 
   it("shows the Monitor profile in a mirrored Projector card and keeps its staged preview", async () => {
@@ -671,7 +693,7 @@ describe("mirror controls on an auxiliary controller", () => {
 
     renderHandler(store);
     const card = screen.getByTestId("preview-Lobby");
-    await user.click(within(card).getByRole("button", { name: "Mirror Stage (Monitor)" }));
+    await user.click(within(card).getByRole("button", { name: "Mirror Stage" }));
 
     expect(card).toHaveAttribute("data-info-name", "Stage source");
     expect(card).toHaveAttribute("data-display-type", "monitor");

@@ -3,5 +3,5 @@
   "date": "2026-12-07",
   "type": "new",
   "title": "Clearer display setup and mirroring",
-  "description": "Projectors and monitors can mirror each other with accurate live and staged previews. Displays now open on the active controller, with church-wide assignment controls, held presentations that retain their source appearance, and default send displays in controller Preferences."
+  "description": "Projectors and monitors can mirror each other with accurate source and staged previews. Display settings stay scoped to the active controller, with a separate church registry manager, one mirror source per display, held presentations that retain their source appearance, and default send displays in controller Preferences."
 }

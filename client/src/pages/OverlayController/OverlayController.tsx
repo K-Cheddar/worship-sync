@@ -23,11 +23,13 @@ import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { isViewOnlyAccess } from "../../utils/accessTiers";
 import { ActiveControllerProvider } from "../../context/activeController";
 import { OVERLAY_CONTROLLER_ID } from "../../utils/controllerProfiles";
+import { useLocation } from "react-router-dom";
 import BoardSyncProvider from "../../boards/BoardSyncContext";
 import { PresentationControllerModeProvider } from "../../context/presentationControllerMode";
 
 const OverlayControllerContent = () => {
   const dispatch = useDispatch();
+  const location = useLocation();
   const { layoutRef } = useControllerPageLifecycle();
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
@@ -41,25 +43,39 @@ const OverlayControllerContent = () => {
   const overlayControllerPanel = useSelector(
     (state) => state.undoable.present.preferences.overlayControllerPanel,
   );
+  const requestedPanel = new URLSearchParams(location.search).get("panel");
+  const [routePanel, setRoutePanel] = useState<"displays" | null>(() =>
+    requestedPanel === "displays" ? "displays" : null,
+  );
+  useEffect(() => {
+    if (!routePanel || access !== "full") return;
+    if (overlayControllerPanel === routePanel) {
+      setRoutePanel(null);
+      return;
+    }
+    dispatch(setOverlayControllerPanel(routePanel));
+  }, [access, dispatch, overlayControllerPanel, routePanel]);
+  const activePanel =
+    routePanel && access === "full" ? routePanel : overlayControllerPanel;
   const isXlUp = useMediaQuery("(min-width: 1280px)");
   const isCombinedWorkspace =
-    overlayControllerPanel === "overlaysAndPosts" && isXlUp;
+    activePanel === "overlaysAndPosts" && isXlUp;
   const showOverlaysPanel =
-    overlayControllerPanel === "overlays" ||
-    (overlayControllerPanel === "overlaysAndPosts" && !isXlUp);
+    activePanel === "overlays" ||
+    (activePanel === "overlaysAndPosts" && !isXlUp);
   const showPresentationPanel =
-    overlayControllerPanel === "overlays" ||
-    overlayControllerPanel === "boardPosts" ||
-    overlayControllerPanel === "overlaysAndPosts";
+    activePanel === "overlays" ||
+    activePanel === "boardPosts" ||
+    activePanel === "overlaysAndPosts";
   useEffect(() => {
     dispatch(setIsLyricsEditorOpen(false));
   }, [dispatch]);
 
   useEffect(() => {
-    if (overlayControllerPanel === "overlaysAndPosts" && !isXlUp) {
+    if (activePanel === "overlaysAndPosts" && !isXlUp) {
       dispatch(setOverlayControllerPanel("overlays"));
     }
-  }, [dispatch, isXlUp, overlayControllerPanel]);
+  }, [activePanel, dispatch, isXlUp]);
 
   useEffect(() => {
     return () => {
@@ -114,11 +130,11 @@ const OverlayControllerContent = () => {
             <div
               className={cn(
                 "absolute inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden transition-none",
-                overlayControllerPanel === "boardPosts"
+                activePanel === "boardPosts"
                   ? "z-10 opacity-100"
                   : "pointer-events-none z-0 opacity-0",
               )}
-              aria-hidden={overlayControllerPanel !== "boardPosts"}
+              aria-hidden={activePanel !== "boardPosts"}
             >
               <BoardStreamPanel />
             </div>
@@ -132,11 +148,11 @@ const OverlayControllerContent = () => {
             <div
               className={cn(
                 "absolute inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden transition-none",
-                overlayControllerPanel === "credits"
+                activePanel === "credits"
                   ? "z-10 opacity-100"
                   : "pointer-events-none z-0 opacity-0",
               )}
-              aria-hidden={overlayControllerPanel !== "credits"}
+              aria-hidden={activePanel !== "credits"}
             >
               <CreditsEditor embeddedInOverlayController />
             </div>
@@ -145,11 +161,11 @@ const OverlayControllerContent = () => {
             <div
               className={cn(
                 "absolute inset-0 flex min-h-0 min-w-0 flex-col overflow-hidden transition-none",
-                overlayControllerPanel === "serviceTimes"
+                activePanel === "serviceTimes"
                   ? "z-10 opacity-100"
                   : "pointer-events-none z-0 opacity-0",
               )}
-              aria-hidden={overlayControllerPanel !== "serviceTimes"}
+              aria-hidden={activePanel !== "serviceTimes"}
             >
               <ServiceTimes />
             </div>
@@ -157,7 +173,7 @@ const OverlayControllerContent = () => {
           {/* Mounted only while selected, unlike the other panels: this one
               embeds DisplayOutputsPanel, which is heavy and not needed until
               an operator opens Displays. */}
-          {access === "full" && overlayControllerPanel === "displays" && (
+          {access === "full" && activePanel === "displays" && (
             <div className="absolute inset-0 z-10 flex min-h-0 min-w-0 flex-col overflow-hidden">
               <OverlayDisplaysPanel />
             </div>

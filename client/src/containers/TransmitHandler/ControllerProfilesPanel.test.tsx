@@ -113,6 +113,44 @@ describe("controller display summary", () => {
     expect(screen.queryByText("Default displays for new items")).not.toBeInTheDocument();
   });
 
+  it("builds valid display-settings links for Presentation, Overlays, and auxiliary controllers", () => {
+    renderPanel([
+      {
+        id: "presentation",
+        type: "presentation",
+        name: "Presentation",
+        order: 0,
+        enabled: true,
+        outputIds: ["projector"],
+        outputsConfigured: true,
+        defaultSendOutputIds: [],
+        outlineScope: "presentation",
+      },
+      {
+        id: "overlay",
+        type: "overlay",
+        name: "Overlays",
+        order: 1,
+        enabled: true,
+        outputIds: ["stream"],
+        outputsConfigured: true,
+        defaultSendOutputIds: [],
+        outlineScope: "presentation",
+      },
+      { ...PROFILES[0], outputIds: ["out_lobby"] },
+    ]);
+
+    expect(within(screen.getByRole("region", { name: "Presentation assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/controller/displays"));
+    expect(within(screen.getByRole("region", { name: "Overlays assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/overlay-controller?panel=displays"));
+    expect(within(screen.getByRole("region", { name: "Visual Technician assigned displays" }))
+      .getByRole("link", { name: "Configure displays" }))
+      .toHaveAttribute("href", expect.stringContaining("#/aux-controller/ctrl_visual/displays"));
+  });
+
   it("warns when a controller has no assigned displays", () => {
     renderPanel();
     expect(screen.getByText(/has no assigned displays/i)).toBeInTheDocument();

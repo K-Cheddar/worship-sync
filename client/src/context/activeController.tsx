@@ -12,6 +12,7 @@ import { DEFAULT_OUTLINE_SCOPE } from "../utils/outlineScope";
 import {
   ControllerProfile,
   PRESENTATION_CONTROLLER_ID,
+  getControllerRoutePath,
   resolveControllerProfile,
 } from "../utils/controllerProfiles";
 
@@ -125,9 +126,7 @@ export const useControllerProfileRegistry = (): {
  */
 export const useControllerBasePath = (): string => {
   const profile = useActiveControllerProfile();
-  return profile.type === "aux-presentation"
-    ? `/aux-controller/${profile.id}`
-    : "/controller";
+  return getControllerRoutePath(profile.id);
 };
 
 export default ActiveControllerContext;

@@ -34,20 +34,33 @@ const auxProfile: ControllerProfile = {
 };
 
 describe("per-display mirror configuration", () => {
-  it("keeps legacy defaults scoped to unassigned displays on an Aux controller", () => {
+  it("chooses one legacy default on an Aux controller without treating it as configured", () => {
     expect(normalizeDisplayMirrorSetting(undefined, destination, outputs, [auxProfile])).toEqual({
-      configured: true,
-      sourceIds: ["projector", "out_tvs"],
-      preferredSourceId: "",
+      configured: false,
+      sourceIds: ["projector"],
+      preferredSourceId: "projector",
     });
   });
 
   it("does not expand legacy defaults for unassigned or non-Aux controllers", () => {
     expect(normalizeDisplayMirrorSetting(undefined, destination, outputs)).toEqual({
-      configured: true,
+      configured: false,
       sourceIds: [],
       preferredSourceId: "",
     });
+  });
+
+  it("keeps a valid active legacy relationship ahead of the default", () => {
+    expect(
+      normalizeDisplayMirrorSetting(
+        undefined,
+        destination,
+        outputs,
+        [auxProfile],
+        auxProfile.id,
+        "out_tvs",
+      ),
+    ).toEqual({ configured: false, sourceIds: ["out_tvs"], preferredSourceId: "out_tvs" });
   });
 
   it("preserves an explicitly empty source list", () => {
@@ -60,7 +73,7 @@ describe("per-display mirror configuration", () => {
     ).toEqual({ configured: true, sourceIds: [], preferredSourceId: "" });
   });
 
-  it("keeps legacy defaults same-type and requires explicit cross-type configuration", () => {
+  it("resolves old multiple sources to the active relationship, preferred source, or stored order", () => {
     expect(
       normalizeDisplayMirrorSetting(
         {
@@ -71,9 +84,26 @@ describe("per-display mirror configuration", () => {
         destination,
         outputs,
       ),
-    ).toEqual({ configured: true, sourceIds: ["projector", "monitor"], preferredSourceId: "monitor" });
+    ).toEqual({ configured: true, sourceIds: ["monitor"], preferredSourceId: "monitor" });
     expect(normalizeDisplayMirrorSetting(undefined, destination, outputs, [auxProfile]).sourceIds)
-      .toEqual(["projector", "out_tvs"]);
+      .toEqual(["projector"]);
+    expect(
+      normalizeDisplayMirrorSetting(
+        { configured: true, sourceIds: ["projector", "out_tvs"], preferredSourceId: "out_tvs" },
+        destination,
+        outputs,
+        [auxProfile],
+        auxProfile.id,
+        "projector",
+      ).sourceIds,
+    ).toEqual(["projector"]);
+    expect(
+      normalizeDisplayMirrorSetting(
+        { configured: true, sourceIds: ["projector", "out_tvs"], preferredSourceId: "missing" },
+        destination,
+        outputs,
+      ).sourceIds,
+    ).toEqual(["projector"]);
   });
 
   it("keeps Stream cross-type pairs unsupported", () => {
@@ -86,13 +116,13 @@ describe("per-display mirror configuration", () => {
     ).toEqual({ configured: true, sourceIds: [], preferredSourceId: "" });
   });
 
-  it("keeps the preferred source only while it is allowed", () => {
+  it("keeps the selected source only while it is allowed", () => {
     expect(
       normalizeDisplayMirrorSetting(
         { configured: true, sourceIds: ["projector", "out_tvs"], preferredSourceId: "out_tvs" },
         destination,
         outputs,
-      ).preferredSourceId,
-    ).toBe("out_tvs");
+      ),
+    ).toEqual({ configured: true, sourceIds: ["out_tvs"], preferredSourceId: "out_tvs" });
   });
 });

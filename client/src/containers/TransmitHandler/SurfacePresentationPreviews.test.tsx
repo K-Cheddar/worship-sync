@@ -132,6 +132,46 @@ describe("TransmitHandler surface previews", () => {
     );
   });
 
+  it("forwards the shared centered layout to Monitor and Stream secondary previews", () => {
+    const { rerender } = render(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        readOnly
+        centerPreview
+        fillWidth
+        previewScale={1.5}
+      />,
+    );
+
+    expect(lastPreviewProps).toMatchObject({
+      centerPreview: true,
+      fillWidth: true,
+      previewScale: 1.5,
+      minimalHeader: true,
+    });
+
+    rerender(
+      <StreamPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        variant="default"
+        showFocusedStreamControls={false}
+        readOnly
+        centerPreview
+        fillWidth
+        previewScale={1.5}
+      />,
+    );
+
+    expect(lastPreviewProps).toMatchObject({
+      centerPreview: true,
+      fillWidth: true,
+      previewScale: 1.5,
+      minimalHeader: true,
+    });
+  });
+
   it("wires stream overlay-only blocked flag and hides quick links in overlay focus", () => {
     render(
       <StreamPresentationPreview

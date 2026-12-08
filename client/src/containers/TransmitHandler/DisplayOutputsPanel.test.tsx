@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
+import { MemoryRouter } from "react-router-dom";
 import { combineReducers, configureStore } from "@reduxjs/toolkit";
 import DisplayOutputsPanel from "./DisplayOutputsPanel";
 import { presentationSlice } from "../../store/presentationSlice";
@@ -27,8 +28,7 @@ const writeDisplayOutputs = jest.fn().mockResolvedValue(true);
 const writeExplicitMirrorSetting = jest.fn().mockResolvedValue(true);
 const cleanMirrorReferences = jest.fn().mockResolvedValue(true);
 const writeAssignment = jest.fn();
-const writeMirrorSource = jest.fn();
-const writePreferredMirror = jest.fn();
+const writeMirrorSelection = jest.fn();
 const showToast = jest.fn();
 
 jest.mock("../../utils/displayOutputsWriter", () => ({
@@ -39,8 +39,7 @@ jest.mock("../../utils/displayMirrorSettingsWriter", () => ({
   createExplicitEmptyMirrorSetting: () => ({ configured: true, sourceIds: [], preferredSourceId: "" }),
   writeExplicitEmptyDisplayMirrorSetting: (...args: unknown[]) => writeExplicitMirrorSetting(...args),
   removeDisplayMirrorOutputReferences: (...args: unknown[]) => cleanMirrorReferences(...args),
-  writeDisplayMirrorSource: (...args: unknown[]) => writeMirrorSource(...args),
-  writePreferredMirrorSource: (...args: unknown[]) => writePreferredMirror(...args),
+  writeDisplayMirrorSelection: (...args: unknown[]) => writeMirrorSelection(...args),
 }));
 
 jest.mock("../../utils/controllerProfilesWriter", () => ({
@@ -64,6 +63,7 @@ const REGISTRY = {
   monitor: { id: "monitor", type: "monitor", name: "Stage", order: 1 },
   stream: { id: "stream", type: "stream", name: "Stream", order: 2 },
   credits: { id: "credits", type: "credits", name: "Credits", order: 3 },
+  out_unassigned: { id: "out_unassigned", type: "projector", name: "Unassigned", order: 4 },
 };
 
 const createStore = () => {
@@ -94,16 +94,18 @@ const createStore = () => {
   return store;
 };
 
-const renderPanel = (store: ReturnType<typeof createStore>, activeControllerId?: string, access: "full" | "music" | "view" = "full") =>
+const renderPanel = (store: ReturnType<typeof createStore>, activeControllerId: string | null = "presentation", access: "full" | "music" | "view" = "full", scope: "controller" | "registry" = "controller") =>
   render(
     <GlobalInfoContext.Provider value={{ firebaseDb: {}, churchId: "church", access } as never}>
-      <Provider store={store}>
-        {activeControllerId ? (
-          <ActiveControllerProvider profileId={activeControllerId}>
-            <DisplayOutputsPanel />
-          </ActiveControllerProvider>
-        ) : <DisplayOutputsPanel />}
-      </Provider>
+      <MemoryRouter>
+        <Provider store={store}>
+          {activeControllerId ? (
+            <ActiveControllerProvider profileId={activeControllerId}>
+              <DisplayOutputsPanel scope={scope} />
+            </ActiveControllerProvider>
+          ) : <DisplayOutputsPanel scope={scope} />}
+        </Provider>
+      </MemoryRouter>
     </GlobalInfoContext.Provider>,
   );
 
@@ -124,19 +126,13 @@ beforeEach(() => {
     outputIds: toggleControllerOutput(profile, outputs, outputId, assigned),
     outputsConfigured: true,
   }));
-  writeMirrorSource.mockReset().mockImplementation(async (
+  writeMirrorSelection.mockReset().mockImplementation(async (
     _db: unknown,
     _churchId: unknown,
     _destination: DisplayOutput,
     sourceId: string,
-    allowed: boolean,
-  ) => ({ configured: true, sourceIds: allowed ? [sourceId] : [], preferredSourceId: "" }));
-  writePreferredMirror.mockReset().mockImplementation(async (
-    _db: unknown,
-    _churchId: unknown,
-    _destination: DisplayOutput,
-    sourceId: string,
-  ) => ({ configured: true, sourceIds: [sourceId], preferredSourceId: sourceId }));
+    _outputs: DisplayOutput[],
+  ) => ({ configured: true, sourceIds: sourceId ? [sourceId] : [], preferredSourceId: sourceId }));
   showToast.mockClear();
 });
 
@@ -159,18 +155,22 @@ describe("DisplayOutputsPanel", () => {
     expect(writeDisplayOutputs).not.toHaveBeenCalled();
   });
 
-  it("offers cross-profile Projector and Monitor sources and excludes Stream", () => {
+  it("offers one compatible mirror source at a time, including other render profiles", async () => {
+    const user = userEvent.setup();
     renderPanel(createStore());
-
-    expect(
-      screen.getByRole("switch", { name: "Allow Main to mirror Stage (Monitor)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("switch", { name: "Allow Stage to mirror Main (Projector)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("switch", { name: "Allow Stream to mirror Main (Projector)" }),
-    ).not.toBeInTheDocument();
+    const sourceSelect = screen.getAllByRole("combobox", { name: "Mirror source:" })[0];
+    await user.click(sourceSelect);
+    expect(screen.getByRole("option", { name: "Stage" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Stream" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Stage" }));
+    expect(writeMirrorSelection).toHaveBeenCalledWith(
+      expect.anything(),
+      "church",
+      expect.objectContaining({ id: "projector" }),
+      "monitor",
+      expect.any(Array),
+    );
+    expect(screen.getAllByRole("combobox", { name: "Mirror source:" })[0]).toHaveTextContent("Stage");
   });
 
   it("lets the operator pick which screen hosts the discussion board", async () => {
@@ -196,34 +196,27 @@ describe("DisplayOutputsPanel", () => {
     expect(writeDisplayOutputs).toHaveBeenCalled();
   });
 
-  it("includes supported pull display types in the all-displays view", () => {
-    renderPanel(createStore());
+  it("keeps pull and unassigned display management in the separate registry view", () => {
+    renderPanel(createStore(), "presentation", "full", "registry");
     expect(screen.getByDisplayValue("Credits")).toBeInTheDocument();
     expect(screen.getAllByText(/Pull display.*not assigned to a controller/).length).toBeGreaterThan(0);
   });
 
-  it("opens on the active controller's assignments and keeps mirror sources church-wide", () => {
-    const store = createStore();
-    store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["monitor"] }));
-    renderPanel(store, "ctrl_visual");
-
-    expect(screen.getByRole("radio", { name: "This controller" })).toBeChecked();
-    expect(screen.getByDisplayValue("Stage")).toBeInTheDocument();
-    expect(screen.queryByDisplayValue("Main")).not.toBeInTheDocument();
-    expect(screen.queryByDisplayValue("Credits")).not.toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Allow Stage to mirror Main (Projector)" })).toBeInTheDocument();
-  });
-
-  it("shows the church-wide registry after selecting All displays", async () => {
+  it("shows only the active controller's assigned displays while retaining church-wide source choices", async () => {
     const user = userEvent.setup();
     const store = createStore();
     store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["monitor"] }));
     renderPanel(store, "ctrl_visual");
 
-    await user.click(screen.getByRole("radio", { name: "All displays" }));
-    expect(screen.getByDisplayValue("Main")).toBeInTheDocument();
     expect(screen.getByDisplayValue("Stage")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("Credits")).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("Main")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("Credits")).not.toBeInTheDocument();
+    expect(screen.queryByRole("radio", { name: /controller|all displays/i })).not.toBeInTheDocument();
+    const sourceSelect = screen.getByRole("combobox", { name: "Mirror source:" });
+    await user.click(sourceSelect);
+    expect(screen.getByRole("option", { name: "Main" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("link", { name: "Manage church display registry" })).toHaveAttribute("href", "/controller/display-registry");
   });
 
   it("shows the screen link an operator opens on the second machine", () => {
@@ -262,13 +255,11 @@ describe("DisplayOutputsPanel", () => {
     expect(store.getState().presentation.outputs[added!.id]).toBeDefined();
   });
 
-  it("preselects the active controller and persists the initial assignment", async () => {
+  it("automatically assigns a new display to the active controller", async () => {
     const user = userEvent.setup();
     const store = createStore();
     renderPanel(store, "ctrl_visual");
-    const assignmentGroup = screen.getByRole("group", { name: "Initial controller assignment" });
-    const visualAssignment = within(assignmentGroup).getByRole("switch", { name: /Visual Technician/ });
-    expect(visualAssignment).toBeChecked();
+    expect(screen.queryByRole("group", { name: "Initial controller assignment" })).not.toBeInTheDocument();
     await user.type(screen.getByLabelText("New display name"), "Lobby");
     await user.click(screen.getByRole("button", { name: "Add" }));
     const added = store.getState().displayOutputs.list.find((output) => output.name === "Lobby");
@@ -277,16 +268,19 @@ describe("DisplayOutputsPanel", () => {
     expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).toContain(added!.id);
   });
 
-  it("assigns and unassigns an existing display from its card", async () => {
+  it("keeps a display created in the church registry unassigned", async () => {
     const user = userEvent.setup();
     const store = createStore();
-    renderPanel(store);
-    const assignment = screen.getByRole("switch", { name: "Visual Technician controls Main" });
-    expect(assignment).not.toBeChecked();
-    await user.click(assignment);
-    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).toContain("projector"));
-    await user.click(assignment);
-    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).not.toContain("projector"));
+    renderPanel(store, "presentation", "full", "registry");
+
+    await user.type(screen.getByLabelText("New display name"), "Registry Lobby");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+
+    const added = store.getState().displayOutputs.list.find((output) => output.name === "Registry Lobby");
+    await waitFor(() => expect(writeDisplayOutputs).toHaveBeenCalled());
+    expect(added).toBeDefined();
+    expect(writeAssignment).not.toHaveBeenCalled();
+    expect(store.getState().controllerProfiles.list.every((profile) => !profile.outputIds.includes(added!.id))).toBe(true);
   });
 
   it("assigns an existing display without creating a duplicate", async () => {
@@ -301,6 +295,18 @@ describe("DisplayOutputsPanel", () => {
     expect(store.getState().displayOutputs.list.filter((output) => output.id === "projector")).toHaveLength(1);
   });
 
+  it("keeps an unassigned registry display discoverable through Assign existing", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    renderPanel(store, "ctrl_visual");
+    const select = screen.getByRole("combobox", { name: "Existing display:" });
+    await user.click(select);
+    expect(screen.getByRole("option", { name: /Unassigned.*Projector/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: /Unassigned.*Projector/ }));
+    await user.click(screen.getByRole("button", { name: "Assign existing" }));
+    await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).toContain("out_unassigned"));
+  });
+
   it("removes an assignment without deleting the church display", async () => {
     const user = userEvent.setup();
     const store = createStore();
@@ -310,6 +316,29 @@ describe("DisplayOutputsPanel", () => {
 
     await waitFor(() => expect(store.getState().controllerProfiles.list.find((profile) => profile.id === "ctrl_visual")?.outputIds).not.toContain("projector"));
     expect(store.getState().displayOutputs.list.some((output) => output.id === "projector")).toBe(true);
+  });
+
+  it("shows other controllers using a shared display as read-only context", () => {
+    const store = createStore();
+    store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["projector"] }));
+    renderPanel(store, "presentation");
+    expect(screen.getByText("Also used by Visual Technician. Display settings are shared.")).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: /controls Main/i })).not.toBeInTheDocument();
+  });
+
+  it("warns before deleting a church-wide display shared with another controller", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    store.dispatch(setControllerProfileOutputs({ id: "presentation", outputIds: ["projector", "monitor", "stream", "out_unassigned"] }));
+    store.dispatch(setControllerProfileOutputs({ id: "ctrl_visual", outputIds: ["out_unassigned"] }));
+    renderPanel(store, "presentation");
+
+    await user.click(screen.getByRole("button", { name: "Delete Unassigned church-wide" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete display church-wide" });
+    expect(dialog).toHaveTextContent("This display is also assigned to Visual Technician");
+    expect(store.getState().displayOutputs.list.some((output) => output.id === "out_unassigned")).toBe(true);
+    await user.click(within(dialog).getByRole("button", { name: "Delete display" }));
+    await waitFor(() => expect(store.getState().displayOutputs.list.some((output) => output.id === "out_unassigned")).toBe(false));
   });
 
   it("hides an output from controllers without deleting it", async () => {
@@ -332,8 +361,8 @@ describe("DisplayOutputsPanel", () => {
     expect(stream).toBeDefined();
   });
 
-  it("offers a drag handle for every display row", () => {
-    renderPanel(createStore());
+  it("keeps registry reordering available in the church registry manager", () => {
+    renderPanel(createStore(), "presentation", "full", "registry");
 
     expect(
       screen.getByRole("button", { name: "Reorder Stage" }),
@@ -364,7 +393,7 @@ describe("DisplayOutputsPanel", () => {
         },
       } }),
     );
-    renderPanel(store);
+    renderPanel(store, "presentation", "full", "registry");
 
     await user.click(
       screen.getByRole("button", { name: "Delete Lobby church-wide" }),
@@ -454,18 +483,14 @@ describe("DisplayOutputsPanel", () => {
           finishFirstWrite = resolve;
         }),
     );
-    renderPanel(store);
-    const lobbyRow = screen.getAllByRole("listitem")[4];
-
-    fireEvent.change(within(lobbyRow).getByLabelText("Clock size for Lobby"), {
+    renderPanel(store, "presentation", "full", "registry");
+    fireEvent.change(screen.getByLabelText("Clock size for Lobby"), {
       target: { value: "80" },
     });
     await act(async () => jest.advanceTimersByTime(500));
     expect(writeDisplayOutputs).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(
-      within(lobbyRow).getByRole("button", { name: "Delete Lobby church-wide" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete Lobby church-wide" }));
     fireEvent.click(
       within(screen.getByRole("dialog", { name: "Delete display church-wide" })).getByRole(
         "button",
