@@ -10,6 +10,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE_PATH || "playwright")
 const root = process.cwd();
 const outDir = resolve(root, "node_modules/.cache/song-library-responsive-build");
 const screenshotDir = resolve(root, "node_modules/.cache/song-library-responsive-screenshots");
+const controllerScreenshotDir = resolve(root, "e2e/visual-review/controller-editor");
 const waitForOpenDialog = (page) => page.waitForFunction(() => {
   const dialogs = Array.from(document.querySelectorAll(
     '[data-slot="dialog-content"][data-state="open"], [data-slot="sheet-content"][data-state="open"]',
@@ -30,6 +31,7 @@ const viteOptions = {
 };
 
 await mkdir(screenshotDir, { recursive: true });
+await mkdir(controllerScreenshotDir, { recursive: true });
 await build(viteOptions);
 const server = await preview({
   ...viteOptions,
@@ -415,17 +417,42 @@ try {
   await editorPage.setViewportSize({ width: 390, height: 844 });
 
   await editorPage.getByRole("tab", { name: "Order" }).click();
-  await editorPage.getByText("Chorus occurrence 1", { exact: true }).waitFor();
-  await editorPage.getByText("Chorus occurrence 2", { exact: true }).waitFor();
+  const firstChorus = editorPage.getByRole("button", { name: "Reorder Chorus, occurrence 1" });
+  const secondChorus = editorPage.getByRole("button", { name: "Reorder Chorus, occurrence 2" });
+  await firstChorus.waitFor();
+  await secondChorus.waitFor();
+  assert.equal(await editorPage.getByText(/Chorus occurrence \d/).count(), 0, "repeated sections do not add visible explanatory rows");
   await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-order-repeated-chorus-390.png"), fullPage: true });
-  await editorPage.getByRole("button", { name: "Move Chorus, occurrence 2 down" }).click();
-  assert.equal(await editorPage.getByRole("button", { name: "Move Chorus, occurrence 1 up" }).isDisabled(), false);
+  assert.equal(await secondChorus.getAttribute("aria-roledescription"), "sortable", "the whole row exposes an accessible sortable control");
+  const secondChorusBounds = await secondChorus.boundingBox();
+  const bridgeBounds = await editorPage.getByRole("button", { name: "Reorder Bridge, occurrence 1" }).boundingBox();
+  assert(secondChorusBounds && bridgeBounds, "sortable song order rows are visible for pointer dragging");
+  await editorPage.mouse.move(secondChorusBounds.x + secondChorusBounds.width / 2, secondChorusBounds.y + secondChorusBounds.height / 2);
+  await editorPage.mouse.down();
+  await editorPage.mouse.move(bridgeBounds.x + bridgeBounds.width / 2, bridgeBounds.y + bridgeBounds.height / 2, { steps: 8 });
+  await editorPage.mouse.up();
+  await editorPage.waitForFunction(() => {
+    const rowNames = Array.from(document.querySelectorAll("#song-sections-list > li"))
+      .map((row) => row.querySelector("button[aria-roledescription='sortable']")?.textContent?.trim());
+    return JSON.stringify(rowNames) === JSON.stringify(["Verse 1", "Chorus", "Bridge", "Chorus"]);
+  });
+  assert.equal(
+    await editorPage.getByRole("button", { name: "Reorder Verse 1, occurrence 1" }).getAttribute("aria-current"),
+    "step",
+    "sorting a different occurrence keeps the selected section selected",
+  );
+  const orderRows = editorPage.locator("#song-sections-list > li");
+  assert.deepEqual(await orderRows.locator("button[aria-roledescription='sortable']").allTextContents(), [
+    "Verse 1", "Chorus", "Bridge", "Chorus",
+  ], "pointer sorting moves only the selected repeated occurrence");
   await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-order-reordered-390.png"), fullPage: true });
+  await editorPage.getByRole("button", { name: "Reorder Verse 1, occurrence 1" }).click();
   await editorPage.getByRole("button", { name: "Remove Chorus, occurrence 2 from song order" }).click();
+  assert.equal(await editorPage.getByRole("button", { name: "Reorder Verse 1, occurrence 1" }).getAttribute("aria-current"), "step", "removing another occurrence preserves the selected row");
   await editorPage.getByRole("tab", { name: "Lyrics" }).click();
   assert.equal(await editorPage.getByRole("textbox", { name: "Lyrics for Chorus" }).count(), 1, "removing an order occurrence keeps the underlying chorus lyrics");
 
-  await editorPage.getByRole("button", { name: "Arrangements" }).click();
+  await editorPage.getByRole("button", { name: "Manage arrangements" }).click();
   const arrangementManager = editorPage.getByRole("dialog", { name: "Manage arrangements" });
   await arrangementManager.waitFor();
   await waitForOpenDialog(editorPage);
@@ -442,12 +469,13 @@ try {
   await createArrangement.getByLabel("Paste lyrics").fill("Verse 1\nQuiet service lyrics.");
   await createArrangement.getByRole("button", { name: "Create arrangement" }).click();
   await editorPage.getByRole("dialog", { name: "Create arrangement" }).waitFor({ state: "hidden" });
+  await editorPage.getByText(/Editing a non-default arrangement.*Default: Acoustic Gathering/).waitFor();
 
   const editorArrangementSelect = editorPage.getByRole("combobox", { name: "Arrangement to edit" });
   const arrangementSwitchStartedAt = performance.now();
   await editorArrangementSelect.click();
   await editorPage.getByRole("option", { name: /Acoustic Gathering/ }).click();
-  await editorPage.getByText("Default: Acoustic Gathering", { exact: false }).waitFor();
+  await editorPage.getByText(/Editing a non-default arrangement.*Default: Acoustic Gathering/).waitFor({ state: "hidden" });
   const arrangementSwitchMs = Math.round(performance.now() - arrangementSwitchStartedAt);
   await editorPage.getByRole("tab", { name: "Lyrics" }).click();
   await editorPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).click();
@@ -458,7 +486,7 @@ try {
   await editorPage.screenshot({ path: resolve(screenshotDir, "song-editor-preview-390.png"), fullPage: true });
 
   await editorPage.getByRole("tab", { name: "Lyrics" }).click();
-  await editorPage.getByRole("button", { name: "Section tools" }).click();
+  await editorPage.getByRole("button", { name: "Add section" }).click();
   await editorPage.getByRole("button", { name: "Import from song" }).click();
   await editorPage.getByRole("dialog", { name: "Import sections from song" }).waitFor();
   await waitForOpenDialog(editorPage);
@@ -517,8 +545,9 @@ try {
   await delayedPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?editor=1&save=delay");
   await delayedPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).fill("Delayed save remains editable and protected.");
   await delayedPage.getByRole("button", { name: "Save", exact: true }).click();
-  await delayedPage.getByText("Saving song...", { exact: true }).waitFor();
-  assert.equal(await delayedPage.getByRole("button", { name: "Saving", exact: true }).isDisabled(), true, "pending save cannot be submitted again");
+  const pendingSaveButton = delayedPage.getByRole("button", { name: "Saving", exact: true });
+  await pendingSaveButton.waitFor();
+  assert.equal(await pendingSaveButton.isDisabled(), true, "pending save cannot be submitted again");
   assert.equal(await delayedPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).isDisabled(), true, "lyrics stay fixed to the save snapshot while it is pending");
   await delayedPage.screenshot({ path: resolve(screenshotDir, "song-editor-saving-390.png"), fullPage: true });
   await delayedPage.getByText("Saved on this device", { exact: true }).waitFor();
@@ -564,6 +593,81 @@ try {
   await conflictReview.getByRole("button", { name: "Keep editing my draft" }).click();
   assert.equal(await conflictPage.getByRole("textbox", { name: "Lyrics for Verse 1" }).inputValue(), "Local words stay available after a conflict.", "conflict review preserves the local draft");
   await conflictContext.close();
+
+  const controllerPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  controllerPage.on("pageerror", (error) => pageErrors.push(error.message));
+  await controllerPage.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?controller-editor=1&access=full");
+  const controllerEditorSurface = controllerPage.getByTestId("lyrics-editor-surface");
+  const controllerToolbar = controllerPage.getByTestId("controller-toolbar-region");
+  await controllerEditorSurface.waitFor();
+  await controllerPage.getByRole("button", { name: /Reorder Bridge for the Long Responsive Song Order Preview/ }).waitFor();
+  assert.equal(await controllerToolbar.getAttribute("class"), "hidden", "the presentation controller toolbar is hidden while its lyrics editor is open");
+
+  const desktopOrderRow = controllerPage.getByRole("button", { name: /Reorder Bridge for the Long Responsive Song Order Preview/ });
+  const desktopSectionName = desktopOrderRow.locator("[title='Bridge for the Long Responsive Song Order Preview']");
+  const desktopNameBounds = await desktopSectionName.boundingBox();
+  assert(desktopNameBounds && desktopNameBounds.width >= 80, "the desktop sidebar gives a long section name useful readable width");
+  const desktopPanelBounds = await controllerEditorSurface.boundingBox();
+  assert(desktopPanelBounds && desktopPanelBounds.y === 0 && desktopPanelBounds.height >= 890, "the controller editor fills the desktop viewport after the toolbar is removed");
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-desktop-1440x900.png") });
+
+  await controllerPage.setViewportSize({ width: 390, height: 844 });
+  await controllerPage.getByRole("tab", { name: "Lyrics" }).waitFor();
+  assert.equal(await controllerPage.getByRole("button", { name: "Reorder Chorus, occurrence 1" }).count(), 0, "mobile begins focused on lyrics rather than order rows");
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-lyrics-390x844.png") });
+  await controllerPage.getByRole("combobox", { name: "Arrangement to edit" }).click();
+  await controllerPage.getByRole("option", { name: /Acoustic/ }).click();
+  await controllerPage.getByRole("button", { name: "Manage arrangements" }).click();
+  const controllerArrangementManager = controllerPage.getByRole("dialog", { name: "Manage arrangements" });
+  await controllerArrangementManager.waitFor();
+  await waitForOpenDialog(controllerPage);
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-arrangements-390x844.png") });
+  await controllerPage.keyboard.press("Escape");
+  await controllerPage.getByRole("combobox", { name: "Arrangement to edit" }).click();
+  await controllerPage.getByRole("option", { name: /Original/ }).click();
+  await controllerPage.getByRole("tab", { name: "Order" }).click();
+  await controllerPage.getByRole("button", { name: "Reorder Chorus, occurrence 1" }).waitFor();
+  await controllerPage.getByRole("button", { name: "Reorder Chorus, occurrence 2" }).waitFor();
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-order-390x844.png") });
+
+  for (const { width, height, screenshot } of [
+    { width: 320, height: 844, screenshot: "controller-editor-320x844.png" },
+    { width: 768, height: 1024, screenshot: "controller-editor-tablet-768x1024.png" },
+    { width: 844, height: 390, screenshot: "controller-editor-landscape-844x390.png" },
+    { width: 1440, height: 900, screenshot: null },
+  ]) {
+    await controllerPage.setViewportSize({ width, height });
+    await controllerPage.waitForTimeout(100);
+    assert.equal(await controllerPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, `controller editor has no horizontal overflow at ${width}x${height}`);
+    assert.equal(await controllerToolbar.getAttribute("class"), "hidden", `controller toolbar stays hidden at ${width}x${height}`);
+    if (width < 1024) {
+      await controllerPage.getByRole("tab", { name: "Lyrics" }).waitFor();
+    }
+    if (screenshot) {
+      await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, screenshot) });
+    }
+  }
+  await controllerPage.setViewportSize({ width: 390, height: 500 });
+  await controllerPage.getByRole("tab", { name: "Order" }).click();
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-editor-keyboard-390x500.png") });
+  assert.equal(await controllerPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false, "the controller editor remains usable in a keyboard-reduced viewport");
+
+  const controllerStateProbe = controllerPage.getByTestId("controller-editor-state");
+  const stateBeforeClose = JSON.parse(await controllerStateProbe.textContent());
+  await controllerPage.getByRole("button", { name: "Close lyrics editor" }).click();
+  await controllerEditorSurface.waitFor({ state: "hidden" });
+  await controllerPage.waitForFunction(() => !document.querySelector("[data-testid=controller-toolbar-region]")?.classList.contains("hidden"));
+  const stateAfterClose = JSON.parse(await controllerStateProbe.textContent());
+  assert.deepEqual(stateAfterClose, {
+    ...stateBeforeClose,
+    isLyricsEditorOpen: false,
+  }, "closing the editor restores the toolbar without changing the selected item or live output flags");
+  assert.equal(await controllerPage.getByTestId("controller-toolbar-region").isVisible(), true, "the controller toolbar returns immediately after close");
+  const restoredToolbarText = await controllerToolbar.innerText();
+  assert(restoredToolbarText.includes("Configurations"), "the restored production toolbar controls render after the editor closes");
+  assert(!restoredToolbarText.includes("This section could not load"), "the restored toolbar does not show its error fallback");
+  await controllerPage.screenshot({ path: resolve(controllerScreenshotDir, "controller-toolbar-restored-1440x900.png") });
+  await controllerPage.close();
 
   console.log(`Editor fixture timings: open ${editorOpenMs}ms, typing state ${typingResponseMs}ms, arrangement switch ${arrangementSwitchMs}ms, preview ready ${previewReadyMs}ms (headless Chromium fixture; not a device benchmark).`);
 

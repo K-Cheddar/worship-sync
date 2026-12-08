@@ -1,7 +1,7 @@
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { loadSong } from "../../utils/songPersistence";
 import Button from "../../components/Button/Button";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useSelector, useDispatch } from "../../hooks";
 import { setIsLyricsEditorOpen } from "../../store/itemSlice";
@@ -13,6 +13,7 @@ import type { ItemContentOwner } from "../../types";
 import { getActiveContentDatabaseOwner } from "../../store/deferredItemMutations";
 import type { SongV2WriteResumeRecord } from "../../utils/songV2Writer";
 import { OverlayPortalProvider, useOverlayPortalContainer } from "../../components/FloatingWindow/FloatingWindowPortalContext";
+import { FocusedLyricsEditorContext } from "../../components/ControllerPageShell/FocusedLyricsEditorContext";
 
 const sameContentOwner = (left: ItemContentOwner | null, right: ItemContentOwner | null) =>
   Boolean(left && right && left.scopeId === right.scopeId &&
@@ -76,6 +77,14 @@ const LyricsEditor = ({ song = null, isOpen, canEdit = true, onClose, onSaveLyri
   const editorIsOpen = isLibraryEditor
     ? Boolean(isOpen) || savePending || parentDismissBlockedRef.current
     : controllerIsEditMode;
+  const focusedLyricsEditorContext = useContext(FocusedLyricsEditorContext);
+  const focusedLyricsEditorId = useId();
+  useLayoutEffect(() => {
+    if (!editorIsOpen || !focusedLyricsEditorContext) return;
+    focusedLyricsEditorContext.setEditorOpen(focusedLyricsEditorId, true);
+    return () =>
+      focusedLyricsEditorContext.setEditorOpen(focusedLyricsEditorId, false);
+  }, [editorIsOpen, focusedLyricsEditorContext, focusedLyricsEditorId]);
   const parentDismissBlocked = parentDismissBlockedRef.current;
   const recoveryOwner: ItemContentOwner | null = getActiveContentDatabaseOwner();
   const sessionOwnerRef = useRef<ItemContentOwner | null>(null);

@@ -130,6 +130,7 @@ const Controller = () => {
       startupInfo={startupInfo}
       subscribeToStartupActivity={subscribeToStartupActivity}
       scrollbarWidth={scrollbarWidth}
+      hideToolbar={isLyricsEditorOpen}
       onRootClick={handleElementClick}
       layoutRef={layoutRef}
     >

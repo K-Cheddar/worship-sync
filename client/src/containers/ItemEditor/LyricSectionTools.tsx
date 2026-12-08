@@ -268,24 +268,19 @@ const LyricSectionTools = ({
 
   if (collapsible) {
     return (
-      <div className="shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black/35 shadow-sm">
+      <div className="shrink-0">
         <button
           type="button"
           disabled={disabled}
-          className="flex min-h-12 w-full touch-manipulation items-center justify-between gap-2 px-3 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/40"
+          className="flex min-h-10 w-full touch-manipulation items-center justify-between gap-2 rounded-md border border-gray-600 bg-gray-900/70 px-3 py-1.5 text-left text-sm font-medium text-gray-100 outline-none hover:bg-gray-800 focus-visible:ring-2 focus-visible:ring-cyan-500/40"
           aria-expanded={expanded}
           aria-controls={expandablePanelId}
+          aria-label="Add section"
           onClick={() => setExpanded((open) => !open)}
         >
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-semibold text-gray-100">
-              Section tools
-            </span>
-            <span className="block truncate text-xs text-gray-400">
-              {expanded
-                ? "Tap to hide"
-                : "Add sections, import, song order"}
-            </span>
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            <Plus className="size-4 shrink-0 text-cyan-300" aria-hidden />
+            <span>Add section</span>
           </span>
           <ChevronDown
             className={cn(
@@ -298,11 +293,8 @@ const LyricSectionTools = ({
         {expanded ? (
           <div
             id={expandablePanelId}
-            className="flex flex-col gap-3 border-t border-white/10 p-3"
+            className="mt-2 flex flex-col gap-2 rounded-md border border-white/10 bg-black/30 p-2"
           >
-            <p className="text-xs text-gray-400">
-              Add blank sections or import from another song.
-            </p>
             {orderToggleAndActions}
           </div>
         ) : null}

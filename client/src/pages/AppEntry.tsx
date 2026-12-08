@@ -69,6 +69,9 @@ const AppEntry = () => {
   const location = useLocation();
   const context = useContext(GlobalInfoContext);
   const capabilities = getPlatformCapabilities();
+  const canCreateChurch = isCreateChurchUiEnabled();
+  const hasLinkAction = capabilities.displayOutputs;
+  const setupActionCount = Number(hasLinkAction) + Number(canCreateChurch);
   const [entryStep, setEntryStep] = useState<EntryStep>("landing");
   const [isRetryingAuthConnection, setIsRetryingAuthConnection] =
     useState(false);
@@ -383,26 +386,29 @@ const AppEntry = () => {
               >
                 More ways to get started
               </h2>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                {capabilities.displayOutputs ? (
-                  <Button
-                    component="button"
-                    type="button"
-                    variant="secondary"
-                    svg={KeyRound}
-                    iconSize="sm"
-                    gap="gap-2"
-                    className="w-full justify-center"
-                    disabled={isServerBackedModeDisabled}
-                    onClick={() => {
-                      setEntryStep("link");
-                    }}
-                  >
-                    Link with code
-                  </Button>
-                ) : null}
-                {isCreateChurchUiEnabled() ? (
-                  <div className="sm:col-span-2">
+              {setupActionCount > 0 ? (
+                <div
+                  data-testid="setup-actions"
+                  className={`mt-3 grid grid-cols-1 gap-3 ${setupActionCount > 1 ? "sm:grid-cols-2" : "sm:grid-cols-1"}`}
+                >
+                  {hasLinkAction ? (
+                    <Button
+                      component="button"
+                      type="button"
+                      variant="secondary"
+                      svg={KeyRound}
+                      iconSize="sm"
+                      gap="gap-2"
+                      className="w-full justify-center"
+                      disabled={isServerBackedModeDisabled}
+                      onClick={() => {
+                        setEntryStep("link");
+                      }}
+                    >
+                      Link with code
+                    </Button>
+                  ) : null}
+                  {canCreateChurch ? (
                     <Button
                       component="link"
                       to="/login?createChurch=1"
@@ -416,9 +422,9 @@ const AppEntry = () => {
                     >
                       Create church
                     </Button>
-                  </div>
-                ) : null}
-              </div>
+                  ) : null}
+                </div>
+              ) : null}
               {connectionNotice ? (
                 <div className="mt-3">{connectionNotice}</div>
               ) : null}

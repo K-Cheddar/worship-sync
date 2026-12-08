@@ -8,14 +8,24 @@ import FilteredItems from "../src/components/FilteredItems/FilteredItems";
 import AddSongToServicePlanDialog from "../src/pages/Services/AddSongToServicePlanDialog";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext } from "../src/context/globalInfo";
+import { ToastProvider } from "../src/context/toastContext";
 import { PresentationControllerModeProvider } from "../src/context/presentationControllerMode";
+import { ActiveControllerProvider } from "../src/context/activeController";
+import ControllerPageShell from "../src/components/ControllerPageShell/ControllerPageShell";
 import PrimaryNavigation from "../src/components/PrimaryNavigation/PrimaryNavigation";
 import Button from "../src/components/Button/Button";
 import CreateItem from "../src/containers/CreateItem/CreateItem";
 import LyricsEditor from "../src/containers/ItemEditor/LyricsEditor";
+import { itemSlice, setIsLyricsEditorOpen } from "../src/store/itemSlice";
+import { useSelector } from "../src/hooks";
+import { PRESENTATION_CONTROLLER_ID } from "../src/utils/controllerProfiles";
 import { controllerProfilesSlice } from "../src/store/controllerProfilesSlice";
 import { createItemSlice } from "../src/store/createItemSlice";
 import { displayOutputsSlice } from "../src/store/displayOutputsSlice";
+import { autosaveIndicatorSlice } from "../src/store/autosaveIndicatorSlice";
+import { overlaySlice } from "../src/store/overlaySlice";
+import { overlaysSlice } from "../src/store/overlaysSlice";
+import { overlayTemplatesSlice } from "../src/store/overlayTemplatesSlice";
 import { preferencesSlice } from "../src/store/preferencesSlice";
 import type { DBItem, LibraryUsageContext } from "../src/types";
 import type { LibraryFilter } from "../src/store/itemLibraryUiSlice";
@@ -88,6 +98,55 @@ const timerDoc = { _id: "responsive-timer", name: "Five minute timer", type: "ti
 const docs = [...songDocs, customDoc, timerDoc];
 const serviceItems = docs.map(({ _id, name, type }) => ({ _id, name, type, listId: `${_id}-row` }));
 const editorFixtureMode = new URLSearchParams(window.location.search).get("editor") === "1";
+const controllerEditorFixtureMode = new URLSearchParams(window.location.search).get("controller-editor") === "1";
+const controllerEditorSong = {
+  _id: "controller-editor-song",
+  docType: "item",
+  type: "song",
+  name: "Grace for Every Season",
+  selectedArrangement: 0,
+  selectedSlide: 1,
+  selectedBox: 1,
+  isLyricsEditorOpen: true,
+  shouldSendTo: { projector: true, monitor: true, stream: true },
+  slides: [],
+  arrangements: [{
+    id: "controller-editor-original",
+    name: "Original",
+    formattedLyrics: [
+      { id: "controller-verse", type: "Verse", name: "Verse 1", words: "When morning breaks across the hills,\nYour mercy meets us where we are.", slideSpan: 1 },
+      { id: "controller-chorus", type: "Chorus", name: "Chorus", words: "Grace for every season,\nHope for every day.", slideSpan: 1 },
+      { id: "controller-long-bridge", type: "Bridge", name: "Bridge for the Long Responsive Song Order Preview", words: "In every language, every place,\nWe lift one song of thanks.", slideSpan: 1 },
+    ],
+    songOrder: [
+      { id: "controller-order-verse", name: "Verse 1" },
+      { id: "controller-order-chorus-one", name: "Chorus" },
+      { id: "controller-order-chorus-two", name: "Chorus" },
+      { id: "controller-order-long-bridge", name: "Bridge for the Long Responsive Song Order Preview" },
+    ],
+    slides: [{
+      id: "controller-preview-slide",
+      name: "Verse 1",
+      type: "Verse",
+      boxes: [
+        { id: "controller-preview-background", words: "", width: 1920, height: 1080 },
+        { id: "controller-preview-words", words: "When morning breaks across the hills", width: 1920, height: 1080, fontSize: 42, fontColor: "#ffffff", transparent: true },
+      ],
+    }],
+  }, {
+    id: "controller-editor-acoustic",
+    name: "Acoustic",
+    formattedLyrics: [
+      { id: "controller-acoustic-verse", type: "Verse", name: "Verse 1", words: "A quieter melody, the same words together.", slideSpan: 1 },
+    ],
+    songOrder: [{ id: "controller-acoustic-order-verse", name: "Verse 1" }],
+    slides: [],
+  }],
+} as DBItem;
+const controllerEditorItem = {
+  ...itemSlice.getInitialState(),
+  ...controllerEditorSong,
+} as DBItem;
 const createSyntheticSongs = (count: number): DBItem[] => Array.from({ length: count }, (_, index) => ({
   _id: `synthetic-song-${index + 1}`,
   docType: "item",
@@ -119,12 +178,14 @@ const store = configureStore({
       songLibraryDiagnostics: [],
     }) => state,
     createItem: createItemSlice.reducer,
+    autosaveIndicator: autosaveIndicatorSlice.reducer,
     controllerProfiles: controllerProfilesSlice.reducer,
     displayOutputs: displayOutputsSlice.reducer,
     timers: (state = { timers: [], shouldUpdateTimers: false }) => state,
     undoable: (state = {
+      past: [],
       present: {
-        ...(editorFixtureMode ? { item: {
+        ...(controllerEditorFixtureMode ? { item: controllerEditorItem } : editorFixtureMode ? { item: {
           _id: "responsive-controller-song",
           type: "song",
           name: "Controller fixture song",
@@ -136,9 +197,24 @@ const store = configureStore({
           shouldSendTo: { projector: true, monitor: true, stream: true },
         } } : {}),
         itemList: { outlineOwnerKey: "responsive-fixture", loadedOutlineId: "responsive-outline" },
+                overlay: overlaySlice.getInitialState(),
+                overlays: overlaysSlice.getInitialState(),
+                overlayTemplates: overlayTemplatesSlice.getInitialState(),
         preferences: preferencesSlice.getInitialState(),
       },
-    }) => state,
+      future: [],
+    }, action) => {
+      if (action.type === setIsLyricsEditorOpen.type && state.present.item) {
+        return {
+          ...state,
+          present: {
+            ...state.present,
+            item: { ...state.present.item, isLyricsEditorOpen: action.payload },
+          },
+        };
+      }
+      return state;
+    },
   },
   middleware: (getDefaultMiddleware) => getDefaultMiddleware({ serializableCheck: false }),
 });
@@ -159,6 +235,14 @@ const database = {
 const globalInfo = {
   access: new URLSearchParams(window.location.search).get("access") || "music",
   churchId: "responsive-fixture-church",
+  churchName: "Fixture Community Church",
+  churchBranding: {
+    mission: "",
+    vision: "",
+    logos: { square: null, wide: null },
+    colors: [],
+  },
+  user: "Fixture operator",
   userId: "responsive-fixture-user",
   sessionKind: "human",
   database: "responsive-fixture",
@@ -173,7 +257,9 @@ const contentOwner = {
   churchId: "responsive-fixture-church",
   accountId: "responsive-fixture-user",
 };
-if (editorFixtureMode) setActiveContentDatabase(contentOwner, database as any);
+if (editorFixtureMode || controllerEditorFixtureMode) {
+  setActiveContentDatabase(contentOwner, database as any);
+}
 
 const responsiveEditorSong = {
   _id: "responsive-editor-song",
@@ -266,6 +352,66 @@ const ResponsiveControllerInfoProvider = ({ children }: { children: React.ReactN
     </ControllerInfoContext.Provider>
   );
 };
+
+const ControllerEditorWorkspace = () => {
+  const isLyricsEditorOpen = useSelector(
+    (state) => Boolean(state.undoable.present.item.isLyricsEditorOpen),
+  );
+  const controllerItem = useSelector((state) => state.undoable.present.item);
+
+  return (
+    <ActiveControllerProvider profileId={PRESENTATION_CONTROLLER_ID}>
+      <ControllerPageShell
+        user={globalInfo.user}
+        churchName={globalInfo.churchName}
+        dbProgress={100}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+        hideToolbar={isLyricsEditorOpen}
+      >
+        <div className="flex h-full min-h-0 w-full bg-homepage-canvas">
+          <aside className="hidden min-h-0 w-[15%] shrink-0 flex-col border-r-2 border-gray-500 bg-homepage-canvas p-3 lg:flex">
+            <h2 className="font-semibold">Service outline</h2>
+            <p className="mt-3 rounded-md bg-cyan-950/30 p-2 text-sm text-cyan-100">Grace for Every Season</p>
+          </aside>
+          <main className="relative flex min-h-0 min-w-0 w-[60%] flex-1 flex-col overflow-hidden">
+            <div className="flex h-full items-center justify-center text-gray-400">
+              Controller slide workspace
+            </div>
+          </main>
+          <aside className="hidden min-h-0 w-[25%] shrink-0 flex-col border-l-2 border-gray-500 bg-homepage-canvas p-3 lg:flex">
+            <h2 className="font-semibold">Media and outputs</h2>
+          </aside>
+          <output data-testid="controller-editor-state" className="sr-only">
+            {JSON.stringify({
+              id: controllerItem._id,
+              isLyricsEditorOpen: controllerItem.isLyricsEditorOpen,
+              selectedSlide: controllerItem.selectedSlide,
+              selectedBox: controllerItem.selectedBox,
+              shouldSendTo: controllerItem.shouldSendTo,
+            })}
+          </output>
+          <LyricsEditor />
+        </div>
+      </ControllerPageShell>
+    </ActiveControllerProvider>
+  );
+};
+
+const ControllerEditorFixture = () => (
+  <Provider store={store}>
+    <GlobalInfoContext.Provider value={globalInfo}>
+      <ToastProvider>
+        <ResponsiveControllerInfoProvider>
+          <PresentationControllerModeProvider>
+            <MemoryRouter initialEntries={["/controller"]}>
+              <ControllerEditorWorkspace />
+            </MemoryRouter>
+          </PresentationControllerModeProvider>
+        </ResponsiveControllerInfoProvider>
+      </ToastProvider>
+    </GlobalInfoContext.Provider>
+  </Provider>
+);
 
 const Fixture = () => {
   const standalone = standaloneContext;
@@ -396,8 +542,8 @@ const Fixture = () => {
   );
 };
 
-window.localStorage.setItem("worshipsync_presentation_controller_mode", standaloneContext ? "present" : "edit");
+window.localStorage.setItem("worshipsync_presentation_controller_mode", controllerEditorFixtureMode || !standaloneContext ? "edit" : "present");
 document.documentElement.classList.add("dark");
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-createRoot(root).render(<Fixture />);
+createRoot(root).render(controllerEditorFixtureMode ? <ControllerEditorFixture /> : <Fixture />);

@@ -242,6 +242,20 @@ const LyricsEditorPanel = ({
   const [saveErrorMessage, setSaveErrorMessage] = useState<string | null>(null);
   const [partialWritePending, setPartialWritePending] = useState(false);
   const [pendingSongV2Write, setPendingSongV2Write] = useState<SongV2WriteResumeRecord | null>(null);
+  const saveActionAriaLabel = isSaving
+    ? "Saving"
+    : pendingSongV2Write
+      ? "Resume interrupted save"
+      : partialWritePending
+        ? "Retry save"
+        : "Save";
+  const saveActionLabel = isSaving
+    ? "Saving"
+    : pendingSongV2Write
+      ? "Resume"
+      : partialWritePending
+        ? "Retry"
+        : "Save";
   const [mobilePreviewSlideIndex, setMobilePreviewSlideIndex] = useState(0);
   const [isConflictReviewOpen, setIsConflictReviewOpen] = useState(false);
   const [isLoadingConflictSong, setIsLoadingConflictSong] = useState(false);
@@ -1769,9 +1783,10 @@ const LyricsEditorPanel = ({
   return (
     <ErrorBoundary>
       <div
+        data-testid="lyrics-editor-surface"
         className={cn(
           "bg-homepage-canvas text-white flex h-full max-h-[100dvh] w-full flex-col overflow-hidden lg:border-r-2 border-gray-500",
-          isLibraryEditor ? "absolute inset-0 z-[70]" : "absolute left-0 z-30",
+          isLibraryEditor ? "absolute inset-0 z-[70]" : "absolute inset-0 z-30",
         )}
         style={{ paddingTop: "env(safe-area-inset-top)" }}
       >
@@ -1827,7 +1842,7 @@ const LyricsEditorPanel = ({
             />
           </div>
           {isMobile ? (
-            <div className="flex flex-col gap-2 border-t border-white/10 px-3 py-2">
+            <div className="flex flex-col gap-1 border-t border-white/10 px-3 py-1.5">
               <div className="flex items-end gap-2">
                 <Select
                   id="lyrics-editor-arrangement-select"
@@ -1848,47 +1863,61 @@ const LyricsEditorPanel = ({
                   contentTextColor="text-white"
                 />
                 <Button
+                  type="button"
+                  variant="secondary"
+                  className="min-h-11 shrink-0 justify-center px-2 text-xs"
+                  onClick={() => setIsArrangementManagerOpen(true)}
+                  aria-label="Manage arrangements"
+                  title="Manage arrangements"
+                >
+                  Manage
+                </Button>
+                <Button
                   variant="cta"
-                  className="min-h-11 shrink-0 justify-center gap-2 px-3"
+                  className="min-h-11 shrink-0 justify-center gap-1 px-2 text-xs"
                   svg={isSaving ? undefined : Save}
                   isLoading={isSaving}
-              disabled={!canSaveToLibrary || isSaving || !hasPendingChanges}
+                  disabled={!canSaveToLibrary || isSaving || !hasPendingChanges}
                   onClick={() => void save()}
+                  aria-label={saveActionAriaLabel}
+                  title={saveActionAriaLabel}
                 >
-                  {isSaving ? "Saving" : pendingSongV2Write ? "Resume interrupted save" : partialWritePending ? "Retry save" : "Save"}
+                  {saveActionLabel}
                 </Button>
               </div>
-              <div className="flex min-h-5 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs" aria-live="polite">
-                <span className="text-gray-300">
-                  {isLibraryEditor
-                    ? `Editing ${arrangementName}. Default: ${localArrangements[defaultArrangementIndex]?.name ?? "None"}`
-                    : `Current controller arrangement: ${arrangementName}`}
-                </span>
+              <div className="flex min-h-4 items-center justify-between gap-2 text-xs" aria-live="polite">
+                {isLibraryEditor && localSelectedArrangementId !== localDefaultArrangementId ? (
+                  <span className="min-w-0 truncate text-gray-400" title={`Default arrangement: ${localArrangements[defaultArrangementIndex]?.name ?? "None"}`}>
+                    Editing a non-default arrangement · Default: {localArrangements[defaultArrangementIndex]?.name ?? "None"}
+                  </span>
+                ) : null}
                 <span className={cn(
+                  "min-w-0 text-right",
                   saveFeedback === "error" || recoveryFeedback === "error" || recoveryFeedback === "conflict"
-                    ? "text-amber-200" : "text-gray-300",
+                    ? "text-amber-200"
+                    : "text-gray-300",
                 )}>
                   {isLibraryEditor && ownerStatus === "changed"
                     ? "Song library changed. Reopen this song before editing."
                     : isLibraryEditor && ownerStatus === "unavailable"
-                      ? "Song library is temporarily unavailable. Your existing draft is read-only until it returns."
+                      ? "Song library unavailable. Your existing draft is read-only until it returns."
                       : !canEdit && hasPendingChanges
-                    ? "Editing access changed - draft retained"
-                    : isSaving
-                      ? "Saving song..."
-                      : saveFeedback === "saved"
-                        ? "Saved on this device"
-                        : recoveryFeedback === "saving"
-                          ? "Saving draft on this device..."
-                          : recoveryFeedback === "saved"
-                            ? "Draft saved on this device"
-                            : recoveryFeedback === "conflict"
-                              ? "Recovery changed in another window; review draft"
-                              : recoveryFeedback === "error"
-                                ? "Couldn't save recovery draft"
-                                : hasPendingChanges
-                                  ? "Unsaved changes"
-                                  : ""}
+                        ? "Editing access changed · Draft retained"
+                        : isSaving
+                          ? "Saving"
+                          : saveFeedback === "saved"
+                            ? "Saved on this device"
+                            : recoveryFeedback === "saving"
+                              ? "Saving draft on this device"
+                              : recoveryFeedback === "saved"
+                                ? "Draft saved on this device"
+                                : recoveryFeedback === "conflict"
+                                  ? "Recovery changed in another window · Review draft"
+                                  : recoveryFeedback === "error"
+                                    ? "Recovery draft could not be saved"
+                                    : hasPendingChanges
+                                      ? "Unsaved changes"
+                                      : ""}
                 </span>
               </div>
               {saveFeedback === "error" && saveErrorMessage ? (
@@ -1958,49 +1987,22 @@ const LyricsEditorPanel = ({
             <main className="flex min-h-0 min-w-0 flex-1 flex-col">
               {mobilePanelTab === "lyrics" ? (
                 <section className="flex min-h-0 flex-1 flex-col gap-2">
-                  <div className="flex shrink-0 items-center gap-2">
-                    <div className="min-w-0 flex-1">
-                      <LyricSectionTools
-                        collapsible
-                        isMobile
-                        disabled={!canEditSession || isSaving || partialWritePending}
-                        addNewSectionsToSongOrder={addNewSectionsToSongOrder}
-                        onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
-                        onAddEmptySection={handleAddEmptySection}
-                        onOpenImportDrawer={() => setShowImportDrawer(true)}
-                        onAddMultipleSections={handleAddMultipleSections}
-                      />
-                    </div>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      className="min-h-11 shrink-0 justify-center"
-                      onClick={() => setIsArrangementManagerOpen(true)}
-                    >
-                      Arrangements
-                    </Button>
-                  </div>
-                  <div className="flex shrink-0 items-center justify-between gap-2 px-1">
-                    <h2 className="min-w-0 truncate text-lg font-semibold" title={arrangementName}>{arrangementName}</h2>
-                    <span className="shrink-0 text-xs text-gray-400">
-                      {isLibraryEditor
-                        ? localSelectedArrangementId === localDefaultArrangementId ? "Default arrangement" : "Editing arrangement"
-                        : "Controller arrangement"}
-                    </span>
-                  </div>
+                  <LyricSectionTools
+                    collapsible
+                    isMobile
+                    disabled={!canEditSession || isSaving || partialWritePending}
+                    addNewSectionsToSongOrder={addNewSectionsToSongOrder}
+                    onAddNewSectionsToSongOrderChange={setAddNewSectionsToSongOrder}
+                    onAddEmptySection={handleAddEmptySection}
+                    onOpenImportDrawer={() => setShowImportDrawer(true)}
+                    onAddMultipleSections={handleAddMultipleSections}
+                  />
                   <div className="min-h-0 flex-1 overflow-hidden rounded-lg">
                     {renderLyricBoxes()}
                   </div>
                 </section>
               ) : mobilePanelTab === "order" ? (
                 <section className="flex min-h-0 flex-1 flex-col">
-                  <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-lg font-semibold">{arrangementName} order</h2>
-                      <p className="text-xs text-gray-400">Each row is one performance occurrence.</p>
-                    </div>
-                    {selectedSection ? <span className="max-w-[45%] truncate text-right text-xs text-cyan-100">Selected: {selectedSection.name}</span> : null}
-                  </div>
                   <SongSections
                     songOrder={songOrder}
                     setSongOrder={updateSongOrder}
@@ -2076,7 +2078,7 @@ const LyricsEditorPanel = ({
                   ) : null}
                 </div>
               </section>
-              <section className="mr-4 flex min-h-0 max-w-56 shrink-0 flex-col gap-3 pt-4">
+              <section className="mr-4 flex min-h-0 max-w-56 shrink-0 flex-col gap-3 pt-4 pb-3">
                 <SongSections
                   songOrder={songOrder}
                   setSongOrder={updateSongOrder}
@@ -2085,10 +2087,10 @@ const LyricsEditorPanel = ({
                   onSelectedIndexChange={selectSongOrderOccurrence}
                   linkedSectionName={crossHighlightSource === "lyricBox" ? (selectedSection?.name ?? null) : null}
                 />
-                <div className="mt-4 flex justify-end gap-2 border-t border-gray-600 pt-4">
+                <div className="mt-auto flex justify-end gap-2 border-t border-gray-600 pt-3">
                   <Button
                     variant="secondary"
-                    className="min-h-11 flex-1 justify-center gap-2"
+                    className="min-h-9 min-w-0 flex-1 justify-center gap-1 px-2 py-1 text-xs leading-tight"
                     svg={X}
                     iconSize="sm"
                     onClick={onClose}
@@ -2097,13 +2099,15 @@ const LyricsEditorPanel = ({
                   </Button>
                   <Button
                     variant="cta"
-                    className="min-h-11 flex-1 justify-center gap-2"
+                    className="min-h-9 min-w-0 flex-1 justify-center gap-1 px-2 py-1 text-xs leading-tight"
                     svg={Save}
                     iconSize="sm"
                     onClick={() => void save()}
                     disabled={!canSaveToLibrary || isSaving || (isLibraryEditor && !hasPendingChanges)}
+                    aria-label={saveActionAriaLabel}
+                    title={saveActionAriaLabel}
                   >
-                    {isSaving ? "Saving" : pendingSongV2Write ? "Resume interrupted save" : partialWritePending ? "Retry save" : "Save"}
+                    {saveActionLabel}
                   </Button>
                 </div>
                 {isLibraryEditor && saveFeedback === "saved" ? (
@@ -2136,7 +2140,11 @@ const LyricsEditorPanel = ({
         >
           <div className="flex min-h-0 flex-col gap-3">
             <div className="flex items-center justify-between gap-3">
-              <p className="text-sm text-gray-300">Choose one to edit. Setting a default changes what opens for the song.</p>
+              <p className="text-sm text-gray-300">
+                {isLibraryEditor
+                  ? "Choose one to edit. Setting a default changes what opens for the song."
+                  : "Choose an arrangement to edit."}
+              </p>
               <Button
                 type="button"
                 variant="primary"

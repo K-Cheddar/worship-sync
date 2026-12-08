@@ -52,7 +52,7 @@ const SongSections = ({
     id: "song-sections-list",
   });
 
-  const sensors = useSensors();
+  const sensors = useSensors({ includeKeyboard: true });
 
   // TODO make this a Utility
   const onDragEnd = (event: DragEndEvent) => {
@@ -69,12 +69,6 @@ const SongSections = ({
     setSongOrder(updatedOrder);
     const selectedAfterMove = updatedOrder.findIndex(({ id: entryId }) => entryId === selectedId);
     setSelectedIndex(selectedAfterMove >= 0 ? selectedAfterMove : 0);
-  };
-
-  const moveOccurrence = (from: number, to: number) => {
-    if (disabled || to < 0 || to >= songOrder.length) return;
-    setSongOrder(arrayMove(songOrder, from, to));
-    setSelectedIndex(to);
   };
 
   const removeOccurrence = (index: number) => {
@@ -171,7 +165,6 @@ const SongSections = ({
               ) : (
                 <SortableContext items={songOrder.map(({ id }) => id)}>
                   {songOrder.map(({ id, name }, index) => {
-                    const section = currentSections.find(({ value }) => value === name);
                     const occurrenceNumber = songOrder
                       .slice(0, index + 1)
                       .filter((entry) => entry.name === name).length;
@@ -185,9 +178,6 @@ const SongSections = ({
                       setSelectedIndex={setSelectedIndex}
                       linkedSectionName={linkedSectionName}
                       occurrenceNumber={occurrenceNumber}
-                      totalCount={songOrder.length}
-                      sectionLabel={section?.label ?? name}
-                      onMove={moveOccurrence}
                       onRemove={removeOccurrence}
                       disabled={disabled}
                     />

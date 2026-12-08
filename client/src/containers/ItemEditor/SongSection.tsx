@@ -1,5 +1,5 @@
 import Button from "../../components/Button/Button";
-import { ArrowDown, ArrowUp, GripVertical, Trash2 } from "lucide-react";
+import { GripVertical, Trash2 } from "lucide-react";
 import { itemSectionBgColorMap } from "../../utils/slideColorMap";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -18,9 +18,6 @@ type SongSectionProps = {
   setSelectedIndex: (index: number) => void;
   linkedSectionName?: string | null;
   occurrenceNumber: number;
-  totalCount: number;
-  sectionLabel: string;
-  onMove: (from: number, to: number) => void;
   onRemove: (index: number) => void;
   disabled?: boolean;
 };
@@ -33,17 +30,17 @@ const SongSection = ({
   setSelectedIndex,
   linkedSectionName,
   occurrenceNumber,
-  totalCount,
-  sectionLabel,
-  onMove,
   onRemove,
   disabled = false,
 }: SongSectionProps) => {
-  const { attributes, listeners, setNodeRef, transform, transition } =
-    useSortable({
-      id,
-      disabled,
-    });
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+  } = useSortable({ id, disabled });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -61,7 +58,7 @@ const SongSection = ({
     <li
       id={`song-section-${index}`}
       className={cn(
-        "flex shrink-0 items-stretch overflow-hidden rounded-md border transition-colors",
+        "flex min-w-0 shrink-0 items-stretch overflow-hidden rounded-md border transition-colors",
         isSelected
           ? songOrderSectionSelectedClass
           : isLinked
@@ -70,70 +67,49 @@ const SongSection = ({
       )}
       style={style}
       ref={setNodeRef}
-      onClick={() => setSelectedIndex(index)}
     >
-      <div
-        className={cn(
-          "w-1.5 shrink-0 self-stretch",
-          accentBarClass,
-        )}
-        aria-hidden
-      />
-      <div className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 pl-2 max-lg:py-2">
-        <button
-          type="button"
-          className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300"
-          onClick={() => setSelectedIndex(index)}
-          aria-current={isSelected ? "step" : undefined}
-        >
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-sm font-medium text-gray-100">{sectionLabel}</span>
-            <span className="block truncate text-xs text-gray-400">
-              {name} occurrence {occurrenceNumber}
-            </span>
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        disabled={disabled}
+        className="flex min-w-0 flex-1 cursor-grab touch-pan-y items-stretch text-left active:cursor-grabbing focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300"
+        {...attributes}
+        {...listeners}
+        aria-label={`Reorder ${name}, occurrence ${occurrenceNumber}`}
+        aria-current={isSelected ? "step" : undefined}
+        onClick={() => setSelectedIndex(index)}
+      >
+        <span
+          className={cn("w-1.5 shrink-0 self-stretch", accentBarClass)}
+          aria-hidden
+        />
+        <span className="flex min-w-0 flex-1 items-center gap-1 py-1.5 pr-1 pl-2 max-lg:py-2">
+          <GripVertical
+            className="size-3.5 shrink-0 text-gray-500"
+            aria-hidden
+          />
+          <span
+            className="min-w-0 flex-1 truncate text-sm font-medium text-gray-100"
+            title={name}
+          >
+            {name}
           </span>
-        </button>
-        <Button
-          className="min-h-10 min-w-10 shrink-0 touch-none"
-          variant="tertiary"
-          svg={GripVertical}
-          aria-label={`Drag to reorder ${sectionLabel}, occurrence ${occurrenceNumber}`}
-          disabled={disabled}
-          {...attributes}
-          {...listeners}
-          onClick={(event) => event.stopPropagation()}
-        />
-        <div className="flex shrink-0 items-center">
-          <Button
-            className="min-h-10 min-w-10 touch-auto"
-            variant="tertiary"
-            svg={ArrowUp}
-            aria-label={`Move ${sectionLabel}, occurrence ${occurrenceNumber} up`}
-            disabled={disabled || index === 0}
-            onClick={(event) => { event.stopPropagation(); onMove(index, index - 1); }}
-          />
-          <Button
-            className="min-h-10 min-w-10 touch-auto"
-            variant="tertiary"
-            svg={ArrowDown}
-            aria-label={`Move ${sectionLabel}, occurrence ${occurrenceNumber} down`}
-            disabled={disabled || index >= totalCount - 1}
-            onClick={(event) => { event.stopPropagation(); onMove(index, index + 1); }}
-          />
-        </div>
-        <Button
-          className="min-h-10 min-w-10 shrink-0 touch-auto"
-          variant="tertiary"
-          svg={Trash2}
-          aria-label={`Remove ${sectionLabel}, occurrence ${occurrenceNumber} from song order`}
-          disabled={disabled}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            onRemove(index);
-          }}
-        />
-      </div>
+        </span>
+      </button>
+      <Button
+        className="min-h-8 min-w-8 shrink-0 self-center touch-auto max-lg:min-h-10 max-lg:min-w-10"
+        variant="tertiary"
+        svg={Trash2}
+        iconSize="sm"
+        aria-label={`Remove ${name}, occurrence ${occurrenceNumber} from song order`}
+        disabled={disabled}
+        onPointerDown={(event) => event.stopPropagation()}
+        onTouchStart={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onRemove(index);
+        }}
+      />
     </li>
   );
 };

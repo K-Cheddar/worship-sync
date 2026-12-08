@@ -5,7 +5,7 @@ import Controller from "./Controller";
 import store from "../../store/store";
 import { hydrateItemCache } from "../../store/allDocsSlice";
 import { initiateItemList } from "../../store/itemListSlice";
-import { itemSlice } from "../../store/itemSlice";
+import { itemSlice, setIsLyricsEditorOpen } from "../../store/itemSlice";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import { createMockControllerContext, createMockGlobalContext, createMockPouchDB } from "../../test/mocks";
@@ -13,7 +13,14 @@ import type { DBItem } from "../../types";
 
 jest.mock("./useControllerPageLifecycle", () => ({ useControllerPageLifecycle: () => ({ layoutRef: { current: null } }) }));
 jest.mock("./useServicePlanningSyncRunner", () => ({ useServicePlanningSyncRunner: () => undefined }));
-jest.mock("../../components/ControllerPageShell/ControllerPageShell", () => ({ __esModule: true, default: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
+jest.mock("../../components/ControllerPageShell/ControllerPageShell", () => ({
+  __esModule: true,
+  default: ({ children, hideToolbar }: { children: React.ReactNode; hideToolbar?: boolean }) => (
+    <div data-testid="controller-shell" data-toolbar-hidden={String(Boolean(hideToolbar))}>
+      {children}
+    </div>
+  ),
+}));
 jest.mock("../../containers/PanelButtons/PanelButtons", () => () => null);
 jest.mock("../../containers/ItemEditor/LyricsEditor", () => () => null);
 jest.mock("../../containers/ItemEditor/SlideEditor", () => () => <div data-testid="editor" />);
@@ -114,6 +121,21 @@ test("selecting from a section enters the workspace with cached content", () => 
   clickRow("B");
   expect(screen.getByTestId("location")).toHaveTextContent(/^\/controller$/);
   expect(store.getState().undoable.present.item._id).toBe("B");
+});
+
+test("the lyrics editor hides and restores the toolbar without replacing controller content", () => {
+  mount();
+  clickRow("A");
+  const grid = screen.getByTestId("grid");
+  const shell = screen.getByTestId("controller-shell");
+
+  act(() => store.dispatch(setIsLyricsEditorOpen(true)));
+  expect(shell).toHaveAttribute("data-toolbar-hidden", "true");
+  expect(screen.getByTestId("grid")).toBe(grid);
+
+  act(() => store.dispatch(setIsLyricsEditorOpen(false)));
+  expect(shell).toHaveAttribute("data-toolbar-hidden", "false");
+  expect(screen.getByTestId("grid")).toBe(grid);
 });
 
 test("legacy item URLs redirect to the workspace without activating their encoded item", () => {

@@ -97,14 +97,16 @@ const SectionPreviewSkeleton = () => (
  */
 const LyricsEditorLoadingSkeleton = () => (
   <div
-    className="absolute left-0 z-30 flex h-full w-full flex-col gap-2 border-gray-500 bg-homepage-canvas pb-2 max-lg:pb-6 lg:border-r-2"
+    data-testid="lyrics-editor-loading-surface"
+    className="absolute inset-0 z-30 flex h-full w-full flex-col gap-2 border-gray-500 bg-homepage-canvas pb-2 max-lg:pb-6 lg:border-r-2"
     role="status"
     aria-live="polite"
     aria-busy="true"
   >
     <span className="sr-only">Loading lyrics editor</span>
 
-    <div className="flex h-fit shrink-0 items-center gap-2 border-b border-white/20 bg-black/60 px-2 py-2">
+    <header className="flex shrink-0 flex-col border-b border-white/20 bg-black/60">
+    <div className="flex h-fit shrink-0 items-center gap-2 px-2 py-2">
       <div className="hidden shrink-0 gap-1 lg:flex">
         <Bar className="h-8 w-8" />
         <Bar className="h-8 w-8" />
@@ -114,6 +116,15 @@ const LyricsEditorLoadingSkeleton = () => (
       </div>
       <Bar className="h-8 w-8 shrink-0" />
     </div>
+    <div className="flex items-end gap-2 border-t border-white/10 px-3 py-1.5 lg:hidden">
+      <Bar className="h-9 min-w-0 flex-1 rounded-md" />
+      <Bar className="h-11 w-16 shrink-0 rounded-md" />
+      <Bar className="h-11 w-16 shrink-0 rounded-md" />
+    </div>
+    <div className="flex justify-end px-3 pb-1 lg:hidden">
+      <Bar className="h-3 w-32 rounded-sm" />
+    </div>
+    </header>
 
     <div className="mx-4 my-2 flex gap-2 lg:hidden">
       <Bar className="h-9 flex-1 rounded-full" />
@@ -138,10 +149,9 @@ const LyricsEditorLoadingSkeleton = () => (
           "px-4 lg:px-0 lg:pr-4",
         )}
       >
-        <div className="mb-2 shrink-0 pt-2 lg:hidden">
-          <LyricSectionToolsSkeleton />
+        <div className="shrink-0 pt-1 lg:hidden">
+          <Bar className="h-10 w-28 rounded-md" />
         </div>
-        <Bar className="mx-auto mb-2 h-8 w-56 max-w-[90%] shrink-0" />
         <div className="min-h-0 flex-1 overflow-hidden">
           <ul
             className={cn(
@@ -183,10 +193,6 @@ const LyricsEditorLoadingSkeleton = () => (
       </section>
     </div>
 
-    <div className="mx-4 my-4 flex gap-4 lg:hidden">
-      <Bar className="h-10 flex-1 rounded-md" />
-      <Bar className="h-10 flex-1 rounded-md" />
-    </div>
   </div>
 );
 

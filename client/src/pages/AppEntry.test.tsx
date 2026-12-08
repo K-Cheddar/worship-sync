@@ -22,9 +22,10 @@ import { usePwaInstallPrompt } from "../hooks/usePwaInstallPrompt";
 import { getAppOs } from "../utils/platform";
 import { isCapacitorNative } from "../utils/environment";
 import * as platformCapabilities from "../utils/platformCapabilities";
+import { isCreateChurchUiEnabled } from "../utils/devFeatures";
 
 jest.mock("../utils/devFeatures", () => ({
-  isCreateChurchUiEnabled: () => true,
+  isCreateChurchUiEnabled: jest.fn(() => true),
 }));
 
 jest.mock("../utils/environment", () => ({
@@ -54,6 +55,7 @@ jest.mock("../hooks/usePwaInstallPrompt", () => ({
 const mockUsePwaInstallPrompt = jest.mocked(usePwaInstallPrompt);
 const mockGetAppOs = jest.mocked(getAppOs);
 const mockIsCapacitorNative = jest.mocked(isCapacitorNative);
+const mockIsCreateChurchUiEnabled = jest.mocked(isCreateChurchUiEnabled);
 
 const LoginReturnPathProbe = () => {
   const location = useLocation();
@@ -108,6 +110,7 @@ describe("AppEntry", () => {
     });
     mockGetAppOs.mockReturnValue("windows");
     mockIsCapacitorNative.mockReturnValue(false);
+    mockIsCreateChurchUiEnabled.mockReturnValue(true);
   });
 
   it("uses native preparation messaging and hides code pairing", () => {
@@ -138,6 +141,13 @@ describe("AppEntry", () => {
     expect(screen.getByText("Service plans and scheduling")).toBeInTheDocument();
     expect(screen.getByText("Live presentation")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Link with code/i })).not.toBeInTheDocument();
+    const moreWays = screen.getByRole("region", {
+      name: "More ways to get started",
+    });
+    const setupGrid = within(moreWays).getByTestId("setup-actions");
+    expect(setupGrid).toHaveClass("grid-cols-1", "sm:grid-cols-1");
+    expect(within(setupGrid).getAllByRole("link")).toHaveLength(1);
+    expect(within(moreWays).getByRole("link", { name: "Create church" })).toHaveClass("w-full");
   });
 
   it("shows the product landing with a header Sign in action", async () => {
@@ -185,6 +195,13 @@ describe("AppEntry", () => {
       "href",
       "/login?createChurch=1",
     );
+    const moreWays = screen.getByRole("region", {
+      name: "More ways to get started",
+    });
+    const setupGrid = within(moreWays).getByTestId("setup-actions");
+    expect(setupGrid).toHaveClass("grid-cols-1", "sm:grid-cols-2");
+    expect(within(setupGrid).getAllByRole("button")).toHaveLength(1);
+    expect(within(setupGrid).getAllByRole("link")).toHaveLength(1);
     expect(screen.getByRole("link", { name: /^Support$/i })).toHaveAttribute(
       "href",
       "/support",
@@ -200,6 +217,36 @@ describe("AppEntry", () => {
     expect(
       screen.getByRole("menuitem", { name: /^Install$/i }),
     ).toBeInTheDocument();
+  });
+
+  it("lets Link with code fill the setup area when Create church is unavailable", () => {
+    mockIsCreateChurchUiEnabled.mockReturnValue(false);
+    render(
+      <GlobalInfoContext.Provider
+        value={
+          createMockGlobalContext({
+            loginState: "idle",
+            sessionKind: null,
+            authServerStatus: "online",
+          }) as any
+        }
+      >
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<AppEntry />} />
+          </Routes>
+        </MemoryRouter>
+      </GlobalInfoContext.Provider>,
+    );
+
+    const moreWays = screen.getByRole("region", {
+      name: "More ways to get started",
+    });
+    const setupGrid = within(moreWays).getByTestId("setup-actions");
+    expect(setupGrid).toHaveClass("grid-cols-1", "sm:grid-cols-1");
+    expect(within(setupGrid).getAllByRole("button")).toHaveLength(1);
+    expect(within(moreWays).getByRole("button", { name: "Link with code" })).toHaveClass("w-full");
+    expect(within(moreWays).queryByRole("link", { name: "Create church" })).toBeNull();
   });
 
   it("keeps a protected destination through session expiration and the sign-in entry", async () => {
