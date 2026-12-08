@@ -24,6 +24,11 @@ import Toggle from "../../components/Toggle/Toggle";
 import DeleteModal from "../../components/Modal/DeleteModal";
 import { useDispatch, useSelector } from "../../hooks";
 import { GlobalInfoContext } from "../../context/globalInfo";
+import {
+  useActiveControllerId,
+  useActiveControllerProfile,
+  useHasActiveControllerContext,
+} from "../../context/activeController";
 import { useToast } from "../../context/toastContext";
 import {
   addDisplayOutput,
@@ -49,6 +54,10 @@ import {
   reorderVisibleOutputIds,
   resolveBoardTakeoverOutputId,
 } from "../../utils/displayOutputs";
+import {
+  controllerOwnsOutput,
+  getControllersClaimingOutput,
+} from "../../utils/controllerProfiles";
 import { writeDisplayOutputs } from "../../utils/displayOutputsWriter";
 import { listDisplayDevices } from "../../api/auth";
 import type { DisplayDeviceClient } from "../../api/authTypes";
@@ -57,6 +66,7 @@ import DisplayNameField from "./DisplayNameField";
 import {
   getApplicableSettingKeys,
   resolveDisplaySettings,
+  resolveMirrorRenderSettings,
   resolveOutputDefaults,
 } from "../../utils/displaySettings";
 import DisplayControllerAssignments from "./DisplayControllerAssignments";
@@ -99,14 +109,28 @@ const DisplayOutputsPanel = () => {
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const { showToast } = useToast();
-  const { firebaseDb, churchId } = useContext(GlobalInfoContext) || {};
+  const { firebaseDb, churchId, access } = useContext(GlobalInfoContext) || {};
+  const canConfigureDisplays = access === "full" || access === "music";
+  const canConfigureDisplaysRef = useRef(canConfigureDisplays);
+  canConfigureDisplaysRef.current = canConfigureDisplays;
+  const persistenceOwnerRef = useRef({ firebaseDb, churchId });
+  persistenceOwnerRef.current = { firebaseDb, churchId };
+  const isCurrentPersistenceOwner = useCallback(
+    (owner: { firebaseDb: typeof firebaseDb; churchId: typeof churchId }) =>
+      persistenceOwnerRef.current.firebaseDb === owner.firebaseDb &&
+      persistenceOwnerRef.current.churchId === owner.churchId,
+    [],
+  );
 
   const outputs = useSelector(selectDisplayOutputs);
   const controllerProfiles = useSelector(selectControllerProfiles);
+  const activeControllerId = useActiveControllerId();
+  const activeControllerProfile = useActiveControllerProfile();
+  const hasActiveControllerContext = useHasActiveControllerContext();
   const areControllerProfilesLoaded = useSelector(
     (state) => state.controllerProfiles?.isLoaded ?? false,
   );
-  const { assignOutput } = useControllerOutputAssignment();
+  const { assignOutput, isPending } = useControllerOutputAssignment();
   const mirrorSettings = useDisplayMirrorSettings();
   // Before the first remote read, `outputs` is the shipped built-in list rather
   // than this church's registry. Persisting from that state overwrites real
@@ -124,6 +148,16 @@ const DisplayOutputsPanel = () => {
   const pushOutputs = useMemo(
     () => outputs.filter((output) => isPushOutputType(output.type)),
     [outputs],
+  );
+  const [displayView, setDisplayView] = useState<"controller" | "all">(() =>
+    hasActiveControllerContext ? "controller" : "all",
+  );
+  const isControllerView = hasActiveControllerContext && displayView === "controller";
+  const visibleOutputs = useMemo(
+    () => isControllerView
+      ? pushOutputs.filter((output) => controllerOwnsOutput(activeControllerProfile, output.id))
+      : outputs,
+    [activeControllerProfile, isControllerView, outputs, pushOutputs],
   );
 
   const boardCapableOutputs = useMemo(
@@ -184,7 +218,21 @@ const DisplayOutputsPanel = () => {
 
   const [newType, setNewType] = useState<DisplayOutputType>("projector");
   const [newName, setNewName] = useState("");
-  const [newControllerIds, setNewControllerIds] = useState<string[]>([]);
+  const [newControllerIdsOverride, setNewControllerIdsOverride] = useState<string[] | null>(null);
+  const defaultNewControllerIds = useMemo(
+    () => hasActiveControllerContext && areControllerProfilesLoaded && activeControllerProfile.enabled
+      ? [activeControllerId]
+      : [],
+    [activeControllerId, activeControllerProfile.enabled, areControllerProfilesLoaded, hasActiveControllerContext],
+  );
+  const newControllerIds = newControllerIdsOverride ?? defaultNewControllerIds;
+  const [existingOutputId, setExistingOutputId] = useState("");
+  useEffect(() => {
+    setDisplayView(hasActiveControllerContext ? "controller" : "all");
+    setNewControllerIdsOverride(null);
+    setExistingOutputId("");
+    setNewName("");
+  }, [activeControllerId, churchId, hasActiveControllerContext]);
   const [isAddingDisplay, setIsAddingDisplay] = useState(false);
   const [displayPendingRemoval, setDisplayPendingRemoval] =
     useState<DisplayOutput | null>(null);
@@ -204,6 +252,9 @@ const DisplayOutputsPanel = () => {
       previous: DisplayOutput[],
       failureMessage: string,
     ) => {
+      if (!canConfigureDisplaysRef.current) {
+        return Promise.resolve(false);
+      }
       const result = persistenceQueue.current
         .catch(() => undefined)
         .then(() => writeDisplayOutputs(firebaseDb, churchId, next, previous));
@@ -230,7 +281,7 @@ const DisplayOutputsPanel = () => {
     async (action: Parameters<typeof dispatch>[0], failureMessage: string) => {
       // Belt and braces with the disabled fieldset: a write from unhydrated
       // state would overwrite the church's registry with shipped defaults.
-      if (!isRegistryLoaded) return false;
+      if (!isRegistryLoaded || !canConfigureDisplays) return false;
       // Fold any not-yet-written numeric edit into this authoritative action.
       // Already-started writes remain ahead of it in the queue, so a later
       // removal always wins and cannot be resurrected by stale settings.
@@ -246,7 +297,7 @@ const DisplayOutputsPanel = () => {
       const next = store.getState().displayOutputs.list;
       return queueRegistryWrite(next, previous, failureMessage);
     },
-    [dispatch, isRegistryLoaded, queueRegistryWrite, store],
+    [canConfigureDisplays, dispatch, isRegistryLoaded, queueRegistryWrite, store],
   );
 
   /**
@@ -273,7 +324,7 @@ const DisplayOutputsPanel = () => {
 
   const applyAndPersistDebounced = useCallback(
     (action: Parameters<typeof dispatch>[0], failureMessage: string) => {
-      if (!isRegistryLoaded) return;
+      if (!isRegistryLoaded || !canConfigureDisplays) return;
       const previous =
         pendingWrite.current?.previous ?? store.getState().displayOutputs.list;
       dispatch(action);
@@ -285,15 +336,16 @@ const DisplayOutputsPanel = () => {
         timer: setTimeout(flushPendingWrite, 500),
       };
     },
-    [dispatch, flushPendingWrite, isRegistryLoaded, store],
+    [canConfigureDisplays, dispatch, flushPendingWrite, isRegistryLoaded, store],
   );
 
   // A half-typed size must still reach Firebase if the operator closes the tab.
   useEffect(() => flushPendingWrite, [flushPendingWrite]);
 
   const handleAdd = useCallback(async () => {
-    if (!isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
+    if (!canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
     setIsAddingDisplay(true);
+    const startedFor = { firebaseDb, churchId };
     const addAction = addDisplayOutput({ type: newType, name: newName });
     const outputId = addAction.payload.id;
     try {
@@ -306,6 +358,15 @@ const DisplayOutputsPanel = () => {
       );
       if (!mirrorSettingSaved) {
         showToast("Couldn't initialize mirror settings for that display. Check your connection and try again.", "error");
+        return;
+      }
+      if (!isCurrentPersistenceOwner(startedFor)) {
+        await removeDisplayMirrorOutputReferences(
+          firebaseDb,
+          churchId,
+          outputId,
+          [],
+        );
         return;
       }
       dispatch(updateDisplayMirrorSettingLocal({
@@ -327,6 +388,13 @@ const DisplayOutputsPanel = () => {
         );
         return;
       }
+      if (!isCurrentPersistenceOwner(startedFor)) {
+        showToast(
+          "The display was saved to the previous church, but its controller assignment was skipped after switching churches.",
+          "error",
+        );
+        return;
+      }
       for (const profileId of newControllerIds) {
         const profile = controllerProfiles.find((candidate) => candidate.id === profileId);
         if (!profile) continue;
@@ -336,11 +404,18 @@ const DisplayOutputsPanel = () => {
           true,
           `The display was added, but its assignment to ${profile.name} could not be saved. Assign it from the display card.`,
         );
+        if (!isCurrentPersistenceOwner(startedFor)) {
+          showToast(
+            "The display was saved to the previous church, but its remaining controller assignments were skipped after switching churches.",
+            "error",
+          );
+          return;
+        }
         // The shared assignment hook reports partial failures with the target
         // controller's name. A failed assignment never updates the local list.
       }
       setNewName("");
-      setNewControllerIds([]);
+      setNewControllerIdsOverride(null);
     } finally {
       setIsAddingDisplay(false);
     }
@@ -348,11 +423,13 @@ const DisplayOutputsPanel = () => {
     applyAndPersist,
     areControllerProfilesLoaded,
     assignOutput,
+    canConfigureDisplays,
     churchId,
     controllerProfiles,
     dispatch,
     firebaseDb,
     isAddingDisplay,
+    isCurrentPersistenceOwner,
     isRegistryLoaded,
     newControllerIds,
     newName,
@@ -364,17 +441,47 @@ const DisplayOutputsPanel = () => {
 
   const handleRemove = useCallback(
     async (outputId: string) => {
+      const startedFor = { firebaseDb, churchId };
+      const outputBeingDeleted = store.getState().displayOutputs.list.find(
+        (candidate) => candidate.id === outputId,
+      );
+      const heldRenderSettings = outputBeingDeleted && isPushOutputType(outputBeingDeleted.type)
+        ? resolveMirrorRenderSettings(
+            outputBeingDeleted.settings,
+            outputBeingDeleted.id === "monitor" ? legacyMonitorSettings : undefined,
+            outputBeingDeleted.type,
+          )
+        : undefined;
       const saved = await applyAndPersist(
         removeDisplayOutput(outputId),
         "Couldn't remove that display. Check your connection and try again.",
       );
       // Only once the registry actually dropped it. Clearing presentation for a
       // display Firebase still lists would blank a screen that is still real.
-      if (!saved) return;
+      if (!saved) return false;
+      if (!isCurrentPersistenceOwner(startedFor)) return true;
+      let assignmentsCleaned = true;
+      const currentProfiles = selectControllerProfiles(store.getState());
+      for (const profile of currentProfiles) {
+        if (
+          !profile.outputIds.includes(outputId) &&
+          !profile.defaultSendOutputIds.includes(outputId)
+        ) continue;
+        const cleaned = await assignOutput(profile.id, outputId, false);
+        if (!cleaned) assignmentsCleaned = false;
+        if (!isCurrentPersistenceOwner(startedFor)) return true;
+      }
+      if (!assignmentsCleaned) {
+        showToast(
+          "Display deleted, but one or more controller assignments could not be cleaned up.",
+          "error",
+        );
+      }
       // Presentation writes are keyed per output, so a removed display's node
       // has to be cleared explicitly or updateOutputsFromRemote would recreate
       // the slot on other machines.
-      await clearRemoteOutputState(outputId);
+      await clearRemoteOutputState(outputId, heldRenderSettings);
+      if (!isCurrentPersistenceOwner(startedFor)) return true;
       const mirrorCleaned = await removeDisplayMirrorOutputReferences(
         firebaseDb,
         churchId,
@@ -384,16 +491,17 @@ const DisplayOutputsPanel = () => {
       if (!mirrorCleaned) {
         showToast("Display removed, but its saved mirror references could not be cleaned up.", "error");
       }
+      return true;
     },
-    [applyAndPersist, churchId, firebaseDb, showToast, store],
+    [applyAndPersist, assignOutput, churchId, firebaseDb, isCurrentPersistenceOwner, legacyMonitorSettings, showToast, store],
   );
 
   const handleConfirmRemove = useCallback(async () => {
     if (!displayPendingRemoval) return;
     setIsRemovingDisplay(true);
     try {
-      await handleRemove(displayPendingRemoval.id);
-      setDisplayPendingRemoval(null);
+      const removed = await handleRemove(displayPendingRemoval.id);
+      if (removed) setDisplayPendingRemoval(null);
     } finally {
       setIsRemovingDisplay(false);
     }
@@ -401,6 +509,7 @@ const DisplayOutputsPanel = () => {
 
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
+      if (displayView !== "all") return;
       const { active, over } = event;
       if (!over) return;
       const reordered = reorderVisibleOutputIds(
@@ -415,8 +524,20 @@ const DisplayOutputsPanel = () => {
         "Couldn't reorder displays. Check your connection and try again.",
       );
     },
-    [applyAndPersist, outputs, pushOutputIds],
+    [applyAndPersist, displayView, outputs, pushOutputIds],
   );
+
+  const existingAssignmentCandidates = useMemo(
+    () => pushOutputs.filter(
+      (output) => !controllerOwnsOutput(activeControllerProfile, output.id),
+    ),
+    [activeControllerProfile, pushOutputs],
+  );
+  const handleAssignExisting = useCallback(async () => {
+    if (!existingOutputId || !hasActiveControllerContext) return;
+    const saved = await assignOutput(activeControllerId, existingOutputId, true);
+    if (saved) setExistingOutputId("");
+  }, [activeControllerId, assignOutput, existingOutputId, hasActiveControllerContext]);
 
   /**
    * Desktop only: open a real window for this display, optionally on a chosen
@@ -525,15 +646,45 @@ const DisplayOutputsPanel = () => {
 
   return (
     <div className="mx-auto flex w-full max-w-xl flex-col gap-3">
+      {hasActiveControllerContext && (
+        <fieldset className="flex flex-wrap items-center gap-2 border-0 p-0" aria-label="Display view">
+          <legend className="sr-only">Display view</legend>
+          <label className="inline-flex items-center gap-2 rounded border border-white/15 px-2 py-1 text-xs text-gray-200">
+            <input
+              type="radio"
+              name="display-view"
+              value="controller"
+              checked={displayView === "controller"}
+              onChange={() => setDisplayView("controller")}
+            />
+            This controller
+          </label>
+          <label className="inline-flex items-center gap-2 rounded border border-white/15 px-2 py-1 text-xs text-gray-200">
+            <input
+              type="radio"
+              name="display-view"
+              value="all"
+              checked={displayView === "all"}
+              onChange={() => setDisplayView("all")}
+            />
+            All displays
+          </label>
+        </fieldset>
+      )}
       <p className="text-sm text-gray-300">
-        Add a display for each screen that needs its own content. Choose which
-        displays an item sends to from &quot;Sends to&quot; on the controller. A
-        disabled display is hidden from the controller and receives nothing.
+        {isControllerView
+          ? `Displays assigned to ${activeControllerProfile.name}. This view only filters the church-wide display list.`
+          : "All church displays, including unassigned, disabled, shared, and pull displays."} Add a display for each screen that needs its own content. A disabled display receives nothing.
       </p>
 
       {!isRegistryLoaded && (
         <p className="text-xs text-gray-400" role="status">
           Loading this church&apos;s displays...
+        </p>
+      )}
+      {!canConfigureDisplays && (
+        <p role="status" className="rounded border border-white/15 px-3 py-2 text-sm text-gray-300">
+          Display configuration requires full or music access.
         </p>
       )}
 
@@ -543,7 +694,7 @@ const DisplayOutputsPanel = () => {
           fieldset reaches every control inside, including ones added later. */}
       <fieldset
         className="contents"
-        disabled={!isRegistryLoaded}
+        disabled={!isRegistryLoaded || !canConfigureDisplays}
         aria-busy={!isRegistryLoaded}
       >
         {boardCapableOutputs.length > 1 && (
@@ -570,14 +721,66 @@ const DisplayOutputsPanel = () => {
           </div>
         )}
 
-        <DndContext onDragEnd={handleDragEnd} sensors={sensors}>
+        {isControllerView && (
+          <div className="rounded-md border border-white/12 bg-black/20 p-3">
+            <p className="text-sm font-semibold text-white">Assign an existing display</p>
+            <p className="mt-1 text-xs text-gray-300">
+              Add a church display to {activeControllerProfile.name} without creating a duplicate.
+            </p>
+            <div className="mt-2 flex flex-wrap items-end gap-2">
+              <Select
+                className="min-w-0 flex-1"
+                label="Existing display"
+                value={existingOutputId}
+                options={[
+                  { value: "", label: "Choose a display" },
+                  ...existingAssignmentCandidates.map((output) => {
+                    const sharedWith = getControllersClaimingOutput(
+                      controllerProfiles,
+                      output.id,
+                      activeControllerId,
+                    );
+                    return {
+                      value: output.id,
+                      label: `${output.name} · ${DISPLAY_OUTPUT_TYPE_LABELS[output.type]}${output.enabled ? "" : " · disabled"}${sharedWith.length ? ` · already assigned to ${sharedWith.map((profile) => profile.name).join(", ")}` : ""}`,
+                    };
+                  }),
+                ]}
+                onChange={setExistingOutputId}
+              />
+              <Button
+                onClick={() => void handleAssignExisting()}
+                disabled={
+                  !existingOutputId ||
+                  !canConfigureDisplays ||
+                  !areControllerProfilesLoaded ||
+                  !isRegistryLoaded ||
+                  isPending(activeControllerId, existingOutputId)
+                }
+              >
+                {isPending(activeControllerId, existingOutputId) ? "Assigning..." : "Assign existing"}
+              </Button>
+            </div>
+            {existingAssignmentCandidates.length === 0 && (
+              <p className="mt-2 text-xs text-gray-400">No eligible existing displays are available to assign.</p>
+            )}
+            {existingOutputId && getControllersClaimingOutput(controllerProfiles, existingOutputId, activeControllerId).length > 0 && (
+              <p className="mt-2 text-xs text-amber-200">
+                This display is shared. Both controllers can send to it; the last send wins.
+              </p>
+            )}
+          </div>
+        )}
+
+        <DndContext onDragEnd={isControllerView ? undefined : handleDragEnd} sensors={sensors}>
           <SortableContext items={pushOutputIds}>
             <ul className="flex flex-col gap-2">
-              {pushOutputs.map((output) => (
+              {visibleOutputs.map((output) => (
                 <SortableDisplayOutputRow
                   key={output.id}
                   id={output.id}
                   name={output.name}
+                  canReorder={canConfigureDisplays && !isControllerView && isPushOutputType(output.type)}
                 >
                   <div className="flex items-center gap-2">
                     <DisplayNameField
@@ -646,15 +849,42 @@ const DisplayOutputsPanel = () => {
                           variant="tertiary"
                           padding="p-1"
                           svg={Trash2}
-                          aria-label={`Remove ${output.name}`}
+                          aria-label={`Delete ${output.name} church-wide`}
+                          title="Delete display for the whole church"
                           onClick={() => setDisplayPendingRemoval(output)}
-                        />
+                        >
+                          Delete
+                        </Button>
+                      )}
+                      {isControllerView && isPushOutputType(output.type) && controllerOwnsOutput(activeControllerProfile, output.id) && (
+                        <Button
+                          variant="tertiary"
+                          className="text-xs"
+                          disabled={isPending(activeControllerId, output.id)}
+                          aria-label={`Remove ${output.name} from ${activeControllerProfile.name}`}
+                          onClick={() => void assignOutput(
+                            activeControllerId,
+                            output.id,
+                            false,
+                            `Couldn't remove ${output.name} from this controller. Check your connection and try again.`,
+                          )}
+                        >
+                          {isPending(activeControllerId, output.id) ? "Removing..." : "Remove from this controller"}
+                        </Button>
                       )}
                     </div>
                   </div>
 
-                  <DisplayControllerAssignments output={output} />
-                  <DisplayMirrorSources output={output} />
+                  {isPushOutputType(output.type) ? (
+                    <>
+                      <DisplayControllerAssignments output={output} />
+                      <DisplayMirrorSources output={output} />
+                    </>
+                  ) : (
+                    <p className="mt-2 text-xs text-gray-400">
+                      Pull display · reads from its configured church source and is not assigned to a controller.
+                    </p>
+                  )}
 
                   {getApplicableSettingKeys(output.type).length > 0 &&
                     (() => {
@@ -813,6 +1043,12 @@ const DisplayOutputsPanel = () => {
           </SortableContext>
         </DndContext>
 
+        {visibleOutputs.length === 0 && isControllerView && (
+          <p className="rounded-md border border-dashed border-white/20 px-3 py-5 text-center text-sm text-gray-300">
+            No displays are assigned to {activeControllerProfile.name} yet. Add a display or assign an existing one below.
+          </p>
+        )}
+
         <div className="rounded-md border border-white/12 bg-black/20 p-3">
           <p className="text-sm font-semibold text-white">Add a display</p>
           <p className="mt-1 text-xs text-gray-300">
@@ -853,11 +1089,12 @@ const DisplayOutputsPanel = () => {
                 label={`${profile.name}${profile.enabled ? "" : " (disabled)"}`}
                 labelClassName="text-xs"
                 value={newControllerIds.includes(profile.id)}
-                onChange={(assigned) => setNewControllerIds((current) =>
-                  assigned
-                    ? [...new Set([...current, profile.id])]
-                    : current.filter((id) => id !== profile.id),
-                )}
+                onChange={(assigned) => setNewControllerIdsOverride((current) => {
+                  const selected = current ?? newControllerIds;
+                  return assigned
+                    ? [...new Set([...selected, profile.id])]
+                    : selected.filter((id) => id !== profile.id);
+                })}
               />
             ))}
           </fieldset>
@@ -869,10 +1106,10 @@ const DisplayOutputsPanel = () => {
           onClose={() => setDisplayPendingRemoval(null)}
           onConfirm={() => void handleConfirmRemove()}
           itemName={displayPendingRemoval.name}
-          title="Remove display"
-          message="Are you sure you want to remove"
-          warningMessage="This will stop the display from receiving content and cannot be undone."
-          confirmText="Remove display"
+          title="Delete display church-wide"
+          message="Delete this display for every controller?"
+          warningMessage="This removes the display from the church registry, stops it receiving content, and cleans up its presentation and mirror state."
+          confirmText="Delete display"
           isConfirming={isRemovingDisplay}
         />
       )}

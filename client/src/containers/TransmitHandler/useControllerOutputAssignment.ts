@@ -20,6 +20,8 @@ const useControllerOutputAssignment = () => {
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const { firebaseDb, churchId } = useContext(GlobalInfoContext) || {};
+  const { access } = useContext(GlobalInfoContext) || {};
+  const canConfigure = access === "full" || access === "music";
   const { showToast } = useToast();
   const profilesLoaded = useSelector(
     (state: RootState) => state.controllerProfiles?.isLoaded ?? false,
@@ -44,7 +46,7 @@ const useControllerOutputAssignment = () => {
       assigned: boolean,
       failureMessage = DEFAULT_SAVE_ERROR,
     ) => {
-      if (!profilesLoaded || !outputsLoaded || !firebaseDb || !churchId) {
+      if (!canConfigure || !profilesLoaded || !outputsLoaded || !firebaseDb || !churchId) {
         return false;
       }
       const key = `${profileId}:${outputId}`;
@@ -97,6 +99,7 @@ const useControllerOutputAssignment = () => {
     },
     [
       churchId,
+      canConfigure,
       dispatch,
       firebaseDb,
       outputsLoaded,
@@ -107,7 +110,7 @@ const useControllerOutputAssignment = () => {
     ],
   );
 
-  return { assignOutput, isPending, profilesLoaded, outputsLoaded };
+  return { assignOutput, isPending, profilesLoaded, outputsLoaded, canConfigure };
 };
 
 export default useControllerOutputAssignment;

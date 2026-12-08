@@ -129,6 +129,11 @@ import { controllerProfilesSlice } from "./controllerProfilesSlice";
 import { displayMirrorSettingsSlice } from "./displayMirrorSettingsSlice";
 import { normalizeDisplayMirrorSetting } from "../utils/displayMirrorSettings";
 import {
+  normalizeMirrorRenderSettings,
+  resolveMirrorRenderSettings,
+  type MirrorRenderSettings,
+} from "../utils/displaySettings";
+import {
   isSupportedDisplayMirrorTypePair,
   resolveDisplayMirrorCompatibility,
 } from "../utils/displayMirrorCompatibility";
@@ -140,6 +145,7 @@ import {
 } from "../utils/displayMirrorRelationWriter";
 import { controllerOwnsOutput } from "../utils/controllerProfiles";
 import { mergeTimers } from "../utils/timerUtils";
+import { serverNow } from "../utils/serverTime";
 import { extractMediaUrlsFromBackgrounds } from "../utils/mediaCacheUtils";
 import { persistMediaStateChanges } from "../utils/mediaDocUtils";
 import { normalizeOverlayForSync } from "../utils/overlayUtils";
@@ -1145,12 +1151,20 @@ const commitPresentationUpdate = async (write: PresentationWrite) => {
 };
 
 /** Clear a removed output's synced presentation state. */
-export const clearRemoteOutputState = async (outputId: string) => {
+export const clearRemoteOutputState = async (
+  outputId: string,
+  renderSettings?: MirrorRenderSettings,
+) => {
   if (!globalFireDbInfo.writeCapabilities.presentation) return;
   const firebaseDb = globalFireDbInfo.db;
   const churchId = globalFireDbInfo.churchId;
   if (!firebaseDb || !churchId || !outputId) return;
-  await clearRemoteOutputAndHoldFollowers(firebaseDb, churchId, outputId);
+  await clearRemoteOutputAndHoldFollowers(
+    firebaseDb,
+    churchId,
+    outputId,
+    renderSettings,
+  );
 };
 
 /** Push current presentation (projector/monitor/stream) to Firebase + localStorage. */
@@ -6029,6 +6043,9 @@ listenerMiddleware.startListening({
         isSupportedDisplayMirrorTypePair(slot.type, currentSourceSlot.type)
         ? currentSourceSlot
         : previousState.presentation.outputs[slot.followingOutputId];
+      const sourceOutput = source ?? previousState.displayOutputs?.list?.find(
+        (output) => output.id === slot.followingOutputId,
+      );
       // Keep an unregistered source slot as a blank, read-only ghost until the
       // operator stops mirroring. Clearing the relationship here would expose
       // independently staged content after the source disappeared.
@@ -6046,6 +6063,18 @@ listenerMiddleware.startListening({
         itemContentBlocked: sourceSlot.itemContentBlocked,
         itemContentBlockedTime: sourceSlot.itemContentBlockedTime,
         boardAliasId: sourceSlot.boardAliasId,
+        capturedAt: nextMirrorHoldCaptureAt(),
+        ...(sourceOutput && isPushOutputType(sourceOutput.type)
+          ? {
+              renderSettings: resolveMirrorRenderSettings(
+                sourceOutput.settings,
+                sourceOutput.id === "monitor"
+                  ? state.undoable?.present?.preferences?.monitorSettings
+                  : undefined,
+                sourceOutput.type,
+              ),
+            }
+          : {}),
       };
       listenerApi.dispatch(
         presentationSlice.actions.captureOutputMirrorHold({
@@ -6062,6 +6091,46 @@ listenerMiddleware.startListening({
 // Serialize active mirror graph changes against the current Firebase node so
 // two controllers cannot concurrently create a cycle or a mirror chain.
 let mirrorOperationSequence = 0;
+let lastMirrorHoldCaptureAt = 0;
+const nextMirrorHoldCaptureAt = () => {
+  lastMirrorHoldCaptureAt = Math.max(serverNow(), lastMirrorHoldCaptureAt + 1);
+  return lastMirrorHoldCaptureAt;
+};
+
+const mirrorHoldWriteQueues = new WeakMap<Database, Map<string, Promise<void>>>();
+const mirrorHoldWriteSequences = new WeakMap<Database, Map<string, number>>();
+
+const enqueueMirrorHoldWrite = async (
+  db: Database,
+  churchId: string,
+  outputId: string,
+  write: () => Promise<boolean>,
+): Promise<{ saved: boolean; current: boolean }> => {
+  let queue = mirrorHoldWriteQueues.get(db);
+  if (!queue) {
+    queue = new Map();
+    mirrorHoldWriteQueues.set(db, queue);
+  }
+  let sequences = mirrorHoldWriteSequences.get(db);
+  if (!sequences) {
+    sequences = new Map();
+    mirrorHoldWriteSequences.set(db, sequences);
+  }
+  const key = `${churchId}:${outputId}`;
+  const sequence = (sequences.get(key) ?? 0) + 1;
+  sequences.set(key, sequence);
+  const previous = queue.get(key) ?? Promise.resolve();
+  let saved = true;
+  const current = previous.catch(() => undefined).then(async () => {
+    if (sequences?.get(key) !== sequence) return;
+    saved = await write();
+  });
+  queue.set(key, current);
+  await current;
+  if (queue.get(key) === current) queue.delete(key);
+  return { saved, current: sequences.get(key) === sequence };
+};
+
 listenerMiddleware.startListening({
   actionCreator: presentationSlice.actions.setOutputFollowing,
   effect: async (action, listenerApi) => {
@@ -6293,29 +6362,37 @@ listenerMiddleware.startListening({
       !churchId || !firebaseDb ||
       !globalFireDbInfo.writeCapabilities.presentation
     ) return;
-    const state = listenerApi.getState() as RootState;
     const outputId = (isCapture ? captureAction : clearAction)?.payload.outputId;
     const followingOutputId = (isCapture ? captureAction : clearAction)?.payload.followingOutputId;
     if (!outputId || !followingOutputId) return;
-    const slot = state.presentation.outputs[outputId];
-    if (slot?.followingOutputId !== followingOutputId) return;
     const snapshot = isCapture
       ? captureAction?.payload.snapshot
       : null;
-    const followingOutputName = isCapture
-      ? captureAction?.payload.followingOutputName
-      : slot.followingOutputName;
     const authorityRevision = currentWriteAuthorityRevision();
-    const saved = await writeDisplayMirrorHoldSnapshot(
+    const result = await enqueueMirrorHoldWrite(
       firebaseDb,
       churchId,
       outputId,
-      followingOutputId,
-      snapshot,
-      followingOutputName ?? slot.followingOutputName,
+      async () => {
+        const latestState = listenerApi.getState() as RootState;
+        const latestSlot = latestState.presentation.outputs[outputId];
+        // Queue order plus this owner check prevents a late hold or clear from
+        // replacing a newer local frame or a different active relationship.
+        if (!latestSlot || latestSlot.followingOutputId !== followingOutputId) {
+          return true;
+        }
+        return writeDisplayMirrorHoldSnapshot(
+          firebaseDb,
+          churchId,
+          outputId,
+          followingOutputId,
+          snapshot,
+          latestSlot.followingOutputName,
+        );
+      },
     );
     if (
-      !saved &&
+      !result.saved && result.current &&
       globalFireDbInfo.churchId === churchId &&
       globalFireDbInfo.db === firebaseDb &&
       currentWriteAuthorityRevision() === authorityRevision
@@ -6339,27 +6416,34 @@ listenerMiddleware.startListening({
       !churchId || !firebaseDb ||
       !globalFireDbInfo.writeCapabilities.presentation
     ) return;
-    const state = listenerApi.getState() as RootState;
     const authorityRevision = currentWriteAuthorityRevision();
     for (const [outputId, remote] of Object.entries(action.payload ?? {})) {
       if (!remote?.followingOutputId) continue;
-      const slot = state.presentation.outputs[outputId];
-      if (slot?.followingOutputId !== remote.followingOutputId) continue;
-      let snapshotToPersist: unknown | null | undefined;
-      if (slot.followingSnapshot) {
-        if (remote.followingSnapshot) continue;
-        snapshotToPersist = slot.followingSnapshot;
-      } else if (remote.followingSnapshot) {
-        snapshotToPersist = null;
-      }
-      if (snapshotToPersist === undefined) continue;
-      await writeDisplayMirrorHoldSnapshot(
+      await enqueueMirrorHoldWrite(
         firebaseDb,
         churchId,
         outputId,
-        remote.followingOutputId,
-        snapshotToPersist,
-        slot.followingOutputName,
+        async () => {
+          const latestState = listenerApi.getState() as RootState;
+          const slot = latestState.presentation.outputs[outputId];
+          if (slot?.followingOutputId !== remote.followingOutputId) return true;
+          let snapshotToPersist: unknown | null | undefined;
+          if (slot.followingSnapshot) {
+            if (remote.followingSnapshot) return true;
+            snapshotToPersist = slot.followingSnapshot;
+          } else if (remote.followingSnapshot) {
+            snapshotToPersist = null;
+          }
+          if (snapshotToPersist === undefined) return true;
+          return writeDisplayMirrorHoldSnapshot(
+            firebaseDb,
+            churchId,
+            outputId,
+            remote.followingOutputId,
+            snapshotToPersist,
+            slot.followingOutputName,
+          );
+        },
       );
       if (
         globalFireDbInfo.churchId !== churchId ||
@@ -7490,7 +7574,7 @@ export const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAc
       const source = outputs.find((output) => output.id === followingOutputId);
       const sameExistingRelation = existing?.followingOutputId === followingOutputId;
       const heldSnapshotRaw = data.followingSnapshot as
-        | { id?: unknown; type?: unknown; info?: unknown }
+        | { id?: unknown; type?: unknown; info?: unknown; renderSettings?: unknown; capturedAt?: unknown }
         | undefined;
       const heldInfo = heldSnapshotRaw?.info as Record<string, unknown> | undefined;
       const hasValidHeldSnapshot = Boolean(
@@ -7536,6 +7620,7 @@ export const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAc
           : sourceRecord?.followingOutputId
             ? undefined
             : sourceRecord;
+        const sourceOutput = outputs.find((output) => output.id === followingOutputId);
         const rawSnapshotType = sourceFrame?.type ?? heldSnapshotRaw?.type ?? source?.type ?? data.type;
         const snapshotType: PushOutputType =
           rawSnapshotType === "monitor" || rawSnapshotType === "stream"
@@ -7566,6 +7651,39 @@ export const rootReducer: Reducer = (state: RootState, action: OutlineDatabaseAc
           boardAliasId: typeof sourceFrame?.boardAliasId === "string"
             ? sourceFrame.boardAliasId
             : blank.boardAliasId,
+          capturedAt: typeof sourceFrame?.capturedAt === "number"
+            ? sourceFrame.capturedAt
+            : typeof heldSnapshotRaw?.capturedAt === "number"
+              ? heldSnapshotRaw.capturedAt
+              : nextMirrorHoldCaptureAt(),
+          ...(() => {
+            const savedRenderSettings = normalizeMirrorRenderSettings(
+              sourceFrame?.renderSettings ?? heldSnapshotRaw?.renderSettings,
+              snapshotType,
+            );
+            if (savedRenderSettings) return { renderSettings: savedRenderSettings };
+            // A legacy active relationship can arrive without a held snapshot.
+            // Capture source defaults while the source registry entry is still
+            // available; an older held snapshot intentionally falls back to
+            // destination settings instead.
+            if (
+              !rawSourceFrame &&
+              sourceOutput &&
+              isPushOutputType(sourceOutput.type) &&
+              sourceOutput.type === snapshotType
+            ) {
+              return {
+                renderSettings: resolveMirrorRenderSettings(
+                  sourceOutput.settings,
+                  sourceOutput.id === "monitor"
+                    ? state?.undoable?.present?.preferences?.monitorSettings
+                    : undefined,
+                  sourceOutput.type,
+                ),
+              };
+            }
+            return {};
+          })(),
         };
         safeRemote[outputId] = { ...data, followingSnapshot: heldSnapshot };
       }

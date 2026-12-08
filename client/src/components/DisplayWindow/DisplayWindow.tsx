@@ -47,7 +47,10 @@ import {
 } from "../../store/displayOutputsSlice";
 import { isPushOutputType } from "../../utils/displayOutputs";
 import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
-import { selectResolvedOutputSlot } from "../../store/presentationSlice";
+import {
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 import { getOwningControllerProfile } from "../../utils/controllerProfiles";
 import { resolveOutlineForScope } from "../../utils/outlineScope";
 import {
@@ -274,6 +277,8 @@ type DisplayWindowProps = {
   displayType?: DisplayType;
   /** Display output whose settings this surface renders with. */
   outputId?: string;
+  /** Rendering owner resolved by the caller; outputId remains the destination. */
+  renderIdentity?: DisplayRenderIdentity;
   /** Current outline item used only as a local media-preparation priority hint. */
   currentItemId?: string;
   /** Current presentation slide index, used for bounded diagnostics. */
@@ -371,6 +376,7 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
       displayType,
 
       outputId,
+      renderIdentity: renderIdentityOverride,
       currentItemId,
       slideIndex,
       editorTransportOwner = false,
@@ -590,11 +596,15 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
     const registryOutputs = useSelector(selectDisplayOutputs);
     const registryLoaded = useSelector(selectDisplayOutputsLoaded);
     const controllerProfiles = useSelector(selectControllerProfiles);
-    const renderProfileOutputId = useSelector((state) =>
+    const selectedRenderIdentity = useSelector((state) =>
       outputId
-        ? selectResolvedOutputSlot(state, outputId, fallbackOutputType).id
+        ? selectDisplayRenderIdentity(state, outputId, "effective", fallbackOutputType)
         : undefined,
     );
+    const renderIdentity = renderIdentityOverride?.destinationOutputId === settingsOutputId
+      ? renderIdentityOverride
+      : selectedRenderIdentity;
+    const renderProfileOutputId = renderIdentity?.renderingOutputId;
     const preparedMediaOutlines = useSelector(
       (state) => state.undoable?.present?.itemLists?.currentLists ?? [],
     );
@@ -693,6 +703,14 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
         screenOverrides,
         destinationType,
       );
+      if (renderIdentity?.isHoldingSnapshot) {
+        return renderIdentity.heldRenderSettings
+          ? inheritRenderProfileSettings(
+              destinationSettings,
+              renderIdentity.heldRenderSettings,
+            )
+          : destinationSettings;
+      }
       if (!renderProfileOutput || renderProfileOutput.id === settingsOutputId) {
         return destinationSettings;
       }
@@ -711,6 +729,7 @@ const DisplayWindow = forwardRef<HTMLDivElement, DisplayWindowProps>(
       return inheritRenderProfileSettings(destinationSettings, sourceVisualSettings);
     }, [
       fallbackOutputType,
+      renderIdentity,
       legacyMonitorSettings,
       renderProfileOutputId,
       screenOverrides,

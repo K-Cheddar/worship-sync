@@ -142,7 +142,12 @@ describe("MonitorBoardView", () => {
         aliasId="board-4"
         scale={0.5}
         outputId="out_projector"
-        renderProfileOutputId="monitor"
+        renderIdentity={{
+          destinationOutputId: "out_projector",
+          renderingOutputId: "monitor",
+          mode: "effective",
+          isHoldingSnapshot: false,
+        }}
       />,
     );
 
@@ -192,7 +197,12 @@ describe("MonitorBoardView", () => {
         aliasId="board-5"
         scale={0.5}
         outputId="monitor"
-        renderProfileOutputId="projector"
+        renderIdentity={{
+          destinationOutputId: "monitor",
+          renderingOutputId: "projector",
+          mode: "effective",
+          isHoldingSnapshot: false,
+        }}
       />,
     );
 

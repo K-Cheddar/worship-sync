@@ -219,6 +219,20 @@ describe("editing a controller", () => {
       profilesOf(store).find((p) => p.id === id)!.defaultSendOutputIds,
     ).toEqual([]);
   });
+
+  it("allows defaults on the never-configured Presentation controller's built-in displays", () => {
+    const store = createStore();
+    store.dispatch(
+      setControllerProfileDefaultSends({
+        id: PRESENTATION_CONTROLLER_ID,
+        outputIds: ["projector", "monitor", "stream", "out_lobby"],
+      }),
+    );
+    expect(
+      profilesOf(store).find((profile) => profile.id === PRESENTATION_CONTROLLER_ID)
+        ?.defaultSendOutputIds,
+    ).toEqual(["projector", "monitor", "stream"]);
+  });
 });
 
 describe("removeControllerProfile", () => {

@@ -11,7 +11,7 @@ import useControllerOutputAssignment from "./useControllerOutputAssignment";
 const DisplayControllerAssignments = ({ output }: { output: DisplayOutput }) => {
   const profiles = useSelector(selectControllerProfiles);
   const profilesLoaded = useSelector((state) => state.controllerProfiles?.isLoaded ?? false);
-  const { assignOutput, isPending, outputsLoaded } = useControllerOutputAssignment();
+  const { assignOutput, isPending, outputsLoaded, canConfigure } = useControllerOutputAssignment();
   const assignedProfiles = profiles.filter((profile) => controllerOwnsOutput(profile, output.id));
   const activeOwners = getControllersClaimingOutput(profiles, output.id);
 
@@ -32,7 +32,7 @@ const DisplayControllerAssignments = ({ output }: { output: DisplayOutput }) => 
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
         {profiles.map((profile) => {
           const assigned = controllerOwnsOutput(profile, output.id);
-          const disabled = !profilesLoaded || !outputsLoaded || !output.enabled || isPending(profile.id, output.id);
+          const disabled = !canConfigure || !profilesLoaded || !outputsLoaded || !output.enabled || isPending(profile.id, output.id);
           return (
             <Toggle
               key={profile.id}

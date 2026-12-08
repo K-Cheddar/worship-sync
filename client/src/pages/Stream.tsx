@@ -4,7 +4,8 @@ import {
   useWindowKeyForSurface,
 } from "../hooks/useOutputForSurface";
 import {
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
 } from "../store/presentationSlice";
 import DisplayWindow from "../components/DisplayWindow/DisplayWindow";
 import { useWakeLock } from "../hooks/useWakeLock";
@@ -14,16 +15,15 @@ import { useCallback } from "react";
 const Stream = () => {
   const output = useOutputForSurface("stream");
   const windowKey = useWindowKeyForSurface("stream");
-  const streamInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "stream").info,
+  const renderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, output.id, "effective", "stream"),
   );
-  const prevStreamInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "stream").prevInfo,
+  const renderSlot = useSelector((state) =>
+    selectDisplayRenderSlot(state, renderIdentity, "stream"),
   );
-  const streamItemContentBlocked = useSelector(
-    (state) =>
-      selectResolvedOutputSlot(state, output.id, "stream").itemContentBlocked,
-  );
+  const streamInfo = renderSlot.info;
+  const prevStreamInfo = renderSlot.prevInfo;
+  const streamItemContentBlocked = renderSlot.itemContentBlocked;
   const streamTimer = useSelector((state) =>
     state.timers.timers.find((timer) => timer.id === streamInfo.timerId),
   );
@@ -48,6 +48,7 @@ const Stream = () => {
       boxes={streamInfo.slide?.boxes || []}
       prevBoxes={prevStreamInfo.slide?.boxes || []}
       outputId={output.id}
+      renderIdentity={renderIdentity}
       currentItemId={streamInfo.itemId}
       slideIndex={streamInfo.slideIndex}
       displayType={streamInfo.displayType}

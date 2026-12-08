@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import ScaledBoardPreview from "../../boards/ScaledBoardPreview";
@@ -26,8 +28,8 @@ type MonitorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
-  /** Render this display's staged slot instead of its mirrored source. */
-  resolveOwnOutput?: boolean;
+  /** Which content owner this preview represents. */
+  renderMode?: DisplayRenderMode;
 };
 
 const MonitorPresentationPreview = memo(
@@ -43,13 +45,13 @@ const MonitorPresentationPreview = memo(
     outputId = "monitor",
     name = "Monitor",
     footer,
-    resolveOwnOutput = false,
+    renderMode = "effective",
   }: MonitorPresentationPreviewProps) => {
-    const info = useSelector(
-      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).info,
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "monitor"),
     );
-    const prevInfo = useSelector(
-      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).prevInfo,
+    const { info, prevInfo, boardAliasId: monitorBoardAliasId } = useSelector(
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "monitor"),
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "monitor").isTransmitting,
@@ -63,20 +65,12 @@ const MonitorPresentationPreview = memo(
     );
     // When the monitor is swapped to a discussion board, the preview should show
     // the board too so it matches what's actually on the monitor.
-    const monitorBoardAliasId = useSelector(
-      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "monitor") : selectResolvedOutputSlot(state, outputId, "monitor")).boardAliasId,
-    );
-    const renderProfileOutputId = useSelector((state) =>
-      (resolveOwnOutput
-        ? selectOutputSlot(state, outputId, "monitor")
-        : selectResolvedOutputSlot(state, outputId, "monitor")).id,
-    );
-
     return (
       <PresentationPreview
         timers={timers}
         name={name}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}
@@ -98,7 +92,7 @@ const MonitorPresentationPreview = memo(
             <ScaledBoardPreview
               aliasId={monitorBoardAliasId}
               outputId={outputId}
-              renderProfileOutputId={renderProfileOutputId}
+              renderIdentity={renderIdentity}
             />
           ) : undefined
         }

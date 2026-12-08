@@ -3,6 +3,7 @@ import { globalFireDbInfo } from "../context/globalInfo";
 import { setDisplayOutputsForChurch } from "./displayOutputsSlice";
 import { setControllerProfilesForChurch } from "./controllerProfilesSlice";
 import {
+  selectDisplayRenderIdentity,
   selectOutputFollowingName,
   selectResolvedOutputSlot,
   setOutputFollowing,
@@ -239,7 +240,21 @@ describe("presentation output registry lifecycle", () => {
 
     loadRegistry([
       ...registry,
-      { id: "out_source", type: "projector", name: "Source", order: 4 },
+      {
+        id: "out_source",
+        type: "projector",
+        name: "Source",
+        order: 4,
+        settings: {
+          showClock: false,
+          showTimer: false,
+          clockFontSize: 88,
+          showBackground: false,
+          transitionDurationMs: 1200,
+          localVideoAudioEnabled: true,
+          localVideoVolume: 35,
+        },
+      },
     ]);
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
@@ -252,7 +267,21 @@ describe("presentation output registry lifecycle", () => {
   it("captures the current source frame if its configured relationship is removed", async () => {
     const withSource = [
       ...registry,
-      { id: "out_source", type: "projector", name: "Source", order: 4 },
+      {
+        id: "out_source",
+        type: "projector",
+        name: "Source",
+        order: 4,
+        settings: {
+          showClock: false,
+          showTimer: false,
+          clockFontSize: 88,
+          showBackground: false,
+          transitionDurationMs: 1200,
+          localVideoAudioEnabled: true,
+          localVideoVolume: 35,
+        },
+      },
     ];
     loadRegistry(withSource);
     store.dispatch(setDisplayMirrorSettingsForChurch({ churchId: "church-a", data: null }));
@@ -277,6 +306,111 @@ describe("presentation output registry lifecycle", () => {
 
     expect(store.getState().presentation.outputs.out_tv2.followingSnapshot?.info.name).toBe("Source live");
     expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Source live");
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot?.renderSettings).toMatchObject({
+      showClock: false,
+      showTimer: false,
+      clockFontSize: 88,
+      showBackground: false,
+      transitionDurationMs: 1200,
+    });
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot?.renderSettings).not.toHaveProperty("localVideoAudioEnabled");
+    expect(store.getState().presentation.outputs.out_tv2.followingSnapshot?.renderSettings).not.toHaveProperty("localVideoVolume");
+    expect(selectDisplayRenderIdentity(store.getState(), "out_tv2")).toMatchObject({
+      renderingOutputId: "out_source",
+      isHoldingSnapshot: true,
+      heldRenderSettings: { showClock: false, showBackground: false },
+    });
+  });
+
+  it("restores a held source's visual settings on a new client while keeping the destination settings local", () => {
+    loadRegistry(registry.map((output) => output.id === "out_tv2"
+      ? {
+          ...output,
+          settings: { showClock: true, showBackground: true, localVideoAudioEnabled: true, localVideoVolume: 42 },
+        }
+      : output));
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: { out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" } },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "Stage", type: "song", slide: null },
+        followingOutputId: "out_deleted_source",
+        followingOutputName: "Deleted source",
+        followingSnapshot: {
+          id: "out_deleted_source",
+          type: "projector",
+          info: { displayType: "projector", name: "Held source frame", type: "song", slide: null },
+          prevInfo: { displayType: "projector", name: "Held source frame", type: "song", slide: null },
+          itemContentBlocked: false,
+          boardAliasId: "",
+          renderSettings: {
+            showClock: false,
+            showTimer: false,
+            clockFontSize: 96,
+            timerFontSize: 44,
+            showNextSlide: true,
+            showBackground: false,
+            transitionDurationMs: 900,
+          },
+          capturedAt: 42,
+        },
+      },
+    }));
+
+    const { renderingOutputId, isHoldingSnapshot, heldRenderSettings } =
+      selectDisplayRenderIdentity(store.getState(), "out_tv2");
+    expect({ renderingOutputId, isHoldingSnapshot, heldRenderSettings }).toMatchObject({
+      renderingOutputId: "out_deleted_source",
+      isHoldingSnapshot: true,
+      heldRenderSettings: {
+        showClock: false,
+        showBackground: false,
+        transitionDurationMs: 900,
+      },
+    });
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Held source frame");
+    expect(store.getState().displayOutputs.list.find((output: { id: string; settings?: unknown }) => output.id === "out_tv2")?.settings).toMatchObject({
+      showClock: true,
+      showBackground: true,
+      localVideoAudioEnabled: true,
+      localVideoVolume: 42,
+    });
+  });
+
+  it("accepts legacy held snapshots without visual settings", () => {
+    loadRegistry();
+    store.dispatch(setDisplayMirrorSettingsForChurch({
+      churchId: "church-a",
+      data: { out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" } },
+    }));
+    store.dispatch(updateOutputsFromRemote({
+      out_tv2: {
+        type: "projector",
+        info: { displayType: "projector", name: "Staged frame", type: "song", slide: null },
+        followingOutputId: "out_old_source",
+        followingOutputName: "Older client source",
+        followingSnapshot: {
+          id: "out_old_source",
+          type: "projector",
+          info: { displayType: "projector", name: "Legacy held frame", type: "song", slide: null },
+          prevInfo: { displayType: "projector", name: "Legacy held frame", type: "song", slide: null },
+          itemContentBlocked: false,
+          boardAliasId: "",
+        },
+      },
+    }));
+
+    const { renderingOutputId, isHoldingSnapshot, heldRenderSettings } =
+      selectDisplayRenderIdentity(store.getState(), "out_tv2");
+    expect({ renderingOutputId, isHoldingSnapshot, heldRenderSettings }).toMatchObject({
+      renderingOutputId: "out_old_source",
+      isHoldingSnapshot: true,
+    });
+    expect(heldRenderSettings).toBeUndefined();
+    expect(selectResolvedOutputSlot(store.getState(), "out_tv2").info.name).toBe("Legacy held frame");
   });
 
   it("holds the last source frame until Stop after a source is removed", async () => {

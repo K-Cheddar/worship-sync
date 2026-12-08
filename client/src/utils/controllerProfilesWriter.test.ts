@@ -101,4 +101,51 @@ describe("persisting controller profiles", () => {
       defaultSendOutputIds: [],
     });
   });
+
+  it("cleans up a deleted display from assignments and defaults without dropping other fields", async () => {
+    const profile = {
+      ...getDefaultControllerProfiles()[0],
+      id: "ctrl_lobby",
+      type: "aux-presentation" as const,
+      name: "Lobby",
+      description: "Lobby screens",
+      outputIds: ["out_lobby", "out_stage"],
+      outputsConfigured: true,
+      defaultSendOutputIds: ["out_lobby"],
+    };
+    const latest = {
+      ...profile,
+      name: "Lobby team",
+      description: "Updated by another controller",
+    };
+    runTransactionMock.mockImplementation(async (
+      target: unknown,
+      updater: (current: unknown) => unknown,
+    ) => {
+      const updated = updater(latest);
+      return {
+        committed: updated !== undefined,
+        snapshot: { val: () => updated ?? latest },
+        target,
+      };
+    });
+
+    const saved = await writeControllerOutputAssignment(
+      db,
+      "church-1",
+      profile,
+      "out_lobby",
+      false,
+      [{ id: "out_stage", type: "monitor", name: "Stage", order: 0, enabled: true }],
+    );
+
+    expect(saved).toMatchObject({
+      id: "ctrl_lobby",
+      name: "Lobby team",
+      description: "Updated by another controller",
+      outputIds: ["out_stage"],
+      outputsConfigured: true,
+      defaultSendOutputIds: [],
+    });
+  });
 });

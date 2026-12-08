@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import { useSelector } from "../../hooks";
@@ -30,7 +32,7 @@ type StreamPresentationPreviewProps = {
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
   /** Render this display's staged slot instead of its mirrored source. */
-  resolveOwnOutput?: boolean;
+  renderMode?: DisplayRenderMode;
 };
 
 const StreamPresentationPreview = memo(
@@ -48,32 +50,26 @@ const StreamPresentationPreview = memo(
     outputId = "stream",
     name = "Stream",
     footer,
-    resolveOwnOutput = false,
+    renderMode = "effective",
   }: StreamPresentationPreviewProps) => {
     const globalInfo = useContext(GlobalInfoContext);
-    const contentStateOutputId = useSelector(
-      (state) =>
-        (resolveOwnOutput
-          ? selectOutputSlot(state, outputId, "stream")
-          : selectResolvedOutputSlot(state, outputId, "stream")
-        ).id,
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "stream"),
     );
+    const contentStateOutputId = renderIdentity.renderingOutputId;
     const hiddenStatus = globalInfo?.contentHiddenByOutput?.[contentStateOutputId];
     const info = useSelector(
-      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "stream") : selectResolvedOutputSlot(state, outputId, "stream")).info,
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "stream").info,
     );
     const prevInfo = useSelector(
-      (state) => (resolveOwnOutput ? selectOutputSlot(state, outputId, "stream") : selectResolvedOutputSlot(state, outputId, "stream")).prevInfo,
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "stream").prevInfo,
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "stream").isTransmitting,
     );
     const streamItemContentBlocked = useSelector(
       (state) =>
-        (resolveOwnOutput
-          ? selectOutputSlot(state, outputId, "stream")
-          : selectResolvedOutputSlot(state, outputId, "stream")
-        ).itemContentBlocked,
+        selectDisplayRenderSlot(state, renderIdentity, "stream").itemContentBlocked,
     );
     const isContentHidden = streamItemContentBlocked;
     const timers = useSelector((state) => state.timers.timers);
@@ -89,6 +85,7 @@ const StreamPresentationPreview = memo(
         timers={timers}
         name={name}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}

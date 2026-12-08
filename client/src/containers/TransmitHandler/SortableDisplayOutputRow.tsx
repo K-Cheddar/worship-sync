@@ -8,6 +8,7 @@ type SortableDisplayOutputRowProps = {
   id: string;
   name: string;
   children: ReactNode;
+  canReorder?: boolean;
 };
 
 /**
@@ -21,6 +22,7 @@ const SortableDisplayOutputRow = ({
   id,
   name,
   children,
+  canReorder = true,
 }: SortableDisplayOutputRowProps) => {
   const {
     attributes,
@@ -29,7 +31,7 @@ const SortableDisplayOutputRow = ({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id });
+  } = useSortable({ id, disabled: !canReorder });
 
   return (
     <li
@@ -40,15 +42,17 @@ const SortableDisplayOutputRow = ({
         isDragging && "opacity-60",
       )}
     >
-      <button
-        type="button"
-        className="mt-1 shrink-0 cursor-grab text-gray-400 hover:text-white active:cursor-grabbing"
-        aria-label={`Reorder ${name}`}
-        {...attributes}
-        {...listeners}
-      >
-        <GripVertical size={16} aria-hidden />
-      </button>
+      {canReorder && (
+        <button
+          type="button"
+          className="mt-1 shrink-0 cursor-grab text-gray-400 hover:text-white active:cursor-grabbing"
+          aria-label={`Reorder ${name}`}
+          {...attributes}
+          {...listeners}
+        >
+          <GripVertical size={16} aria-hidden />
+        </button>
+      )}
       <div className="min-w-0 flex-1">{children}</div>
     </li>
   );

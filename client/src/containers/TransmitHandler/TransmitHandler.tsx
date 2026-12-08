@@ -524,7 +524,7 @@ const TransmitHandler = ({
                     outputId={output.id}
                     name={`Staged for ${output.name}`}
                     readOnly
-                    resolveOwnOutput
+                    renderMode="independent"
                     quickLinks={[]}
                     toggleIsTransmitting={() => undefined}
                     isMobile={isMobile}
@@ -538,7 +538,7 @@ const TransmitHandler = ({
                     outputId={output.id}
                     name={`Staged for ${output.name}`}
                     readOnly
-                    resolveOwnOutput
+                    renderMode="independent"
                     quickLinks={[]}
                     toggleIsTransmitting={() => undefined}
                     isMobile={isMobile}
@@ -551,7 +551,7 @@ const TransmitHandler = ({
                     outputId={output.id}
                     name={`Staged for ${output.name}`}
                     readOnly
-                    resolveOwnOutput
+                    renderMode="independent"
                     quickLinks={[]}
                     toggleIsTransmitting={() => undefined}
                     variant="default"

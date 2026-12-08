@@ -3,7 +3,10 @@ import {
   useOutputForSurface,
   useWindowKeyForSurface,
 } from "../hooks/useOutputForSurface";
-import { selectResolvedOutputSlot } from "../store/presentationSlice";
+import {
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+} from "../store/presentationSlice";
 import FullscreenPresentation from "../containers/FullscreenPresentation";
 import DisplayBoardTakeover from "../components/DisplayWindow/DisplayBoardTakeover";
 import { useCallback } from "react";
@@ -14,19 +17,15 @@ import { useHideProjectorCursor } from "../hooks/useHideProjectorCursor";
 const ProjectorFull = () => {
   const output = useOutputForSurface("projector");
   const windowKey = useWindowKeyForSurface("projector");
-  const projectorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").info,
+  const renderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, output.id, "effective", "projector"),
   );
-  const prevProjectorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").prevInfo,
+  const renderSlot = useSelector((state) =>
+    selectDisplayRenderSlot(state, renderIdentity, "projector"),
   );
-  const boardAliasId = useSelector(
-    (state) =>
-      selectResolvedOutputSlot(state, output.id, "projector").boardAliasId,
-  );
-  const renderProfileOutputId = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "projector").id,
-  );
+  const projectorInfo = renderSlot.info;
+  const prevProjectorInfo = renderSlot.prevInfo;
+  const boardAliasId = renderSlot.boardAliasId;
   const projectorTimer = useSelector((state) =>
     state.timers.timers.find((timer) => timer.id === projectorInfo.timerId),
   );
@@ -50,7 +49,7 @@ const ProjectorFull = () => {
   // This is the route Electron opens, so the board swap has to happen here too
   // — not only on the windowed /projector.
   if (boardAliasId) {
-    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} renderProfileOutputId={renderProfileOutputId} />;
+    return <DisplayBoardTakeover aliasId={boardAliasId} outputId={output.id} renderIdentity={renderIdentity} />;
   }
 
   // Delegates rather than re-implementing the surface. This route is what
@@ -60,6 +59,7 @@ const ProjectorFull = () => {
   return (
     <FullscreenPresentation
       outputId={output.id}
+      renderIdentity={renderIdentity}
       isHeadless
       displayInfo={projectorInfo}
       prevDisplayInfo={prevProjectorInfo}

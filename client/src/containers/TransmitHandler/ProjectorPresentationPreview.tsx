@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import { useSelector } from "../../hooks";
@@ -26,8 +28,8 @@ type ProjectorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
-  /** Render this display's saved slot rather than its mirrored source. */
-  resolveOwnOutput?: boolean;
+  /** Which content owner this preview represents. */
+  renderMode?: DisplayRenderMode;
 };
 
 const ProjectorPresentationPreview = memo(
@@ -44,15 +46,13 @@ const ProjectorPresentationPreview = memo(
     outputId = "projector",
     name = "Projector",
     footer,
-    resolveOwnOutput = false,
+    renderMode = "effective",
   }: ProjectorPresentationPreviewProps) => {
-    // Content follows the mirror so the preview shows what is on the screen,
-    // not what this display would show if it stopped mirroring. Live state stays
-    // this display's own.
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "projector"),
+    );
     const { info, prevInfo } = useSelector((state) =>
-      resolveOwnOutput
-        ? selectOutputSlot(state, outputId, "projector")
-        : selectResolvedOutputSlot(state, outputId, "projector"),
+      selectDisplayRenderSlot(state, renderIdentity, "projector"),
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "projector").isTransmitting,
@@ -66,7 +66,7 @@ const ProjectorPresentationPreview = memo(
     );
     const previewFooter =
       footer ??
-      (resolveOwnOutput && !info.slide ? (
+      (renderMode === "independent" && !info.slide ? (
         <p className="text-xs text-gray-400">No independent slide staged</p>
       ) : undefined);
 
@@ -75,6 +75,7 @@ const ProjectorPresentationPreview = memo(
         timers={timers}
         name={name}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}

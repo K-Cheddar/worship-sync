@@ -194,6 +194,7 @@ jest.mock("../DisplayBox", () => ({
         data-prev-words={prevBox?.words ?? ""}
         data-has-prev-box={prevBox ? "true" : "false"}
         data-video-loaded={isWindowVideoLoaded ? "true" : "false"}
+        data-show-background={props.showBackground ? "true" : "false"}
         data-local-source-status={showLocalSourceStatus ? "true" : "false"}
       />
     );
@@ -2562,7 +2563,7 @@ describe("DisplayWindow core paths", () => {
       }),
     );
 
-    render(
+    const { rerender } = render(
       <DisplayWindow
         outputId="monitor"
         displayType="projector"
@@ -2574,6 +2575,50 @@ describe("DisplayWindow core paths", () => {
     );
 
     expect(screen.queryByTestId("projector-clock-timer")).not.toBeInTheDocument();
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-play-audio",
+      "true",
+    );
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-volume",
+      "0.4",
+    );
+    expect(screen.getByTestId("display-box")).toHaveAttribute(
+      "data-show-background",
+      "true",
+    );
+
+    rerender(
+      <DisplayWindow
+        outputId="monitor"
+        displayType="projector"
+        boxes={[baseBox]}
+        localVideoInput={localVideoInputFixture}
+        canCaptureLocalVideo
+        showClockTimer
+        renderIdentity={{
+          destinationOutputId: "monitor",
+          renderingOutputId: "projector",
+          mode: "effective",
+          isHoldingSnapshot: true,
+          heldRenderSettings: {
+            showClock: false,
+            showTimer: false,
+            clockFontSize: 88,
+            timerFontSize: 88,
+            showNextSlide: false,
+            showBackground: false,
+            transitionDurationMs: 1000,
+          },
+        }}
+      />,
+    );
+
+    expect(screen.queryByTestId("projector-clock-timer")).not.toBeInTheDocument();
+    expect(screen.getByTestId("display-box")).toHaveAttribute(
+      "data-show-background",
+      "false",
+    );
     expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
       "data-play-audio",
       "true",

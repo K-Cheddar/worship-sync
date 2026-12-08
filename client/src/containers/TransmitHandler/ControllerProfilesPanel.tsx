@@ -15,7 +15,6 @@ import {
   removeControllerProfile,
   renameControllerProfile,
   selectControllerProfiles,
-  setControllerProfileDefaultSends,
   setControllerProfileDescription,
   setControllerProfileEnabled,
   setControllerProfileHomeIcon,
@@ -23,9 +22,9 @@ import {
 import { RootState } from "../../store/store";
 import {
   ControllerProfile,
-  getControllerOutputs,
-  getControllersClaimingOutput,
   getDefaultControllerProfileDescription,
+  OVERLAY_CONTROLLER_ID,
+  PRESENTATION_CONTROLLER_ID,
   isBuiltInControllerId,
   getControllerProfilesInNavigationOrder,
   controllerOwnsOutput,
@@ -38,17 +37,19 @@ import {
 import { writeControllerProfiles } from "../../utils/controllerProfilesWriter";
 import { isPushOutputType } from "../../utils/displayOutputs";
 import { buildShareableHashRouterUrl } from "../../utils/environment";
-import useControllerOutputAssignment from "./useControllerOutputAssignment";
 
 const SAVE_ERROR =
   "Couldn't save that controller. Check your connection and try again.";
 
 const getControllerPath = (profile: ControllerProfile) =>
-  `/aux-controller/${profile.id}`;
+  profile.id === PRESENTATION_CONTROLLER_ID
+    ? "/controller"
+    : profile.id === OVERLAY_CONTROLLER_ID
+      ? "/overlay-controller"
+      : `/aux-controller/${profile.id}`;
 
 /**
- * Controllers tab: which operator surfaces exist, which displays each one
- * drives, and where its new items land.
+ * Controllers tab: administer which operator surfaces exist and how they look.
  *
  * The built-in controllers are listed but not editable here. They ship
  * unrestricted so a church that never opens this page keeps behaving exactly as
@@ -67,8 +68,6 @@ const ControllerProfilesPanel = () => {
   const isLoaded = useSelector(
     (state: RootState) => state.controllerProfiles?.isLoaded ?? false,
   );
-  const { assignOutput, isPending, outputsLoaded } =
-    useControllerOutputAssignment();
 
   const [pendingName, setPendingName] = useState<Record<string, string>>({});
   const [pendingDescription, setPendingDescription] = useState<
@@ -76,21 +75,7 @@ const ControllerProfilesPanel = () => {
   >({});
   const persistenceQueue = useRef<Promise<void>>(Promise.resolve());
 
-  /** Displays a controller can actually be given. */
   const pushOutputs = useMemo(
-    () => outputs.filter((o) => o.enabled && isPushOutputType(o.type)),
-    [outputs],
-  );
-
-  /**
-   * Every push display including retired ones.
-   *
-   * Retired displays are listed rather than filtered out, because a display an
-   * operator just created and cannot find here reads as a broken page. They are
-   * shown switched off with the reason, so the fix — enable it above — is
-   * obvious instead of being guessed at.
-   */
-  const assignableOutputs = useMemo(
     () => outputs.filter((o) => isPushOutputType(o.type)),
     [outputs],
   );
@@ -151,18 +136,15 @@ const ControllerProfilesPanel = () => {
 
   const renderProfile = (profile: ControllerProfile) => {
     const fixed = isFixedSurface(profile);
-    // Ticked state comes from what the controller actually drives, not its
-    // stored list. On a never-configured built-in those differ: the list is
-    // empty while it really drives every screen.
-    const drivenIds = new Set(
-      getControllerOutputs(profile, pushOutputs).map((o) => o.id),
-    );
-    const defaults = new Set(profile.defaultSendOutputIds);
     const controllerUrl = buildShareableHashRouterUrl(
       getControllerPath(profile),
     );
-    // Any display can go to any controller, so every one is on offer.
-    const assignableForProfile = assignableOutputs;
+    const assignedOutputs = pushOutputs.filter((output) =>
+      controllerOwnsOutput(profile, output.id),
+    );
+    const displaysUrl = buildShareableHashRouterUrl(
+      `${getControllerPath(profile)}/displays`,
+    );
     return (
       <li
         key={profile.id}
@@ -288,122 +270,35 @@ const ControllerProfilesPanel = () => {
           }
         />
 
-        {/* aria-label carries the controller name so each card's group is
-            distinguishable when several are listed; the legend stays short. */}
-        <fieldset
-          className="flex flex-col gap-2 border-0 p-0"
-          aria-label={`${profile.name} — displays it drives`}
-        >
-          <legend className="text-sm font-semibold">
-            Displays it drives
-          </legend>
-          {assignableForProfile.length === 0 ? (
-            <p className="text-xs text-gray-400">
-              No displays configured yet. Add one under Displays above.
+        <section className="flex flex-col gap-2" aria-label={`${profile.name} assigned displays`}>
+          <div className="flex flex-wrap items-center gap-3">
+            <h4 className="text-sm font-semibold">Assigned displays</h4>
+            <a
+              href={displaysUrl}
+              className="text-xs text-cyan-300 underline underline-offset-2 hover:text-cyan-200"
+            >
+              Configure displays
+            </a>
+          </div>
+          {assignedOutputs.length === 0 ? (
+            <p className="text-xs text-amber-300">
+              This controller has no assigned displays. Assign one in Displays.
             </p>
           ) : (
-            <div className="flex flex-wrap gap-x-4 gap-y-2">
-              {assignableForProfile.map((output) => {
-                const claimedBy = getControllersClaimingOutput(
-                  profiles,
-                  output.id,
-                  profile.id,
-                );
-                return (
-                  <div key={output.id} className="flex flex-col">
-                    <Toggle
-                      label={output.name}
-                      disabled={
-                        !output.enabled || !isLoaded || !outputsLoaded ||
-                        isPending(profile.id, output.id)
-                      }
-                      value={controllerOwnsOutput(profile, output.id)}
-                      onChange={(value) =>
-                        void assignOutput(
-                          profile.id,
-                          output.id,
-                          value,
-                          "Couldn't update that controller's displays. Check your connection and try again.",
-                        )
-                      }
-                    />
-                    {isPending(profile.id, output.id) && (
-                      <span role="status" className="pl-1 text-xs text-gray-400">
-                        Saving assignment...
-                      </span>
-                    )}
-                    {!output.enabled && (
-                      <span className="pl-1 text-xs text-gray-400">
-                        Turned off &mdash; enable it under Displays
-                        above
-                      </span>
-                    )}
-                    {/* Sharing a screen between controllers is legal but
-                        never accidental: both operators can then send to
-                        it and the last send wins. */}
-                    {output.enabled && claimedBy.length > 0 && (
-                      <span className="pl-1 text-xs text-amber-300">
-                        Also driven by{" "}
-                        {claimedBy.map((p) => p.name).join(", ")}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <ul className="flex flex-wrap gap-2 text-xs text-gray-300">
+              {assignedOutputs.map((output) => (
+                <li key={output.id} className="rounded bg-white/10 px-2 py-1">
+                  {output.name}{!output.enabled ? " � disabled" : ""}
+                </li>
+              ))}
+            </ul>
           )}
-          {!profile.enabled ? (
+          {!profile.enabled && (
             <p className="text-xs text-gray-400">
               This controller is disabled. Its display assignments stay saved.
             </p>
-          ) : drivenIds.size === 0 && (
-            <p className="text-xs text-amber-300">
-              This controller drives no displays and cannot send anything.
-              Pick at least one.
-            </p>
           )}
-        </fieldset>
-
-        <fieldset
-          className="flex flex-col gap-2 border-0 p-0"
-          aria-label={`${profile.name} — default displays for new items`}
-        >
-          <legend className="text-sm font-semibold">
-            Default displays for new items
-          </legend>
-          <p className="text-xs text-gray-400">
-            Where items added on this controller go. Leave all off to use
-            every display it drives.
-          </p>
-          {getControllerOutputs(profile, pushOutputs).length === 0 && (
-            <p className="text-xs text-gray-400">
-              Nothing to choose from until this controller drives at
-              least one display that is turned on.
-            </p>
-          )}
-          <div className="flex flex-wrap gap-x-4 gap-y-2">
-            {getControllerOutputs(profile, pushOutputs).map((output) => (
-              <Toggle
-                key={output.id}
-                label={output.name}
-                value={defaults.has(output.id)}
-                onChange={(value) => {
-                  const nextIds = value
-                    ? [...profile.defaultSendOutputIds, output.id]
-                    : profile.defaultSendOutputIds.filter(
-                      (id) => id !== output.id,
-                    );
-                  withPersist(
-                    setControllerProfileDefaultSends({
-                      id: profile.id,
-                      outputIds: nextIds,
-                    }),
-                  );
-                }}
-              />
-            ))}
-          </div>
-        </fieldset>
+        </section>
       </li>
     );
   };

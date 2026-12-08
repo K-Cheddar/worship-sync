@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import MonitorBoardView from "./MonitorBoardView";
 import { REFERENCE_HEIGHT } from "../../constants";
+import type { DisplayRenderIdentity } from "../../store/presentationSlice";
 
 type DisplayBoardTakeoverProps = {
   aliasId: string;
   outputId: string;
-  /** Source whose church-wide visual settings apply while this output mirrors. */
-  renderProfileOutputId?: string;
+  /** Rendering source for the destination's held or live presentation. */
+  renderIdentity?: DisplayRenderIdentity;
 };
 
 /**
@@ -20,7 +21,7 @@ type DisplayBoardTakeoverProps = {
 const DisplayBoardTakeover = ({
   aliasId,
   outputId,
-  renderProfileOutputId = outputId,
+  renderIdentity,
 }: DisplayBoardTakeoverProps) => {
   const [viewportHeight, setViewportHeight] = useState(() =>
     typeof window !== "undefined" ? window.innerHeight : REFERENCE_HEIGHT,
@@ -37,7 +38,7 @@ const DisplayBoardTakeover = ({
       <MonitorBoardView
         aliasId={aliasId}
         outputId={outputId}
-        renderProfileOutputId={renderProfileOutputId}
+          renderIdentity={renderIdentity}
         scale={viewportHeight / REFERENCE_HEIGHT}
         missingAliasTitle="No discussion board selected."
         missingAliasDescription="Choose a board in moderation, then turn it on for this display."

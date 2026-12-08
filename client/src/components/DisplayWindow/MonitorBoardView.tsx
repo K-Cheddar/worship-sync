@@ -16,6 +16,10 @@ import {
 } from "../../utils/displaySettings";
 import { useScreenOverrides } from "../../hooks/useScreenOverrides";
 import { GlobalInfoContext } from "../../context/globalInfo";
+import {
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 
 type MonitorBoardViewProps = {
   aliasId: string;
@@ -30,8 +34,8 @@ type MonitorBoardViewProps = {
   missingAliasDescription?: string;
   /** Display whose band settings apply; defaults to the built-in monitor. */
   outputId?: string;
-  /** Source visual profile; local screen overrides remain destination-specific. */
-  renderProfileOutputId?: string;
+  /** Source rendering identity; local screen overrides remain destination-specific. */
+  renderIdentity?: DisplayRenderIdentity;
 };
 
 /**
@@ -45,8 +49,18 @@ const MonitorBoardView = ({
   missingAliasTitle,
   missingAliasDescription,
   outputId = "monitor",
-  renderProfileOutputId = outputId,
+  renderIdentity: renderIdentityOverride,
 }: MonitorBoardViewProps) => {
+  const selectedRenderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(
+      state,
+      outputId,
+      "effective",
+      outputId === "stream" ? "stream" : outputId === "projector" ? "projector" : "monitor",
+    ),
+  );
+  const renderIdentity = renderIdentityOverride ?? selectedRenderIdentity;
+  const renderProfileOutputId = renderIdentity.renderingOutputId;
   const registryOutputs = useSelector(selectDisplayOutputs);
   const registryLoaded = useSelector(selectDisplayOutputsLoaded);
   // Same override source as the normal layout, so one physical screen cannot
@@ -81,6 +95,11 @@ const MonitorBoardView = ({
         ? destination.type
         : "monitor",
     );
+    if (renderIdentity.isHoldingSnapshot) {
+      return renderIdentity.heldRenderSettings
+        ? inheritRenderProfileSettings(destinationSettings, renderIdentity.heldRenderSettings)
+        : destinationSettings;
+    }
     if (!renderProfile || renderProfile.id === outputId) return destinationSettings;
     const sourceSettings = resolveDisplaySettings(
       resolveOutputDefaults(
@@ -96,7 +115,7 @@ const MonitorBoardView = ({
         : "monitor",
     );
     return inheritRenderProfileSettings(destinationSettings, sourceSettings);
-  }, [effectiveScreenOverrides, legacyMonitorSettings, outputId, renderProfileOutputId, registryOutputs]);
+  }, [effectiveScreenOverrides, legacyMonitorSettings, outputId, renderIdentity, renderProfileOutputId, registryOutputs]);
   // Same first-paint gate as DisplayWindow: shipped defaults are on.
   const effectiveShowClock = isDisplayChromeReady(
     registryLoaded,

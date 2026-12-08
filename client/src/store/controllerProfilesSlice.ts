@@ -11,6 +11,7 @@ import {
   ControllerProfile,
   createControllerProfileId,
   getDefaultControllerProfiles,
+  getEffectiveOutputIds,
   getUniqueControllerProfileName,
   isBuiltInControllerId,
   normalizeControllerProfiles,
@@ -214,7 +215,7 @@ export const controllerProfilesSlice = createSlice({
       // receive the send and would misrepresent what the toggle does.
       profile.defaultSendOutputIds = Array.from(
         new Set(action.payload.outputIds),
-      ).filter((id) => profile.outputIds.includes(id));
+      ).filter((id) => getEffectiveOutputIds(profile).includes(id));
     },
     /**
      * Built-ins are retired with `setControllerProfileEnabled`, not removed:

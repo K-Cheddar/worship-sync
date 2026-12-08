@@ -12,8 +12,12 @@ import {
   TimerInfo,
 } from "../../types";
 import { EyeOff, MonitorX, MonitorUp } from "lucide-react";
-import { useDispatch } from "../../hooks";
-import { clearOutput } from "../../store/presentationSlice";
+import { useDispatch, useSelector } from "../../hooks";
+import {
+  clearOutput,
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 import Button from "../Button/Button";
 import cn from "classnames";
 import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
@@ -32,6 +36,8 @@ type PresentationPreviewProps = {
   name: string;
   /** Display this tile controls; clear and quick links act on it alone. */
   outputId: string;
+  /** Content/rendering owner selected by the preview surface. */
+  renderIdentity?: DisplayRenderIdentity;
   info: PresentationType;
   prevInfo: PresentationType;
   isTransmitting: boolean;
@@ -87,6 +93,7 @@ type PresentationPreviewProps = {
 const PresentationPreview = ({
   name,
   outputId,
+  renderIdentity,
   prevInfo,
   info,
   isTransmitting,
@@ -173,6 +180,10 @@ const PresentationPreview = ({
   const previewDeepSuspended = isDeepSuspended || suspendPreviewMedia;
   const previewIsVisible =
     isVisible && rendererIsVisible && !previewDeepSuspended;
+
+  const quickLinkRenderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, outputId, "independent"),
+  );
 
   // This display only. The per-surface clears iterate every slot of a type, so
   // clearing Lobby would blank Main alongside it.
@@ -358,6 +369,7 @@ const PresentationPreview = ({
     // Without this the preview resolves the built-in output's settings, so a
     // second projector would render the first one's clock, timer, and background.
     outputId,
+    renderIdentity,
     currentItemId: info.itemId,
     displayType: info.displayType,
     participantOverlayInfo: info.participantOverlayInfo,
@@ -640,6 +652,7 @@ const PresentationPreview = ({
                   timers={timers}
                   displayType={info.displayType}
                   outputId={outputId}
+                  renderIdentity={quickLinkRenderIdentity}
                   isMobile={isMobile}
                   compact
                   {...link}
@@ -670,6 +683,7 @@ const PresentationPreview = ({
                         timers={timers}
                         displayType={info.displayType}
                         outputId={outputId}
+                        renderIdentity={quickLinkRenderIdentity}
                         isMobile={isMobile}
                         compact
                         {...link}

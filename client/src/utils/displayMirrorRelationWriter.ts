@@ -9,6 +9,8 @@ import {
   type PushOutputType,
 } from "./displayOutputs";
 import { getChurchDataPath } from "./firebasePaths";
+import type { MirrorRenderSettings } from "./displaySettings";
+import { serverNow } from "./serverTime";
 import { normalizeDisplayMirrorSetting } from "./displayMirrorSettings";
 import {
   isSupportedDisplayMirrorTypePair,
@@ -437,6 +439,18 @@ export const writeDisplayMirrorHoldSnapshot = async (
   const deadline = Date.now() + MIRROR_OPERATION_TIMEOUT_MS;
   const operationId = newOperationId();
   const expectedAllowed = snapshot === null;
+  const snapshotForWrite = snapshot == null
+    ? null
+    : {
+        ...(isRecord(snapshot) ? snapshot : {}),
+        capturedAt:
+          isRecord(snapshot) && typeof snapshot.capturedAt === "number"
+            ? snapshot.capturedAt
+            : serverNow(),
+      };
+  const incomingCapturedAt = isRecord(snapshotForWrite)
+    ? snapshotForWrite.capturedAt as number
+    : undefined;
   try {
     if (
       await isAuthoritativelyAllowed(
@@ -456,6 +470,16 @@ export const writeDisplayMirrorHoldSnapshot = async (
         const root = isRecord(current) ? current : {};
         const destination = root[destinationId];
         if (!isRecord(destination) || destination.followingOutputId !== sourceId) return;
+        if (incomingCapturedAt !== undefined) {
+          const currentSnapshot = destination.followingSnapshot;
+          const currentCapturedAt = isRecord(currentSnapshot) &&
+            typeof currentSnapshot.capturedAt === "number"
+            ? currentSnapshot.capturedAt
+            : undefined;
+          if (currentCapturedAt !== undefined && currentCapturedAt >= incomingCapturedAt) {
+            return;
+          }
+        }
         previousSnapshot = destination.followingSnapshot ?? null;
         previousName = typeof destination.followingOutputName === "string"
           ? destination.followingOutputName
@@ -466,7 +490,7 @@ export const writeDisplayMirrorHoldSnapshot = async (
             ...destination,
             followingOutputName:
               followingOutputName ?? destination.followingOutputName ?? "",
-            followingSnapshot: snapshot == null ? null : toFirebaseValue(snapshot),
+            followingSnapshot: snapshotForWrite == null ? null : toFirebaseValue(snapshotForWrite),
             followingHoldRevision: revisionOf(destination.followingHoldRevision) + 1,
             followingHoldOperationId: operationId,
           },
@@ -474,12 +498,40 @@ export const writeDisplayMirrorHoldSnapshot = async (
       }),
       deadline,
     );
-    if (!result.committed) return false;
+    if (!result.committed) {
+      const current = result.snapshot.val();
+      const destination = isRecord(current) && isRecord(current[destinationId])
+        ? current[destinationId]
+        : undefined;
+      const currentSnapshot = destination?.followingSnapshot;
+      const currentCapturedAt = isRecord(currentSnapshot) &&
+        typeof currentSnapshot.capturedAt === "number"
+        ? currentSnapshot.capturedAt
+        : undefined;
+      return Boolean(
+        incomingCapturedAt !== undefined &&
+          destination?.followingOutputId === sourceId &&
+          currentCapturedAt !== undefined &&
+          currentCapturedAt >= incomingCapturedAt,
+      );
+    }
     const committed = result.snapshot.val();
     const committedDestination = isRecord(committed) && isRecord(committed[destinationId])
       ? committed[destinationId]
       : undefined;
-    if (committedDestination?.followingHoldOperationId !== operationId) return false;
+    if (committedDestination?.followingHoldOperationId !== operationId) {
+      const currentSnapshot = committedDestination?.followingSnapshot;
+      const currentCapturedAt = isRecord(currentSnapshot) &&
+        typeof currentSnapshot.capturedAt === "number"
+        ? currentSnapshot.capturedAt
+        : undefined;
+      return Boolean(
+        incomingCapturedAt !== undefined &&
+          committedDestination?.followingOutputId === sourceId &&
+          currentCapturedAt !== undefined &&
+          currentCapturedAt >= incomingCapturedAt,
+      );
+    }
     const allowedAfterWrite = await isAuthoritativelyAllowed(
       db,
       scopedChurchId,
@@ -525,6 +577,7 @@ export const clearRemoteOutputAndHoldFollowers = async (
   db: Database | null | undefined,
   churchId: string | null | undefined,
   outputId: string,
+  renderSettings?: MirrorRenderSettings,
 ): Promise<boolean> => {
   const path = getChurchDataPath(churchId, "presentation", "outputs");
   if (!db || !path || !outputId) return false;
@@ -577,6 +630,8 @@ export const clearRemoteOutputAndHoldFollowers = async (
               ...(typeof source?.boardAliasId === "string"
                 ? { boardAliasId: source.boardAliasId }
                 : {}),
+              ...(renderSettings ? { renderSettings } : {}),
+              capturedAt: serverNow(),
             },
           };
         }

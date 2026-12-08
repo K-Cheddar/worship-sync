@@ -12,12 +12,14 @@ import {
   set,
 } from "firebase/database";
 import TransmitHandler from "../src/containers/TransmitHandler/TransmitHandler";
+import DisplayOutputsPanel from "../src/containers/TransmitHandler/DisplayOutputsPanel";
 import DisplayWindow from "../src/components/DisplayWindow/DisplayWindow";
 import { useSelector } from "../src/hooks";
 import { getVideoBackgroundMediaKey } from "../src/utils/videoBackgroundPlayback";
 import type { Box, MediaType, VideoBackgroundPlaybackCue } from "../src/types";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext, globalFireDbInfo } from "../src/context/globalInfo";
+import { ToastContext } from "../src/context/toastContext";
 import ActiveControllerContext from "../src/context/activeController";
 import { setControllerProfilesForChurch } from "../src/store/controllerProfilesSlice";
 import { setDisplayMirrorSettingsForChurch } from "../src/store/displayMirrorSettingsSlice";
@@ -30,6 +32,7 @@ import {
   updateProjectorFromRemote,
   updateStreamFromRemote,
   updateOutputsFromRemote,
+  createOutputSlot,
 } from "../src/store/presentationSlice";
 import store from "../src/store/store";
 
@@ -128,8 +131,9 @@ const outputs = [
     },
   },
   { id: "stream", type: "stream", name: "Livestream", order: 2, enabled: true },
-  { id: "out_tvs", type: "projector", name: "TVs", order: 3, enabled: true },
-  { id: "out_tv2", type: "projector", name: "TV2", order: 4, enabled: true },
+  { id: "out_tvs", type: "projector", name: "TVs", order: 3, enabled: true, settings: { showClock: false, showTimer: false, showBackground: false } },
+  { id: "out_tv2", type: "projector", name: "TV2", order: 4, enabled: true, settings: { showClock: true, showTimer: true, showBackground: true } },
+  { id: "out_board", type: "board", name: "Foyer Board", order: 5, enabled: true, source: { boardAliasId: "foyer" } },
 ] as const;
 const profiles = [
   {
@@ -230,23 +234,40 @@ const presentationOutputs = Object.fromEntries([
   ["out_tv2", { type: "projector", info: info("TV2 staged message", 5), isTransmitting: true }],
 ].map(([id, output]) => [id, { ...output, followingOutputId: "", followingOutputName: "" }]));
 const dataPath = `churches/${churchId}/data`;
-await Promise.all([
-  set(ref(firebaseDb, `${dataPath}/displayOutputs`), outputs),
-  set(ref(firebaseDb, `${dataPath}/controllerProfiles`), profiles),
-  set(ref(firebaseDb, `${dataPath}/displayMirrorSettings`), mirrorSettings),
-  set(ref(firebaseDb, `${dataPath}/presentation/outputs`), presentationOutputs),
+const seedKey = `worshipsync-multi-display-seeded-${runtimeId}`;
+if (!sessionStorage.getItem(seedKey)) {
+  await Promise.all([
+    set(ref(firebaseDb, `${dataPath}/displayOutputs`), outputs),
+    set(ref(firebaseDb, `${dataPath}/controllerProfiles`), profiles),
+    set(ref(firebaseDb, `${dataPath}/displayMirrorSettings`), mirrorSettings),
+    set(ref(firebaseDb, `${dataPath}/presentation/outputs`), presentationOutputs),
+  ]);
+  sessionStorage.setItem(seedKey, "true");
+}
+const [registrySnapshot, profilesSnapshot, mirrorSettingsSnapshot, presentationSnapshot] = await Promise.all([
+  get(ref(firebaseDb, `${dataPath}/displayOutputs`)),
+  get(ref(firebaseDb, `${dataPath}/controllerProfiles`)),
+  get(ref(firebaseDb, `${dataPath}/displayMirrorSettings`)),
+  get(ref(firebaseDb, `${dataPath}/presentation/outputs`)),
 ]);
+const currentOutputs = registrySnapshot.val() ?? outputs;
+const currentProfiles = profilesSnapshot.val() ?? profiles;
+const currentMirrorSettings = mirrorSettingsSnapshot.val() ?? mirrorSettings;
+const currentPresentationOutputs = presentationSnapshot.val() ?? presentationOutputs;
 store.dispatch({ type: "RESET" });
-store.dispatch(setDisplayOutputsForChurch({ churchId, data: outputs }));
-store.dispatch(setControllerProfilesForChurch({ churchId, data: profiles }));
+store.dispatch(setDisplayOutputsForChurch({ churchId, data: currentOutputs }));
+store.dispatch(setControllerProfilesForChurch({ churchId, data: currentProfiles }));
 store.dispatch(setDisplayMirrorSettingsForChurch({
   churchId,
-  data: mirrorSettings,
+  data: currentMirrorSettings,
 }));
-store.dispatch(updateProjectorFromRemote(presentationOutputs.projector.info));
-store.dispatch(updateMonitorFromRemote(presentationOutputs.monitor.info));
-store.dispatch(updateStreamFromRemote(presentationOutputs.stream.info));
-store.dispatch(updateOutputsFromRemote(presentationOutputs));
+const projectorForHydration = sessionStorage.getItem(`${seedKey}-held-reload`)
+  ? info("Projector after source removal", 99)
+  : presentationOutputs.projector.info;
+store.dispatch(updateProjectorFromRemote(projectorForHydration));
+store.dispatch(updateMonitorFromRemote(currentPresentationOutputs.monitor?.info));
+store.dispatch(updateStreamFromRemote(currentPresentationOutputs.stream?.info));
+store.dispatch(updateOutputsFromRemote(currentPresentationOutputs));
 onValue(ref(firebaseDb, `${dataPath}/presentation/outputs`), (snapshot) => {
   const remoteOutputs = snapshot.val();
   if (remoteOutputs && typeof remoteOutputs === "object") {
@@ -303,35 +324,53 @@ const FixtureDisplaySurface = ({
 
 const FixtureApp = () => {
   const [controllerId, setControllerId] = useState("controller_tvs");
+  const [showDisplayConfiguration, setShowDisplayConfiguration] = useState(false);
   return (
     <Provider store={store}>
-      <GlobalInfoContext.Provider value={globalInfo as never}>
+      <GlobalInfoContext.Provider value={{ ...globalInfo, access: "full" } as never}>
         <ControllerInfoContext.Provider value={null as never}>
           <ActiveControllerContext.Provider value={controllerId}>
-            <main className="mx-auto flex min-h-screen w-full max-w-4xl flex-col gap-4 bg-slate-950 p-4 text-white">
-              <div className="flex items-center justify-between gap-3">
-                <h1 className="text-lg font-semibold">Multi-display fixture</h1>
-                <button
-                  type="button"
-                  data-testid="switch-controller"
-                  onClick={() => {
-                    store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
-                    setControllerId((id) => id === "controller_tvs" ? "presentation" : "controller_tvs");
-                  }}
-                >
-                  Switch controller
-                </button>
-              </div>
-              <TransmitHandler />
-            </main>
+            <ToastContext.Provider value={{ showToast: () => "fixture", updateToast: () => undefined, removeToast: () => undefined }}>
+              <main className="mx-auto flex min-h-screen w-full max-w-4xl flex-col gap-4 bg-slate-950 p-4 text-white">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <h1 className="text-lg font-semibold">Multi-display fixture</h1>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      data-testid="switch-controller"
+                      onClick={() => {
+                        store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
+                        setControllerId((id) => id === "controller_tvs" ? "presentation" : "controller_tvs");
+                      }}
+                    >
+                      Switch controller
+                    </button>
+                    <button
+                      type="button"
+                      aria-expanded={showDisplayConfiguration}
+                      onClick={() => setShowDisplayConfiguration((visible) => !visible)}
+                    >
+                      {showDisplayConfiguration ? "Close display configuration" : "Open display configuration"}
+                    </button>
+                  </div>
+                </div>
+                <TransmitHandler />
+                {showDisplayConfiguration && (
+                  <section data-testid="display-configuration" aria-label="Display configuration">
+                    <DisplayOutputsPanel />
+                  </section>
+                )}
+              </main>
+            </ToastContext.Provider>
             <div
               aria-label="Mounted live displays"
               className="grid grid-cols-2 gap-3"
-              style={{ position: "fixed", top: "1000px", left: 0, width: "1280px" }}
+              style={{ position: "fixed", top: "1000px", left: 0, width: "100vw", maxWidth: "1280px" }}
             >
               <FixtureDisplaySurface outputId="monitor" fallbackType="monitor" />
               <FixtureDisplaySurface outputId="projector" fallbackType="projector" />
               <FixtureDisplaySurface outputId="out_tvs" fallbackType="projector" />
+              <FixtureDisplaySurface outputId="out_tv2" fallbackType="projector" />
             </div>
           </ActiveControllerContext.Provider>
         </ControllerInfoContext.Provider>
@@ -343,11 +382,38 @@ const FixtureApp = () => {
 const fixtureWindow = window as Window & {
   __multiDisplayStore?: typeof store;
   __multiDisplayReadRemote?: (path: string) => Promise<unknown>;
+  __multiDisplayReplaceRegistry?: (outputs: unknown, mirrorSettings: unknown) => Promise<void>;
+  __multiDisplaySetHeldSource?: (name: string) => Promise<void>;
+  __multiDisplayMarkHeldReload?: () => void;
   __multiDisplayDebug?: () => unknown;
 };
 fixtureWindow.__multiDisplayStore = store;
 fixtureWindow.__multiDisplayReadRemote = async (path) =>
   (await get(ref(firebaseDb, path))).val();
+fixtureWindow.__multiDisplayReplaceRegistry = async (nextOutputs: unknown, nextMirrorSettings: unknown) => {
+  await Promise.all([
+    set(ref(firebaseDb, `${dataPath}/displayOutputs`), nextOutputs),
+    set(ref(firebaseDb, `${dataPath}/displayMirrorSettings`), nextMirrorSettings),
+  ]);
+  store.dispatch(setDisplayOutputsForChurch({ churchId, data: nextOutputs }));
+  store.dispatch(setDisplayMirrorSettingsForChurch({ churchId, data: nextMirrorSettings }));
+};
+fixtureWindow.__multiDisplaySetHeldSource = async (name: string) => {
+  const current = store.getState().presentation.outputs.out_tvs ?? createOutputSlot("out_tvs", "projector");
+  const nextInfo = info(name, Date.now());
+  await set(ref(firebaseDb, `${dataPath}/presentation/outputs/out_tvs`), {
+    type: "projector",
+    info: nextInfo,
+    prevInfo: current.info,
+    followingOutputId: "",
+    followingOutputName: "",
+  });
+  store.dispatch(updateOutputsFromRemote({
+    out_tvs: { type: "projector", info: nextInfo, followingOutputId: "", followingOutputName: "" },
+  }));
+};
+fixtureWindow.__multiDisplayMarkHeldReload = () =>
+  sessionStorage.setItem(`${seedKey}-held-reload`, "true");
 fixtureWindow.__multiDisplayDebug = () => ({
   churchId: globalFireDbInfo.churchId,
   displays: store.getState().displayOutputs,

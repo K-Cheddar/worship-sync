@@ -415,6 +415,16 @@ describe("writeActiveDisplayMirrorRelation", () => {
       type: "projector",
       info: { name: "Held frame" },
       prevInfo: { name: "Previous" },
+      capturedAt: 200,
+      renderSettings: {
+        showClock: false,
+        showTimer: false,
+        clockFontSize: 84,
+        timerFontSize: 62,
+        showNextSlide: true,
+        showBackground: false,
+        transitionDurationMs: 1100,
+      },
     };
 
     await expect(
@@ -424,8 +434,8 @@ describe("writeActiveDisplayMirrorRelation", () => {
       out_tv2: {
         followingOutputId: "projector",
         followingOutputName: "Main",
-        followingSnapshot: snapshot,
         followingHoldRevision: 1,
+        followingSnapshot: snapshot,
       },
     });
 
@@ -435,6 +445,41 @@ describe("writeActiveDisplayMirrorRelation", () => {
     ).resolves.toBe(true);
     expect(values.get(path)).toMatchObject({
       out_tv2: { followingOutputId: "projector", followingSnapshot: null },
+    });
+  });
+
+  it("does not replace a newer held snapshot with a delayed older capture", async () => {
+    const newerSnapshot = {
+      id: "projector",
+      type: "projector",
+      info: { name: "Newer frame" },
+      capturedAt: 2000,
+    };
+    values.set(path, {
+      out_tv2: {
+        type: "projector",
+        followingOutputId: "projector",
+        followingSnapshot: newerSnapshot,
+      },
+    });
+    values.set("churches/church/data/displayMirrorSettings", {
+      out_tv2: { configured: true, sourceIds: [], preferredSourceId: "" },
+    });
+
+    await expect(writeDisplayMirrorHoldSnapshot(
+      db,
+      "church",
+      "out_tv2",
+      "projector",
+      {
+        id: "projector",
+        type: "projector",
+        info: { name: "Delayed older frame" },
+        capturedAt: 1000,
+      },
+    )).resolves.toBe(true);
+    expect(values.get(path)).toMatchObject({
+      out_tv2: { followingSnapshot: newerSnapshot },
     });
   });
 
@@ -475,7 +520,21 @@ describe("writeActiveDisplayMirrorRelation", () => {
       },
       out_tv2: { type: "projector", followingOutputId: "projector" },
     });
-    await expect(clearRemoteOutputAndHoldFollowers(db, "church", "projector")).resolves.toBe(true);
+    const renderSettings = {
+      showClock: false,
+      showTimer: true,
+      clockFontSize: 76,
+      timerFontSize: 92,
+      showNextSlide: false,
+      showBackground: true,
+      transitionDurationMs: 640,
+    };
+    await expect(clearRemoteOutputAndHoldFollowers(
+      db,
+      "church",
+      "projector",
+      renderSettings,
+    )).resolves.toBe(true);
     expect(values.get(path)).toMatchObject({
       out_tv2: {
         followingOutputId: "projector",
@@ -483,6 +542,7 @@ describe("writeActiveDisplayMirrorRelation", () => {
           id: "projector",
           type: "projector",
           info: { name: "Source live" },
+          renderSettings,
         },
       },
     });

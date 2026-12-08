@@ -116,6 +116,26 @@ export const writeControllerOutputAssignment = async (
         normalizeControllerProfiles([raw]).find(
           (candidate) => candidate.id === profile.id,
         ) ?? profile;
+      const outputStillExists = outputs.some((output) => output.id === outputId);
+      if (!outputStillExists) {
+        const outputIds = latest.outputIds.filter((id) => id !== outputId);
+        const defaultSendOutputIds = latest.defaultSendOutputIds.filter(
+          (id) => id !== outputId,
+        );
+        if (
+          outputIds.length === latest.outputIds.length &&
+          defaultSendOutputIds.length === latest.defaultSendOutputIds.length
+        ) return;
+        return {
+          ...raw,
+          ...(outputIds.length !== latest.outputIds.length
+            ? { outputIds: outputIds.length ? outputIds : null }
+            : {}),
+          ...(defaultSendOutputIds.length !== latest.defaultSendOutputIds.length
+            ? { defaultSendOutputIds: defaultSendOutputIds.length ? defaultSendOutputIds : null }
+            : {}),
+        };
+      }
       const outputIds = toggleControllerOutput(
         latest,
         outputs,

@@ -3,7 +3,10 @@ import {
   useOutputForSurface,
   useWindowKeyForSurface,
 } from "../hooks/useOutputForSurface";
-import { selectResolvedOutputSlot } from "../store/presentationSlice";
+import {
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+} from "../store/presentationSlice";
 import FullscreenPresentation from "../containers/FullscreenPresentation";
 import { useContext, useCallback, useEffect } from "react";
 import { GlobalInfoContext } from "../context/globalInfo";
@@ -19,18 +22,20 @@ const Monitor = () => {
   // A monitor bolted above the stage has nobody to click "go fullscreen", so a
   // screen marked headless renders bare output instead of the gate.
   const { isHeadless } = useResolvedDisplaySettings(output.id);
+  const renderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, output.id, "effective", "monitor"),
+  );
+  const renderSlot = useSelector((state) =>
+    selectDisplayRenderSlot(state, renderIdentity, "monitor"),
+  );
 
   // Projector routes inject cursor:none into document; clear any leftover if this
   // window previously showed projector output or navigated in-place.
   useEffect(() => {
     clearHideProjectorCursorStyle();
   }, []);
-  const monitorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "monitor").info,
-  );
-  const prevMonitorInfo = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "monitor").prevInfo,
-  );
+  const monitorInfo = renderSlot.info;
+  const prevMonitorInfo = renderSlot.prevInfo;
 
   const { firebaseDb, churchId, sharedDataReady } =
     useContext(GlobalInfoContext) || {};
@@ -57,19 +62,14 @@ const Monitor = () => {
 
   // When the controller swaps the monitor to a discussion board, show the board
   // here with the clock/timer band composited on top so a countdown stays visible.
-  const monitorBoardAliasId = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "monitor").boardAliasId,
-  );
-  const renderProfileOutputId = useSelector(
-    (state) => selectResolvedOutputSlot(state, output.id, "monitor").id,
-  );
+  const monitorBoardAliasId = renderSlot.boardAliasId;
 
   if (monitorBoardAliasId) {
     return (
       <DisplayBoardTakeover
         aliasId={monitorBoardAliasId}
         outputId={output.id}
-        renderProfileOutputId={renderProfileOutputId}
+        renderIdentity={renderIdentity}
       />
     );
   }
@@ -77,6 +77,7 @@ const Monitor = () => {
   return (
     <FullscreenPresentation
       outputId={output.id}
+      renderIdentity={renderIdentity}
       isHeadless={isHeadless}
       displayInfo={monitorInfo}
       prevDisplayInfo={prevMonitorInfo}

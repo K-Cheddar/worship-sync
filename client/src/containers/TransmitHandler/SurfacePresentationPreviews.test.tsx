@@ -228,10 +228,48 @@ describe("TransmitHandler surface previews", () => {
         toggleIsTransmitting={toggle}
         variant="default"
         showFocusedStreamControls={false}
-        resolveOwnOutput
+        renderMode="independent"
       />,
     );
 
     expect(lastPreviewProps?.streamItemContentBlocked).toBe(true);
+  });
+
+  it("uses the same explicit rendering identity for live and independently staged previews", () => {
+    const source = createOutputSlot("out_projector", "projector");
+    source.info.name = "Projector source";
+    mockState.presentation.outputs.out_projector = source;
+    mockState.presentation.outputs.monitor.followingOutputId = source.id;
+
+    const { rerender } = render(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+      />,
+    );
+
+    expect(lastPreviewProps?.info).toEqual(source.info);
+    expect(lastPreviewProps?.renderIdentity).toMatchObject({
+      destinationOutputId: "monitor",
+      renderingOutputId: "out_projector",
+      mode: "effective",
+    });
+
+    rerender(
+      <MonitorPresentationPreview
+        quickLinks={[]}
+        toggleIsTransmitting={toggle}
+        renderMode="independent"
+      />,
+    );
+
+    expect(lastPreviewProps?.info).toEqual(mockState.presentation.outputs.monitor.info);
+    expect(lastPreviewProps?.renderIdentity).toMatchObject({
+      destinationOutputId: "monitor",
+      renderingOutputId: "monitor",
+      mode: "independent",
+    });
+    delete mockState.presentation.outputs.out_projector;
+    mockState.presentation.outputs.monitor.followingOutputId = "";
   });
 });

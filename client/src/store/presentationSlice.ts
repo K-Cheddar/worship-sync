@@ -20,6 +20,10 @@ import {
 } from "../utils/displayOutputs";
 import { normalizeLocalVideoInput } from "../utils/localVideoInput";
 import { isSupportedDisplayMirrorTypePair } from "../utils/displayMirrorCompatibility";
+import {
+  MirrorRenderSettings,
+  normalizeMirrorRenderSettings,
+} from "../utils/displaySettings";
 import type { LocalImageReferencePatch } from "../utils/localImageAssets";
 import {
   replaceMediaReferencesInPresentation as replaceMediaReferencesInPresentationData,
@@ -146,6 +150,22 @@ export type MirrorOutputSnapshot = {
   itemContentBlocked: boolean;
   itemContentBlockedTime?: number;
   boardAliasId: string;
+  /** Source's church-wide visual settings at the time this frame was held. */
+  renderSettings?: MirrorRenderSettings;
+  /** Orders hold captures so an older delayed write cannot replace a newer frame. */
+  capturedAt?: number;
+};
+
+/** Which presentation identity a rendered surface should use. */
+export type DisplayRenderMode = "effective" | "independent";
+
+/** Destination stays physical; rendering identity follows content or its staged slot. */
+export type DisplayRenderIdentity = {
+  destinationOutputId: string;
+  renderingOutputId: string;
+  mode: DisplayRenderMode;
+  isHoldingSnapshot: boolean;
+  heldRenderSettings?: MirrorRenderSettings;
 };
 
 export type PresentationState = {
@@ -262,6 +282,8 @@ const normalizeRemoteMirrorSnapshot = (
     itemContentBlockedTime:
       typeof raw.itemContentBlockedTime === "number" ? raw.itemContentBlockedTime : 0,
     boardAliasId: typeof raw.boardAliasId === "string" ? raw.boardAliasId : "",
+    renderSettings: normalizeMirrorRenderSettings(raw.renderSettings, sourceType),
+    capturedAt: typeof raw.capturedAt === "number" ? raw.capturedAt : undefined,
   };
 };
 
@@ -3032,6 +3054,77 @@ export const selectResolvedOutputSlot = (
   }
   return source;
 };
+
+type RenderIdentityCacheEntry = {
+  destination: OutputSlot;
+  rendering: OutputSlot;
+  hasDestinationSlot: boolean;
+  heldRenderSettings?: MirrorRenderSettings;
+  identity: DisplayRenderIdentity;
+};
+
+const DISPLAY_RENDER_IDENTITY_CACHE_LIMIT = 128;
+const displayRenderIdentityCache = new Map<string, RenderIdentityCacheEntry>();
+
+/** Resolve the destination and content owner once so every renderer uses the same identity. */
+export const selectDisplayRenderIdentity = (
+  state: WithPresentation,
+  destinationOutputId: string,
+  mode: DisplayRenderMode = "effective",
+  fallbackType: PushOutputType = "projector",
+): DisplayRenderIdentity => {
+  const destination = selectOutputSlot(state, destinationOutputId, fallbackType);
+  const rendering = mode === "independent"
+    ? destination
+    : selectResolvedOutputSlot(state, destinationOutputId, fallbackType);
+  const hasDestinationSlot = Boolean(
+    state?.presentation?.outputs?.[destinationOutputId],
+  );
+  const heldRenderSettings = mode === "effective"
+    ? destination.followingSnapshot?.renderSettings
+    : undefined;
+  const cacheKey = `${destinationOutputId}\u0000${mode}\u0000${fallbackType}`;
+  const cached = displayRenderIdentityCache.get(cacheKey);
+  if (
+    cached &&
+    cached.destination === destination &&
+    cached.rendering === rendering &&
+    cached.hasDestinationSlot === hasDestinationSlot &&
+    cached.heldRenderSettings === heldRenderSettings
+  ) {
+    displayRenderIdentityCache.delete(cacheKey);
+    displayRenderIdentityCache.set(cacheKey, cached);
+    return cached.identity;
+  }
+  const identity: DisplayRenderIdentity = {
+    destinationOutputId,
+    renderingOutputId: hasDestinationSlot ? rendering.id : destinationOutputId,
+    mode,
+    isHoldingSnapshot: mode === "effective" && Boolean(destination.followingSnapshot),
+    ...(heldRenderSettings ? { heldRenderSettings } : {}),
+  };
+  displayRenderIdentityCache.set(cacheKey, {
+    destination,
+    rendering,
+    hasDestinationSlot,
+    heldRenderSettings,
+    identity,
+  });
+  if (displayRenderIdentityCache.size > DISPLAY_RENDER_IDENTITY_CACHE_LIMIT) {
+    const oldestKey = displayRenderIdentityCache.keys().next().value;
+    if (oldestKey) displayRenderIdentityCache.delete(oldestKey);
+  }
+  return identity;
+};
+
+/** Select the same content slot represented by a display render identity. */
+export const selectDisplayRenderSlot = (
+  state: WithPresentation,
+  identity: DisplayRenderIdentity,
+  fallbackType: PushOutputType = "projector",
+): OutputSlot => identity.mode === "independent"
+  ? selectOutputSlot(state, identity.destinationOutputId, fallbackType)
+  : selectResolvedOutputSlot(state, identity.destinationOutputId, fallbackType);
 
 /** Display this one is mirroring, or "" — for follower operator chrome. */
 export const selectOutputFollowing = (

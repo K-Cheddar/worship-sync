@@ -1,4 +1,5 @@
 import { useSelector } from "../../hooks";
+import { useStore } from "react-redux";
 import Button from "../../components/Button/Button";
 import { X, Plus, Minus, SunMedium } from "lucide-react";
 import { useDispatch } from "react-redux";
@@ -21,21 +22,73 @@ import {
 import cn from "classnames";
 import Icon from "../../components/Icon/Icon";
 import Input from "../../components/Input/Input";
+import Toggle from "../../components/Toggle/Toggle";
 import RadioButton, { RadioGroup } from "../../components/RadioButton/RadioButton";
 import { RootState } from "../../store/store";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
 import DisplayWindow from "../../components/DisplayWindow/DisplayWindow";
 import { Slider } from "../../components/ui/Slider";
-import { useContext } from "react";
+import { useCallback, useContext, useMemo, useRef } from "react";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { AccessType, GlobalInfoContext } from "../../context/globalInfo";
 import { useToast } from "../../context/toastContext";
+import { useActiveControllerProfile } from "../../context/activeController";
+import {
+  selectControllerProfiles,
+  setControllerProfileDefaultSends,
+} from "../../store/controllerProfilesSlice";
+import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { getControllerDefaultSendIds, getControllerOutputs } from "../../utils/controllerProfiles";
+import { writeControllerProfiles } from "../../utils/controllerProfilesWriter";
 
 const Preferences = () => {
   const dispatch = useDispatch();
   const { showToast } = useToast();
   const { isMobile } = useContext(ControllerInfoContext) || {};
-  const { access: currentAccess } = useContext(GlobalInfoContext) || {};
+  const { access: currentAccess, firebaseDb, churchId } = useContext(GlobalInfoContext) || {};
+  const store = useStore<RootState>();
+  const activeController = useActiveControllerProfile();
+  const displayOutputs = useSelector(selectDisplayOutputs);
+  const controllerProfilesLoaded = useSelector(
+    (state) => state.controllerProfiles?.isLoaded ?? false,
+  );
+  const displayOutputsLoaded = useSelector(
+    (state) => state.displayOutputs?.isLoaded ?? false,
+  );
+  const defaultSendQueue = useRef<Promise<void>>(Promise.resolve());
+
+  const eligibleDefaultOutputs = useMemo(
+    () => getControllerOutputs(activeController, displayOutputs),
+    [activeController, displayOutputs],
+  );
+  const savedDefaultSendIds = useMemo(
+    () => new Set(getControllerDefaultSendIds(activeController, displayOutputs)),
+    [activeController, displayOutputs],
+  );
+  const updateDefaultSend = useCallback((outputId: string, enabled: boolean) => {
+    if (
+      currentAccess !== "full" ||
+      !controllerProfilesLoaded ||
+      !displayOutputsLoaded ||
+      !firebaseDb ||
+      !churchId
+    ) return;
+    const previous = selectControllerProfiles(store.getState());
+    const profile = previous.find((candidate) => candidate.id === activeController.id);
+    if (!profile || !eligibleDefaultOutputs.some((output) => output.id === outputId)) return;
+    const nextIds = enabled
+      ? [...new Set([...profile.defaultSendOutputIds, outputId])]
+      : profile.defaultSendOutputIds.filter((id) => id !== outputId);
+    dispatch(setControllerProfileDefaultSends({ id: profile.id, outputIds: nextIds }));
+    const next = selectControllerProfiles(store.getState());
+    const save = defaultSendQueue.current
+      .catch(() => undefined)
+      .then(() => writeControllerProfiles(firebaseDb, churchId, next, previous));
+    defaultSendQueue.current = save.then(() => undefined, () => undefined);
+    void save.then((saved) => {
+      if (!saved) showToast("Couldn't save default displays. Check your connection and try again.", "error");
+    });
+  }, [activeController.id, churchId, controllerProfilesLoaded, currentAccess, dispatch, displayOutputsLoaded, eligibleDefaultOutputs, firebaseDb, showToast, store]);
 
   const {
     preferences: {
@@ -310,6 +363,40 @@ const Preferences = () => {
             </li>
           ))}
       </ul>
+      {currentAccess === "full" && (
+        <section className="mx-auto mt-8 flex w-full max-w-3xl flex-col gap-3 border-t-2 border-gray-400 pt-5">
+          <h2 className="text-center text-lg font-semibold">
+            Default displays for new items
+          </h2>
+          <p className="text-center text-sm text-gray-400">
+            New items on {activeController.name} start with these displays selected. Leave all off to use every display assigned to this controller.
+          </p>
+          {!controllerProfilesLoaded || !displayOutputsLoaded ? (
+            <p role="status" className="text-center text-sm text-gray-400">
+              Loading controller display settings...
+            </p>
+          ) : eligibleDefaultOutputs.length === 0 ? (
+            <p className="text-center text-sm text-gray-400">
+              No enabled push displays are assigned to this controller yet.
+            </p>
+          ) : (
+            <fieldset
+              className="flex flex-wrap justify-center gap-x-5 gap-y-2 border-0 p-0"
+              aria-label={`${activeController.name} default displays for new items`}
+              disabled={!firebaseDb || !churchId}
+            >
+              {eligibleDefaultOutputs.map((output) => (
+                <Toggle
+                  key={output.id}
+                  label={output.name}
+                  value={savedDefaultSendIds.has(output.id)}
+                  onChange={(enabled) => updateDefaultSend(output.id, enabled)}
+                />
+              ))}
+            </fieldset>
+          )}
+        </section>
+      )}
       {currentAccess === "full" && (
         <>
           <h2 className="text-lg font-semibold text-center mb-4 mt-8 border-b-2 border-gray-400 pb-2">
