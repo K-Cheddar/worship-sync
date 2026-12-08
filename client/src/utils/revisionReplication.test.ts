@@ -66,18 +66,79 @@ describe("incoming revision complexity", () => {
 
     expect(() => summarizeIncomingRevisions(docs)).not.toThrow();
     expect(planRevisionWrites(docs).summary.incomingLeafRevisionCount).toBe(8);
+    expect(planRevisionWrites(docs).summary.incomingDeletedRevisionCount).toBe(1);
     expect(planRevisionWrites(docs).summary.estimatedMetadataComplexity).toBe(8_000);
   });
 
-  it("requires both a leaf count and estimated history complexity before bounding", () => {
-    const deepSingleLeaf = revision("deep", "one", 1000);
+  it("bounds either large leaf groups or a single deep revision history", () => {
+    const deepSingleLeaf = revision("deep", "one", 8_000);
     const shallowConflictGroup = Array.from({ length: 25 }, (_, index) => revision("shallow", `hash-${index}`, 10));
-    const docs = [deepSingleLeaf, ...shallowConflictGroup];
-    const plan = planRevisionWrites(docs);
 
-    expect(plan.boundedDocuments).toHaveLength(0);
+    expect(planRevisionWrites([deepSingleLeaf]).boundedDocuments).toHaveLength(1);
+    expect(planRevisionWrites(shallowConflictGroup).boundedDocuments).toHaveLength(1);
     expect(BOUNDED_REVISION_MIN_LEAVES).toBeGreaterThan(1);
     expect(BOUNDED_REVISION_MIN_METADATA_COMPLEXITY).toBeGreaterThan(1000);
+  });
+
+  it("bounds large tombstone groups after incoming ancestry is shortened", () => {
+    const tombstones = Array.from({ length: 175 }, (_, index) => revision(
+      "resolved-conflicts", `deleted-${index}`, 20, { _deleted: true },
+    ));
+    const plan = planRevisionWrites(tombstones);
+
+    expect(plan.summary.incomingDeletedRevisionCount).toBe(175);
+    expect(plan.summary.estimatedMetadataComplexity).toBe(3_500);
+    expect(plan.boundedDocuments).toHaveLength(1);
+    expect(plan.boundedDocuments[0].documents).toHaveLength(175);
+  });
+
+  it("bounds a small partially reconciled tombstone group", () => {
+    const remainingTombstones = Array.from({ length: 3 }, (_, index) => revision(
+      "partially-reconciled", `deleted-${index}`, 20, { _deleted: true },
+    ));
+    const plan = planRevisionWrites(remainingTombstones);
+
+    expect(plan.summary.estimatedMetadataComplexity).toBe(60);
+    expect(plan.boundedDocuments).toHaveLength(1);
+    expect(plan.boundedDocuments[0].documents).toHaveLength(3);
+  });
+
+  it("batches one-leaf tombstones from different documents in groups of four", async () => {
+    const bulkDocs = jest.fn(async (..._args: unknown[]): Promise<unknown[]> => []);
+    const database = { bulkDocs };
+    const tombstones = Array.from({ length: 9 }, (_, index) => revision(
+      `deleted-${index}`, `deleted-hash-${index}`, 20, { _deleted: true },
+    ));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+
+    await database.bulkDocs({ docs: tombstones, new_edits: false });
+
+    const writtenGroups = bulkDocs.mock.calls.map(([request]) =>
+      (request as { docs: typeof tombstones }).docs,
+    );
+    expect(writtenGroups.map((group) => group.length)).toEqual([4, 4, 1]);
+    expect(writtenGroups.flat()).toEqual(tombstones);
+    processor.restore();
+  });
+
+  it("recognizes one outstanding tombstone without inspecting the existing tree", () => {
+    const lastTombstone = revision("partially-reconciled", "last-delete", 20, { _deleted: true });
+    const plan = planRevisionWrites([lastTombstone]);
+
+    expect(plan.summary.incomingDeletedRevisionCount).toBe(1);
+    expect(plan.boundedDocuments).toHaveLength(1);
+    expect(plan.boundedDocuments[0].documents).toEqual([lastTombstone]);
+  });
+
+  it("bounds aggregate revision complexity across multiple documents", () => {
+    const docs = Array.from({ length: 10 }, (_, index) => revision(`deep-${index}`, `hash-${index}`, 1_000));
+    const plan = planRevisionWrites(docs);
+
+    expect(plan.summary.uniqueDocumentCount).toBe(10);
+    expect(plan.summary.estimatedMetadataComplexity).toBe(10_000);
+    expect(plan.aggregateBatchBounded).toBe(true);
+    expect(plan.boundedDocuments).toHaveLength(10);
+    expect(plan.ordinaryDocuments).toHaveLength(0);
   });
 
   it("deduplicates repeated revision metadata when estimating complexity", () => {
@@ -113,11 +174,11 @@ describe("bounded incoming revision writes", () => {
   it("chunks only the complex document while keeping ordinary documents in one write", async () => {
     const { database, bulkDocs } = createDatabase();
     const docs = [
-      revision("complex", "a", 1000),
+      revision("complex", "a", 700),
       revision("ordinary-1", "b", 5),
-      revision("complex", "c", 1000),
+      revision("complex", "c", 700),
       revision("ordinary-2", "d", 5),
-      ...Array.from({ length: 7 }, (_, index) => revision("complex", `e-${index}`, 1000)),
+      ...Array.from({ length: 7 }, (_, index) => revision("complex", `e-${index}`, 700)),
     ];
     const onTransaction = jest.fn();
     const processor = installBoundedRevisionWrites(database, { writeLimit: 4, onTransaction });
@@ -133,6 +194,75 @@ describe("bounded incoming revision writes", () => {
     expect(response).toEqual([]);
     expect(onTransaction).toHaveBeenCalledTimes(4);
     processor.restore();
+  });
+
+  it("chunks aggregate complexity by revision count across document IDs", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const docs = Array.from({ length: 10 }, (_, index) => revision(`deep-${index}`, `hash-${index}`, 1_000));
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+
+    await database.bulkDocs({ docs, new_edits: false });
+
+    expect(bulkDocs.mock.calls.map(([request]) => (request as { docs: unknown[] }).docs.length)).toEqual([4, 4, 2]);
+    processor.restore();
+  });
+
+  it("shares one writer across leases and restores only after the final lease", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const original = database.bulkDocs;
+    const permanent = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const onBatchStart = jest.fn();
+    const attempt = installBoundedRevisionWrites(database, { onBatchStart });
+    const wrapped = database.bulkDocs;
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1_000));
+
+    expect(wrapped).not.toBe(original);
+    permanent.restore();
+    expect(database.bulkDocs).toBe(wrapped);
+    await database.bulkDocs({ docs, new_edits: false });
+    expect(onBatchStart).toHaveBeenCalledTimes(1);
+    attempt.restore();
+    expect(database.bulkDocs).toBe(original);
+    expect(bulkDocs).toHaveBeenCalledTimes(2);
+  });
+
+  it("serializes concurrent incoming batches through the shared database writer", async () => {
+    const { database, bulkDocs } = createDatabase();
+    let activeWrites = 0;
+    let maxActiveWrites = 0;
+    bulkDocs.mockImplementation(async () => {
+      activeWrites += 1;
+      maxActiveWrites = Math.max(maxActiveWrites, activeWrites);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      activeWrites -= 1;
+      return [];
+    });
+    const processor = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const first = Array.from({ length: 8 }, (_, index) => revision("first", `a-${index}`, 1_000));
+    const second = Array.from({ length: 8 }, (_, index) => revision("second", `b-${index}`, 1_000));
+
+    await Promise.all([
+      database.bulkDocs({ docs: first, new_edits: false }),
+      database.bulkDocs({ docs: second, new_edits: false }),
+    ]);
+
+    expect(maxActiveWrites).toBe(1);
+    expect(bulkDocs).toHaveBeenCalledTimes(4);
+    processor.restore();
+  });
+
+  it("does not let one cancelled replication lease cancel another active database writer", async () => {
+    const { database, bulkDocs } = createDatabase();
+    const permanent = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const attempt = installBoundedRevisionWrites(database, { writeLimit: 4 });
+    const docs = Array.from({ length: 8 }, (_, index) => revision("complex", `hash-${index}`, 1_000));
+
+    attempt.cancel();
+    await expect(database.bulkDocs({ docs, new_edits: false })).resolves.toEqual([]);
+
+    expect(bulkDocs).toHaveBeenCalledTimes(2);
+    attempt.restore();
+    permanent.restore();
   });
 
   it("does not reinterpret winning revisions or attachments while splitting tombstone revisions", async () => {

@@ -292,9 +292,9 @@ describe("ControllerInfoProvider", () => {
     const seededDb = mockPouchInstances.find(
       (instance) =>
         instance.name === "worship-sync-demo-guest" &&
-        instance.bulkDocs.mock.calls.length > 0,
+        instance.originalBulkDocs.mock.calls.length > 0,
     );
-    expect(seededDb?.bulkDocs).toHaveBeenCalledWith(
+    expect(seededDb?.originalBulkDocs).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({ _id: "ItemLists" }),
         expect.objectContaining({ _id: "offline-demo-outline" }),
@@ -597,6 +597,45 @@ describe("controller replication 413 batch policy", () => {
     expect(replicationCalls.find(({ options }) => options?.retry === false)?.options).toEqual(expect.objectContaining({
       selector: { _id: { $ne: "media" } },
     }));
+  });
+
+  it("keeps one bounded writer installed across initial, live, and manual content pulls", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test");
+    expect(localDb).toBeDefined();
+    const guardedBulkDocs = localDb!.bulkDocs;
+    expect(guardedBulkDocs).not.toBe(localDb!.originalBulkDocs);
+
+    const tombstones = Array.from({ length: 9 }, (_, index) => ({
+      _id: "resolved-conflicts",
+      _rev: `21-deleted-${index}`,
+      _deleted: true,
+      _revisions: { start: 21, ids: [`deleted-${index}`, `parent-${index}`] },
+    }));
+    localDb!.originalBulkDocs.mockClear();
+    await act(async () => {
+      await localDb!.bulkDocs({ docs: tombstones, new_edits: false });
+    });
+    expect(localDb!.originalBulkDocs.mock.calls.map(([request]) =>
+      (request as { docs: unknown[] }).docs.length)).toEqual([4, 4, 1]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+    await waitFor(() => expect(replicationCalls.filter(({ options }) => options?.retry === false)).toHaveLength(1));
+    expect(localDb!.bulkDocs).toBe(guardedBulkDocs);
   });
 
   it("does not expose initial content replication as complete until its successful pull settles", async () => {

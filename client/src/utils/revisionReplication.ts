@@ -11,6 +11,7 @@ export type RevisionDocumentComplexity = {
   documentId: string;
   documentType: string | null;
   incomingLeafRevisionCount: number;
+  incomingDeletedRevisionCount: number;
   maxRevisionHistoryDepth: number;
   estimatedMetadataComplexity: number;
 };
@@ -18,6 +19,7 @@ export type RevisionDocumentComplexity = {
 export type RevisionBatchComplexity = {
   uniqueDocumentCount: number;
   incomingLeafRevisionCount: number;
+  incomingDeletedRevisionCount: number;
   maxLeafCountPerDocument: number;
   maxRevisionHistoryDepth: number;
   estimatedMetadataComplexity: number;
@@ -29,6 +31,8 @@ export type RevisionBatchComplexity = {
 export const BOUNDED_REVISION_WRITE_LIMIT = 4;
 export const BOUNDED_REVISION_MIN_LEAVES = 8;
 export const BOUNDED_REVISION_MIN_METADATA_COMPLEXITY = 8_000;
+export const BOUNDED_REVISION_MIN_DELETED_LEAVES = 1;
+export const BOUNDED_REVISION_MIN_BATCH_METADATA_COMPLEXITY = 8_000;
 
 const getRevisionHistoryDepth = (document: IncomingRevisionDocument) => {
   const ids = document._revisions?.ids;
@@ -74,6 +78,7 @@ export const summarizeIncomingRevisions = (
           documentId,
           documentType: getDocumentType(document),
           incomingLeafRevisionCount: 0,
+          incomingDeletedRevisionCount: 0,
           maxRevisionHistoryDepth: 0,
           estimatedMetadataComplexity: 0,
         },
@@ -99,6 +104,7 @@ export const summarizeIncomingRevisions = (
 
     const historyDepth = getRevisionHistoryDepth(document);
     group.summary.incomingLeafRevisionCount += 1;
+    if (document._deleted === true) group.summary.incomingDeletedRevisionCount += 1;
     group.summary.maxRevisionHistoryDepth = Math.max(group.summary.maxRevisionHistoryDepth, historyDepth);
     group.summary.estimatedMetadataComplexity += historyDepth;
     group.summary.documentType ??= getDocumentType(document);
@@ -112,10 +118,12 @@ export const summarizeIncomingRevisions = (
   let maxLeafCountPerDocument = 0;
   let maxRevisionHistoryDepth = 0;
   let estimatedMetadataComplexity = 0;
+  let incomingDeletedRevisionCount = 0;
   for (const document of documents) {
     maxLeafCountPerDocument = Math.max(maxLeafCountPerDocument, document.incomingLeafRevisionCount);
     maxRevisionHistoryDepth = Math.max(maxRevisionHistoryDepth, document.maxRevisionHistoryDepth);
     estimatedMetadataComplexity += document.estimatedMetadataComplexity;
+    incomingDeletedRevisionCount += document.incomingDeletedRevisionCount;
   }
   const documentComplexities = documents.sort(
     (left, right) => right.estimatedMetadataComplexity - left.estimatedMetadataComplexity,
@@ -128,6 +136,7 @@ export const summarizeIncomingRevisions = (
       (total, document) => total + document.incomingLeafRevisionCount,
       0,
     ),
+    incomingDeletedRevisionCount,
     maxLeafCountPerDocument,
     maxRevisionHistoryDepth,
     estimatedMetadataComplexity,
@@ -140,22 +149,26 @@ export const summarizeIncomingRevisions = (
 export const shouldBoundRevisionWrites = (
   document: RevisionDocumentComplexity,
   options: { minLeaves?: number; minMetadataComplexity?: number } = {},
-) => document.incomingLeafRevisionCount >= (options.minLeaves ?? BOUNDED_REVISION_MIN_LEAVES) &&
-  document.estimatedMetadataComplexity >= (options.minMetadataComplexity ?? BOUNDED_REVISION_MIN_METADATA_COMPLEXITY);
+) => document.incomingLeafRevisionCount >= (options.minLeaves ?? BOUNDED_REVISION_MIN_LEAVES) ||
+  document.estimatedMetadataComplexity >= (options.minMetadataComplexity ?? BOUNDED_REVISION_MIN_METADATA_COMPLEXITY) ||
+  document.incomingDeletedRevisionCount >= BOUNDED_REVISION_MIN_DELETED_LEAVES;
 
 export type RevisionWritePlan = {
   summary: RevisionBatchComplexity;
   ordinaryDocuments: IncomingRevisionDocument[];
   boundedDocuments: Array<{ summary: RevisionDocumentComplexity; documents: IncomingRevisionDocument[] }>;
+  aggregateBatchBounded: boolean;
 };
 
 export const planRevisionWrites = (
   incomingDocuments: readonly IncomingRevisionDocument[],
 ): RevisionWritePlan => {
   const summary = summarizeIncomingRevisions(incomingDocuments);
+  const aggregateBatchBounded = summary.uniqueDocumentCount > 1 &&
+    summary.estimatedMetadataComplexity >= BOUNDED_REVISION_MIN_BATCH_METADATA_COMPLEXITY;
   const boundedIds = new Set<string>();
   const allBounded = summary.documentComplexities.flatMap((documentSummary) => {
-    if (!shouldBoundRevisionWrites(documentSummary)) return [];
+    if (!aggregateBatchBounded && !shouldBoundRevisionWrites(documentSummary)) return [];
     boundedIds.add(documentSummary.documentId);
     const groupedDocuments = summary.documentsById.get(documentSummary.documentId);
     return [{
@@ -172,6 +185,7 @@ export const planRevisionWrites = (
       (document) => typeof document._id !== "string" || !boundedIds.has(document._id),
     ),
     boundedDocuments: allBounded,
+    aggregateBatchBounded,
   };
 };
 
@@ -202,28 +216,65 @@ export type RevisionWriteMetrics = {
 
 export type RevisionWriteOutcome = "complete" | "cancelled" | "failure";
 
+export type RevisionWriteOptions = {
+  onBatchStart?: (summary: RevisionBatchComplexity, bounded: boolean) => unknown;
+  onTransaction?: (token: unknown, transaction: RevisionWriteTransaction) => void;
+  onBatchFinish?: (
+    token: unknown,
+    summary: RevisionBatchComplexity,
+    metrics: RevisionWriteMetrics,
+    outcome: RevisionWriteOutcome,
+  ) => void;
+  isCancelled?: () => boolean;
+  writeLimit?: number;
+};
+
+type WriterLease = {
+  options: RevisionWriteOptions;
+  cancelled: boolean;
+  released: boolean;
+};
+
+type WriterInstallation = {
+  originalBulkDocs: BulkDocsDatabase["bulkDocs"];
+  wrappedBulkDocs: BulkDocsDatabase["bulkDocs"];
+  writeLimit: number;
+  leases: Set<WriterLease>;
+  writeQueue: Promise<void>;
+  pendingWrites: number;
+};
+
+const activeWriters = new WeakMap<BulkDocsDatabase, WriterInstallation>();
+
+const normalizeWriteLimit = (value: number | undefined) =>
+  Number.isSafeInteger(value) && (value ?? 0) > 0
+    ? value!
+    : BOUNDED_REVISION_WRITE_LIMIT;
+
 export const installBoundedRevisionWrites = (
   database: BulkDocsDatabase,
-  options: {
-    onBatchStart?: (summary: RevisionBatchComplexity, bounded: boolean) => unknown;
-    onTransaction?: (token: unknown, transaction: RevisionWriteTransaction) => void;
-    onBatchFinish?: (
-      token: unknown,
-      summary: RevisionBatchComplexity,
-      metrics: RevisionWriteMetrics,
-      outcome: RevisionWriteOutcome,
-    ) => void;
-    isCancelled?: () => boolean;
-    writeLimit?: number;
-  } = {},
+  options: RevisionWriteOptions = {},
 ) => {
+  const existing = activeWriters.get(database);
+  if (existing && database.bulkDocs === existing.wrappedBulkDocs) {
+    if (options.writeLimit !== undefined && normalizeWriteLimit(options.writeLimit) !== existing.writeLimit) {
+      throw new Error("Incoming revision write limit cannot change while a database writer is installed.");
+    }
+    const lease = { options, cancelled: false, released: false };
+    existing.leases.add(lease);
+    return createLeaseHandle(database, existing, lease);
+  }
+
   const originalBulkDocs = database.bulkDocs;
-  let cancelled = false;
-  let restored = false;
-  const writeLimit = Number.isSafeInteger(options.writeLimit) && (options.writeLimit ?? 0) > 0
-    ? options.writeLimit!
-    : BOUNDED_REVISION_WRITE_LIMIT;
-  const isCancelled = () => cancelled || options.isCancelled?.() === true;
+  const installation: WriterInstallation = {
+    originalBulkDocs,
+    wrappedBulkDocs: originalBulkDocs,
+    writeLimit: normalizeWriteLimit(options.writeLimit),
+    leases: new Set(),
+    writeQueue: Promise.resolve(),
+    pendingWrites: 0,
+  };
+
   const notify = (callback: (() => void) | undefined) => {
     try {
       callback?.();
@@ -235,34 +286,35 @@ export const installBoundedRevisionWrites = (
     new Error("Revision writes stopped because replication was cancelled."),
     { name: "AbortError" },
   );
-
-  const wrappedBulkDocs = async (...args: unknown[]) => {
-    const payload = args[0];
-    const bulkOptions = args[1] as { new_edits?: unknown } | undefined;
-    const bulkRequest = !Array.isArray(payload) && payload && typeof payload === "object"
-      ? payload as { docs?: unknown; new_edits?: unknown }
-      : null;
-    const incomingDocuments = Array.isArray(payload)
-      ? payload
-      : Array.isArray(bulkRequest?.docs) ? bulkRequest.docs : null;
-    const newEditsFalse = bulkOptions?.new_edits === undefined
-      ? bulkRequest?.new_edits === false
-      : bulkOptions.new_edits === false;
-    if (!newEditsFalse || !incomingDocuments) {
-      return originalBulkDocs.apply(database, args);
+  const maybeRestore = () => {
+    if (installation.leases.size > 0 || installation.pendingWrites > 0) return;
+    if (database.bulkDocs === installation.wrappedBulkDocs) {
+      database.bulkDocs = installation.originalBulkDocs;
     }
+    activeWriters.delete(database);
+  };
 
+  const processIncomingWrite = async (
+    args: unknown[],
+    payload: unknown,
+    bulkRequest: { docs?: unknown; new_edits?: unknown } | null,
+    incomingDocuments: unknown[],
+    leases: WriterLease[],
+  ) => {
     const documents = incomingDocuments as IncomingRevisionDocument[];
     const startedAt = performance.now();
     const plan = planRevisionWrites(documents);
+    const hasBoundedWork = plan.aggregateBatchBounded || plan.boundedDocuments.length > 0;
     const deniedRows: unknown[] = [];
     const failedDocumentIds = new Set<string>();
-    const plannedWriteTransactionCount = plan.boundedDocuments.length === 0
-      ? documents.length > 0 ? 1 : 0
-      : (plan.ordinaryDocuments.length > 0 ? 1 : 0) + plan.boundedDocuments.reduce(
-        (total, group) => total + Math.ceil(group.documents.length / writeLimit),
-        0,
-      );
+    const plannedWriteTransactionCount = plan.aggregateBatchBounded
+      ? Math.ceil(documents.length / installation.writeLimit)
+      : plan.boundedDocuments.length === 0
+        ? documents.length > 0 ? 1 : 0
+        : (plan.ordinaryDocuments.length > 0 ? 1 : 0) + plan.boundedDocuments.reduce(
+          (total, group) => total + Math.ceil(group.documents.length / installation.writeLimit),
+          0,
+        );
     const metrics: RevisionWriteMetrics = {
       processingDurationMs: 0,
       writeTransactionCount: 0,
@@ -276,6 +328,23 @@ export const installBoundedRevisionWrites = (
       totalWriteDurationMs: 0,
       maxWriteDurationMs: 0,
     };
+    const tokens = new Map<WriterLease, unknown>();
+    const isCancelled = () => leases.length > 0 && leases.every((lease) => {
+      if (lease.cancelled) return true;
+      try {
+        return lease.options.isCancelled?.() === true;
+      } catch {
+        return false;
+      }
+    });
+    for (const lease of leases) {
+      if (lease.released) continue;
+      try {
+        tokens.set(lease, lease.options.onBatchStart?.(plan.summary, hasBoundedWork));
+      } catch {
+        tokens.set(lease, undefined);
+      }
+    }
     const recordTransaction = (
       transactionStartedAt: number,
       writeDocuments: IncomingRevisionDocument[],
@@ -309,59 +378,56 @@ export const installBoundedRevisionWrites = (
         0,
         plannedWriteTransactionCount - metrics.committedWriteTransactionCount - metrics.failedWriteTransactionCount,
       );
-      notify(() => options.onTransaction?.(token, {
-        documentCount: writeDocuments.length,
-        durationMs,
-        bounded,
-        outcome,
-      }));
+      for (const lease of leases) {
+        if (lease.released) continue;
+        const token = tokens.get(lease);
+        notify(() => lease.options.onTransaction?.(token, {
+          documentCount: writeDocuments.length,
+          durationMs,
+          bounded,
+          outcome,
+        }));
+      }
     };
-    let token: unknown;
-    try {
-      token = options.onBatchStart?.(plan.summary, plan.boundedDocuments.length > 0);
-    } catch {
-      token = undefined;
-    }
-
+    const finish = (outcome: RevisionWriteOutcome) => {
+      metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
+      for (const lease of leases) {
+        if (lease.released) continue;
+        notify(() => lease.options.onBatchFinish?.(tokens.get(lease), plan.summary, metrics, outcome));
+      }
+    };
     const write = async (writeDocuments: IncomingRevisionDocument[], bounded: boolean) => {
-      if (writeDocuments.length === 0) return;
+      if (writeDocuments.length === 0) return [] as unknown[];
       if (isCancelled()) throw cancelledError();
-
       const transactionStartedAt = performance.now();
       const request = Array.isArray(payload)
         ? writeDocuments
         : { ...bulkRequest, docs: writeDocuments };
       let rows: unknown[];
       try {
-        rows = await originalBulkDocs.apply(database, [request, ...args.slice(1)]);
+        rows = await installation.originalBulkDocs.apply(database, [request, ...args.slice(1)]);
       } catch (error) {
         recordTransaction(transactionStartedAt, writeDocuments, bounded, "failed");
         throw error;
       }
-
       const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
         row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
       ));
-      recordTransaction(
-        transactionStartedAt,
-        writeDocuments,
-        bounded,
-        errors.length > 0 ? "failed" : "committed",
-        errors,
-      );
+      recordTransaction(transactionStartedAt, writeDocuments, bounded, errors.length > 0 ? "failed" : "committed", errors);
       const retryableFailure = errors.find((row) => !isPermissionDeniedRow(row));
       if (retryableFailure) throw retryableFailure;
       deniedRows.push(...errors);
       if (isCancelled()) throw cancelledError();
+      return rows;
     };
 
     try {
-      if (plan.boundedDocuments.length === 0) {
+      if (!hasBoundedWork) {
         if (isCancelled()) throw cancelledError();
         const transactionStartedAt = performance.now();
         let rows: unknown[];
         try {
-          rows = await originalBulkDocs.apply(database, args);
+          rows = await installation.originalBulkDocs.apply(database, args);
         } catch (error) {
           recordTransaction(transactionStartedAt, documents, false, "failed");
           throw error;
@@ -369,46 +435,86 @@ export const installBoundedRevisionWrites = (
         const errors = (Array.isArray(rows) ? rows : []).filter((row) => Boolean(
           row && typeof row === "object" && "error" in row && (row as { error?: unknown }).error,
         ));
-        recordTransaction(
-          transactionStartedAt,
-          documents,
-          false,
-          errors.length > 0 ? "failed" : "committed",
-          errors,
-        );
-        metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
+        recordTransaction(transactionStartedAt, documents, false, errors.length > 0 ? "failed" : "committed", errors);
         if (isCancelled()) throw cancelledError();
-        notify(() => options.onBatchFinish?.(token, plan.summary, metrics, "complete"));
+        finish("complete");
         return rows;
       }
 
-      await write(plan.ordinaryDocuments, false);
-      for (const group of plan.boundedDocuments) {
-        for (let index = 0; index < group.documents.length; index += writeLimit) {
-          await write(group.documents.slice(index, index + writeLimit), true);
+      if (plan.aggregateBatchBounded) {
+        for (let index = 0; index < documents.length; index += installation.writeLimit) {
+          await write(documents.slice(index, index + installation.writeLimit), true);
+        }
+      } else {
+        await write(plan.ordinaryDocuments, false);
+        const boundedDocuments = plan.boundedDocuments.flatMap((group) => group.documents);
+        for (let index = 0; index < boundedDocuments.length; index += installation.writeLimit) {
+          await write(boundedDocuments.slice(index, index + installation.writeLimit), true);
         }
       }
-      metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
-      notify(() => options.onBatchFinish?.(token, plan.summary, metrics, "complete"));
+      finish("complete");
       // PouchDB filters successful `new_edits: false` results and handles permission denials.
       return deniedRows;
     } catch (error) {
-      const outcome: RevisionWriteOutcome = isCancelled() || (error instanceof Error && error.name === "AbortError")
-        ? "cancelled"
-        : "failure";
-      metrics.processingDurationMs = Math.max(0, performance.now() - startedAt);
-      notify(() => options.onBatchFinish?.(token, plan.summary, metrics, outcome));
+      finish(isCancelled() || (error instanceof Error && error.name === "AbortError") ? "cancelled" : "failure");
       throw error;
     }
   };
 
+  const wrappedBulkDocs = (...args: unknown[]) => {
+    const payload = args[0];
+    const bulkOptions = args[1] as { new_edits?: unknown } | undefined;
+    const bulkRequest = !Array.isArray(payload) && payload && typeof payload === "object"
+      ? payload as { docs?: unknown; new_edits?: unknown }
+      : null;
+    const incomingDocuments = Array.isArray(payload)
+      ? payload
+      : Array.isArray(bulkRequest?.docs) ? bulkRequest.docs : null;
+    const newEditsFalse = bulkOptions?.new_edits === undefined
+      ? bulkRequest?.new_edits === false
+      : bulkOptions.new_edits === false;
+    if (!newEditsFalse || !incomingDocuments) {
+      return installation.originalBulkDocs.apply(database, args);
+    }
+
+    const leases = [...installation.leases];
+    installation.pendingWrites += 1;
+    const queuedWrite = installation.writeQueue.then(() =>
+      processIncomingWrite(args, payload, bulkRequest, incomingDocuments, leases),
+    );
+    installation.writeQueue = queuedWrite.then(() => undefined, () => undefined);
+    return queuedWrite.finally(() => {
+      installation.pendingWrites -= 1;
+      maybeRestore();
+    });
+  };
+
+  installation.wrappedBulkDocs = wrappedBulkDocs;
   database.bulkDocs = wrappedBulkDocs;
+  activeWriters.set(database, installation);
+  const lease = { options, cancelled: false, released: false };
+  installation.leases.add(lease);
+  return createLeaseHandle(database, installation, lease);
+};
+
+const createLeaseHandle = (
+  database: BulkDocsDatabase,
+  installation: WriterInstallation,
+  lease: WriterLease,
+) => {
+  let restored = false;
   return {
-    cancel: () => { cancelled = true; },
+    cancel: () => { lease.cancelled = true; },
     restore: () => {
       if (restored) return;
       restored = true;
-      if (database.bulkDocs === wrappedBulkDocs) database.bulkDocs = originalBulkDocs;
+      lease.released = true;
+      installation.leases.delete(lease);
+      if (installation.leases.size > 0 || installation.pendingWrites > 0) return;
+      if (database.bulkDocs === installation.wrappedBulkDocs) {
+        database.bulkDocs = installation.originalBulkDocs;
+      }
+      activeWriters.delete(database);
     },
   };
 };

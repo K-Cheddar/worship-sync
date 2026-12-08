@@ -1535,6 +1535,11 @@ const ControllerInfoProvider = ({ children }: any) => {
 
   useEffect(() => {
     let cancelled = false;
+    const protectContentDatabase = (localDb: PouchDB.Database) => {
+      installBoundedRevisionWrites(localDb as unknown as {
+        bulkDocs: (...args: unknown[]) => Promise<unknown[]>;
+      });
+    };
     const setupDb = async () => {
       const sessionAtStart = databaseSessionKey;
       const isCurrentSession = () =>
@@ -1556,6 +1561,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
 
           const localDb = new PouchDB(dbName);
+          protectContentDatabase(localDb);
           recordLocalDatabaseOpen("content", localDb);
           await seedOfflineGuestDatabase(localDb);
           if (!isCurrentSession()) return;
@@ -1621,6 +1627,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           }
         }
 
+        protectContentDatabase(localDb);
         if (!isCurrentSession()) return;
         // Local content is usable offline while the initial remote pull retries.
         dbSessionRef.current = sessionAtStart;

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import UserSection from "./UserSection";
 import { GlobalInfoContext } from "../../../context/globalInfo";
@@ -8,6 +8,7 @@ import {
   createMockControllerContext,
   createMockGlobalInfo,
 } from "../../../test/mocks";
+import { trackContentReplication } from "../../../utils/contentReplicationActivity";
 
 jest.mock("../../../chat/ChatContext", () => ({
   useChat: jest.fn(() => null),
@@ -133,6 +134,24 @@ describe("UserSection", () => {
     expect(accountButton).toHaveTextContent("Synced");
     expect(accountButton).toHaveTextContent("Alex");
     expect(screen.getAllByText("Fixture Church").some((node) => node.classList.contains("max-lg:hidden"))).toBe(true);
+  });
+
+  it("shows Syncing while content replication is active without a pending autosave", () => {
+    const databaseName = "toolbar-replication-status";
+    const activity = trackContentReplication(databaseName);
+    const controllerInfo = createMockControllerContext({ db: { name: databaseName } as never });
+    render(
+      <GlobalInfoContext.Provider value={createMockGlobalInfo() as never}>
+        <ControllerInfoContext.Provider value={controllerInfo as never}>
+          <UserSection variant="responsiveCompact" />
+        </ControllerInfoContext.Provider>
+      </GlobalInfoContext.Provider>,
+    );
+
+    expect(screen.getByText("Syncing...")).toBeInTheDocument();
+    act(() => activity.setBusy(false));
+    expect(screen.getByText("Synced")).toBeInTheDocument();
+    activity.release();
   });
 
   it("does not count displays in the active session total", () => {

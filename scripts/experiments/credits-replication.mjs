@@ -58,6 +58,9 @@ const ordinaryFixture = () => Array.from({ length: 150 }, (_, index) => {
 });
 const workload = process.env.BENCH_WORKLOAD || "complex";
 assert.ok(["complex", "ordinary", "mixed"].includes(workload), "BENCH_WORKLOAD must be complex, ordinary, or mixed.");
+const scenario = process.env.BENCH_SCENARIO || "fresh";
+assert.ok(["fresh", "established-catchup", "established-live", "established-reconnect", "established-interrupted"].includes(scenario),
+  "BENCH_SCENARIO must be fresh or an established-* lifecycle.");
 const writeLimits = (process.env.BENCH_WRITE_LIMITS || "0,1,2,4,8")
   .split(",")
   .map(value => Number(value.trim()));
@@ -353,6 +356,441 @@ async function measure(browser, label, writeLimit = 0, interruptOnce = false) {
   } finally { await context.close(); }
 }
 
+function resolveConflictsWithDeletionRevisions(documents, revisionLimit = 20) {
+  const grouped = new Map();
+  for (const document of documents) {
+    const group = grouped.get(document._id) ?? [];
+    group.push(document);
+    grouped.set(document._id, group);
+  }
+  const resolved = [];
+  let deletedConflictCount = 0;
+  for (const [documentId, revisions] of grouped) {
+    const winner = chooseWinner(revisions.filter(document => !document._deleted));
+    if (!winner) {
+      resolved.push(...revisions);
+      continue;
+    }
+    resolved.push(winner);
+    for (const losingRevision of revisions) {
+      if (losingRevision === winner) continue;
+      const previousHash = losingRevision._rev.slice(losingRevision._rev.indexOf("-") + 1);
+      const nextGeneration = Number(losingRevision._rev.split("-", 1)[0]) + 1;
+      const nextHash = hash(`conflict-resolution/${documentId}/${losingRevision._rev}`).slice(0, 32);
+      const ancestry = [nextHash, ...losingRevision._revisions.ids].slice(0, revisionLimit);
+      assert.equal(ancestry[1], previousHash, "A conflict tombstone must descend from the deleted leaf.");
+      resolved.push({
+        _id: documentId,
+        _rev: `${nextGeneration}-${nextHash}`,
+        _deleted: true,
+        _revisions: { start: nextGeneration, ids: ancestry },
+      });
+      deletedConflictCount += 1;
+    }
+  }
+  return { documents: resolved, deletedConflictCount, revisionLimit };
+}
+
+async function measureEstablished(browser, label, writeLimit = 0) {
+  const context = await browser.newContext();
+  const checkpoints = new Map();
+  const sourceDocsByRevision = new Map();
+  const sourceKnownRevisions = new Set();
+  const feedWaiters = new Set();
+  let sourceDocuments = docs;
+  let feedRows = [];
+  let sourceSequence = 0;
+  const requestCounts = { changesRequests: 0, changeFeedRows: 0, remoteRevsDiffRequests: 0,
+    bulkGetRequests: 0, revisionBodiesServed: 0 };
+  let liveResolutionPending = false;
+  const applyRemoteResolution = () => {
+    sourceDocuments = resolvedFixture.documents;
+    rebuildRevisionIndex();
+    appendChange(id);
+  };
+  const rebuildRevisionIndex = () => {
+    sourceDocsByRevision.clear();
+    sourceKnownRevisions.clear();
+    for (const document of sourceDocuments) {
+      sourceDocsByRevision.set(`${document._id}::${document._rev}`, document);
+      sourceKnownRevisions.add(`${document._id}::${document._rev}`);
+      const ancestry = document._revisions;
+      if (Array.isArray(ancestry?.ids) && Number.isSafeInteger(ancestry.start)) {
+        ancestry.ids.forEach((revisionHash, index) => {
+          const generation = ancestry.start - index;
+          if (generation > 0 && typeof revisionHash === "string") {
+            sourceKnownRevisions.add(`${document._id}::${generation}-${revisionHash}`);
+          }
+        });
+      }
+    }
+  };
+  const changesForDocument = documentId => sourceDocuments
+    .filter(document => document._id === documentId)
+    .map(document => ({ rev: document._rev }));
+  const appendChange = documentId => {
+    sourceSequence += 1;
+    feedRows.push({ seq: sourceSequence, id: documentId, changes: changesForDocument(documentId) });
+    for (const wake of feedWaiters) wake();
+  };
+  const waitForFeedChange = since => new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled || sourceSequence <= since) return;
+      settled = true;
+      clearTimeout(timeout);
+      feedWaiters.delete(finish);
+      resolve();
+    };
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      feedWaiters.delete(finish);
+      resolve();
+    }, 2_000);
+    feedWaiters.add(finish);
+    finish();
+  });
+  for (const documentId of ids) appendChange(documentId);
+  rebuildRevisionIndex();
+  const compactedHistoryLimit = Number(process.env.BENCH_REMOTE_REVS_LIMIT || "20");
+  assert.ok(Number.isSafeInteger(compactedHistoryLimit) && compactedHistoryLimit > 0);
+  const resolvedFixture = resolveConflictsWithDeletionRevisions(docs, compactedHistoryLimit);
+  const incomingMethod = scenario === "established-live" ? "live" : "pull";
+  const replicationOptions = {
+    batch_size: Number(process.env.BENCH_BATCH_SIZE || "150"),
+    batches_limit: Number(process.env.BENCH_BATCHES_LIMIT || "15"),
+    selector: { _id: { $ne: "media" } },
+  };
+  const localEditId = "benchmark-unsynchronized-local-edit";
+  const offlineEdit = {
+    _id: localEditId,
+    docType: "song",
+    title: "Preserved offline edit",
+    lyrics: ["local-only benchmark content"],
+  };
+
+  await context.route("**/*", async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin.origin) return route.abort();
+    if (url.pathname === "/") {
+      return route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><html><body></body></html>" });
+    }
+    const marker = url.pathname.indexOf(database);
+    if (marker < 0) return route.fulfill({ status: 404, body: "missing database" });
+    const suffix = url.pathname.slice(marker + database.length + 1);
+    const method = route.request().method();
+    const json = (body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (!suffix || suffix === "/") {
+      return json({ db_name: database, doc_count: new Set(sourceDocuments.map(document => document._id)).size,
+        update_seq: sourceSequence, uuid: "established-lifecycle-fixture", compact_running: false });
+    }
+    if (suffix.startsWith("_changes")) {
+      requestCounts.changesRequests += 1;
+      const sinceText = url.searchParams.get("since") || "0";
+      const since = Number(sinceText === "now" ? sourceSequence : sinceText);
+      if (liveResolutionPending) {
+        liveResolutionPending = false;
+        applyRemoteResolution();
+      }
+      const limit = Number(url.searchParams.get("limit") || String(feedRows.length));
+      let results = feedRows.filter(change => change.seq > since).slice(0, limit);
+      if (scenario === "established-live" && url.searchParams.get("feed") === "longpoll" && results.length === 0) {
+        await waitForFeedChange(since);
+        results = feedRows.filter(change => change.seq > since).slice(0, limit);
+      }
+      requestCounts.changeFeedRows += results.length;
+      const lastSeq = results.at(-1)?.seq ?? since;
+      return json({ results, last_seq: lastSeq, pending: Math.max(0, sourceSequence - lastSeq) });
+    }
+    if (suffix === "_revs_diff" && method === "POST") {
+      requestCounts.remoteRevsDiffRequests += 1;
+      const requested = await route.request().postDataJSON();
+      const diff = {};
+      for (const [documentId, revisions] of Object.entries(requested)) {
+        const missing = revisions.filter(revision => !sourceKnownRevisions.has(`${documentId}::${revision}`));
+        if (missing.length) diff[documentId] = { missing };
+      }
+      return json(diff);
+    }
+    if (suffix.startsWith("_bulk_get") && method === "POST") {
+      requestCounts.bulkGetRequests += 1;
+      const requested = await route.request().postDataJSON();
+      requestCounts.revisionBodiesServed += requested.docs.length;
+      return json({ results: requested.docs.map(request => {
+        const document = sourceDocsByRevision.get(`${request.id}::${request.rev}`);
+        return { id: request.id, docs: [document ? { ok: document } : { missing: request.rev }] };
+      }) });
+    }
+    if (suffix.startsWith("_local/")) {
+      const localId = decodeURIComponent(suffix.slice("_local/".length));
+      if (method === "GET") return checkpoints.has(localId)
+        ? json(checkpoints.get(localId))
+        : json({ error: "not_found", reason: "missing" }, 404);
+      if (method === "PUT") {
+        const body = await route.request().postDataJSON();
+        const stored = { ...body, _rev: `0-${checkpoints.size + 1}` };
+        checkpoints.set(localId, stored);
+        return json({ ok: true, id: body._id, rev: stored._rev }, 201);
+      }
+    }
+    if (suffix === "_bulk_docs" && method === "POST") {
+      const body = await route.request().postDataJSON();
+      const pushedDocs = Array.isArray(body) ? body : body.docs;
+      const response = [];
+      for (const document of pushedDocs ?? []) {
+        const parentHash = document._revisions?.ids?.[1];
+        const parentGeneration = Number(document._revisions?.start) - 1;
+        const parentRevision = parentHash && parentGeneration > 0 ? `${parentGeneration}-${parentHash}` : null;
+        sourceDocuments = sourceDocuments.filter(candidate => candidate._id !== document._id || candidate._rev !== parentRevision);
+        if (!sourceDocsByRevision.has(`${document._id}::${document._rev}`)) sourceDocuments.push(document);
+        rebuildRevisionIndex();
+        appendChange(document._id);
+        response.push({ ok: true, id: document._id, rev: document._rev });
+      }
+      return json(response);
+    }
+    if (method === "GET") {
+      const documentId = decodeURIComponent(suffix.split("?", 1)[0]);
+      const current = sourceDocuments.filter(document => document._id === documentId && !document._deleted);
+      const winner = chooseWinner(current);
+      return winner ? json(winner) : json({ error: "not_found", reason: "missing" }, 404);
+    }
+    return json({ error: "not_found", reason: "unsupported fixture request" }, 404);
+  });
+
+  try {
+    const page = await context.newPage();
+    await page.goto(origin.href);
+    await page.addScriptTag({ content: bundle });
+    await page.addScriptTag({ content: revisionBundle });
+    const warmState = await page.evaluate(async ({ databaseUrl, replicationOptions, id, offlineEdit }) => {
+      const target = new PouchDB("established");
+      const remote = new PouchDB(databaseUrl);
+      const initial = await remote.replicate.to(target, replicationOptions);
+      const original = await target.get(id, { conflicts: true });
+      const localEditRevision = await target.put(offlineEdit);
+      return { adapter: target.type(), initialWrites: initial.docs_written, initialFailures: initial.doc_write_failures,
+        initialLeaves: (original._conflicts?.length ?? 0) + 1, localEditRevision: localEditRevision.rev };
+    }, { databaseUrl, replicationOptions, id, offlineEdit });
+    assert.equal(warmState.adapter, "idb");
+    assert.equal(warmState.initialFailures, 0);
+    assert.equal(warmState.initialLeaves, docs.filter(document => document._id === id).length);
+    const requestCountsBeforeReconciliation = { ...requestCounts };
+
+    if (scenario === "established-live") liveResolutionPending = true;
+    else applyRemoteResolution();
+    const startingSourceSequence = sourceSequence;
+    const result = await page.evaluate(async ({ databaseUrl, replicationOptions, writeLimit, scenario, incomingMethod,
+      id, localEditId, offlineEdit, expectedDocuments, startingSourceSequence }) => {
+      const assert = {
+        equal(actual, expected, message) {
+          if (actual !== expected) throw Error(message ?? `Expected ${String(actual)} to equal ${String(expected)}.`);
+        },
+        ok(value, message) {
+          if (!value) throw Error(message ?? "Expected a truthy value.");
+        },
+        deepEqual(actual, expected, message) {
+          if (JSON.stringify(canonical(actual)) !== JSON.stringify(canonical(expected))) throw Error(message ?? "Values did not match.");
+        },
+      };
+      const canonical = value => {
+        if (Array.isArray(value)) return value.map(canonical);
+        if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
+        return value;
+      };
+      const target = new PouchDB("established");
+      const remote = new PouchDB(databaseUrl);
+      let failNextTransaction = scenario === "established-interrupted";
+      const metrics = { peakMiB: 0, startMiB: 0, safeJsonParse: 0, safeJsonStringify: 0,
+        settledMiB: 0, longTaskCount: 0, maxLongTaskMs: 0, totalLongTaskMs: 0,
+        writeTransactions: 0, maxWriteTransactionSize: 0, boundedTransactions: 0, boundedRevisionWrites: 0,
+        totalWriteDurationMs: 0, maxWriteDurationMs: 0, localRevsDiffCalls: 0,
+        localRevsDiffDocumentCount: 0, localRevsDiffDurationMs: 0 };
+      const originalRevsDiff = target.revsDiff.bind(target);
+      target.revsDiff = async (...args) => {
+        const diffStartedAt = performance.now();
+        const diff = await originalRevsDiff(...args);
+        metrics.localRevsDiffCalls += 1;
+        metrics.localRevsDiffDurationMs += performance.now() - diffStartedAt;
+        metrics.localRevsDiffDocumentCount += Object.values(diff).reduce(
+          (total, entry) => total + (Array.isArray(entry.missing) ? entry.missing.length : 0),
+          0,
+        );
+        return diff;
+      };
+      const originalBulkDocs = target.bulkDocs.bind(target);
+      target.bulkDocs = async (...args) => {
+        const rows = await originalBulkDocs(...args);
+        const request = args[0];
+        const requestDocs = Array.isArray(request) ? request : request?.docs;
+        const count = Array.isArray(requestDocs) ? requestDocs.length : 0;
+        metrics.writeTransactions += 1;
+        metrics.maxWriteTransactionSize = Math.max(metrics.maxWriteTransactionSize, count);
+        if (failNextTransaction && count > 0) {
+          failNextTransaction = false;
+          throw Error("injected after a committed target write");
+        }
+        return rows;
+      };
+      const boundedWriter = writeLimit
+        ? RevisionReplication.installBoundedRevisionWrites(target, {
+          writeLimit,
+          onTransaction: (_token, transaction) => {
+            if (!transaction.bounded) return;
+            metrics.boundedTransactions += 1;
+            metrics.boundedRevisionWrites += transaction.documentCount;
+            metrics.totalWriteDurationMs += transaction.durationMs;
+            metrics.maxWriteDurationMs = Math.max(metrics.maxWriteDurationMs, transaction.durationMs);
+          },
+        })
+        : null;
+      const sample = () => {
+        metrics.peakMiB = Math.max(metrics.peakMiB, performance.memory.usedJSHeapSize / 1048576);
+      };
+      const longTasks = new PerformanceObserver(entries => {
+        for (const entry of entries.getEntries()) {
+          metrics.longTaskCount += 1;
+          metrics.totalLongTaskMs += entry.duration;
+          metrics.maxLongTaskMs = Math.max(metrics.maxLongTaskMs, entry.duration);
+        }
+      });
+      longTasks.observe({ type: "longtask" });
+      if (window.gc) window.gc();
+      metrics.startMiB = performance.memory.usedJSHeapSize / 1048576;
+      window.measureCodec = (name, ms) => { metrics[name] += ms; sample(); };
+      sample();
+      const timer = setInterval(sample, 20);
+      const startedAt = performance.now();
+      let run;
+      let interrupted = false;
+      try {
+        if (incomingMethod === "live") {
+          let sawResolvedPull = false;
+          const liveEventTrace = [];
+          const live = target.sync(remote, { ...replicationOptions, retry: false, live: true });
+          await new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error(`live reconciliation timed out: ${JSON.stringify({
+              events: liveEventTrace, metrics, peakMiB: performance.memory.usedJSHeapSize / 1048576,
+            })}`)), 180_000);
+            live.on("change", event => {
+              const documents = event.change?.docs ?? [];
+              liveEventTrace.push({ type: "change", direction: event.direction, documentCount: documents.length,
+                deletedCount: documents.filter(document => document._deleted).length });
+              if (event.direction === "pull" && documents.some(document => document._deleted)) sawResolvedPull = true;
+            }).on("paused", error => {
+              liveEventTrace.push({ type: "paused", error: error ? String(error) : null, sawResolvedPull });
+              if (error) {
+                clearTimeout(timeout);
+                reject(error);
+              } else if (sawResolvedPull) {
+                clearTimeout(timeout);
+                resolve();
+              }
+            }).on("error", error => {
+              liveEventTrace.push({ type: "error", error: String(error) });
+              clearTimeout(timeout);
+              reject(error);
+            });
+          });
+          live.cancel();
+          run = { docs_written: metrics.boundedRevisionWrites, doc_write_failures: 0, last_seq: startingSourceSequence };
+        } else if (failNextTransaction) {
+          try {
+            await remote.replicate.to(target, replicationOptions);
+          } catch (error) {
+            if (!String(error).includes("injected after a committed target write")) throw error;
+            interrupted = true;
+          }
+          assert.ok(interrupted, "The interruption fixture must stop after a committed target write.");
+          run = await remote.replicate.to(target, replicationOptions);
+        } else {
+          run = await remote.replicate.to(target, replicationOptions);
+        }
+      } finally {
+        clearInterval(timer);
+        delete window.measureCodec;
+      }
+      const durationMs = performance.now() - startedAt;
+      sample();
+      const warmStart = performance.now();
+      const warm = await remote.replicate.to(target, replicationOptions);
+      const warmMs = performance.now() - warmStart;
+      if (window.gc) window.gc();
+      metrics.settledMiB = performance.memory.usedJSHeapSize / 1048576;
+      longTasks.disconnect();
+      boundedWriter?.restore();
+      const winner = await target.get(id, { conflicts: true });
+      const localEdit = await target.get(localEditId);
+      const info = await remote.info();
+      const open = indexedDB.open("_pouch_established");
+      const readResult = req => new Promise((resolve, reject) => { req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+      const raw = await readResult(open);
+      const tx = raw.transaction(["document-store", "by-sequence"]);
+      const [documentMetadata, records] = await Promise.all([
+        readResult(tx.objectStore("document-store").getAll()), readResult(tx.objectStore("by-sequence").getAll()),
+      ]);
+      const trees = new Map(documentMetadata.map(row => [row.id, JSON.parse(row.data).rev_tree]));
+      const stack = [...trees.entries()].flatMap(([documentId, tree]) => tree.map(root => ({ documentId, node: root.ids, pos: root.pos, parent: null })));
+      const paths = {};
+      while (stack.length) {
+        const current = stack.pop();
+        const [revisionHash, , children] = current.node;
+        if (children.length === 0) {
+          const ids = [];
+          for (let item = current; item && ids.length < 1_000; item = item.parent) ids.push(item.node[0]);
+          paths[`${current.documentId}::${current.pos}-${revisionHash}`] = { start: current.pos, ids };
+        }
+        children.forEach(node => stack.push({ documentId: current.documentId, node, pos: current.pos + 1, parent: current }));
+      }
+      raw.close();
+      const leaves = records.flatMap(({ _doc_id_rev, ...body }) => {
+        const path = paths[_doc_id_rev];
+        if (!path) return [];
+        const separator = _doc_id_rev.lastIndexOf("::");
+        const documentId = _doc_id_rev.slice(0, separator);
+        const revision = _doc_id_rev.slice(separator + 2);
+        return [{ ...body, _id: documentId, _rev: revision, _revisions: path }];
+      });
+      const currentLeaves = leaves.filter(document => document._id === id);
+      const expectedLeaves = expectedDocuments.filter(document => document._id === id);
+      const actualByRevision = new Map(currentLeaves.map(document => [document._rev, document]));
+      assert.equal(currentLeaves.length, expectedLeaves.length, "All live and deleted conflict leaves must remain in the established local tree.");
+      for (const expected of expectedLeaves) {
+        const actual = actualByRevision.get(expected._rev);
+        assert.ok(actual, `Missing reconciled leaf ${expected._rev}`);
+        assert.equal(Boolean(actual._deleted), Boolean(expected._deleted));
+        if (expected._deleted) {
+          assert.equal(actual._revisions.ids[1], expected._revisions.ids[1], "Deletion revisions must remain attached to their original losing branch.");
+        } else {
+          assert.deepEqual(canonical({ ...actual, _revisions: undefined }), canonical({ ...expected, _revisions: undefined }));
+        }
+      }
+      assert.equal(winner._rev, expectedLeaves.find(document => !document._deleted)._rev);
+      assert.equal(winner._conflicts?.filter(revision => !expectedLeaves.some(document => document._rev === revision && document._deleted)).length ?? 0, 0,
+        "Resolved losing branches must not return as live conflicts.");
+      assert.deepEqual({ ...localEdit, _rev: undefined }, { ...offlineEdit, _rev: undefined });
+      assert.equal(warm.doc_write_failures, 0);
+      assert.equal(warm.docs_written, 0, "A warm restart must not rewrite reconciled revisions.");
+      assert.equal(warm.last_seq, info.update_seq, "The final pull checkpoint must match the fixture update sequence.");
+      assert.equal(run.doc_write_failures, 0);
+      assert.equal(target.type(), "idb");
+      return { ...metrics, durationMs, warmMs, leaves: currentLeaves.length, deletedLeaves: currentLeaves.filter(document => document._deleted).length,
+        initialWrites: run.docs_written, warmWrites: warm.docs_written, lastSeq: run.last_seq, sourceSeq: info.update_seq,
+        adapter: target.type(), winnerRevision: winner._rev, preservedOfflineEdit: true, interrupted, allLeavesVerified: true };
+    }, { databaseUrl, replicationOptions, writeLimit, scenario, incomingMethod, id, localEditId, offlineEdit,
+      expectedDocuments: resolvedFixture.documents, startingSourceSequence });
+    const reconciliationRequestCounts = Object.fromEntries(Object.entries(requestCounts).map(([name, value]) =>
+      [name, value - requestCountsBeforeReconciliation[name]]));
+    console.log(JSON.stringify({ label, scenario, workload, writeLimit, remoteRevisionLimit: compactedHistoryLimit,
+      deletedConflictCount: resolvedFixture.deletedConflictCount, batchSize: replicationOptions.batch_size,
+      batchesLimit: replicationOptions.batches_limit, reconciliationRequestCounts, ...result }));
+    return result;
+  } finally {
+    await context.close();
+  }
+}
+
 async function seed() {
   if (localFixtureMode) return;
   for (let i = 0; i < docs.length; i += 10) {
@@ -369,9 +807,17 @@ try {
     maxRevisionHistoryDepth: revisionMetrics.maxHistoryDepth, estimatedMetadataComplexity: revisionMetrics.metadataComplexity,
     sourceConnected: !localFixtureMode }));
   await seed();
-  browser = await chromium.launch({ args: ["--enable-precise-memory-info"] });
+  browser = await chromium.launch({ args: ["--enable-precise-memory-info", "--js-flags=--expose-gc"] });
   console.log("Chromium", browser.version());
-  if (localFixtureMode) {
+  if (localFixtureMode && scenario !== "fresh") {
+    for (const writeLimit of writeLimits) {
+      if (browser) {
+        await browser.close();
+        browser = await chromium.launch({ args: ["--enable-precise-memory-info", "--js-flags=--expose-gc"] });
+      }
+      await measureEstablished(browser, `${scenario}-write-limit-${writeLimit || "unbounded"}`, writeLimit);
+    }
+  } else if (localFixtureMode) {
     for (const writeLimit of writeLimits) {
       if (browser) {
         await browser.close();

@@ -1,5 +1,5 @@
 import Spinner from "@/components/Spinner/Spinner";
-import { useContext, useState, useEffect, useMemo } from "react";
+import { useContext, useState, useEffect, useMemo, useCallback, useSyncExternalStore } from "react";
 import { onAuthStateChanged } from "firebase/auth";
 import {
   Cloud,
@@ -34,6 +34,7 @@ import { resolveChurchToolbarLogoUrl } from "../../../utils/churchBranding";
 import type { Instance } from "../../../types";
 import { useSelector } from "../../../hooks";
 import { selectAnyAutosavePending } from "../../../store/autosaveIndicatorSlice";
+import { isContentReplicationIdle, subscribeToContentActivity } from "../../../utils/contentReplicationActivity";
 import ChatLauncher from "../../../chat/ChatLauncher";
 import { useChat } from "../../../chat/ChatContext";
 
@@ -75,7 +76,7 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     exitGuestMode,
     endWorkstationOperatorSession,
   } = useContext(GlobalInfoContext) || {};
-  const { isMobile, logout } = useContext(ControllerInfoContext) || {};
+  const { db, isMobile, logout } = useContext(ControllerInfoContext) || {};
   const chat = useChat();
   const isDemo = loginState === "guest";
   const isLoggedIn = loginState === "success";
@@ -108,6 +109,13 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
     return `${enabledNotificationCount} of ${total} on`;
   })();
   const anyAutosavePending = useSelector(selectAnyAutosavePending);
+  const databaseName = db?.name ?? null;
+  const isContentReplicationBusy = useSyncExternalStore(
+    subscribeToContentActivity,
+    useCallback(() => Boolean(databaseName && !isContentReplicationIdle(databaseName)), [databaseName]),
+    () => false,
+  );
+  const syncPending = anyAutosavePending || isContentReplicationBusy;
 
   useEffect(() => {
     if (sessionKind !== "human") {
@@ -248,13 +256,13 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
         >
           {variant === "compact" ? (
             <div className="flex min-w-0 items-center gap-2 whitespace-nowrap">
-              {anyAutosavePending ? (
+              {syncPending ? (
                 <Spinner size="xs" aria-label="Syncing" className="shrink-0 text-gray-400" />
               ) : (
                 <Cloud className="size-3.5 text-emerald-400" aria-label="Synced" />
               )}
-              <span className={anyAutosavePending ? "text-xs text-gray-400" : "text-xs text-emerald-400"}>
-                {anyAutosavePending ? "Syncing..." : "Synced"}
+              <span className={syncPending ? "text-xs text-gray-400" : "text-xs text-emerald-400"}>
+                {syncPending ? "Syncing..." : "Synced"}
               </span>
               <span className="max-w-28 truncate text-sm font-semibold">
                 {toolbarFirstName || fullDisplayName || "—"}
@@ -275,7 +283,7 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
           ) : <div
             className={`flex min-w-0 flex-col gap-1 items-start text-left ${ACCOUNT_TRIGGER_MAX_W} ${variant === "responsiveCompact" ? "max-lg:flex-row max-lg:items-center max-lg:gap-2 max-lg:max-w-none" : ""}`}
           >
-            {(!isDemo || anyAutosavePending) ? (
+            {(!isDemo || syncPending) ? (
               <div className={`flex w-full min-w-0 items-center gap-1 ${variant === "responsiveCompact" ? "max-lg:w-auto max-lg:shrink-0" : ""}`}>
                 <div
                   className="flex min-w-0 flex-1 items-center gap-1 text-xs font-medium"
@@ -286,16 +294,16 @@ const UserSection = ({ variant = "default" }: { variant?: "default" | "compact" 
                     className="inline-flex size-3.5 shrink-0 items-center justify-center"
                     aria-hidden
                   >
-                    {anyAutosavePending ? (
+                    {syncPending ? (
                       <Spinner size="xs" className="shrink-0 text-gray-400" />
                     ) : (
                       <Cloud className="size-3.5 shrink-0 text-emerald-400" />
                     )}
                   </span>
                   <span
-                    className={`min-w-15 leading-none ${anyAutosavePending ? "text-gray-400" : "text-emerald-400"}`}
+                    className={`min-w-15 leading-none ${syncPending ? "text-gray-400" : "text-emerald-400"}`}
                   >
-                    {anyAutosavePending ? "Syncing..." : "Synced"}
+                    {syncPending ? "Syncing..." : "Synced"}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
