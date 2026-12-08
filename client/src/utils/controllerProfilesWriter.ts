@@ -1,6 +1,7 @@
 import { type Database, ref, runTransaction, set, update } from "firebase/database";
 import {
   ControllerProfile,
+  getControllerOutputs,
   normalizeControllerProfiles,
   serializeControllerProfiles,
   toggleControllerOutput,
@@ -149,6 +150,74 @@ export const writeControllerOutputAssignment = async (
         ...raw,
         outputsConfigured: true,
         outputIds: outputIds.length ? outputIds : null,
+        defaultSendOutputIds: defaultSendOutputIds.length
+          ? defaultSendOutputIds
+          : null,
+      };
+    });
+    if (!result.committed) return null;
+    const saved = result.snapshot.val();
+    if (!saved || typeof saved !== "object") return null;
+    return (
+      normalizeControllerProfiles([
+        { ...(saved as Record<string, unknown>), id: profile.id },
+      ]).find((candidate) => candidate.id === profile.id) ?? null
+    );
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Persist one default-send selection against the latest controller profile.
+ * The transaction touches only `defaultSendOutputIds`, preserving concurrent
+ * profile edits and serializing safely with output assignment mutations.
+ */
+export const writeControllerDefaultSend = async (
+  db: Database | null | undefined,
+  churchId: string | null | undefined,
+  profile: ControllerProfile,
+  outputId: string,
+  enabled: boolean,
+  outputs: DisplayOutput[],
+  canCommit: () => boolean = () => true,
+): Promise<ControllerProfile | null> => {
+  const path = getChurchDataPath(churchId, "controllerProfiles");
+  if (!db || !path) return null;
+  try {
+    const target = ref(db, `${path}/${profile.id}`);
+    const result = await runTransaction(target, (current) => {
+      // Rechecked on Firebase retries so stale intent is not reused after a
+      // church, account, or permission context change.
+      if (!canCommit()) return;
+      const fallback = serializeControllerProfiles([profile])[profile.id];
+      const raw =
+        current && typeof current === "object"
+          ? { ...(current as Record<string, unknown>), id: profile.id }
+          : fallback;
+      const latest =
+        normalizeControllerProfiles([raw]).find(
+          (candidate) => candidate.id === profile.id,
+        ) ?? profile;
+      const isEligible = getControllerOutputs(latest, outputs).some(
+        (output) => output.id === outputId,
+      );
+      const defaultSendOutputIds = latest.defaultSendOutputIds.filter(
+        (id) => id !== outputId || (isEligible && enabled),
+      );
+      if (isEligible && enabled && !defaultSendOutputIds.includes(outputId)) {
+        defaultSendOutputIds.push(outputId);
+      }
+      if (
+        defaultSendOutputIds.length === latest.defaultSendOutputIds.length &&
+        defaultSendOutputIds.every(
+          (id, index) => id === latest.defaultSendOutputIds[index],
+        )
+      ) {
+        return raw;
+      }
+      return {
+        ...raw,
         defaultSendOutputIds: defaultSendOutputIds.length
           ? defaultSendOutputIds
           : null,
