@@ -916,6 +916,7 @@ const PositionManager = ({
                 ...teamCategories.map((category) => ({
                   value: category.categoryId,
                   label: category.status === "archived" ? `${category.name} (archived)` : category.name,
+                  disabled: category.status === "archived",
                 })),
                 ...(editing.categoryId && !teamCategories.some((category) => category.categoryId === editing.categoryId)
                   ? [{ value: editing.categoryId, label: "Unrecognized category" }]

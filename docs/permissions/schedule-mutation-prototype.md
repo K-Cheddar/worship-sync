@@ -80,6 +80,9 @@ The prototype patches the current schedule document and relies on Firestore tran
 ## Explicit boundaries and follow-up
 
 - This route does not make granular authority safe across every existing schedule write path. Keep it isolated until all protected routes and read projections are reviewed in later increments.
+- Before eventual scheduling endpoint integration, bind the current application credential and, where applicable, trusted-device authority to the schedule mutation transaction. The prototype's request-time human session check is not evidence that those authorities remain current at commit time.
+- Preserve temporary infrastructure failures from schedule-conflict lookups as unavailable/retryable errors. Do not turn a failed lookup into `INVALID_ASSIGNMENT`.
+- Route every applicable existing assignment mutation path through scoped authorization before enabling granular enforcement; the gated prototype endpoint alone does not provide complete path coverage.
 - Scoped read projections are not implemented. This route returns result metadata only and never returns a schedule, volunteer data, restricted fields or conflict candidates.
 - Publication, unpublication, membership management, permission management, notifications and auto-scheduling are outside this route.
 - TEAM-001 stable categories precedes AUTH-004 grant migration; TEAM-002 leadership management follows both. These remain isolated increments, with production migration, rollout and staged verification requiring their own approval. Do not start follow-on work automatically.

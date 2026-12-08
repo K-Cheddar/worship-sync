@@ -241,14 +241,14 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Description:** Server-side team/category/position-scoped schedule cell edits with transaction-time authorization, explicit expected-cell checks, validation, and idempotency.
 - **Priority:** High; bounded isolated development increment.
 - **Implementation status:** Implemented on `in-progress-4` behind `AUTHZ_GRANULAR_ENFORCEMENT`; new endpoint only. Existing single-cell, batch, publication, membership, and notification paths retain their existing behavior.
-- **Verification status:** Scoped Firestore emulator suite passed **5/5** with required-emulator enforcement; baseline RTDB passed **4/4**; candidate RTDB passed **19/19**, including the interrupted protocol-v1 dry-run regression. `authLifecycleGuards` passed **128/128** after preserving its existing CSRF error response. Initial CI run [#564](https://github.com/K-Cheddar/worship-sync/actions/runs/47939236104) exposed that compatibility assertion; the follow-up fix is on `in-progress-4`. Final pushed-commit checks are tracked on [draft PR #462](https://github.com/K-Cheddar/worship-sync/pull/462). Local synthetic measurements are recorded in [the prototype contract](schedule-mutation-prototype.md).
+- **Verification status:** Scoped Firestore emulator suite passed **5/5** with required-emulator enforcement; baseline RTDB passed **4/4**; candidate RTDB passed **19/19**, including the interrupted protocol-v1 dry-run regression. `authLifecycleGuards` passed **128/128** after preserving its existing CSRF error response. Initial CI run [#564](https://github.com/K-Cheddar/worship-sync/actions/runs/47939236104) exposed that compatibility assertion; the follow-up fix is on `in-progress-4`. Full Checks workflow [#572](https://github.com/K-Cheddar/worship-sync/actions/runs/47983439797) passed on verified commit `66289da`. Local synthetic measurements are recorded in [the prototype contract](schedule-mutation-prototype.md).
 - **Deployment status:** Not deployed. Production granular enforcement remains disabled; no production data or configuration was accessed.
 - **Dependencies:** AUTH-001 evaluator/capability registry, AUTH-002 membership revisions, and TEAM-001 stable category identities. Production rollout still depends on AUTH-004 grant migration, TEAM-002 leadership management, and complete route coverage.
 - **Acceptance:** Individual cells and all move/swap endpoints are authorized; mixed unauthorized batches reject atomically; transaction retries re-read authority/ownership; same-cell stale edits conflict; replay, undo and redo use current authority.
 - **Source evidence:** [schedule mutation prototype](schedule-mutation-prototype.md), [mutation architecture](mutation-architecture.md).
 - **Owner:** Unassigned; requires assignment.
-- **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on the dependencies above and coverage of every schedule write/read path.
-- **Relevant commits:** Pending final commit.
+- **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on the dependencies above and coverage of every schedule write/read path. Eventual endpoint integration must bind current application credential and applicable trusted-device authority at transaction time, preserve temporary conflict-lookup infrastructure errors, and route every applicable existing assignment mutation path through scoped authorization before granular enforcement; see the [prototype integration follow-up](schedule-mutation-prototype.md#explicit-boundaries-and-follow-up).
+- **Relevant commits:** `ac64ced7` (scoped schedule mutation prototype), `d8d31f33` (CSRF compatibility correction).
 
 ## TEAM-001 — Stable category entities
 
@@ -262,7 +262,7 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Source evidence:** [category migration and compatibility runbook](team-categories-migration.md), [schedule mutation prototype](schedule-mutation-prototype.md), `server/teamCategories.js`, `server/teamsAuthHandlers.js`, `client/src/pages/Teams/managers/PositionManager.tsx`.
 - **Owner:** Unassigned; requires assignment.
 - **Blockers:** None for isolated development. Production category migration and granular enforcement are outside this increment.
-- **Relevant commits:** `beb2fd13` (stable team categories), `3f5026fc` (legacy store and identity compatibility).
+- **Relevant commits:** `beb2fd13` (stable team categories), `3f5026fc` (legacy store and identity compatibility), `66289da` (verification record).
 
 ## AUTH-004 — Permission migration infrastructure
 

@@ -65,6 +65,13 @@ const category: TeamCategory = {
   revision: 3,
   reviewRequired: true,
 };
+const archivedCategory: TeamCategory = {
+  ...category,
+  categoryId: "category-retired",
+  name: "Retired",
+  status: "archived",
+  reviewRequired: false,
+};
 const returnTo = buildGroupsReturnTo(team.teamId);
 const avTeam: TeamRecord = {
   churchId: "church-1", teamId: "team-av", name: "AV", memberIds: [],
@@ -176,7 +183,7 @@ describe("PositionManager return navigation", () => {
           <ToastProvider>
             <TeamsNavigationGuardProvider>
               <PositionManager
-                positions={[position]} teams={[team]} data={{ ...data, teamCategories: [category] }}
+                positions={[position]} teams={[team]} data={{ ...data, teamCategories: [category, archivedCategory] }}
                 canEditTeam={() => true} onSaved={onSaved} onArchived={jest.fn()}
                 onRemoved={jest.fn()} onReordered={jest.fn()}
               />
@@ -193,6 +200,7 @@ describe("PositionManager return navigation", () => {
 
     await user.click(screen.getByText("Vocal"));
     await user.click(screen.getByRole("combobox", { name: /Category \(optional\)/ }));
+    expect(await screen.findByRole("option", { name: "Retired (archived)" })).toHaveAttribute("aria-disabled", "true");
     await user.click(await screen.findByRole("option", { name: "Media" }));
     await waitFor(() => expect(assignTeamPositionCategory).toHaveBeenCalledWith("church-1", position.positionId, {
       categoryId: category.categoryId,
