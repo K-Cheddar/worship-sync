@@ -11,7 +11,9 @@ import { AuthApiError, getServicePlan, listServicePlans, saveServicePlan } from 
 import AddSongToServicePlanDialog from "./AddSongToServicePlanDialog";
 import {
   clearServicePlanSongAttachmentRecoveriesForTests,
+  readServicePlanSongAttachmentRecovery,
   saveServicePlanSongAttachmentRecovery,
+  type ServicePlanSongAttachmentRecovery,
 } from "./servicePlanSongAttachmentRecovery";
 import { createServicePlanSongAttachmentIntent } from "./servicePlanSongQuickAttach";
 
@@ -82,6 +84,51 @@ const renderDialog = (contextOverrides: Record<string, unknown> = {}) => render(
     </MemoryRouter>
   </GlobalInfoContext.Provider>,
 );
+
+const seedLegacyAttachmentRecovery = (
+  overrides: Partial<ServicePlanSongAttachmentRecovery> = {},
+) => {
+  const ownerKey = JSON.stringify([
+    "church-1",
+    "test-user-id",
+    "test-host",
+    "human",
+    "success",
+    "test",
+    "admin",
+    "",
+    true,
+  ]);
+  const intent = createServicePlanSongAttachmentIntent(
+    ownerKey,
+    "church-1",
+    "plan-1",
+    song._id,
+    { kind: "existing-section", sectionId: "music" },
+    () => "migrated-dialog-operation",
+  );
+  const record: ServicePlanSongAttachmentRecovery = {
+    version: 1,
+    ownerKey,
+    churchId: "church-1",
+    planKey: "plan-1",
+    songId: song._id,
+    intent,
+    priorReferenceIds: ["unresolved-legacy-reference"],
+    status: "pre-commit-failure",
+    everAttempted: true,
+    updatedAt: 10,
+    ...overrides,
+  };
+  const key = `worshipsync.service-plan-song-attachment.v1:${encodeURIComponent(JSON.stringify([
+    ownerKey,
+    record.churchId,
+    record.planKey,
+    record.songId,
+  ]))}`;
+  window.localStorage.setItem(key, JSON.stringify(record));
+  return { key, record };
+};
 
 describe("AddSongToServicePlanDialog", () => {
   beforeEach(async () => {
@@ -305,6 +352,40 @@ describe("AddSongToServicePlanDialog", () => {
       .toBe(firstPayload.sections[0].elements[0].songRefs?.[0].id);
   });
 
+  it("migrates legacy recovery and completes a successful retry through the attachment dialog", async () => {
+    const user = userEvent.setup();
+    const { key, record } = seedLegacyAttachmentRecovery();
+    mockedSaveServicePlan
+      .mockRejectedValueOnce(new AuthApiError("Permission changed before the save", { status: 403 }))
+      .mockImplementationOnce(async (_churchId, _planKey, payload) => ({
+        success: true,
+        servicePlan: servicePlan({ sections: payload.sections, revision: 4 }),
+      }));
+    renderDialog({ canEditServices: true });
+
+    await screen.findByRole("combobox", { name: "Add to section:" });
+    expect(window.localStorage.getItem(key)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Add to plan" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Permission changed before the save");
+    await expect(readServicePlanSongAttachmentRecovery(record)).resolves.toMatchObject({
+      status: "pre-commit-failure",
+      everAttempted: true,
+      priorReferenceIds: ["unresolved-legacy-reference"],
+    });
+
+    await user.click(screen.getByRole("button", { name: "Retry attach" }));
+    expect(await screen.findByText("Song added to the service plan")).toBeInTheDocument();
+    expect(mockedSaveServicePlan).toHaveBeenCalledTimes(2);
+    const firstPayload = mockedSaveServicePlan.mock.calls[0][2];
+    const retryPayload = mockedSaveServicePlan.mock.calls[1][2];
+    expect(firstPayload.saveOperationId).toBe(record.intent.operationId);
+    expect(retryPayload.saveOperationId).toBe(firstPayload.saveOperationId);
+    expect(retryPayload.sections[0].elements[0].id).toBe(firstPayload.sections[0].elements[0].id);
+    expect(retryPayload.sections[0].elements[0].songRefs?.[0].id)
+      .toBe(firstPayload.sections[0].elements[0].songRefs?.[0].id);
+    expect(window.localStorage.getItem(key)).toBeNull();
+  });
+
   it("reconciles an empty-plan write with a lost response when the operator retries", async () => {
     const user = userEvent.setup();
     const emptyPlan = servicePlan({ sections: [] });
@@ -337,6 +418,44 @@ describe("AddSongToServicePlanDialog", () => {
     expect(occurrences).toHaveLength(1);
     expect(occurrences[0].id).toBe(firstElement.songRefs?.[0].id);
     expect(mockedSaveServicePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("migrates recovery before a lost response and confirms it on the next dialog retry", async () => {
+    const user = userEvent.setup();
+    const { key, record } = seedLegacyAttachmentRecovery({ status: "uncertain" });
+    let savedPlan = servicePlan();
+    let reads = 0;
+    mockedGetServicePlan.mockImplementation(async () => {
+      reads += 1;
+      if (reads <= 3) return { success: true, servicePlan: servicePlan() };
+      return { success: true, servicePlan: savedPlan };
+    });
+    mockedSaveServicePlan.mockImplementationOnce(async (_churchId, _planKey, payload) => {
+      savedPlan = servicePlan({ sections: payload.sections, revision: 4 });
+      throw new Error("The plan saved, but the response was lost");
+    });
+    renderDialog({ canEditServices: true });
+
+    await screen.findByRole("combobox", { name: "Add to section:" });
+    expect(window.localStorage.getItem(key)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Add to plan" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("response was lost");
+    await expect(readServicePlanSongAttachmentRecovery(record)).resolves.toMatchObject({
+      status: "uncertain",
+      everAttempted: true,
+      priorReferenceIds: ["unresolved-legacy-reference"],
+    });
+
+    await user.click(screen.getByRole("button", { name: "Retry attach" }));
+    expect(await screen.findByText(/was added to Music in Sunday Worship/i)).toBeInTheDocument();
+    expect(mockedSaveServicePlan).toHaveBeenCalledTimes(1);
+    expect(mockedSaveServicePlan.mock.calls[0][2].saveOperationId).toBe(record.intent.operationId);
+    const occurrences = savedPlan.sections.flatMap((section) => section.elements)
+      .flatMap((element) => element.songRefs ?? [])
+      .filter((reference) => reference.kind === "library" && reference.songId === song._id);
+    expect(occurrences).toHaveLength(1);
+    expect(occurrences[0].id).toBe(record.intent.referenceId);
+    expect(window.localStorage.getItem(key)).toBeNull();
   });
 
   it("keeps the empty-plan IDs after a definite pre-commit failure and retry", async () => {

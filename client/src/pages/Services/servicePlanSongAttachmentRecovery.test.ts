@@ -47,6 +47,28 @@ const legacyKey = (record: ServicePlanSongAttachmentRecovery, version: 1 | 2) =>
   return `${prefix}${encodeURIComponent(JSON.stringify(tuple))}`;
 };
 
+const seedIndexedDbEntries = (entries: unknown[]) => new Promise<void>((resolve, reject) => {
+  const request = indexedDB.open("worshipsync-service-plan-song-attachment-recovery", 1);
+  request.onerror = () => reject(request.error);
+  request.onsuccess = () => {
+    const database = request.result;
+    const transaction = database.transaction("records", "readwrite");
+    entries.forEach((entry) => transaction.objectStore("records").put(entry));
+    transaction.oncomplete = () => {
+      database.close();
+      resolve();
+    };
+    transaction.onerror = () => {
+      database.close();
+      reject(transaction.error);
+    };
+    transaction.onabort = () => {
+      database.close();
+      reject(transaction.error);
+    };
+  };
+});
+
 describe("servicePlanSongAttachmentRecovery", () => {
   beforeEach(async () => {
     await clearServicePlanSongAttachmentRecoveriesForTests();
@@ -104,6 +126,20 @@ describe("servicePlanSongAttachmentRecovery", () => {
     });
   });
 
+  it("allows only one concurrent cleanup of the same confirmed revision", async () => {
+    const confirmed = await saveServicePlanSongAttachmentRecovery(makeRecord("concurrent-clear", 1, {
+      status: "confirmed",
+    }));
+    const clears = await Promise.allSettled([
+      clearServicePlanSongAttachmentRecovery(confirmed),
+      clearServicePlanSongAttachmentRecovery(confirmed),
+    ]);
+
+    expect(clears.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
+    expect(clears.filter(({ status }) => status === "rejected")).toHaveLength(1);
+    await expect(readServicePlanSongAttachmentRecovery(confirmed)).resolves.toBeNull();
+  });
+
   it("migrates unresolved v1 and v2 records without changing operation identities", async () => {
     const v1 = makeRecord("legacy-v1-operation", 10);
     const v2 = makeRecord("legacy-v2-operation", 20, { version: 2, storageRevision: 7 });
@@ -125,6 +161,110 @@ describe("servicePlanSongAttachmentRecovery", () => {
     })).resolves.toMatchObject({
       intent: { operationId: "song-attach-legacy-v2-operation" },
       storageRevision: 8,
+    });
+  });
+
+  it("lets a migrated operation progress through reads and updates before exact-revision cleanup", async () => {
+    const prepared = makeRecord("migrate-progress-clear", 10, {
+      status: "prepared",
+      everAttempted: false,
+      priorReferenceIds: ["unresolved-reference"],
+    });
+    const key = legacyKey(prepared, 1);
+    window.localStorage.setItem(key, JSON.stringify(prepared));
+
+    const migrated = await readServicePlanSongAttachmentRecovery(prepared);
+    expect(migrated).toMatchObject({ status: "prepared", storageRevision: 1 });
+    expect(window.localStorage.getItem(key)).toBeNull();
+
+    const attempted = await saveServicePlanSongAttachmentRecovery({
+      ...migrated!,
+      status: "attempted",
+      everAttempted: true,
+      updatedAt: 20,
+    });
+    expect(attempted).toMatchObject({ status: "attempted", storageRevision: 2 });
+
+    await expect(readServicePlanSongAttachmentRecovery(prepared)).resolves.toMatchObject({
+      status: "attempted",
+      everAttempted: true,
+      priorReferenceIds: ["unresolved-reference"],
+      storageRevision: 2,
+    });
+
+    const uncertain = await saveServicePlanSongAttachmentRecovery({
+      ...attempted,
+      status: "uncertain",
+      priorReferenceIds: ["unresolved-reference", "attempted-reference"],
+      updatedAt: 30,
+    });
+    expect(uncertain).toMatchObject({ status: "uncertain", storageRevision: 3 });
+    const confirmed = await saveServicePlanSongAttachmentRecovery({
+      ...uncertain,
+      status: "confirmed",
+      updatedAt: 40,
+    });
+    expect(confirmed).toMatchObject({ status: "confirmed", storageRevision: 4 });
+
+    await clearServicePlanSongAttachmentRecovery(confirmed);
+    await expect(readServicePlanSongAttachmentRecovery(prepared)).resolves.toBeNull();
+  });
+
+  it("recognizes already-migrated Phase 5A snapshots as historical after exact source cleanup", async () => {
+    const prepared = makeRecord("existing-phase-five-a-migration", 10, {
+      status: "prepared",
+      everAttempted: false,
+      priorReferenceIds: ["unresolved-reference"],
+    });
+    const key = legacyKey(prepared, 1);
+    const legacyRaw = JSON.stringify(prepared);
+    const operation = {
+      ...prepared,
+      version: 2 as const,
+      storageRevision: 2,
+      status: "attempted" as const,
+      everAttempted: true,
+      updatedAt: 20,
+    };
+    const operationId = JSON.stringify([
+      operation.ownerKey,
+      operation.churchId,
+      operation.planKey,
+      operation.songId,
+      operation.intent.operationId,
+    ]);
+    await seedIndexedDbEntries([
+      {
+        id: `operation:${operationId}`,
+        kind: "operation",
+        record: operation,
+      },
+      {
+        id: "legacy:phase-five-a-snapshot",
+        kind: "legacy",
+        record: prepared,
+        sourceKey: key,
+        sourceRaw: legacyRaw,
+      },
+    ]);
+
+    await expect(readServicePlanSongAttachmentRecovery(prepared)).resolves.toMatchObject({
+      status: "attempted",
+      everAttempted: true,
+      priorReferenceIds: ["unresolved-reference"],
+      storageRevision: 2,
+    });
+
+    const uncertain = await saveServicePlanSongAttachmentRecovery({
+      ...operation,
+      status: "uncertain",
+      updatedAt: 5,
+    });
+    await expect(readServicePlanSongAttachmentRecovery(prepared)).resolves.toMatchObject({
+      status: "uncertain",
+      everAttempted: true,
+      priorReferenceIds: ["unresolved-reference"],
+      storageRevision: uncertain.storageRevision,
     });
   });
 
@@ -161,16 +301,55 @@ describe("servicePlanSongAttachmentRecovery", () => {
   });
 
   it("preserves a legacy write made by an older open window after migration", async () => {
-    const initial = makeRecord("older-window-operation", 10);
+    const initial = makeRecord("older-window-operation", 10, {
+      status: "prepared",
+      everAttempted: false,
+    });
     const key = legacyKey(initial, 1);
     window.localStorage.setItem(key, JSON.stringify(initial));
     const migrated = await readServicePlanSongAttachmentRecovery(initial);
     expect(migrated).toMatchObject({ storageRevision: 1 });
 
-    const changedByOlderWindow = { ...initial, status: "attempted" as const, updatedAt: 20 };
+    await saveServicePlanSongAttachmentRecovery({
+      ...migrated!,
+      status: "attempted",
+      everAttempted: true,
+      updatedAt: 20,
+    });
+    const changedByOlderWindow = {
+      ...initial,
+      status: "uncertain" as const,
+      everAttempted: true,
+      priorReferenceIds: ["newer-window-reference"],
+      updatedAt: 5,
+    };
     window.localStorage.setItem(key, JSON.stringify(changedByOlderWindow));
     await expect(readServicePlanSongAttachmentRecovery(initial)).rejects.toThrow(/review the saved service plan/i);
     expect(window.localStorage.getItem(key)).toBe(JSON.stringify(changedByOlderWindow));
+  });
+
+  it("detects a reappearing legacy write that exactly matches archived migration bytes", async () => {
+    const initial = makeRecord("reappearing-legacy-write", 10, {
+      status: "prepared",
+      everAttempted: false,
+      priorReferenceIds: ["preserved-reference"],
+    });
+    const key = legacyKey(initial, 1);
+    const raw = JSON.stringify(initial);
+    window.localStorage.setItem(key, raw);
+    const migrated = await readServicePlanSongAttachmentRecovery(initial);
+
+    await saveServicePlanSongAttachmentRecovery({
+      ...migrated!,
+      status: "attempted",
+      everAttempted: true,
+      updatedAt: 20,
+    });
+    window.localStorage.setItem(key, raw);
+
+    await expect(readServicePlanSongAttachmentRecovery(initial))
+      .rejects.toThrow(/review the saved service plan/i);
+    expect(window.localStorage.getItem(key)).toBe(raw);
   });
 
   it("does not treat an older timestamp as proof that changed recovery evidence was superseded", async () => {

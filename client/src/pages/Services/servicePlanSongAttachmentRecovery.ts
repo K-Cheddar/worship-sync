@@ -58,6 +58,8 @@ type LegacyEntry = {
   record: ServicePlanSongAttachmentRecovery;
   sourceKey: string;
   sourceRaw: string;
+  /** Keeps a copied migration snapshot from competing with later operation revisions. */
+  migrationState?: "unacknowledged" | "pending" | "acknowledged";
 };
 
 type RecoveryEntry = OperationEntry | LegacyEntry;
@@ -267,10 +269,13 @@ const legacySourceKeyIsSafe = (
   operation: OperationEntry | undefined,
   group: RecoveryEntry[],
 ) => {
+  if (entry.migrationState === "acknowledged") return true;
   if (operation) {
     return sameRecoveryContent(entry.record, operation.record);
   }
-  return group.every((candidate) => sameRecoveryContent(entry.record, candidate.record));
+  return group.every((candidate) =>
+    (candidate.kind === "legacy" && candidate.migrationState === "acknowledged") ||
+    sameRecoveryContent(entry.record, candidate.record));
 };
 
 const reconcileLegacyRecords = async (
@@ -307,7 +312,16 @@ const reconcileLegacyRecords = async (
         while (entries.has(id)) {
           const existing = entries.get(id) as LegacyEntry;
           if (existing.kind === "legacy" && existing.sourceKey === snapshot.sourceKey &&
-            existing.sourceRaw === snapshot.sourceRaw) return;
+            existing.sourceRaw === snapshot.sourceRaw) {
+            if (existing.migrationState === "acknowledged") {
+              // The source had been removed when this snapshot was acknowledged.
+              // Its exact reappearance is a new legacy write, even if the bytes
+              // happen to match the archived migration evidence.
+              existing.migrationState = "unacknowledged";
+              store.put(existing);
+            }
+            return;
+          }
           suffix += 1;
           id = legacyEntryId(snapshot.sourceKey, snapshot.sourceRaw, `:${suffix}`);
         }
@@ -317,6 +331,7 @@ const reconcileLegacyRecords = async (
           record: snapshot.record,
           sourceKey: snapshot.sourceKey,
           sourceRaw: snapshot.sourceRaw,
+          migrationState: "unacknowledged",
         };
         entries.set(id, entry);
         store.put(entry);
@@ -327,11 +342,16 @@ const reconcileLegacyRecords = async (
       groups.forEach((group) => {
         const operation = group.find((entry): entry is OperationEntry => entry.kind === "operation");
         const legacy = group.filter((entry): entry is LegacyEntry => entry.kind === "legacy");
+        const activeLegacy = legacy.filter((entry) => entry.migrationState !== "acknowledged");
 
-        if (!operation && legacy.length > 0) {
-          const first = legacy[0].record;
-          if (legacy.every((entry) => sameRecoveryContent(entry.record, first))) {
-            const newest = selectNewest(legacy.map((entry) => entry.record));
+        if (!operation && activeLegacy.length > 0) {
+          const first = activeLegacy[0].record;
+          if (activeLegacy.every((entry) => sameRecoveryContent(entry.record, first))) {
+            activeLegacy.forEach((entry) => {
+              entry.migrationState = "pending";
+              store.put(entry);
+            });
+            const newest = selectNewest(activeLegacy.map((entry) => entry.record));
             const migrated: OperationEntry = {
               id: operationStorageId(newest),
               kind: "operation",
@@ -346,9 +366,25 @@ const reconcileLegacyRecords = async (
           } else {
             conflict = true;
           }
-        } else if (operation && legacy.some((entry) =>
-          !sameRecoveryContent(entry.record, operation.record))) {
-          conflict = true;
+        } else if (operation) {
+          activeLegacy.forEach((entry) => {
+            const exactSourceStillPresent = snapshots.some((snapshot) =>
+              snapshot.sourceKey === entry.sourceKey && snapshot.sourceRaw === entry.sourceRaw);
+            // Phase 5A stored migration snapshots before this acknowledgement field
+            // existed. If that exact legacy value is no longer present, it is
+            // historical evidence; any replacement was captured above as a new,
+            // explicitly unacknowledged entry and is still compared below.
+            const needsAcknowledgement = entry.migrationState === "pending" ||
+              entry.migrationState === undefined;
+            if (needsAcknowledgement && !exactSourceStillPresent) {
+              entry.migrationState = "acknowledged";
+              store.put(entry);
+            }
+          });
+          if (legacy.some((entry) => entry.migrationState !== "acknowledged" &&
+            !sameRecoveryContent(entry.record, operation.record))) {
+            conflict = true;
+          }
         }
       });
 
@@ -357,11 +393,20 @@ const reconcileLegacyRecords = async (
         const legacy = result.filter((entry): entry is LegacyEntry => entry.kind === "legacy" &&
           entry.sourceKey === snapshot.sourceKey && entry.sourceRaw === snapshot.sourceRaw);
         if (legacy.length === 0) return false;
-        return legacy.every((entry) => {
+        const safe = legacy.every((entry) => {
           const group = groups.get(operationStorageId(entry.record)) ?? [];
           const operation = group.find((candidate): candidate is OperationEntry => candidate.kind === "operation");
           return legacySourceKeyIsSafe(entry, operation, group);
         });
+        if (safe) {
+          legacy.forEach((entry) => {
+            if (entry.migrationState !== "acknowledged") {
+              entry.migrationState = "pending";
+              store.put(entry);
+            }
+          });
+        }
+        return safe;
       });
     };
 
@@ -374,9 +419,10 @@ const reconcileLegacyRecords = async (
       let sourceStorageUnavailable = false;
       safeLegacySnapshots.forEach(({ sourceKey, sourceRaw }) => {
         try {
-          if (window.localStorage.getItem(sourceKey) === sourceRaw) {
+          const currentValue = window.localStorage.getItem(sourceKey);
+          if (currentValue === sourceRaw) {
             window.localStorage.removeItem(sourceKey);
-          } else {
+          } else if (currentValue !== null) {
             changedSource = true;
           }
         } catch {
@@ -408,16 +454,19 @@ const readOperationRecords = async (scope: SearchScope) => {
     const operation = group.find((entry): entry is OperationEntry => entry.kind === "operation");
     const legacy = group.filter((entry): entry is LegacyEntry => entry.kind === "legacy");
     if (operation) {
-      if (legacy.some((entry) => !sameRecoveryContent(entry.record, operation.record))) {
+      if (legacy.some((entry) => entry.migrationState !== "acknowledged" &&
+        !sameRecoveryContent(entry.record, operation.record))) {
         throw new Error(CONFLICTING_RECOVERY_MESSAGE);
       }
       resolved.push(operation.record);
       return;
     }
-    if (legacy.length === 0 || !legacy.every((entry) => sameRecoveryContent(entry.record, legacy[0].record))) {
+    const activeLegacy = legacy.filter((entry) => entry.migrationState !== "acknowledged");
+    if (activeLegacy.length === 0) return;
+    if (!activeLegacy.every((entry) => sameRecoveryContent(entry.record, activeLegacy[0].record))) {
       throw new Error(CONFLICTING_RECOVERY_MESSAGE);
     }
-    resolved.push(selectNewest(legacy.map((entry) => entry.record)));
+    resolved.push(selectNewest(activeLegacy.map((entry) => entry.record)));
   });
   return resolved;
 };
@@ -543,7 +592,7 @@ export const clearServicePlanSongAttachmentRecovery = async (
         stale = true;
         return;
       }
-      if (entries.some((entry) => entry.kind === "legacy" &&
+      if (entries.some((entry) => entry.kind === "legacy" && entry.migrationState !== "acknowledged" &&
         !sameRecoveryContent(entry.record, operation.record))) {
         stale = true;
         return;
