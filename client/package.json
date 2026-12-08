@@ -126,6 +126,7 @@
     "test:e2e:team-availability-intake": "node e2e/run-browser-suite.mjs team-availability-intake.mjs",
     "test:e2e:schedule-publication-review": "node e2e/run-browser-suite.mjs schedule-publication-review.mjs",
     "test:e2e:schedule-communication-center": "node e2e/run-browser-suite.mjs schedule-communication-center.mjs",
+    "test:e2e:schedule-change-review": "node e2e/run-browser-suite.mjs schedule-change-review.mjs",
     "test:e2e:schedule-send-workflow": "node e2e/run-browser-suite.mjs schedule-send-workflow.mjs",
     "test:e2e:schedule-shadow-chip-layout": "node e2e/schedule-shadow-chip-layout.mjs",
     "test:e2e:resources-responsive": "node e2e/resources-responsive.mjs",

@@ -73,6 +73,12 @@ import { createSchedulingDraftPreparationOperation, draftPreparationOverlapQuery
   schedulePreparationShapeSignature } from "./schedulingDraftPreparation.js";
 import { createSchedulingDraftReadyNotificationOperation } from "./schedulingDraftReadyNotification.js";
 import {
+  createTeamScheduleChangeBaseline,
+  diffTeamScheduleChangeBaseline,
+  MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS,
+  teamScheduleChangeBaselineId,
+} from "./teamScheduleChangeTracking.js";
+import {
   createSchedulingPublishedScheduleNotificationOperation,
   publishedScheduleAssignmentSnapshotHash,
 } from "./schedulingPublishedScheduleNotification.js";
@@ -7748,6 +7754,14 @@ export const createTeamsAuthHandlers = ({
             current.createdAt !== expected.createdAt || current.updatedAt !== expected.updatedAt) {
           throw httpError(409, "This schedule changed before deletion. Refresh before trying again.");
         }
+        const changeBaselineRef = db?.collection(COLLECTIONS.teamScheduleChangeBaselines)
+          .doc(teamScheduleChangeBaselineId(churchId, id));
+        const changeBaselineSnapshot = transaction && changeBaselineRef
+          ? await transaction.get(changeBaselineRef)
+          : null;
+        const memoryChangeBaseline = !transaction
+          ? await getDoc(COLLECTIONS.teamScheduleChangeBaselines, teamScheduleChangeBaselineId(churchId, id))
+          : null;
         // Query the persisted claims, including stale entries no longer present
         // in the occurrence list. Read all of them before the first write.
         const claims = transaction
@@ -7759,6 +7773,12 @@ export const createTeamsAuthHandlers = ({
           if (claim.data.churchId !== churchId || claim.data.teamId !== current.teamId || claim.data.scheduleId !== id) continue;
           if (transaction) transaction.delete(claim.ref);
           else await deleteDoc(COLLECTIONS.teamScheduleOccurrenceOwners, claim.id);
+        }
+        if (changeBaselineSnapshot?.exists) {
+          const baseline = changeBaselineSnapshot.data();
+          if (baseline.churchId === churchId && baseline.scheduleId === id) transaction.delete(changeBaselineRef);
+        } else if (memoryChangeBaseline?.churchId === churchId && memoryChangeBaseline.scheduleId === id) {
+          await deleteDoc(COLLECTIONS.teamScheduleChangeBaselines, teamScheduleChangeBaselineId(churchId, id));
         }
         if (transaction) transaction.delete(ref);
         else await deleteDoc(config.collection, id);
@@ -15831,7 +15851,10 @@ export const createTeamsAuthHandlers = ({
         assertScheduleReviewRevision(current);
         const notificationActionRef = db.collection(COLLECTIONS.teamSchedulingActions)
           .doc(publishedNotificationActionId);
+        const changeBaselineRef = db.collection(COLLECTIONS.teamScheduleChangeBaselines)
+          .doc(teamScheduleChangeBaselineId(churchId, scheduleId));
         const notificationActionSnapshot = await transaction.get(notificationActionRef);
+        const changeBaselineSnapshot = await transaction.get(changeBaselineRef);
         let notificationAction = notificationActionSnapshot.exists ? notificationActionSnapshot.data() : null;
         let notificationActionQueued = false;
         let notificationDefaults = null;
@@ -15866,7 +15889,24 @@ export const createTeamsAuthHandlers = ({
             }) } : {}),
           };
         }
+        let publicationChangeBaseline = null;
+        if (published && !changeBaselineSnapshot.exists) {
+          const positionNames = await readTrackedSchedulePositionNames({ schedule: current, transaction, db });
+          publicationChangeBaseline = createTeamScheduleChangeBaseline({
+            schedule: current,
+            positionNames,
+            createdAt: updatedAt,
+            source: "publication",
+          });
+        } else if (published && changeBaselineSnapshot.exists) {
+          const existingBaseline = changeBaselineSnapshot.data();
+          if (existingBaseline.churchId !== churchId || existingBaseline.scheduleId !== scheduleId ||
+              existingBaseline.teamId !== current.teamId) {
+            throw httpError(409, "The schedule change baseline does not match this schedule.");
+          }
+        }
         const events = buildPublicationEvents(current);
+        if (publicationChangeBaseline) transaction.create(changeBaselineRef, publicationChangeBaseline);
         transaction.update(scheduleRef, update);
         events.forEach((event) => transaction.set(
           db.collection(COLLECTIONS.teamSchedulePublicationEvents).doc(event.id),
@@ -15952,6 +15992,20 @@ export const createTeamsAuthHandlers = ({
                   override: notificationOverride,
                 }) } : {}),
               };
+            }
+            if (published) {
+              const changeBaselineId = teamScheduleChangeBaselineId(churchId, scheduleId);
+              const existingChangeBaseline = await getDoc(COLLECTIONS.teamScheduleChangeBaselines, changeBaselineId);
+              if (existingChangeBaseline && (existingChangeBaseline.churchId !== churchId ||
+                  existingChangeBaseline.scheduleId !== scheduleId || existingChangeBaseline.teamId !== current.teamId)) {
+                throw httpError(409, "The schedule change baseline does not match this schedule.");
+              }
+              if (!existingChangeBaseline) {
+                const positionNames = await readTrackedSchedulePositionNames({ schedule: current, db: null });
+                await setDoc(COLLECTIONS.teamScheduleChangeBaselines, changeBaselineId,
+                  createTeamScheduleChangeBaseline({ schedule: current, positionNames, createdAt: updatedAt, source: "publication" }),
+                  { merge: false });
+              }
             }
             await updateDocFields(COLLECTIONS.teamSchedules, scheduleId, update);
             const events = buildPublicationEvents(current);
@@ -17031,6 +17085,57 @@ export const createTeamsAuthHandlers = ({
         });
       }
     }
+    const externallyCoveredMembers = new Set();
+    if (refreshUnresolved && db?.getAll) {
+      const unresolvedScopes = recipients.filter((row) => savedOutcomes.get(row.memberId)?.status === "needsReview");
+      const expectedCoverage = unresolvedScopes.flatMap((scope) =>
+        (Array.isArray(scope.slots) ? scope.slots : []).map((slot) => ({ scope, slot })));
+      const coverageById = new Map();
+      const coverageReads = expectedCoverage.filter(({ slot }) => typeof slot.coverageId === "string" && slot.coverageId)
+        .map(({ slot }) => slot.coverageId);
+      for (let offset = 0; offset < coverageReads.length; offset += 300) {
+        const snapshots = await db.getAll(...coverageReads.slice(offset, offset + 300)
+          .map((id) => db.collection(COLLECTIONS.notificationDeliveries).doc(id)));
+        snapshots.forEach((snapshot) => coverageById.set(snapshot.id, snapshot.exists ? snapshot.data() : null));
+      }
+      const acceptedInitialEmailReceipt = (record, scope, slot) => {
+        if (!record || record.churchId !== action.churchId || record.subject !== action.scheduleId ||
+            record.event !== "schedule.assigned") return false;
+        const recordMemberId = String(record.recipientId || record.memberId || "");
+        if ((recordMemberId && recordMemberId !== scope.memberId) ||
+            (Array.isArray(record.acceptedMembers) && !record.acceptedMembers.includes(scope.memberId))) return false;
+        if (record.occurrenceId && record.occurrenceId !== slot.occurrenceId) return false;
+        if (record.cellKey && record.cellKey !== slot.cellKey) return false;
+        if (slot.assignmentGeneration && record.assignmentGeneration !== slot.assignmentGeneration) return false;
+        if (!slot.assignmentGeneration && record.assignmentGeneration) return false;
+        const allowedPurposes = new Set(["", "schedule_assignment_email_notification", "schedule_initial_notification"]);
+        const receipts = Array.isArray(record.acceptedReceipts) ? record.acceptedReceipts : [];
+        if (receipts.length) {
+          return receipts.some((receipt) => {
+            const receiptMemberId = String(receipt?.recipientId || receipt?.memberId || "");
+            const purpose = String(receipt?.purpose || record.purpose || record.intentType || "");
+            return receipt?.channel === "email" && (!receipt?.event || receipt.event === "schedule.assigned") &&
+              (!receiptMemberId || receiptMemberId === scope.memberId) && allowedPurposes.has(purpose) &&
+              Boolean(receipt.providerMessageId || receipt.attemptId || receipt.acceptedAt);
+          });
+        }
+        const purpose = String(record.purpose || record.intentType || "");
+        return allowedPurposes.has(purpose) &&
+          isScheduleAssignmentCoverageAcceptedForChannel(record, scope.memberId, "email");
+      };
+      const coveredByScope = new Map();
+      for (const { scope, slot } of expectedCoverage) {
+        const rows = coveredByScope.get(scope.memberId) || [];
+        rows.push(Boolean(slot.coverageId && acceptedInitialEmailReceipt(coverageById.get(slot.coverageId), scope, slot)));
+        coveredByScope.set(scope.memberId, rows);
+      }
+      for (const [memberId, coveredSlots] of coveredByScope) {
+        const scope = unresolvedScopes.find((row) => row.memberId === memberId);
+        if (scope && coveredSlots.length === (scope.slots || []).length && coveredSlots.every(Boolean)) {
+          externallyCoveredMembers.add(memberId);
+        }
+      }
+    }
     const suppressed = new Map((action?.result?.suppressedRecipients || [])
       .map((row) => [row.memberId, row.reason || "Eligibility changed before delivery."]));
     const alreadyCovered = new Set(action?.result?.alreadyCoveredRecipientIds || []);
@@ -17043,6 +17148,10 @@ export const createTeamsAuthHandlers = ({
       // Provider acceptance is durable history and outranks stale action-level suppression.
       if (intent?.status === "sent") {
         status = intent.deliveryAuthorization?.operationId === action.actionId ? "accepted" : "alreadyCovered";
+      } else if (externallyCoveredMembers.has(row.memberId)) {
+        // A different authorized operation can resolve the exact assignment coverage
+        // that held this operation. Its own predicted/actual intent ID is irrelevant.
+        status = "alreadyCovered";
       } else if (["accepted", "alreadyCovered"].includes(previous?.status)) {
         status = previous.status;
       } else if (alreadyCovered.has(row.memberId) || intent?.suppressionReason === "assignment_coverage_already_accepted") {
@@ -17073,7 +17182,9 @@ export const createTeamsAuthHandlers = ({
         status = "queued";
       }
       const approvedAssignmentCount = Array.isArray(row.slots) ? row.slots.length : 0;
-      const alreadyCoveredAssignmentCount = Array.isArray(row.coveredAssignmentKeys) ? row.coveredAssignmentKeys.length : 0;
+      const alreadyCoveredAssignmentCount = externallyCoveredMembers.has(row.memberId)
+        ? approvedAssignmentCount
+        : Array.isArray(row.coveredAssignmentKeys) ? row.coveredAssignmentKeys.length : 0;
       const deliveryAssignmentCount = Array.isArray(row.deliveryAssignmentKeys) ? row.deliveryAssignmentKeys.length : 0;
       const outcome = {
         memberId: row.memberId, memberName: row.memberName || "Volunteer", status,
@@ -17406,7 +17517,26 @@ export const createTeamsAuthHandlers = ({
     const processedRecipientCount = selectedScopes.length;
     const progress = summary.progress;
     const pending = progress.queued > 0 || progress.processing > 0 || progress.waitingToRetry > 0;
-    const retryAt = pending ? nextRetryAt || delivery.retryAt || new Date(nowMs + 30_000).toISOString() : null;
+    const actionableNow = summary.recipientOutcomes.some((outcome) => {
+      if (outcome.status === "queued") return true;
+      if (outcome.status === "waitingToRetry") {
+        const retryTime = Date.parse(outcome.nextAttemptAt || "");
+        return !Number.isFinite(retryTime) || retryTime <= nowMs;
+      }
+      if (outcome.status === "processing") {
+        const leaseExpiry = Date.parse(outcome.leaseExpiresAt || "");
+        return !Number.isFinite(leaseExpiry) || leaseExpiry <= nowMs;
+      }
+      return false;
+    });
+    const retryCandidates = [
+      ...(actionableNow ? [nowMs + 30_000] : []),
+      Date.parse(nextRetryAt || ""),
+      Date.parse(delivery.retryAt || ""),
+    ].filter((value) => Number.isFinite(value) && value > nowMs);
+    const retryAt = pending
+      ? new Date(retryCandidates.length ? Math.min(...retryCandidates) : nowMs + 30_000).toISOString()
+      : null;
     const reviewRequired = progress.needsReview > 0 && !pending;
     const completed = !pending && !reviewRequired;
     return {
@@ -17482,7 +17612,7 @@ export const createTeamsAuthHandlers = ({
     const activeOperationsQuery = db.collection(COLLECTIONS.teamSchedulingActions)
       .where("churchId", "==", churchId).where("scheduleId", "==", scheduleId)
       .where("actionType", "==", MANUAL_SCHEDULE_EMAIL_ACTION_TYPE)
-      .where("state", "in", ["pending", "claimed", "retryable_failure"]);
+      .where("state", "in", ["pending", "claimed", "retryable_failure"]).limit(51);
     const authorizedAt = nowIso();
     const recipientScopes = approval.recipientScopes.map(({ memberId, memberName, recipientType,
       memberFirstName, templateVersion, destinationFingerprint, messageFingerprint, intentId, slots }) => ({
@@ -17568,6 +17698,404 @@ export const createTeamsAuthHandlers = ({
       return created;
     });
     return summarizeScheduleEmailOperation(operation);
+  };
+
+  const trackedSchedulePositionIds = (schedule) => [...new Set(Object.entries(schedule?.assignments || {})
+    .flatMap(([, row]) => Object.entries(row || {})
+      .filter(([, cell]) => typeof cell === "string" ? Boolean(cell.trim()) : Boolean(cell?.primaryMemberId))
+      .map(([cellKey]) => String(cellKey).split(SCHEDULE_SLOT_KEY_SEPARATOR)[0].trim())
+      .filter(Boolean)))].slice(0, MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS);
+
+  const schedulePositionNamesFromSnapshots = (schedule, positionIds, snapshots) => {
+    const names = {};
+    for (let index = 0; index < positionIds.length; index += 1) {
+      const snapshot = snapshots[index];
+      if (!snapshot?.exists) continue;
+      const position = snapshot.data();
+      if (position.churchId !== schedule.churchId || position.teamId !== schedule.teamId) continue;
+      const name = clean(position.name);
+      if (name) names[positionIds[index]] = name;
+    }
+    return names;
+  };
+
+  const readTrackedSchedulePositionNames = async ({ schedule, transaction = null, db = requireFirestore?.() } = {}) => {
+    const positionIds = trackedSchedulePositionIds(schedule);
+    if (!positionIds.length) return {};
+    const snapshots = [];
+    if (transaction && db) {
+      for (let offset = 0; offset < positionIds.length; offset += 100) {
+        snapshots.push(...await Promise.all(positionIds.slice(offset, offset + 100).map((id) =>
+          transaction.get(db.collection(COLLECTIONS.teamPositions).doc(id)))));
+      }
+    } else if (db?.getAll) {
+      for (let offset = 0; offset < positionIds.length; offset += 300) {
+        snapshots.push(...await db.getAll(...positionIds.slice(offset, offset + 300).map((id) =>
+          db.collection(COLLECTIONS.teamPositions).doc(id))));
+      }
+    } else {
+      snapshots.push(...await Promise.all(positionIds.map((id) => getDoc(COLLECTIONS.teamPositions, id)
+        .then((value) => ({ exists: Boolean(value), data: () => value || null })))));
+    }
+    return schedulePositionNamesFromSnapshots(schedule, positionIds, snapshots);
+  };
+
+  const ensurePublishedScheduleChangeBaseline = async ({ churchId, scheduleId, expectedTeamId } = {}) => {
+    const baselineId = teamScheduleChangeBaselineId(churchId, scheduleId);
+    const db = requireFirestore?.();
+    if (db?.runTransaction) {
+      return db.runTransaction(async (transaction) => {
+        const scheduleRef = db.collection(COLLECTIONS.teamSchedules).doc(scheduleId);
+        const baselineRef = db.collection(COLLECTIONS.teamScheduleChangeBaselines).doc(baselineId);
+        const [scheduleSnapshot, baselineSnapshot] = await Promise.all([
+          transaction.get(scheduleRef),
+          transaction.get(baselineRef),
+        ]);
+        if (!scheduleSnapshot.exists) throw httpError(404, "Schedule not found.");
+        const schedule = { scheduleId: scheduleSnapshot.id, ...scheduleSnapshot.data() };
+        if (schedule.churchId !== churchId || schedule.teamId !== expectedTeamId || schedule.archivedAt) {
+          throw httpError(404, "Schedule not found.");
+        }
+        if (schedule.published === false) return { schedule, baseline: null, initialized: false };
+        if (baselineSnapshot.exists) {
+          const baseline = baselineSnapshot.data();
+          if (baseline.churchId !== churchId || baseline.scheduleId !== scheduleId || baseline.teamId !== schedule.teamId) {
+            throw httpError(409, "The schedule change baseline does not match this schedule.");
+          }
+          return { schedule, baseline, initialized: false };
+        }
+        const positionNames = await readTrackedSchedulePositionNames({ schedule, transaction, db });
+        const baseline = createTeamScheduleChangeBaseline({
+          schedule,
+          positionNames,
+          createdAt: nowIso(),
+          source: "legacy_initialization",
+        });
+        transaction.create(baselineRef, baseline);
+        return { schedule, baseline, initialized: true };
+      });
+    }
+
+    const scheduleRecord = await getDoc(COLLECTIONS.teamSchedules, scheduleId);
+    if (!scheduleRecord || scheduleRecord.churchId !== churchId || scheduleRecord.teamId !== expectedTeamId ||
+        scheduleRecord.archivedAt) throw httpError(404, "Schedule not found.");
+    const schedule = { scheduleId, ...scheduleRecord };
+    if (schedule.published === false) return { schedule, baseline: null, initialized: false };
+    const existingBaseline = await getDoc(COLLECTIONS.teamScheduleChangeBaselines, baselineId);
+    if (existingBaseline) {
+      if (existingBaseline.churchId !== churchId || existingBaseline.scheduleId !== scheduleId ||
+          existingBaseline.teamId !== schedule.teamId) throw httpError(409, "The schedule change baseline does not match this schedule.");
+      return { schedule, baseline: existingBaseline, initialized: false };
+    }
+    const positionNames = await readTrackedSchedulePositionNames({ schedule, db: null });
+    const baseline = createTeamScheduleChangeBaseline({
+      schedule,
+      positionNames,
+      createdAt: nowIso(),
+      source: "legacy_initialization",
+    });
+    await setDoc(COLLECTIONS.teamScheduleChangeBaselines, baselineId, baseline, { merge: false });
+    return { schedule, baseline, initialized: true };
+  };
+
+  const loadPublishedScheduleChangeState = async (req, { details = false } = {}) => {
+    const churchId = String(req.params.churchId || "").trim();
+    const scheduleId = String(req.params.scheduleId || "").trim();
+    const initial = await assertTeamEntityInChurch("schedule", scheduleId, churchId, { label: "Schedule", active: false });
+    if (initial.archivedAt) throw httpError(404, "Schedule not found.");
+    await requireTeamScheduleNotificationEdit(req, churchId, { scheduleId, ...initial });
+    const team = await getDoc(COLLECTIONS.teams, initial.teamId);
+    if (!team || team.churchId !== churchId || team.archivedAt) throw httpError(404, "Schedule not found.");
+    if (initial.published === false) {
+      return { schedule: { scheduleId, ...initial }, baseline: null, state: "not_published", summary: null };
+    }
+    let initialized;
+    try {
+      initialized = await ensurePublishedScheduleChangeBaseline({ churchId, scheduleId, expectedTeamId: initial.teamId });
+    } catch (error) {
+      if (error instanceof RangeError) throw httpError(409, "This schedule exceeds the safe change tracking limit. No change summary was created.");
+      throw error;
+    }
+    const { schedule, baseline } = initialized;
+    if (!baseline || schedule.published === false || schedule.archivedAt) {
+      return { schedule, baseline: null, state: "not_published", summary: null };
+    }
+    const positionNames = await readTrackedSchedulePositionNames({ schedule });
+    const fullDiff = diffTeamScheduleChangeBaseline({ baseline, schedule, positionNames });
+    const { changes: _changes, ...summary } = fullDiff;
+    return {
+      schedule,
+      baseline,
+      positionNames,
+      state: "ready",
+      initialized: initialized.initialized === true,
+      summary,
+      ...(details ? { changes: fullDiff.changes } : {}),
+    };
+  };
+
+  const loadScheduleChangeCommunicationEvidence = async ({ churchId, scheduleId, changes, schedule, baseline } = {}) => {
+    const deliveryRows = await queryDocs(COLLECTIONS.notificationDeliveries, [
+      { field: "churchId", value: churchId },
+      { field: "subject", value: scheduleId },
+      { field: "event", value: "schedule.assigned" },
+    ], {
+      limit: 1001,
+      select: ["churchId", "subject", "event", "occurrence", "status", "recipientId", "memberId",
+        "acceptedMembers", "acceptedChannels", "acceptedReceipts", "channel", "providerAcceptedAt", "sentAt",
+        "purpose", "intentType", "attemptId", "assignmentGeneration", "assignmentCreatedAt", "updatedAt"],
+    });
+    const intentRows = await queryDocs(COLLECTIONS.notificationIntents, [
+      { field: "churchId", value: churchId },
+      { field: "sourceId", value: scheduleId },
+      { field: "sourceType", value: "team_schedule" },
+    ], {
+      limit: 1001,
+      includeDocumentId: true,
+      select: ["churchId", "sourceId", "sourceType", "intentId", "intentType", "channel", "memberId", "recipientId",
+        "status", "createdAt", "updatedAt", "occurrenceId", "cellKey", "assignmentCoverage", "assignmentGeneration",
+        "assignmentCreatedAt", "attemptId", "attemptOutcome", "providerAcceptedAt", "sentAt", "coverageEvent"],
+    });
+    const activeEmailActions = await queryDocs(COLLECTIONS.teamSchedulingActions, [
+      { field: "churchId", value: churchId },
+      { field: "scheduleId", value: scheduleId },
+      { field: "actionType", value: MANUAL_SCHEDULE_EMAIL_ACTION_TYPE },
+      { field: "state", op: "in", value: ["pending", "claimed", "retryable_failure"] },
+    ], {
+      limit: 51,
+      select: ["churchId", "scheduleId", "actionType", "state", "recipientScopes", "result", "updatedAt"],
+    });
+    const smsIntentRows = intentRows.filter((intent) => intent.channel === "sms" && intent.attemptId);
+    const smsAttemptIds = [...new Set([
+      ...smsIntentRows.map((intent) => String(intent.attemptId || "")),
+      ...deliveryRows.flatMap((record) => [
+        ...(record.channel === "sms" && record.attemptId ? [String(record.attemptId)] : []),
+        ...(Array.isArray(record.acceptedReceipts) ? record.acceptedReceipts
+          .filter((receipt) => receipt?.channel === "sms" && receipt?.attemptId)
+          .map((receipt) => String(receipt.attemptId)) : []),
+      ]),
+    ].filter(Boolean))];
+    const smsAttempts = new Map();
+    const attemptsComplete = smsAttemptIds.length <= 1000;
+    const smsDb = requireFirestore?.();
+    if (smsAttemptIds.length && smsDb?.getAll && attemptsComplete) {
+      for (let offset = 0; offset < smsAttemptIds.length; offset += 300) {
+        const ids = smsAttemptIds.slice(offset, offset + 300);
+        const snapshots = await smsDb.getAll(...ids.map((id) => smsDb.collection(COLLECTIONS.smsDeliveryAttempts).doc(id)));
+        snapshots.forEach((snapshot, index) => {
+          if (!snapshot.exists) return;
+          const attempt = snapshot.data();
+          if (attempt.churchId === churchId && attempt.attemptId === ids[index]) smsAttempts.set(ids[index], attempt);
+        });
+      }
+    } else if (smsAttemptIds.length && attemptsComplete) {
+      const rows = await Promise.all(smsAttemptIds.map((id) => getDoc(COLLECTIONS.smsDeliveryAttempts, id)));
+      rows.forEach((attempt, index) => {
+        if (attempt?.churchId === churchId && attempt.attemptId === smsAttemptIds[index]) {
+          smsAttempts.set(smsAttemptIds[index], attempt);
+        }
+      });
+    }
+    const complete = deliveryRows.length <= 1000 && intentRows.length <= 1000 &&
+      activeEmailActions.length <= 50 && attemptsComplete;
+    const deliveryByCell = new Map();
+    for (const record of deliveryRows) {
+      const parts = String(record.occurrence || "").split("#");
+      const occurrenceId = String(record.occurrenceId || parts[0] || "");
+      const cellKey = String(record.cellKey || parts.slice(1, 2)[0] || "");
+      if (!occurrenceId || !cellKey || record.churchId !== churchId || record.subject !== scheduleId ||
+          record.event !== "schedule.assigned") continue;
+      const key = JSON.stringify([occurrenceId, cellKey]);
+      const values = deliveryByCell.get(key) || [];
+      values.push(record);
+      deliveryByCell.set(key, values);
+    }
+    const slotEvidence = (slot) => {
+      if (!slot?.memberId) return [];
+      const evidence = [];
+      const key = JSON.stringify([slot.occurrenceId, slot.cellKey]);
+      const generation = String(slot.assignmentGeneration || (slot.assignmentCreatedAt
+        ? hashValue(JSON.stringify([slot.memberId, slot.assignmentCreatedAt])) : ""));
+      const records = deliveryByCell.get(key) || [];
+      for (const record of records) {
+        const ownerId = String(record.recipientId || record.memberId || "");
+        const acceptedMembers = Array.isArray(record.acceptedMembers) ? record.acceptedMembers.map(String) : [];
+        if (ownerId && ownerId !== slot.memberId || acceptedMembers.length && !acceptedMembers.includes(slot.memberId)) continue;
+        if (generation ? record.assignmentGeneration !== generation : Boolean(record.assignmentGeneration)) continue;
+        const receipts = Array.isArray(record.acceptedReceipts) ? record.acceptedReceipts : [];
+        const ownerMatches = ownerId === slot.memberId ||
+          (!ownerId && acceptedMembers.length === 1 && acceptedMembers[0] === slot.memberId);
+        if (!ownerMatches) continue;
+        let accepted = receipts.filter((receipt) => {
+          const channel = receipt?.channel || record.channel;
+          const purpose = receipt?.purpose || record.purpose || record.intentType || "";
+          const receiptOwner = String(receipt?.recipientId || receipt?.memberId || "");
+          return (!receiptOwner || receiptOwner === slot.memberId) && ["email", "sms"].includes(channel) &&
+            ["schedule_assignment_email_notification", "schedule_initial_notification"].includes(purpose) &&
+            (!receipt?.event || receipt.event === "schedule.assigned") &&
+            Boolean(receipt?.providerMessageId || receipt?.attemptId || receipt?.acceptedAt);
+        });
+        if (receipts.length === 0) {
+          const legacyChannels = Array.isArray(record.acceptedChannels) ? record.acceptedChannels
+            : record.channel ? [record.channel] : [];
+          for (const channel of legacyChannels) {
+            const purpose = String(record.purpose || record.intentType || "schedule_assignment_email_notification");
+            if (!["email", "sms"].includes(channel) ||
+                !["schedule_assignment_email_notification", "schedule_initial_notification"].includes(purpose) ||
+                !isScheduleAssignmentCoverageAcceptedForChannel(record, slot.memberId, channel)) continue;
+            accepted.push({ channel, purpose, acceptedAt: record.providerAcceptedAt || record.sentAt || record.updatedAt || "",
+              attemptId: record.channel === channel ? record.attemptId : "" });
+          }
+        }
+        for (const receipt of accepted) evidence.push({
+          state: "provider_accepted",
+          channel: receipt.channel || record.channel,
+          acceptedAt: receipt.acceptedAt || record.providerAcceptedAt || record.sentAt || record.updatedAt || "",
+          deliveryConfirmed: receipt.channel === "sms" && smsAttempts.get(String(receipt.attemptId || ""))?.status === "delivered",
+          purpose: receipt.purpose || record.purpose || record.intentType || "",
+        });
+        if (!accepted.length && ["unknown", "review_required"].includes(record.status)) {
+          evidence.push({ state: "uncertain", channel: record.channel || "", updatedAt: record.updatedAt || "" });
+        } else if (!accepted.length && record.status === "sending") {
+          evidence.push({ state: "processing", channel: record.channel || "", updatedAt: record.updatedAt || "" });
+        } else if (!accepted.length && record.status === "retryable_failure") {
+          evidence.push({ state: "retry_pending", channel: record.channel || "", updatedAt: record.updatedAt || "" });
+        } else if (!accepted.length && record.status === "failed") {
+          evidence.push({ state: "failed", channel: record.channel || "", updatedAt: record.updatedAt || "" });
+        }
+      }
+      for (const intent of intentRows) {
+        const purpose = String(intent.intentType || "");
+        if (!slot.memberId || String(intent.memberId || intent.recipientId || "") !== slot.memberId ||
+            !["schedule_assignment_email_notification", "schedule_initial_notification"].includes(purpose) ||
+            intent.coverageEvent && intent.coverageEvent !== "schedule.assigned") continue;
+        const savedCoverage = Array.isArray(intent.assignmentCoverage) && intent.assignmentCoverage.length
+          ? intent.assignmentCoverage : (intent.occurrenceId && intent.cellKey ? [intent] : []);
+        const matching = savedCoverage.some((saved) => {
+          const savedOccurrenceId = String(saved.coverageOccurrenceId || saved.occurrenceId || "");
+          const savedGeneration = String(saved.assignmentGeneration || intent.assignmentGeneration || "");
+          const savedCreatedAt = String(saved.assignmentCreatedAt || intent.assignmentCreatedAt || "");
+          const generationMatches = generation
+            ? savedGeneration === generation || savedCreatedAt === String(slot.assignmentCreatedAt || "")
+            : !savedGeneration && !savedCreatedAt;
+          return savedOccurrenceId === slot.occurrenceId && String(saved.cellKey || intent.cellKey || "") === slot.cellKey &&
+            generationMatches;
+        });
+        if (!matching) continue;
+        const attempt = intent.channel === "sms" ? smsAttempts.get(String(intent.attemptId || "")) : null;
+        if (intent.status === "sent" || attempt?.status === "delivered") {
+          evidence.push({ state: "provider_accepted", channel: intent.channel || "", updatedAt: intent.updatedAt || "",
+            acceptedAt: intent.providerAcceptedAt || intent.sentAt || attempt?.acceptedAt || intent.updatedAt || "",
+            deliveryConfirmed: attempt?.status === "delivered", purpose });
+          continue;
+        }
+        if (["unknown", "review_required"].includes(intent.status) || intent.attemptOutcome === "unknown") {
+          evidence.push({ state: "uncertain", channel: intent.channel || "", updatedAt: intent.updatedAt || "" });
+        } else if (intent.status === "sending") {
+          evidence.push({ state: "processing", channel: intent.channel || "", updatedAt: intent.updatedAt || "" });
+        } else if (intent.status === "retryable_failure") {
+          evidence.push({ state: "retry_pending", channel: intent.channel || "", updatedAt: intent.updatedAt || "" });
+        } else if (["ready", "pending"].includes(intent.status)) {
+          evidence.push({ state: "queued", channel: intent.channel || "", updatedAt: intent.updatedAt || "" });
+        } else if (intent.status === "failed") {
+          evidence.push({ state: "failed", channel: intent.channel || "", updatedAt: intent.updatedAt || "" });
+        }
+      }
+      for (const action of activeEmailActions.slice(0, 50)) {
+        if (action.churchId !== churchId || action.scheduleId !== scheduleId ||
+            action.actionType !== MANUAL_SCHEDULE_EMAIL_ACTION_TYPE) continue;
+        const scope = (action.recipientScopes || []).find((row) => String(row.memberId || "") === slot.memberId);
+        if (!scope) continue;
+        const approved = (scope.slots || []).some((saved) => String(saved.occurrenceId || "") === slot.occurrenceId &&
+          String(saved.cellKey || "") === slot.cellKey &&
+          String(saved.assignmentGeneration || "") === generation);
+        if (!approved) continue;
+        const outcome = (action.result?.recipientOutcomes || []).find((row) => String(row.memberId || "") === slot.memberId);
+        const status = String(outcome?.status || "queued");
+        const evidenceState = status === "processing" ? "processing"
+          : status === "waitingToRetry" ? "retry_pending"
+            : status === "needsReview" ? "uncertain"
+              : status === "queued" ? "queued" : "";
+        if (evidenceState) evidence.push({ state: evidenceState, channel: "email", updatedAt: action.updatedAt || "" });
+      }
+      const uniqueEvidence = [...new Map(evidence.map((row) => [
+        `${row.state}|${row.channel}|${row.purpose || ""}|${row.acceptedAt || row.updatedAt || ""}|${Boolean(row.deliveryConfirmed)}`,
+        row,
+      ])).values()];
+      if (!uniqueEvidence.length) return [{
+        state: complete ? "no_matching_initial_delivery_found" : "history_incomplete",
+        channel: "",
+        ...(complete ? {} : { note: "Communication history exceeded the safe review limit." }),
+      }];
+      return uniqueEvidence;
+    };
+    const evidenceBySlotIdentity = new Map();
+    const beforeOccurrenceById = new Map((baseline?.occurrences || []).map((occurrence) => [occurrence.occurrenceId, occurrence]));
+    const afterOccurrenceById = new Map((schedule.occurrences || []).map((occurrence) => [occurrence.occurrenceId, occurrence]));
+    const attachEvidence = (slot, source) => {
+      if (!slot) return null;
+      const key = JSON.stringify([slot.memberId, slot.occurrenceId, slot.cellKey, slot.assignmentGeneration || ""]);
+      if (!evidenceBySlotIdentity.has(key)) evidenceBySlotIdentity.set(key, slotEvidence(slot));
+      const occurrence = (source === "before" ? beforeOccurrenceById : afterOccurrenceById).get(slot.occurrenceId);
+      return {
+        ...slot,
+        ...(occurrence ? {
+          serviceName: occurrence.name || "",
+          serviceDate: occurrence.serviceDate || "",
+          startsAt: occurrence.startsAt || "",
+        } : {}),
+        communicationEvidence: evidenceBySlotIdentity.get(key),
+      };
+    };
+    const detailChanges = changes.map((change) => ({
+      ...change,
+      ...(change.before ? { before: attachEvidence(change.before, "before") } : {}),
+      ...(change.after ? { after: attachEvidence(change.after, "after") } : {}),
+      ...(change.beforeAssignments ? { beforeAssignments: change.beforeAssignments.map((slot) => attachEvidence(slot, "before")) } : {}),
+      ...(change.afterAssignments ? { afterAssignments: change.afterAssignments.map((slot) => attachEvidence(slot, "after")) } : {}),
+    }));
+
+    const peopleIds = [...new Set(detailChanges.flatMap((change) => change.affectedMemberIds || []))].slice(0, 400);
+    const memberById = new Map();
+    const db = requireFirestore?.();
+    if (db?.getAll) {
+      for (let offset = 0; offset < peopleIds.length; offset += 300) {
+        const snapshots = await db.getAll(...peopleIds.slice(offset, offset + 300).map((id) =>
+          db.collection(COLLECTIONS.teamRosterMembers).doc(id)));
+        snapshots.forEach((snapshot, index) => {
+          if (!snapshot.exists) return;
+          const member = snapshot.data();
+          if (member.churchId !== churchId) return;
+          const name = clean(`${member.firstName || ""} ${member.lastName || ""}`) || clean(member.name);
+          if (name) memberById.set(peopleIds[offset + index], name);
+        });
+      }
+    } else {
+      const rows = await Promise.all(peopleIds.map((id) => getDoc(COLLECTIONS.teamRosterMembers, id)));
+      rows.forEach((member, index) => {
+        if (!member || member.churchId !== churchId) return;
+        const name = clean(`${member.firstName || ""} ${member.lastName || ""}`) || clean(member.name);
+        if (name) memberById.set(peopleIds[index], name);
+      });
+    }
+    const guestNameById = new Map([
+      ...(baseline?.assignmentSlots || []).filter((slot) => slot.guestName)
+        .map((slot) => [slot.memberId, clean(slot.guestName)]),
+      ...(schedule.guests || []).map((guest) => [guest.guestId, clean(guest.name)]),
+    ]);
+    const affectedPeople = Object.fromEntries(peopleIds.map((id) => [id,
+      memberById.get(id) || guestNameById.get(id) || "Former volunteer"]));
+    return {
+      complete,
+      detailChanges: detailChanges.map((change) => ({
+        ...change,
+        affectedPeople: (change.affectedMemberIds || []).map((memberId) => ({
+          memberId,
+          name: affectedPeople[memberId] || "Former volunteer",
+        })),
+        communicationDetailsAvailable: false,
+      })),
+    };
   };
 
   return {
@@ -21367,6 +21895,51 @@ export const createTeamsAuthHandlers = ({
         });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not load this schedule.");
+      }
+    },
+
+    async getTeamScheduleChangeSummary(req, res) {
+      try {
+        const data = await loadPublishedScheduleChangeState(req);
+        return res.json({
+          success: true,
+          scheduleId: data.schedule.scheduleId,
+          scheduleRevision: data.schedule.updatedAt || "",
+          state: data.state,
+          ...(data.summary ? { summary: data.summary, initialized: data.initialized === true } : { summary: null }),
+        });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load schedule changes.");
+      }
+    },
+
+    async getTeamScheduleChangeDetails(req, res) {
+      try {
+        const data = await loadPublishedScheduleChangeState(req, { details: true });
+        if (data.state !== "ready") {
+          return res.json({ success: true, scheduleId: data.schedule.scheduleId,
+            scheduleRevision: data.schedule.updatedAt || "", state: data.state, summary: null,
+            details: [], communicationEvidenceComplete: true });
+        }
+        const evidence = await loadScheduleChangeCommunicationEvidence({
+          churchId: data.schedule.churchId,
+          scheduleId: data.schedule.scheduleId,
+          changes: data.changes || [],
+          schedule: data.schedule,
+          baseline: data.baseline,
+        });
+        return res.json({
+          success: true,
+          scheduleId: data.schedule.scheduleId,
+          scheduleRevision: data.schedule.updatedAt || "",
+          state: data.state,
+          initialized: data.initialized === true,
+          summary: data.summary,
+          details: evidence.detailChanges,
+          communicationEvidenceComplete: evidence.complete,
+        });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load schedule change details.");
       }
     },
 

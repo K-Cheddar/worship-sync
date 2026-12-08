@@ -30,3 +30,7 @@ From `client/`, run `npm run test:e2e:service-public-efficiency`. It mounts the 
 # Scheduling settings responsive visual review
 
 From `client/`, run `npm run test:e2e:scheduling-settings-review`. The isolated Chromium fixture mounts the real scheduling settings route and components with local API and permission fixtures. It checks the three settings sections, church defaults, one- and multi-team leader views, inherited and disabled notification summaries, saved and preview timelines, no-team defaults, save/discard/failure/pending states, and authorization confirmation. It captures the six requested viewport widths plus representative mobile states under `artifacts/scheduling-settings-review/`. It does not use church credentials or send messages. Playwright Chromium must already be installed.
+
+# Published schedule change review
+
+From `client/`, run `npm run test:e2e:schedule-change-review`. The isolated Chromium fixture mounts the actual read-only change panel with deterministic API responses. It checks meaningful changes, accepted/queued/failed/uncertain/missing evidence, no-change, loading and retry states, a large scrollable detail set, modal focus restoration, an editor-gated view, no horizontal overflow, and no mutation or message dispatch requests. It captures the open mixed-change review at 360, 390, 768, 1024, 1280, and 1920px under `artifacts/schedule-change-review/`. It needs the existing root Playwright dependency and Chromium, but no church account or credentials.

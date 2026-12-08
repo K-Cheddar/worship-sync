@@ -84,6 +84,7 @@ import ScheduleWorkspaceToolbar, {
   getScheduleWorkspacePublicationClassName,
   resolveSchedulePublicationStatus,
 } from "./ScheduleWorkspaceToolbar";
+import ScheduleChangeSummaryPanel from "./ScheduleChangeSummaryPanel";
 import SchedulePublicationReview, { type SchedulePublicationReviewMode } from "./SchedulePublicationReview";
 import { getScheduleSendScope, resolveScheduleWorkspace } from "./scheduleWorkspaceModel";
 import { isPersistedScheduleId } from "./scheduleNotificationHistory";
@@ -7266,6 +7267,23 @@ const ScheduleTab = ({
   const scheduleLifecycleStatus = schedulePublicationStatus || (
     selectedSchedule?.scheduleId.startsWith("virtual:") ? "virtual" : undefined
   );
+  const scheduleChangeScheduleId = selectedSchedule?.scheduleId || "";
+  const scheduleChangeAssignments = selectedSchedule?.assignments;
+  const scheduleChangePositionsRevision = useMemo(() => {
+    if (!scheduleChangeScheduleId || !scheduleChangeAssignments) return "";
+    const assignedPositionIds = new Set(Object.entries(scheduleChangeAssignments).flatMap(([, row]) =>
+      Object.entries(row || {}).flatMap(([cellKey, cell]) => {
+        const memberId = typeof cell === "string" ? cell : cell?.primaryMemberId || "";
+        if (!memberId) return [];
+        const separator = cellKey.lastIndexOf("::");
+        return [separator > 0 ? cellKey.slice(0, separator) : cellKey];
+      }),
+    ));
+    const positionById = new Map(data.positions.map((position) => [position.positionId, position]));
+    return [...assignedPositionIds].sort().map((positionId) =>
+      `${positionId}:${positionById.get(positionId)?.name || ""}`,
+    ).join("|");
+  }, [data.positions, scheduleChangeAssignments, scheduleChangeScheduleId]);
   const publicationReviewSchedule = publicationReviewMode === "copy-link"
     ? publishAndCopyLink?.schedule || selectedSchedule
     : selectedSchedule;
@@ -7554,6 +7572,16 @@ const ScheduleTab = ({
                   onScheduleLayoutChange={changeScheduleLayout}
                   moreMenuItems={scheduleWorkspaceMoreMenuItems}
                 />
+                {selectedSchedule && canEdit && schedulePublicationStatus === "published" &&
+                  isPersistedScheduleId(selectedSchedule.scheduleId) ? (
+                  <ScheduleChangeSummaryPanel
+                    churchId={churchId}
+                    scheduleId={selectedSchedule.scheduleId}
+                    scheduleRevision={selectedSchedule.updatedAt || ""}
+                    positionsRevision={scheduleChangePositionsRevision}
+                    serviceTimeZone={serviceTimeZone}
+                  />
+                ) : null}
                 {/* A modal, not a popover: this opens from a menu item, and
                      * the menu's own focus handling as it closes dismisses a
                      * non-modal popover before anyone can reach Continue. Same

@@ -7,6 +7,7 @@ import { createSchedulingCycleHandlers } from "./schedulingCycleHandlers.js";
 import { deliveryKey } from "./notificationLedger.js";
 import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedScheduleNotification.js";
 import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail } from "./publishedScheduleManualDeliveryFence.js";
+import { teamScheduleChangeBaselineId } from "./teamScheduleChangeTracking.js";
 import {
   acceptScheduleAssignmentEmail,
   confirmScheduleAssignmentEmailDispatch,
@@ -1295,6 +1296,7 @@ test("published schedule email prepares durably, groups private assignments, rec
   const collectionNames = [COLLECTIONS.notificationIntents, COLLECTIONS.notificationDeliveries,
     COLLECTIONS.teamSchedulingActions, COLLECTIONS.teamSchedulingCycles, COLLECTIONS.teamSchedules,
     COLLECTIONS.teamPositions, COLLECTIONS.teamRosterMembers, COLLECTIONS.teams,
+    COLLECTIONS.teamScheduleChangeBaselines,
     COLLECTIONS.teamSchedulingAutomationSettings, COLLECTIONS.teamSchedulePublicationEvents,
     COLLECTIONS.securityEvents, COLLECTIONS.churches, COLLECTIONS.memberships];
   const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
@@ -1711,6 +1713,42 @@ test("published schedule email prepares durably, groups private assignments, rec
     }, publicationResponse);
     assert.equal(publicationResponse.statusCode, 200, JSON.stringify(publicationResponse.payload));
     assert.equal(publicationResponse.payload.schedule.published, true);
+    const publicationBaselineRef = db.collection(COLLECTIONS.teamScheduleChangeBaselines)
+      .doc(teamScheduleChangeBaselineId(churchId, routeScheduleId));
+    const publicationBaseline = await publicationBaselineRef.get();
+    assert.equal(publicationBaseline.exists, true,
+      "the first publication persists its schedule change baseline in the same transaction");
+    assert.equal(publicationBaseline.data().source, "publication");
+    assert.equal(publicationBaseline.data().assignmentSlots.length, 1);
+    assert.equal(JSON.stringify(publicationBaseline.data()).includes("alex@example.com"), false,
+      "the responsibility baseline stores no volunteer contact information");
+    const getScheduleChangeRoute = async (targetScheduleId, details = false) => {
+      const response = makeResponse();
+      const handler = details ? authHandlers.getTeamScheduleChangeDetails : authHandlers.getTeamScheduleChangeSummary;
+      await handler({ params: { churchId, scheduleId: targetScheduleId }, headers: {}, session: adminSession,
+        body: {}, query: {} }, response);
+      return response;
+    };
+    const initialChangeSummary = await getScheduleChangeRoute(routeScheduleId);
+    assert.equal(initialChangeSummary.statusCode, 200, JSON.stringify(initialChangeSummary.payload));
+    assert.equal(initialChangeSummary.payload.state, "ready");
+    assert.equal(initialChangeSummary.payload.initialized, false);
+    assert.equal(initialChangeSummary.payload.summary.changeCount, 0,
+      "a new publication starts with no outstanding schedule differences");
+    const scopedReadOnlySession = { auth: { sessionKind: "human", userId: preferenceUserId, churchId } };
+    const deniedChangeSummary = makeResponse();
+    await authHandlers.getTeamScheduleChangeSummary({
+      params: { churchId, scheduleId: routeScheduleId }, headers: {}, session: scopedReadOnlySession, body: {}, query: {},
+    }, deniedChangeSummary);
+    assert.equal(deniedChangeSummary.statusCode, 403,
+      "schedule change summaries require current Team edit access");
+    const crossTenantChangeSummary = makeResponse();
+    await authHandlers.getTeamScheduleChangeSummary({
+      params: { churchId: `other-${churchId}`, scheduleId: routeScheduleId },
+      headers: {}, session: adminSession, body: {}, query: {},
+    }, crossTenantChangeSummary);
+    assert.equal(crossTenantChangeSummary.statusCode, 404,
+      "a schedule change route cannot read a schedule from another church");
     const routeActionId = hashValue(`${churchId}|published_schedule_assignment_email|${routeScheduleId}`);
     const durablePublicationAction = await db.collection(COLLECTIONS.teamSchedulingActions).doc(routeActionId).get();
     assert.equal(durablePublicationAction.exists, true,
@@ -1733,6 +1771,94 @@ test("published schedule email prepares durably, groups private assignments, rec
     await run("live");
     assert.equal(providerCalls.length, callsBeforeRecoveredPublication + 1,
       "live delivery resumes from the durable publication operation");
+    const callsBeforeChangeRead = providerCalls.length;
+    const currentPublishedRouteSchedule = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
+    const reassignedCellKey = `${positionId}::1`;
+    const revisedScheduleAt = new Date().toISOString();
+    await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
+      assignments: { ...currentPublishedRouteSchedule.assignments,
+        first: { ...currentPublishedRouteSchedule.assignments.first,
+          [reassignedCellKey]: { primaryMemberId: samId } } },
+      primaryAssignmentCreatedAt: { ...(currentPublishedRouteSchedule.primaryAssignmentCreatedAt || {}),
+        first: { ...(currentPublishedRouteSchedule.primaryAssignmentCreatedAt?.first || {}),
+          [reassignedCellKey]: revisedScheduleAt } },
+      updatedAt: revisedScheduleAt,
+    });
+    const reassignmentSummary = await getScheduleChangeRoute(routeScheduleId);
+    assert.equal(reassignmentSummary.statusCode, 200, JSON.stringify(reassignmentSummary.payload));
+    assert.equal(reassignmentSummary.payload.summary.categoryCounts.reassignedSlots, 1);
+    const reassignmentDetails = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(reassignmentDetails.statusCode, 200, JSON.stringify(reassignmentDetails.payload));
+    assert.equal(JSON.stringify(reassignmentDetails.payload).includes("alex@example.com"), false,
+      "change details never return volunteer contact destinations");
+    const reassignmentDetail = reassignmentDetails.payload.details.find((row) => row.category === "assignment_reassigned");
+    assert.ok(reassignmentDetail, "read-only details report the saved reassignment");
+    assert.equal(reassignmentDetail.affectedPeople.find((person) => person.memberId === alexId).name, "Alex Volunteer");
+    assert.ok(reassignmentDetail.before.communicationEvidence.some((row) => row.state === "provider_accepted" && row.channel === "email"),
+      "details match the former holder's exact previously accepted assignment generation");
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "summary and details reads never authorize or dispatch another notification");
+
+    const unpublishResponse = makeResponse();
+    await authHandlers.unpublishTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
+      headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, unpublishResponse);
+    assert.equal(unpublishResponse.statusCode, 200, JSON.stringify(unpublishResponse.payload));
+    assert.deepEqual((await publicationBaselineRef.get()).data(), publicationBaseline.data(),
+      "unpublishing retains the original publication baseline");
+    const republishResponse = makeResponse();
+    await authHandlers.publishTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
+      headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, republishResponse);
+    assert.equal(republishResponse.statusCode, 200, JSON.stringify(republishResponse.payload));
+    assert.deepEqual((await publicationBaselineRef.get()).data(), publicationBaseline.data(),
+      "republishing does not reset the original publication boundary");
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", routeActionId).get()).size, 1,
+    "republishing does not create duplicate initial-assignment delivery work");
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "republishing does not send a schedule-change notification");
+    const deleteResponse = makeResponse();
+    await authHandlers.deleteTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
+      headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, deleteResponse);
+    assert.equal(deleteResponse.statusCode, 200, JSON.stringify(deleteResponse.payload));
+    assert.equal((await publicationBaselineRef.get()).exists, false,
+      "permanent schedule deletion removes its change baseline");
+
+    const legacyScheduleId = `${scheduleId}-legacy-change-baseline`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(legacyScheduleId).set({
+      ...routeSchedule, scheduleId: legacyScheduleId, published: true,
+      updatedAt: "2026-11-15T12:00:00.000Z",
+    });
+    const legacyBaselineRef = db.collection(COLLECTIONS.teamScheduleChangeBaselines)
+      .doc(teamScheduleChangeBaselineId(churchId, legacyScheduleId));
+    assert.equal((await legacyBaselineRef.get()).exists, false);
+    const legacyInitialSummaries = await Promise.all([
+      getScheduleChangeRoute(legacyScheduleId),
+      getScheduleChangeRoute(legacyScheduleId),
+    ]);
+    legacyInitialSummaries.forEach((response) =>
+      assert.equal(response.statusCode, 200, JSON.stringify(response.payload)));
+    const legacyInitialSummary = legacyInitialSummaries.find((response) => response.payload.initialized === true);
+    assert.ok(legacyInitialSummary,
+      "concurrent first reviews create one forward-only baseline while the competing read reuses it");
+    assert.equal(legacyInitialSummaries.filter((response) => response.payload.initialized === true).length, 1);
+    legacyInitialSummaries.forEach((response) => assert.equal(response.payload.summary.changeCount, 0));
+    assert.equal(legacyInitialSummary.payload.initialized, true);
+    assert.equal(legacyInitialSummary.payload.summary.baselineSource, "legacy_initialization");
+    assert.equal(legacyInitialSummary.payload.summary.changeCount, 0,
+      "first review of a historical schedule establishes a forward-only baseline without a backlog");
+    const legacyBaseline = (await legacyBaselineRef.get()).data();
+    const legacySchedule = (await db.collection(COLLECTIONS.teamSchedules).doc(legacyScheduleId).get()).data();
+    await db.collection(COLLECTIONS.teamSchedules).doc(legacyScheduleId).update({
+      assignments: { ...legacySchedule.assignments,
+        first: { ...legacySchedule.assignments.first,
+          [reassignedCellKey]: { primaryMemberId: samId } } },
+      updatedAt: new Date().toISOString(),
+    });
+    const legacyAfterEdit = await getScheduleChangeRoute(legacyScheduleId);
+    assert.equal(legacyAfterEdit.statusCode, 200, JSON.stringify(legacyAfterEdit.payload));
+    assert.equal(legacyAfterEdit.payload.summary.categoryCounts.reassignedSlots, 1);
+    assert.equal((await legacyBaselineRef.get()).data().assignmentSlots[0].memberId,
+      legacyBaseline.assignmentSlots[0].memberId, "legacy baseline remains the immutable before-state");
 
     const sendManualRoute = async (targetScheduleId, reviewToken = "") => {
       const response = makeResponse();
@@ -1741,11 +1867,11 @@ test("published schedule email prepares durably, groups private assignments, rec
         body: reviewToken ? { reviewToken } : {}, query: {} }, response);
       return response;
     };
-    const reviewManualRoute = async (targetScheduleId, memberIds = []) => {
+    const reviewManualRoute = async (targetScheduleId, memberIds = [], reviewId = "") => {
       const response = makeResponse();
       await authHandlers.reviewTeamScheduleEmail({ params: { churchId, scheduleId: targetScheduleId },
         headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
-        body: { memberIds }, query: {} }, response);
+        body: { memberIds, ...(reviewId ? { reviewId } : {}) }, query: {} }, response);
       return response;
     };
     const authorizeManualRoute = async (targetScheduleId, reviewToken) => {
@@ -1768,6 +1894,41 @@ test("published schedule email prepares durably, groups private assignments, rec
         headers: {}, session: adminSession, body: {}, query: {} }, response);
       return response;
     };
+    const emailOperationDetailRoute = async (targetScheduleId, operationId, refresh = false) => {
+      const response = makeResponse();
+      await authHandlers.getTeamScheduleEmailOperation({ params: { churchId, scheduleId: targetScheduleId, operationId },
+        headers: {}, session: adminSession, body: {}, query: refresh ? { refresh: "true" } : {} }, response);
+      return response;
+    };
+
+    const concurrentAuthorizationScheduleId = `${scheduleId}-concurrent-authorization`;
+    await db.collection(COLLECTIONS.teamSchedules).doc(concurrentAuthorizationScheduleId).set({
+      ...routeSchedule, scheduleId: concurrentAuthorizationScheduleId, published: true,
+      occurrences: [{ ...routeSchedule.occurrences[0], serviceDate: "2099-04-05", startsAt: "2099-04-05T15:00:00.000Z" }],
+      assignments: { first: { [reassignedCellKey]: { primaryMemberId: alexId } } },
+      responses: {},
+    });
+    const [authorizationReviewOne, authorizationReviewTwo] = await Promise.all([
+      reviewManualRoute(concurrentAuthorizationScheduleId, [alexId], `concurrent-review-one-${suffix}`),
+      reviewManualRoute(concurrentAuthorizationScheduleId, [alexId], `concurrent-review-two-${suffix}`),
+    ]);
+    assert.equal(authorizationReviewOne.statusCode, 200, JSON.stringify(authorizationReviewOne.payload));
+    assert.equal(authorizationReviewTwo.statusCode, 200, JSON.stringify(authorizationReviewTwo.payload));
+    const concurrentAuthorizations = await Promise.all([
+      authorizeManualRoute(concurrentAuthorizationScheduleId, authorizationReviewOne.payload.reviewToken),
+      authorizeManualRoute(concurrentAuthorizationScheduleId, authorizationReviewTwo.payload.reviewToken),
+    ]);
+    assert.equal(concurrentAuthorizations.filter((response) => response.statusCode === 200).length, 1,
+      "serializable active-operation discovery allows only one overlapping authorization");
+    assert.equal(concurrentAuthorizations.filter((response) => response.statusCode === 409).length, 1,
+      "the competing authorization fails closed after observing the first queued operation");
+    const concurrentActiveOperations = await db.collection(COLLECTIONS.teamSchedulingActions)
+      .where("churchId", "==", churchId).where("scheduleId", "==", concurrentAuthorizationScheduleId)
+      .where("actionType", "==", "manual_schedule_assignment_email").get();
+    assert.equal(concurrentActiveOperations.size, 1);
+    await concurrentActiveOperations.docs[0].ref.update({ state: "canceled", enabled: false,
+      claimToken: null, claimOwner: null, claimedAt: null, claimExpiresAt: null,
+      nextAttemptAt: null, lastError: "Settled after the authorization concurrency assertion." });
 
     const originalSettings = (await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).get()).data();
     await db.collection(COLLECTIONS.teamSchedulingAutomationSettings).doc(settingsId).update({
@@ -2062,6 +2223,74 @@ test("published schedule email prepares durably, groups private assignments, rec
     await run("live", 10, "2099-01");
     assert.equal(batchCalls().length, 12, "replaying a completed batch operation does not duplicate provider sends");
 
+    const mixedRetryMemberIds = Array.from({ length: 25 }, (_, index) =>
+      `published-email-mixed-retry-${index}-${suffix}`);
+    const mixedRetryCells = Object.fromEntries(mixedRetryMemberIds.map((memberId, index) =>
+      [`${positionId}::${index + 40}`, { primaryMemberId: memberId }]));
+    const mixedRetryScheduleId = `${scheduleId}-mixed-future-and-immediate`;
+    const mixedRetrySchedule = { ...laterSchedule(mixedRetryScheduleId, "Mixed retry timing", mixedRetryCells,
+      Object.fromEntries(Object.keys(mixedRetryCells).map((cellKey) => [cellKey, now.toISOString()]))),
+      startDate: "2099-03-01", endDate: "2099-03-31",
+      occurrences: [{ ...schedule.occurrences[0], serviceDate: "2099-03-07", startsAt: "2099-03-07T15:00:00.000Z" }] };
+    const teamBeforeMixedRetry = (await db.collection(COLLECTIONS.teams).doc(teamId).get()).data();
+    await db.collection(COLLECTIONS.teams).doc(teamId).update({
+      memberIds: [...new Set([...(teamBeforeMixedRetry.memberIds || []), ...mixedRetryMemberIds])],
+    });
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(mixedRetryScheduleId).set(mixedRetrySchedule),
+      ...mixedRetryMemberIds.map((memberId, index) => db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({
+        memberId, churchId, firstName: `Mixed${index + 1}`, lastName: "Volunteer",
+        email: `manual-mixed-retry-${suffix}-${index + 1}@example.com`, archivedAt: null,
+      })),
+    ]);
+    const mixedRetryReview = await reviewManualRoute(mixedRetryScheduleId, mixedRetryMemberIds);
+    assert.equal(mixedRetryReview.statusCode, 200, JSON.stringify(mixedRetryReview.payload));
+    const mixedRetryQueue = await authorizeManualRoute(mixedRetryScheduleId, mixedRetryReview.payload.reviewToken);
+    assert.equal(mixedRetryQueue.statusCode, 200, JSON.stringify(mixedRetryQueue.payload));
+    const mixedRetryActionRef = db.collection(COLLECTIONS.teamSchedulingActions)
+      .doc(mixedRetryQueue.payload.operation.operationId);
+    const mixedRetryAction = (await mixedRetryActionRef.get()).data();
+    const futureRetryAt = new Date(now.getTime() + 60 * 60_000).toISOString();
+    const activeLeaseAt = new Date(now.getTime() + 2 * 60_000).toISOString();
+    const seededOutcomes = mixedRetryAction.recipientScopes.map((scope, index) => ({
+      memberId: scope.memberId,
+      status: index < 11 ? "waitingToRetry" : index === 11 ? "processing" : "queued",
+      nextAttemptAt: index < 11 ? futureRetryAt : "",
+      leaseExpiresAt: index === 11 ? activeLeaseAt : "",
+      reason: "",
+      approvedAssignmentCount: scope.slots.length,
+      alreadyCoveredAssignmentCount: 0,
+      deliveryAssignmentCount: 0,
+      acceptedAssignmentCount: 0,
+      suppressedAssignmentCount: 0,
+      uncertainAssignmentCount: 0,
+    }));
+    await mixedRetryActionRef.update({ dueAt: now.toISOString(), nextAttemptAt: now.toISOString(),
+      result: { ...(mixedRetryAction.result || {}), recipientOutcomes: seededOutcomes,
+        progress: { total: 25, accepted: 0, alreadyCovered: 0, queued: 13, processing: 1,
+          waitingToRetry: 11, suppressed: 0, failed: 0, needsReview: 0 } } });
+    const mixedRetryEmails = new Set(mixedRetryMemberIds.map((_, index) => `manual-mixed-retry-${suffix}-${index + 1}@example.com`));
+    const callsBeforeMixedRetry = providerCalls.length;
+    await run("live", 10, "2099-03");
+    const firstMixedRetryAction = (await mixedRetryActionRef.get()).data();
+    assert.equal(providerCalls.filter((call) => mixedRetryEmails.has(call.to)).length, 12,
+      "the run-level email budget processes immediately queued recipients even when earlier recipients wait for retry");
+    assert.equal(firstMixedRetryAction.result.progress.queued, 1);
+    assert.equal(firstMixedRetryAction.result.progress.waitingToRetry, 11);
+    assert.equal(firstMixedRetryAction.result.progress.processing, 1,
+      "an active recipient lease remains in progress while unrelated queued recipients are processed");
+    assert.equal(firstMixedRetryAction.nextAttemptAt, new Date(now.getTime() + 30_000).toISOString(),
+      "remaining immediate work is scheduled before an unrelated future retry or active lease");
+    now = new Date(now.getTime() + 31_000);
+    await run("live", 10, "2099-03");
+    const secondMixedRetryAction = (await mixedRetryActionRef.get()).data();
+    assert.equal(providerCalls.filter((call) => mixedRetryEmails.has(call.to)).length, 13,
+      "the remaining queued recipient becomes eligible on the next processor invocation");
+    assert.equal(secondMixedRetryAction.result.progress.queued, 0);
+    assert.equal(secondMixedRetryAction.nextAttemptAt, activeLeaseAt,
+      "once immediate work is drained, the active lease expiry is respected ahead of a later retry");
+    assert.equal(providerCalls.length, callsBeforeMixedRetry + 13);
+
     const bulkMemberIds = Array.from({ length: 200 }, (_, index) => `published-email-bulk-${index}-${suffix}`);
     const bulkCells = Object.fromEntries(bulkMemberIds.map((memberId, index) =>
       [`${positionId}::${index + 100}`, { primaryMemberId: memberId }]));
@@ -2128,6 +2357,46 @@ test("published schedule email prepares durably, groups private assignments, rec
     await run("live", 10, "2099-01");
     assert.equal(providerCalls.length, callsBeforeUncertainOperation + 1,
       "a review-needed outcome cannot produce another automatic provider attempt");
+    const uncertainOperationId = uncertainQueue.payload.operation.operationId;
+    const uncertainActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(uncertainOperationId);
+    const uncertainAction = (await uncertainActionRef.get()).data();
+    const uncertainScope = uncertainAction.recipientScopes[0];
+    const uncertainSlot = uncertainScope.slots[0];
+    const uncertainCoverageRef = db.collection(COLLECTIONS.notificationDeliveries).doc(uncertainSlot.coverageId);
+    await uncertainCoverageRef.set({ acceptedMembers: [uncertainId], acceptedChannels: ["sms"],
+      acceptedReceipts: [{ channel: "sms", purpose: "schedule_initial_notification", event: "schedule.assigned",
+        recipientId: uncertainId, providerMessageId: "unrelated-sms-acceptance", acceptedAt: now.toISOString() }] }, { merge: true });
+    const unresolvedAfterUnrelatedAcceptance = await emailOperationDetailRoute(
+      uncertainScheduleId, uncertainOperationId, true);
+    assert.equal(unresolvedAfterUnrelatedAcceptance.statusCode, 200, JSON.stringify(unresolvedAfterUnrelatedAcceptance.payload));
+    assert.equal(unresolvedAfterUnrelatedAcceptance.payload.operation.progress.needsReview, 1,
+      "accepted SMS evidence cannot resolve an uncertain email outcome for the same assignment");
+    const overlappingIntentId = `published-email-overlap-accepted-${suffix}`;
+    const overlappingIntentRef = db.collection(COLLECTIONS.notificationIntents).doc(overlappingIntentId);
+    await overlappingIntentRef.set({ intentId: overlappingIntentId, churchId, teamId,
+      scheduleId: uncertainScheduleId, sourceId: uncertainScheduleId, sourceType: "team_schedule",
+      recipientId: uncertainId, memberId: uncertainId, channel: "email",
+      intentType: "schedule_assignment_email_notification", status: "sending",
+      claimToken: `overlap-${suffix}`, createdAt: now.toISOString(), updatedAt: now.toISOString() });
+    const overlappingAccepted = await acceptScheduleAssignmentEmail({ db, ref: overlappingIntentRef,
+      coverageRows: [{ ref: uncertainCoverageRef, event: "schedule.assigned",
+        occurrenceId: uncertainSlot.occurrenceId, cellKey: uncertainSlot.cellKey,
+        assignmentGeneration: uncertainSlot.assignmentGeneration,
+        assignmentCreatedAt: uncertainSlot.assignmentCreatedAt }],
+      recipientId: uncertainId, claimToken: `overlap-${suffix}`,
+      providerMessageId: `overlap-accepted-${suffix}`, timestamp: () => now.toISOString() });
+    assert.equal(overlappingAccepted, true,
+      "the overlapping operation records provider acceptance in the exact assignment coverage row");
+    const callsBeforeEvidenceRefresh = providerCalls.length;
+    const reconciledOverlap = await emailOperationDetailRoute(uncertainScheduleId, uncertainOperationId, true);
+    assert.equal(reconciledOverlap.statusCode, 200, JSON.stringify(reconciledOverlap.payload));
+    assert.equal(reconciledOverlap.payload.operation.state, "completed");
+    assert.equal(reconciledOverlap.payload.operation.progress.needsReview, 0);
+    assert.equal(reconciledOverlap.payload.operation.progress.alreadyCovered, 1,
+      "authoritative email acceptance from the overlapping operation resolves the original review state");
+    assert.equal(reconciledOverlap.payload.operation.recipients[0].status, "alreadyCovered");
+    assert.equal(providerCalls.length, callsBeforeEvidenceRefresh,
+      "detailed reconciliation records coverage without authorizing another provider attempt");
     manualProviderEnteredCount = 0;
     manualProviderExpectedCalls = 3;
     const manualProviderEnteredPromise = new Promise((resolve) => { manualProviderEntered = resolve; });

@@ -297,6 +297,14 @@ The Phase 2 product-owner request (2026-10-12) finalizes two occurrence rules:
 
 These decisions were explicitly approved in the Phase 2 request; the [decision log](../team-scheduling-foundation-phase-1.md#decision-log) records the authorization and implementation boundary.
 
+### Phase 3C.1 published schedule changes
+
+The first Draft-to-Published transaction saves an immutable, bounded responsibility baseline for that schedule. Older already-published schedules receive a forward-only baseline at the first authorized change-summary read, so existing edits do not become a notification backlog. Outstanding differences are derived from the current saved schedule against that boundary; edits coalesce, reversals disappear, and response state, notes, workspace preferences, timestamps, shadows, and unrelated metadata do not create changes. A changed assignment generation alone is identity metadata, not a new responsibility.
+
+Editors can review a compact change summary and read-only details for new/removed assignments, reassignments, unambiguous position changes, relevant service occurrence details, and known position-name changes. Exact previous communication evidence is shown separately and only when details are opened. Accepted provider evidence does not guarantee that the full historical message content is available. The view has no authorize, send, dismiss, or mark-reviewed action. It adds no schedule-change notification delivery. Service changes are detected only when present in the saved occurrence snapshot; see the [Phase 3C.1 implementation record](../team-schedule-change-tracking-phase-3c1.md) for service cancellation, recurrence, identity, privacy, query, and lifecycle boundaries.
+
+**Approval source:** Current product-owner request, “WorshipSync — Scheduling & Notifications UX Refinement, Phase 3C.1: Published Schedule Change Detection and Tracking,” supplied 2026-12-07.
+
 ## Implementation references
 
 These references locate current code, not additional product requirements.

@@ -88,6 +88,8 @@ import type {
   TeamSchedule,
   TeamScheduleAssignments,
   TeamScheduleCellAssignment,
+  TeamScheduleChangeDetail,
+  TeamScheduleChangeSummary,
   TeamScheduleGuest,
   TeamSchedulePublicSnapshot,
   TeamScheduleShadowKind,
@@ -1786,6 +1788,28 @@ export const getTeamScheduleDetail = async (
     schedule: TeamSchedule;
     relatedSchedules: TeamSchedule[];
   }>(`api/churches/${churchId}/team-schedules/${scheduleId}`);
+
+export const getTeamScheduleChangeSummary = async (churchId: string, scheduleId: string) =>
+  apiFetch<{
+    success: boolean;
+    scheduleId: string;
+    scheduleRevision: string;
+    state: "ready" | "not_published";
+    summary: TeamScheduleChangeSummary | null;
+    initialized?: boolean;
+  }>(`api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes`);
+
+export const getTeamScheduleChangeDetails = async (churchId: string, scheduleId: string) =>
+  apiFetch<{
+    success: boolean;
+    scheduleId: string;
+    scheduleRevision: string;
+    state: "ready" | "not_published";
+    summary: TeamScheduleChangeSummary | null;
+    details: TeamScheduleChangeDetail[];
+    communicationEvidenceComplete: boolean;
+    initialized?: boolean;
+  }>(`api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/details`);
 
 export const createTeamIntakeForm = async (
   churchId: string,

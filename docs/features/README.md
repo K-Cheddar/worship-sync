@@ -32,6 +32,8 @@ The [Unavailable local-source previews contract](unavailable-local-source-previe
 
 The [Scheduling Cycles contract](scheduling-cycles.md) records the scheduling-cycle foundation, separate church automation/form/email controls, configurable response deadline, processor recovery, initial automatic email delivery, Phase 5A's opt-in email after manual publication, Phase 5B confirmation follow-ups, Phase 5C upcoming service reminders, and Phase 7A's separately authorized SMS channels for those workflows. Production activation and index deployment remain separate release steps. The [Team Scheduling](team-scheduling.md), [Unified volunteer My Schedule](volunteer-my-schedule.md), [schedule messaging handoff](../team-schedule-messaging-phase-3c.md), and [Availability form SMS](team-availability-sms.md) contracts cross-reference these workflows, accountless responses, and unchanged SMS safeguards.
 
+The [Phase 3C.1 schedule change-tracking record](../team-schedule-change-tracking-phase-3c1.md) documents the publication baseline, coalesced saved-state differences, bounded read-only evidence, and the boundary with future change-message delivery.
+
 The [Church SMS configuration and onboarding contract](church-messaging-configuration.md) records Phase 7B's revisioned per-church Twilio configuration, safe church-admin readiness view, verified account/sender/callback relationship, and deployment-IAM-protected setup command. The [onboarding runbook](../church-sms-onboarding.md) covers the Twilio ISV/10DLC workflow; live registration, settings, and SMS activation remain operational steps.
 
 ## Feature inventory

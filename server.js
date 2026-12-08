@@ -1603,6 +1603,14 @@ app.get(
   authHandlers.getTeamScheduleCommunicationReadiness,
 );
 app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes",
+  authHandlers.getTeamScheduleChangeSummary,
+);
+app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/details",
+  authHandlers.getTeamScheduleChangeDetails,
+);
+app.get(
   "/api/churches/:churchId/team-schedules/:scheduleId/email-operations",
   authHandlers.getTeamScheduleEmailOperations,
 );

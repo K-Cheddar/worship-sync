@@ -1089,6 +1089,78 @@ export type TeamSchedulePublicationOutcome = {
   reason: "queued" | "existing" | "off" | "unavailable";
 };
 
+export type TeamScheduleChangeCategory =
+  | "assignment_added"
+  | "assignment_removed"
+  | "assignment_reassigned"
+  | "position_changed"
+  | "position_name_changed"
+  | "service_details_changed";
+
+export type TeamScheduleChangeCommunicationEvidence = {
+  state: "provider_accepted" | "uncertain" | "processing" | "retry_pending" | "queued" | "failed" |
+    "no_matching_initial_delivery_found" | "history_incomplete";
+  channel: "email" | "sms" | "";
+  acceptedAt?: string;
+  updatedAt?: string;
+  deliveryConfirmed?: boolean;
+  purpose?: string;
+  note?: string;
+};
+
+export type TeamScheduleChangeAssignment = {
+  occurrenceId: string;
+  logicalOccurrenceId: string;
+  serviceName?: string;
+  serviceDate?: string;
+  startsAt?: string;
+  cellKey: string;
+  positionId: string;
+  positionName?: string;
+  memberId: string;
+  assignmentCreatedAt?: string;
+  assignmentGeneration?: string;
+  guestName?: string;
+  communicationEvidence?: TeamScheduleChangeCommunicationEvidence[];
+};
+
+export type TeamScheduleChangeDetail = {
+  changeId: string;
+  category: TeamScheduleChangeCategory;
+  occurrenceIdentity: string;
+  affectedMemberIds: string[];
+  affectedPeople?: { memberId: string; name: string }[];
+  before?: TeamScheduleChangeAssignment;
+  after?: TeamScheduleChangeAssignment;
+  beforeAssignments?: TeamScheduleChangeAssignment[];
+  afterAssignments?: TeamScheduleChangeAssignment[];
+  beforeOccurrence?: Pick<TeamScheduleOccurrence, "occurrenceId" | "logicalOccurrenceId" | "serviceId" |
+    "serviceIds" | "groupId" | "name" | "startsAt" | "serviceDate">;
+  afterOccurrence?: Pick<TeamScheduleOccurrence, "occurrenceId" | "logicalOccurrenceId" | "serviceId" |
+    "serviceIds" | "groupId" | "name" | "startsAt" | "serviceDate">;
+  fieldsChanged?: Array<"serviceDate" | "startsAt" | "serviceName" | "serviceIdentity">;
+  communicationDetailsAvailable?: boolean;
+};
+
+export type TeamScheduleChangeSummary = {
+  scheduleId: string;
+  churchId: string;
+  teamId: string;
+  baselineSource: "publication" | "legacy_initialization";
+  baselineRevision: string;
+  scheduleRevision: string;
+  changeCount: number;
+  affectedVolunteerCount: number;
+  categoryCounts: {
+    newAssignments: number;
+    removedAssignments: number;
+    reassignedSlots: number;
+    positionChanges: number;
+    positionNameChanges: number;
+    serviceChanges: number;
+  };
+};
+
 export type PublishedScheduleNotificationStatus = {
   enabled: boolean;
   channels?: { email: boolean; sms: boolean };
