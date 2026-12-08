@@ -13,7 +13,9 @@ Each run checked all 175 stored leaf bodies, revision IDs and full revision path
 
 ## Established-device reconciliation
 
-The harness now creates an established IndexedDB target by first pulling the exact 175-live-leaf fixture and making a legitimate unsynchronized local edit. It then changes the local CouchDB-style fixture to one live winning revision plus 174 ordinary deletion revisions. Each deletion revision descends from its original losing leaf and carries a shortened 20-entry ancestry. The verifier checks every fixture ID and leaf, confirms each incoming deletion path against its original fixture leaf, then checks stored ancestry through the configured local revision limit. The fixture retains ancestor revision IDs in its revision-tree index while making only current leaf bodies retrievable. It does not call CouchDB `_purge`, change a real database's `revs_limit`, or run compaction; this is a controlled model of conflict deletion and shortened ancestry, not an actual CouchDB maintenance run.
+The harness creates an established IndexedDB target by pulling the exact 175-live-leaf fixture, then running a zero-write push so both pull and push checkpoints exist before reconciliation. It creates an optional legitimate unsynchronized local edit only after that baseline. It then changes the local CouchDB-style fixture to one live winning revision plus 174 ordinary deletion revisions. Each deletion revision descends from its original losing leaf and carries a shortened 20-entry ancestry. The verifier checks every fixture ID and leaf, confirms each incoming deletion path against its original fixture leaf, then checks stored ancestry through the configured local revision limit. The fixture retains ancestor revision IDs in its revision-tree index while making only current leaf bodies retrievable. It does not call CouchDB `_purge`, change a real database's `revs_limit`, or run compaction; this is a controlled model of conflict deletion and shortened ancestry, not an actual CouchDB maintenance run.
+
+The earlier live benchmark setup created only the pull checkpoint. PouchDB therefore started the live push from local sequence zero and replayed the already-existing local history while pull writes were arriving. The 2,526.7 MiB sample is repeatable in that setup, but that setup does not represent an established bidirectional replication checkpoint. The corrected harness records and asserts both baseline checkpoints before measurement; fixture setup, baseline push, optional edit creation, warm pull, and integrity inspection remain outside the measured interval.
 
 | Established catch-up strategy | Peak sampled heap | Reconciliation | Target write transactions | Max docs per write | Metadata parse / stringify | Integrity |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -28,7 +30,26 @@ The corrected limit-4 run made one local `revsDiff` call for 174 missing revisio
 
 The unbounded established run reached about 3.46 GiB in the controlled Chromium renderer but completed; the production Chrome crash has **not** been reproduced. The corrected limit-4 run measures full reconciliation duration separately from accumulated transaction time. Browser long tasks remain substantial; see the responsiveness experiment below. Bounded writes materially reduce peak sampled heap in this fixture, but do not by themselves make a large IndexedDB transaction responsive. The PouchDB-only harness does not measure app cache updates, controller subscribers, Electron process memory, or the target Android device.
 
-The corrected live scenario settles its actual PouchDB pull result, rather than deriving document counts from bounded-write metrics. It also verifies the offline edit's source body and revision. On cancellation, the settled live result may be ahead of the last durable pull checkpoint: this run returned `last_seq=3`, while the durable pull checkpoint was `2`; the warm pull started from `2`, advanced to `3`, and wrote zero documents. All 175 fixture leaves and the source offline edit's body/revision passed verification. This one live run took 178.7 s, sampled 2,526.7 MiB peak heap, had 799 ms p95 / 9,905 ms maximum event-loop probe delay, and a 7.73 s maximum write transaction. That high and variable sample does not demonstrate acceptable device responsiveness; staging device measurements remain required. The live fixture waits briefly for changes during empty long-poll requests rather than returning them in a tight loop. The controller test exercises the manual-pull entry point, and a real PouchDB replication test verifies bounded writes and its durable checkpoint.
+The earlier 2,526.7 MiB live peak repeated in two runs with the current writer (130.4 s and 132.8 s) and once with the previous hotfix writer from `0604439c2` (130.5 s). A paced run with that same pull-only baseline also sampled 2,526.7 MiB. The original 178.7-second duration and 9.9-second maximum event-loop delay did not repeat; repeated maximum event-loop probes were 6.5–6.8 seconds. This comparison does not support a regression from the recently added readiness or scheduling code.
+
+### Focused established-device comparison
+
+These runs used the same saved fixture, fresh Chromium 156 process, PouchDB 9.0.0, IndexedDB target, four-revision write limit, `150 × 15` feed settings, and reconciliation-only measurement boundary. Each row is a single run. The no-pacing live-with-edit case is one corrected-baseline run; repeat the device scenario during staging before release.
+
+| Scenario | Pending edit | Pacing | Peak / settled JS heap | Time | Event-loop p95 / max | Max long task | Max write | Yields |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Established one-shot pull | Yes | None | 605.6 / 9.9 MiB | 110.5 s | 640 / 1,555 ms | 1,482 ms | 5.19 s | 0 |
+| Live sync | Yes | None | 1,092.2 / 10.1 MiB | 121.9 s | 628 / 1,640 ms | 1,659 ms | 5.41 s | 0 |
+| Live sync | Yes | 16 ms | 1,312.4 / 10.1 MiB | 121.8 s | 595 / 1,614 ms | 1,531 ms | 5.36 s | 43 |
+| Live sync | No | None | 706.4 / 10.1 MiB | 121.5 s | 610 / 1,595 ms | 1,518 ms | 5.24 s | 0 |
+
+All four corrected-baseline runs preserved all 175 leaves and the winner, retained deletion ancestry, and had 44 incoming writes of at most four revisions with maximum concurrency one. The one-edit live runs pushed that edit once and pulled all 174 deletion revisions from one `_bulk_get`; the no-edit run pushed zero documents. The baseline push and pull checkpoints were `175` and `1`. After reconciliation they were `350` and `3` with the edit, and `349` and `2` without it. The warm pull resumed from the durable pull checkpoint and wrote zero documents. The live handles were cancelled by the harness after the initial change had been applied and both directions paused without error; their final outcomes reported zero write failures.
+
+The live local IndexedDB changes feed processed 89 rows / 526,229 leaf-revision entries with the pending edit and 88 rows / 526,228 entries without it. PouchDB 9.0.0 starts push and pull together for `sync()`. Its local `style: "all_docs"` changes path calls `collectLeaves(metadata.rev_tree)` for each emitted row; the live feed alone saw 44 rows and 263,114 leaf-revision entries while incoming writes were applied. This confirms substantial repeated revision-tree work during live catch-up, but it does not isolate how much of the transient heap peak that work accounts for. The feed used `include_docs: false`; body retention by the local push feed was not observed.
+
+The 16 ms schedule did not reduce the sampled peak in the corrected comparison, and duration was effectively unchanged. The p95 event-loop probe was lower in the paced run, but the maximum write still took 5.36 seconds. The 40 × 5 production live-feed settings were also checked once with pacing and a pending edit: 1,172.3 MiB peak / 10.1 MiB settled heap, 121.9 seconds, 638 ms p95 / 1,551 ms max event-loop delay, and a 5.23-second maximum write. This spot-check also passed the same integrity and checkpoint assertions.
+
+Windows `Get-Process` samples of the fresh `chrome-headless-shell` process family, aggregated every two seconds, peaked at 1,762–1,919 MiB working set across the four-way comparison and 1,738 MiB for the 40 × 5 spot-check. These are process-family samples, not per-renderer memory measurements, and can miss short peaks. In the corrected runs, explicit GC after the warm pull reduced sampled JS heap to about 10 MiB, so the high peak was transient in this isolated harness; this does not rule out a larger peak or renderer crash in the full app or on Android.
 
 `established-reconnect` injects a failed incoming write after a target chunk is committed but before PouchDB can checkpoint, then starts a new pull against the same target. The corrected run retained checkpoint `1` through interruption, resumed to checkpoint `2`, verified all leaves and ancestry, and wrote zero documents on the warm pull. It measured 582.8 MiB peak sampled heap, 136.6 s reconciliation, 739 ms p95 event-loop delay, and a 6.44 s maximum write transaction. This covers interrupted-pull resume using a shared IndexedDB database; it does not simulate a network reconnect or app-process restart.
 
@@ -157,56 +178,69 @@ node scripts/experiments/credits-replication.mjs `
 
 The harness intercepts all browser requests and uses new in-memory targets per run. To test workloads individually, set `BENCH_WORKLOAD` to `ordinary` or `mixed`, and use `BENCH_WRITE_LIMITS` for the desired limits. For the established deletion-heavy workload, set `BENCH_WORKLOAD=ordinary-deletions` and `BENCH_SCENARIO=established-catchup`; the default `BENCH_DELETION_COUNT=2266` publishes one unrelated tombstone revision per document after a durable baseline pull. `BENCH_WRITE_SCHEDULE` accepts `none`, `event-loop`, or `paced`. Keep the fixture outside Git and do not print or upload it.
 
-To replay an established database catch-up, set `BENCH_LOCAL_FIXTURE=1`, choose `established-catchup`, `established-live`, `established-reconnect`, or `established-interrupted`, and set `BENCH_WRITE_LIMITS` to a single limit such as `4`. The two interrupted scenarios inject a failed write before checkpointing and resume on the same target; they do not simulate a network reconnect or app-process restart. Optional `BENCH_BATCH_SIZE` and `BENCH_BATCHES_LIMIT` values change changes-feed row buffering; the conflict fixture's 175 revisions still arrive in one row. Established scenarios are rejected before any database creation unless local-fixture mode is enabled.
+To replay an established database catch-up, set `BENCH_LOCAL_FIXTURE=1`, choose `established-catchup`, `established-live`, `established-reconnect`, or `established-interrupted`, and set `BENCH_WRITE_LIMITS` to a single limit such as `4`. `BENCH_PENDING_LOCAL_EDIT` defaults to `1`; set it to `0` for a no-edit comparison. `BENCH_REVISION_SOURCE` can point to a temporary copy of another revision writer for a local code comparison; keep that file outside the repository. The two interrupted scenarios inject a failed write before checkpointing and resume on the same target; they do not simulate a network reconnect or app-process restart. Optional `BENCH_BATCH_SIZE` and `BENCH_BATCHES_LIMIT` values change changes-feed row buffering; the conflict fixture's 175 revisions still arrive in one row. Established scenarios are rejected before any database creation unless local-fixture mode is enabled.
 
-## Fresh desktop and tablet staging runbook
+## Existing-installation staging runbook
 
-Use a staging database copied with revision history intact, including the credits conflict group. Point the client only at the staging CouchDB endpoint and sign in with a staging test account. Do not run PouchDB replication against production; its checkpoints are writes.
+These are procedures for staging validation; no physical Chrome, Android PWA, or Electron device has been tested as part of this investigation. Use existing **staging** app installations whose origin/build points only to a staging CouchDB database, along with a staging account and established local IndexedDB data. Confirm the client points to staging before reconnecting. Never redirect a production installation or use production for synthetic changes.
 
-### Desktop
+### Prepare the established staging database
 
-1. Use a dedicated Windows user profile or fresh desktop test installation with no local WorshipSync edits. In PowerShell, from `client`, point the local Electron app to the staging endpoint and launch it:
+1. Start from a staging copy that retains the conflict document's revision history. On each existing staging installation, use its current Chrome profile, installed PWA profile, or Electron user-data directory with its current IndexedDB database. Confirm the local conflict leaves are present and that normal sync has completed. Do not clear site data, recreate the database, or reset checkpoints.
+2. Record the starting app version, device/OS, available memory, local sequence/checkpoint diagnostics if available, and a diagnostics snapshot. Keep snapshot files local because opt-in contributor details can contain document IDs.
+3. Take the target app offline. Make one small legitimate local content edit and confirm it remains visible after navigation. Leave it unsynchronized. This tests local-edit preservation and ordinary push during catch-up.
+4. In the **staging CouchDB only**, create one ordinary deletion revision for each losing conflict leaf while retaining the winning leaf. Use the current losing leaf's `_rev` as the parent. For example, send the equivalent of this request to the staging database's `_bulk_docs` endpoint:
 
-   ```powershell
-   $env:VITE_COUCHDB_HOST = "<staging CouchDB base URL>"
-   npm.cmd run electron
+   ```json
+   {"docs":[
+     {"_id":"<staging document id>","_rev":"<losing leaf revision>","_deleted":true}
+   ]}
    ```
 
-2. Open DevTools (`Ctrl+Shift+I`), select Console, and enable detailed full-startup diagnostics before the fresh startup:
+   Check every response row for `ok`, record the staging database `update_seq`, and verify the winner remains live. Do not call `_purge`, change `revs_limit`, compact the database, or delete the winning revision. Keep the target installation offline until the staging writes are complete.
+5. Reconnect the same app installation to staging. Leave the app foregrounded while the existing local database catches up.
+
+### Existing desktop Chrome installation
+
+1. Open the same Chrome profile and WorshipSync origin that contains the established IndexedDB database. Do not use Incognito or clear site data. Enable opt-in diagnostics in the app tab's DevTools Console, then reload that same tab to start the reconciliation with diagnostics active:
 
    ```js
    sessionStorage.setItem("worshipsync.startup-diagnostics.mode", "normal");
    location.reload();
    ```
 
-3. Sign into the staging test account, wait for content and Bible sync plus application startup to finish, then export the snapshot:
+2. Keep the page in the foreground. While the toolbar reports `Syncing`, navigate, search, and make a normal local edit. Note pauses, input delay, tab reloads, renderer crashes, or error messages. Observe Chrome's Task Manager (`Shift+Esc`) for the WorshipSync tab's memory; DevTools Performance recordings may help identify long tasks. Treat sampled JS heap as approximate.
+3. Wait for the staging update to finish. Confirm the offline edit remains locally visible and is pushed to staging. Check the sync status reaches `Synced` only after active content replication settles, and reports failure/disconnection accurately if the staging connection is interrupted.
+4. Capture `copy(JSON.stringify(window.__worshipSyncStartupDiagnostics.snapshot(), null, 2))`. Record `heap.peakUsedMb`, expensive-batch write sizes/outcomes, active replications, event-loop/long-task measurements, elapsed time, and Chrome renderer memory. Verify the expected winner and tombstones on staging and no losing branch is resurrected as a live conflict.
+5. Close and reopen the same Chrome profile. Confirm the warm sync starts from the settled checkpoint, writes no already-completed revisions, and does not repeat an expensive reconciliation.
+
+### Existing low-end Android PWA installation
+
+1. Open the already-installed WorshipSync PWA on the same Android user/profile and origin containing its IndexedDB database. Do not uninstall/reinstall, clear app storage, or sign in with a fresh profile. Verify staging endpoint and staging account before reconnecting.
+2. If the PWA runs in Chrome and remote inspection is enabled, connect USB debugging, open `chrome://inspect/#devices` on the desktop, select the existing PWA tab, and set diagnostics in its Console:
 
    ```js
-   copy(JSON.stringify(window.__worshipSyncStartupDiagnostics.snapshot(), null, 2));
+   sessionStorage.setItem("worshipsync.startup-diagnostics.mode", "normal");
+   location.reload();
    ```
 
-   Check `recentEvents` for the `startup` / `application.ready` event, `activeReplications` for both databases settling to zero, and `expensiveReplicationBatches` for successful checkpoint outcomes. Record `heap.peakUsedMb`, browser/build, fixture state, and wall-clock duration. The five-second samples are approximate and may miss short peaks.
+   If remote DevTools is unavailable, still perform the usability and integrity checks below and record app version, Android version, device memory, completion/error state, and any crash or ANR evidence available in Android system/app diagnostics.
+3. Keep WorshipSync in the foreground on the low-end device while catch-up runs. Navigate between ordinary views, search, and perform a normal local edit. Record whether interaction remains usable, plus stalls, app reloads, OS process kills, memory pressure, or ANRs. Do not rely on desktop fixture memory as a substitute for this device measurement.
+4. Confirm the pending local edit remains and reaches staging, all expected deletion revisions are applied while the winning revision remains live, and sync status remains accurate. Capture the diagnostics snapshot when inspectable; otherwise record a timestamped manual observation log.
+5. Close and reopen the same PWA installation without clearing data. Verify the warm sync does not rewrite completed revisions or repeat the expensive catch-up. Keep the app installed and the same database/checkpoint intact throughout.
 
-4. Repeat once with a separate fresh profile to confirm the result. If full startup fails before you can isolate the content pull, use a third fresh profile with `replication-only`, which skips Bible, cache hydration, and live sync. Return the test profile to regular behavior with `sessionStorage.setItem("worshipsync.startup-diagnostics.mode", "off"); location.reload();`.
+### Existing Electron installation (where practical)
 
-### Low-end Android tablet
+1. Use an Electron staging build configured for the staging CouchDB endpoint. Update the existing installation in place and retain its current Electron user-data directory and IndexedDB database. Do not launch with a new profile or clear storage.
+2. Enable diagnostics in the existing app window's DevTools Console using the same `normal` session-storage setting above and reload that window. Reconnect to staging and follow the same foreground interaction, pending-edit, status, error, and data-integrity checks as the Chrome procedure.
+3. Capture the diagnostics snapshot, Electron version, OS, reconciliation duration, long tasks, JS heap, and process memory from the OS process viewer or Electron tooling. Verify a normal close/reopen uses the settled checkpoint and does not repeat the completed writes.
 
-After the desktop staging run passes, deploy the same commit to the staging app. On the tablet, use a dedicated staging test account and a fresh app/browser profile with no unsynced local edits. Confirm the staging endpoint before signing in. Run a fresh sync and leave WorshipSync in the foreground until content and Bible synchronization finish; repeat after a cold app restart to check warm-start stability.
+### Acceptance and evidence
 
-For a Chrome-based staging app, connect the tablet to a desktop with USB debugging enabled and open `chrome://inspect/#devices`. Inspect the staging tab, run the same `normal` session-storage command in its Console, and export the startup snapshot from the inspected tab. For an installed app with no inspectable Chrome tab, record Android app version, available device memory, completion/crash status, and Android system memory/ANR logs; enable the diagnostic mode through that app's WebView DevTools if available.
+For a failure/retry check without resetting state, briefly block only the test app's access to staging while catch-up is active (Chrome DevTools Network Offline, airplane mode on the dedicated Android test device, or an OS/network rule for the Electron test app). Confirm the toolbar does not claim `Synced` while disconnected and shows the existing failure/retry state. Restore staging access and let the same local database resume; recheck the pending edit, revisions, and settled checkpoint before the warm restart.
 
-Pass criteria: both fresh syncs complete without the process being killed or restarted; the initial content pull and Bible sync settle; the credits document's incoming leaf revisions are written in groups of at most four and preserve all 175 fixture leaves; the subsequent warm startup does not rewrite those completed leaves. A tablet crash, incomplete sync, lost revision, or write failure is a fail. Keep detailed snapshot exports local because contributor document IDs are included.
-
-### Existing-device catch-up rehearsal
-
-Use staging only. Prepare a separate established profile or conflict group for each independent initial-pull, live-sync, manual-pull, and interrupted-pull rehearsal. Before each test, confirm that its local database already contains the unresolved conflict leaves and a legitimate local edit. Pull that baseline successfully so the profile has a durable checkpoint. Then apply a staging-only deletion-revision change on the remote fixture after the baseline pull and before the reconciliation under test. Keep the same browser/app profile, local database, and checkpoint for the entire individual rehearsal. Never clear site data, recreate the local database, reset the checkpoint, or use production for synthetic changes.
-
-Enable `normal` diagnostics, update the installed app in place, then exercise only the chosen path for that profile: restart the app for its startup pull, reconnect for live sync, press the existing manual Pull action, or interrupt a staging pull after a bounded write and resume it. Confirm that established local content remains navigable and editable while catch-up runs, the toolbar shows `Syncing` while the database is busy and does not claim `Synced` after failure or disconnection, all tombstone writes contain at most four revisions, the offline edit remains, and no resolved branch appears as a live conflict.
-
-For manual pull, capture evidence from that specific manual pull: its changes and completion/error events, the actual bounded local write sizes during the manual interval, and the checkpoint/sequence that the same manual handle settles. Do not infer manual behavior from older startup diagnostic entries. Use the existing controller/PouchDB tests and local DevTools inspection for this correlation; do not add production instrumentation just for the rehearsal. After the pull settles, close and reopen the same profile and verify its warm pull begins at the durable checkpoint without rewriting the completed revisions. Save the snapshot and browser/device memory, long-task, event-loop delay, and duration details locally.
-
-After staging passes, use one approved affected existing production device for the first release validation. Update in place with its local database and unsynchronized changes preserved, allow the device to remain foregrounded until content replication settles, then verify the same revision, winner, local-edit, and warm-restart conditions. Record memory, duration, crash/restart status, and diagnostic checkpoint outcomes. Expand rollout only after this validation passes; never use the production database for synthetic benchmark writes.
+Pass only when synchronization completes without renderer/application crash or process kill; normal navigation and editing remain possible; the local offline edit survives and is pushed; the staging winner and revision ancestry remain correct with no resolved branch resurrected; toolbar status reflects busy, settled, disconnected, and failed states accurately; and a same-installation restart performs a warm sync without rewriting completed revisions. Temporary slowdown during this exceptional historical catch-up can be recorded, but repeated memory exhaustion or effectively unusable interaction is a failure. Record device, app/build, fixture change count, starting and settled checkpoints/sequences where observable, memory, elapsed time, interaction delays, long tasks, failures, and restart outcome. Physical-device validation remains pending until these steps are actually performed.
 
 ## Remaining acceptance work
 
-The fixture replay is isolated and does not include the full desktop application, its Bible pull, application cache, or other startup consumers. The mixed fixture also remained above the target. The desktop and Android staging runbook above remains to be completed; tablet completion without crashing is still the acceptance criterion.
+The fixture replay is isolated and does not include the full desktop application, its Bible pull, application cache, or other startup consumers. The mixed fixture also remained above the target. Desktop Chrome, low-end Android PWA, and Electron staging runs described above are still pending; successful completion without crashes, lost edits, or repeated catch-up is the release acceptance criterion.
