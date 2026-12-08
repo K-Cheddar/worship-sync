@@ -1,0 +1,185 @@
+import type { DBItem } from "../types";
+import * as songPersistence from "./songPersistence";
+import * as songV2Writer from "./songV2Writer";
+import {
+  getSongLibraryBaselineSignature,
+  getSongLibraryEditIntentSignature,
+  saveSongLibraryEdit,
+} from "./songLibraryEditSave";
+
+const song = (): DBItem => ({
+  _id: "song-a",
+  _rev: "3-root",
+  type: "song",
+  name: "Song A",
+  selectedArrangement: 0,
+  slides: [],
+  shouldSendTo: { projector: true, monitor: true, stream: true },
+  arrangements: [{
+    id: "arrangement-a",
+    name: "Master",
+    formattedLyrics: [],
+    songOrder: [],
+    slides: [],
+  }],
+});
+
+const partialProgress = {
+  written: ["song-v2:slide:song-a:arrangement-a:slide-a"],
+  created: [],
+  deleted: [],
+  cleanupErrors: [],
+};
+
+const resumeRecord = {
+  documentId: "song-v2:slide:song-a:arrangement-a:slide-b",
+  cause: { name: "Error", message: "temporary write failure" },
+  state: {
+    documents: {},
+    steps: [],
+    progress: partialProgress,
+  },
+  progress: partialProgress,
+};
+
+describe("saveSongLibraryEdit", () => {
+  const db = {} as PouchDB.Database;
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it("uses the existing song persistence pipeline for a new legacy edit", async () => {
+    const baseline = song();
+    const desired = song();
+    desired.arrangements[0].formattedLyrics = [{
+      id: "section-a",
+      type: "Verse",
+      name: "Verse 1",
+      words: "Updated words",
+      slideSpan: 1,
+    }];
+    const saved = { ...desired, _rev: "4-root" };
+    const saveSpy = jest.spyOn(songPersistence, "saveSong").mockResolvedValue(saved);
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write");
+
+    await expect(saveSongLibraryEdit({ db, baseline, desired })).resolves.toBe(saved);
+
+    expect(saveSpy).toHaveBeenCalledWith(db, desired, baseline);
+    expect(resumeSpy).not.toHaveBeenCalled();
+  });
+
+  it("resumes a persisted Song V2 operation instead of starting another write", async () => {
+    const baseline = song();
+    const desired = song();
+    const saved = { ...baseline, _rev: "4-root" };
+    const saveSpy = jest.spyOn(songPersistence, "saveSong");
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write").mockResolvedValue({
+      song: saved,
+      snapshot: {} as songPersistence.SongV2Snapshot,
+      ...partialProgress,
+    });
+    const boundResumeRecord = {
+      ...resumeRecord,
+      editIntentSignature: getSongLibraryEditIntentSignature({
+        arrangements: desired.arrangements,
+        selectedArrangement: desired.selectedArrangement,
+        songMetadata: desired.songMetadata,
+      }),
+      editBaselineSignature: getSongLibraryBaselineSignature(baseline),
+    };
+
+    await expect(saveSongLibraryEdit({ db, baseline, desired, recoveryRetry: boundResumeRecord })).resolves.toBe(saved);
+
+    expect(resumeSpy).toHaveBeenCalledWith(db, expect.any(songV2Writer.SongV2WriteError));
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not resume persisted partial progress for a different baseline or intent", async () => {
+    const baseline = song();
+    const desired = song();
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write");
+    const saveSpy = jest.spyOn(songPersistence, "saveSong");
+
+    await expect(saveSongLibraryEdit({
+      db,
+      baseline,
+      desired,
+      recoveryRetry: {
+        ...resumeRecord,
+        editIntentSignature: "different-draft",
+        editBaselineSignature: getSongLibraryBaselineSignature(baseline),
+      },
+    })).rejects.toMatchObject({ code: "SONG_V2_RECOVERY_INTENT_MISMATCH", status: 409 });
+
+    expect(resumeSpy).not.toHaveBeenCalled();
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it("retries in-memory partial progress only for the same baseline and intent", async () => {
+    const baseline = song();
+    const desired = song();
+    const error = new songV2Writer.SongV2WriteError(
+      "song-v2:slide:song-a:arrangement-a:slide-b",
+      new Error("temporary write failure"),
+      { documents: {}, steps: [], progress: partialProgress } as never,
+    );
+    const saved = { ...baseline, _rev: "4-root" };
+    const saveSpy = jest.spyOn(songPersistence, "saveSong");
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write").mockResolvedValue({
+      song: saved,
+      snapshot: {} as songPersistence.SongV2Snapshot,
+      ...partialProgress,
+    });
+    const inMemoryRetry = {
+      error,
+      intentSignature: getSongLibraryEditIntentSignature({
+        arrangements: desired.arrangements,
+        selectedArrangement: desired.selectedArrangement,
+        songMetadata: desired.songMetadata,
+      }),
+      baselineSignature: getSongLibraryBaselineSignature(baseline),
+    };
+
+    await expect(saveSongLibraryEdit({ db, baseline, desired, inMemoryRetry })).resolves.toBe(saved);
+
+    expect(resumeSpy).toHaveBeenCalledWith(db, error);
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not resume a partial write after its authored intent changes", async () => {
+    const baseline = song();
+    const desired = song();
+    const error = new songV2Writer.SongV2WriteError(
+      "song-v2:slide:song-a:arrangement-a:slide-b",
+      new Error("temporary write failure"),
+      { documents: {}, steps: [], progress: partialProgress } as never,
+    );
+    const originalIntent = getSongLibraryEditIntentSignature({
+      arrangements: desired.arrangements,
+      selectedArrangement: desired.selectedArrangement,
+      songMetadata: desired.songMetadata,
+    });
+    const resumeSpy = jest.spyOn(songV2Writer, "resumeSongV2Write");
+    const saveSpy = jest.spyOn(songPersistence, "saveSong");
+
+    desired.arrangements[0].formattedLyrics = [{
+      id: "new-section",
+      type: "Verse",
+      name: "Verse 1",
+      words: "Changed authored words",
+      slideSpan: 1,
+    }];
+    await expect(saveSongLibraryEdit({
+      db,
+      baseline,
+      desired,
+      inMemoryRetry: {
+        error,
+        intentSignature: originalIntent,
+        baselineSignature: getSongLibraryBaselineSignature(baseline),
+      },
+    })).rejects.toBe(error);
+
+    expect(resumeSpy).not.toHaveBeenCalled();
+    expect(saveSpy).not.toHaveBeenCalled();
+  });
+});

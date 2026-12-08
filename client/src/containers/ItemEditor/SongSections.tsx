@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import generateRandomId from "../../utils/generateRandomId";
 import { DndContext, DragEndEvent, useDroppable } from "@dnd-kit/core";
 import { useSensors } from "../../utils/dndUtils";
-import { SortableContext } from "@dnd-kit/sortable";
+import { arrayMove, SortableContext } from "@dnd-kit/sortable";
 import SongSection from "./SongSection";
 import { keepElementInView } from "../../utils/generalUtils";
 import { itemSectionTextColorMap } from "../../utils/slideColorMap";
@@ -24,6 +24,7 @@ type SongSectionsProps = {
   selectedIndex: number;
   onSelectedIndexChange: (index: number) => void;
   linkedSectionName?: string | null;
+  disabled?: boolean;
 };
 
 const SongSections = ({
@@ -33,6 +34,7 @@ const SongSections = ({
   selectedIndex,
   onSelectedIndexChange: setSelectedIndex,
   linkedSectionName,
+  disabled = false,
 }: SongSectionsProps) => {
   /** Remount Radix Select after each add so the same option can be chosen again. */
   const [addSectionSelectKey, setAddSectionSelectKey] = useState(0);
@@ -50,7 +52,7 @@ const SongSections = ({
     id: "song-sections-list",
   });
 
-  const sensors = useSensors();
+  const sensors = useSensors({ includeKeyboard: true });
 
   // TODO make this a Utility
   const onDragEnd = (event: DragEndEvent) => {
@@ -59,13 +61,29 @@ const SongSections = ({
 
     const { id } = over;
     const { id: activeId } = active;
-    const updatedSongOrder = [...songOrder];
-    const newIndex = updatedSongOrder.findIndex((item) => item.id === id);
-    const oldIndex = updatedSongOrder.findIndex((item) => item.id === activeId);
-    const element = songOrder[oldIndex];
-    updatedSongOrder.splice(oldIndex, 1);
-    updatedSongOrder.splice(newIndex, 0, element);
-    setSongOrder(updatedSongOrder);
+    const newIndex = songOrder.findIndex((item) => item.id === id);
+    const oldIndex = songOrder.findIndex((item) => item.id === activeId);
+    if (oldIndex < 0 || newIndex < 0 || oldIndex === newIndex) return;
+    const selectedId = songOrder[selectedIndex]?.id;
+    const updatedOrder = arrayMove(songOrder, oldIndex, newIndex);
+    setSongOrder(updatedOrder);
+    const selectedAfterMove = updatedOrder.findIndex(({ id: entryId }) => entryId === selectedId);
+    setSelectedIndex(selectedAfterMove >= 0 ? selectedAfterMove : 0);
+  };
+
+  const removeOccurrence = (index: number) => {
+    if (disabled || index < 0 || index >= songOrder.length) return;
+    const selectedId = songOrder[selectedIndex]?.id;
+    const removedId = songOrder[index]?.id;
+    const updatedOrder = songOrder.filter((_, currentIndex) => currentIndex !== index);
+    setSongOrder(updatedOrder);
+    const selectedAfterRemove = updatedOrder.findIndex(({ id }) => id === selectedId);
+    setSelectedIndex(
+      !updatedOrder.length ? 0 :
+        selectedId && selectedId !== removedId && selectedAfterRemove >= 0
+          ? selectedAfterRemove
+          : Math.min(index, updatedOrder.length - 1),
+    );
   };
 
   useEffect(() => {
@@ -146,19 +164,24 @@ const SongSections = ({
                 </li>
               ) : (
                 <SortableContext items={songOrder.map(({ id }) => id)}>
-                  {songOrder.map(({ id, name }, index) => (
+                  {songOrder.map(({ id, name }, index) => {
+                    const occurrenceNumber = songOrder
+                      .slice(0, index + 1)
+                      .filter((entry) => entry.name === name).length;
+                    return (
                     <SongSection
                       key={id}
                       name={name}
                       index={index}
-                      setSongOrder={setSongOrder}
-                      songOrder={songOrder}
                       id={id}
                       selectedIndex={selectedIndex}
                       setSelectedIndex={setSelectedIndex}
                       linkedSectionName={linkedSectionName}
+                      occurrenceNumber={occurrenceNumber}
+                      onRemove={removeOccurrence}
+                      disabled={disabled}
                     />
-                  ))}
+                  );})}
                 </SortableContext>
               )}
             </ul>
@@ -201,7 +224,7 @@ const SongSections = ({
                     }
                   }}
                   className="h-9 w-full justify-center gap-2"
-                  disabled={currentSections.length === 0}
+                  disabled={disabled || currentSections.length === 0}
                 >
                   Add section
                 </Button>

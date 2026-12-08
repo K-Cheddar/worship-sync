@@ -33,6 +33,14 @@ const viteOptions = {
           return `export const useToast=()=>({showToast:()=>"fixture-toast",removeToast:()=>{}});
             export const ToastProvider=({children})=>children;`;
         }
+        if (path.endsWith("/src/components/HomeToolbarMenu/HomeToolbarMenu.tsx")) {
+          return `import React from "react";
+            export default function HomeToolbarMenu(){return <button type="button" aria-label="Open menu" className="min-h-11 rounded px-3 text-sm">Menu</button>}`;
+        }
+        if (path.endsWith("/src/containers/Toolbar/ToolbarElements/UserSection.tsx")) {
+          return `import React from "react";
+            export default function UserSection(){return <button type="button" aria-label="Account" className="min-h-11 rounded px-3 text-sm">Jordan</button>}`;
+        }
       },
     },
     react(),
@@ -56,11 +64,57 @@ const browser = await chromium.launch({ headless: true });
 try {
   for (const viewport of [
     { width: 320, height: 640, expectedColumns: 1 },
+    { width: 390, height: 844, expectedColumns: 1 },
     { width: 768, height: 900, expectedColumns: 2 },
     { width: 1280, height: 900, expectedColumns: 4 },
     { width: 1920, height: 1080, expectedColumns: 4 },
   ]) {
     const page = await browser.newPage({ viewport });
+    await page.route("**/api/churches/fixture-church/my-team-assignments**", async (route) => {
+      const occurrences = Array.from({ length: 6 }, (_, index) => {
+        const startsAt = new Date(Date.UTC(2099, 0, 5 + index * 7, 15)).toISOString();
+        return {
+          occurrenceId: `service-${index + 1}@${startsAt}`,
+          serviceIds: [`service-${index + 1}`],
+          name: index === 0 ? "Sabbath Service & 2nd service" : `Fixture Service ${index + 1}`,
+          date: startsAt.slice(0, 10),
+          startsAt,
+          plan: index === 1 ? { planId: "fixture-plan", name: "Fixture plan", sections: [] } : null,
+          serving: [{
+            memberId: "fixture-member",
+            name: "Jordan Ray",
+            isMe: true,
+            scheduleId: `schedule-${index + 1}`,
+            teamId: "media",
+            teamName: "Media",
+            positionId: "camera",
+            positionName: index === 2
+              ? "Camera - Stationary and Shoulder Rig (Long Position Name)"
+              : "Camera - Stationary",
+            columnKey: `camera::${index}`,
+            isPrimary: true,
+            response: index === 0 ? "accepted" : index === 3 ? "declined" : "pending",
+          }],
+        };
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          success: true,
+          serviceTimeZone: "UTC",
+          member: {
+            memberId: "fixture-member",
+            churchId: "fixture-church",
+            firstName: "Jordan",
+            lastName: "Ray",
+            blockoutDates: [],
+            updatedAt: "2098-01-01T00:00:00.000Z",
+          },
+          occurrences,
+        }),
+      });
+    });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
@@ -70,6 +124,19 @@ try {
     const cardLists = page.getByRole("list", { name: "My scheduled services" });
     await cardLists.first().waitFor();
     await page.getByRole("button", { name: /Open Sabbath Service/ }).waitFor();
+    const primaryNavigation = page.getByRole("navigation", { name: "Primary navigation" });
+    if (viewport.width < 1024) {
+      await primaryNavigation.waitFor();
+      const scheduleLink = primaryNavigation.getByRole("link", { name: "Schedule" });
+      assert.equal(await scheduleLink.getAttribute("aria-current"), "page",
+        "signed-in My Schedule should mark Schedule as active");
+      const scheduleLinkBounds = await scheduleLink.boundingBox();
+      assert.ok(scheduleLinkBounds && scheduleLinkBounds.height >= 44,
+        "Schedule should retain a comfortable touch target");
+    } else {
+      assert.equal(await primaryNavigation.count(), 0,
+        "desktop My Schedule should keep the existing desktop navigation");
+    }
     const plansCards = page.getByRole("list", { name: "Plans service card preview" });
     assert.equal(await plansCards.locator(":scope > li").count(), 3,
       "Plans preview should cover long, short, and Today card states");
@@ -197,9 +264,10 @@ try {
       assert.notEqual(focusBorder, ordinaryBorder, "keyboard focus should visibly highlight the open action card");
     }
 
+    await page.getByTestId("plan-card-preview").evaluate((element) => element.remove());
     await page.screenshot({
       path: resolve(tmpdir(), `worshipsync-my-schedule-${viewport.width}.png`),
-      fullPage: true,
+      fullPage: viewport.width >= 1024,
     });
     assert.deepEqual(errors, [], `browser should be error-free at ${viewport.width}px`);
     console.log(`PASS My Schedule cards at ${viewport.width}x${viewport.height}: ${actualColumns} columns`);

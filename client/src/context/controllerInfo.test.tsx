@@ -10,6 +10,7 @@ import ControllerInfoProvider, {
   ControllerInfoContext,
   nextSyncBatchSize,
   scheduleSongV2CleanupMaintenance,
+  setGlobalContentDatabase,
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
@@ -17,8 +18,12 @@ import {
   hasSuccessfulInitialContentReplication,
   hasSuccessfulLiveContentReplication,
 } from "../utils/contentReplicationActivity";
+import * as authStorage from "../utils/authStorage";
+import * as couchDbCredentials from "../utils/couchDbCredentials";
+import * as runtimeEnvironment from "../utils/environment";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
+import { getActiveContentDatabaseOwner } from "../store/deferredItemMutations";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -37,8 +42,10 @@ jest.mock("../utils/startupDiagnostics", () => {
 
 const mockPouchInstances: Array<{
   name: string;
-  get: jest.Mock;
+  adapter: string;
   info: jest.Mock;
+  close: jest.Mock;
+  get: jest.Mock;
   put: jest.Mock;
   destroy: jest.Mock;
   bulkDocs: jest.Mock;
@@ -56,8 +63,15 @@ const liveSyncHandles: Array<{
 const liveSyncBatchSizes: number[] = [];
 const liveSyncOwners: string[] = [];
 const liveSyncOptions: Array<Record<string, unknown>> = [];
-const replicationCalls: Array<{ name: string; options?: Record<string, unknown> }> = [];
+const replicationCalls: Array<{
+  name: string;
+  targetName?: string;
+  options?: Record<string, unknown>;
+  handle: ReturnType<typeof createSyncHandle>;
+}> = [];
 const initialPullHandles: Array<{ emit: (event: string, value?: any) => void }> = [];
+const bibleInitialPullHandles: Array<ReturnType<typeof createSyncHandle>> = [];
+const itemCacheHandles: Array<ReturnType<typeof createSyncHandle>> = [];
 const changeFeedHandles: Array<{
   databaseName: string;
   emit: (event: string, value?: any) => void;
@@ -66,6 +80,27 @@ let completeInitialPullAutomatically = true;
 let localPouchConstructorFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
+
+describe("content database owner identity", () => {
+  afterEach(() => setGlobalContentDatabase(undefined));
+
+  it("stays stable when the same account and church database is reopened", () => {
+    const scope = { churchId: "church-a", accountId: "account-a", databaseKey: "church-db-a" };
+    const openedDatabase = { name: "worship-sync-church-db-a" } as PouchDB.Database;
+    setGlobalContentDatabase(openedDatabase, scope);
+    const firstOwner = getActiveContentDatabaseOwner();
+
+    setGlobalContentDatabase(undefined);
+    const reopenedDatabase = { name: "worship-sync-church-db-a" } as PouchDB.Database;
+    setGlobalContentDatabase(reopenedDatabase, scope);
+    const reopenedOwner = getActiveContentDatabaseOwner();
+
+    expect(reopenedOwner).toEqual(firstOwner);
+    expect(reopenedOwner?.scopeId).toBe(JSON.stringify([
+      "church-a", "account-a", "church-db-a", "worship-sync-church-db-a",
+    ]));
+  });
+});
 
 const createSyncHandle = (completeAfterSetup = false) => {
   const listeners = new Map<string, (value?: any) => void>();
@@ -91,6 +126,8 @@ jest.mock("pouchdb-browser", () => {
     const originalBulkDocs = jest.fn().mockResolvedValue([]);
     const instance = {
       name,
+      adapter: "cordova-sqlite",
+      info: jest.fn(async () => ({ db_name: name, doc_count: mockLocalItemDocs.length, update_seq: 0 })),
       get: jest.fn(async (id: string) => {
         if (
           id === "_local/worship-sync-initial-content-replication-v1" &&
@@ -107,13 +144,13 @@ jest.mock("pouchdb-browser", () => {
         if (!doc) throw Object.assign(new Error("missing"), { status: 404, name: "not_found" });
         return { ...doc };
       }),
-      info: jest.fn().mockResolvedValue({ doc_count: 0 }),
       put: jest.fn(async (doc: Record<string, unknown>) => {
         const stored = { ...doc, _rev: "1-local" };
         localDocs.set(String(doc._id), stored);
         return { ok: true, id: doc._id, rev: "1-local" };
       }),
       destroy: jest.fn().mockResolvedValue(undefined),
+      close: jest.fn().mockResolvedValue(undefined),
       bulkDocs: originalBulkDocs,
       originalBulkDocs,
       allDocs: jest.fn().mockImplementation(() => deferredLocalItemSnapshot ?? Promise.resolve({ update_seq: 0, rows: mockLocalItemDocs.map((doc) => ({ doc })) })),
@@ -126,15 +163,26 @@ jest.mock("pouchdb-browser", () => {
         return handle;
       }),
       replicate: {
-        to: jest.fn((_target: unknown, options?: Record<string, unknown>) => {
-          replicationCalls.push({ name, options });
+        to: jest.fn((target: { name?: string }, options?: Record<string, unknown>) => {
           const handle = createSyncHandle(completeInitialPullAutomatically);
-          if (!name.includes("bibles")) initialPullHandles.push(handle);
+          replicationCalls.push({ name, targetName: target?.name, options, handle });
+          if (
+            !name.includes("bibles") &&
+            !options?.live &&
+            !options?.doc_ids &&
+            (options?.batch_size === 150 || options?.batch_size === 20)
+          ) initialPullHandles.push(handle);
+          if (
+            options?.batch_size !== undefined &&
+            [1000, 64].includes(Number(options.batch_size)) &&
+            !options.live
+          ) bibleInitialPullHandles.push(handle);
           return handle;
         }),
       },
       changes: jest.fn(() => {
         const handle = createSyncHandle();
+        itemCacheHandles.push(handle);
         changeFeedHandles.push({ databaseName: name, emit: handle.emit });
         return handle;
       }),
@@ -142,12 +190,15 @@ jest.mock("pouchdb-browser", () => {
     mockPouchInstances.push(instance);
     return instance;
   });
+  (PouchDBMock as any).plugin = jest.fn();
 
   return {
     __esModule: true,
     default: PouchDBMock,
   };
 });
+
+jest.mock("pouchdb-adapter-cordova-sqlite", () => ({ __esModule: true, default: jest.fn() }));
 
 const Probe = () => {
   const context = React.useContext(ControllerInfoContext);
@@ -160,8 +211,11 @@ const Probe = () => {
       <div data-testid="message">{context?.connectionStatus.message}</div>
       <div data-testid="has-db">{context?.db ? "yes" : "no"}</div>
       <div data-testid="bootstrap-ready">{context?.bootstrapReady ? "yes" : "no"}</div>
+      <div data-testid="has-bible-db">{context?.bibleDb ? "yes" : "no"}</div>
+      <div data-testid="bible-progress">{context?.bibleDbProgress}</div>
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
       <div data-testid="startup-failure">{context?.startupInfo?.failure?.kind}</div>
+      <div data-testid="failure-message">{context?.startupInfo?.failure?.message}</div>
       <button type="button" onClick={() => context?.pullFromRemote()}>Pull</button>
     </div>
   );
@@ -192,6 +246,8 @@ describe("ControllerInfoProvider", () => {
   };
 
   beforeEach(() => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -200,6 +256,8 @@ describe("ControllerInfoProvider", () => {
     liveSyncOptions.length = 0;
     replicationCalls.length = 0;
     initialPullHandles.length = 0;
+    bibleInitialPullHandles.length = 0;
+    itemCacheHandles.length = 0;
     changeFeedHandles.length = 0;
     completeInitialPullAutomatically = true;
     localPouchConstructorFailureName = null;
@@ -223,7 +281,42 @@ describe("ControllerInfoProvider", () => {
     jest.mocked(startupDiagnostics.isStartupDiagnosticsActive).mockReturnValue(false);
     jest.restoreAllMocks();
     jest.useRealTimers();
+    delete (window as any).Capacitor;
+    delete (window as any).sqlitePlugin;
   });
+
+  const enableNativeSqlite = () => {
+    jest.spyOn(runtimeEnvironment, "isCapacitorNative").mockReturnValue(true);
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    const connections = new Map<string, { open: boolean }>();
+    Object.defineProperty(window, "sqlitePlugin", {
+      configurable: true,
+      value: {
+        openDatabase: jest.fn(({ name }: { name: string }) => {
+          const connection = connections.get(name) ?? { open: true };
+          connection.open = true;
+          connections.set(name, connection);
+          return {
+            transaction: (run: (transaction: any) => void, error?: (error: Error) => void, success?: () => void) => {
+              if (!connection.open) {
+                error?.(new Error("database not open"));
+                return;
+              }
+              run({ executeSql: (_sql: string, _values: unknown[], onSuccess: (tx: unknown, result: unknown) => void) => onSuccess(null, {}) });
+              success?.();
+            },
+            close: (onSuccess?: () => void) => {
+              connection.open = false;
+              onSuccess?.();
+            },
+          };
+        }),
+      },
+    });
+  };
 
   it("hydrates and listens on the Services route before the remote session resolves", async () => {
     let resolveSession!: (value: unknown) => void;
@@ -258,6 +351,142 @@ describe("ControllerInfoProvider", () => {
     expect(feed.cancel).toHaveBeenCalled();
     expect(store.getState().allDocs.allSongDocs).toEqual([]);
     await act(async () => { resolveSession({ headers: { get: () => "application/json" }, json: async () => ({ success: true }) }); });
+  });
+
+  it("reopens the same native content database after a permanent closed-handle error", async () => {
+    enableNativeSqlite();
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "recovery-church" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song"));
+    const databaseName = "worship-sync-recovery-church";
+    const originalDatabase = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const originalFeed = itemCacheHandles[0];
+
+    act(() => originalFeed.emit("error", {
+      status: 500,
+      name: "web_sql_went_bad",
+      message: "unknown",
+      error: true,
+      reason: "database not open",
+    }));
+
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles).toHaveLength(2));
+    expect(originalDatabase.close).toHaveBeenCalled();
+    expect(originalDatabase.destroy).not.toHaveBeenCalled();
+    expect(mockPouchInstances.filter((instance) => instance.name === databaseName)[1].allDocs).toHaveBeenCalled();
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+  });
+
+  it("does not reopen a native database after its church session is superseded", async () => {
+    enableNativeSqlite();
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true, version: "test", couchDbAuthMode: "scoped" }),
+    });
+    const tree = (church: string, loginState = "success") => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ churchId: church, database: church, loginState }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree("church-a"));
+    await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("yes"));
+    const oldFeed = itemCacheHandles[0];
+    // eslint-disable-next-line testing-library/no-unnecessary-act -- reproduce an error and church switch before passive recovery runs.
+    act(() => {
+      oldFeed.emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      view.rerender(tree("church-b"));
+    });
+
+    await waitFor(() => expect(mockPouchInstances.some((instance) => instance.name === "worship-sync-church-b")).toBe(true));
+    expect(mockPouchInstances.filter((instance) => instance.name === "worship-sync-church-a")).toHaveLength(1);
+    view.rerender(tree("church-a"));
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === "worship-sync-church-a")).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles.length).toBeGreaterThanOrEqual(3));
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+    view.unmount();
+  });
+
+  it("reopens the same native content database after sign-out and sign-in", async () => {
+    enableNativeSqlite();
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true, version: "test", couchDbAuthMode: "scoped" }),
+    });
+    mockLocalItemDocs = [{ _id: "song", type: "song", name: "Saved offline song" }];
+    const tree = (loginState: string) => (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          churchId: "relogin-church",
+          database: "relogin-church",
+          loginState,
+        }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+    const view = render(tree("success"));
+    await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song"));
+    const databaseName = "worship-sync-relogin-church";
+    const originalDatabase = mockPouchInstances.find((instance) => instance.name === databaseName)!;
+    const originalFeed = itemCacheHandles[0];
+
+    // eslint-disable-next-line testing-library/no-unnecessary-act -- keep the closed-feed error and sign-out in one commit to exercise the stale-session race.
+    act(() => {
+      originalFeed.emit("error", {
+        status: 500,
+        name: "web_sql_went_bad",
+        message: "unknown",
+        error: true,
+        reason: "database not open",
+      });
+      view.rerender(tree("idle"));
+    });
+
+    await waitFor(() => expect(screen.getByTestId("has-db")).toHaveTextContent("no"));
+    expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(1);
+    view.rerender(tree("success"));
+    await waitFor(() => expect(mockPouchInstances.filter((instance) => instance.name === databaseName)).toHaveLength(2));
+    await waitFor(() => expect(itemCacheHandles).toHaveLength(2));
+    const reopenedDatabase = mockPouchInstances.filter((instance) => instance.name === databaseName)[1];
+    expect(originalDatabase.close).toHaveBeenCalled();
+    expect(originalDatabase.destroy).not.toHaveBeenCalled();
+    expect(reopenedDatabase.allDocs).toHaveBeenCalled();
+    expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved offline song");
+    view.unmount();
   });
 
   it("sets up guest mode from the bundled seed without a server session", async () => {
@@ -302,6 +531,129 @@ describe("ControllerInfoProvider", () => {
     );
   });
 
+  it("restores pull-only Bible replication through the scoped credential transport", async () => {
+    completeInitialPullAutomatically = false;
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "test", couchDbAuthMode: "scoped" }),
+    });
+
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a", churchId: "church-1", userId: "user-1" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(couchDbCredentials.ensureScopedCouchDbCredential).toHaveBeenCalled();
+    const bibleInitialPull = replicationCalls.find(({ name, options }) =>
+      name.includes("worship-sync-bibles") && options?.batch_size === 1000 && !options.live,
+    );
+    expect(bibleInitialPull).toEqual(expect.objectContaining({
+      targetName: "worship-sync-bibles",
+      options: { retry: true, batch_size: 1000, batches_limit: 25 },
+    }));
+
+    act(() => bibleInitialPullHandles[0].emit("complete", { ok: true }));
+    await waitFor(() => expect(replicationCalls.some(({ name, targetName, options }) =>
+      name.includes("worship-sync-bibles") && targetName === "worship-sync-bibles" && options?.live === true,
+    )).toBe(true));
+    expect(replicationCalls.filter(({ name }) => name === "worship-sync-bibles")).toHaveLength(0);
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+  });
+
+  it("keeps cached Bible access and church status after scoped Bible authorization fails", async () => {
+    completeInitialPullAutomatically = false;
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "test", couchDbAuthMode: "scoped" }),
+    });
+
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
+    await act(async () => {
+      bibleInitialPullHandles[0].emit("error", { status: 403, name: "forbidden" });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(screen.getByTestId("bible-progress")).toHaveTextContent("100");
+  });
+
+  it("restarts Bible pull-only replication when scoped Bible authorization returns", async () => {
+    completeInitialPullAutomatically = false;
+    jest.spyOn(couchDbCredentials, "isScopedCouchDbAuthEnabled").mockReturnValue(true);
+    jest.spyOn(couchDbCredentials, "ensureScopedCouchDbCredential").mockResolvedValue();
+    jest.spyOn(couchDbCredentials, "createScopedCouchDbFetch").mockReturnValue(jest.fn() as unknown as typeof fetch);
+    const credentialListeners: Array<(update: any) => void> = [];
+    jest.spyOn(couchDbCredentials, "subscribeToCouchDbCredentialUpdates").mockImplementation((listener) => {
+      credentialListeners.push(listener);
+      return () => {
+        const index = credentialListeners.indexOf(listener);
+        if (index >= 0) credentialListeners.splice(index, 1);
+      };
+    });
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({ version: "test", couchDbAuthMode: "scoped" }),
+    });
+
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({ database: "church-a", churchId: "church-1", userId: "user-1" }) as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
+    expect(credentialListeners).toHaveLength(1);
+    await act(async () => {
+      bibleInitialPullHandles[0].emit("error", { status: 403, name: "forbidden" });
+      await Promise.resolve();
+    });
+    expect(bibleInitialPullHandles[0].cancel).toHaveBeenCalled();
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+
+    const publishCredentialUpdate = (authorizedDatabases: string[]) => credentialListeners[0]?.({
+      scope: { churchId: "church-1", accountId: "user-1", databaseKey: "church-a" },
+      authorizedDatabases,
+      expiresAt: Date.now() + 60_000,
+      includeBoardDatabase: false,
+    });
+    act(() => publishCredentialUpdate(["worship-sync-church-a"]));
+    expect(credentialListeners).toHaveLength(1);
+    expect(bibleInitialPullHandles).toHaveLength(1);
+    act(() => publishCredentialUpdate(["worship-sync-church-a", "worship-sync-bibles"]));
+    expect(credentialListeners).toHaveLength(1);
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(2));
+    expect(screen.getByTestId("has-bible-db")).toHaveTextContent("yes");
+    expect(screen.getByTestId("status")).toHaveTextContent("connected");
+    expect(replicationCalls.filter(({ name }) => name.includes("worship-sync-bibles"))).toHaveLength(2);
+  });
   it("skips both database initializations without starting session retries", async () => {
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("skip-databases");
     renderAuthenticatedStartup();
@@ -399,7 +751,57 @@ describe("ControllerInfoProvider", () => {
     });
   });
 
+  it("uses the native human bearer when preparing a legacy database session", async () => {
+    enableNativeSqlite();
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(true);
+    jest.spyOn(authStorage, "getHumanApiToken").mockReturnValue("native-session-token");
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(replicationCalls.length).toBeGreaterThan(0));
+
+    const sessionRequest = (global.fetch as jest.Mock).mock.calls.find(([url]) =>
+      String(url).endsWith("api/getDbSession"),
+    );
+    expect(sessionRequest?.[1]?.headers).toEqual(
+      expect.objectContaining({ Authorization: "Bearer native-session-token" }),
+    );
+  });
+
+  it("uses smaller native SQLite budgets for content, Bible, and live sync", async () => {
+    enableNativeSqlite();
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(replicationCalls).toHaveLength(2));
+    expect(replicationCalls.find(({ name }) => !name.includes("bibles"))?.options).toMatchObject({
+      batch_size: 20,
+      batches_limit: 2,
+      selector: { _id: { $ne: "media" } },
+    });
+    expect(replicationCalls.find(({ name }) => name.includes("bibles"))?.options).toMatchObject({
+      batch_size: 64,
+      batches_limit: 1,
+    });
+    await waitFor(() => expect(liveSyncOptions.some(({ batch_size }) => batch_size === 16)).toBe(true));
+    expect(liveSyncOptions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ batch_size: 16, batches_limit: 1 }),
+    ]));
+    expect(startupDiagnostics.recordStartupDiagnostic).toHaveBeenCalledWith(
+      "startup",
+      "database-plan",
+      expect.objectContaining({
+        nativeSqlite: true,
+        contentInitialPullBatchSize: 20,
+        contentInitialPullBatchesLimit: 2,
+        bibleInitialPullBatchSize: 64,
+        bibleInitialPullBatchesLimit: 1,
+      }),
+    );
+  });
+
   it("waits for content's initial pull before opening the Bible database in sequential mode", async () => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
     jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("sequential");
     resolveCouchSession();
     completeInitialPullAutomatically = false;
@@ -440,44 +842,42 @@ describe("ControllerInfoProvider", () => {
   });
 
   it("keeps subsequent Bible synchronization active with the original settings", async () => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    completeInitialPullAutomatically = false;
     resolveCouchSession();
     const { unmount } = renderAuthenticatedStartup();
 
-    await waitFor(() => expect(
-      replicationCalls.some(({ name }) => name.includes("bibles")),
-    ).toBe(true));
-    await waitFor(() => expect(
-      changeFeedHandles.some(({ databaseName }) => databaseName.includes("bibles")),
-    ).toBe(true));
+    await waitFor(() => expect(bibleInitialPullHandles).toHaveLength(1));
     expect(replicationCalls.find(({ name }) => name.includes("bibles"))?.options).toEqual(
       expect.objectContaining({ batch_size: 1000, batches_limit: 25 }),
     );
+    act(() => bibleInitialPullHandles[0].emit("complete", { ok: true }));
+    await waitFor(() => expect(replicationCalls.some(
+      ({ name, options }) => name.includes("bibles") && options?.live === true,
+    )).toBe(true));
+    const bibleLiveReplication = replicationCalls.find(
+      ({ name, options }) => name.includes("bibles") && options?.live === true,
+    )!;
+    expect(bibleLiveReplication.options).toEqual(
+      expect.objectContaining({ batch_size: 1000, batches_limit: 25 }),
+    );
 
-    jest.useFakeTimers();
     try {
-      const bibleChangeFeed = changeFeedHandles.find(({ databaseName }) =>
-        databaseName.includes("bibles"),
-      )!;
-      act(() => bibleChangeFeed.emit("change"));
-      await act(async () => {
-        await jest.advanceTimersByTimeAsync(10_000);
-      });
-      const bibleLiveSyncIndex = liveSyncOwners.lastIndexOf("worship-sync-bibles");
-      expect(bibleLiveSyncIndex).toBeGreaterThanOrEqual(0);
-      expect(liveSyncOptions[bibleLiveSyncIndex]).toEqual(expect.objectContaining({
-        retry: true,
-        batch_size: 1000,
-        batches_limit: 25,
-      }));
+      act(() => bibleLiveReplication.handle.emit("change", { docs: [{ _id: "bible-test" }] }));
+      expect(bibleLiveReplication.handle.cancel).not.toHaveBeenCalled();
+      expect(replicationCalls.filter(
+        ({ name, options }) => name.includes("bibles") && options?.live === true,
+      )).toHaveLength(1);
     } finally {
       unmount();
-      jest.useRealTimers();
     }
   });
 });
 
 describe("controller replication 413 batch policy", () => {
   beforeEach(() => {
+    jest.mocked(runtimeEnvironment.isCapacitorNative).mockReturnValue(false);
+    jest.mocked(runtimeEnvironment.usesHumanBearerAuthentication).mockReturnValue(false);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
@@ -486,6 +886,7 @@ describe("controller replication 413 batch policy", () => {
     liveSyncOptions.length = 0;
     replicationCalls.length = 0;
     initialPullHandles.length = 0;
+    bibleInitialPullHandles.length = 0;
     changeFeedHandles.length = 0;
     completeInitialPullAutomatically = true;
     localPouchConstructorFailureName = null;
@@ -498,6 +899,10 @@ describe("controller replication 413 batch policy", () => {
         addEventListener: jest.fn(),
         removeEventListener: jest.fn(),
       })) as unknown as typeof BroadcastChannel;
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   it("reduces batch sizes down to one and stops restarting at one", () => {
@@ -819,7 +1224,6 @@ describe("controller replication 413 batch policy", () => {
   });
 
   it("keeps a previously verified local database ready while the server is unavailable", async () => {
-    jest.useFakeTimers();
     completeInitialPullAutomatically = false;
     verifiedCheckpointDatabaseNames.add("worship-sync-offline-ready");
     (global.fetch as jest.Mock).mockResolvedValue({
@@ -844,7 +1248,6 @@ describe("controller replication 413 batch policy", () => {
     expect(screen.getByTestId("progress")).toHaveTextContent("100");
     expect(screen.getByTestId("has-db")).toHaveTextContent("yes");
     expect(initialPullHandles).toHaveLength(0);
-    jest.clearAllTimers();
   });
 
   it("exposes failed initial replication results without granting readiness", async () => {
@@ -902,6 +1305,7 @@ describe("controller replication 413 batch policy", () => {
     });
     expect(screen.getByTestId("startup-stage")).toHaveTextContent("failed");
     expect(screen.getByTestId("progress")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("failure-message")).toHaveTextContent("Check that browser storage is available");
   });
 
   it("keeps automatic server retries going before exposing a recovery action", async () => {
@@ -923,13 +1327,53 @@ describe("controller replication 413 batch policy", () => {
     await act(async () => {
       await jest.runAllTimersAsync();
     });
-    expect(global.fetch).toHaveBeenCalledTimes(6);
+    expect(global.fetch).toHaveBeenCalledTimes(7);
     expect(screen.getByTestId("startup-failure")).toHaveTextContent(
       "server-connection",
     );
     expect(screen.getByTestId("message")).toHaveTextContent(
       "couldn't connect to the server after 5 retries",
     );
+  });
+
+  it("keeps the initial session backoff instead of restarting when status becomes retrying", async () => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn((input: RequestInfo | URL) => {
+      if (String(input).endsWith("api/version")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        headers: { get: () => "application/json" },
+        json: async () => ({ success: false, failureKind: "authentication" }),
+      } as unknown as Response);
+    }) as jest.Mock;
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(9_999);
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1);
+    });
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
   });
 
   it("identifies exhausted session authentication failures separately from network failures", async () => {
@@ -951,7 +1395,7 @@ describe("controller replication 413 batch policy", () => {
     await act(async () => {
       await jest.runAllTimersAsync();
     });
-    expect(global.fetch).toHaveBeenCalledTimes(6);
+    expect(global.fetch).toHaveBeenCalledTimes(7);
     expect(screen.getByTestId("startup-failure")).toHaveTextContent(
       "authentication",
     );
@@ -998,10 +1442,18 @@ describe("controller replication 413 batch policy", () => {
     const newChurchSession = new Promise((resolve) => { resolveNewChurchSession = resolve; });
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
+      .mockResolvedValueOnce({
         headers: { get: () => "application/json" },
         json: async () => ({ success: true }),
       })
       .mockReturnValueOnce(oldRenewal)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
       .mockReturnValueOnce(newChurchSession)
       .mockResolvedValue({
         headers: { get: () => "application/json" },
@@ -1020,9 +1472,9 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
 
     act(() => liveSyncHandles[0].emit("denied", { status: 401, name: "unauthorized" }));
-    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
-    view.rerender(renderForChurch("church-b"));
     await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
+    view.rerender(renderForChurch("church-b"));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(5));
 
     resolveOldRenewal({
       headers: { get: () => "application/json" },
@@ -1111,6 +1563,10 @@ describe("controller replication 413 batch policy", () => {
     const renewal = new Promise((resolve) => { resolveRenewal = resolve; });
     (global.fetch as jest.Mock)
       .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ version: "test", couchDbAuthMode: "legacy" }),
+      })
+      .mockResolvedValueOnce({
         headers: { get: () => "application/json" },
         json: async () => ({ success: true }),
       })
@@ -1126,7 +1582,7 @@ describe("controller replication 413 batch policy", () => {
     );
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
     act(() => liveSyncHandles[0].emit("denied", { status: 401, name: "unauthorized" }));
-    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(3));
     view.unmount();
 
     resolveRenewal({

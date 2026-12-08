@@ -189,7 +189,7 @@ const TeamsAndServicesLayout = () => {
       toolbarLogos={toolbarLogos}
       churchName={churchName}
       compactMobileToolbar
-      className="[--teams-bottom-navigation-height:calc(57px_+_env(safe-area-inset-bottom))] max-lg:pb-[var(--teams-bottom-navigation-height)] lg:[--teams-bottom-navigation-height:0px]"
+      showPrimaryNavigation
       workspaceNavigation={
         (menuItems, updateReady) => <TeamsMobileNavigation menuItems={menuItems} updateReady={updateReady} />
       }
@@ -250,7 +250,6 @@ const TeamsAndServicesLayout = () => {
         </div>
       </section>
       </TeamsMobileShortcuts>
-      <TeamsMobileShortcuts />
     </AppWorkspaceShell>
   );
 };

@@ -7,7 +7,7 @@ const assert = require("node:assert/strict");
 const root = path.resolve(__dirname, "../..");
 const workflow = fs.readFileSync(path.join(root, ".github/workflows/checks.yml"), "utf8").replace(/\r\n/g, "\n");
 const checker = path.join(__dirname, "verify-checks-status.cjs");
-const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "server_tests", "lint_typecheck"];
+const jobs = ["client_tests", "monitor_settings_emulator", "heroku_build", "electron_build", "android_build", "server_tests", "lint_typecheck"];
 const concurrencyBlock = workflow.match(/^concurrency:\n((?:[ \t].+\n)+)/m)?.[1] || "";
 const concurrencyGroup = concurrencyBlock.match(/^  group: (.+)$/m)?.[1];
 const cancelInProgress = concurrencyBlock.match(/^  cancel-in-progress: (.+)$/m)?.[1];
@@ -59,7 +59,7 @@ test("Checks runs on PR updates and manual dispatch with four Jest shards and th
   assert.doesNotMatch(workflow, /inputs:\s*\n\s+coverage:|coverage:\s*\n|test:coverage|coverage-artifact|coverageDirectory|COVERAGE_REQUIRED/);
   assert.match(workflow, /shard:\s*\[1, 2, 3, 4\]/);
   assert.match(workflow, /npm test --prefix client/);
-  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts"/);
+  assert.match(workflow, /--testPathIgnorePatterns="src\/utils\/monitorSettingsPublication\.emulator\.test\.ts\|mobile-poc\/"/);
   assert.match(workflow, /name: npm run checks/);
   assert.doesNotMatch(workflow, /github\.base_ref\s*==\s*'master'/);
   const aggregate = workflow.split("  checks:\n")[1];
@@ -75,7 +75,7 @@ test("Realtime Database emulator coverage runs once as a required isolated demo-
   assert.ok(jobStart >= 0 && jobEnd > jobStart, "the required RTDB emulator job must be present");
   const job = workflow.slice(jobStart, jobEnd);
   assert.match(job, /name: Setup Java for Firebase emulators/);
-  assert.match(job, /java-version: "17"/);
+  assert.match(job, /java-version: "21"/);
   assert.match(job, /working-directory: client/);
   assert.match(job, /FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"/);
   assert.match(job, /emulators:exec/);

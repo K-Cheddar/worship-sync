@@ -9,11 +9,18 @@ import React, {
 import { useStore } from "react-redux";
 import { useDispatch, useSelector } from "../../hooks";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { FilePlus, Search, Tag, Trash2, WholeWord } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { ArrowUpDown, FilePlus, Search, Tag, WholeWord } from "lucide-react";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import Button from "../Button/Button";
 import SortableColumnButton from "../SortableColumnButton";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "../ui/DropdownMenu";
 import Spinner from "../Spinner/Spinner";
 import SongSearchInput from "../SongList/SongSearchInput";
 import DeleteModal from "../Modal/DeleteModal";
@@ -21,7 +28,7 @@ import {
   addItemToItemList,
   removeItemFromListById,
 } from "../../store/itemListSlice";
-import type { DBItem, ServiceItem } from "../../types";
+import type { DBItem, LibraryUsageContext, ServiceItem } from "../../types";
 import type { RootState } from "../../store/store";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
@@ -58,12 +65,17 @@ import {
   EXTERNAL_STATUS_ROW_HEIGHT,
   getLibraryItemVirtualKey,
 } from "./filteredItemsVirtualRowHeight";
-import { isViewOnlyAccess } from "../../utils/accessTiers";
+import { canEditSongContent, isViewOnlyAccess } from "../../utils/accessTiers";
 import { getContentDatabaseSessionToken } from "../../utils/contentReplicationActivity";
 import { removeFirebaseTimerWithTransaction } from "../../utils/firebaseTimerDeletion";
 import { usePresentationControllerMode } from "../../context/presentationControllerMode";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  resolveCreateItemDraftOwner,
+  getCreateItemDraftStorageKey,
+  hasMeaningfulCreateItemDraft,
+} from "../../utils/createItemDraftPersistence";
 import type { LibraryFilter } from "../../store/itemLibraryUiSlice";
-import Checkbox from "../Checkbox/Checkbox";
 import {
   FILTERED_LIBRARY_GRID_COLUMNS,
   FILTERED_LIBRARY_SELECTION_GRID_COLUMNS,
@@ -87,9 +99,13 @@ type FilteredItemsProps = {
   heading: string;
   label: string;
   isLoading: boolean;
+  libraryError?: string | null;
+  isBackgroundSyncing?: boolean;
+  onRetryLibrarySync?: () => void;
   allDocs: DBItem[];
   searchValue: string;
   setSearchValue: (value: string) => void;
+  usageContext?: LibraryUsageContext;
   /** Opt-in unified library filters; omitted by embedded/category-specific callers. */
   libraryFilter?: LibraryFilter;
   onLibraryFilterChange?: (filter: LibraryFilter) => void;
@@ -102,6 +118,8 @@ type FilteredItemsProps = {
   onAddItem?: (item: ServiceItem) => void;
   /** Primary action label before the brief "Added." confirmation. */
   addButtonLabel?: string;
+  /** Preserve a caller-specific create label in embedded selection contexts. */
+  createButtonLabel?: string;
   /** When false, hide delete controls. Defaults to library mutate access. */
   showDelete?: boolean;
   /** When false, hide create + external lyrics chrome. Defaults to library mutate access. */
@@ -116,6 +134,14 @@ type FilteredItemsProps = {
    * `/controller/create` with a prefilled draft.
    */
   onCreateFromExternal?: (candidate: NormalizedLrclibTrack) => void;
+  /** Standalone-library action; service-plan edit permission is owned by the page. */
+  onAddSongToServicePlan?: (song: DBItem) => void;
+  /** Open a saved song after creation or duplicate review without remounting the list. */
+  songToOpen?: { songId: string; requestId: number } | null;
+  /** Reports the actual song details drawer state to the standalone page shell. */
+  onSongDetailsVisibilityChange?: (isOpen: boolean) => void;
+  /** Owner scope for a song draft seeded from an online result. */
+  draftContext?: string;
   /** Passed through to SongSearchInput (dark modal surfaces need explicit colors). */
   searchLabelClassName?: string;
   searchInputClassName?: string;
@@ -141,6 +167,7 @@ type FilteredItemsVirtualRow =
   | { kind: "external-error"; message: string }
   | { kind: "external-empty" }
   | { kind: "external"; candidate: NormalizedLrclibTrack }
+  | { kind: "library-empty"; state: "no-results" | "empty" | "unavailable" }
   | { kind: "library"; item: filteredItemsListType; libraryIndex: number };
 
 type DeleteConfirmation = { kind: "single" | "bulk"; items: ServiceItem[]; owner: DeletionOwner | null };
@@ -175,23 +202,33 @@ const FilteredItems = ({
   heading,
   label,
   isLoading,
+  libraryError = null,
+  isBackgroundSyncing = false,
+  onRetryLibrarySync,
   allDocs,
   searchValue,
   setSearchValue,
+  usageContext = "controller-item-library",
   libraryFilter = "all",
   onLibraryFilterChange,
   pinnedTopContent,
   onAddItem,
   addButtonLabel = "Add to outline",
+  createButtonLabel,
   showDelete,
   showCreateAndExternal,
   onCreateNew,
   onCreateFromExternal,
+  onAddSongToServicePlan,
+  songToOpen,
+  onSongDetailsVisibilityChange,
+  draftContext,
   searchLabelClassName,
   searchInputClassName,
   hideHeading = false,
   className,
 }: FilteredItemsProps) => {
+  const location = useLocation();
   const dispatch = useDispatch();
   const store = useStore<RootState>();
   const transferActions = useOptionalTransferActions();
@@ -199,6 +236,33 @@ const FilteredItems = ({
   const controllerBasePath = useControllerBasePath();
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const [libraryScrollbarGutterWidth, setLibraryScrollbarGutterWidth] = useState(0);
+  const [libraryWidth, setLibraryWidth] = useState(0);
+  const [draftSeedError, setDraftSeedError] = useState("");
+  const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
+  const {
+    access,
+    churchId,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+    database: accountDatabase,
+  } = useContext(GlobalInfoContext) || {};
+  const librarySession = useSelector((state) => state.allDocs.session);
+  const isStandaloneSongLibrary = usageContext === "standalone-song-library";
+  const resolvedDraftContext = draftContext ?? (isStandaloneSongLibrary
+    ? "song-library"
+    : `controller:${controllerBasePath}`);
+  const seededDraftOwnerKey = getCreateItemDraftStorageKey(resolveCreateItemDraftOwner({
+    churchId,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+    databaseKey: accountDatabase,
+    physicalDatabaseKey: db?.name,
+    context: resolvedDraftContext,
+  }));
 
   useEffect(() => {
     const scrollElement = listScrollRef.current;
@@ -207,6 +271,9 @@ const FilteredItems = ({
     const updateScrollbarGutter = () => {
       const width = Math.max(0, scrollElement.offsetWidth - scrollElement.clientWidth);
       setLibraryScrollbarGutterWidth((current) => current === width ? current : width);
+      setLibraryWidth((current) => current === scrollElement.clientWidth
+        ? current
+        : scrollElement.clientWidth);
     };
     updateScrollbarGutter();
 
@@ -222,8 +289,9 @@ const FilteredItems = ({
     };
   }, []);
 
-  const effectiveFilter: LibraryFilter =
-    type === "all"
+  const effectiveFilter: LibraryFilter = isStandaloneSongLibrary
+    ? "song"
+    : type === "all"
       ? libraryFilter
       : type === "song"
         ? "song"
@@ -231,6 +299,11 @@ const FilteredItems = ({
           ? "free"
           : "timer";
   const showLibraryControls = type === "all";
+  const compactLayout = (
+    libraryWidth > 0
+      ? libraryWidth < 760
+      : typeof window !== "undefined" && window.innerWidth < 768
+  );
   const showExternalSearch = type === "song" || (type === "all" && effectiveFilter === "song");
   const useDetailsGrid =
     type === "song" ||
@@ -290,9 +363,35 @@ const FilteredItems = ({
     setSortOverride(null);
     setSortDirectionOverride(null);
   };
+  const setLibrarySort = (
+    field: ItemLibrarySortField | null,
+    direction?: ItemLibrarySortDirection,
+  ) => {
+    if (!field) {
+      setSortOverride(null);
+      setSortDirectionOverride(null);
+      return;
+    }
+    setSortOverride(field);
+    setSortDirectionOverride({
+      field,
+      direction: direction ?? SORT_DIRECTION_DEFAULT[field],
+    });
+  };
 
-  const [{ list: filteredList, query: filteredSearchValue }, setSearchResults] =
-    useState({ list: listForFilter as filteredItemsListType[], query: "" });
+  const [{
+    list: filteredList,
+    query: filteredSearchValue,
+    sourceList: filteredSourceList,
+    sourceDocs: filteredSourceDocs,
+    sourceFilter: filteredSourceFilter,
+  }, setSearchResults] = useState({
+    list: listForFilter as filteredItemsListType[],
+    query: "",
+    sourceList: list,
+    sourceDocs: allDocs,
+    sourceFilter: effectiveFilter,
+  });
   const setFilteredList = (list: filteredItemsListType[]) =>
     setSearchResults((previous) => ({ ...previous, list }));
   const orderedFilteredList = useMemo(() => {
@@ -305,12 +404,23 @@ const FilteredItems = ({
   );
   const [debouncedSearchValue, setDebouncedSearchValue] = useState("");
   const searchDebounceTimerRef = useRef<number | null>(null);
+  const searchIntentRef = useRef({ query: debouncedSearchValue, filter: effectiveFilter });
   const [deleteConfirmation, setDeleteConfirmation] = useState<DeleteConfirmation | null>(null);
   const [selectionState, setSelectionState] = useState({
     scopeKey: "",
     ids: new Set<string>(),
   });
-  const selectionScopeKey = JSON.stringify([searchValue, effectiveFilter]);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const selectionScopeKey = JSON.stringify([
+    searchValue,
+    effectiveFilter,
+    usageContext,
+    churchId,
+    userId,
+    sessionKind,
+    db?.name,
+    librarySession,
+  ]);
   const selectedItemIds = selectionState.scopeKey === selectionScopeKey
     ? selectionState.ids
     : new Set<string>();
@@ -324,17 +434,67 @@ const FilteredItems = ({
     NormalizedLrclibTrack[]
   >([]);
   const [externalSearchError, setExternalSearchError] = useState("");
+  const [externalSearchResultsOwnerKey, setExternalSearchResultsOwnerKey] = useState("");
   const [viewSectionsSongId, setViewSectionsSongId] = useState<string | null>(
     null,
   );
+  const [viewSongInitialMode, setViewSongInitialMode] = useState<"view" | "edit">("view");
   const [viewExternalLyricsCandidate, setViewExternalLyricsCandidate] =
     useState<NormalizedLrclibTrack | null>(null);
   const externalSearchCacheRef = useRef(new Map<string, NormalizedLrclibTrack[]>());
+  const externalSearchRequestIdRef = useRef(0);
+  const externalSearchOwnerKey = JSON.stringify([
+    searchValue.trim(), effectiveFilter, churchId, userId, hostId, sessionKind,
+    db?.name, librarySession,
+  ]);
+  const externalSearchOwnerKeyRef = useRef(externalSearchOwnerKey);
+  externalSearchOwnerKeyRef.current = externalSearchOwnerKey;
+  const normalizedExternalSearchValue = searchValue.trim();
+  const searchIdentity = searchValue.trim() ? searchValue : "";
+  const searchResultsAreCurrent = !isSearchLoading &&
+    filteredSearchValue === searchIdentity &&
+    filteredSourceList === list &&
+    filteredSourceDocs === allDocs &&
+    filteredSourceFilter === effectiveFilter;
+
+  useEffect(() => {
+    externalSearchRequestIdRef.current += 1;
+    setExternalSearchQuery("");
+    setExternalSearchResults([]);
+    setExternalSearchError("");
+    setExternalSearchResultsOwnerKey("");
+    setIsExternalSearchLoading(false);
+  }, [externalSearchOwnerKey]);
+
+  useEffect(() => {
+    if (!songToOpen) return;
+    setViewSongInitialMode("view");
+    setViewSectionsSongId(songToOpen.songId);
+  }, [songToOpen]);
 
   const displayRows = useMemo<FilteredItemsVirtualRow[]>(() => {
     const rows: FilteredItemsVirtualRow[] = [];
 
-    if (showExternalSearch && externalSearchQuery) {
+    orderedFilteredList.forEach((item) => {
+      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
+    });
+
+    if (rows.length === 0 && !isLoading && searchResultsAreCurrent) {
+      rows.push({
+        kind: "library-empty",
+        state: libraryError
+          ? "unavailable"
+          : searchValue.trim()
+            ? "no-results"
+            : listForFilter.length === 0
+              ? "empty"
+              : "no-results",
+      });
+    }
+
+    if (showExternalSearch && externalSearchQuery &&
+      externalSearchQuery === normalizedExternalSearchValue &&
+      externalSearchResultsOwnerKey === externalSearchOwnerKey) {
       if (isExternalSearchLoading) {
         rows.push({ kind: "external-loading" });
       } else {
@@ -349,15 +509,9 @@ const FilteredItems = ({
           }
         }
 
-        if (filteredList.length > 0) {
-          rows.push({ kind: "external-section-footer" });
-        }
+        rows.push({ kind: "external-section-footer" });
       }
     }
-
-    orderedFilteredList.forEach((item) => {
-      rows.push({ kind: "library", item, libraryIndex: librarySourceIndices.get(item) ?? -1 });
-    });
 
     return rows;
   }, [
@@ -366,9 +520,16 @@ const FilteredItems = ({
     isExternalSearchLoading,
     externalSearchError,
     externalSearchResults,
-    filteredList,
+    externalSearchResultsOwnerKey,
+    externalSearchOwnerKey,
+    normalizedExternalSearchValue,
+    isLoading,
     librarySourceIndices,
+    libraryError,
+    listForFilter.length,
     orderedFilteredList,
+    searchResultsAreCurrent,
+    searchValue,
   ]);
 
   const displayRowKinds = useMemo(
@@ -397,6 +558,7 @@ const FilteredItems = ({
       if (row.kind === "external-loading") return "external-loading";
       if (row.kind === "external-error") return "external-error";
       if (row.kind === "external-empty") return "external-empty";
+      if (row.kind === "library-empty") return `library-empty:${row.state}`;
       if (row.kind === "external") return getExternalCandidateKey(row.candidate);
       return getLibraryItemVirtualKey(row.item, showWordsRef.current);
     },
@@ -412,7 +574,8 @@ const FilteredItems = ({
       if (
         row.kind === "external-loading" ||
         row.kind === "external-error" ||
-        row.kind === "external-empty"
+        row.kind === "external-empty" ||
+        row.kind === "library-empty"
       ) {
         return EXTERNAL_STATUS_ROW_HEIGHT;
       }
@@ -424,13 +587,18 @@ const FilteredItems = ({
         showWordsRef.current,
         Boolean(songArtistById.get(row.item._id)),
         showLibraryControls,
-        showLibraryControls && typeof window !== "undefined" && window.innerWidth < 768,
+        compactLayout,
+        isSelectionMode,
       );
     },
     gap: 0,
     overscan: 5,
     initialRect: { width: 0, height: 600 },
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [compactLayout, isSelectionMode, virtualizer]);
 
   const viewSongDoc = useMemo(() => {
     if (!viewSectionsSongId || (type !== "song" && effectiveFilter !== "song" && effectiveFilter !== "all")) return null;
@@ -439,6 +607,17 @@ const FilteredItems = ({
     );
     return doc ?? null;
   }, [viewSectionsSongId, allDocs, effectiveFilter, type]);
+  const songDetailsOpen = Boolean(viewSectionsSongId && viewSongDoc);
+
+  useEffect(() => {
+    onSongDetailsVisibilityChange?.(songDetailsOpen);
+  }, [onSongDetailsVisibilityChange, songDetailsOpen]);
+
+  useEffect(() => {
+    if (isStandaloneSongLibrary && location.pathname === "/song-library/create") {
+      setViewSectionsSongId(null);
+    }
+  }, [isStandaloneSongLibrary, location.pathname]);
   const [customItemForDetails, setCustomItemForDetails] = useState<{
     id: string;
     name: string;
@@ -449,8 +628,6 @@ const FilteredItems = ({
   const viewCustomDocument =
     customDocumentById?.type === "free" ? customDocumentById : null;
 
-  const { db, isMobile = false } = useContext(ControllerInfoContext) || {};
-  const { access, churchId, userId, sessionKind } = useContext(GlobalInfoContext) || {};
   useEffect(() => {
     transferActions?.updateDeletionSessionIdentity({
       db,
@@ -458,14 +635,44 @@ const FilteredItems = ({
     });
   }, [db, transferActions]);
   const { mode } = usePresentationControllerMode();
-  const canMutateLibrary = !isViewOnlyAccess(access);
-  const allowDelete = (showDelete ?? canMutateLibrary) && mode === "edit";
+  const isSelectionContext = usageContext === "selection";
+  const canMutateLibrary = isStandaloneSongLibrary
+    ? canEditSongContent(access)
+    : !isViewOnlyAccess(access);
+  const libraryItemNoun = effectiveFilter === "song"
+    ? "songs"
+    : effectiveFilter === "free"
+      ? "custom items"
+      : effectiveFilter === "timer"
+        ? "timers"
+        : "items";
+  const libraryItemSingular = effectiveFilter === "song"
+    ? "song"
+    : effectiveFilter === "free"
+      ? "custom item"
+      : effectiveFilter === "timer"
+        ? "timer"
+        : "item";
+  const libraryLoadingDescription = effectiveFilter === "song"
+    ? "songs saved on this device"
+    : `${libraryItemNoun} saved on this device`;
+  const allowDelete = isSelectionContext
+    ? false
+    : isStandaloneSongLibrary
+      ? (showDelete ?? canEditSongContent(access))
+      : (showDelete ?? canMutateLibrary) && mode === "edit";
   const outlineOwnerKey = useSelector((state) => state.undoable?.present?.itemList?.outlineOwnerKey);
   const outlineId = useSelector((state) => state.undoable?.present?.itemList?.loadedOutlineId);
-  const showSelectionControls = showLibraryControls && allowDelete && !isLoading;
-  const allowCreateAndExternal = showCreateAndExternal ?? canMutateLibrary;
+  const canStartSelection = showLibraryControls && allowDelete && !isLoading;
+  const showSelectionControls = canStartSelection && isSelectionMode;
+  const allowCreateAndExternal = showCreateAndExternal ??
+    (!isSelectionContext && canMutateLibrary);
   /** Attach mode always shows the primary action even for view-only library access. */
-  const allowAdd = onAddItem ? true : canMutateLibrary;
+  const allowAdd = isSelectionContext
+    ? Boolean(onAddItem)
+    : usageContext === "controller-item-library" &&
+      canMutateLibrary &&
+      getPlatformCapabilities().outputControl;
 
   const searchItems = useMemo(
     () => (rawSearchValue: string, filter: LibraryFilter = effectiveFilter) =>
@@ -484,6 +691,10 @@ const FilteredItems = ({
     if (showSelectionControls) return;
     setSelectionState({ scopeKey: selectionScopeKey, ids: new Set<string>() });
   }, [selectionScopeKey, showSelectionControls]);
+
+  useEffect(() => {
+    if (!canStartSelection) setIsSelectionMode(false);
+  }, [canStartSelection]);
 
   useEffect(() => {
     const currentIds = new Set(filteredList.map((item) => item._id));
@@ -526,11 +737,20 @@ const FilteredItems = ({
 
   // Search effect
   useEffect(() => {
+    const intentChanged = searchIntentRef.current.query !== debouncedSearchValue ||
+      searchIntentRef.current.filter !== effectiveFilter;
+    searchIntentRef.current = { query: debouncedSearchValue, filter: effectiveFilter };
     const results = searchItems(debouncedSearchValue);
-    setSearchResults({ list: results, query: debouncedSearchValue });
+    setSearchResults({
+      list: results,
+      query: debouncedSearchValue,
+      sourceList: list,
+      sourceDocs: allDocs,
+      sourceFilter: effectiveFilter,
+    });
     setIsSearchLoading(false);
-    listScrollRef.current?.scrollTo?.({ top: 0 });
-  }, [debouncedSearchValue, searchItems]);
+    if (intentChanged) listScrollRef.current?.scrollTo?.({ top: 0 });
+  }, [allDocs, debouncedSearchValue, effectiveFilter, list, searchItems]);
 
   const captureDeletionOwner = (): DeletionOwner | null => {
     const identity = transferActions?.getCurrentDeletionSessionIdentity();
@@ -651,13 +871,6 @@ const FilteredItems = ({
 
   const selectedResults = filteredList.filter((item) => selectedItemIds.has(item._id));
   const allResultsSelected = selectedResults.length > 0 && selectedResults.length === filteredList.length;
-  const someResultsSelected = selectedResults.length > 0 && !allResultsSelected;
-  let selectAllChecked: boolean | "indeterminate" = false;
-  if (allResultsSelected) selectAllChecked = true;
-  else if (someResultsSelected) selectAllChecked = "indeterminate";
-  const searchIdentity = searchValue.trim() ? searchValue : "";
-  const searchResultsAreCurrent = !isSearchLoading && filteredSearchValue === searchIdentity;
-
   const startDeletionActivity = (items: ServiceItem[], owner: DeletionOwner) => {
     if (!transferActions || !items.length) return;
     const uniqueItems = [...new Map(items.map((item) => [item._id, item])).values()];
@@ -825,7 +1038,7 @@ const FilteredItems = ({
   const changeSearchValue = (value: string) => {
     if (value !== searchValue) {
       setSelectionState({
-        scopeKey: JSON.stringify([value, effectiveFilter]),
+        scopeKey: "",
         ids: new Set<string>(),
       });
       setDeleteConfirmation(null);
@@ -837,7 +1050,13 @@ const FilteredItems = ({
         searchDebounceTimerRef.current = null;
       }
       setDebouncedSearchValue("");
-      setSearchResults({ list: searchItems("", effectiveFilter), query: "" });
+      setSearchResults({
+        list: searchItems("", effectiveFilter),
+        query: "",
+        sourceList: list,
+        sourceDocs: allDocs,
+        sourceFilter: effectiveFilter,
+      });
       setIsSearchLoading(false);
       listScrollRef.current?.scrollTo?.({ top: 0 });
     }
@@ -864,15 +1083,15 @@ const FilteredItems = ({
     }
   };
 
-  const normalizedExternalSearchValue = searchValue.trim();
-
-  useEffect(() => {
-    setExternalSearchQuery("");
-    setExternalSearchResults([]);
-    setExternalSearchError("");
-  }, [searchValue, effectiveFilter]);
-
   const createSongFromExternalResult = (candidate: NormalizedLrclibTrack) => {
+    if (!canMutateLibrary) return;
+    if (externalSearchResultsOwnerKey !== externalSearchOwnerKeyRef.current) return;
+    const currentDraft = store.getState().createItem;
+    if (hasMeaningfulCreateItemDraft(currentDraft)) {
+      setDraftSeedError("Your current draft is open. Finish or close it before importing another song.");
+      return;
+    }
+    setDraftSeedError("");
     dispatch(
       setCreateItem({
         ...initialCreateItemState,
@@ -883,6 +1102,7 @@ const FilteredItems = ({
         songArtist: candidate.artistName,
         songAlbum: candidate.albumName || "",
         songMetadata: createSongMetadataFromLrclib(candidate),
+        draftOwnerKey: seededDraftOwnerKey,
         lyricsImportCandidates: [],
         lyricsImportError: "",
       }),
@@ -908,10 +1128,10 @@ const FilteredItems = ({
           )}
         >
           <p className="text-xs font-semibold uppercase tracking-wide text-cyan-200/80">
-            External lyrics
+            Online song matches
           </p>
           <p className="text-sm text-gray-400">
-            Matching &ldquo;{externalSearchQuery}&rdquo;
+            Song title matches for &ldquo;{externalSearchQuery}&rdquo;
           </p>
         </div>
       );
@@ -942,23 +1162,63 @@ const FilteredItems = ({
           )}
         >
           <Spinner />
-          <span>Searching external lyrics...</span>
+          <span>Searching online by song title...</span>
         </div>
       );
     }
 
     if (row.kind === "external-error") {
       return (
-        <p
+        <div
           role="listitem"
           className={cn(
-            "px-4 py-3 text-sm text-red-300",
+            "flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm text-red-200",
             alternatingAdminListRowBg(rowIndex),
             getExternalSectionClassName(sectionPosition),
           )}
         >
-          {row.message}
-        </p>
+          <p>{row.message}</p>
+          <Button type="button" variant="tertiary" className="min-h-11" onClick={() => void searchExternalLyrics()}>
+            Retry online search
+          </Button>
+        </div>
+      );
+    }
+
+    if (row.kind === "library-empty") {
+      const emptyTitle = row.state === "unavailable"
+        ? `Your ${libraryItemNoun} are temporarily unavailable.`
+        : row.state === "no-results"
+          ? `No ${libraryItemNoun} match your search.`
+          : `No ${libraryItemNoun} in your library yet.`;
+      const emptyDescription = row.state === "unavailable"
+        ? `Retry the library sync to load your saved ${libraryItemNoun}.`
+        : row.state === "no-results"
+          ? effectiveFilter === "song"
+            ? "Try another title, artist, or lyric."
+            : "Try another search."
+          : allowCreateAndExternal
+            ? effectiveFilter === "song"
+              ? "Create or import your first song."
+              : `Create your first ${libraryItemNoun.replace(/s$/, "")}.`
+            : `Your saved ${libraryItemNoun} will appear here when they are available.`;
+      return (
+        <div
+          role="listitem"
+          className={cn("px-4 py-6 text-center", alternatingAdminListRowBg(rowIndex))}
+        >
+          <p className="text-sm font-medium text-gray-200">{emptyTitle}</p>
+          <p className="mt-1 text-sm text-gray-400">{emptyDescription}</p>
+          {row.state === "unavailable" && onRetryLibrarySync ? (
+            <Button type="button" variant="tertiary" className="mt-3 min-h-11" onClick={onRetryLibrarySync}>
+              Retry library sync
+            </Button>
+          ) : row.state === "no-results" ? (
+            <Button type="button" variant="tertiary" className="mt-3 min-h-11" onClick={() => setSearchValue("")}>
+              Clear search
+            </Button>
+          ) : null}
+        </div>
       );
     }
 
@@ -972,7 +1232,7 @@ const FilteredItems = ({
             getExternalSectionClassName(sectionPosition),
           )}
         >
-          No external matches found.
+          No online song matches found.
         </p>
       );
     }
@@ -986,19 +1246,30 @@ const FilteredItems = ({
           sectionPosition={sectionPosition}
           onCreateSong={createSongFromExternalResult}
           onViewLyrics={setViewExternalLyricsCandidate}
+          canImport={canMutateLibrary}
         />
       );
     }
 
-    return renderFilteredItem(row.item, rowIndex, row.libraryIndex);
+    if (row.kind === "library") {
+      return renderFilteredItem(row.item, rowIndex, row.libraryIndex);
+    }
+    return null;
   };
 
   const renderFilteredItem = (
     item: filteredItemsListType,
     rowIndex: number,
     libraryIndex: number,
-  ) => (
-    <FilteredItem
+  ) => {
+    const songDocument = docsById.get(item._id);
+    const canAttachToPlan = isStandaloneSongLibrary &&
+      Boolean(onAddSongToServicePlan) &&
+      searchResultsAreCurrent &&
+      item.type === "song" &&
+      songDocument?.type === "song";
+    return (
+      <FilteredItem
       key={item._id}
       item={item}
       index={rowIndex}
@@ -1012,9 +1283,11 @@ const FilteredItems = ({
       setItemToBeDeleted={requestSingleDeletion}
       searchValue={filteredSearchValue}
       artistName={songArtistById.get(item._id)}
-      canMutateLibrary={canMutateLibrary}
-      showAddButton={allowAdd}
-      showDelete={allowDelete}
+      songKey={songDocument?.songMetadata?.key}
+      arrangementCount={songDocument?.arrangements?.length}
+      canMutateLibrary={canMutateLibrary && searchResultsAreCurrent}
+      showAddButton={allowAdd && searchResultsAreCurrent}
+      showDelete={allowDelete && searchResultsAreCurrent}
       addButtonLabel={addButtonLabel}
       useDetailsGrid={useDetailsGrid}
       libraryColumns={showLibraryControls}
@@ -1022,11 +1295,15 @@ const FilteredItems = ({
       selected={selectedItemIds.has(item._id)}
       onSelectionChange={(selected) => updateSelection(item._id, selected)}
       auditDisplay={showLibraryControls ? getItemLibraryAuditDisplay(docsById.get(item._id)) : undefined}
+      compactLayout={compactLayout}
+      standaloneLibrary={isSongLibrary}
       onViewDetails={
+        searchResultsAreCurrent &&
         (item.type === "song" || item.type === "free") &&
         (type !== "all" || effectiveFilter === "all" || effectiveFilter === item.type)
           ? () => {
             if (item.type === "song") {
+              setViewSongInitialMode("view");
               setViewSectionsSongId(item._id);
             } else {
               setCustomItemForDetails({ id: item._id, name: item.name });
@@ -1034,25 +1311,48 @@ const FilteredItems = ({
           }
           : undefined
       }
+      onEdit={
+        searchResultsAreCurrent && !isSelectionContext && item.type === "song" && canMutateLibrary
+          ? () => {
+            setViewSongInitialMode("edit");
+            setViewSectionsSongId(item._id);
+          }
+          : undefined
+      }
+      onAddToServicePlan={canAttachToPlan && songDocument
+        ? () => onAddSongToServicePlan?.(songDocument)
+        : undefined}
       viewDetailsAriaLabel={`View ${item.type === "song" ? "song" : "custom item"} details for ${item.name}`}
       libraryIndex={libraryIndex}
-    />
-  );
+      />
+    );
+  };
 
   const searchExternalLyrics = async () => {
     if (!normalizedExternalSearchValue) {
-      setExternalSearchError("Enter lyrics to search first.");
+      setExternalSearchError("Enter a song title to search online.");
       return;
     }
+
+    const requestId = ++externalSearchRequestIdRef.current;
+    const ownerKey = externalSearchOwnerKeyRef.current;
 
     const cacheKey = normalizedExternalSearchValue.toLowerCase();
     const cachedResults = externalSearchCacheRef.current.get(cacheKey);
 
     setExternalSearchError("");
     setExternalSearchQuery(normalizedExternalSearchValue);
+    setExternalSearchResultsOwnerKey(ownerKey);
 
     if (cachedResults) {
       setExternalSearchResults(cachedResults);
+      setIsExternalSearchLoading(false);
+      return;
+    }
+
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      setExternalSearchResults([]);
+      setExternalSearchError("You're offline. You can still search your downloaded songs. Reconnect to search online.");
       setIsExternalSearchLoading(false);
       return;
     }
@@ -1065,29 +1365,76 @@ const FilteredItems = ({
         trackName: normalizedExternalSearchValue,
       });
       externalSearchCacheRef.current.set(cacheKey, results);
+      if (requestId !== externalSearchRequestIdRef.current ||
+        ownerKey !== externalSearchOwnerKeyRef.current) return;
       setExternalSearchResults(results);
+      setExternalSearchResultsOwnerKey(ownerKey);
     } catch (error) {
       console.error("External lyrics search failed:", error);
+      if (requestId !== externalSearchRequestIdRef.current ||
+        ownerKey !== externalSearchOwnerKeyRef.current) return;
       setExternalSearchResults([]);
-      setExternalSearchError("Could not search external lyrics right now.");
+      setExternalSearchResultsOwnerKey(ownerKey);
+      setExternalSearchError(
+        typeof navigator !== "undefined" && navigator.onLine === false
+          ? "You're offline. You can still search your downloaded songs. Reconnect to search online."
+          : "Online search is unavailable right now. Retry without changing your search.",
+      );
     } finally {
-      setIsExternalSearchLoading(false);
+      if (requestId === externalSearchRequestIdRef.current &&
+        ownerKey === externalSearchOwnerKeyRef.current) {
+        setIsExternalSearchLoading(false);
+      }
     }
   };
 
   const changeLibraryFilter = (filter: LibraryFilter) => {
     if (filter === effectiveFilter) return;
-    setSelectionState({ scopeKey: JSON.stringify([searchValue, filter]), ids: new Set<string>() });
+    setSelectionState({ scopeKey: "", ids: new Set<string>() });
     setDeleteConfirmation(null);
     onLibraryFilterChange?.(filter);
-    setSearchResults({ list: searchItems(searchValue, filter), query: searchValue });
+    setSearchResults({
+      list: searchItems(searchValue, filter),
+      query: searchValue,
+      sourceList: list,
+      sourceDocs: allDocs,
+      sourceFilter: filter,
+    });
     setDebouncedSearchValue(searchValue);
     setIsSearchLoading(false);
     listScrollRef.current?.scrollTo?.({ top: 0 });
   };
   const createLabel = getCreateLabel(type, effectiveFilter, label);
-  const createLink =
-    type === "all" && effectiveFilter === "all"
+  const isSongLibrary = usageContext === "standalone-song-library";
+  let defaultCreateActionLabel = `New ${createLabel}`;
+  if (createLabel === "song") defaultCreateActionLabel = "New song";
+  if (isSongLibrary) defaultCreateActionLabel = "Create song";
+  const createActionLabel = createButtonLabel ?? defaultCreateActionLabel;
+  const createButtonText = createButtonLabel ?? (
+    isSongLibrary || !compactLayout ? createActionLabel : "New"
+  );
+  const mobileSortValue = sortOverride
+    ? `${sortOverride}:${sortDirection}`
+    : "default";
+  const mobileSortLabel = (() => {
+    if (!sortOverride) return searchValue.trim() ? "Relevance" : "Name";
+    if (sortOverride === "relevance") return "Relevance";
+    if (sortOverride === "updatedAt") {
+      return sortDirection === "ascending" ? "Oldest updated" : "Newest updated";
+    }
+    if (sortOverride === "updatedBy") {
+      return sortDirection === "ascending" ? "Updated by A–Z" : "Updated by Z–A";
+    }
+    return sortDirection === "ascending" ? "Name A–Z" : "Name Z–A";
+  })();
+  const hasLyricMatches = Boolean(
+    searchValue.trim() &&
+    searchResultsAreCurrent &&
+    filteredList.some((item) => item.matchedWords),
+  );
+  const createLink = isSongLibrary
+    ? "/song-library/create"
+    : type === "all" && effectiveFilter === "all"
       ? `${controllerBasePath}/create`
       : `${controllerBasePath}/create?type=${type === "all" ? effectiveFilter : type}&name=${encodeURI(searchValue)}`;
   const confirmationItemCount = deleteConfirmation?.items.length ?? 0;
@@ -1103,6 +1450,11 @@ const FilteredItems = ({
         className,
       )}
     >
+      {draftSeedError ? (
+        <p className="mx-2 rounded-md border border-amber-300/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100" role="alert">
+          {draftSeedError}
+        </p>
+      ) : null}
       <DeleteModal
         isOpen={!!deleteConfirmation}
         onClose={() => setDeleteConfirmation(null)}
@@ -1117,7 +1469,16 @@ const FilteredItems = ({
         song={viewSongDoc}
         isOpen={Boolean(viewSectionsSongId && viewSongDoc)}
         searchHighlight={filteredSearchValue}
-        onClose={() => setViewSectionsSongId(null)}
+        initialMode={viewSongInitialMode}
+        allowEditing={!isSelectionContext && canEditSongContent(access)}
+        standaloneLibrary={isStandaloneSongLibrary}
+        onAddToServicePlan={isStandaloneSongLibrary && onAddSongToServicePlan
+          ? onAddSongToServicePlan
+          : undefined}
+        onClose={() => {
+          setViewSongInitialMode("view");
+          setViewSectionsSongId(null);
+        }}
       />
       <ServicePlanCustomDocumentPreviewDialog
         document={viewCustomDocument}
@@ -1138,29 +1499,56 @@ const FilteredItems = ({
       {!hideHeading ? (
         <h2 className="mb-2 w-full text-center text-2xl">{heading}</h2>
       ) : null}
-      {isLoading && (
-        <h3 className="text-lg text-center">{heading} are loading...</h3>
-      )}
       <div className="mb-2 flex w-full flex-col justify-center gap-2 sm:mb-3 sm:flex-row">
         <SongSearchInput
           value={searchValue}
           disabled={isLoading}
           onChange={changeSearchValue}
-          label="Search"
+          label={isStandaloneSongLibrary ? "Search songs" : "Search"}
           labelClassName={searchLabelClassName}
           inputClassName={searchInputClassName}
           className="text-base flex w-full flex-1 gap-2 items-center sm:max-w-2xl"
-          placeholder=""
-          showSearchIconWhenEmpty={false}
+          placeholder="Search titles, artists, or lyrics"
+          showSearchIconWhenEmpty
         />
-        <Button
-          disabled={!searchValue}
-          onClick={() => updateShowWords(!showWords)}
-          svg={WholeWord}
-        >
-          {showWords ? "Hide" : "Show"} All{" "}
-        </Button>
+        {hasLyricMatches ? (
+          <Button
+            type="button"
+            variant="tertiary"
+            className="min-h-11 shrink-0"
+            aria-expanded={showWords}
+            onClick={() => updateShowWords(!showWords)}
+            svg={WholeWord}
+          >
+            {showWords ? "Hide lyrics" : "Show lyrics"}
+          </Button>
+        ) : null}
       </div>
+      {searchResultsAreCurrent && !isLoading ? (
+        <p className="mb-2 px-1 text-xs text-gray-400" role="status" aria-live="polite">
+          {filteredList.length} {filteredList.length === 1 ? libraryItemSingular : libraryItemNoun}
+          {searchValue.trim()
+            ? filteredList.length === 1 ? " matches your search" : " match your search"
+            : " in this library"}
+        </p>
+      ) : null}
+      {isBackgroundSyncing ? (
+        <p className="mb-2 rounded-md border border-cyan-300/20 bg-cyan-500/5 px-3 py-2 text-sm text-cyan-100" role="status" aria-live="polite">
+          {typeof navigator !== "undefined" && navigator.onLine === false
+            ? `Showing ${libraryLoadingDescription}. WorshipSync will reconnect to sync.`
+            : `Showing saved ${libraryItemNoun} while WorshipSync syncs in the background.`}
+        </p>
+      ) : null}
+      {libraryError && listForFilter.length > 0 ? (
+        <p className="mb-2 rounded-md border border-amber-300/25 bg-amber-500/5 px-3 py-2 text-sm text-amber-100" role="status">
+          Your saved {libraryItemNoun} are available. Library sync will retry in the background.
+        </p>
+      ) : null}
+      {isStandaloneSongLibrary && !canMutateLibrary ? (
+        <p className="mb-2 rounded-md border border-gray-500/30 bg-gray-500/5 px-3 py-2 text-sm text-gray-300" role="status">
+          Read-only access. You can browse song details; editing is unavailable.
+        </p>
+      ) : null}
       {type === "all" && onLibraryFilterChange ? (
         <div
           role="group"
@@ -1197,45 +1585,49 @@ const FilteredItems = ({
           {deletionNotice}
         </p>
       ) : null}
-      {allowCreateAndExternal ? (
-        <div className="mb-2 flex flex-col gap-3">
-          <section className="text-sm flex flex-wrap gap-2 items-center justify-center">
-            <p>Can't find what you're looking for?</p>
-            {onCreateNew ? (
+      {allowCreateAndExternal || showExternalSearch ? (
+        <div className="mb-2 flex flex-col gap-2">
+          {allowCreateAndExternal && usageContext === "selection" && onCreateNew ? (
+            <p className="text-center text-sm text-gray-300 sm:text-left">
+              Can&apos;t find what you&apos;re looking for?
+            </p>
+          ) : null}
+          <section className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+            {allowCreateAndExternal && onCreateNew ? (
               <Button
-                variant="secondary"
-                className="relative"
+                variant="primary"
+                className="min-h-11 relative"
                 svg={FilePlus}
-                color="#84cc16"
+                aria-label={createActionLabel}
                 onClick={onCreateNew}
               >
-                Create a new {createLabel}
+                {createButtonText}
               </Button>
-            ) : (
+            ) : allowCreateAndExternal ? (
               <Button
-                variant="secondary"
-                className="relative"
+                variant="primary"
+                className="min-h-11 relative"
                 svg={FilePlus}
-                color="#84cc16"
                 component="link"
                 to={createLink}
-                aria-label={`Create a new ${createLabel}`}
+                aria-label={createActionLabel}
               >
-                Create a new {createLabel}
+                {createButtonText}
               </Button>
-            )}
-            {showExternalSearch && (
+            ) : null}
+            {showExternalSearch ? (
               <Button
                 variant="tertiary"
-                className="relative"
+                className="min-h-11 relative"
                 svg={Search}
                 color="#22d3ee"
+                aria-label="Search online by song title"
                 onClick={searchExternalLyrics}
                 disabled={!normalizedExternalSearchValue || isExternalSearchLoading}
               >
-                {isExternalSearchLoading ? "Searching..." : "Search external lyrics"}
+                {isExternalSearchLoading ? "Searching online..." : "Search online by title"}
               </Button>
-            )}
+            ) : null}
           </section>
         </div>
       ) : null}
@@ -1243,106 +1635,182 @@ const FilteredItems = ({
         <div className="mb-2 px-1 sm:px-2">{pinnedTopContent}</div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {isSearchLoading && (
+        {(isSearchLoading || !searchResultsAreCurrent) && filteredList.length > 0 && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-gray-800/35">
-            <Spinner />
+            <span className="flex items-center gap-2 rounded bg-gray-900/90 px-3 py-2 text-sm text-gray-200">
+              <Spinner /> Updating song results...
+            </span>
           </div>
         )}
         {showLibraryControls && !isLoading ? (
-          <div
-            className={cn(
-              "mx-1 grid items-center gap-1 overflow-y-hidden border-b border-gray-700 bg-gray-950 px-4 py-1 text-gray-300 [scrollbar-gutter:stable] sm:mx-2",
-              showSelectionControls
-                ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
-                : FILTERED_LIBRARY_GRID_COLUMNS,
-            )}
-            style={
-              libraryScrollbarGutterWidth > 0
-                ? { clipPath: `inset(0 ${libraryScrollbarGutterWidth}px 0 0)` }
-                : undefined
-            }
-            role="group"
-            aria-label="Sort library results by column"
-          >
-            {showSelectionControls ? (
-              <Checkbox
-                label="Select all results"
-                hideLabel
-                checked={selectAllChecked}
-                disabled={!searchResultsAreCurrent || filteredList.length === 0}
-                onCheckedChange={(checked) => setSelectionState({
-                  scopeKey: selectionScopeKey,
-                  ids: checked
-                    ? new Set(filteredList.map((item) => item._id))
-                    : new Set<string>(),
-                })}
-                className="col-start-1 row-start-1 justify-self-center"
-              />
-            ) : null}
-            <span
-              className={cn(
-                "col-start-1 flex items-center justify-center",
-                showSelectionControls && "col-start-2",
-              )}
-              role="img"
-              aria-label="Type"
-              title="Type"
-            >
-              <Tag size={14} aria-hidden="true" />
-            </span>
-            <SortableColumnButton
-              label="Name"
-              ariaLabel={sortOverride === "name" ? `Name, sorted ${sortDirection}` : "Sort by Name"}
-              direction={sortOverride === "name" ? sortDirection : undefined}
-              onClick={() => changeLibrarySort("name")}
-            />
-            <SortableColumnButton
-              label="Updated"
-              ariaLabel={sortOverride === "updatedAt" ? `Updated, sorted ${sortDirection}` : "Sort by Updated"}
-              direction={sortOverride === "updatedAt" ? sortDirection : undefined}
-              onClick={() => changeLibrarySort("updatedAt")}
-            />
-            <SortableColumnButton
-              label="Updated by"
-              ariaLabel={sortOverride === "updatedBy" ? `Updated by, sorted ${sortDirection}` : "Sort by Updated by"}
-              direction={sortOverride === "updatedBy" ? sortDirection : undefined}
-              onClick={() => changeLibrarySort("updatedBy")}
-            />
-            {showSelectionControls ? (
-              <div
-                className="col-start-3 col-span-3 row-start-2 flex min-w-0 items-center justify-end gap-2 md:col-start-6 md:col-span-1 md:row-start-1 md:gap-3"
-                role="group"
-                aria-label="Selected item actions"
-              >
+          <>
+            <div className="mx-1 flex flex-wrap items-center gap-2 border-b border-gray-700 px-2 py-2 text-gray-200 sm:mx-2 sm:px-4">
+              {compactLayout ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="tertiary"
+                      svg={ArrowUpDown}
+                      className="min-h-11 max-w-full"
+                      aria-label="Sort library results"
+                    >
+                      {mobileSortLabel}
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start">
+                    <DropdownMenuRadioGroup
+                      value={mobileSortValue}
+                      onValueChange={(value) => {
+                        if (value === "default") {
+                          setLibrarySort(null);
+                          return;
+                        }
+                        const [field, direction] = value.split(":") as [
+                          ItemLibrarySortField,
+                          ItemLibrarySortDirection,
+                        ];
+                        setLibrarySort(field, direction);
+                      }}
+                    >
+                      <DropdownMenuRadioItem value="default">Default order</DropdownMenuRadioItem>
+                      {searchValue.trim() ? (
+                        <DropdownMenuRadioItem value="relevance:descending">Relevance</DropdownMenuRadioItem>
+                      ) : null}
+                      <DropdownMenuRadioItem value="name:ascending">Name A–Z</DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="name:descending">Name Z–A</DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="updatedAt:descending">Newest updated</DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="updatedAt:ascending">Oldest updated</DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="updatedBy:ascending">Updated by A–Z</DropdownMenuRadioItem>
+                      <DropdownMenuRadioItem value="updatedBy:descending">Updated by Z–A</DropdownMenuRadioItem>
+                    </DropdownMenuRadioGroup>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : null}
+              {canStartSelection && !isSelectionMode ? (
                 <Button
                   type="button"
                   variant="tertiary"
-                  color="red"
-                  className={cn(
-                    "min-h-7 whitespace-nowrap",
-                    selectedResults.length === 0 && "invisible",
-                  )}
-                  padding="px-2 py-1"
-                  svg={Trash2}
-                  disabled={!searchResultsAreCurrent || selectedResults.length === 0}
-                  onClick={requestBulkDeletion}
+                  className="min-h-11 ml-auto"
+                  onClick={() => setIsSelectionMode(true)}
                 >
-                  Delete selected ({selectedResults.length})
+                  Select
                 </Button>
+              ) : null}
+              {showSelectionControls ? (
+                <div className="flex w-full flex-wrap items-center gap-2" role="group" aria-label="Selection actions">
+                  <span className="text-sm text-gray-300" role="status" aria-live="polite">
+                    {selectedResults.length} selected
+                  </span>
+                  <Button
+                    type="button"
+                    variant="tertiary"
+                    className="min-h-11"
+                    disabled={!searchResultsAreCurrent || filteredList.length === 0 || allResultsSelected}
+                    onClick={() => setSelectionState({
+                      scopeKey: selectionScopeKey,
+                      ids: new Set(filteredList.map((item) => item._id)),
+                    })}
+                  >
+                    Select all
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="tertiary"
+                    className="min-h-11"
+                    disabled={selectedResults.length === 0}
+                    onClick={() => setSelectionState({ scopeKey: selectionScopeKey, ids: new Set<string>() })}
+                  >
+                    Clear selection
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    className="min-h-11"
+                    disabled={!searchResultsAreCurrent || selectedResults.length === 0}
+                    onClick={requestBulkDeletion}
+                  >
+                    Delete selected ({selectedResults.length})
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="tertiary"
+                    className="min-h-11 ml-auto"
+                    onClick={() => setIsSelectionMode(false)}
+                  >
+                    Done
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+            {!compactLayout ? (
+              <div
+                className={cn(
+                  "mx-1 grid items-center gap-2 overflow-y-hidden border-b border-gray-700 bg-gray-950 px-4 py-2 text-gray-300 [scrollbar-gutter:stable] sm:mx-2",
+                  isSelectionMode
+                    ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
+                    : FILTERED_LIBRARY_GRID_COLUMNS,
+                )}
+                style={
+                  libraryScrollbarGutterWidth > 0
+                    ? { clipPath: `inset(0 ${libraryScrollbarGutterWidth}px 0 0)` }
+                    : undefined
+                }
+                role="group"
+                aria-label="Sort library results by column"
+              >
+                {isSelectionMode ? <span className="col-start-1" aria-hidden="true" /> : null}
+                <span
+                  className={cn("flex items-center justify-center", isSelectionMode ? "col-start-2" : "col-start-1")}
+                  role="img"
+                  aria-label="Type"
+                  title="Type"
+                >
+                  <Tag size={14} aria-hidden="true" />
+                </span>
+                <SortableColumnButton
+                  label="Name"
+                  ariaLabel={sortOverride === "name" ? `Name, sorted ${sortDirection}` : "Sort by Name"}
+                  direction={sortOverride === "name" ? sortDirection : undefined}
+                  onClick={() => changeLibrarySort("name")}
+                />
+                <SortableColumnButton
+                  label="Updated"
+                  ariaLabel={sortOverride === "updatedAt" ? `Updated, sorted ${sortDirection}` : "Sort by Updated"}
+                  direction={sortOverride === "updatedAt" ? sortDirection : undefined}
+                  onClick={() => changeLibrarySort("updatedAt")}
+                />
+                <SortableColumnButton
+                  label="Updated by"
+                  ariaLabel={sortOverride === "updatedBy" ? `Updated by, sorted ${sortDirection}` : "Sort by Updated by"}
+                  direction={sortOverride === "updatedBy" ? sortDirection : undefined}
+                  onClick={() => changeLibrarySort("updatedBy")}
+                />
+                <span aria-hidden="true" />
               </div>
-            ) : (
-              <span aria-hidden="true" />
-            )}
-          </div>
+            ) : null}
+          </>
         ) : null}
         <div
           ref={listScrollRef}
           data-testid="filtered-items-results"
           className="scrollbar-variable min-h-0 w-full flex-1 overflow-y-auto px-1 [scrollbar-gutter:stable] sm:px-2"
           role="list"
-          aria-busy={isSearchLoading || filteredSearchValue !== searchIdentity}
+          aria-busy={isSearchLoading || !searchResultsAreCurrent}
           data-search-query={filteredSearchValue}
         >
+          {isLoading ? (
+            <div className="flex min-h-40 items-center justify-center gap-2 px-4 py-8 text-sm text-gray-300" role="status" aria-live="polite">
+              <Spinner />
+              <span>Loading saved songs...</span>
+            </div>
+          ) : null}
+          {!isLoading && !searchResultsAreCurrent && filteredList.length === 0 ? (
+            <div className="flex min-h-32 items-center justify-center gap-2 px-4 py-8 text-sm text-gray-300" role="status" aria-live="polite">
+              <Spinner />
+              <span>Updating saved song results...</span>
+            </div>
+          ) : null}
           <div
             className="relative"
             style={{ height: virtualizer.getTotalSize() }}

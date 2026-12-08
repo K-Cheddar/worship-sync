@@ -150,6 +150,8 @@ const LyrcisBox = memo(
             className="ml-auto"
             variant="tertiary"
             svg={Trash2}
+            aria-label={`Delete ${lyric.name || lyric.type} lyrics section`}
+            title="Delete lyrics section"
             onClick={() => {
               onDelete(index);
             }}
@@ -161,8 +163,13 @@ const LyrcisBox = memo(
         >
           <TextArea
             ref={wordsRef}
+            label={`Lyrics for ${lyric.name || lyric.type}`}
             hideLabel
             className="lg:h-[30vh]"
+            textareaClassName={cn(
+              "min-h-36 leading-relaxed",
+              isMobile ? "text-base" : "text-sm",
+            )}
             data-ignore-undo="true"
             value={lyric.words}
             autoResize={isMobile}

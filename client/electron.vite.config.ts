@@ -6,7 +6,8 @@ import fs from "fs";
 
 export default defineConfig(({ mode }) => {
   const isDev = mode === "development";
-  const enableSentryUpload = Boolean(process.env.SENTRY_AUTH_TOKEN);
+  const disableSentryUpload = process.env.SENTRY_UPLOAD_DISABLED === "1";
+  const enableSentryUpload = Boolean(process.env.SENTRY_AUTH_TOKEN) && !disableSentryUpload;
   const rendererPlugins = [react()];
   if (enableSentryUpload) {
     rendererPlugins.push(sentryVitePlugin({

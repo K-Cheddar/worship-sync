@@ -1,7 +1,9 @@
 import type { DBItem, DBItemListDetails, DBItemLists } from "../types";
+import { isCapacitorNative } from "./environment";
 
 export const BIBLE_ITEM_CLEANUP_GRACE_PERIOD_MS = 60 * 60 * 1000;
 export const MAX_BIBLE_ITEM_CLEANUP_RETRY_DELAY_MS = 2_147_483_647;
+const NATIVE_BIBLE_CLEANUP_BATCH_SIZE = 16;
 
 type DeleteUnusedBibleItemsOptions = {
   db: PouchDB.Database;
@@ -133,58 +135,67 @@ export const deleteUnusedBibleItems = async ({
       }
       if (bibleById.size === 0) return { deleted: 0, retryAfterMs: null };
 
-      const inventory = (await db.allDocs({
-        keys: [...outlineIds, ...bibleById.keys()],
-        include_docs: true,
-        update_seq: true,
-      })) as {
-        rows: Array<{ id?: string; doc?: unknown }>;
-        update_seq?: unknown;
-      };
-      if (
-        !Array.isArray(inventory.rows) ||
-        inventory.rows.length !== outlineIds.length + bibleById.size ||
-        inventory.update_seq === undefined
-      ) {
-        return null;
-      }
-
-      const expectedIds = new Set([...outlineIds, ...bibleById.keys()]);
+      const keys = [...outlineIds, ...bibleById.keys()];
+      const expectedIds = new Set(keys);
+      if (expectedIds.size !== keys.length) return null;
+      const outlineIdSet = new Set(outlineIds);
       const seenRowIds = new Set<string>();
-      const docsById = new Map<string, Record<string, unknown>>();
-      for (const row of inventory.rows) {
-        const rowId =
-          typeof row.id === "string"
-            ? row.id
-            : typeof (row as { key?: unknown }).key === "string"
-              ? (row as { key: string }).key
-              : null;
-        if (!rowId || !expectedIds.has(rowId) || seenRowIds.has(rowId)) return null;
-        seenRowIds.add(rowId);
-        if (!row.doc || typeof row.doc !== "object") continue;
-        const doc = row.doc as Record<string, unknown>;
-        if (doc._id !== rowId) return null;
-        docsById.set(rowId, doc);
-      }
-      if (seenRowIds.size !== expectedIds.size) return null;
-
+      const seenOutlineDocs = new Set<string>();
       const referencedIds = new Set<string>();
-      for (const outlineId of outlineIds) {
-        const outline = docsById.get(outlineId) as DBItemListDetails | undefined;
-        if (!outline || outline._id !== outlineId || !Array.isArray(outline.items)) {
+      const bibleDocsById = new Map<string, Record<string, unknown>>();
+      const batchSize = isCapacitorNative() ? NATIVE_BIBLE_CLEANUP_BATCH_SIZE : keys.length;
+      let inventoryUpdateSequence: unknown;
+      for (let offset = 0; offset < keys.length; offset += batchSize) {
+        const pageKeys = keys.slice(offset, offset + batchSize);
+        const page = (await db.allDocs({
+          keys: pageKeys,
+          include_docs: true,
+          update_seq: true,
+        })) as {
+          rows: Array<{ id?: string; key?: string; doc?: unknown }>;
+          update_seq?: unknown;
+        };
+        if (!Array.isArray(page.rows) || page.rows.length !== pageKeys.length || page.update_seq === undefined) {
           return null;
         }
-        for (const item of outline.items) {
-          if (!item || typeof item._id !== "string" || !item._id) return null;
-          referencedIds.add(item._id);
+        if (inventoryUpdateSequence === undefined) {
+          inventoryUpdateSequence = page.update_seq;
+        } else if (
+          JSON.stringify(inventoryUpdateSequence) !== JSON.stringify(page.update_seq)
+        ) {
+          return null;
+        }
+        for (const row of page.rows) {
+          const rowId = typeof row.id === "string"
+            ? row.id
+            : typeof row.key === "string"
+              ? row.key
+              : null;
+          if (!rowId || !expectedIds.has(rowId) || seenRowIds.has(rowId)) return null;
+          seenRowIds.add(rowId);
+          if (!row.doc || typeof row.doc !== "object") continue;
+          const doc = row.doc as Record<string, unknown>;
+          if (doc._id !== rowId) return null;
+          if (outlineIdSet.has(rowId)) {
+            const outline = doc as DBItemListDetails;
+            if (!Array.isArray(outline.items)) return null;
+            seenOutlineDocs.add(rowId);
+            for (const item of outline.items) {
+              if (!item || typeof item._id !== "string" || !item._id) return null;
+              referencedIds.add(item._id);
+            }
+          }
+          if (bibleById.has(rowId)) bibleDocsById.set(rowId, doc);
         }
       }
+      if (seenRowIds.size !== expectedIds.size) return null;
+      if (seenOutlineDocs.size !== outlineIds.length) return null;
 
       const now = Date.now();
       let retryAfterMs: number | null = null;
       const candidates: Array<{ _id: string; _rev: string; _deleted: true }> = [];
       for (const id of bibleById.keys()) {
-        const persisted = docsById.get(id) as DBItem | undefined;
+        const persisted = bibleDocsById.get(id) as DBItem | undefined;
         if (!persisted) continue;
         if (
           persisted._id !== id ||
@@ -213,25 +224,31 @@ export const deleteUnusedBibleItems = async ({
       if (currentLists?._rev !== lists._rev || !canRun()) return null;
       const currentInfo = await db.info();
       if (
-        JSON.stringify(currentInfo.update_seq) !== JSON.stringify(inventory.update_seq) ||
+        JSON.stringify(currentInfo.update_seq) !== JSON.stringify(inventoryUpdateSequence) ||
         !canRun()
       ) {
         return null;
       }
 
-      const results = await db.bulkDocs(candidates);
-      if (
-        results.length !== candidates.length ||
-        results.some(
-          (result) =>
-            !("ok" in result) ||
-            result.ok !== true ||
-            ("error" in result && result.error),
-        )
-      ) {
-        return null;
+      const writeBatchSize = isCapacitorNative() ? NATIVE_BIBLE_CLEANUP_BATCH_SIZE : candidates.length;
+      let deleted = 0;
+      for (let offset = 0; offset < candidates.length; offset += writeBatchSize) {
+        if (!canRun()) return null;
+        const results = await db.bulkDocs(candidates.slice(offset, offset + writeBatchSize));
+        if (
+          results.length !== Math.min(writeBatchSize, candidates.length - offset) ||
+          results.some(
+            (result) =>
+              !("ok" in result) ||
+              result.ok !== true ||
+              ("error" in result && result.error),
+          )
+        ) {
+          return null;
+        }
+        deleted += results.length;
       }
-      return { deleted: results.length, retryAfterMs };
+      return { deleted, retryAfterMs };
     } catch {
       // Missing, unreadable, or malformed outline inventory must never delete.
       return null;

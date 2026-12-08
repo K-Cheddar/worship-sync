@@ -14,6 +14,7 @@ import {
 import RemoveParentheticalsToggle from "../../components/RemoveParentheticalsToggle/RemoveParentheticalsToggle";
 import TextArea from "../../components/TextArea/TextArea";
 import { removeParentheticalPhrases } from "../../utils/itemUtil";
+import Modal from "../../components/Modal/Modal";
 
 type LyricSectionToolsProps = {
   addNewSectionsToSongOrder: boolean;
@@ -23,6 +24,8 @@ type LyricSectionToolsProps = {
   onAddMultipleSections: (text: string) => void;
   /** One-row trigger; full tools show when expanded (use on small screens). */
   collapsible?: boolean;
+  isMobile?: boolean;
+  disabled?: boolean;
 };
 
 const sectionTypeOptions = sortList(sectionTypes).map((type) => ({
@@ -41,6 +44,8 @@ const LyricSectionTools = ({
   onOpenImportDrawer,
   onAddMultipleSections,
   collapsible = false,
+  isMobile = false,
+  disabled = false,
 }: LyricSectionToolsProps) => {
   const [addSectionPopoverOpen, setAddSectionPopoverOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -56,7 +61,7 @@ const LyricSectionTools = ({
   const expandablePanelId = useId();
 
   const handleAddMultipleSections = () => {
-    if (!multipleLyricsText.trim()) return;
+    if (disabled || !multipleLyricsText.trim()) return;
     const text = removeParentheticals
       ? removeParentheticalPhrases(multipleLyricsText)
       : multipleLyricsText;
@@ -67,7 +72,7 @@ const LyricSectionTools = ({
   };
 
   const handleAddSection = (sectionType: string) => {
-    if (!sectionType) return;
+    if (disabled || !sectionType) return;
     onAddEmptySection(sectionType);
     setAddSectionPopoverOpen(false);
   };
@@ -87,6 +92,7 @@ const LyricSectionTools = ({
             value={addNewSectionsToSongOrder}
             onChange={onAddNewSectionsToSongOrderChange}
             aria-describedby={songOrderDescriptionId}
+            disabled={disabled}
           />
         </div>
         <p
@@ -112,12 +118,13 @@ const LyricSectionTools = ({
               color="#22d3ee"
               className="w-full justify-center rounded-md border border-gray-500"
               aria-label="Add empty section"
+              disabled={disabled}
             >
               Add empty section
             </Button>
           </PopoverTrigger>
           <PopoverContent
-            side="right"
+            side={isMobile ? "bottom" : "right"}
             align="start"
             sideOffset={8}
             className="w-48 border border-gray-600 bg-gray-800 p-2 text-white shadow-lg"
@@ -128,6 +135,7 @@ const LyricSectionTools = ({
                 <button
                   key={option.value}
                   type="button"
+                  disabled={disabled}
                   className={cn(
                     "cursor-pointer rounded px-2 py-1.5 text-left text-sm text-white hover:brightness-110",
                     option.className,
@@ -146,6 +154,7 @@ const LyricSectionTools = ({
           svg={Layers}
           color="#22d3ee"
           className="w-full justify-center rounded-md border border-gray-500"
+          disabled={disabled}
           onClick={() => {
             if (multipleSectionsOpen) {
               floatingWindowRef.current?.restore();
@@ -164,7 +173,45 @@ const LyricSectionTools = ({
         >
           Add lyric sections
         </Button>
-        {multipleSectionsOpen && (
+        {multipleSectionsOpen && isMobile ? (
+          <Modal
+            isOpen
+            onClose={() => {
+              setMultipleSectionsOpen(false);
+              setMultipleLyricsText("");
+              setRemoveParentheticals(false);
+            }}
+            title="Create sections from lyrics"
+            size="md"
+            contentClassName="max-h-[85dvh]"
+          >
+            <fieldset disabled={disabled} className="m-0 flex max-h-[70dvh] min-h-0 flex-col overflow-y-auto border-0 p-0">
+              <TextArea
+                ref={textareaRef}
+                textareaClassName="min-h-48 flex-1 overflow-y-auto rounded-md text-base"
+                className="min-h-0 flex-1"
+                label="Lyrics"
+                description="Paste lyrics here."
+                value={multipleLyricsText}
+                onChange={(val) => setMultipleLyricsText(val as string)}
+              />
+              <RemoveParentheticalsToggle
+                className="mt-2 shrink-0"
+                value={removeParentheticals}
+                onChange={setRemoveParentheticals}
+                description='Drops ad-libs like "(Only You)" from the pasted lyrics when sections are added.'
+              />
+              <Button
+                variant="primary"
+                className="mt-2 min-h-11 w-full shrink-0 justify-center"
+                onClick={handleAddMultipleSections}
+                disabled={disabled || !multipleLyricsText.trim()}
+              >
+                Add sections
+              </Button>
+            </fieldset>
+          </Modal>
+        ) : multipleSectionsOpen ? (
           <FloatingWindow
             ref={floatingWindowRef}
             title="Create sections from lyrics"
@@ -178,6 +225,7 @@ const LyricSectionTools = ({
             defaultPosition={multipleSectionsPosition}
             contentClassName="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
+            <fieldset disabled={disabled} className="m-0 flex min-h-0 flex-1 flex-col border-0 p-0">
             <TextArea
               ref={textareaRef}
               textareaClassName="min-h-0 flex-1 overflow-y-auto rounded-md text-sm"
@@ -197,18 +245,20 @@ const LyricSectionTools = ({
               variant="primary"
               className="mt-2 w-full shrink-0 justify-center"
               onClick={handleAddMultipleSections}
-              disabled={!multipleLyricsText.trim()}
+              disabled={disabled || !multipleLyricsText.trim()}
             >
               Add sections
             </Button>
+            </fieldset>
           </FloatingWindow>
-        )}
+        ) : null}
         <Button
           onClick={onOpenImportDrawer}
           variant="primary"
           svg={BookCopy}
           color="#22d3ee"
           className="w-full justify-center rounded-md border border-gray-500"
+          disabled={disabled}
         >
           Import from song
         </Button>
@@ -218,23 +268,19 @@ const LyricSectionTools = ({
 
   if (collapsible) {
     return (
-      <div className="shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black/35 shadow-sm">
+      <div className="shrink-0">
         <button
           type="button"
-          className="flex min-h-12 w-full touch-manipulation items-center justify-between gap-2 px-3 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/40"
+          disabled={disabled}
+          className="flex min-h-10 w-full touch-manipulation items-center justify-between gap-2 rounded-md border border-gray-600 bg-gray-900/70 px-3 py-1.5 text-left text-sm font-medium text-gray-100 outline-none hover:bg-gray-800 focus-visible:ring-2 focus-visible:ring-cyan-500/40"
           aria-expanded={expanded}
           aria-controls={expandablePanelId}
+          aria-label="Add section"
           onClick={() => setExpanded((open) => !open)}
         >
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-semibold text-gray-100">
-              Section tools
-            </span>
-            <span className="block truncate text-xs text-gray-400">
-              {expanded
-                ? "Tap to hide"
-                : "Add sections, import, song order"}
-            </span>
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            <Plus className="size-4 shrink-0 text-cyan-300" aria-hidden />
+            <span>Add section</span>
           </span>
           <ChevronDown
             className={cn(
@@ -247,11 +293,8 @@ const LyricSectionTools = ({
         {expanded ? (
           <div
             id={expandablePanelId}
-            className="flex flex-col gap-3 border-t border-white/10 p-3"
+            className="mt-2 flex flex-col gap-2 rounded-md border border-white/10 bg-black/30 p-2"
           >
-            <p className="text-xs text-gray-400">
-              Add blank sections or import from another song.
-            </p>
             {orderToggleAndActions}
           </div>
         ) : null}

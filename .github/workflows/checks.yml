@@ -17,6 +17,10 @@ concurrency:
   group: checks-${{ github.workflow }}-${{ github.repository }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  # Phase 2B is not deployed; CI builds the explicit compatibility client.
+  VITE_COUCHDB_AUTH_MODE: legacy
+
 jobs:
   client_tests:
     name: Client Jest (shard ${{ matrix.shard }}/4)
@@ -28,10 +32,10 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -50,7 +54,7 @@ jobs:
         run: echo "date=$(date -u +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
       - name: Restore Jest transform cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/jest-cache-${{ matrix.shard }}
           key: ${{ runner.os }}-node24-jest-shard-${{ matrix.shard }}-${{ hashFiles('client/package-lock.json', 'client/jest.config.cjs', 'client/jestImportMetaTransform.cjs', 'client/tsconfig.jest.json') }}-${{ steps.cache_date.outputs.date }}
@@ -65,7 +69,7 @@ jobs:
           npm test --prefix client --
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
-          --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts"
+          --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts|mobile-poc/"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
   monitor_settings_emulator:
@@ -74,16 +78,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java for Firebase emulators
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -98,7 +102,7 @@ jobs:
           FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
         working-directory: client
         run: |
-          npx --yes firebase-tools@14.4.0 emulators:exec \
+          npx --yes firebase-tools@15.13.0 emulators:exec \
             --only database \
             --project demo-worshipsync \
             --config firebase.database.emulator.json \
@@ -111,16 +115,16 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Java for Firestore emulator
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -150,7 +154,7 @@ jobs:
         run: openssl req -x509 -newkey rsa:2048 -nodes -keyout client/local.worshipsync.net-key.pem -out client/local.worshipsync.net.pem -days 1 -subj "/CN=127.0.0.1"
 
       - name: Run server tests with Firestore emulator integration
-        run: npx --yes firebase-tools@14.4.0 emulators:exec --only firestore --project demo-worshipsync "npm run test:server"
+        run: npx --yes firebase-tools@15.13.0 emulators:exec --only firestore --project demo-worshipsync "npm run test:server"
 
   lint_typecheck:
     name: Client ESLint and TypeScript
@@ -158,10 +162,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -190,10 +194,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -219,10 +223,10 @@ jobs:
       ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -231,7 +235,7 @@ jobs:
             client/package-lock.json
 
       - name: Restore Electron build caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             .cache/electron
@@ -250,6 +254,75 @@ jobs:
       - name: Scan Electron bundles for embedded credentials
         run: node client/scripts/security/scan-build-artifacts.mjs --artifact client/dist-electron
 
+  android_build:
+    name: Android production-asset and debug-package validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools platforms;android-36 build-tools;35.0.0
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Run Android release packaging checks
+        run: npm run test:android:release
+        working-directory: client
+
+      - name: Verify maintained native PouchDB patches
+        run: npm run android:patches:check
+        working-directory: client
+
+      - name: Build production Capacitor assets with public test configuration
+        run: npm run build:capacitor
+        working-directory: client
+        env:
+          VITE_CAPACITOR_API_URL: https://www.worshipsync.net/
+          VITE_CAPACITOR_WEB_URL: https://www.worshipsync.net
+          VITE_COUCHDB_AUTH_MODE: legacy
+          VITE_COUCHDB_HOST: https://example.invalid
+          VITE_FIREBASE_API_KEY: pr-build-only-public-key
+          VITE_FIREBASE_AUTH_DOMAIN: example.invalid
+          VITE_FIREBASE_DATABASE_URL: https://example.invalid
+          VITE_FIREBASE_PROJECT_ID: pr-build-only
+          VITE_FIREBASE_STORAGE_BUCKET: example.invalid
+          VITE_FIREBASE_MESSAGING_SENDER_ID: "000000000000"
+          VITE_FIREBASE_APP_ID: 1:000000000000:web:pr-build-only
+
+      - name: Audit production Capacitor assets
+        run: |
+          node scripts/audit-android-production-assets.mjs dist-capacitor
+          node scripts/security/scan-build-artifacts.mjs --artifact dist-capacitor
+        working-directory: client
+
+      - name: Sync Android project and assemble unsigned debug APK
+        run: |
+          npx cap sync android
+          cd android
+          bash ./gradlew --no-daemon assembleDebug
+        working-directory: client
+
   # Keep this status name stable for branch protection; it only aggregates CI.
   checks:
     name: npm run checks
@@ -262,14 +335,15 @@ jobs:
         lint_typecheck,
         heroku_build,
         electron_build,
+        android_build,
       ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 

@@ -416,6 +416,8 @@ const SortableSectionCard = ({
 
 type ServicePlanSectionListProps = ServicePlanLiveRowState & {
   sections: ServicePlanSection[];
+  /** Stable parent plan/template identity for async song attachment guards. */
+  attachmentScopeKey?: string;
   canEdit: boolean;
   isEditing: boolean;
   /**
@@ -486,6 +488,7 @@ type ServicePlanSectionListProps = ServicePlanLiveRowState & {
  */
 const ServicePlanSectionList = ({
   sections,
+  attachmentScopeKey,
   canEdit,
   isEditing,
   onSectionsChange,
@@ -898,6 +901,7 @@ const ServicePlanSectionList = ({
       ) : contentPanelElement ? (
         <ServicePlanContentPanel
           element={contentPanelElement}
+          attachmentScopeKey={attachmentScopeKey}
           allowEdit={canEdit && isEditing}
           onUpdate={(changes) => onSectionsChange(updateElement(sections, sections.find((section) => section.elements.some((element) => element.id === contentPanelElement.id))?.id || "", contentPanelElement.id, changes))}
           onScriptureAttachModeChange={setIsScriptureAttachMode}

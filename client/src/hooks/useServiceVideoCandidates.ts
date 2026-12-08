@@ -17,6 +17,7 @@ import type {
   MediaType,
 } from "../types";
 import { getVideoBackgroundMediaKey } from "../utils/videoBackgroundPlayback";
+import { allDocsByKeysBatched } from "../utils/nativeDatabaseQueries";
 import {
   getVideoSourceKind,
   isHLSVideoSource,
@@ -769,8 +770,7 @@ export const useServiceVideoCandidates = ({
         return;
       }
 
-      const response = (await db.allDocs({
-        keys: itemIds,
+      const response = (await allDocsByKeysBatched<SlideBearingDocument>(db, itemIds, {
         include_docs: true,
       })) as PouchAllDocsResult;
       if (generation !== loadGenerationRef.current) return;
@@ -809,8 +809,7 @@ export const useServiceVideoCandidates = ({
       // markers in one bulk read, then hydrate each activated song through the
       // authoritative V2 path before reading any media candidates.
       const uniqueItemIds = [...new Set(itemIds)];
-      const rootsResponse = (await db.allDocs({
-        keys: uniqueItemIds.map(getSongV2RootDocId),
+      const rootsResponse = (await allDocsByKeysBatched(db, uniqueItemIds.map(getSongV2RootDocId), {
         include_docs: true,
       })) as PouchAllDocsResult;
       if (generation !== loadGenerationRef.current) return;

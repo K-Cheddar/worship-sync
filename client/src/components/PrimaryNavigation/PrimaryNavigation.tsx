@@ -1,0 +1,95 @@
+import { CalendarDays, ClipboardList, Home as HomeIcon, MoreHorizontal, Music2 } from "lucide-react";
+import { Link, useLocation } from "react-router-dom";
+import { useContext, useEffect, useState } from "react";
+import { GlobalInfoContext } from "../../context/globalInfo";
+import { getPlatformCapabilities } from "../../utils/platformCapabilities";
+import {
+  getActivePrimaryDestination,
+  getPrimaryNavigationDestinations,
+  isPrimaryNavigationRoute,
+  type PrimaryDestinationId,
+} from "../../utils/primaryNavigation";
+import Icon from "../Icon/Icon";
+import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_HEIGHT_STYLE } from "./primaryNavigationShell";
+
+const icons = {
+  home: HomeIcon,
+  plans: ClipboardList,
+  songs: Music2,
+  schedule: CalendarDays,
+  more: MoreHorizontal,
+} satisfies Record<PrimaryDestinationId, typeof HomeIcon>;
+
+const PrimaryNavigation = ({ hidden = false }: { hidden?: boolean }) => {
+  const { pathname } = useLocation();
+  const context = useContext(GlobalInfoContext);
+  const destinations = getPrimaryNavigationDestinations(
+    context || {},
+    getPlatformCapabilities(),
+  );
+  const [hasModalDialog, setHasModalDialog] = useState(() =>
+    typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+  );
+
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined") return undefined;
+    const update = () => setHasModalDialog(Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')));
+    const observer = new MutationObserver(update);
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["role", "aria-modal"] });
+    update();
+    return () => observer.disconnect();
+  }, []);
+
+  if (
+    hidden ||
+    hasModalDialog ||
+    !isPrimaryNavigationRoute(pathname) ||
+    destinations.length === 0
+  ) {
+    return null;
+  }
+
+  const activeDestination = getActivePrimaryDestination(pathname);
+
+  return (
+    <nav
+      aria-label="Primary navigation"
+      data-testid="primary-navigation"
+      className="fixed inset-x-0 bottom-0 z-40 grid items-stretch border-t border-gray-700/80 bg-gray-950/95 px-[max(0.25rem,env(safe-area-inset-left))] pb-[env(safe-area-inset-bottom)] pr-[max(0.25rem,env(safe-area-inset-right))] pt-1 backdrop-blur lg:hidden"
+      style={{
+        height: PRIMARY_NAVIGATION_HEIGHT_STYLE,
+        gridTemplateColumns: `repeat(${destinations.length}, minmax(0, 1fr))`,
+      }}
+    >
+      {destinations.map((destination) => {
+        const active = destination.id === activeDestination;
+        const DestinationIcon = icons[destination.id];
+        return (
+          <Link
+            key={destination.id}
+            to={destination.path}
+            aria-current={active ? "page" : undefined}
+            className={cn(
+              "flex min-h-11 min-w-0 flex-col items-center justify-center gap-0.5 rounded-md px-1 text-[11px] leading-tight transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-300",
+              active ? "font-semibold text-white" : "font-medium text-gray-400 hover:text-gray-200",
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "flex size-7 items-center justify-center rounded-full transition-colors",
+                active ? "bg-cyan-500/15 text-cyan-300" : "text-gray-400",
+              )}
+            >
+              <Icon svg={DestinationIcon} size="sm" />
+            </span>
+            <span className="max-w-full truncate">{destination.label}</span>
+          </Link>
+        );
+      })}
+    </nav>
+  );
+};
+
+export default PrimaryNavigation;

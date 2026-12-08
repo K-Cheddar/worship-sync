@@ -90,6 +90,7 @@ const EMPTY_SERVICE_PLAN_RESOURCES: ServicePlanContentResource[] = [];
 
 type ServicePlanContentPanelProps = {
   element: ServicePlanElement;
+  attachmentScopeKey?: string;
   allowEdit: boolean;
   onUpdate: (changes: Partial<ServicePlanElement>) => void | Promise<void>;
   onViewSongLyrics?: (songRef: ServicePlanSongReference) => void;
@@ -138,6 +139,7 @@ const ChurchResourceAudioPlayer = ({
 
 const ServicePlanContentPanel = ({
   element,
+  attachmentScopeKey = "",
   allowEdit,
   onUpdate,
   onViewSongLyrics,
@@ -146,10 +148,50 @@ const ServicePlanContentPanel = ({
   onScriptureAttachModeChange,
   onResourceEditorModeChange,
 }: ServicePlanContentPanelProps) => {
-  const { churchId } = useContext(GlobalInfoContext) || {};
+  const {
+    churchId,
+    database,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+  } = useContext(GlobalInfoContext) || {};
   const allSongDocs = useSelector((state) => state.allDocs.allSongDocs);
   const allFreeFormDocs = useSelector((state) => state.allDocs.allFreeFormDocs);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerBusy, setPickerBusy] = useState(false);
+  const elementRef = useRef(element);
+  const onUpdateRef = useRef(onUpdate);
+  const attachmentOwnerRef = useRef({
+    churchId,
+    database,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+    scopeKey: attachmentScopeKey,
+  });
+  const pickerSessionRef = useRef<{
+    elementId: string;
+    churchId: string | undefined;
+    database: string | undefined;
+    userId: string | undefined;
+    hostId: string | undefined;
+    sessionKind: string | null | undefined;
+    loginState: string | null | undefined;
+    scopeKey: string;
+  } | null>(null);
+  elementRef.current = element;
+  onUpdateRef.current = onUpdate;
+  attachmentOwnerRef.current = {
+    churchId,
+    database,
+    userId,
+    hostId,
+    sessionKind,
+    loginState,
+    scopeKey: attachmentScopeKey,
+  };
   const [customDocumentPickerOpen, setCustomDocumentPickerOpen] = useState(false);
   const [previewCustomDocument, setPreviewCustomDocument] = useState<DBItem | null>(null);
   const [scriptureEditIndex, setScriptureEditIndex] = useState<number | null>(null);
@@ -176,6 +218,7 @@ const ServicePlanContentPanel = ({
   const churchResourceCacheChurchIdRef = useRef<string | undefined>(churchId);
 
   useEffect(() => {
+    if (pickerBusy) return;
     setPickerOpen(false);
     setCustomDocumentPickerOpen(false);
     setScriptureEditIndex(null);
@@ -257,6 +300,35 @@ const ServicePlanContentPanel = ({
       element,
       next.map((songRef) => songRef.id ? songRef : { ...songRef, id: generateRandomId() }),
     ));
+  const attachSongToCurrentElement = async (song: ServicePlanSongReference) => {
+    const session = pickerSessionRef.current;
+    const owner = attachmentOwnerRef.current;
+    const currentElement = elementRef.current;
+    if (
+      !session ||
+      session.elementId !== currentElement.id ||
+      session.scopeKey !== owner.scopeKey ||
+      session.churchId !== owner.churchId ||
+      session.database !== owner.database ||
+      session.userId !== owner.userId ||
+      session.hostId !== owner.hostId ||
+      session.sessionKind !== owner.sessionKind ||
+      session.loginState !== owner.loginState
+    ) {
+      throw new Error("The selected plan item or account changed while the song was being created.");
+    }
+
+    const latestSongs = getServicePlanElementSongRefs(currentElement);
+    const nextSongs = [
+      ...latestSongs,
+      song.id ? song : { ...song, id: generateRandomId() },
+    ];
+    await onUpdateRef.current(
+      getServicePlanSongReferencesUpdate(currentElement, nextSongs),
+    );
+    setPickerBusy(false);
+    setPickerOpen(false);
+  };
   const updateScriptures = (next: ServicePlanScriptureReference[]) =>
     updateContent({
       scriptureRef: undefined,
@@ -747,7 +819,13 @@ const ServicePlanContentPanel = ({
             </div>
           );
         }) : <p className="text-sm text-gray-500">No song attached.</p>}
-        {allowEdit ? <Button type="button" variant="primary" svg={Music} color="#67e8f9" iconSize="sm" className="max-md:min-h-0" onClick={() => setPickerOpen(true)}>Add song</Button> : null}
+        {allowEdit ? <Button type="button" variant="primary" svg={Music} color="#67e8f9" iconSize="sm" className="max-md:min-h-0" onClick={() => {
+          pickerSessionRef.current = {
+            elementId: element.id,
+            ...attachmentOwnerRef.current,
+          };
+          setPickerOpen(true);
+        }}>Add song</Button> : null}
       </section>
 
       <section className="space-y-2">
@@ -848,7 +926,12 @@ const ServicePlanContentPanel = ({
         ) : null}
       </section>
 
-      {pickerOpen ? <ServicePlanLibraryPicker isOpen onClose={() => setPickerOpen(false)} onSelectSong={(song) => { updateSongs([...songs, song]); setPickerOpen(false); }} /> : null}
+      {pickerOpen ? <ServicePlanLibraryPicker
+        isOpen
+        onClose={() => { if (!pickerBusy) setPickerOpen(false); }}
+        onBusyChange={setPickerBusy}
+        onSelectSong={attachSongToCurrentElement}
+      /> : null}
       {customDocumentPickerOpen ? (
         <ServicePlanCustomDocumentPicker
           isOpen

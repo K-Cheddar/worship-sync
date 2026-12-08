@@ -33,6 +33,11 @@ export type ServiceItem = {
     | string;
 };
 
+export type LibraryUsageContext =
+  | "standalone-song-library"
+  | "controller-item-library"
+  | "selection";
+
 export type MenuSubItemType = {
   text: string;
   onClick?: () => void;

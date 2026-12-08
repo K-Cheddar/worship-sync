@@ -1,7 +1,6 @@
 import Button from "../../components/Button/Button";
-import { Trash2 } from "lucide-react";
+import { GripVertical, Trash2 } from "lucide-react";
 import { itemSectionBgColorMap } from "../../utils/slideColorMap";
-import { SongOrder } from "../../types";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import cn from "classnames";
@@ -12,30 +11,36 @@ import {
 } from "../../utils/sortableRowStyles";
 
 type SongSectionProps = {
-  songOrder: SongOrder[];
-  setSongOrder: (songOrder: SongOrder[]) => void;
   name: string;
   index: number;
   id: string;
   selectedIndex: number;
   setSelectedIndex: (index: number) => void;
   linkedSectionName?: string | null;
+  occurrenceNumber: number;
+  onRemove: (index: number) => void;
+  disabled?: boolean;
 };
 
 const SongSection = ({
   name,
   index,
-  setSongOrder,
-  songOrder,
   id,
   selectedIndex,
   setSelectedIndex,
   linkedSectionName,
+  occurrenceNumber,
+  onRemove,
+  disabled = false,
 }: SongSectionProps) => {
-  const { attributes, listeners, setNodeRef, transform, transition } =
-    useSortable({
-      id,
-    });
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+  } = useSortable({ id, disabled });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -53,44 +58,58 @@ const SongSection = ({
     <li
       id={`song-section-${index}`}
       className={cn(
-        "flex shrink-0 cursor-grab touch-none items-stretch overflow-hidden rounded-md border transition-colors active:cursor-grabbing",
+        "flex min-w-0 shrink-0 items-stretch overflow-hidden rounded-md border transition-colors",
         isSelected
           ? songOrderSectionSelectedClass
           : isLinked
             ? songOrderSectionLinkedClass
             : songOrderSectionUnselectedClass,
       )}
-      {...attributes}
       style={style}
       ref={setNodeRef}
-      {...listeners}
-      onClick={() => setSelectedIndex(index)}
     >
-      <div
-        className={cn(
-          "w-1.5 shrink-0 self-stretch",
-          accentBarClass,
-        )}
-        aria-hidden
-      />
-      <div className="flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 pl-2 max-lg:py-2">
-        <p className="min-w-0 flex-1 truncate text-sm font-medium text-gray-100">
-          {name}
-        </p>
-        <Button
-          className="shrink-0"
-          variant="tertiary"
-          svg={Trash2}
-          aria-label={`Remove ${name} from song order`}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            const copiedSongOrder = [...songOrder];
-            copiedSongOrder.splice(index, 1);
-            setSongOrder(copiedSongOrder);
-          }}
+      <button
+        type="button"
+        ref={setActivatorNodeRef}
+        disabled={disabled}
+        className="flex min-w-0 flex-1 cursor-grab touch-pan-y items-stretch text-left active:cursor-grabbing focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300"
+        {...attributes}
+        {...listeners}
+        aria-label={`Reorder ${name}, occurrence ${occurrenceNumber}`}
+        aria-current={isSelected ? "step" : undefined}
+        onClick={() => setSelectedIndex(index)}
+      >
+        <span
+          className={cn("w-1.5 shrink-0 self-stretch", accentBarClass)}
+          aria-hidden
         />
-      </div>
+        <span className="flex min-w-0 flex-1 items-center gap-1 py-1.5 pr-1 pl-2 max-lg:py-2">
+          <GripVertical
+            className="size-3.5 shrink-0 text-gray-500"
+            aria-hidden
+          />
+          <span
+            className="min-w-0 flex-1 truncate text-sm font-medium text-gray-100"
+            title={name}
+          >
+            {name}
+          </span>
+        </span>
+      </button>
+      <Button
+        className="min-h-8 min-w-8 shrink-0 self-center touch-auto max-lg:min-h-10 max-lg:min-w-10"
+        variant="tertiary"
+        svg={Trash2}
+        iconSize="sm"
+        aria-label={`Remove ${name}, occurrence ${occurrenceNumber} from song order`}
+        disabled={disabled}
+        onPointerDown={(event) => event.stopPropagation()}
+        onTouchStart={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onRemove(index);
+        }}
+      />
     </li>
   );
 };

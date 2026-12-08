@@ -6,7 +6,7 @@ import cn from "classnames";
 import { useSelector } from "../../hooks";
 import { RootState } from "../../store/store";
 import Button from "../../components/Button/Button";
-import { Minimize2, Maximize2 } from "lucide-react";
+import { Minimize2, Maximize2, ChevronLeft, ChevronRight } from "lucide-react";
 
 type SectionPreviewProps = {
   selectedSection: {
@@ -16,9 +16,20 @@ type SectionPreviewProps = {
   previewSlides: ItemSlideType[];
   isMinimized: boolean;
   onMinimizeToggle: (minimized: boolean) => void;
+  mobile?: boolean;
+  slideIndex?: number;
+  onSlideIndexChange?: (index: number) => void;
 };
 
-const SectionPreview = ({ selectedSection, previewSlides, isMinimized, onMinimizeToggle }: SectionPreviewProps) => {
+const SectionPreview = ({
+  selectedSection,
+  previewSlides,
+  isMinimized,
+  onMinimizeToggle,
+  mobile = false,
+  slideIndex = 0,
+  onSlideIndexChange,
+}: SectionPreviewProps) => {
   const { formattedLyricsPerRow } = useSelector(
     (state: RootState) => state.undoable.present.preferences
   );
@@ -39,7 +50,65 @@ const SectionPreview = ({ selectedSection, previewSlides, isMinimized, onMinimiz
   }, [columnsPerRow]);
 
   if (!selectedSection || previewSlides.length === 0) {
-    return null;
+    return mobile ? (
+      <div className="flex min-h-48 flex-1 items-center justify-center rounded-lg border border-white/15 bg-black/25 p-6 text-center text-sm text-gray-300">
+        Select a lyric section or song-order occurrence to preview its slides.
+      </div>
+    ) : null;
+  }
+
+  if (mobile) {
+    const safeSlideIndex = Math.max(0, Math.min(slideIndex, previewSlides.length - 1));
+    const slide = previewSlides[safeSlideIndex];
+    return (
+      <section className="flex min-h-0 flex-1 flex-col gap-3" aria-label="Song preview">
+        <div className="flex shrink-0 items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className={cn("inline-flex max-w-full rounded-md px-2 py-1 text-base font-semibold", sectionColor)}>
+              <span className="truncate">{selectedSection.name}</span>
+            </h3>
+            <p className="mt-1 text-xs text-gray-300">Preview only · not live output</p>
+          </div>
+          <span className="shrink-0 text-sm text-gray-300" aria-live="polite">
+            Slide {safeSlideIndex + 1} of {previewSlides.length}
+          </span>
+        </div>
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <div className="relative aspect-video max-h-full w-full overflow-hidden rounded-md border border-white/20 bg-black">
+            <DisplayWindow
+              displayType="projector"
+              showBorder
+              boxes={slide.boxes.map((box, index) =>
+                index === 0 ? { ...box, background: "", mediaInfo: undefined } : box
+              )}
+              className="h-full w-full"
+            />
+          </div>
+        </div>
+        {previewSlides.length > 1 ? (
+          <div className="flex shrink-0 items-center justify-between gap-3">
+            <Button
+              variant="secondary"
+              className="min-h-11 flex-1 justify-center"
+              svg={ChevronLeft}
+              disabled={safeSlideIndex <= 0}
+              onClick={() => onSlideIndexChange?.(safeSlideIndex - 1)}
+            >
+              Previous slide
+            </Button>
+            <Button
+              variant="secondary"
+              className="min-h-11 flex-1 justify-center"
+              svg={ChevronRight}
+              disabled={safeSlideIndex >= previewSlides.length - 1}
+              onClick={() => onSlideIndexChange?.(safeSlideIndex + 1)}
+            >
+              Next slide
+            </Button>
+          </div>
+        ) : null}
+      </section>
+    );
   }
 
   return (

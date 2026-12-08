@@ -1,7 +1,7 @@
 import { applyItemDocumentChange } from "../../store/allDocsSlice";
 import { configureStore } from "@reduxjs/toolkit";
 import type { ComponentProps } from "react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider, useSelector } from "react-redux";
 import { ControllerInfoContext } from "../../context/controllerInfo";
@@ -55,12 +55,28 @@ jest.mock("../../containers/ItemEditor/LyricsEditor", () => ({
 const mockDeleteSongAudio = jest.mocked(deleteSongAudioWithRetry);
 const mockUploadSongAudio = jest.mocked(uploadSongAudio);
 
-const StoreBackedDrawer = ({ song }: { song: DBItem }) => {
+const StoreBackedDrawer = ({
+  song,
+  standaloneLibrary,
+  onAddToServicePlan,
+}: {
+  song: DBItem;
+  standaloneLibrary?: boolean;
+  onAddToServicePlan?: (song: DBItem) => void;
+}) => {
   const currentSong = useSelector(
     (state: { allDocs: { allSongDocs: DBItem[] } }) =>
       state.allDocs.allSongDocs.find((item) => item._id === song._id) ?? song,
   );
-  return <ViewSongSectionsDrawer song={currentSong} isOpen onClose={jest.fn()} />;
+  return (
+    <ViewSongSectionsDrawer
+      song={currentSong}
+      isOpen
+      onClose={jest.fn()}
+      standaloneLibrary={standaloneLibrary}
+      onAddToServicePlan={onAddToServicePlan}
+    />
+  );
 };
 const getLegacySong = (document: DBItem = song) => jest.fn(async (id: string) => {
   if (id === document._id) return { ...document, _rev: document._rev ?? "1-old" };
@@ -116,10 +132,14 @@ const renderDrawer = ({
   access = "full",
   db = createMockPouchDB(),
   drawerSong = song,
+  standaloneLibrary = false,
+  onAddToServicePlan,
 }: {
   access?: "full" | "music" | "view";
   db?: ReturnType<typeof createMockPouchDB>;
   drawerSong?: DBItem;
+  standaloneLibrary?: boolean;
+  onAddToServicePlan?: (song: DBItem) => void;
 } = {}) => {
   const store = configureStore({
     reducer: {
@@ -141,7 +161,11 @@ const renderDrawer = ({
         <GlobalInfoContext.Provider
           value={createMockGlobalContext({ access }) as never}
         >
-          <StoreBackedDrawer song={drawerSong} />
+        <StoreBackedDrawer
+          song={drawerSong}
+          standaloneLibrary={standaloneLibrary}
+          onAddToServicePlan={onAddToServicePlan}
+        />
         </GlobalInfoContext.Provider>
       </ControllerInfoContext.Provider>
     </Provider>,
@@ -236,6 +260,35 @@ describe("ViewSongSectionsDrawer", () => {
     );
     expect(screen.getByText("Lyrics and arrangements")).toBeInTheDocument();
     expect(screen.getByText("Verse 1")).toBeInTheDocument();
+  });
+
+  it("shows focused Lyrics, Resources, and Details tabs with an independent plan action", async () => {
+    const user = userEvent.setup();
+    const onAddToServicePlan = jest.fn();
+    renderDrawer({ standaloneLibrary: true, access: "view", onAddToServicePlan });
+
+    expect(screen.getByRole("heading", { name: "Song details" })).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: "Song detail sections" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Lyrics" })).toHaveAttribute("data-state", "active");
+    expect(screen.getByText("How great the chasm")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add to service plan" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit lyrics" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Add to service plan" }));
+    expect(onAddToServicePlan).toHaveBeenCalledWith(song);
+
+    await user.click(screen.getByRole("tab", { name: "Resources" }));
+    expect(screen.getByRole("tab", { name: "Resources" })).toHaveAttribute("data-state", "active");
+    expect(screen.getByText("living-hope-reference.mp3")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Tutorial" })).toHaveAttribute("href", "https://example.com/tutorial");
+
+    await user.click(screen.getByRole("tab", { name: "Details" }));
+    expect(screen.getByRole("tab", { name: "Details" })).toHaveAttribute("data-state", "active");
+    const detailsPanel = screen.getByRole("tabpanel");
+    expect(within(detailsPanel).getByText("Artist")).toBeInTheDocument();
+    expect(within(detailsPanel).getByText("Phil Wickham")).toBeInTheDocument();
+    expect(within(detailsPanel).getByText("Key")).toBeInTheDocument();
+    expect(within(detailsPanel).getByText("A")).toBeInTheDocument();
   });
 
   it("hides the song details sheet while the lyrics editor is open", () => {

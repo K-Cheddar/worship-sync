@@ -1,12 +1,19 @@
 import { openExternalUrl } from "./openExternalUrl";
+import { Browser } from "@capacitor/browser";
+
+jest.mock("@capacitor/browser", () => ({
+  Browser: { open: jest.fn(async () => undefined) },
+}));
 
 describe("openExternalUrl", () => {
   const originalElectronFlag = window.__ELECTRON__;
   const originalElectronApi = window.electronAPI;
+  const originalCapacitor = window.Capacitor;
 
   afterEach(() => {
     window.__ELECTRON__ = originalElectronFlag;
     window.electronAPI = originalElectronApi;
+    window.Capacitor = originalCapacitor;
     jest.restoreAllMocks();
   });
 
@@ -53,5 +60,21 @@ describe("openExternalUrl", () => {
       "https://resource.example/file.pdf",
       { allowArbitraryHttps: true },
     );
+  });
+
+  it("opens native preview links in the system browser", async () => {
+    window.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => "android",
+    } as typeof window.Capacitor;
+    const open = jest.spyOn(window, "open");
+    const browserOpen = jest.mocked(Browser.open);
+
+    await expect(openExternalUrl("https://resource.example/song.pdf", {
+      allowArbitraryHttps: true,
+    })).resolves.toBe(true);
+
+    expect(browserOpen).toHaveBeenCalledWith({ url: "https://resource.example/song.pdf" });
+    expect(open).not.toHaveBeenCalled();
   });
 });

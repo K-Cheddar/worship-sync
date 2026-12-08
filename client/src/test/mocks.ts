@@ -72,7 +72,6 @@ export function createMockControllerContext(
     bootstrapReady: true,
     canCreateBootstrapDocuments: () => true,
     isGuestSession: false,
-    setIsMobile: jest.fn(),
     updater: new MockEventTarget(),
     bibleDb: undefined,
     cloud: new Cloudinary({ cloud: { cloudName: "test" } }),

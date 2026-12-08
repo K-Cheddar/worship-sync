@@ -10,6 +10,14 @@ import { dirname, join } from "node:path";
 
 const rootDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const serverSource = readFileSync(join(rootDir, "server.js"), "utf8");
+const routeRegistration = (method, route) => {
+  const escapedRoute = route.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(
+    `app\\.${method}\\(\\s*["']${escapedRoute}["']\\s*,([\\s\\S]*?)\\n\\);`,
+  ).exec(serverSource);
+  assert.ok(match, `Expected ${method.toUpperCase()} ${route} to be registered`);
+  return match[1];
+};
 
 test("boards admin API stays behind app session + full app access middleware", () => {
   assert.match(serverSource, /createAppSessionGuards/);
@@ -26,6 +34,17 @@ test("song-audio API stays behind app session middleware", () => {
   );
   assert.match(serverSource, /createSongAudioUploadGuard/);
   assert.match(serverSource, /guardSongAudioUpload/);
+});
+
+test("CouchDB session cookies are not issued to anonymous callers", () => {
+  assert.match(routeRegistration("get", "/api/getDbSession"), /requireAppSession\s*,/);
+});
+
+test("legacy CouchDB proxy is authenticated and restricted to the active church DB", () => {
+  assert.match(
+    routeRegistration("use", "/db"),
+    /requireAppSession\s*,\s*createCouchDatabasePathGuard\(toWorshipSyncContentDbName\)/,
+  );
 });
 
 test("oauth callbacks stay registered for Restream, YouTube, Canva, and Planning Center", () => {

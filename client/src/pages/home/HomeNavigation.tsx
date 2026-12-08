@@ -36,6 +36,38 @@ type HomeNavigationLinkProps = {
   pending?: boolean;
 };
 
+export const HomeNavigationIcon = ({
+  icon,
+  iconColorClass,
+  iconRef,
+  className = HOME_TILE_ICON_CLASS,
+  size = "xl",
+}: {
+  icon: LucideIcon;
+  iconColorClass: string;
+  iconRef?: EntityIcon;
+  className?: string;
+  size?: "sm" | "md" | "lg" | "xl";
+}) => (
+  <span
+    aria-hidden
+    data-testid="home-navigation-icon"
+    className={cn(className, iconColorClass)}
+  >
+    {iconRef ? (
+      <Suspense fallback={<Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />}>
+        <LazyWorshipSyncIcon
+          icon={iconRef}
+          className="h-7 w-7"
+          fallback={<Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />}
+        />
+      </Suspense>
+    ) : (
+      <Icon svg={icon} size={size} className={iconColorClass} svgClassName={iconColorClass} />
+    )}
+  </span>
+);
+
 export const HomeNavigationLink = ({
   title,
   to,
@@ -80,23 +112,11 @@ export const HomeNavigationLink = ({
 
   const content = (
     <span className={cn(HOME_TILE_CONTENT_CLASS, "gap-3 py-[8px] sm:py-0")}>
-      <span
-        aria-hidden
-        data-testid="home-navigation-icon"
-        className={cn(HOME_TILE_ICON_CLASS, iconColorClass)}
-      >
-        {iconRef ? (
-          <Suspense fallback={<Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />}>
-            <LazyWorshipSyncIcon
-              icon={iconRef}
-              className="h-7 w-7"
-              fallback={<Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />}
-            />
-          </Suspense>
-        ) : (
-          <Icon svg={icon} size="xl" className={iconColorClass} svgClassName={iconColorClass} />
-        )}
-      </span>
+      <HomeNavigationIcon
+        icon={icon}
+        iconColorClass={iconColorClass}
+        iconRef={iconRef}
+      />
       {showDescriptions && description ? (
         <span className="min-w-0 flex-1">
           <span className="block break-words text-[0.9375rem] font-semibold leading-snug tracking-[-0.01em] sm:text-[1.0625rem]">

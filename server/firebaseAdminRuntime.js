@@ -21,6 +21,20 @@ const normalizePrivateKey = (raw) => {
 
 /** Lazily share the app's Firebase Admin initialization with server-side tools. */
 export const getFirebaseAdminRuntime = ({ onInvalidCredentials } = {}) => {
+  const hasServiceAccount = Boolean(
+    process.env.FIREBASE_PROJECT_ID &&
+    process.env.FIREBASE_CLIENT_EMAIL &&
+    normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+  );
+  if (
+    process.env.NODE_ENV === "test" &&
+    hasServiceAccount &&
+    process.env.WORSHIPSYNC_ALLOW_REMOTE_TEST_SERVICES !== "1"
+  ) {
+    throw new Error(
+      "Firebase Admin service-account initialization is disabled for hermetic server tests. Set WORSHIPSYNC_ALLOW_REMOTE_TEST_SERVICES=1 only for an explicitly authorized external integration run.",
+    );
+  }
   if (runtimeLoaded) return runtime;
   runtimeLoaded = true;
 

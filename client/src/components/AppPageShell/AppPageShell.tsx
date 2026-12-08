@@ -3,9 +3,11 @@ import type { LucideIcon } from "lucide-react";
 import Icon from "../Icon/Icon";
 import HomeToolbarMenu from "../HomeToolbarMenu/HomeToolbarMenu";
 import UserSection from "../../containers/Toolbar/ToolbarElements/UserSection";
+import PrimaryNavigation from "../PrimaryNavigation/PrimaryNavigation";
 import { useSelector } from "../../hooks";
 import type { RootState } from "../../store/store";
 import { cn } from "../../utils/cnHelper";
+import { PRIMARY_NAVIGATION_CLEARANCE_CLASS } from "../PrimaryNavigation/primaryNavigationShell";
 
 /**
  * Chrome for a signed-in, full-page product surface: the app menu, a title, and
@@ -29,6 +31,7 @@ const AppPageShell = ({
   description,
   children,
   showAccountNavigation = true,
+  showPrimaryNavigation = false,
   contentClassName,
 }: {
   title: string;
@@ -37,6 +40,7 @@ const AppPageShell = ({
   description?: string;
   children: ReactNode;
   showAccountNavigation?: boolean;
+  showPrimaryNavigation?: boolean;
   contentClassName?: string;
 }) => {
   const scrollbarWidth = useSelector(
@@ -45,7 +49,10 @@ const AppPageShell = ({
 
   return (
     <main
-      className="flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white"
+      className={cn(
+        "flex h-dvh min-h-0 flex-col overflow-hidden bg-homepage-canvas text-white",
+        showPrimaryNavigation && PRIMARY_NAVIGATION_CLEARANCE_CLASS,
+      )}
       style={{ "--scrollbar-width": scrollbarWidth } as CSSProperties}
     >
       <div className="mx-auto flex min-h-0 w-full flex-1 flex-col px-2 pb-6 sm:px-4 lg:px-6">
@@ -64,7 +71,7 @@ const AppPageShell = ({
               ) : null}
             </div>
           </div>
-          {showAccountNavigation ? <UserSection variant="compact" /> : null}
+          {showAccountNavigation ? <UserSection variant="responsiveCompact" /> : null}
         </div>
 
         <section
@@ -76,6 +83,7 @@ const AppPageShell = ({
           {children}
         </section>
       </div>
+      {showPrimaryNavigation ? <PrimaryNavigation /> : null}
     </main>
   );
 };

@@ -189,7 +189,9 @@ const makeMatchMedia = (matches: boolean): typeof window.matchMedia =>
     dispatchEvent: jest.fn(),
   })) as unknown as typeof window.matchMedia;
 
-const renderPage = () =>
+const renderPage = (
+  initialEntry: string | { pathname: string; state?: unknown } = "/teams-and-services/plans",
+) =>
   render(
     <GlobalInfoContext.Provider
       value={
@@ -199,9 +201,10 @@ const renderPage = () =>
       }
     >
       <ToastProvider>
-        <MemoryRouter initialEntries={["/teams-and-services/plans"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Routes>
             <Route path="/teams-and-services/plans" element={<TeamsPlansPage />} />
+            <Route path="/teams-and-services/services" element={<TeamsPlansPage />} />
             <Route
               path="/teams-and-services/schedules"
               element={<div>Schedules page</div>}
@@ -354,6 +357,41 @@ describe("TeamsPlansPage", () => {
     expect(await screen.findByRole("button", { name: /Saved Sabbath plan.*2026-10-10/ })).toBeEnabled();
     expect(screen.getByRole("alert")).toHaveTextContent(/date-based Service Plans actions are unavailable/i);
     await user.click(screen.getByRole("button", { name: /Saved Sabbath plan.*2026-10-10/ }));
+
+    expect(await screen.findByRole("heading", { name: "Saved Sabbath plan" })).toBeInTheDocument();
+    expect(mockGetServicePlan).toHaveBeenCalledWith("church-1", "sabbath@2026-10-10");
+  });
+
+  it("opens the specific service plan requested by the Home dashboard", async () => {
+    mockListServicePlans.mockResolvedValue({
+      success: true,
+      servicePlans: [{
+        planKey: "sabbath@2026-10-10",
+        serviceId: "sabbath",
+        date: "2026-10-10",
+        startsAt: "2026-10-10T14:00:00.000Z",
+        name: "Saved Sabbath plan",
+      }],
+    });
+    mockGetServicePlan.mockResolvedValue({
+      success: true,
+      servicePlan: {
+        planId: "church-1::sabbath@2026-10-10",
+        churchId: "church-1",
+        planKey: "sabbath@2026-10-10",
+        serviceId: "sabbath",
+        date: "2026-10-10",
+        startsAt: "2026-10-10T14:00:00.000Z",
+        timezone: "America/New_York",
+        name: "Saved Sabbath plan",
+        sections: [],
+      } as never,
+    });
+
+    renderPage({
+      pathname: "/teams-and-services/services",
+      state: { openServicePlan: { churchId: "church-1", planKey: "sabbath@2026-10-10" } },
+    });
 
     expect(await screen.findByRole("heading", { name: "Saved Sabbath plan" })).toBeInTheDocument();
     expect(mockGetServicePlan).toHaveBeenCalledWith("church-1", "sabbath@2026-10-10");

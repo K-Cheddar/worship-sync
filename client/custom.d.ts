@@ -388,5 +388,16 @@ interface ObsStudioAPI {
 interface Window {
   electronAPI?: ElectronAPI;
   __ELECTRON__?: boolean;
+  Capacitor?: {
+    isNativePlatform?: () => boolean;
+    getPlatform?: () => string;
+  };
+  sqlitePlugin?: {
+    openDatabase: (options: {
+      name: string;
+      location?: string;
+      iosDatabaseLocation?: string;
+    }) => unknown;
+  };
   obsstudio?: ObsStudioAPI;
 }
