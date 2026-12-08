@@ -1,3 +1,17 @@
+## [2.54.1](https://github.com/K-Cheddar/worship-sync/compare/v2.54.0...v2.54.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* bound established device revision writes ([0604439](https://github.com/K-Cheddar/worship-sync/commit/0604439c2b37859a128bada0eb095c80ff1a0c81))
+* consolidate initial sync database lifecycle ([e538280](https://github.com/K-Cheddar/worship-sync/commit/e538280da5ac3c852049392589c2262f428459e1))
+* harden abandoned cleanup and provider lifecycle ([b7b983a](https://github.com/K-Cheddar/worship-sync/commit/b7b983a3ee470c76bf627f26d4fce7382d83c54a))
+* harden initial sync ownership and recovery ([ee9897b](https://github.com/K-Cheddar/worship-sync/commit/ee9897bd799c7b59fa1db3669da38c560a87e48e))
+* improve established-device replication resilience ([2c3098c](https://github.com/K-Cheddar/worship-sync/commit/2c3098ce6c684991cc39740dce74fbffc378df50))
+* improve initial sync reliability and performance ([17798ff](https://github.com/K-Cheddar/worship-sync/commit/17798ff254b70a8589155db1422e96ec4f885ee5))
+* refresh superseded preference projections promptly ([41a10a2](https://github.com/K-Cheddar/worship-sync/commit/41a10a2d4f20e2a3793763638262ab684622fb19))
+* retain ownership through recovery finalization ([d62c223](https://github.com/K-Cheddar/worship-sync/commit/d62c22386a80a7d8e7009e6c5aa2d4ad3e3768c1))
+
 ## [2.41.2](https://github.com/K-Cheddar/worship-sync/compare/v2.41.1...v2.41.2) (2026-10-02)
 
 
