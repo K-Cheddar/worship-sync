@@ -32,6 +32,7 @@ import {
   Unsubscribe,
   set,
   onDisconnect,
+  serverTimestamp,
 } from "firebase/database";
 import { Instance, ServiceTime, TimerInfo } from "../types";
 import { useNavigate, useLocation } from "react-router-dom";
@@ -104,12 +105,12 @@ import {
   clearCsrfToken,
   clearDisplayToken,
   clearHumanApiToken,
+  loadHumanApiToken,
   clearLegacyWorkstationOperatorName,
   clearOperatorNameStorage,
   clearWorkstationSessionOperatorName,
   clearWorkstationToken,
   setCsrfToken,
-  setHumanApiToken,
   getDisplayToken,
   getOperatorName,
   getOrCreateDeviceId,
@@ -121,6 +122,7 @@ import {
   consumePendingEmailCodeSignInMethod,
   inferLastSignInMethodFromProviderIds,
   setLastSignInMethod,
+  setHumanApiToken,
   setPendingEmailCodeSignInMethod,
   setPendingLinkCredentialState,
   setPendingLinkState,
@@ -139,6 +141,8 @@ import {
 import { getChurchDataPath } from "../utils/firebasePaths";
 import { nestSlashPathOutputs } from "../utils/nestSlashPathOutputs";
 import { recordPresentationDiagnostic } from "../utils/presentationDiagnostics";
+import { subscribeServiceTimesRealtime } from "../utils/serviceTimesRealtime";
+import type { ServicePersistenceMode } from "../utils/serviceTimesPersistence";
 import { withBootstrapTimeout } from "../utils/bootstrapTimeout";
 import { MAX_INITIAL_SESSION_RETRIES } from "../constants";
 import { backoff } from "../utils/generalUtils";
@@ -449,6 +453,10 @@ type GlobalInfoContextType = {
   access: AccessType;
   controllerAccess: ControllerAccess;
   permissions: MemberPermissions;
+  /** Effective board grants returned by the server bootstrap. */
+  boardAccess: NonNullable<AuthBootstrap["boardAccess"]>;
+  canModerateBoards: boolean;
+  canAdministerBoards: boolean;
   canViewTeams: boolean;
   /** Broad Teams read boundary for sections that include church-wide data. */
   hasBroadTeamsReadAccess: boolean;
@@ -526,6 +534,7 @@ type globalFireBaseInfoType = {
     /** Services-management writes for service definitions and planning data. */
     serviceManagement: boolean;
   };
+  servicePersistenceMode: ServicePersistenceMode;
   user: string;
   database: string;
   churchId: string;
@@ -541,6 +550,7 @@ export const globalFireDbInfo: globalFireBaseInfoType = {
     serviceRuntime: false,
     serviceManagement: false,
   },
+  servicePersistenceMode: "legacy",
   user: "Demo",
   database: "demo",
   churchId: "",
@@ -552,6 +562,7 @@ let observedWriteAuthority = JSON.stringify([
   globalFireDbInfo.database,
   globalFireDbInfo.churchId,
   globalFireDbInfo.writeCapabilities,
+  globalFireDbInfo.servicePersistenceMode,
 ]);
 
 export const getWriteAuthorityRevision = () => writeAuthorityRevision;
@@ -562,6 +573,7 @@ const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeC
     globalFireDbInfo.database,
     globalFireDbInfo.churchId,
     capabilities,
+    globalFireDbInfo.servicePersistenceMode,
   ]);
   const authorityChanged = nextAuthority !== observedWriteAuthority;
   observedWriteAuthority = nextAuthority;
@@ -570,6 +582,20 @@ const setGlobalWriteCapabilities = (capabilities: globalFireBaseInfoType["writeC
     writeAuthorityRevision += 1;
     notifyFirebaseWriteSessionChanged();
   }
+};
+
+export const setGlobalServicePersistenceMode = (mode: ServicePersistenceMode) => {
+  if (globalFireDbInfo.servicePersistenceMode === mode) return;
+  globalFireDbInfo.servicePersistenceMode = mode;
+  writeAuthorityRevision += 1;
+  observedWriteAuthority = JSON.stringify([
+    globalFireDbInfo.user,
+    globalFireDbInfo.database,
+    globalFireDbInfo.churchId,
+    globalFireDbInfo.writeCapabilities,
+    globalFireDbInfo.servicePersistenceMode,
+  ]);
+  notifyFirebaseWriteSessionChanged();
 };
 
 const setGlobalFirebaseDatabase = (database: Database | undefined) => {
@@ -612,11 +638,17 @@ const getStableHostId = () => {
   return hostId;
 };
 
-export const globalHostId = getStableHostId();
+export const globalInstanceSeedId = getStableHostId();
+export let globalHostId = globalInstanceSeedId;
+
+const setGlobalHostId = (hostId: string) => {
+  if (hostId) globalHostId = hostId;
+};
 
 const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [firebaseDb, setFirebaseDb] = useState<Database | undefined>();
   const [isSharedDataReady, setIsSharedDataReady] = useState(false);
+  const [runtimeInstanceId, setRuntimeInstanceId] = useState(globalHostId);
   const [realtimeConnected, setRealtimeConnected] = useState(false);
   const [contentHiddenByOutput, setContentHiddenByOutput] = useState<
     Record<string, { hidden: boolean; confirmed: boolean }>
@@ -638,6 +670,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [authServerRetryCount, setAuthServerRetryCount] = useState(0);
   const [sessionKind, setSessionKind] = useState<SessionKind>(null);
   const [userId, setUserId] = useState("");
+  const [authorizationScope, setAuthorizationScope] = useState<AuthBootstrap["authorizationScope"] | null>(null);
   const [user, setUser] = useState("Demo");
   const [userEmail, setUserEmail] = useState("");
   const [linkedAuthMethods, setLinkedAuthMethods] = useState<string[]>([]);
@@ -650,6 +683,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const [permissions, setPermissions] = useState<MemberPermissions>({
     teams: "none",
     services: "none",
+  });
+  const [boardAccess, setBoardAccess] = useState<NonNullable<AuthBootstrap["boardAccess"]>>({
+    moderate: false,
+    administer: false,
   });
   const [churchId, setChurchId] = useState("");
   const [churchName, setChurchName] = useState("");
@@ -760,6 +797,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   const churchIntegrationsHasLiveSnapshotRef = useRef(false);
   const churchIntegrationsSlowRecoveryAttemptRef = useRef(0);
   const wasRealtimeConnectedRef = useRef(false);
+  const hasRealtimeConnectedRef = useRef(false);
+  const lastAuthorizationScopeRefreshAtRef = useRef(0);
   const location = useLocation();
   const presenceSurface = useMemo(
     () => getPresenceSurface(location.pathname),
@@ -767,7 +806,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   );
   const isOnHumanPath = presenceSurface === "controller";
 
-  const hostId = useMemo(() => globalHostId, []);
+  const hostId = runtimeInstanceId;
   const firebaseRendererContextRef = useRef<{
     rendererId: string;
     surface: ReturnType<typeof getPresenceSurface>;
@@ -799,8 +838,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         access,
         userId,
         deviceId: device?.deviceId || "",
+        authorizationScope: authorizationScope || null,
       }),
-    [access, churchId, database, device?.deviceId, loginState, sessionKind, userId]
+    [access, authorizationScope, churchId, database, device?.deviceId, loginState, sessionKind, userId]
   );
   const isSharedDataScopeReady = useMemo(
     () =>
@@ -968,6 +1008,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     bootstrap?: AuthBootstrap | null,
     options?: { clearWorkstationSessionOperator?: boolean }
   ) => {
+    if (bootstrap?.sessionKind === "human" && !isPackagedElectronRenderer()) {
+      clearHumanApiToken();
+    }
     recordStartupDiagnostic("auth", "bootstrap.applied", {
       authenticated: Boolean(bootstrap?.authenticated),
       sessionKind: bootstrap?.sessionKind ?? "none",
@@ -984,6 +1027,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setUploadPreset("bpqu4ma5");
       setAccess("full");
       setPermissions({ teams: "none" });
+      setBoardAccess({ moderate: false, administer: false });
       setChurchId("");
       setChurchName("");
       setChurchStatus("active");
@@ -991,6 +1035,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setRole("");
       setOperatorNameState("");
       setDevice(null);
+      setAuthorizationScope(null);
       clearCsrfToken();
       clearHumanApiToken();
       if (options?.clearWorkstationSessionOperator) {
@@ -1004,6 +1049,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       globalFireDbInfo.user = "";
       globalFireDbInfo.database = "";
       globalFireDbInfo.churchId = "";
+      setGlobalServicePersistenceMode("legacy");
       globalFireDbInfo.canWriteSongContent = false;
       setGlobalWriteCapabilities({
         presentation: false,
@@ -1044,6 +1090,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     );
     setAccess(normalizedControllerAccess);
     setPermissions(bootstrap.permissions || { teams: "none" });
+    setBoardAccess(bootstrap.boardAccess || { moderate: false, administer: false });
     setChurchId(bootstrap.churchId || "");
     setChurchName(bootstrap.churchName?.trim() || "");
     setChurchStatus(bootstrap.churchStatus || "active");
@@ -1061,6 +1108,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setOperatorNameState(bootstrap.device?.operatorName || getOperatorName());
     }
     setDevice(bootstrap.device || null);
+    setAuthorizationScope(bootstrap.authorizationScope || null);
     if (bootstrap.csrfToken) {
       setCsrfToken(bootstrap.csrfToken);
     } else {
@@ -1075,6 +1123,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     globalFireDbInfo.user = toolbarDisplayName;
     globalFireDbInfo.database = bootstrap.database || "demo";
     globalFireDbInfo.churchId = bootstrap.churchId || "";
+    setGlobalServicePersistenceMode("loading");
     globalFireDbInfo.canWriteSongContent = bootstrap.sessionKind !== "display" &&
       canEditSongContent(normalizedControllerAccess);
     const hasSharedWriteSession =
@@ -1086,11 +1135,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     setGlobalWriteCapabilities({
       presentation: canWriteControllerData,
       timers: canWriteControllerData,
-      serviceRuntime: canWriteControllerData,
+      serviceRuntime:
+        canWriteControllerData ||
+        (hasSharedWriteSession && bootstrap.role === "admin"),
       serviceManagement:
         hasSharedWriteSession &&
         (bootstrap.role === "admin" ||
-          bootstrap.permissions?.teams === "edit" ||
           bootstrap.permissions?.services === "edit"),
     });
     if (bootstrap.sessionKind === "human") {
@@ -1163,9 +1213,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         }
 
         applyBootstrap(restoredSession.bootstrap);
-        if (isPackagedElectronRenderer() && restoredSession.humanApiToken) {
-          setHumanApiToken(restoredSession.humanApiToken);
-        }
+        clearHumanApiToken();
         setAuthServerStatus("online");
         setAuthServerRetryCount(0);
         setAuthError("");
@@ -1193,7 +1241,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   }, [recoverAuthSessionForApi]);
 
   const finalizeHumanSignIn = useCallback(
-    ({
+    async ({
       bootstrap,
       method,
       humanApiToken,
@@ -1203,22 +1251,33 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       method: HumanAuthMethod;
       humanApiToken?: string;
       postAuthPath?: string;
-    }) => {
+    }): Promise<boolean> => {
+      if (isPackagedElectronRenderer()) {
+        try {
+          if (humanApiToken) {
+            await setHumanApiToken(humanApiToken);
+          } else if (!(await loadHumanApiToken())) {
+            throw new Error("No secure Electron credential was returned.");
+          }
+        } catch (error) {
+          setAuthError(
+            "Secure credential storage is unavailable. Sign-in was not saved on this device.",
+          );
+          setLoginState("error");
+          logAuthDiagnostic("error", "electron_credential_persistence_failed", {
+            ...getAuthErrorDetails(error),
+          });
+          return false;
+        }
+      } else {
+        clearHumanApiToken();
+      }
       setPendingEmailVerificationId(null);
       setPendingEmailVerificationEmail(null);
       setPendingEmailCodeSignInMethod(null);
       setLastSignInMethod(method);
       dispatch({ type: "RESET" });
       applyBootstrap(bootstrap);
-      if (isPackagedElectronRenderer()) {
-        if (humanApiToken) {
-          setHumanApiToken(humanApiToken);
-        } else {
-          clearHumanApiToken();
-        }
-      } else {
-        clearHumanApiToken();
-      }
       reloadElectronDisplayWindows();
       setAuthServerStatus("online");
       const sanitizedPostAuthPath = sanitizeAuthRedirectTo(postAuthPath);
@@ -1227,6 +1286,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           ? sanitizedPostAuthPath
           : getHumanPostAuthPath(location);
       navigate(safePostAuthPath, { replace: true });
+      return true;
     },
     [applyBootstrap, dispatch, location, navigate],
   );
@@ -1797,13 +1857,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           setAuthServerStatus("online");
 
           if (restoredSession.bootstrap) {
-            applyBootstrap(restoredSession.bootstrap);
-            if (
-              isPackagedElectronRenderer() &&
-              restoredSession.humanApiToken
-            ) {
-              setHumanApiToken(restoredSession.humanApiToken);
+            if (isPackagedElectronRenderer()) {
+              if (restoredSession.humanApiToken) {
+                await setHumanApiToken(restoredSession.humanApiToken);
+              } else {
+                await loadHumanApiToken();
+              }
+            } else {
+              clearHumanApiToken();
             }
+            applyBootstrap(restoredSession.bootstrap);
             return Boolean(restoredSession.bootstrap.authenticated);
           }
 
@@ -1886,6 +1949,31 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   refreshAuthBootstrapRef.current = refreshAuthBootstrap;
 
   useEffect(() => {
+    if (loginState !== "success") {
+      hasRealtimeConnectedRef.current = false;
+      return;
+    }
+    const refreshCurrentAuthorization = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now();
+      if (now - lastAuthorizationScopeRefreshAtRef.current < 15_000) return;
+      lastAuthorizationScopeRefreshAtRef.current = now;
+      void refreshAuthBootstrapRef.current();
+    };
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") refreshCurrentAuthorization();
+    };
+    window.addEventListener("online", refreshCurrentAuthorization);
+    window.addEventListener("worship-sync-rtdb-permission-denied", refreshCurrentAuthorization);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.removeEventListener("online", refreshCurrentAuthorization);
+      window.removeEventListener("worship-sync-rtdb-permission-denied", refreshCurrentAuthorization);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [loginState]);
+
+  useEffect(() => {
     localStorage.setItem("presentation", "null");
     void refreshAuthBootstrapRef.current();
   }, []);
@@ -1929,6 +2017,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
   useEffect(() => {
     const auth = getSharedDataAuth();
     if (loginState !== "success") {
+      setGlobalHostId(globalInstanceSeedId);
+      setRuntimeInstanceId(globalInstanceSeedId);
       sharedDataAuthRequestIdRef.current += 1;
       updateFirebaseDiagnosticContextRef.current({
         authGeneration: sharedDataAuthRequestIdRef.current,
@@ -1978,11 +2068,15 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     void getSharedDataToken({
       workstationToken: getWorkstationToken(),
       displayToken: getDisplayToken(),
+      instanceId: globalInstanceSeedId,
     })
       .then((response) => {
         if (cancelled || requestId !== sharedDataAuthRequestIdRef.current) {
           return;
         }
+        const authorizedInstanceId = response.instanceId || globalInstanceSeedId;
+        setGlobalHostId(authorizedInstanceId);
+        setRuntimeInstanceId(authorizedInstanceId);
         sharedDataAuthChainRef.current = Promise.resolve(
           sharedDataAuthChainRef.current ?? Promise.resolve()
         )
@@ -2125,34 +2219,16 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           controllerPresence.publish([]);
         }
         if (data) {
-          // Clean up stale instances (older than 1 hour)
           const now = Date.now();
-          const isStale = (instance: Partial<Instance>) => {
-            if (!instance.lastActive) return false;
-            const lastActive = new Date(instance.lastActive).getTime();
-            return now - lastActive > 60 * 60 * 1000; // 1 hour
-          };
-          const staleInstances = Object.entries(data).filter(([, instance]) =>
-            isStale(instance)
-          );
-
-          // Remove stale instances
-          staleInstances.forEach(([staleHostId]) => {
-            const staleRef = ref(
-              firebaseDb,
-              getChurchDataPath(churchId, "activeInstances", staleHostId)
-            );
-            void settleFirebaseWrite(set(staleRef, null));
-          });
           const _activeInstances = Object.values(data).filter(
             (instance): instance is Instance =>
-              !!instance.lastActive &&
+              typeof instance.serverLastActiveAt === "number" &&
               Boolean(
                 instance.isOnController ||
                 instance.presenceSurface === "display" ||
                 instance.sessionKind === "display"
               ) &&
-              now - new Date(instance.lastActive).getTime() <= 60 * 60 * 1000
+              now - instance.serverLastActiveAt <= 60 * 60 * 1000
           );
           setActiveInstances(_activeInstances);
         } else {
@@ -2178,10 +2254,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         void settleFirebaseWrite(
           set(instanceRef.current, {
             lastActive: new Date().toISOString(),
+            serverLastActiveAt: serverTimestamp(),
             user: activeInstanceName,
             name: activeInstanceName,
             database: database,
             hostId: hostId,
+            deviceId: device?.deviceId || null,
+            outputId: device?.outputId || null,
             isOnController: isOnHumanPath,
             sessionKind,
             deviceLabel: device?.label || null,
@@ -2219,7 +2298,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     activeInstanceName,
     churchId,
     database,
+    device?.deviceId,
     device?.label,
+    device?.outputId,
     firebaseDb,
     hostId,
     isSharedDataScopeReady,
@@ -2402,6 +2483,10 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
             ? getChurchDataPath(churchId, "services")
             : getChurchDataPath(churchId, "presentation", key);
 
+        if (key === "serviceTimes") {
+          continue;
+        }
+
         // Recover from permission_denied (same as the timer/instance listeners)
         // so presentation sync can't be permanently cancelled by the startup
         // auth race and left stale until a reconnect.
@@ -2508,15 +2593,38 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           },
         );
       }
+      const serviceReader = sessionKind === "display"
+        ? "paired-display"
+        : canViewServices
+          ? "application"
+          : access !== "none"
+            ? "operational"
+            : undefined;
+      onValueRef.current.serviceTimes = serviceReader
+        ? subscribeServiceTimesRealtime({
+          db: firebaseDb,
+          churchId,
+          reader: serviceReader,
+          onServices: (services) => {
+            if (listenerGeneration !== presentationListenerGenerationRef.current) return;
+            if (globalFireDbInfo.churchId !== churchId) return;
+            updateFromRemote({ serviceTimes: services });
+          },
+          onMode: setGlobalServicePersistenceMode,
+        })
+        : undefined;
     }
     recordStartupDiagnostic("firebase", "presentation-subscriptions.started", {
       count: Object.values(onValueRef.current).filter(Boolean).length,
     });
   }, [
     churchId,
+    access,
+    canViewServices,
     firebaseDb,
     isSharedDataScopeReady,
     sharedDataSessionScope,
+    sessionKind,
     updateFromRemote,
     clearPresentationFirebaseListeners,
   ]);
@@ -2604,6 +2712,14 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       // connection was established.
       const shouldRefreshPresentationListeners =
         !wasRealtimeConnectedRef.current;
+      if (shouldRefreshPresentationListeners && hasRealtimeConnectedRef.current) {
+        const now = Date.now();
+        if (now - lastAuthorizationScopeRefreshAtRef.current >= 15_000) {
+          lastAuthorizationScopeRefreshAtRef.current = now;
+          void refreshAuthBootstrapRef.current();
+        }
+      }
+      hasRealtimeConnectedRef.current = true;
       wasRealtimeConnectedRef.current = true;
 
       if (shouldRefreshPresentationListeners) {
@@ -3026,7 +3142,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
 
       if (response.bootstrap) {
         setPendingProviderRedirectState(null);
-        finalizeHumanSignIn({
+        await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
@@ -3103,12 +3219,12 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           desktopAuthSecret,
           exchangeCode,
         });
-        finalizeHumanSignIn({
+        const finalized = await finalizeHumanSignIn({
           bootstrap: response.bootstrap,
           method,
           humanApiToken: response.humanApiToken,
         });
-        return true;
+        return finalized;
       } catch (error) {
         console.error("completeDesktopExchange error:", error);
         if (isReachabilityError(error)) {
@@ -3257,13 +3373,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
           const pendingRedirect = getPendingProviderRedirectState();
           setPendingProviderRedirectState(null);
           setPendingDesktopEmailResendState(null);
-          finalizeHumanSignIn({
+          const finalized = await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
             postAuthPath: pendingRedirect?.returnPath,
           });
-          return true;
+          return finalized;
         } catch (error) {
           if (!isCurrentAttempt()) {
             setLoginState("idle");
@@ -3335,7 +3451,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (response.bootstrap) {
           const completedMethod =
             consumePendingEmailCodeSignInMethod() ?? "password";
-          finalizeHumanSignIn({
+          await finalizeHumanSignIn({
             bootstrap: response.bootstrap,
             method: completedMethod,
             humanApiToken: response.humanApiToken,
@@ -3562,6 +3678,11 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
     clearOperatorNameStorage();
     clearWorkstationSessionOperatorName();
     clearCsrfToken();
+    await clearHumanApiToken().catch((error) => {
+      logAuthDiagnostic("error", "electron_credential_clear_failed", {
+        ...getAuthErrorDetails(error),
+      });
+    });
     if (sessionKind === "workstation") {
       clearWorkstationToken();
       // Same partition as projector/monitor/stream windows; do not leave a display token behind.
@@ -3642,6 +3763,9 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       access,
       controllerAccess: access,
       permissions,
+      boardAccess,
+      canModerateBoards: boardAccess.moderate,
+      canAdministerBoards: boardAccess.administer,
       canViewTeams,
       hasBroadTeamsReadAccess,
       canUseTeamsLiveSync,
@@ -3716,6 +3840,7 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       activeInstances,
       access,
       permissions,
+      boardAccess,
       canViewTeams,
       hasBroadTeamsReadAccess,
       canUseTeamsLiveSync,

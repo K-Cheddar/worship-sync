@@ -17,6 +17,7 @@ export const DEFAULT_INVITE_ACCESS_DRAFT: InviteAccessDraft = {
   controllerAccess: "full",
   teamsAccess: "none",
   servicesAccess: "view",
+  boardModeration: false,
   teamScopeIds: [],
 };
 
@@ -44,6 +45,7 @@ export const inviteAccessDraftFromInvite = (
       : toMemberAccessOption(invite.controllerAccess ?? invite.appAccess),
   teamsAccess: toTeamsAccessOption(invite.permissions, invite.role),
   servicesAccess: toServicesAccessOption(invite.permissions, invite.role),
+  boardModeration: invite.permissions?.boards?.moderate === true,
   teamScopeIds: getEditableTeamScopeIds(invite.permissions),
   basePermissions: invite.permissions,
 });
@@ -51,13 +53,17 @@ export const inviteAccessDraftFromInvite = (
 export const buildPermissionsFromAccessDraft = (
   draft: Pick<
     InviteAccessDraft,
-    "role" | "teamsAccess" | "servicesAccess" | "teamScopeIds" | "basePermissions"
+    "role" | "teamsAccess" | "servicesAccess" | "boardModeration" | "teamScopeIds" | "basePermissions"
   >,
 ): MemberPermissions => {
   return {
     ...draft.basePermissions,
     teams: draft.role === "admin" ? "edit" : draft.teamsAccess,
     services: draft.role === "admin" ? "edit" : draft.servicesAccess,
+    boards: {
+      ...draft.basePermissions?.boards,
+      moderate: draft.boardModeration === true,
+    },
     teamScopes: buildTeamScopesPermissions(draft.teamScopeIds, draft.basePermissions),
   };
 };
@@ -92,6 +98,7 @@ export const getInviteAccessSummaryLabel = (draft: InviteAccessDraft) => {
   if (draft.teamScopeIds.length > 0) parts.push("Team lead");
   if (draft.servicesAccess === "edit") parts.push("Edit services");
   else if (draft.servicesAccess === "view") parts.push("View services");
+  if (draft.boardModeration) parts.push("Board moderation");
   return parts.join(" · ");
 };
 

@@ -6,20 +6,34 @@ import { ToastProvider } from "../../../context/toastContext";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { TeamsNavigationGuardProvider } from "../TeamsNavigationGuardContext";
 import {
+  archiveTeamCategory,
+  assignTeamPositionCategory,
   createTeamPosition,
+  createTeamCategory,
+  deleteTeamCategory,
   getServicePlanMicrophones,
+  renameTeamCategory,
+  reorderTeamCategories,
+  reviewTeamCategory,
   updateTeamPosition,
 } from "../../../api/auth";
-import type { TeamPosition, TeamRecord } from "../../../api/authTypes";
+import type { TeamCategory, TeamPosition, TeamRecord } from "../../../api/authTypes";
 import type { TeamsData } from "../types";
 import { buildGroupsReturnTo, TEAMS_POSITION_EDIT_SEARCH_PARAM, TEAMS_RETURN_STORAGE_KEY, TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 
 jest.mock("../../../api/auth", () => ({
   archiveTeamPosition: jest.fn(),
+  archiveTeamCategory: jest.fn(),
+  assignTeamPositionCategory: jest.fn(),
   createTeamPosition: jest.fn(),
+  createTeamCategory: jest.fn(),
+  deleteTeamCategory: jest.fn(),
   deleteTeamPosition: jest.fn(),
   getServicePlanMicrophones: jest.fn().mockResolvedValue({ microphones: [] }),
   getServiceEquipment: jest.fn().mockResolvedValue({ equipment: [] }),
+  renameTeamCategory: jest.fn(),
+  reorderTeamCategories: jest.fn(),
+  reviewTeamCategory: jest.fn(),
   updateTeamPosition: jest.fn(),
 }));
 
@@ -40,6 +54,16 @@ const data: TeamsData = {
   members: [], positions: [position], teams: [team], teamRoles: [],
   qualificationAreas: [], qualificationLevels: [], services: [], schedules: [],
   intakeForms: [], intakeSubmissions: [], intakeRecipients: [],
+};
+const category: TeamCategory = {
+  categoryId: "category-media",
+  churchId: "church-1",
+  teamId: team.teamId,
+  name: "Media",
+  order: 0,
+  status: "active",
+  revision: 3,
+  reviewRequired: true,
 };
 const returnTo = buildGroupsReturnTo(team.teamId);
 const avTeam: TeamRecord = {
@@ -97,12 +121,86 @@ const renderManager = () => render(
 beforeEach(() => {
   jest.mocked(createTeamPosition).mockReset();
   jest.mocked(updateTeamPosition).mockReset();
+  jest.mocked(createTeamCategory).mockReset();
+  jest.mocked(renameTeamCategory).mockReset();
+  jest.mocked(reorderTeamCategories).mockReset();
+  jest.mocked(archiveTeamCategory).mockReset();
+  jest.mocked(deleteTeamCategory).mockReset();
+  jest.mocked(reviewTeamCategory).mockReset();
+  jest.mocked(assignTeamPositionCategory).mockReset();
   jest.mocked(getServicePlanMicrophones).mockResolvedValue({ microphones: [] } as never);
 });
 
 afterEach(() => sessionStorage.removeItem(TEAMS_RETURN_STORAGE_KEY));
 
 describe("PositionManager return navigation", () => {
+  it("creates a team category in the Positions manager", async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={[TEAMS_SECTION_PATHS.positions]}>
+        <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
+          <ToastProvider>
+            <TeamsNavigationGuardProvider>
+              <PositionManager
+                positions={[position]} teams={[team]} data={{ ...data, teamCategories: [] }}
+                canEditTeam={() => true} onSaved={jest.fn()} onArchived={jest.fn()}
+                onRemoved={jest.fn()} onReordered={jest.fn()}
+              />
+            </TeamsNavigationGuardProvider>
+          </ToastProvider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Manage categories" }));
+    await user.type(screen.getByLabelText(/^New category:?$/), "Audio");
+    await user.click(screen.getByRole("button", { name: "Add category" }));
+
+    await waitFor(() => expect(createTeamCategory).toHaveBeenCalledWith("church-1", {
+      teamId: team.teamId,
+      name: "Audio",
+    }));
+  });
+
+  it("offers review for ambiguous migrated labels and assigns a position by stable category ID", async () => {
+    const user = userEvent.setup();
+    const onSaved = jest.fn();
+    jest.mocked(reviewTeamCategory).mockResolvedValue({ success: true, category } as never);
+    jest.mocked(assignTeamPositionCategory).mockResolvedValue({
+      success: true,
+      position: { ...position, categoryId: category.categoryId, categoryName: category.name },
+    } as never);
+    render(
+      <MemoryRouter initialEntries={[TEAMS_SECTION_PATHS.positions]}>
+        <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
+          <ToastProvider>
+            <TeamsNavigationGuardProvider>
+              <PositionManager
+                positions={[position]} teams={[team]} data={{ ...data, teamCategories: [category] }}
+                canEditTeam={() => true} onSaved={onSaved} onArchived={jest.fn()}
+                onRemoved={jest.fn()} onReordered={jest.fn()}
+              />
+            </TeamsNavigationGuardProvider>
+          </ToastProvider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Manage categories" }));
+    expect(screen.getByText("Review legacy label")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Mark reviewed" }));
+    await waitFor(() => expect(reviewTeamCategory).toHaveBeenCalledWith("church-1", category.categoryId, category.revision));
+
+    await user.click(screen.getByText("Vocal"));
+    await user.click(screen.getByRole("combobox", { name: /Category \(optional\)/ }));
+    await user.click(await screen.findByRole("option", { name: "Media" }));
+    await waitFor(() => expect(assignTeamPositionCategory).toHaveBeenCalledWith("church-1", position.positionId, {
+      categoryId: category.categoryId,
+      expectedCategoryId: null,
+    }));
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ categoryId: category.categoryId }));
+  });
+
   it("closes an individual position editor and stays on the selected team's Positions page", async () => {
     const user = userEvent.setup();
     renderManager();

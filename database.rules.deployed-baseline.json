@@ -1,0 +1,15 @@
+{
+  "rules": {
+    "churches": {
+      "$churchId": {
+        "data": {
+          ".read": "auth != null && auth.token.worshipsyncRealtime == true && auth.token.churchId == $churchId",
+          ".write": "auth != null && auth.token.worshipsyncRealtime == true && auth.token.churchId == $churchId && (auth.token.sessionKind == 'human' || auth.token.sessionKind == 'workstation')",
+          "activeInstances": {
+            ".write": "auth != null && auth.token.worshipsyncRealtime == true && auth.token.churchId == $churchId && (auth.token.sessionKind == 'human' || auth.token.sessionKind == 'workstation' || auth.token.sessionKind == 'display')"
+          }
+        }
+      }
+    }
+  }
+}

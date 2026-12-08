@@ -89,7 +89,9 @@ export function startPreferencesProjection(
   let dirty = false;
   let readGeneration = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timerDelay = Infinity;
   let initialized = false;
+  let refreshRequestedWhileReading = false;
 
   const current = () => active && options.isCurrentSession();
   const apply = (saved: SavedSettings) => {
@@ -132,9 +134,19 @@ export function startPreferencesProjection(
 
   const schedule = (delay = 0) => {
     dirty = true;
-    if (!current() || reading || timer !== undefined) return;
+    if (!current()) return;
+    if (reading) {
+      if (delay === 0) refreshRequestedWhileReading = true;
+      return;
+    }
+    if (timer !== undefined) {
+      if (delay >= timerDelay) return;
+      clearTimeout(timer);
+    }
+    timerDelay = delay;
     timer = setTimeout(() => {
       timer = undefined;
+      timerDelay = Infinity;
       void refresh();
     }, delay);
   };
@@ -147,6 +159,7 @@ export function startPreferencesProjection(
     }
     reading = true;
     dirty = false;
+    refreshRequestedWhileReading = false;
     const generation = ++readGeneration;
     try {
       const saved = await readSavedSettings(db);
@@ -161,7 +174,7 @@ export function startPreferencesProjection(
       dirty = true;
     } finally {
       reading = false;
-      if (dirty) schedule(initialized ? 1000 : 0);
+      if (dirty) schedule(refreshRequestedWhileReading ? 0 : initialized ? 1000 : 0);
     }
   };
 

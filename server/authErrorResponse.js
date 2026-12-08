@@ -2,5 +2,8 @@
 export const serializeAuthError = (error, details) => ({
   success: false,
   ...details,
-  ...(error?.code === "AUTH_CSRF_MISMATCH" ? { code: error.code } : {}),
+  ...(["AUTH_CSRF_MISMATCH", "AUTHORIZATION_UNAVAILABLE", "AUTHORIZATION_DENIED", "AUTHENTICATION_REQUIRED"]
+    .includes(error?.code)
+    ? { code: error.code }
+    : {}),
 });

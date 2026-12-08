@@ -96,7 +96,7 @@ const getBoardSession = async () => {
       `${getApiBasePath()}api/boards/admin/bootstrap`,
       {
         credentials: "include",
-        headers: createBoardRequestHeaders(),
+        headers: await createBoardRequestHeaders("api/boards/admin/bootstrap"),
         signal: controller.signal,
       },
     );
@@ -110,6 +110,7 @@ const getBoardSession = async () => {
     }
     const response = await fetch(`${getApiBasePath()}api/getDbSession`, {
       credentials: "include",
+      headers: await createBoardRequestHeaders("api/getDbSession"),
       signal: controller.signal,
     });
     if (!response.ok) {

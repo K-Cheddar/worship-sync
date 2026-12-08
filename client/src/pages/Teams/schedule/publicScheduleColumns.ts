@@ -11,6 +11,9 @@ export type PublicSchedulePosition = {
   positionId: string;
   name: string;
   groupId?: string;
+  categoryId?: string | null;
+  categoryName?: string;
+  categoryOrder?: number;
   archivedAt?: string | null;
   icon?: PositionIcon;
 };

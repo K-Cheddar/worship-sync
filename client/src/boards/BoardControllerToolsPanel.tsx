@@ -15,6 +15,7 @@ import type { DBBoard, DBBoardAlias, Option } from "../types";
 import type { UseRestreamSessionResult } from "./useRestreamSession";
 
 export type BoardToolsPanelBodyProps = {
+  canAdministerBoards: boolean;
   churchId: string;
   restreamSession: UseRestreamSessionResult;
   handleCopy: (value: string, label: string) => Promise<void>;
@@ -36,6 +37,7 @@ export type BoardToolsPanelBodyProps = {
 };
 
 export const BoardToolsPanelBody = ({
+  canAdministerBoards,
   churchId,
   restreamSession,
   handleCopy,
@@ -168,6 +170,7 @@ export const BoardToolsPanelBody = ({
         )}
       </div>
 
+      {canAdministerBoards ? <>
       <div className="mt-6 border-t border-gray-600 pt-6">
         <p className="text-sm font-semibold text-gray-100" id="board-tools-presentation-label">
           Presentation text
@@ -275,6 +278,7 @@ export const BoardToolsPanelBody = ({
           </Button>
         </div>
       </div>
+      </> : null}
     </>
   );
 };

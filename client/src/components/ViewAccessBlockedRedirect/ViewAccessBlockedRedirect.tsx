@@ -16,10 +16,16 @@ type ViewAccessBlockedRedirectProps = {
 const ViewAccessBlockedRedirect = ({
   children,
 }: ViewAccessBlockedRedirectProps) => {
-  const { access, sessionKind } = useContext(GlobalInfoContext) || {};
+  const { access, sessionKind, canModerateBoards } = useContext(GlobalInfoContext) || {};
   const location = useLocation();
 
   if (sessionKind !== "display" && isViewOnlyAccess(access)) {
+    if (location.pathname !== "/boards/controller") {
+      return <Navigate to="/home" replace state={{ from: location }} />;
+    }
+  }
+
+  if (location.pathname === "/boards/controller" && !canModerateBoards) {
     return <Navigate to="/home" replace state={{ from: location }} />;
   }
 

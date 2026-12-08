@@ -5,7 +5,7 @@ import PouchDB from "pouchdb-browser";
 import { Cloudinary } from "@cloudinary/url-gen";
 import React from "react";
 import { Provider } from "react-redux";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Undo from "../containers/Toolbar/ToolbarElements/Undo";
 import { loadSongV2Snapshot } from "../utils/songPersistence";
 import { createSongV2 } from "../utils/songV2Writer";
@@ -84,6 +84,8 @@ const loadStoreWithPresentationSync = (
     firebaseDb?: string;
     firebaseReady?: boolean;
     realtimeConnected?: boolean;
+    servicePersistenceMode?: "legacy" | "split-v1";
+    serviceRecords?: Record<string, unknown>;
     writeCapabilities?: Partial<{
       presentation: boolean;
       timers: boolean;
@@ -98,7 +100,17 @@ const loadStoreWithPresentationSync = (
   let timersSliceModule: any;
   let presentationSyncErrorBusModule: any;
   const setMock = jest.fn();
-  const updateMock = jest.fn();
+  const serviceRecords = { ...(options.serviceRecords || {}) };
+  const updateMock = jest.fn(async (reference: unknown, updates?: Record<string, unknown>) => {
+    if (!updates || typeof updates !== "object") return;
+    const parentPath = String(reference || "").replace(/\/$/, "");
+    Object.entries(updates).forEach(([path, value]) => {
+      serviceRecords[parentPath ? `${parentPath}/${path}` : path] = value;
+    });
+  });
+  const getMock = jest.fn(async (reference: unknown) => ({
+    val: () => serviceRecords[String(reference)] ?? null,
+  }));
   const runTransactionMock = jest.fn(
     async (_path: unknown, update: (current: unknown) => unknown) => {
       const value = update([]);
@@ -127,6 +139,7 @@ const loadStoreWithPresentationSync = (
       serviceManagement: true,
       ...options.writeCapabilities,
     },
+    servicePersistenceMode: options.servicePersistenceMode || "legacy",
   };
 
   jest.isolateModules(() => {
@@ -137,13 +150,14 @@ const loadStoreWithPresentationSync = (
     jest.doMock("../context/globalInfo", () => ({
       globalFireDbInfo,
       globalHostId: "host-123",
+      getWriteAuthorityRevision: () => 1,
     }));
     jest.doMock("firebase/database", () => ({
       ref: refMock,
       runTransaction: runTransactionMock,
       set: setMock,
       update: updateMock,
-      get: jest.fn(),
+      get: getMock,
     }));
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -171,6 +185,8 @@ const loadStoreWithPresentationSync = (
     setMock,
     updateMock,
     refMock,
+    getMock,
+    serviceRecords,
     runTransactionMock,
   };
 };
@@ -7516,6 +7532,7 @@ describe("store module", () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
     const { store, serviceTimesSlice, timersSlice, presentationSlice, writePresentationSnapshotToFirebase, setMock, updateMock, runTransactionMock } =
       loadStoreWithPresentationSync({
+        servicePersistenceMode: "split-v1",
         writeCapabilities: { presentation: false, timers: false, serviceRuntime: false, serviceManagement: true },
       });
 
@@ -7540,29 +7557,204 @@ describe("store module", () => {
     await jest.advanceTimersByTimeAsync(1600);
     await writePresentationSnapshotToFirebase(store.getState());
 
-    expect(runTransactionMock).toHaveBeenCalledWith(
-      "churches/church-main/data/services", expect.any(Function), { applyLocally: false },
-    );
+    expect(runTransactionMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock.mock.calls[0][1]).toEqual(expect.objectContaining({
+      "data/serviceDefinitions/service-plan": expect.objectContaining({
+        id: "service-plan", name: "Planner edit", revision: 1, generation: 1,
+      }),
+      "data/servicePlanningDetails/service-plan": expect.objectContaining({
+        id: "service-plan", revision: 1,
+      }),
+    }));
+    expect(updateMock.mock.calls[0][1]).not.toHaveProperty("data/serviceRuntime/service-plan");
     expect(setMock).not.toHaveBeenCalled();
+  });
+
+  it("persists a combined-service planning edit as one split-path update", async () => {
+    const dataPath = "churches/church-main/data";
+    const primary = {
+      id: "group-primary", name: "Primary", timerType: "countdown",
+      reccurence: "weekly", time: "09:00", serviceGroupId: undefined,
+    };
+    const partner = {
+      id: "group-partner", name: "Partner", timerType: "countdown",
+      reccurence: "weekly", time: "10:00", serviceGroupId: undefined,
+    };
+    const { store, serviceTimesSlice, updateMock, runTransactionMock } =
+      loadStoreWithPresentationSync({
+        servicePersistenceMode: "split-v1",
+        writeCapabilities: {
+          presentation: false,
+          timers: false,
+          serviceRuntime: false,
+          serviceManagement: true,
+        },
+        serviceRecords: Object.fromEntries([primary, partner].flatMap((service) => [
+          [`${dataPath}/serviceDefinitions/${service.id}`, {
+            id: service.id, name: service.name, timerType: service.timerType,
+            reccurence: service.reccurence, time: service.time,
+            revision: 2, generation: 1, updatedAt: "2026-04-05T11:00:00.000Z", deletedAt: null,
+          }],
+          [`${dataPath}/servicePlanningDetails/${service.id}`, {
+            id: service.id, revision: 3, updatedAt: "2026-04-05T11:00:00.000Z",
+          }],
+        ])),
+      });
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices([primary, partner] as any));
+    store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+      primary: {
+        mode: "update",
+        service: { ...primary, serviceGroupId: "combined-sunday" } as any,
+      },
+      partnerUpdates: [{ id: partner.id, serviceGroupId: "combined-sunday" }],
+      requiredPartnerIds: [partner.id],
+    }));
+    await flushListenerEffects();
+
+    expect(runTransactionMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock.mock.calls[0][1]).toEqual({
+      [`data/servicePlanningDetails/${primary.id}`]: expect.objectContaining({
+        id: primary.id, revision: 4, serviceGroupId: "combined-sunday",
+      }),
+      [`data/servicePlanningDetails/${partner.id}`]: expect.objectContaining({
+        id: partner.id, revision: 4, serviceGroupId: "combined-sunday",
+      }),
+    });
+  });
+
+  it("aborts a split-path group edit when a selected partner changed groups remotely", async () => {
+    const dataPath = "churches/church-main/data";
+    const primary = { id: "group-primary", name: "Primary", serviceGroupId: undefined };
+    const partner = { id: "group-partner", name: "Partner", serviceGroupId: undefined };
+    const definitions = [primary, partner].map((service) => ({
+      id: service.id,
+      name: service.name,
+      timerType: "countdown",
+      reccurence: "weekly",
+      time: "10:00",
+      revision: 1,
+      generation: 1,
+      updatedAt: "2026-04-05T11:00:00.000Z",
+      deletedAt: null,
+    }));
+    const details = [
+      { id: primary.id, revision: 1, updatedAt: "2026-04-05T11:00:00.000Z" },
+      {
+        id: partner.id,
+        revision: 2,
+        serviceGroupId: "another-group",
+        updatedAt: "2026-04-05T11:01:00.000Z",
+      },
+    ];
+    const serviceRecords = Object.fromEntries(definitions.flatMap((definition, index) => [
+      [`${dataPath}/serviceDefinitions/${definition.id}`, definition],
+      [`${dataPath}/servicePlanningDetails/${details[index].id}`, details[index]],
+    ]));
+    const { store, serviceTimesSlice, updateMock, registerPresentationSyncErrorHandler } =
+      loadStoreWithPresentationSync({
+        servicePersistenceMode: "split-v1",
+        writeCapabilities: {
+          presentation: false,
+          timers: false,
+          serviceRuntime: false,
+          serviceManagement: true,
+        },
+        serviceRecords,
+      });
+    const syncErrorHandler = jest.fn();
+    registerPresentationSyncErrorHandler(syncErrorHandler);
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices([primary, partner] as any));
+    store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+      primary: { mode: "update", service: { ...primary, serviceGroupId: "combined-sunday" } as any },
+      partnerUpdates: [{ id: partner.id, serviceGroupId: "combined-sunday" }],
+      requiredPartnerIds: [partner.id],
+    }));
+    await flushListenerEffects();
+
     expect(updateMock).not.toHaveBeenCalled();
+    expect(store.getState().undoable.present.serviceTimes.list).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: primary.id }),
+      expect.objectContaining({ id: partner.id, serviceGroupId: "another-group" }),
+    ]));
+    expect(syncErrorHandler).toHaveBeenCalledWith(expect.stringContaining("selected combined-service partner"));
+  });
+
+  it("preserves remotely added group members during an atomic split-path deletion", async () => {
+    const dataPath = "churches/church-main/data";
+    const services = [
+      { id: "group-primary", name: "Primary", serviceGroupId: "combined-sunday" },
+      { id: "group-partner", name: "Partner", serviceGroupId: "combined-sunday" },
+      { id: "group-remote", name: "Added remotely", serviceGroupId: "combined-sunday" },
+    ];
+    const definitions = Object.fromEntries(services.map((service) => [service.id, {
+      id: service.id,
+      name: service.name,
+      timerType: "countdown",
+      reccurence: "weekly",
+      time: "10:00",
+      revision: 2,
+      generation: 1,
+      updatedAt: "2026-04-05T11:00:00.000Z",
+      deletedAt: null,
+    }]));
+    const planningDetails = Object.fromEntries(services.map((service) => [service.id, {
+      id: service.id,
+      revision: 3,
+      serviceGroupId: service.serviceGroupId,
+      updatedAt: "2026-04-05T11:00:00.000Z",
+    }]));
+    const serviceRecords = {
+      [`${dataPath}/serviceDefinitions`]: definitions,
+      [`${dataPath}/servicePlanningDetails`]: planningDetails,
+      ...Object.fromEntries(Object.entries(definitions).map(([id, value]) => [
+        `${dataPath}/serviceDefinitions/${id}`, value,
+      ])),
+      ...Object.fromEntries(Object.entries(planningDetails).map(([id, value]) => [
+        `${dataPath}/servicePlanningDetails/${id}`, value,
+      ])),
+    };
+    const { store, serviceTimesSlice, updateMock, getMock } =
+      loadStoreWithPresentationSync({
+        servicePersistenceMode: "split-v1",
+        writeCapabilities: {
+          presentation: false,
+          timers: false,
+          serviceRuntime: false,
+          serviceManagement: true,
+        },
+        serviceRecords,
+      });
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices(services.slice(0, 2) as any));
+    store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+      primary: { mode: "delete", id: "group-primary" },
+      // This stale editor planned to dissolve what it believed was a two-service group.
+      partnerUpdates: [{ id: "group-partner", serviceGroupId: undefined }],
+    }));
+    await flushListenerEffects();
+
+    expect(getMock).toHaveBeenCalledWith(`${dataPath}/serviceDefinitions`);
+    expect(getMock).toHaveBeenCalledWith(`${dataPath}/servicePlanningDetails`);
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    const update = updateMock.mock.calls[0][1];
+    expect(update).toEqual({
+      "data/serviceDefinitions/group-primary": expect.objectContaining({
+        id: "group-primary",
+        revision: 3,
+        generation: 2,
+        deletedAt: expect.any(String),
+      }),
+    });
+    expect(update).not.toHaveProperty("data/servicePlanningDetails/group-partner");
+    expect(update).not.toHaveProperty("data/servicePlanningDetails/group-remote");
   });
 
   it("persists Controller Service Times countdown overrides for a runtime-only operator", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
-    const {
-      store,
-      serviceTimesSlice,
-      refMock,
-      runTransactionMock,
-      updateMock,
-    } = loadStoreWithPresentationSync({
-      writeCapabilities: {
-        presentation: true,
-        timers: true,
-        serviceRuntime: true,
-        serviceManagement: false,
-      },
-    });
     const scheduledService = {
       id: "service-runtime",
       name: "Sunday Service",
@@ -7570,6 +7762,34 @@ describe("store module", () => {
       reccurence: "one_time",
       dateTimeISO: "2026-04-05T12:00:00.000Z",
     };
+    const dataPath = "churches/church-main/data";
+    const {
+      store,
+      serviceTimesSlice,
+      refMock,
+      runTransactionMock,
+      updateMock,
+      getMock,
+    } = loadStoreWithPresentationSync({
+      servicePersistenceMode: "split-v1",
+      writeCapabilities: {
+        presentation: true,
+        timers: true,
+        serviceRuntime: true,
+        serviceManagement: false,
+      },
+      serviceRecords: {
+        [`${dataPath}/serviceDefinitions/service-runtime`]: {
+          ...scheduledService, revision: 1, generation: 1,
+          updatedAt: "2026-04-05T11:00:00.000Z", deletedAt: null,
+        },
+        [`${dataPath}/serviceRuntime/service-runtime`]: {
+          serviceId: "service-runtime", revision: 1,
+          updatedAt: "2026-04-05T11:00:00.000Z",
+          timing: { definitionGeneration: 1, overrideDateTimeISO: null },
+        },
+      },
+    });
 
     store.dispatch(
       serviceTimesSlice.actions.initiateServices([scheduledService]),
@@ -7583,30 +7803,108 @@ describe("store module", () => {
 
     await flushListenerEffects();
 
-    expect(refMock).toHaveBeenCalledWith(
-      "firebase-db",
-      "churches/church-main/data/services",
-    );
-    expect(runTransactionMock).toHaveBeenCalledTimes(1);
-    expect(runTransactionMock.mock.calls[0][1]([scheduledService])).toEqual([
+    expect(getMock).toHaveBeenCalledWith(`${dataPath}/serviceDefinitions/service-runtime`);
+    expect(getMock).toHaveBeenCalledWith(`${dataPath}/serviceRuntime/service-runtime`);
+    expect(getMock).not.toHaveBeenCalledWith(`${dataPath}/servicePlanningDetails/service-runtime`);
+    expect(runTransactionMock).not.toHaveBeenCalled();
+    expect(refMock).toHaveBeenCalledWith("firebase-db", "churches/church-main");
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock.mock.calls[0][1]).toEqual({
+      "data/serviceRuntime/service-runtime": expect.objectContaining({
+        serviceId: "service-runtime",
+        revision: 2,
+        timing: {
+          overrideDateTimeISO: "2026-04-05T12:11:30.000Z",
+          definitionGeneration: 1,
+        },
+      }),
+    });
+  });
+
+  it("rebases a runtime-only edit after a concurrent Controller changes another field", async () => {
+    const scheduledService = {
+      id: "service-runtime-rebase",
+      name: "Sunday Service",
+      timerType: "countdown",
+      reccurence: "weekly",
+      time: "10:00",
+      color: "#111111",
+    };
+    const dataPath = "churches/church-main/data";
+    const serviceId = scheduledService.id;
+    const runtimePath = `${dataPath}/serviceRuntime/${serviceId}`;
+    const {
+      store,
+      serviceTimesSlice,
+      updateMock,
+      serviceRecords,
+    } = loadStoreWithPresentationSync({
+      servicePersistenceMode: "split-v1",
+      writeCapabilities: {
+        presentation: false,
+        timers: false,
+        serviceRuntime: true,
+        serviceManagement: false,
+      },
+      serviceRecords: {
+        [`${dataPath}/serviceDefinitions/${serviceId}`]: {
+          ...scheduledService, revision: 1, generation: 1,
+          updatedAt: "2026-04-05T11:00:00.000Z", deletedAt: null,
+        },
+        [runtimePath]: {
+          serviceId, revision: 1,
+          updatedAt: "2026-04-05T11:00:00.000Z",
+          appearance: { color: "#111111" },
+          timing: { definitionGeneration: 1, overrideDateTimeISO: null },
+        },
+      },
+    });
+    updateMock.mockImplementationOnce(async () => {
+      // Another Controller wins the first commit after our initial read.
+      serviceRecords[runtimePath] = {
+        ...(serviceRecords[runtimePath] as Record<string, unknown>),
+        revision: 2,
+        updatedAt: "2026-04-05T11:58:01.000Z",
+        appearance: { color: "#224466" },
+      };
+      throw Object.assign(new Error("Concurrent runtime update advanced the record revision."), {
+        code: "PERMISSION_DENIED",
+      });
+    });
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices([scheduledService]));
+    store.dispatch(serviceTimesSlice.actions.updateService({
+      id: serviceId,
+      changes: { overrideDateTimeISO: "2026-04-05T12:11:30.000Z" },
+    }));
+    await flushListenerEffects();
+
+    expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(updateMock.mock.calls[1][1]).toEqual({
+      [`data/serviceRuntime/${serviceId}`]: expect.objectContaining({
+        revision: 3,
+        appearance: { color: "#224466" },
+        timing: {
+          overrideDateTimeISO: "2026-04-05T12:11:30.000Z",
+          definitionGeneration: 1,
+        },
+      }),
+    });
+    expect((serviceRecords[runtimePath] as { appearance: { color: string } }).appearance.color)
+      .toBe("#224466");
+    await waitFor(() => expect(
+      store.getState().undoable.present.serviceTimes.list[0]?.color,
+    ).toBe("#224466"));
+    expect(store.getState().undoable.present.serviceTimes.list).toEqual([
       expect.objectContaining({
-        ...scheduledService,
+        id: serviceId,
+        color: "#224466",
         overrideDateTimeISO: "2026-04-05T12:11:30.000Z",
       }),
     ]);
-    expect(updateMock).not.toHaveBeenCalled();
   });
 
   it("persists Service Times appearance updates for a runtime-only operator", async () => {
-    const { store, serviceTimesSlice, runTransactionMock } =
-      loadStoreWithPresentationSync({
-        writeCapabilities: {
-          presentation: true,
-          timers: true,
-          serviceRuntime: true,
-          serviceManagement: false,
-        },
-      });
     const scheduledService = {
       id: "service-appearance",
       name: "Sunday Service",
@@ -7614,6 +7912,29 @@ describe("store module", () => {
       reccurence: "one_time",
       dateTimeISO: "2026-04-05T12:00:00.000Z",
     };
+    const dataPath = "churches/church-main/data";
+    const { store, serviceTimesSlice, runTransactionMock, updateMock } =
+      loadStoreWithPresentationSync({
+        servicePersistenceMode: "split-v1",
+        writeCapabilities: {
+          presentation: true,
+          timers: true,
+          serviceRuntime: true,
+          serviceManagement: false,
+        },
+        serviceRecords: {
+          [`${dataPath}/serviceDefinitions/service-appearance`]: {
+            ...scheduledService, revision: 1, generation: 1,
+            updatedAt: "2026-04-05T11:00:00.000Z", deletedAt: null,
+          },
+          [`${dataPath}/serviceRuntime/service-appearance`]: {
+            serviceId: "service-appearance", revision: 1,
+            updatedAt: "2026-04-05T11:00:00.000Z",
+            appearance: { color: "#000000" },
+            timing: { definitionGeneration: 1, overrideDateTimeISO: null },
+          },
+        },
+      });
 
     store.dispatch(
       serviceTimesSlice.actions.initiateServices([scheduledService]),
@@ -7627,14 +7948,14 @@ describe("store module", () => {
 
     await flushListenerEffects();
 
-    expect(runTransactionMock).toHaveBeenCalledTimes(1);
-    expect(runTransactionMock.mock.calls[0][1]([scheduledService])).toEqual([
-      expect.objectContaining({
-        ...scheduledService,
-        color: "#ffcc00",
-        background: "#101010",
+    expect(runTransactionMock).not.toHaveBeenCalled();
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock.mock.calls[0][1]).toEqual({
+      "data/serviceRuntime/service-appearance": expect.objectContaining({
+        revision: 2,
+        appearance: expect.objectContaining({ color: "#ffcc00", background: "#101010" }),
       }),
-    ]);
+    });
   });
 
   it("does not persist service path changes when neither Controller nor Services grants write access", async () => {
@@ -7728,13 +8049,15 @@ describe("store module", () => {
 
   it("aborts a combined group edit when a selected partner disappeared before the transaction", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
-    const { store, serviceTimesSlice, runTransactionMock, registerPresentationSyncErrorHandler } = loadStoreWithPresentationSync();
-    const syncErrorHandler = jest.fn();
-    registerPresentationSyncErrorHandler(syncErrorHandler);
     const primary = { id: "primary", name: "Primary", serviceGroupId: null };
     const partner = { id: "partner", name: "Partner", serviceGroupId: null };
     const remoteOnly = { id: "remote-only", name: "Added by another client" };
     const current = [primary, remoteOnly];
+    const { store, serviceTimesSlice, runTransactionMock, registerPresentationSyncErrorHandler } = loadStoreWithPresentationSync({
+      serviceRecords: { "churches/church-main/data/services": current },
+    });
+    const syncErrorHandler = jest.fn();
+    registerPresentationSyncErrorHandler(syncErrorHandler);
     let transactionValue: unknown;
     runTransactionMock.mockImplementationOnce(async (_path: unknown, update: (current: unknown) => unknown) => {
       // The partner was removed remotely while the local editor was open.
@@ -7758,6 +8081,89 @@ describe("store module", () => {
     );
     expect(syncErrorHandler).toHaveBeenCalledWith(expect.stringContaining("selected combined-service partner changed"));
   });
+
+  it("aborts a legacy group transaction when a selected partner changed groups remotely", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
+    const primary = { id: "primary", name: "Primary", serviceGroupId: undefined };
+    const partner = { id: "partner", name: "Partner", serviceGroupId: undefined };
+    const remoteServices = [primary, { ...partner, serviceGroupId: "another-group" }];
+    const { store, serviceTimesSlice, runTransactionMock, registerPresentationSyncErrorHandler } =
+      loadStoreWithPresentationSync({
+        serviceRecords: { "churches/church-main/data/services": remoteServices },
+      });
+    const syncErrorHandler = jest.fn();
+    registerPresentationSyncErrorHandler(syncErrorHandler);
+    let transactionValue: unknown;
+    runTransactionMock.mockImplementationOnce(async (_path: unknown, update: (current: unknown) => unknown) => {
+      transactionValue = update(remoteServices);
+      return { committed: false, snapshot: { val: () => remoteServices } };
+    });
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices([primary, partner] as any));
+    store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+      primary: { mode: "update", service: { ...primary, serviceGroupId: "combined-sunday" } as any },
+      partnerUpdates: [{ id: partner.id, serviceGroupId: "combined-sunday" }],
+      requiredPartnerIds: [partner.id],
+    }));
+    await flushListenerEffects();
+
+    expect(transactionValue).toBeUndefined();
+    const reconciledServices = store.getState().undoable.present.serviceTimes.list as Array<{
+      id: string;
+      serviceGroupId?: string;
+    }>;
+    expect(reconciledServices).toHaveLength(2);
+    expect(reconciledServices.find(({ id }) => id === "primary")?.serviceGroupId).toBeUndefined();
+    expect(reconciledServices.find(({ id }) => id === "partner")?.serviceGroupId).toBe("another-group");
+    expect(syncErrorHandler).toHaveBeenCalledWith(expect.stringContaining("changed before the edit could be saved"));
+  });
+
+  it.each(["duplicate add", "missing update"])(
+    "aborts a stale combined-service %s without applying partner changes",
+    async (scenario) => {
+      jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
+      const primary = { id: "primary", name: "Primary", serviceGroupId: null };
+      const partner = { id: "partner", name: "Partner", serviceGroupId: null };
+      const remoteServices = scenario === "duplicate add"
+        ? [{ ...primary, name: "Already changed remotely" }, partner]
+        : [partner];
+      const localServices = scenario === "duplicate add"
+        ? [partner]
+        : [primary, partner];
+      const primaryMutation = scenario === "duplicate add"
+        ? { mode: "add", service: { ...primary, serviceGroupId: "combined-sunday" } }
+        : { mode: "update", service: { ...primary, name: "Updated locally", serviceGroupId: "combined-sunday" } };
+      const { store, serviceTimesSlice, runTransactionMock, registerPresentationSyncErrorHandler } =
+        loadStoreWithPresentationSync({
+          serviceRecords: { "churches/church-main/data/services": remoteServices },
+        });
+      const syncErrorHandler = jest.fn();
+      registerPresentationSyncErrorHandler(syncErrorHandler);
+      let transactionValue: unknown;
+      runTransactionMock.mockImplementationOnce(async (_path: unknown, update: (current: unknown) => unknown) => {
+        transactionValue = update(remoteServices);
+        return {
+          committed: transactionValue !== undefined,
+          snapshot: { val: () => remoteServices },
+        };
+      });
+
+      store.dispatch(serviceTimesSlice.actions.initiateServices(localServices as any));
+      store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+        primary: primaryMutation as any,
+        partnerUpdates: [{ id: partner.id, serviceGroupId: "combined-sunday" }],
+        requiredPartnerIds: [partner.id],
+      }));
+      await flushListenerEffects();
+
+      expect(transactionValue).toBeUndefined();
+      expect(store.getState().undoable.present.serviceTimes.list).toEqual(remoteServices);
+      expect(store.getState().undoable.present.serviceTimes.list).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ serviceGroupId: "combined-sunday" })]),
+      );
+      expect(syncErrorHandler).toHaveBeenCalledWith(expect.stringContaining("changed before the edit could be saved"));
+    },
+  );
 
   it("leaves an unrelated singleton group unchanged during a combined-service edit", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
@@ -7795,7 +8201,6 @@ describe("store module", () => {
   it("rolls back a failed group transaction and retries every membership change together", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
     jest.spyOn(console, "error").mockImplementation(() => undefined);
-    const { store, serviceTimesSlice, runTransactionMock } = loadStoreWithPresentationSync();
     const primary = { id: "primary", name: "Primary", serviceGroupId: null };
     const partner = { id: "partner", name: "Partner", serviceGroupId: null };
     const mutation = {
@@ -7804,6 +8209,9 @@ describe("store module", () => {
       requiredPartnerIds: ["partner"],
     };
     const remoteServices = [primary, partner];
+    const { store, serviceTimesSlice, runTransactionMock } = loadStoreWithPresentationSync({
+      serviceRecords: { "churches/church-main/data/services": remoteServices },
+    });
     let committed: any[] = [];
     runTransactionMock.mockRejectedValueOnce({ code: "PERMISSION_DENIED" });
     store.dispatch(serviceTimesSlice.actions.initiateServices(remoteServices as any));
@@ -7851,8 +8259,9 @@ describe("store module", () => {
     expect(runTransactionMock).toHaveBeenCalledTimes(1);
     expect(committed).toHaveLength(1);
     expect(committed[0]).toMatchObject({
-      id: "partner", serviceGroupId: null, updatedAt: "2026-04-05T11:58:00.000Z",
+      id: "partner", updatedAt: "2026-04-05T11:58:00.000Z",
     });
+    expect(committed[0]).not.toHaveProperty("serviceGroupId");
     expect(store.getState().undoable.present.serviceTimes.list).toEqual(expect.arrayContaining(committed));
     expect(store.getState().undoable.present.serviceTimes.list).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ id: "primary" })]),
@@ -7862,10 +8271,12 @@ describe("store module", () => {
   it("rolls back a grouped service deletion when its atomic transaction fails", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
     jest.spyOn(console, "error").mockImplementation(() => undefined);
-    const { store, serviceTimesSlice, runTransactionMock } = loadStoreWithPresentationSync();
     const primary = { id: "primary", name: "Primary", serviceGroupId: "combined-sunday" };
     const partner = { id: "partner", name: "Partner", serviceGroupId: "combined-sunday" };
     const services = [primary, partner];
+    const { store, serviceTimesSlice, runTransactionMock } = loadStoreWithPresentationSync({
+      serviceRecords: { "churches/church-main/data/services": services },
+    });
     runTransactionMock.mockRejectedValueOnce({ code: "PERMISSION_DENIED" });
 
     store.dispatch(serviceTimesSlice.actions.initiateServices(services as any));
@@ -7906,6 +8317,36 @@ describe("store module", () => {
       expect.objectContaining({ id: "partner", serviceGroupId: "combined-sunday" }),
       expect.objectContaining({ id: "remote-partner", serviceGroupId: "combined-sunday" }),
     ]));
+  });
+
+  it("uses the transaction snapshot when the deleted service changed groups", async () => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-04-05T11:58:00.000Z"));
+    const { store, serviceTimesSlice, runTransactionMock } = loadStoreWithPresentationSync();
+    const primary = { id: "primary", name: "Primary", serviceGroupId: "old-group" };
+    const partner = { id: "partner", name: "Partner", serviceGroupId: "old-group" };
+    const historical = { id: "historical", name: "Historical", serviceGroupId: "old-group" };
+    const authoritative = [
+      { ...primary, serviceGroupId: "current-group" },
+      { ...partner, serviceGroupId: "current-group" },
+      historical,
+    ];
+    let committed: any[] = [];
+    runTransactionMock.mockImplementationOnce(async (_path: unknown, update: (current: unknown) => unknown) => {
+      committed = update(authoritative) as any[];
+      return { committed: true, snapshot: { val: () => committed } };
+    });
+
+    store.dispatch(serviceTimesSlice.actions.initiateServices([primary, partner] as any));
+    store.dispatch(serviceTimesSlice.actions.applyServiceGroupMutation({
+      primary: { mode: "delete", id: primary.id },
+      partnerUpdates: [{ id: partner.id, serviceGroupId: undefined }],
+    }));
+    await flushListenerEffects();
+
+    expect(committed.find(({ id }) => id === "partner")).not.toHaveProperty("serviceGroupId");
+    expect(committed.find(({ id }) => id === "historical")).toMatchObject({
+      serviceGroupId: "old-group",
+    });
   });
 
   it("attempts a service-time update when the connection monitor is disconnected", async () => {
@@ -7999,25 +8440,28 @@ describe("store module", () => {
   it("rolls back and reports a rejected service-time update", async () => {
     jest.useFakeTimers();
     jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const originalService = {
+      id: "service-1",
+      name: "Sunday Service",
+      timerType: "countdown",
+      reccurence: "one_time",
+      dateTimeISO: "2026-04-05T12:00:00.000Z",
+    };
     const {
       store,
       serviceTimesSlice,
       registerPresentationSyncErrorHandler,
       runTransactionMock,
-    } = loadStoreWithPresentationSync();
+    } = loadStoreWithPresentationSync({
+      serviceRecords: { "churches/church-main/data/services": [originalService] },
+    });
     const syncErrorHandler = jest.fn();
     registerPresentationSyncErrorHandler(syncErrorHandler);
     runTransactionMock.mockRejectedValueOnce({ code: "PERMISSION_DENIED" });
 
     store.dispatch(
       serviceTimesSlice.actions.initiateServices([
-        {
-          id: "service-1",
-          name: "Sunday Service",
-          timerType: "countdown",
-          reccurence: "one_time",
-          dateTimeISO: "2026-04-05T12:00:00.000Z",
-        },
+        originalService,
       ]),
     );
     store.dispatch(

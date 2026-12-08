@@ -6,9 +6,11 @@ import type { VolunteerAvailabilityRequest, VolunteerBulkResult } from "../pages
 import {
   getCsrfToken,
   getHumanApiToken,
+  loadHumanApiToken,
   getWorkstationToken,
   getDisplayToken,
 } from "../utils/authStorage";
+import { publishAuthorizationLeaseFromResponse } from "../utils/restrictedAuthorizationLease";
 import {
   isAuthenticatedSessionExpected,
   notifyAuthError,
@@ -62,6 +64,7 @@ import type {
   RedeemDisplayPairingResponse,
   RedeemWorkstationPairingResponse,
   TeamRecord,
+  TeamCategory,
   TeamPosition,
   TeamQualificationArea,
   TeamQualificationLevel,
@@ -95,6 +98,42 @@ import type { SongAudio } from "../types";
 import type { ChurchResource } from "../types/churchResource";
 import type { PublicServiceFlowSnapshot } from "../services/serviceFlowTypes";
 import type { ExternalResourceResolution } from "./externalResource";
+
+const HUMAN_ACTIVITY_WINDOW_MS = 15 * 60 * 1000;
+let lastHumanUserActivityAt = 0;
+let humanActivityListenersInstalled = false;
+
+const recordHumanUserActivity = () => {
+  lastHumanUserActivityAt = Date.now();
+};
+
+const installHumanActivityListeners = () => {
+  if (humanActivityListenersInstalled || typeof window === "undefined") return;
+  humanActivityListenersInstalled = true;
+  for (const eventName of ["pointerdown", "keydown", "touchstart", "wheel"]) {
+    window.addEventListener(eventName, recordHumanUserActivity, {
+      capture: true,
+      passive: true,
+    });
+  }
+};
+
+export const getRecentHumanActivityHeaders = (
+  path: string,
+  isSseRequest = false,
+): Record<string, string> => {
+  installHumanActivityListeners();
+  const requestPath = path.split("?")[0];
+  if (
+    isSseRequest ||
+    requestPath === "api/auth/me" ||
+    requestPath === "/api/auth/me"
+  ) return {};
+  return lastHumanUserActivityAt > 0 &&
+    Date.now() - lastHumanUserActivityAt <= HUMAN_ACTIVITY_WINDOW_MS
+    ? { "x-worshipsync-human-activity": String(lastHumanUserActivityAt) }
+    : {};
+};
 
 export type RichLinkPreview = {
   provider: "youtube" | "spotify";
@@ -181,13 +220,17 @@ const readJsonResponse = async <T>(response: Response) => {
 };
 
 /** Adds the credentials shared by authenticated WorshipSync API requests. */
-export const authenticatedApiFetch = (
+export const authenticatedApiFetch = async (
   path: string,
   options: RequestInit = {},
   extraHeaders?: Record<string, string>,
 ) => {
+  installHumanActivityListeners();
+  const secureElectronHumanToken = isPackagedElectronRenderer()
+    ? await loadHumanApiToken()
+    : "";
   const workstationToken = getWorkstationToken();
-  const humanToken = getHumanApiToken();
+  const legacyElectronHumanToken = secureElectronHumanToken || getHumanApiToken();
   const csrfToken = getCsrfToken();
   const headers: Record<string, string> = {};
   const setHeader = (name: string, value: string) => {
@@ -206,19 +249,60 @@ export const authenticatedApiFetch = (
   setHeader("Content-Type", "application/json");
   mergeHeaders(options.headers);
   mergeHeaders(extraHeaders);
-  if (isPackagedElectronRenderer() && humanToken) {
-    setHeader("Authorization", `Bearer ${humanToken}`);
+  // Electron reads the bearer from OS-encrypted main-process storage. A bounded
+  // server handover keeps the previous credential valid until this replacement
+  // is used successfully by a later request.
+  if (isPackagedElectronRenderer()) {
+    setHeader("x-worshipsync-client", "electron");
   }
+  if (isPackagedElectronRenderer() && legacyElectronHumanToken) {
+    setHeader("Authorization", `Bearer ${legacyElectronHumanToken}`);
+  }
+  const isSseRequest = new Headers(options.headers).get("Accept")
+    ?.toLowerCase().includes("text/event-stream") || false;
+  Object.entries(getRecentHumanActivityHeaders(path, isSseRequest)).forEach(
+    ([name, value]) => setHeader(name, value),
+  );
   if (workstationToken) setHeader("x-workstation-token", workstationToken);
   if ((options.method || "GET").toUpperCase() !== "GET" && csrfToken) {
     setHeader("x-csrf-token", csrfToken);
   }
 
-  return fetch(`${getApiBasePath()}${path}`, {
+  const response = await fetch(`${getApiBasePath()}${path}`, {
     credentials: "include",
     ...options,
     headers,
   });
+  publishAuthorizationLeaseFromResponse(response);
+  return response;
+};
+
+/**
+ * Raw authenticated fetch for streaming responses. Unlike apiFetch, this keeps
+ * the successful response body untouched, while still using the established
+ * session-recovery flow once after a 401.
+ */
+export const authenticatedStreamFetch = async (
+  path: string,
+  options: RequestInit = {},
+  extraHeaders?: Record<string, string>,
+) => {
+  const response = await authenticatedApiFetch(path, options, extraHeaders);
+  if (
+    response.status !== 401 ||
+    !isAuthenticatedSessionExpected() ||
+    options.signal?.aborted
+  ) return response;
+
+  await response.body?.cancel().catch(() => {});
+  let recovered = false;
+  try {
+    recovered = await requestAuthRecovery();
+  } catch {
+    recovered = false;
+  }
+  if (!recovered || options.signal?.aborted) return response;
+  return authenticatedApiFetch(path, options, extraHeaders);
 };
 
 const performApiRequest = async <T>(
@@ -379,6 +463,7 @@ export const apiFetch = async <T>(
       {
         status: response.status,
         code: data?.code,
+        isReachabilityError: response.status >= 500 || response.status === 408 || response.status === 429,
         details: data,
       },
     );
@@ -1106,16 +1191,19 @@ export const updateHumanNotificationPreferences = async (
 export const getSharedDataToken = async ({
   workstationToken,
   displayToken,
+  instanceId,
 }: {
   workstationToken?: string;
   displayToken?: string;
+  instanceId?: string;
 } = {}) =>
-  apiFetch<{ success: boolean; token: string; database: string }>(
+  apiFetch<{ success: boolean; token: string; database: string; instanceId: string }>(
     "api/auth/shared-data-token",
     { method: "GET" },
     {
       ...(workstationToken ? { "x-workstation-token": workstationToken } : {}),
       ...(displayToken ? { "x-display-token": displayToken } : {}),
+      ...(instanceId ? { "x-worshipsync-instance-id": instanceId } : {}),
     },
   );
 
@@ -1354,6 +1442,11 @@ export type TeamPositionPayload = {
   defaultMicrophoneId?: string;
   defaultIemId?: string;
   teamId: string;
+};
+
+export type TeamCategoryPayload = {
+  teamId: string;
+  name: string;
 };
 
 export type TeamPayload = {
@@ -2405,6 +2498,67 @@ export const deleteTeamPosition = async (
     },
   );
 
+export const createTeamCategory = async (
+  churchId: string,
+  body: TeamCategoryPayload,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const renameTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  body: { name: string; expectedRevision: number },
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const reviewTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/review`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const reorderTeamCategories = async (
+  churchId: string,
+  body: { teamId: string; categoryIds: string[]; expectedRevisions: Record<string, number> },
+) => apiFetch<{ success: boolean; categories: TeamCategory[] }>(
+  `api/churches/${churchId}/team-categories/reorder`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const archiveTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/archive`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const deleteTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/delete`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const assignTeamPositionCategory = async (
+  churchId: string,
+  positionId: string,
+  body: { categoryId: string | null; expectedCategoryId: string | null },
+) => apiFetch<{ success: boolean; position: TeamPosition }>(
+  `api/churches/${churchId}/team-positions/${positionId}/category`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
 export const createTeamRole = async (churchId: string, body: TeamRolePayload) =>
   apiFetch<{ success: boolean; role: TeamRole }>(
     `api/churches/${churchId}/team-roles`,
@@ -3067,10 +3221,11 @@ export const createAdminInvite = async (churchId: string, body: JsonBody) =>
  * Invites a roster member to create an account, binding the invite to their
  * member record so accepting it establishes the link.
  *
- * Access is deliberately minimal and set here rather than by the caller: the
- * generic invite endpoint defaults to `admin` / `full`, which would hand a band
- * member the whole console. A volunteer needs an identity, not permissions —
- * their own schedule becomes visible with the member self-service scope.
+ * Access is deliberately minimal and set here rather than by the caller. The
+ * generic invite endpoint requires an explicit role; this helper chooses the
+ * member role with no Controller or global Teams/Services access. A volunteer
+ * needs an identity, not permissions — their own schedule comes from the
+ * member self-service scope.
  *
  * Requires an admin session server-side, so a teams-editor who is not an admin
  * will be refused.

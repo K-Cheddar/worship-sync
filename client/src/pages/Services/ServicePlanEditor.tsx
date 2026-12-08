@@ -85,7 +85,7 @@ import {
   type ServicePlanPublicUrls,
   type ServicePlanShareVersion,
 } from "../../api/auth";
-import { showApiErrorToast } from "../../utils/apiErrorToast";
+import { getApiErrorStatus, showApiErrorToast } from "../../utils/apiErrorToast";
 import { keepElementInView } from "../../utils/generalUtils";
 import { serverNow } from "../../utils/serverTime";
 import useFollowLiveScroll from "../../hooks/useFollowLiveScroll";
@@ -177,9 +177,10 @@ import {
   isServicePlanTimelineAdjusted,
 } from "./servicePlanLive";
 import {
-  isServicePlanUpdatedEvent,
-  useTeamsLiveSync,
-} from "../Teams/hooks/useTeamsLiveSync";
+  isServicePlanInvalidationEvent,
+  useServicePlanLiveSync,
+  type ServicePlanStreamEvent,
+} from "./useServicePlanLiveSync";
 import {
   isMatchingServicePlanWrite,
   useServicePlanAutosave,
@@ -570,7 +571,7 @@ const ServicePlanEditor = ({
   templateResource,
 }: ServicePlanEditorProps) => {
   const dispatch = useDispatch();
-  const { churchId, userId, access, churchBranding, churchIntegrations, canUseTeamsLiveSync } =
+  const { churchId, userId, access, churchBranding, churchIntegrations, canViewServices } =
     useContext(GlobalInfoContext) || {};
   const churchTimeZoneValue = useChurchServiceTimeZone().timeZone;
   const churchTimeZone = isValidServiceTimeZone(churchTimeZoneValue)
@@ -1401,35 +1402,88 @@ const ServicePlanEditor = ({
 
   // Clean editors follow remote plan changes. Local edits are never silently
   // replaced; the server's revision check turns that situation into a conflict.
-  const liveSync = useTeamsLiveSync(churchId, (event) => {
-    if (!isServicePlanUpdatedEvent(event)) return;
-    if (event.planKey !== planKeyRef.current) return;
-    if (event.saveOperationId && event.saveOperationId === autosaveRef.current.getActiveOperationId()) {
-      logAuthDiagnostic("debug", "service_plan_self_notification", {
-        editorInstanceId: editorInstanceIdRef.current, operationId: event.saveOperationId,
-        churchId: churchIdRef.current, planKey: event.planKey,
-        eventAt: Date.now(), classification: "self_save",
-      });
-      return;
+  const clearRestrictedPlanState = () => {
+    remotePlanFetchRequestRef.current += 1;
+    basePlanRef.current = null;
+    pendingRemotePlanRef.current = null;
+    loadedEditorIdentityRef.current = "";
+    if (userId && churchId && planKeyRef.current) {
+      clearServicePlanRecoveryDraft(userId, churchId, planKeyRef.current);
     }
+    setPlan(null);
+    setSections(null);
+    setPlanName("");
+    setSourceImport(undefined);
+    setRecoveryDraft(null);
+    setPublicUrls(null);
+    setConflictPlan(null);
+    setMergeReview(null);
+    setMergeChoices({});
+    setLoading(false);
+  };
+
+  const handleServicePlanStreamEvent = async (event: ServicePlanStreamEvent) => {
+    if (event.type === "access-revoked") {
+      clearRestrictedPlanState();
+      return true;
+    }
+    if (event.type === "service-plan-templates-invalidated") {
+      if (!canEdit) return true;
+      // The shared Services provider refreshes the catalog used by this editor.
+      if (templateResource) return true;
+      try {
+        if (churchIdRef.current) {
+          const response = await listServicePlanTemplates(churchIdRef.current);
+          if (isMountedRef.current) setStandalonePlanTemplates(response.templates || []);
+        }
+        return true;
+      } catch (error) {
+        console.error("Could not refresh service plan templates after a live change:", error);
+        return false;
+      }
+    }
+    if (!isServicePlanInvalidationEvent(event)) return true;
     const churchIdAtStart = churchIdRef.current;
-    if (!churchIdAtStart) return;
-    const planKeyAtStart = event.planKey;
+    const planKeyAtStart = planKeyRef.current;
+    const identityAtStart = currentEditorIdentityRef.current;
+    if (!churchIdAtStart || !planKeyAtStart) return true;
+    if (
+      event.type === "service-plan-updated" &&
+      event.planKey !== planKeyAtStart
+    ) return true;
+    if (
+      event.type === "service-plan-removed" &&
+      event.planKey !== planKeyAtStart
+    ) return true;
+
     const requestId = ++remotePlanFetchRequestRef.current;
-    void getServicePlan(churchIdAtStart, planKeyAtStart)
-      .then(({ servicePlan }) => {
-        if (
-          !isMountedRef.current ||
-          requestId !== remotePlanFetchRequestRef.current ||
-          churchIdRef.current !== churchIdAtStart ||
-          planKeyRef.current !== planKeyAtStart
-        ) return;
-        if (servicePlan) applyRemoteServicePlan(servicePlan);
-      })
-      .catch((error: unknown) => {
-        console.error("Could not refresh the service plan after a live update:", error);
-      });
-  }, Boolean(canUseTeamsLiveSync));
+    try {
+      const { servicePlan } = await getServicePlan(churchIdAtStart, planKeyAtStart);
+      if (
+        !isMountedRef.current ||
+        requestId !== remotePlanFetchRequestRef.current ||
+        churchIdRef.current !== churchIdAtStart ||
+        planKeyRef.current !== planKeyAtStart ||
+        currentEditorIdentityRef.current !== identityAtStart
+      ) return false;
+      if (servicePlan) applyRemoteServicePlan(servicePlan);
+      return true;
+    } catch (error) {
+      if (
+        getApiErrorStatus(error) === 403 &&
+        isMountedRef.current &&
+        currentEditorIdentityRef.current === identityAtStart
+      ) clearRestrictedPlanState();
+      else console.error("Could not refresh the service plan after a live update:", error);
+      return getApiErrorStatus(error) === 403;
+    }
+  };
+
+  const liveSync = useServicePlanLiveSync(
+    churchId,
+    handleServicePlanStreamEvent,
+    Boolean(canViewServices),
+  );
   liveSyncStateRef.current = liveSync.connectionState;
 
   useEffect(() => {

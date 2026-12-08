@@ -41,6 +41,8 @@ export type MediaPreparationReadinessReport = {
   deviceId: string;
   sessionId: string;
   reportedAt: number;
+  /** RTDB server timestamp used for freshness and server cleanup. */
+  serverReportedAt?: number;
   manifestRevision: number | null;
   manifestReceivedAt: number | null;
   source: "remote-manifest" | "cached-manifest" | "local-fallback" | "browser-poster";

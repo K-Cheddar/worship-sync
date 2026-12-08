@@ -28,6 +28,7 @@ type RouteSessionContext = {
     services?: ServicesPermission;
     teamScopes?: Record<string, TeamScopedPermission>;
   } | null;
+  boardAccess?: { moderate?: boolean; administer?: boolean } | null;
   operatorName?: string | null;
   displaySurfaceType?: string | null;
   displayOutputId?: string | null;
@@ -53,7 +54,6 @@ const CONTROLLER_ALLOWED_PREFIXES = ["/controller", "/aux-controller"];
 const CONTROLLER_ALLOWED_EXACT = new Set([
   "/overlay-controller",
   "/credits-editor",
-  "/boards/controller",
 ]);
 export const isControllerSurfacePath = (pathname: string): boolean =>
   matchesAllowedRoute(pathname, CONTROLLER_ALLOWED_EXACT, CONTROLLER_ALLOWED_PREFIXES);
@@ -139,7 +139,6 @@ const DISPLAY_ALLOWED_EXACT = new Set([
 ]);
 
 const VIEW_BLOCKED_EXACT = new Set([
-  "/boards/controller",
   "/boards/display",
   "/projector",
   "/projector-full",
@@ -150,7 +149,7 @@ const VIEW_BLOCKED_EXACT = new Set([
 ]);
 
 /** Paths that require Full Controller access (human / workstation). */
-export const FULL_ACCESS_ONLY_EXACT = new Set(["/boards/controller"]);
+export const FULL_ACCESS_ONLY_EXACT = new Set<string>();
 
 const matchesAllowedRoute = (
   pathname: string,
@@ -194,6 +193,9 @@ export const isRouteAllowedForSession = (
 
   if (context.sessionKind === "human") {
     const controllerAccess = context.controllerAccess ?? context.access;
+    if (pathname === "/boards/controller" && context.boardAccess?.moderate !== true) {
+      return false;
+    }
     if (isControllerSurfacePath(pathname) && !hasControllerAccess(controllerAccess)) {
       return false;
     }
@@ -228,6 +230,9 @@ export const isRouteAllowedForSession = (
   }
 
   if (context.sessionKind === "workstation") {
+    if (pathname === "/boards/controller" && context.boardAccess?.moderate !== true) {
+      return false;
+    }
     if (
       pathname === CURRENT_SERVICE_VIEW_PATH &&
       hasServicePlansViewAccess(context)
@@ -273,6 +278,11 @@ export const getDefaultRouteForSession = (
     return "/home";
   }
   if (context.sessionKind === "human") {
+    const boardOnly = context.boardAccess?.moderate === true &&
+      !hasControllerAccess(context.controllerAccess ?? context.access) &&
+      !hasTeamsViewAccess(context) &&
+      !hasServicesWorkspaceAccess(context);
+    if (boardOnly) return "/boards/controller";
     return "/home";
   }
   if (context.sessionKind === "workstation") {

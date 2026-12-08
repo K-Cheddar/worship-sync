@@ -17,6 +17,12 @@ import {
   resolveSelfMemberId,
 } from "./teamsBootstrapProjection.js";
 import { serializeAuthError } from "./authErrorResponse.js";
+import { classifyAuthorizationError } from "./authorizationResult.js";
+import { resolveAuthorizationFeatureFlags } from "../shared/authorization/featureFlags.js";
+import {
+  classifyScopedScheduleMutationError,
+  createScopedScheduleMutationExecutor,
+} from "./scopedScheduleMutation.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   addServicePlanSseClient,
@@ -27,6 +33,10 @@ import {
   removeServicePlanSseClient,
   removeChurchServiceTimeZoneSseClient,
 } from "./teamsSse.js";
+import {
+  createAuthenticatedSseRouteHandler,
+  createServicesSseEventPolicy,
+} from "./authenticatedSseRoute.js";
 import {
   addServiceFlowSseClient,
   emitServiceFlowUpdated,
@@ -275,6 +285,7 @@ export const createTeamsAuthHandlers = ({
   resolveRequestBootstrap,
   getSessionActorUid = (bootstrap) => bootstrap?.user?.uid || null,
   requireFirestore,
+  shadowAuthorization,
   saveNotificationEventIntents = async () => [],
   sendTeamIntakeNotificationIntent = null,
   prepareTeamIntakeNotificationIntent = null,
@@ -307,6 +318,39 @@ export const createTeamsAuthHandlers = ({
     requireServicesWorkspaceViewSession || requireServicesView;
   const requireBroadTeamsView =
     requireBroadTeamsViewSession || requireAdminSession;
+  const compareTeamScheduleShadow = ({ bootstrap, access, canonical, churchId, teamId }) => {
+    if (!shadowAuthorization || !teamId) return;
+    const teamRows = canonical.teams.map((team) => ({
+      ...team,
+      teamId: team.teamId || team.id,
+      status: team.archivedAt ? "archived" : "active",
+    }));
+    const team = teamRows.find((row) => (row.teamId || row.id) === teamId);
+    if (!team) return;
+    const editable = canEditTeam(access, teamId);
+    const memberTeamIds = [...(access.memberTeamIds || [])];
+    try {
+      void Promise.resolve(shadowAuthorization({
+        principal: { ...bootstrap, memberTeamIds },
+        churchId,
+        capability: editable ? "teams.schedule.viewDraft" : "teams.schedule.viewPublished",
+        legacyDecision: canViewTeam(access, teamId),
+        resource: { ...team, churchId, teamId, scope: { type: "team", id: teamId } },
+        ownership: {
+          churches: typeof bootstrap?.churchStatus === "string"
+            ? { [churchId]: { status: bootstrap.churchStatus } }
+            : {},
+          teams: Object.fromEntries(teamRows.map((row) => [row.teamId || row.id, row])),
+          categories: {},
+          positions: {},
+          serviceTypes: {},
+        },
+        route: "teams.schedule.detail",
+      })).catch(() => {});
+    } catch {
+      // Shadow comparison is observational and cannot affect schedule reads.
+    }
+  };
   const requireChurchWideTeamsEdit = async (req, churchId) => {
     const editor = await requireTeamsEdit(req, churchId);
     if (editor.role !== "admin" && editor.permissions?.teams !== "edit") {
@@ -409,14 +453,21 @@ export const createTeamsAuthHandlers = ({
   };
 
   const sendTeamsJsonError = (res, error, fallbackMessage) => {
-    const statusCode =
-      Number.isInteger(error?.statusCode) && error.statusCode >= 400
-        ? error.statusCode
-        : 500;
+    const classified = classifyAuthorizationError(error);
+    const statusCode = Number.isInteger(error?.statusCode) && error.statusCode >= 400
+      ? error.statusCode
+      : classified.status === "indeterminate"
+        ? 503
+        : classified.statusCode || 500;
+    const responseError = classified.status === "indeterminate" && !error?.code
+      ? Object.assign(error instanceof Error ? error : new Error("Authorization unavailable."), {
+          code: "AUTHORIZATION_UNAVAILABLE",
+        })
+      : error;
     if (statusCode >= 500) {
       console.error(fallbackMessage, error);
     }
-    return res.status(statusCode).json(serializeAuthError(error, {
+    return res.status(statusCode).json(serializeAuthError(responseError, {
       errorMessage:
         statusCode < 500 && error?.message
           ? error.message
@@ -4800,6 +4851,83 @@ export const createTeamsAuthHandlers = ({
     return admin;
   };
 
+  const withTeamCategoryMutation = async ({ req, churchId, teamId, teamIds = [], task }) => {
+    const scopedTeamIds = Array.from(new Set([teamId, ...teamIds].filter(Boolean)));
+    const admin = await requireTeamsEditForTeamIds(req, churchId, scopedTeamIds);
+    const userId = String(admin?.user?.uid || "").trim();
+    if (!userId) throw httpError(403, "Teams edit access required.");
+    const db = requireFirestore?.();
+    if (!db?.runTransaction) {
+      throw httpError(503, "Category changes require the Firestore transaction service.");
+    }
+    return db.runTransaction(async (transaction) => {
+      const churchRef = db.collection(COLLECTIONS.churches).doc(churchId);
+      const membershipRef = db.collection(COLLECTIONS.memberships).doc(`${churchId}_${userId}`);
+      const teamRefs = scopedTeamIds.map((id) => db.collection(COLLECTIONS.teams).doc(id));
+      const [churchSnapshot, teamSnapshots, membershipSnapshot] = await Promise.all([
+        transaction.get(churchRef),
+        Promise.all(teamRefs.map((ref) => transaction.get(ref))),
+        transaction.get(membershipRef),
+      ]);
+      const church = churchSnapshot.exists ? churchSnapshot.data() : null;
+      const membership = membershipSnapshot.exists ? membershipSnapshot.data() : null;
+      const teams = teamSnapshots.map((snapshot, index) => ({
+        teamId: snapshot.id,
+        ...(snapshot.exists ? snapshot.data() : {}),
+        exists: snapshot.exists,
+        requestedTeamId: scopedTeamIds[index],
+      }));
+      if (!church || church.status !== "active" || teams.some((team) =>
+        !team.exists || team.churchId !== churchId || team.archivedAt ||
+        (team.teamId && team.teamId !== team.requestedTeamId))) {
+        throw httpError(404, "Team not found.");
+      }
+      const permissions = membership?.permissions;
+      const hasTeamScope = permissions?.teamScopes &&
+        typeof permissions.teamScopes === "object" && !Array.isArray(permissions.teamScopes) &&
+        scopedTeamIds.every((id) => permissions.teamScopes[id] === "edit");
+      if (!membership || membership.status !== "active" || membership.churchId !== churchId ||
+          membership.userId !== userId ||
+          (membership.role !== "admin" && permissions?.teams !== "edit" && !hasTeamScope)) {
+        throw httpError(403, "Teams edit access required.");
+      }
+      const team = teams.find((candidate) => candidate.requestedTeamId === teamId) || teams[0] || null;
+      return task({ transaction, db, church, team, teams, membership, userId, admin });
+    });
+  };
+
+  const teamCategoryFromSnapshot = (snapshot, churchId, teamId, { allowArchived = true } = {}) => {
+    if (!snapshot?.exists) return null;
+    const stored = snapshot.data();
+    if (stored.categoryId && stored.categoryId !== snapshot.id) {
+      throw httpError(409, "Category identity is invalid. Refresh and try again.");
+    }
+    const category = { ...stored, categoryId: snapshot.id };
+    if (category.churchId !== churchId || category.teamId !== teamId ||
+        typeof category.name !== "string" || !category.name.trim() ||
+        !Number.isSafeInteger(category.order) || category.order < 0 ||
+        !Number.isSafeInteger(category.revision) || category.revision < 1 ||
+        !["active", "archived"].includes(category.status) ||
+        (!allowArchived && category.status !== "active")) {
+      throw httpError(409, "Category ownership or status changed. Refresh and try again.");
+    }
+    return category;
+  };
+
+  const normalizeTeamCategoryName = (value) => {
+    const name = normalizeShortText(value, { max: 120 });
+    if (!name) throw httpError(400, "Category name is required.");
+    return name;
+  };
+
+  const assertUniqueCategoryName = (categories, name, exceptId = "") => {
+    const normalize = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
+    if (categories.some((category) => category.categoryId !== exceptId &&
+        category.status === "active" && normalize(category.name) === normalize(name))) {
+      throw httpError(409, "A category with that name already exists in this team.");
+    }
+  };
+
   const requireTeamsEditForMember = async (req, churchId, member) =>
     requireTeamsEditForTeamIds(
       req,
@@ -5245,10 +5373,11 @@ export const createTeamsAuthHandlers = ({
     churchId,
     { truncatedCollections } = {},
   ) => {
+    const categoryCollection = collectionName === COLLECTIONS.teamCategories;
     const docs = await queryDocs(
       collectionName,
       [{ field: "churchId", value: churchId }],
-      { limit: TEAM_COLLECTION_QUERY_LIMIT },
+      { limit: TEAM_COLLECTION_QUERY_LIMIT, includeDocumentId: categoryCollection },
     );
     // A full page back means there may be more rows we silently dropped. Surface
     // it so a church outgrowing the cap is observable instead of quietly losing
@@ -5261,10 +5390,17 @@ export const createTeamsAuthHandlers = ({
       if (truncatedCollections) truncatedCollections.push(collectionName);
     }
     return docs
-      .map((doc) => ({
-        [idField]: doc.id,
-        ...doc,
-      }))
+      .map((doc) => {
+        if (categoryCollection) {
+          const { documentId, ...category } = doc;
+          return { ...category, [idField]: documentId || category.id };
+        }
+        // Preserve the existing identity projection for established records;
+        // some legacy schedule fixtures intentionally carry a display ID that
+        // differs from the Firestore document key. Only categories require
+        // their document key to be the immutable authorization identity.
+        return { [idField]: doc.id, ...doc };
+      })
       .sort(
         (a, b) =>
           new Date(a.createdAt || 0).getTime() -
@@ -5277,6 +5413,13 @@ export const createTeamsAuthHandlers = ({
   // created) fall back to creation order, which is how they already arrive here.
   const sortPositionsByOrder = (positions) =>
     [...positions].sort((a, b) => {
+      const categoryOrderA = Number.isFinite(a?.categoryOrder)
+        ? a.categoryOrder
+        : Number.MAX_SAFE_INTEGER;
+      const categoryOrderB = Number.isFinite(b?.categoryOrder)
+        ? b.categoryOrder
+        : Number.MAX_SAFE_INTEGER;
+      if (categoryOrderA !== categoryOrderB) return categoryOrderA - categoryOrderB;
       const orderA = Number.isFinite(a?.order)
         ? a.order
         : Number.MAX_SAFE_INTEGER;
@@ -5569,6 +5712,7 @@ export const createTeamsAuthHandlers = ({
     const { members, teams, truncatedCollections } =
       canonical || (await loadCanonicalTeamRoster(churchId));
     const [
+      teamCategories,
       positions,
       teamRoles,
       qualificationAreas,
@@ -5578,6 +5722,12 @@ export const createTeamsAuthHandlers = ({
       intakeSubmissions,
       intakeRecipients,
     ] = await Promise.all([
+      listTeamCollectionForChurch(
+        COLLECTIONS.teamCategories,
+        "categoryId",
+        churchId,
+        { truncatedCollections },
+      ),
       listTeamCollectionForChurch(
         COLLECTIONS.teamPositions,
         "positionId",
@@ -5678,9 +5828,33 @@ export const createTeamsAuthHandlers = ({
           )
         : normalizedSchedules;
 
+    const categoriesById = new Map(
+      teamCategories
+        .filter((category) => category && category.churchId === churchId && category.categoryId)
+        .map((category) => [category.categoryId, category]),
+    );
+    const projectedPositions = positions.map((position) => {
+      const category = categoriesById.get(position.categoryId);
+      const ownedCategory = category && category.teamId === position.teamId ? category : null;
+      return {
+        ...position,
+        ...(ownedCategory ? {
+          categoryName: ownedCategory.name,
+          categoryOrder: ownedCategory.order,
+          categoryStatus: ownedCategory.status,
+          // Keep older clients' display label current without trusting their
+          // free-text groupId on a migrated position write.
+          groupId: ownedCategory.name,
+        } : {}),
+      };
+    });
+
     return {
       members,
-      positions: sortPositionsByOrder(positions),
+      positions: sortPositionsByOrder(projectedPositions),
+      teamCategories: teamCategories.filter((category) =>
+        category && category.churchId === churchId && teams.some((team) => team.teamId === category.teamId),
+      ),
       teams,
       teamRoles,
       qualificationAreas,
@@ -6153,7 +6327,9 @@ export const createTeamsAuthHandlers = ({
       name,
       description: normalizeLongText(body?.description),
       ...(icon !== undefined ? { icon } : {}),
-      groupId: normalizeShortText(body?.groupId, { max: 160 }) || null,
+      groupId: body?.groupId === undefined && existingPosition
+        ? existingPosition.groupId || null
+        : normalizeShortText(body?.groupId, { max: 160 }) || null,
       qualificationAreaId: qualificationAreaId || null,
       defaultMicrophoneId: defaultMicrophoneId || null,
       defaultIemId: defaultIemId || null,
@@ -6644,7 +6820,49 @@ export const createTeamsAuthHandlers = ({
       });
       return { [config.idField]: nextId, ...saved };
     }
-    if (kind === "member" && id && expectedUpdatedAt !== undefined) {
+    if (kind === "position" && id && db?.runTransaction) {
+      const ref = db.collection(config.collection).doc(nextId);
+      await db.runTransaction(async (transaction) => {
+        const [positionSnapshot, destinationTeamSnapshot] = await Promise.all([
+          transaction.get(ref),
+          transaction.get(db.collection(COLLECTIONS.teams).doc(String(doc.teamId || ""))),
+        ]);
+        const current = positionSnapshot.exists
+          ? { [config.idField]: positionSnapshot.id, ...positionSnapshot.data() }
+          : null;
+        if (!current || current.churchId !== churchId ||
+            (current.positionId && current.positionId !== nextId)) {
+          throw httpError(404, "Position not found.");
+        }
+        const destinationTeam = destinationTeamSnapshot.exists ? destinationTeamSnapshot.data() : null;
+        if (!destinationTeam || destinationTeam.churchId !== churchId || destinationTeam.archivedAt ||
+            (destinationTeam.teamId && destinationTeam.teamId !== doc.teamId)) {
+          throw httpError(404, "Team not found.");
+        }
+        const currentCategoryId = typeof current.categoryId === "string" && current.categoryId
+          ? current.categoryId
+          : null;
+        if (current.categoryId != null && !currentCategoryId) {
+          throw httpError(409, "This position has an invalid category reference. Refresh and try again.");
+        }
+        if (currentCategoryId) {
+          if (current.teamId !== doc.teamId) {
+            throw httpError(409, "Move or unassign this position's category before changing its team.");
+          }
+          const categorySnapshot = await transaction.get(
+            db.collection(COLLECTIONS.teamCategories).doc(currentCategoryId),
+          );
+          const category = teamCategoryFromSnapshot(categorySnapshot, churchId, current.teamId);
+          transaction.set(ref, { ...doc, groupId: category.name }, { merge: true });
+        } else {
+          transaction.set(ref, doc, { merge: true });
+        }
+      });
+      return {
+        [config.idField]: nextId,
+        ...(await getDoc(config.collection, nextId)),
+      };
+    } else if (kind === "member" && id && expectedUpdatedAt !== undefined) {
       const hasMemberships = Object.hasOwn(payload, "teamMemberships");
       const ref = db?.collection(config.collection).doc(nextId);
       const writeIfCurrent = async (transaction) => {
@@ -8468,23 +8686,41 @@ export const createTeamsAuthHandlers = ({
     const team = schedule.teamId
       ? await getTeamEntity("team", schedule.teamId)
       : null;
-    const positions =
+    const [positions, teamCategories] =
       team && team.churchId === churchId
-        ? await queryDocs(
-            COLLECTIONS.teamPositions,
-            [
-              { field: "churchId", value: churchId },
-              { field: "teamId", value: schedule.teamId },
-            ],
-            { limit: TEAM_COLLECTION_QUERY_LIMIT },
-          )
-        : [];
+        ? await Promise.all([
+            queryDocs(
+              COLLECTIONS.teamPositions,
+              [
+                { field: "churchId", value: churchId },
+                { field: "teamId", value: schedule.teamId },
+              ],
+              { limit: TEAM_COLLECTION_QUERY_LIMIT },
+            ),
+            queryDocs(
+              COLLECTIONS.teamCategories,
+              [
+                { field: "churchId", value: churchId },
+                { field: "teamId", value: schedule.teamId },
+              ],
+              { limit: 1000, includeDocumentId: true },
+            ),
+          ])
+        : [[], []];
+    const categoryById = new Map(teamCategories
+      .filter((category) => category.churchId === churchId && category.teamId === schedule.teamId)
+      .map((category) => [category.documentId || category.id, category]));
     const referencedPositions = positions.filter(
       (position) =>
         position &&
         position.churchId === churchId &&
         position.teamId === schedule.teamId,
-    );
+    ).map((position) => {
+      const category = categoryById.get(position.categoryId);
+      return category && category.churchId === churchId && category.teamId === position.teamId
+        ? { ...position, categoryName: category.name, categoryOrder: category.order, groupId: category.name }
+        : position;
+    });
     const publicPositionIds = new Set(
       referencedPositions.map((position) => position.positionId),
     );
@@ -8750,6 +8986,9 @@ export const createTeamsAuthHandlers = ({
         name: position.name,
         icon: position.icon || "",
         groupId: position.groupId || "",
+        categoryId: position.categoryId || null,
+        categoryName: position.categoryName || "",
+        categoryOrder: position.categoryOrder,
         archivedAt: position.archivedAt || null,
       })),
       members: assignedMembers
@@ -12846,7 +13085,7 @@ export const createTeamsAuthHandlers = ({
   };
 
   const readPortableDatasets = async (churchId) => {
-    const [members, teams, positions, schedules, services] = await Promise.all([
+    const [members, teams, positions, teamCategories, schedules, services] = await Promise.all([
       queryDocs(
         COLLECTIONS.teamRosterMembers,
         [{ field: "churchId", value: churchId }],
@@ -12859,6 +13098,11 @@ export const createTeamsAuthHandlers = ({
         COLLECTIONS.teamPositions,
         [{ field: "churchId", value: churchId }],
         { limit: 0 },
+      ),
+      queryDocs(
+        COLLECTIONS.teamCategories,
+        [{ field: "churchId", value: churchId }],
+        { limit: 0, includeDocumentId: true },
       ),
       queryDocs(
         COLLECTIONS.teamSchedules,
@@ -12879,6 +13123,10 @@ export const createTeamsAuthHandlers = ({
       positions: positions.map(({ id, ...item }) => ({
         ...item,
         positionId: item.positionId || id,
+      })),
+      teamCategories: teamCategories.map(({ id, documentId, ...item }) => ({
+        ...item,
+        categoryId: documentId || id,
       })),
       schedules: schedules.map(({ id, ...item }) => ({
         ...item,
@@ -14059,6 +14307,22 @@ export const createTeamsAuthHandlers = ({
     }
     return result.schedule;
   };
+
+  const executeScopedScheduleMutation = createScopedScheduleMutationExecutor({
+    COLLECTIONS,
+    requireFirestore,
+    normalizeScheduleAssignmentCell,
+    serializeScheduleAssignmentCell,
+    scheduleAssignmentCellsEqual,
+    parseScheduleSlotKey,
+    isMemberBlockedOutForService,
+    isMemberAvailableDuringServiceWeek,
+    listScheduleConflictCandidates,
+    assertNoCrossTeamScheduleAssignmentConflicts,
+    assertNoDuplicateScheduleMembersForService,
+    prunedResponsesForAssignments,
+    nowIso,
+  });
 
   return {
     ...createVolunteerPortalHandlers({
@@ -17300,6 +17564,7 @@ export const createTeamsAuthHandlers = ({
       }
     },
     async getTeamsBootstrap(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
         const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
@@ -17763,8 +18028,9 @@ export const createTeamsAuthHandlers = ({
      * bounded by team count, not by how many months of history exist.
      */
     async getTeamScheduleDetail(req, res) {
+      res.setHeader("Cache-Control", "private, no-store");
       try {
-        const { access } = await resolveTeamsReadAccess(
+        const { access, canonical, bootstrap } = await resolveTeamsReadAccess(
           req,
           req.params.churchId,
         );
@@ -17775,6 +18041,13 @@ export const createTeamsAuthHandlers = ({
         if (!schedule || schedule.churchId !== req.params.churchId) {
           throw httpError(404, "Schedule not found.");
         }
+        compareTeamScheduleShadow({
+          bootstrap,
+          access,
+          canonical,
+          churchId: req.params.churchId,
+          teamId: schedule.teamId,
+        });
         if (!canViewTeam(access, schedule.teamId)) {
           throw httpError(403, "Teams access required");
         }
@@ -19073,6 +19346,296 @@ export const createTeamsAuthHandlers = ({
           error,
           "Could not unlink this member from their account.",
         );
+      }
+    },
+
+    async createTeamCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const teamId = normalizeShortText(req.body?.teamId, { max: 160 });
+        const name = normalizeTeamCategoryName(req.body?.name);
+        if (!teamId || Object.keys(req.body || {}).some((key) => !["teamId", "name"].includes(key))) {
+          throw httpError(400, "Category details are invalid.");
+        }
+        const categoryId = createId("teamCategory");
+        const now = nowIso();
+        const category = await withTeamCategoryMutation({
+          req, churchId, teamId,
+          task: async ({ transaction, db, userId }) => {
+            const categoriesQuery = db.collection(COLLECTIONS.teamCategories)
+              .where("churchId", "==", churchId).where("teamId", "==", teamId);
+            const snapshot = await transaction.get(categoriesQuery);
+            const categories = snapshot.docs.map((doc) => ({ ...doc.data(), categoryId: doc.id }));
+            assertUniqueCategoryName(categories, name);
+            const active = categories.filter((item) => item.status === "active");
+            if (active.length >= 200) throw httpError(409, "This team has reached its category limit.");
+            const order = active.reduce((maximum, item) =>
+              Number.isSafeInteger(item.order) && item.order >= 0
+                ? Math.max(maximum, item.order)
+                : maximum, -1) + 1;
+            const record = {
+              categoryId, churchId, teamId, name,
+              order,
+              status: "active",
+              archivedAt: null,
+              revision: 1,
+              createdAt: now,
+              createdByUid: userId,
+              updatedAt: now,
+              updatedByUid: userId,
+            };
+            transaction.create(db.collection(COLLECTIONS.teamCategories).doc(categoryId), record);
+            return record;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_category_created", churchId, userId: category.createdByUid, teamId, categoryId });
+        return res.json({ success: true, category });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not create this category.");
+      }
+    },
+
+    async renameTeamCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const categoryId = req.params.categoryId;
+        const existing = await getDoc(COLLECTIONS.teamCategories, categoryId);
+        if (!existing || existing.churchId !== churchId || !existing.teamId) throw httpError(404, "Category not found.");
+        const name = normalizeTeamCategoryName(req.body?.name);
+        const expectedRevision = req.body?.expectedRevision;
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1 ||
+            Object.keys(req.body || {}).some((key) => !["name", "expectedRevision"].includes(key))) {
+          throw httpError(400, "Category revision is required.");
+        }
+        const category = await withTeamCategoryMutation({
+          req, churchId, teamId: existing.teamId,
+          task: async ({ transaction, db, userId }) => {
+            const ref = db.collection(COLLECTIONS.teamCategories).doc(categoryId);
+            const snapshot = await transaction.get(ref);
+            const current = teamCategoryFromSnapshot(snapshot, churchId, existing.teamId);
+            if (!current || current.revision !== expectedRevision) throw httpError(409, "This category changed. Refresh and try again.");
+            if (current.status !== "active") throw httpError(409, "Archived categories cannot be renamed.");
+            const allSnapshot = await transaction.get(db.collection(COLLECTIONS.teamCategories)
+              .where("churchId", "==", churchId).where("teamId", "==", existing.teamId));
+            const categories = allSnapshot.docs.map((doc) => ({ ...doc.data(), categoryId: doc.id }));
+            assertUniqueCategoryName(categories, name, categoryId);
+            const next = { ...current, name, revision: current.revision + 1, updatedAt: nowIso(), updatedByUid: userId };
+            transaction.update(ref, { name: next.name, revision: next.revision, updatedAt: next.updatedAt, updatedByUid: userId });
+            return next;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_category_renamed", churchId, userId: category.updatedByUid, teamId: category.teamId, categoryId });
+        return res.json({ success: true, category });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not rename this category.");
+      }
+    },
+
+    async reviewTeamCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const categoryId = req.params.categoryId;
+        const existing = await getDoc(COLLECTIONS.teamCategories, categoryId);
+        if (!existing || existing.churchId !== churchId || !existing.teamId) throw httpError(404, "Category not found.");
+        const expectedRevision = req.body?.expectedRevision;
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw httpError(400, "Category revision is required.");
+        const category = await withTeamCategoryMutation({
+          req, churchId, teamId: existing.teamId,
+          task: async ({ transaction, db, userId }) => {
+            const ref = db.collection(COLLECTIONS.teamCategories).doc(categoryId);
+            const snapshot = await transaction.get(ref);
+            const current = teamCategoryFromSnapshot(snapshot, churchId, existing.teamId);
+            if (!current || current.revision !== expectedRevision) throw httpError(409, "This category changed. Refresh and try again.");
+            if (current.status !== "active") throw httpError(409, "Archived categories cannot be reviewed.");
+            const now = nowIso();
+            const next = { ...current, reviewRequired: false, reviewedAt: now, reviewedByUid: userId, revision: current.revision + 1, updatedAt: now, updatedByUid: userId };
+            transaction.update(ref, { reviewRequired: false, reviewedAt: now, reviewedByUid: userId, revision: next.revision, updatedAt: now, updatedByUid: userId });
+            return next;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_category_reviewed", churchId, userId: category.reviewedByUid, teamId: category.teamId, categoryId });
+        return res.json({ success: true, category });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not update this category.");
+      }
+    },
+
+    async reorderTeamCategories(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const teamId = normalizeShortText(req.body?.teamId, { max: 160 });
+        const categoryIds = Array.isArray(req.body?.categoryIds) ? req.body.categoryIds.map((id) => normalizeShortText(id, { max: 160 })) : [];
+        const expectedRevisions = req.body?.expectedRevisions;
+        if (!teamId || !categoryIds.length || categoryIds.some((id) => !id) ||
+            new Set(categoryIds).size !== categoryIds.length || !expectedRevisions ||
+            typeof expectedRevisions !== "object" || Array.isArray(expectedRevisions) ||
+            Object.keys(req.body || {}).some((key) => !["teamId", "categoryIds", "expectedRevisions"].includes(key))) {
+          throw httpError(400, "Category order is invalid.");
+        }
+        const categories = await withTeamCategoryMutation({
+          req, churchId, teamId,
+          task: async ({ transaction, db, userId }) => {
+            const snapshot = await transaction.get(db.collection(COLLECTIONS.teamCategories)
+              .where("churchId", "==", churchId).where("teamId", "==", teamId));
+            const active = snapshot.docs
+              .map((doc) => ({ ...doc.data(), categoryId: doc.id }))
+              .filter((category) => category.status === "active");
+            const activeIds = new Set(active.map((category) => category.categoryId));
+            if (categoryIds.length !== active.length || categoryIds.some((id) => !activeIds.has(id)) ||
+                active.some((category) => expectedRevisions[category.categoryId] !== category.revision)) {
+              throw httpError(409, "Categories changed. Refresh and try again.");
+            }
+            const byId = new Map(active.map((category) => [category.categoryId, category]));
+            const now = nowIso();
+            const ordered = categoryIds.map((id, order) => {
+              const current = byId.get(id);
+              const next = { ...current, order, revision: current.revision + 1, updatedAt: now, updatedByUid: userId };
+              transaction.update(db.collection(COLLECTIONS.teamCategories).doc(id), {
+                order, revision: next.revision, updatedAt: now, updatedByUid: userId,
+              });
+              return next;
+            });
+            return ordered;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_categories_reordered", churchId, userId: categories[0]?.updatedByUid || "", teamId });
+        return res.json({ success: true, categories });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not reorder categories.");
+      }
+    },
+
+    async archiveTeamCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const categoryId = req.params.categoryId;
+        const existing = await getDoc(COLLECTIONS.teamCategories, categoryId);
+        if (!existing || existing.churchId !== churchId || !existing.teamId) throw httpError(404, "Category not found.");
+        const expectedRevision = req.body?.expectedRevision;
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw httpError(400, "Category revision is required.");
+        const category = await withTeamCategoryMutation({
+          req, churchId, teamId: existing.teamId,
+          task: async ({ transaction, db, userId }) => {
+            const ref = db.collection(COLLECTIONS.teamCategories).doc(categoryId);
+            const snapshot = await transaction.get(ref);
+            const current = teamCategoryFromSnapshot(snapshot, churchId, existing.teamId);
+            if (!current || current.revision !== expectedRevision) throw httpError(409, "This category changed. Refresh and try again.");
+            if (current.status !== "active") return current;
+            const positionSnapshot = await transaction.get(db.collection(COLLECTIONS.teamPositions)
+              .where("churchId", "==", churchId).where("teamId", "==", existing.teamId).where("categoryId", "==", categoryId));
+            const activePositions = positionSnapshot.docs.filter((doc) => !doc.data().archivedAt);
+            if (activePositions.length) throw httpError(409, "Move or unassign active positions before archiving this category.");
+            const next = { ...current, status: "archived", archivedAt: nowIso(), revision: current.revision + 1, updatedAt: nowIso(), updatedByUid: userId };
+            transaction.update(ref, { status: next.status, archivedAt: next.archivedAt, revision: next.revision, updatedAt: next.updatedAt, updatedByUid: userId });
+            return next;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_category_archived", churchId, userId: category.updatedByUid || "", teamId: category.teamId, categoryId });
+        return res.json({ success: true, category });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not archive this category.");
+      }
+    },
+
+    async deleteTeamCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const categoryId = req.params.categoryId;
+        const existing = await getDoc(COLLECTIONS.teamCategories, categoryId);
+        if (!existing || existing.churchId !== churchId || !existing.teamId) throw httpError(404, "Category not found.");
+        const expectedRevision = req.body?.expectedRevision;
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw httpError(400, "Category revision is required.");
+        const deletedByUid = await withTeamCategoryMutation({
+          req, churchId, teamId: existing.teamId,
+          task: async ({ transaction, db, userId }) => {
+            const categoryRef = db.collection(COLLECTIONS.teamCategories).doc(categoryId);
+            const categorySnapshot = await transaction.get(categoryRef);
+            const category = teamCategoryFromSnapshot(categorySnapshot, churchId, existing.teamId);
+            if (!category || category.revision !== expectedRevision) throw httpError(409, "This category changed. Refresh and try again.");
+            if (category.status !== "archived") throw httpError(409, "Archive this category before removing it.");
+          const positionSnapshot = await transaction.get(db.collection(COLLECTIONS.teamPositions)
+            .where("churchId", "==", churchId).where("teamId", "==", existing.teamId).where("categoryId", "==", categoryId));
+          if (!positionSnapshot.empty) throw httpError(409, "This category is still referenced by a position.");
+          transaction.delete(categoryRef);
+            return userId;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_category_deleted", churchId, userId: deletedByUid, teamId: existing.teamId, categoryId });
+        return res.json({ success: true });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not remove this category.");
+      }
+    },
+
+    async assignTeamPositionCategory(req, res) {
+      try {
+        await assertCsrf(req);
+        const churchId = req.params.churchId;
+        const positionId = req.params.positionId;
+        const existing = await assertTeamEntityInChurch("position", positionId, churchId, { active: false, label: "Position" });
+        const categoryId = req.body?.categoryId == null || req.body?.categoryId === "" ? null : normalizeShortText(req.body.categoryId, { max: 160 });
+        const expectedCategoryId = req.body?.expectedCategoryId == null || req.body?.expectedCategoryId === "" ? null : normalizeShortText(req.body.expectedCategoryId, { max: 160 });
+        if ((req.body?.categoryId != null && req.body.categoryId !== "" && !categoryId) ||
+            (req.body?.expectedCategoryId != null && req.body.expectedCategoryId !== "" && !expectedCategoryId) ||
+            Object.keys(req.body || {}).some((key) => !["categoryId", "expectedCategoryId"].includes(key))) {
+          throw httpError(400, "Position category is invalid.");
+        }
+        const position = await withTeamCategoryMutation({
+          req, churchId, teamId: existing.teamId,
+          task: async ({ transaction, db, userId }) => {
+            const positionRef = db.collection(COLLECTIONS.teamPositions).doc(positionId);
+            const sourceCategoryId = existing.categoryId || null;
+            const destinationCategoryRef = categoryId ? db.collection(COLLECTIONS.teamCategories).doc(categoryId) : null;
+            const sourceCategoryRef = sourceCategoryId ? db.collection(COLLECTIONS.teamCategories).doc(sourceCategoryId) : null;
+            const [positionSnapshot, sourceSnapshot, destinationSnapshot] = await Promise.all([
+              transaction.get(positionRef),
+              sourceCategoryRef ? transaction.get(sourceCategoryRef) : Promise.resolve(null),
+              destinationCategoryRef ? transaction.get(destinationCategoryRef) : Promise.resolve(null),
+            ]);
+            if (!positionSnapshot.exists) throw httpError(404, "Position not found.");
+            const current = { positionId: positionSnapshot.id, ...positionSnapshot.data() };
+            if (current.churchId !== churchId || current.teamId !== existing.teamId) throw httpError(409, "Position ownership changed. Refresh and try again.");
+            const currentCategoryId = typeof current.categoryId === "string" && current.categoryId ? current.categoryId : null;
+            if (currentCategoryId !== expectedCategoryId) throw httpError(409, "This position's category changed. Refresh and try again.");
+            if (currentCategoryId && currentCategoryId !== categoryId) teamCategoryFromSnapshot(sourceSnapshot, churchId, existing.teamId);
+            const destination = categoryId ? teamCategoryFromSnapshot(destinationSnapshot, churchId, existing.teamId, { allowArchived: false }) : null;
+            const categoryUpdatedAt = nowIso();
+            const next = {
+              ...current,
+              categoryId,
+              groupId: destination?.name || null,
+              categoryName: destination?.name,
+              categoryOrder: destination?.order,
+              categoryStatus: destination?.status,
+              categoryUpdatedAt,
+              categoryUpdatedByUid: userId,
+            };
+            transaction.update(positionRef, {
+              categoryId,
+              groupId: next.groupId,
+              categoryUpdatedAt,
+              categoryUpdatedByUid: userId,
+            });
+            return next;
+          },
+        });
+        emitTeamsEvent(churchId, "team-positions-reordered");
+        await addSecurityEvent({ type: "team_position_category_changed", churchId, userId: position.categoryUpdatedByUid, teamId: position.teamId, positionId, categoryId });
+        return res.json({ success: true, position });
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not update this position's category.");
       }
     },
 
@@ -21770,48 +22333,25 @@ export const createTeamsAuthHandlers = ({
     },
 
     async streamServicePlanUpdates(req, res) {
-      const churchId = req.params.churchId;
-      let subscriber = null;
-      let heartbeat = null;
-      let streamStarted = false;
-      let closed = false;
-      const cleanup = () => {
-        if (closed) return;
-        closed = true;
-        if (heartbeat) clearInterval(heartbeat);
-        if (subscriber) removeServicePlanSseClient(churchId, subscriber);
-      };
-
-      try {
-        await requireServicesView(req, churchId);
-        res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Connection", "keep-alive");
-        res.flushHeaders?.();
-        streamStarted = true;
-
-        subscriber = { write: (chunk) => res.write(chunk) };
-        addServicePlanSseClient(churchId, subscriber);
-        heartbeat = setInterval(() => {
-          res.write(": keep-alive\n\n");
-        }, 25000);
-        req.on("close", () => {
-          cleanup();
-          res.end();
-        });
-        res.write(`data: ${JSON.stringify({ type: "connected", churchId })}\n\n`);
-      } catch (error) {
-        cleanup();
-        if (streamStarted) {
-          res.end();
-          return;
-        }
-        return sendTeamsJsonError(
-          res,
-          error,
-          "Could not open the service plan update stream.",
-        );
-      }
+      const handleStream = createAuthenticatedSseRouteHandler({
+        policy: {
+          ...createServicesSseEventPolicy(async (freshReq, churchId) => {
+            const principal = await requireServicesView(freshReq, churchId);
+            if (
+              !principal ||
+              principal.churchId !== churchId ||
+              !["human", "workstation"].includes(principal.sessionKind)
+            ) return null;
+            return principal;
+          }),
+          ...(shadowAuthorization
+            ? { shadowEvaluate: (context) => shadowAuthorization({ ...context, route: "services.sse" }) }
+            : {}),
+        },
+        addClient: addServicePlanSseClient,
+        removeClient: removeServicePlanSseClient,
+      });
+      return handleStream(req, res);
     },
 
     async updateChurchServiceTimeZone(req, res) {
@@ -24093,6 +24633,98 @@ export const createTeamsAuthHandlers = ({
           error,
           "Could not remove this position.",
         );
+      }
+    },
+
+    async updateTeamScheduleAssignmentsScoped(req, res) {
+      try {
+        await assertCsrf(req);
+        const flags = resolveAuthorizationFeatureFlags(process.env);
+        if (!flags.configurationValid || !flags.enforcementEnabled) {
+          return res.status(404).json({ success: false, code: "NOT_FOUND", error: "Not found." });
+        }
+        const session = await requireHumanSession(req);
+        const churchId = String(req.params.churchId || "").trim();
+        if (session.churchId !== churchId) {
+          return res.status(403).json({
+            success: false,
+            code: "UNAUTHORIZED_OPERATION",
+            error: "This assignment change is outside your current access.",
+          });
+        }
+        const userId = String(session.user?.uid || "").trim();
+        const membershipId = String(session.membership?.membershipId || "").trim();
+        if (!userId || !membershipId) {
+          return res.status(503).json({
+            success: false,
+            code: "AUTHORIZATION_UNAVAILABLE",
+            error: "Could not verify current access. Try again.",
+          });
+        }
+        const result = await executeScopedScheduleMutation({
+          churchId,
+          scheduleId: req.params.scheduleId,
+          actor: { userId, membershipId },
+          body: req.body,
+        });
+        if (result.status === "applied") {
+          try {
+            emitTeamsEvent(churchId, "teams-data-changed", { scope: "teams" });
+          } catch {
+            // The committed mutation remains successful if invalidation delivery fails.
+          }
+        }
+        return res.json({
+          success: true,
+          status: result.status,
+          operationId: result.operationId,
+          changedCellCount: result.changedCellCount,
+          membershipRevision: result.membershipRevision,
+          ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" ? { metrics: result.metrics } : {}),
+        });
+      } catch (error) {
+        if (error?.code === "AUTH_CSRF_MISMATCH") {
+          return res.status(error.statusCode || 403).json(serializeAuthError(error, {
+            errorMessage: "Could not verify this request.",
+          }));
+        }
+        const scopedCodes = new Set([
+          "INVALID_OPERATION", "INVALID_ASSIGNMENT", "UNAUTHORIZED_OPERATION", "AUTHORIZATION_UNAVAILABLE",
+          "RESOURCE_CHANGED", "STALE_CELL_CONFLICT", "OPERATION_ID_REUSED",
+        ]);
+        let failure;
+        if (scopedCodes.has(error?.code)) {
+          failure = classifyScopedScheduleMutationError(error);
+        } else {
+          const authFailure = classifyAuthorizationError(error);
+          failure = authFailure.status === "indeterminate"
+            ? { statusCode: 503, code: "AUTHORIZATION_UNAVAILABLE" }
+            : {
+                statusCode: authFailure.statusCode || error?.statusCode || 403,
+                code: authFailure.kind === "authentication" ? "AUTHENTICATION_REQUIRED" : "UNAUTHORIZED_OPERATION",
+              };
+        }
+        const messages = {
+          INVALID_OPERATION: "The assignment operation is invalid.",
+          INVALID_ASSIGNMENT: "One or more assignments are not valid.",
+          UNAUTHORIZED_OPERATION: "This assignment change is outside your current access.",
+          AUTHORIZATION_UNAVAILABLE: "Could not verify current access. Try again.",
+          RESOURCE_CHANGED: "The schedule or one of its resources changed. Refresh and try again.",
+          STALE_CELL_CONFLICT: "One or more assignment cells changed. Refresh and try again.",
+          OPERATION_ID_REUSED: "This operation ID was already used for a different request.",
+          AUTHENTICATION_REQUIRED: "Sign in to continue.",
+        };
+        return res.status(failure.statusCode || 503).json({
+          success: false,
+          code: failure.code || "AUTHORIZATION_UNAVAILABLE",
+          error: messages[failure.code] || "Could not verify current access. Try again.",
+          ...(Array.isArray(error?.cellIndexes) && error.cellIndexes.length
+            ? { failedCellIndexes: error.cellIndexes }
+            : {}),
+          ...(process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT === "1" && error?.metrics
+            ? { metrics: error.metrics }
+            : {}),
+        });
       }
     },
 

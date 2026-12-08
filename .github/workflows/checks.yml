@@ -65,11 +65,11 @@ jobs:
           npm test --prefix client --
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
-          --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts"
+          --testPathIgnorePatterns="src/utils/(monitorSettingsPublication|presenceGeneration).emulator.test.ts"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
   monitor_settings_emulator:
-    name: Monitor settings RTDB emulator
+    name: RTDB publication and presence emulator
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -80,7 +80,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -93,7 +93,7 @@ jobs:
         run: npm ci
         working-directory: client
 
-      - name: Run monitor settings tests with the isolated RTDB emulator
+      - name: Run RTDB client tests with the isolated emulator
         env:
           FIREBASE_DATABASE_EMULATOR_REQUIRED: "true"
         working-directory: client
@@ -102,22 +102,22 @@ jobs:
             --only database \
             --project demo-worshipsync \
             --config firebase.database.emulator.json \
-            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts --json --outputFile=$RUNNER_TEMP/monitor-settings-jest.json"
-          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/monitor-settings-jest.json" 3
+            "npm test -- --runInBand --runTestsByPath src/utils/monitorSettingsPublication.emulator.test.ts src/utils/presenceGeneration.emulator.test.ts --json --outputFile=$RUNNER_TEMP/rtdb-client-jest.json"
+          node ../.github/scripts/verify-required-jest-results.cjs "$RUNNER_TEMP/rtdb-client-jest.json" 5
 
   server_tests:
     name: Server tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Java for Firestore emulator
+      - name: Setup Java for Firebase emulators
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -150,7 +150,22 @@ jobs:
         run: openssl req -x509 -newkey rsa:2048 -nodes -keyout client/local.worshipsync.net-key.pem -out client/local.worshipsync.net.pem -days 1 -subj "/CN=127.0.0.1"
 
       - name: Run server tests with Firestore emulator integration
-        run: npx --yes firebase-tools@14.4.0 emulators:exec --only firestore --project demo-worshipsync "npm run test:server"
+        env:
+          FIRESTORE_EMULATOR_REQUIRED: "true"
+          FIREBASE_DATABASE_EMULATOR_HOST: 127.0.0.1:9100
+          FIREBASE_AUTH_EMULATOR_HOST: 127.0.0.1:9099
+          AUTHZ_EMULATORS_REQUIRED: "true"
+          RTDB_NAMESPACE: demo-worshipsync-default-rtdb
+          RTDB_EMULATOR_PORT: "9100"
+        run: >-
+          npx --yes firebase-tools@14.4.0 emulators:exec
+          --only firestore,database,auth
+          --project demo-worshipsync
+          --config firebase.authz-emulator.json
+          "node --import tsx --test --test-concurrency=1 server/adminTransactions.firestore.test.js server/teamsSse.firestore.test.js server/humanCredentialRestart.firestore.test.js server/volunteerBrowser.firestore.test.js server/teamCategories.firestore.test.js server/scopedScheduleMutation.firestore.test.js && node --import tsx --test --test-concurrency=1 server/authorizationPropagation.firestore-rtdb.test.js server/realtimeAuth.auth-emulator.test.js && npm run test:server"
+
+      - name: Run candidate authorization rules against RTDB emulator
+        run: npm run test:authorization:rtdb
 
   lint_typecheck:
     name: Client ESLint and TypeScript

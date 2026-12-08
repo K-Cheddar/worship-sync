@@ -1,0 +1,13 @@
+{
+  "database": {
+    "rules": "database.rules.candidate.json"
+  },
+  "emulators": {
+    "database": {
+      "port": 9100
+    },
+    "ui": {
+      "enabled": false
+    }
+  }
+}

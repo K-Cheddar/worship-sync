@@ -5,22 +5,32 @@ import {
 import {
   getCsrfToken,
   getHumanApiToken,
+  loadHumanApiToken,
   getWorkstationToken,
 } from "../utils/authStorage";
 import { requestAuthRecovery } from "../api/authErrorBus";
 import type { ChatContextInfo, ChatMessage, ChatStreamEvent } from "./types";
 import type { ChatImageUpload } from "./types";
+import { getRecentHumanActivityHeaders } from "../api/auth";
 
 const CHAT_REQUEST_TIMEOUT_MS = 15_000;
 const CHAT_IMAGE_REQUEST_TIMEOUT_MS = 4 * 60_000;
 
-const createChatHeaders = ({ mutation = false } = {}) => {
+const createChatHeaders = async ({
+  mutation = false,
+  path = "",
+  isSseRequest = false,
+} = {}) => {
   const headers = new Headers();
+  Object.entries(getRecentHumanActivityHeaders(path, isSseRequest)).forEach(
+    ([name, value]) => headers.set(name, value),
+  );
   const workstationToken = getWorkstationToken();
-  const humanApiToken = getHumanApiToken();
   if (workstationToken) headers.set("x-workstation-token", workstationToken);
-  if (isPackagedElectronRenderer() && humanApiToken) {
-    headers.set("Authorization", `Bearer ${humanApiToken}`);
+  if (isPackagedElectronRenderer()) {
+    headers.set("x-worshipsync-client", "electron");
+    const humanApiToken = await loadHumanApiToken() || getHumanApiToken();
+    if (humanApiToken) headers.set("Authorization", `Bearer ${humanApiToken}`);
   }
   if (mutation && getCsrfToken()) {
     headers.set("x-csrf-token", getCsrfToken());
@@ -40,7 +50,10 @@ const fetchChatJson = async <T>(
     timeoutMs,
   );
   const method = String(init.method || "GET").toUpperCase();
-  const headers = createChatHeaders({ mutation: method !== "GET" });
+  const headers = await createChatHeaders({
+    mutation: method !== "GET",
+    path,
+  });
   if (init.body) headers.set("Content-Type", "application/json");
   try {
     const response = await fetch(`${getApiBasePath()}${path}`, {
@@ -191,7 +204,10 @@ export const uploadChatImage = async (
       () => controller.abort(),
       CHAT_IMAGE_REQUEST_TIMEOUT_MS,
     );
-    const headers = createChatHeaders({ mutation: true });
+    const headers = await createChatHeaders({
+      mutation: true,
+      path: `${chatPath(churchId)}/images/upload-from-app`,
+    });
     headers.set("Content-Type", file.type);
     try {
       onProgress?.(0);
@@ -322,7 +338,10 @@ export const streamChatEvents = async ({
   signal: AbortSignal;
   onEvent: (event: ChatStreamEvent) => void;
 }) => {
-  const headers = createChatHeaders();
+  const headers = await createChatHeaders({
+    path: `${chatPath(churchId)}/stream`,
+    isSseRequest: true,
+  });
   headers.set("Accept", "text/event-stream");
   const response = await fetch(
     `${getApiBasePath()}${chatPath(churchId)}/stream?${new URLSearchParams({ dayKey })}`,

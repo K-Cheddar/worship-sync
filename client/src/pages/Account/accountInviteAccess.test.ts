@@ -15,12 +15,14 @@ describe("accountInviteAccess", () => {
       controllerAccess: "full",
       teamsAccess: "none",
       servicesAccess: "view",
+      boardModeration: false,
       teamScopeIds: [],
     });
     expect(resolveInviteAccessPayload(DEFAULT_INVITE_ACCESS_DRAFT).permissions).toEqual({
       teams: "none",
       services: "view",
       teamScopes: {},
+      boards: { moderate: false },
     });
   });
 
@@ -42,6 +44,7 @@ describe("accountInviteAccess", () => {
         role: "member",
         teamsAccess: "none",
         servicesAccess: "none",
+        boardModeration: false,
         teamScopeIds: ["team-a", "team-b"],
       }),
     ).toEqual({
@@ -51,6 +54,7 @@ describe("accountInviteAccess", () => {
         "team-a": "edit",
         "team-b": "edit",
       },
+      boards: { moderate: false },
     });
   });
 
@@ -60,12 +64,14 @@ describe("accountInviteAccess", () => {
         role: "member",
         teamsAccess: "edit",
         servicesAccess: "none",
+        boardModeration: false,
         teamScopeIds: ["team-a"],
       }),
     ).toEqual({
       teams: "edit",
       services: "none",
       teamScopes: { "team-a": "edit" },
+      boards: { moderate: false },
     });
   });
 
@@ -75,12 +81,14 @@ describe("accountInviteAccess", () => {
         role: "member",
         teamsAccess: "none",
         servicesAccess: "view",
+        boardModeration: false,
         teamScopeIds: ["worship"],
       }),
     ).toEqual({
       teams: "none",
       services: "view",
       teamScopes: { worship: "edit" },
+      boards: { moderate: false },
     });
   });
 
@@ -90,6 +98,7 @@ describe("accountInviteAccess", () => {
       controllerAccess: "none",
       teamsAccess: "none",
       servicesAccess: "view",
+      boardModeration: false,
       teamScopeIds: ["worship"],
     });
     expect(payload).toEqual({
@@ -100,6 +109,7 @@ describe("accountInviteAccess", () => {
         teams: "none",
         services: "view",
         teamScopes: { worship: "edit" },
+        boards: { moderate: false },
       },
     });
   });
@@ -111,6 +121,7 @@ describe("accountInviteAccess", () => {
         controllerAccess: "none",
         teamsAccess: "none",
         servicesAccess: "view",
+        boardModeration: false,
         teamScopeIds: ["worship"],
       }),
     ).toBe("No controller access · Team lead · View services");
@@ -128,6 +139,7 @@ describe("accountInviteAccess", () => {
         controllerAccess: "full",
         teamsAccess: "none",
         servicesAccess: "none",
+        boardModeration: false,
         teamScopeIds: [],
       }),
     ).toEqual({
@@ -138,8 +150,34 @@ describe("accountInviteAccess", () => {
         teams: "edit",
         services: "edit",
         teamScopes: {},
+        boards: { moderate: false },
       },
     });
+  });
+
+  it("grants standalone board moderation without changing other access", () => {
+    const payload = resolveInviteAccessPayload({
+      role: "member",
+      controllerAccess: "none",
+      teamsAccess: "none",
+      servicesAccess: "none",
+      boardModeration: true,
+      teamScopeIds: [],
+    });
+    expect(payload.permissions).toEqual({
+      teams: "none",
+      services: "none",
+      teamScopes: {},
+      boards: { moderate: true },
+    });
+    expect(getInviteAccessSummaryLabel({
+      role: "member",
+      controllerAccess: "none",
+      teamsAccess: "none",
+      servicesAccess: "none",
+      boardModeration: true,
+      teamScopeIds: [],
+    })).toContain("Board moderation");
   });
 
   it("hydrates invite drafts from pending invite records", () => {
@@ -158,6 +196,7 @@ describe("accountInviteAccess", () => {
       controllerAccess: "none",
       teamsAccess: "none",
       servicesAccess: "none",
+      boardModeration: false,
       teamScopeIds: ["team-main"],
       basePermissions: { teams: "none", teamScopes: { "team-main": "edit" } },
     });
@@ -170,6 +209,7 @@ describe("accountInviteAccess", () => {
         controllerAccess: "full",
         teamsAccess: "none",
         servicesAccess: "edit",
+        boardModeration: false,
         teamScopeIds: [],
       }),
     ).toBe("Full controller · Edit services");

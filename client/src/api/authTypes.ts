@@ -76,6 +76,12 @@ export type MemberPermissions = {
   teams: TeamsPermission;
   services?: ServicesPermission;
   teamScopes?: Record<string, TeamScopedPermission>;
+  boards?: { moderate?: boolean };
+};
+
+export type EffectiveBoardAccess = {
+  moderate: boolean;
+  administer: boolean;
 };
 
 export type CurrentServiceWorkspaceSectionKey =
@@ -137,6 +143,8 @@ export type AuthBootstrap = {
   controllerAccess?: ControllerAccess;
   appAccess?: "full" | "music" | "view" | "member";
   permissions?: MemberPermissions;
+  /** Server-derived effective authority; client grant fields are never proof. */
+  boardAccess?: EffectiveBoardAccess;
   notifications?: MemberNotifications;
   /**
    * Categories this person should be offered, server-derived. Sent rather than
@@ -163,6 +171,15 @@ export type AuthBootstrap = {
     outputId?: string | null;
     /** Per-screen setting overrides for this paired display. */
     settings?: Record<string, unknown> | null;
+  } | null;
+  /** Revision metadata used only to remint live Firebase credentials when authority changes. */
+  authorizationScope?: {
+    membershipRevision?: number | null;
+    applicationCredentialId?: string | null;
+    applicationCredentialRevision?: number | null;
+    deviceRevision?: number | null;
+    trustedDeviceId?: string | null;
+    trustedDeviceRevision?: number | null;
   } | null;
   errorMessage?: string;
 };
@@ -347,6 +364,12 @@ export type TeamPosition = {
   icon?: import("../components/icons/iconTypes").PositionIcon;
   // optional umbrella grouping (e.g. "Camera" for Roving/Stationary Camera)
   groupId?: string;
+  /** Stable team-owned grouping identity. `groupId` remains legacy display metadata. */
+  categoryId?: string | null;
+  /** Current category display projection; never an authorization input. */
+  categoryName?: string;
+  categoryOrder?: number;
+  categoryStatus?: "active" | "archived";
   // explicit display order within the team; also drives schedule column order
   order?: number;
   /**
@@ -360,6 +383,24 @@ export type TeamPosition = {
   defaultMicrophoneId?: string | null;
   defaultIemId?: string | null;
   archivedAt?: string | null;
+};
+
+export type TeamCategory = {
+  categoryId: string;
+  churchId: string;
+  teamId: string;
+  name: string;
+  order: number;
+  status: "active" | "archived";
+  reviewRequired?: boolean;
+  reviewedAt?: string;
+  reviewedByUid?: string;
+  archivedAt?: string | null;
+  revision: number;
+  createdAt?: string;
+  createdByUid?: string;
+  updatedAt?: string;
+  updatedByUid?: string;
 };
 
 export type TeamRecord = {
@@ -620,6 +661,7 @@ export type TeamsBootstrap = {
   success: boolean;
   members: TeamRosterMember[];
   positions: TeamPosition[];
+  teamCategories?: TeamCategory[];
   teams: TeamRecord[];
   teamRoles?: TeamRole[];
   qualificationAreas?: TeamQualificationArea[];

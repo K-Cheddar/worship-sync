@@ -69,7 +69,7 @@ import {
   globalBroadcastRef,
 } from "../context/controllerInfo";
 import { getWriteAuthorityRevision, globalFireDbInfo, globalHostId } from "../context/globalInfo";
-import { ref, set, runTransaction, update } from "firebase/database";
+import { get, ref, set, runTransaction, update } from "firebase/database";
 import {
   BibleDisplayInfo,
   BoardPostStreamInfo,
@@ -125,6 +125,15 @@ import { generatedCreditsSlice } from "./generatedCreditsSlice";
 import { displayOutputsSlice } from "./displayOutputsSlice";
 import { controllerProfilesSlice } from "./controllerProfilesSlice";
 import { mergeTimers } from "../utils/timerUtils";
+import {
+  SERVICE_RUNTIME_APPEARANCE_FIELDS,
+  SERVICE_RUNTIME_FIELDS,
+  composeServiceTimes,
+  getServiceTimeMutationDiff,
+  toServiceDefinitionRecord,
+  toServicePlanningDetailsRecord,
+  toServiceRuntimeRecord,
+} from "../utils/serviceTimesPersistence";
 import { extractMediaUrlsFromBackgrounds } from "../utils/mediaCacheUtils";
 import { persistMediaStateChanges } from "../utils/mediaDocUtils";
 import { normalizeOverlayForSync } from "../utils/overlayUtils";
@@ -5581,107 +5590,486 @@ const readFirebaseServices = (value: unknown): ServiceTime[] => {
   );
 };
 
+type ServiceGroupMutation = ReturnType<
+  typeof serviceTimesSlice.actions.applyServiceGroupMutation
+>["payload"];
+
+const hasStaleServiceGroupMembership = (
+  mutation: ServiceGroupMutation,
+  previousServices: ServiceTime[],
+  currentServices: ServiceTime[],
+) => {
+  if (mutation.primary.mode === "delete") return false;
+  const previousById = new Map(previousServices.map((service) => [service.id, service]));
+  const currentById = new Map(currentServices.map((service) => [service.id, service]));
+  const membershipIds = new Set([
+    ...(mutation.requiredPartnerIds ?? []),
+    ...mutation.partnerUpdates.map(({ id }) => id),
+    ...(mutation.primary.mode === "update" ? [mutation.primary.service.id] : []),
+  ]);
+  return [...membershipIds].some((serviceId) => {
+    const previous = previousById.get(serviceId);
+    const current = currentById.get(serviceId);
+    return !previous || !current ||
+      (previous.serviceGroupId ?? undefined) !== (current.serviceGroupId ?? undefined);
+  });
+};
+
 const applyServiceTimesAction = (
   services: ServiceTime[],
   action: Action,
+  previousServices: ServiceTime[],
   localServices: ServiceTime[],
 ): ServiceTime[] | undefined => {
   const timestamp = serverDate().toISOString();
   if (serviceTimesSlice.actions.applyServiceGroupMutation.match(action)) {
-    const { primary, partnerUpdates, requiredPartnerIds = [] } = action.payload;
-    if (primary.mode === "delete") {
-      const deleted = services.find((service) => service.id === primary.id);
-      if (!deleted) return services;
-      let next = services.filter((service) => service.id !== primary.id);
-      if (deleted.serviceGroupId) {
-        const remaining = next.filter((service) => service.serviceGroupId === deleted.serviceGroupId);
-        if (remaining.length < 2) {
-          const remainingIds = new Set(remaining.map((service) => service.id));
-          next = next.map((service) => remainingIds.has(service.id)
-            ? { ...service, serviceGroupId: undefined, updatedAt: timestamp }
-            : service,
-          );
-        }
-      }
-      return sortServicesByScheduleOrder(next);
-    }
-    if (primary.mode === "add") {
-      if (services.some((service) => service.id === primary.service.id)) return services;
-    } else if (!services.some((service) => service.id === primary.service.id)) {
-      return services;
-    }
+    const { primary, requiredPartnerIds = [] } = action.payload;
     const existingIds = new Set(services.map((service) => service.id));
     if (requiredPartnerIds.some((id) => !existingIds.has(id)) ||
-      (primary.service.serviceGroupId && requiredPartnerIds.length === 0)) {
+      (primary.mode !== "delete" && primary.service.serviceGroupId && requiredPartnerIds.length === 0)) {
       // Returning undefined aborts this RTDB transaction. A stale editor may
       // never commit a group whose selected partner disappeared concurrently.
       return undefined;
     }
-    const next = primary.mode === "add"
-      ? [...services, { ...primary.service, updatedAt: timestamp }]
-      : services.map((service) => service.id === primary.service.id
-        ? { ...service, ...primary.service, updatedAt: timestamp }
-        : service,
-      );
-    const affectedGroupIds = new Set<string>();
-    const addAffectedGroupId = (groupId: string | null | undefined) => {
-      if (groupId) affectedGroupIds.add(groupId);
-    };
-    const originalPrimary = services.find((service) => service.id === primary.service.id);
-    addAffectedGroupId(originalPrimary?.serviceGroupId);
-    addAffectedGroupId(primary.service.serviceGroupId);
-    const originalServicesById = new Map(services.map((service) => [service.id, service]));
-    partnerUpdates.forEach((update) => {
-      addAffectedGroupId(originalServicesById.get(update.id)?.serviceGroupId);
-      addAffectedGroupId(update.serviceGroupId);
-    });
-    const updatesById = new Map(partnerUpdates.map((update) => [update.id, update.serviceGroupId]));
-    const updated = next.map((service) =>
-      updatesById.has(service.id)
-        ? { ...service, serviceGroupId: updatesById.get(service.id), updatedAt: timestamp }
-        : service,
-    );
-    const memberCounts = new Map<string, number>();
-    updated.forEach((service) => {
-      if (service.serviceGroupId) {
-        memberCounts.set(service.serviceGroupId, (memberCounts.get(service.serviceGroupId) || 0) + 1);
-      }
-    });
-    return sortServicesByScheduleOrder(updated.map((service) =>
-      service.serviceGroupId &&
-      affectedGroupIds.has(service.serviceGroupId) &&
-      memberCounts.get(service.serviceGroupId) === 1
-        ? { ...service, serviceGroupId: undefined, updatedAt: timestamp }
-        : service,
-    ));
-  }
-  if (serviceTimesSlice.actions.addService.match(action)) {
-    if (services.some((service) => service.id === action.payload.id)) {
-      return services;
+    if ((primary.mode === "add" && existingIds.has(primary.service.id)) ||
+      (primary.mode === "update" && !existingIds.has(primary.service.id))) {
+      // A stale primary must abort the whole group operation. Applying only
+      // its partner updates would leave a partial group mutation behind.
+      return undefined;
     }
-    return sortServicesByScheduleOrder([
-      ...services,
-      { ...action.payload, updatedAt: timestamp },
-    ]);
-  }
-  if (serviceTimesSlice.actions.updateService.match(action)) {
-    return sortServicesByScheduleOrder(
-      services.map((service) => {
-        if (service.id !== action.payload.id) return service;
-        return {
-          ...service,
-          ...action.payload.changes,
-          updatedAt: timestamp,
-        };
-      }),
-    );
-  }
-  if (serviceTimesSlice.actions.removeService.match(action)) {
-    return services.filter((service) => service.id !== action.payload);
+    if (hasStaleServiceGroupMembership(action.payload, previousServices, services)) {
+      // Do not apply a stale selection over a group membership another client
+      // has already changed. Firebase aborts the entire group transaction.
+      return undefined;
+    }
+
+    if (primary.mode === "delete") {
+      const currentPrimary = services.find((service) => service.id === primary.id);
+      if (!currentPrimary) return services;
+      const groupId = currentPrimary.serviceGroupId;
+      const remaining = services.filter((service) => service.id !== primary.id);
+      if (groupId) {
+        const remainingGroupMembers = remaining.filter((service) => service.serviceGroupId === groupId);
+        // Recompute group cleanup against the transaction's current value. A
+        // stale editor may not dissolve a group after another client added a
+        // member while the delete was in flight.
+        if (remainingGroupMembers.length <= 1) {
+          const lastMemberId = remainingGroupMembers[0]?.id;
+          return sortServicesByScheduleOrder(remaining.map((service) => {
+            if (service.id !== lastMemberId) return service;
+            const { serviceGroupId: _serviceGroupId, ...ungroupedMember } = service;
+            return { ...ungroupedMember, updatedAt: timestamp };
+          }));
+        }
+        return sortServicesByScheduleOrder(remaining);
+      }
+    }
   }
 
-  // Preserve existing undo/redo behavior for the uncommon non-slice action.
-  return sortServicesByScheduleOrder(localServices);
+  const diff = getServiceTimeMutationDiff(previousServices, localServices);
+  if (diff.unknownFields.size > 0) return undefined;
+  const nextById = new Map(services.map((service) => [service.id, service]));
+  diff.removed.forEach((id) => nextById.delete(id));
+  diff.added.forEach((service, id) => {
+    if (nextById.has(id)) return;
+    nextById.set(id, { ...service, updatedAt: timestamp });
+  });
+  const changedIds = new Set([
+    ...diff.definitionChanges.keys(),
+    ...diff.planningDetailsChanges.keys(),
+    ...diff.runtimeChanges.keys(),
+  ]);
+  changedIds.forEach((id) => {
+    const current = nextById.get(id);
+    if (!current) return;
+    nextById.set(id, {
+      ...current,
+      ...diff.definitionChanges.get(id),
+      ...diff.planningDetailsChanges.get(id),
+      ...diff.runtimeChanges.get(id),
+      updatedAt: timestamp,
+    });
+  });
+  return sortServicesByScheduleOrder([...nextById.values()]);
+};
+
+type SplitServiceSnapshot = {
+  definitions: Record<string, Record<string, unknown>>;
+  planningDetails: Record<string, Record<string, unknown>>;
+  runtime: Record<string, Record<string, unknown>>;
+  services: ServiceTime[];
+};
+
+const asServiceRecords = (value: unknown): Record<string, Record<string, unknown>> =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).filter(([, entry]) =>
+      Boolean(entry) && typeof entry === "object" && !Array.isArray(entry),
+    )) as Record<string, Record<string, unknown>>
+    : {};
+
+const readSplitServiceSnapshot = async (
+  firebaseDb: NonNullable<typeof globalFireDbInfo.db>,
+  churchId: string,
+): Promise<SplitServiceSnapshot> => {
+  const [definitionsSnapshot, planningSnapshot, runtimeSnapshot] = await Promise.all([
+    get(ref(firebaseDb, getChurchDataPath(churchId, "serviceDefinitions"))),
+    get(ref(firebaseDb, getChurchDataPath(churchId, "servicePlanningDetails"))),
+    get(ref(firebaseDb, getChurchDataPath(churchId, "serviceRuntime"))),
+  ]);
+  const definitions = asServiceRecords(definitionsSnapshot.val());
+  const planningDetails = asServiceRecords(planningSnapshot.val());
+  const runtime = asServiceRecords(runtimeSnapshot.val());
+  return {
+    definitions,
+    planningDetails,
+    runtime,
+    services: composeServiceTimes({ definitions, planningDetails, runtime }),
+  };
+};
+
+const readSplitServicePlanningSnapshot = async (
+  firebaseDb: NonNullable<typeof globalFireDbInfo.db>,
+  churchId: string,
+): Promise<SplitServiceSnapshot> => {
+  const [definitionsSnapshot, planningSnapshot] = await Promise.all([
+    get(ref(firebaseDb, getChurchDataPath(churchId, "serviceDefinitions"))),
+    get(ref(firebaseDb, getChurchDataPath(churchId, "servicePlanningDetails"))),
+  ]);
+  const definitions = asServiceRecords(definitionsSnapshot.val());
+  const planningDetails = asServiceRecords(planningSnapshot.val());
+  return {
+    definitions,
+    planningDetails,
+    runtime: {},
+    services: composeServiceTimes({ definitions, planningDetails }),
+  };
+};
+
+const readSplitServiceSnapshotForIds = async (
+  firebaseDb: NonNullable<typeof globalFireDbInfo.db>,
+  churchId: string,
+  serviceIds: string[],
+  domains: { planning: boolean; runtime: boolean },
+): Promise<SplitServiceSnapshot> => {
+  const uniqueIds = [...new Set(serviceIds)];
+  const loaded = await Promise.all(uniqueIds.map(async (serviceId) => {
+    const reads = [get(ref(firebaseDb, getChurchDataPath(churchId, "serviceDefinitions", serviceId)))];
+    if (domains.planning) {
+      reads.push(get(ref(firebaseDb, getChurchDataPath(churchId, "servicePlanningDetails", serviceId))));
+    }
+    if (domains.runtime) {
+      reads.push(get(ref(firebaseDb, getChurchDataPath(churchId, "serviceRuntime", serviceId))));
+    }
+    const snapshots = await Promise.all(reads);
+    let index = 0;
+    const definition = asServiceRecords({ [serviceId]: snapshots[index++].val() })[serviceId];
+    const planning = domains.planning
+      ? asServiceRecords({ [serviceId]: snapshots[index++].val() })[serviceId]
+      : undefined;
+    const runtime = domains.runtime
+      ? asServiceRecords({ [serviceId]: snapshots[index++].val() })[serviceId]
+      : undefined;
+    return { serviceId, definition, planning, runtime };
+  }));
+  const definitions = Object.fromEntries(loaded.flatMap(({ serviceId, definition }) =>
+    definition ? [[serviceId, definition]] : [],
+  ));
+  const planningDetails = Object.fromEntries(loaded.flatMap(({ serviceId, planning }) =>
+    planning ? [[serviceId, planning]] : [],
+  ));
+  const runtime = Object.fromEntries(loaded.flatMap(({ serviceId, runtime: runtimeRecord }) =>
+    runtimeRecord ? [[serviceId, runtimeRecord]] : [],
+  ));
+  return {
+    definitions,
+    planningDetails,
+    runtime,
+    services: composeServiceTimes({ definitions, planningDetails, runtime }),
+  };
+};
+
+const hasConcurrentServiceFieldConflicts = (
+  baseSnapshot: SplitServiceSnapshot,
+  latestSnapshot: SplitServiceSnapshot,
+  diff: ReturnType<typeof getServiceTimeMutationDiff>,
+  localServices: ServiceTime[],
+) => {
+  const baseById = new Map(baseSnapshot.services.map((service) => [service.id, service]));
+  const latestById = new Map(latestSnapshot.services.map((service) => [service.id, service]));
+  const localById = new Map(localServices.map((service) => [service.id, service]));
+
+  for (const serviceId of diff.removed) {
+    const base = baseById.get(serviceId);
+    const latest = latestById.get(serviceId);
+    if (base && latest && !_.isEqual(base, latest)) return true;
+  }
+
+  for (const changes of [
+    diff.definitionChanges,
+    diff.planningDetailsChanges,
+    diff.runtimeChanges,
+  ]) {
+    for (const [serviceId, fields] of changes) {
+      const base = baseById.get(serviceId);
+      const latest = latestById.get(serviceId);
+      const local = localById.get(serviceId);
+      if (!base || !latest || !local) return true;
+      if (diff.runtimeChanges.has(serviceId) &&
+        !_.isEqual(baseSnapshot.definitions[serviceId]?.generation,
+          latestSnapshot.definitions[serviceId]?.generation)) {
+        return true;
+      }
+      for (const field of Object.keys(fields) as Array<keyof ServiceTime>) {
+        const baseValue = base[field] ?? undefined;
+        const latestValue = latest[field] ?? undefined;
+        const localValue = local[field] ?? undefined;
+        if (!_.isEqual(baseValue, latestValue) && !_.isEqual(latestValue, localValue)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+};
+
+const mergeSplitServiceSnapshotIntoList = (
+  currentServices: ServiceTime[],
+  snapshot: SplitServiceSnapshot,
+  serviceIds: string[],
+  domains: { planning: boolean; runtime: boolean },
+) => {
+  const authoritativeById = new Map(snapshot.services.map((service) => [service.id, service]));
+  const touched = new Set(serviceIds);
+  const currentById = new Map(currentServices.map((service) => [service.id, service]));
+  const result = currentServices.flatMap((current) => {
+    if (!touched.has(current.id)) return [current];
+    const authoritative = authoritativeById.get(current.id);
+    if (!authoritative) return [];
+    if (domains.planning && domains.runtime) return [authoritative];
+    if (domains.planning) {
+      return [{
+        ...authoritative,
+        ...Object.fromEntries(SERVICE_RUNTIME_FIELDS.flatMap((field) =>
+          current[field] === undefined ? [] : [[field, current[field]]],
+        )),
+        updatedAt: authoritative.updatedAt ?? current.updatedAt,
+      } as ServiceTime];
+    }
+    return [{
+      ...current,
+      ...Object.fromEntries(SERVICE_RUNTIME_FIELDS.flatMap((field) =>
+        authoritative[field] === undefined ? [] : [[field, authoritative[field]]],
+      )),
+      updatedAt: authoritative.updatedAt ?? current.updatedAt,
+    } as ServiceTime];
+  });
+  const resultById = new Set(result.map((service) => service.id));
+  for (const serviceId of touched) {
+    if (currentById.has(serviceId) || !resultById.has(serviceId)) continue;
+    const authoritative = authoritativeById.get(serviceId);
+    if (authoritative) result.push(authoritative);
+  }
+  return sortServicesByScheduleOrder(result);
+};
+
+const hasDefinedRuntimeField = (service: Partial<ServiceTime>) =>
+  SERVICE_RUNTIME_FIELDS.some((field) => service[field] !== undefined);
+
+const hasDomainChanges = (diff: ReturnType<typeof getServiceTimeMutationDiff>) => {
+  const planning = diff.added.size > 0 || diff.removed.size > 0 ||
+    diff.definitionChanges.size > 0 || diff.planningDetailsChanges.size > 0;
+  const runtime = diff.runtimeChanges.size > 0 ||
+    [...diff.added.values()].some(hasDefinedRuntimeField);
+  return { planning, runtime };
+};
+
+const buildSplitServiceUpdates = (
+  snapshot: SplitServiceSnapshot,
+  diff: ReturnType<typeof getServiceTimeMutationDiff>,
+  timestamp: string,
+  churchId: string,
+) => {
+  if (diff.unknownFields.size > 0) {
+    throw new Error(`Unknown service field: ${[...diff.unknownFields].join(", ")}`);
+  }
+  const updates: Record<string, unknown> = {};
+  const dataRelativePath = (...segments: string[]) => `data/${segments.join("/")}`;
+  const currentById = new Map(snapshot.services.map((service) => [service.id, service]));
+  const touchedIds = new Set([
+    ...diff.added.keys(),
+    ...diff.removed,
+    ...diff.definitionChanges.keys(),
+    ...diff.planningDetailsChanges.keys(),
+    ...diff.runtimeChanges.keys(),
+  ]);
+
+  for (const serviceId of touchedIds) {
+    const hasInvalidKeyCharacter = [...serviceId].some((character) =>
+      ".#$[]/".includes(character) || character.charCodeAt(0) < 0x20,
+    );
+    if (!serviceId || hasInvalidKeyCharacter) {
+      throw new Error("Service ID cannot be used as an RTDB key.");
+    }
+    const oldDefinition = snapshot.definitions[serviceId];
+    const oldDetails = snapshot.planningDetails[serviceId];
+    const oldRuntime = snapshot.runtime[serviceId];
+    const activeCurrent = currentById.get(serviceId);
+    const addition = diff.added.get(serviceId);
+    const removed = diff.removed.has(serviceId);
+
+    if (removed) {
+      if (!oldDefinition || oldDefinition.deletedAt != null) continue;
+      const current = activeCurrent;
+      if (!current) throw new Error("Service changed before it could be removed.");
+      const revision = Number(oldDefinition.revision) || 0;
+      const generation = Number(oldDefinition.generation) || 1;
+      updates[dataRelativePath("serviceDefinitions", serviceId)] =
+        cleanObject(toServiceDefinitionRecord(current, {
+          revision: revision + 1,
+          generation: generation + 1,
+          updatedAt: timestamp,
+          deletedAt: timestamp,
+        }));
+      continue;
+    }
+
+    if (addition && activeCurrent) {
+      const requested = Object.fromEntries(
+        Object.entries(addition).filter(([field]) => field !== "updatedAt"),
+      );
+      const actual = Object.fromEntries(
+        Object.entries(activeCurrent).filter(([field]) => field !== "updatedAt"),
+      );
+      if (_.isEqual(requested, actual)) continue;
+      throw new Error("A service with this ID already exists and has changed.");
+    }
+
+    if (!addition && !activeCurrent) {
+      throw new Error("Service was removed or archived before this edit could be saved.");
+    }
+
+    const definitionChanges = diff.definitionChanges.get(serviceId) ?? {};
+    const planningChanges = diff.planningDetailsChanges.get(serviceId) ?? {};
+    const runtimeChanges = diff.runtimeChanges.get(serviceId) ?? {};
+    if (definitionChanges.id !== undefined && definitionChanges.id !== serviceId) {
+      throw new Error("A service ID cannot be changed.");
+    }
+
+    const target: ServiceTime = {
+      ...(addition ?? activeCurrent!),
+      ...definitionChanges,
+      ...planningChanges,
+      ...runtimeChanges,
+      id: serviceId,
+    };
+
+    const oldRevision = Number(oldDefinition?.revision) || 0;
+    const oldGeneration = Number(oldDefinition?.generation) || 0;
+    const lifecycleChanged = addition
+      ? true
+      : oldDefinition != null && (
+        (oldDefinition.archivedAt ?? null) !== (target.archivedAt ?? null) ||
+        (oldDefinition.deletedAt ?? null) !== null
+      );
+    const generation = oldDefinition
+      ? oldGeneration + (lifecycleChanged ? 1 : 0)
+      : 1;
+    const hasDefinitionMutation = Boolean(
+      addition || Object.keys(definitionChanges).length > 0 || oldDefinition?.deletedAt != null,
+    );
+    const hasPlanningMutation = Boolean(
+      addition || Object.keys(planningChanges).length > 0,
+    );
+    const addedHasRuntime = addition ? hasDefinedRuntimeField(addition) : false;
+    const hasRuntimeMutation = Object.keys(runtimeChanges).length > 0 || addedHasRuntime;
+
+    if (hasDefinitionMutation) {
+      updates[dataRelativePath("serviceDefinitions", serviceId)] =
+        cleanObject(toServiceDefinitionRecord(target, {
+          revision: oldDefinition ? oldRevision + 1 : 1,
+          generation,
+          updatedAt: timestamp,
+          deletedAt: null,
+        }));
+    }
+
+    if (hasPlanningMutation) {
+      updates[dataRelativePath("servicePlanningDetails", serviceId)] =
+        cleanObject(toServicePlanningDetailsRecord(target, {
+          revision: oldDetails ? (Number(oldDetails.revision) || 0) + 1 : 1,
+          updatedAt: timestamp,
+        }));
+    }
+
+    if (hasRuntimeMutation) {
+      const oldAppearance = oldRuntime?.appearance && typeof oldRuntime.appearance === "object"
+        ? oldRuntime.appearance as Record<string, unknown>
+        : {};
+      const oldTiming = oldRuntime?.timing && typeof oldRuntime.timing === "object"
+        ? oldRuntime.timing as Record<string, unknown>
+        : {};
+      const appearancePatch = Object.fromEntries(
+        SERVICE_RUNTIME_APPEARANCE_FIELDS
+          .filter((field) => runtimeChanges[field] !== undefined ||
+            (addition && addition[field] !== undefined))
+          .map((field) => [field, addition?.[field] ?? runtimeChanges[field]]),
+      );
+      const overrideChanged = Object.prototype.hasOwnProperty.call(runtimeChanges, "overrideDateTimeISO") ||
+        Boolean(addition && addition.overrideDateTimeISO !== undefined);
+      const runtimeService = {
+        ...Object.fromEntries(
+          SERVICE_RUNTIME_APPEARANCE_FIELDS.flatMap((field) =>
+            oldAppearance[field] === undefined ? [] : [[field, oldAppearance[field]]],
+          ),
+        ),
+        ...appearancePatch,
+        overrideDateTimeISO: overrideChanged
+          ? (addition?.overrideDateTimeISO ?? runtimeChanges.overrideDateTimeISO)
+          : (oldTiming.overrideDateTimeISO ?? undefined),
+      } as Partial<ServiceTime>;
+      const runtimeRecord = toServiceRuntimeRecord(serviceId, runtimeService, {
+        revision: oldRuntime ? (Number(oldRuntime.revision) || 0) + 1 : 1,
+        generation: overrideChanged
+          ? generation
+          : Number(oldTiming.definitionGeneration) || generation,
+        updatedAt: timestamp,
+      });
+      if (!overrideChanged && oldTiming.overrideDateTimeISO == null) {
+        runtimeRecord.timing.overrideDateTimeISO = null;
+      }
+      updates[dataRelativePath("serviceRuntime", serviceId)] =
+        cleanObject(runtimeRecord);
+    }
+  }
+
+  return updates;
+};
+
+const readLegacyServiceSnapshot = async (
+  firebaseDb: NonNullable<typeof globalFireDbInfo.db>,
+  churchId: string,
+) => {
+  const snapshot = await get(ref(firebaseDb, getChurchDataPath(churchId, "services")));
+  return readFirebaseServices(snapshot.val());
+};
+
+const reconcileServiceTimesFromFirebase = async (
+  listenerApi: { dispatch: (action: ReturnType<typeof syncServicesFromRemote>) => unknown },
+  firebaseDb: NonNullable<typeof globalFireDbInfo.db>,
+  churchId: string,
+) => {
+  if (globalFireDbInfo.db !== firebaseDb || globalFireDbInfo.churchId !== churchId) return;
+  try {
+    const services = globalFireDbInfo.servicePersistenceMode === "split-v1"
+      ? (await readSplitServiceSnapshot(firebaseDb, churchId)).services
+      : await readLegacyServiceSnapshot(firebaseDb, churchId);
+    if (globalFireDbInfo.db !== firebaseDb || globalFireDbInfo.churchId !== churchId) return;
+    listenerApi.dispatch(syncServicesFromRemote(services));
+  } catch {
+    // Keep the last confirmed view on a transient read failure. The realtime
+    // subscription will reconcile when it recovers.
+  }
 };
 
 const isLocalServiceTimesChange = (
@@ -5715,63 +6103,296 @@ listenerMiddleware.startListening({
     const localServices = (listenerApi.getState() as RootState).undoable.present
       .serviceTimes.list;
     const { db: firebaseDb, churchId, writeCapabilities } = globalFireDbInfo;
-    // The legacy RTDB services collection stores both service definitions and
-    // Controller-owned timer/runtime state, so either authority may write it.
-    if (!writeCapabilities.serviceRuntime && !writeCapabilities.serviceManagement) return;
-    if (!firebaseDb || !churchId) {
-      listenerApi.dispatch(syncServicesFromRemote(previousServices));
-      notifyPresentationSyncError(
-        "Live sync is not ready. Your change was not saved. Wait for it to finish connecting, then try again.",
-      );
-      return;
-    }
+    const persistenceMode = globalFireDbInfo.servicePersistenceMode;
+    const authorityRevision = getWriteAuthorityRevision();
+    const scopeIsCurrent = () =>
+      globalFireDbInfo.db === firebaseDb &&
+      globalFireDbInfo.churchId === churchId &&
+      globalFireDbInfo.servicePersistenceMode === persistenceMode &&
+      getWriteAuthorityRevision() === authorityRevision;
+    const diff = getServiceTimeMutationDiff(previousServices, localServices);
+    const domains = hasDomainChanges(diff);
 
     listenerApi.dispatch(
       autosaveIndicatorSlice.actions.beginKeyedDebouncedSave(
         AUTOSAVE_DEBOUNCE_KEYS.serviceTimes,
       ),
     );
+    let authorizationRejected = false;
+    if (!firebaseDb || !churchId) {
+      listenerApi.dispatch(syncServicesFromRemote(previousServices));
+      notifyPresentationSyncError(
+        "Live sync is not ready. Your change was not saved. Wait for it to finish connecting, then try again.",
+      );
+      listenerApi.dispatch(
+        autosaveIndicatorSlice.actions.endKeyedDebouncedSave(
+          AUTOSAVE_DEBOUNCE_KEYS.serviceTimes,
+        ),
+      );
+      return;
+    }
+
     try {
-      const result = await runTransaction(
-        ref(firebaseDb, getChurchDataPath(churchId, "services")),
-        (remote) =>
-          (() => {
+      if (persistenceMode === "loading") {
+        throw new Error("Service sync is still loading its persistence protocol.");
+      }
+      if (diff.unknownFields.size > 0) {
+        throw new Error(`Unknown service field: ${[...diff.unknownFields].join(", ")}`);
+      }
+      if (persistenceMode === "legacy" &&
+        (!writeCapabilities.serviceManagement || !writeCapabilities.serviceRuntime)) {
+        throw new Error("The current service store requires both planning and Controller authority until the split protocol is enabled.");
+      }
+      if (persistenceMode === "split-v1" &&
+        ((domains.planning && !writeCapabilities.serviceManagement) ||
+          (domains.runtime && !writeCapabilities.serviceRuntime))) {
+        authorizationRejected = true;
+        throw new Error("You do not have permission to make every part of this service change.");
+      }
+      if (!domains.planning && !domains.runtime) return;
+      if (!scopeIsCurrent()) return;
+
+      if (persistenceMode === "split-v1") {
+        const groupMutation = serviceTimesSlice.actions.applyServiceGroupMutation.match(action)
+          ? action as ReturnType<typeof serviceTimesSlice.actions.applyServiceGroupMutation>
+          : undefined;
+        const requiredPartnerIds = groupMutation
+          ? groupMutation.payload.requiredPartnerIds ?? []
+          : [];
+        let splitDiff = diff;
+        const serviceIds = new Set([
+          ...diff.added.keys(),
+          ...diff.removed,
+          ...diff.definitionChanges.keys(),
+          ...diff.planningDetailsChanges.keys(),
+          ...diff.runtimeChanges.keys(),
+          ...requiredPartnerIds,
+        ]);
+
+        if (groupMutation?.payload.primary.mode === "delete") {
+          // A delete editor may have planned to dissolve a group based on an
+          // old two-member view. Re-evaluate membership from current planning
+          // records before creating the atomic multi-location update.
+          const planningSnapshot = await readSplitServicePlanningSnapshot(
+            firebaseDb,
+            churchId,
+          );
+          if (!scopeIsCurrent()) return;
+          const deletedServiceId = groupMutation.payload.primary.id;
+          const currentPrimary = planningSnapshot.services.find(
+            (service) => service.id === deletedServiceId,
+          );
+          const groupId = currentPrimary?.serviceGroupId;
+          const currentPartners = groupId
+            ? planningSnapshot.services.filter((service) =>
+              service.id !== deletedServiceId && service.serviceGroupId === groupId,
+            )
+            : [];
+
+          const planningDetailsChanges = new Map(diff.planningDetailsChanges);
+          for (const partnerUpdate of groupMutation.payload.partnerUpdates) {
+            const change = planningDetailsChanges.get(partnerUpdate.id);
+            if (!change || !Object.prototype.hasOwnProperty.call(change, "serviceGroupId")) continue;
+            const { serviceGroupId: _staleGroupCleanup, ...remainingChanges } = change;
+            if (Object.keys(remainingChanges).length === 0) {
+              planningDetailsChanges.delete(partnerUpdate.id);
+            } else {
+              planningDetailsChanges.set(partnerUpdate.id, remainingChanges);
+            }
+          }
+
+          // Only clear membership when the authoritative snapshot confirms a
+          // single remaining service. With two or more, preserve the group.
+          if (currentPartners.length === 1) {
+            const lastPartner = currentPartners[0];
+            planningDetailsChanges.set(lastPartner.id, {
+              ...planningDetailsChanges.get(lastPartner.id),
+              serviceGroupId: undefined,
+            });
+          }
+          currentPartners.forEach((service) => serviceIds.add(service.id));
+          splitDiff = { ...diff, planningDetailsChanges };
+        }
+
+        const snapshot = await readSplitServiceSnapshotForIds(
+          firebaseDb,
+          churchId,
+          [...serviceIds],
+          domains,
+        );
+        if (!scopeIsCurrent()) return;
+        if (groupMutation && groupMutation.payload.primary.mode !== "delete") {
+          const { primary } = groupMutation.payload;
+          const primaryExists = snapshot.services.some((service) =>
+            service.id === primary.service.id,
+          );
+          if ((primary.mode === "add" && primaryExists) ||
+            (primary.mode === "update" && !primaryExists)) {
+            throw new Error("The primary service changed before the combined-service edit could be saved. Refresh the service list and try again.");
+          }
+          if (hasStaleServiceGroupMembership(
+            groupMutation.payload,
+            previousServices,
+            snapshot.services,
+          )) {
+            throw new Error("A selected combined-service partner or the primary service changed before the edit could be saved. Refresh the service list and try again.");
+          }
+          const currentIds = new Set(snapshot.services.map((service) => service.id));
+          if (requiredPartnerIds.some((id) => !currentIds.has(id)) ||
+            (groupMutation.payload.primary.service.serviceGroupId && requiredPartnerIds.length === 0)) {
+            throw new Error("A selected combined-service partner changed before the edit could be saved. Refresh the service list and try again.");
+          }
+        }
+        const updates = buildSplitServiceUpdates(
+          snapshot,
+          splitDiff,
+          serverDate().toISOString(),
+          churchId,
+        );
+        if (Object.keys(updates).length > 0) {
+          if (!scopeIsCurrent()) return;
+          try {
+            await update(ref(firebaseDb, `churches/${churchId}`), updates);
+          } catch (writeError) {
+            const canRebase = isFirebasePermissionDenied(writeError) &&
+              groupMutation?.payload.primary.mode !== "delete";
+            if (!canRebase) throw writeError;
+
+            // A concurrent writer may advance a touched record after the read
+            // above. Retry once on the latest domain snapshot when this edit
+            // changes different fields; same-field conflicts still abort.
+            const latestSnapshot = await readSplitServiceSnapshotForIds(
+              firebaseDb,
+              churchId,
+              [...serviceIds],
+              domains,
+            );
+            if (!scopeIsCurrent() || hasConcurrentServiceFieldConflicts(
+              snapshot,
+              latestSnapshot,
+              splitDiff,
+              localServices,
+            )) {
+              throw writeError;
+            }
+            if (groupMutation) {
+              const { primary } = groupMutation.payload;
+              if (primary.mode === "delete") throw writeError;
+              const latestIds = new Set(latestSnapshot.services.map((service) => service.id));
+              if ((primary.mode === "add" && latestIds.has(primary.service.id)) ||
+                (primary.mode === "update" && !latestIds.has(primary.service.id)) ||
+                hasStaleServiceGroupMembership(
+                  groupMutation.payload,
+                  previousServices,
+                  latestSnapshot.services,
+                ) ||
+                requiredPartnerIds.some((id) => !latestIds.has(id)) ||
+                (primary.service.serviceGroupId && requiredPartnerIds.length === 0)) {
+                throw writeError;
+              }
+            }
+            const rebasedUpdates = buildSplitServiceUpdates(
+              latestSnapshot,
+              splitDiff,
+              serverDate().toISOString(),
+              churchId,
+            );
+            if (Object.keys(rebasedUpdates).length > 0) {
+              if (!scopeIsCurrent()) return;
+              await update(ref(firebaseDb, `churches/${churchId}`), rebasedUpdates);
+            }
+          }
+        }
+        if (!scopeIsCurrent()) return;
+        const committed = await readSplitServiceSnapshotForIds(
+          firebaseDb,
+          churchId,
+          [...serviceIds],
+          domains,
+        );
+        if (!scopeIsCurrent()) return;
+        const currentServices = (listenerApi.getState() as RootState)
+          .undoable.present.serviceTimes.list;
+        listenerApi.dispatch(syncServicesFromRemote(
+          mergeSplitServiceSnapshotIntoList(currentServices, committed, [...serviceIds], domains),
+        ));
+      } else {
+        const result = await runTransaction(
+          ref(firebaseDb, getChurchDataPath(churchId, "services")),
+          (remote) => {
+            if (!scopeIsCurrent()) return undefined;
             const next = applyServiceTimesAction(
               readFirebaseServices(remote),
               action,
+              previousServices,
               localServices,
             );
             return next === undefined ? undefined : cleanObject(next);
-          })(),
-        { applyLocally: false },
-      );
-      if (globalFireDbInfo.churchId !== churchId) return;
-      const committedServices = readFirebaseServices(result.snapshot.val());
-      listenerApi.dispatch(
-        syncServicesFromRemote(committedServices),
-      );
-      if (result.committed === false &&
-        serviceTimesSlice.actions.applyServiceGroupMutation.match(action) &&
-        action.payload.primary.mode !== "delete") {
-        notifyPresentationSyncError(
-          "A selected combined-service partner changed before the edit could be saved. Refresh the service list and try again.",
+          },
+          { applyLocally: false },
         );
+        if (!scopeIsCurrent()) return;
+        const committedServices = readFirebaseServices(result.snapshot.val());
+        listenerApi.dispatch(syncServicesFromRemote(committedServices));
+        if (result.committed === false &&
+          serviceTimesSlice.actions.applyServiceGroupMutation.match(action) &&
+          action.payload.primary.mode !== "delete") {
+          throw new Error("The primary service or a selected combined-service partner changed before the edit could be saved. Refresh the service list and try again.");
+        }
       }
     } catch (error) {
-      if (globalFireDbInfo.churchId !== churchId) return;
-      listenerApi.dispatch(syncServicesFromRemote(previousServices));
+      if (!scopeIsCurrent()) return;
+      if (persistenceMode === "loading") {
+        listenerApi.dispatch(syncServicesFromRemote(previousServices));
+      } else if (persistenceMode === "split-v1") {
+        if (authorizationRejected) {
+          listenerApi.dispatch(syncServicesFromRemote(previousServices));
+        } else {
+          const requiredPartnerIds = serviceTimesSlice.actions.applyServiceGroupMutation.match(action)
+            ? action.payload.requiredPartnerIds ?? []
+            : [];
+          const serviceIds = [...new Set([
+            ...diff.added.keys(),
+            ...diff.removed,
+            ...diff.definitionChanges.keys(),
+            ...diff.planningDetailsChanges.keys(),
+            ...diff.runtimeChanges.keys(),
+            ...requiredPartnerIds,
+          ])];
+          try {
+            const current = await readSplitServiceSnapshotForIds(
+              firebaseDb,
+              churchId,
+              serviceIds,
+              domains,
+            );
+            if (!scopeIsCurrent()) return;
+            const currentServices = (listenerApi.getState() as RootState)
+              .undoable.present.serviceTimes.list;
+            listenerApi.dispatch(syncServicesFromRemote(
+              mergeSplitServiceSnapshotIntoList(currentServices, current, serviceIds, domains),
+            ));
+          } catch {
+            // If the authority read is also unavailable, restore the last
+            // confirmed projection without attempting a broader, unauthorized read.
+            listenerApi.dispatch(syncServicesFromRemote(previousServices));
+          }
+        }
+      } else {
+        await reconcileServiceTimesFromFirebase(listenerApi, firebaseDb, churchId);
+      }
       logFirebaseOperationFailure(
         "service_times_sync",
-        getChurchDataPath(churchId, "services"),
+        getChurchDataPath(churchId, persistenceMode === "split-v1" ? "serviceDefinitions" : "services"),
         error,
         {
           churchId,
           permissionDenied: isFirebasePermissionDenied(error),
         },
       );
-      notifyPresentationSyncError(
-        "Service time was not synced. Your change was not saved. Check your connection, then try again.",
-      );
+      notifyPresentationSyncError(error instanceof Error && error.message.includes("combined-service partner")
+        ? error.message
+        : "Service time was not synced. Your change was not saved. Check your connection, then try again.");
     } finally {
       listenerApi.dispatch(
         autosaveIndicatorSlice.actions.endKeyedDebouncedSave(

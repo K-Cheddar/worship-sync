@@ -9,6 +9,7 @@ import {
   getBoardPosts,
   updateOwnBoardPost,
 } from "../boards/api";
+import { storeBoardPostOwnerCredential } from "../boards/boardPostOwnerCredentials";
 import { useBoardEventStream } from "../boards/useBoardEventStream";
 
 jest.mock("../boards/api", () => ({
@@ -30,9 +31,19 @@ const mockUpdateOwnBoardPost = jest.mocked(updateOwnBoardPost);
 const mockDeleteOwnBoardPost = jest.mocked(deleteOwnBoardPost);
 const mockUseBoardEventStream = jest.mocked(useBoardEventStream);
 
+const saveOwnerCredential = (postDocId: string, boardId = "board-a") =>
+  storeBoardPostOwnerCredential({
+    aliasId: "sunday",
+    postDocId,
+    boardId,
+    credential: `bpo_${"a".repeat(43)}`,
+    expiresAt: Date.now() + 60_000,
+  });
+
 describe("BoardPage", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     jest.clearAllMocks();
     mockGetBoardAlias.mockResolvedValue({
       alias: {
@@ -79,6 +90,8 @@ describe("BoardPage", () => {
     });
     mockCreateBoardPost.mockResolvedValue({
       post: {} as any,
+      ownerCredential: `bpo_${"a".repeat(43)}`,
+      ownerCredentialExpiresAt: Date.now() + 60_000,
     });
 
     const user = userEvent.setup();
@@ -217,7 +230,7 @@ describe("BoardPage", () => {
     expect(screen.queryByText(/Hidden post/i)).not.toBeInTheDocument();
   });
 
-  it("shows the author's own hidden post with a hidden-from-others label", async () => {
+  it("does not show hidden posts to public participants, including the author", async () => {
     localStorage.setItem("worshipsyncBoardParticipantId", "p2");
     mockGetBoardPosts.mockResolvedValue({
       aliasId: "sunday",
@@ -264,8 +277,8 @@ describe("BoardPage", () => {
     await user.click(screen.getByRole("button", { name: /^Continue$/i }));
 
     expect(screen.getByText(/^Visible post$/i)).toBeInTheDocument();
-    expect(screen.getByText(/^My hidden post$/i)).toBeInTheDocument();
-    expect(screen.getByText(/Hidden from others/i)).toBeInTheDocument();
+    expect(screen.queryByText(/^My hidden post$/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Hidden from others/i)).not.toBeInTheDocument();
   });
 
   it("shows a character count after 400 characters and enforces the 800 character limit", async () => {
@@ -339,9 +352,10 @@ describe("BoardPage", () => {
     expect(mockGetBoardPosts).toHaveBeenCalledTimes(2);
   });
 
-  it("lets an attendee edit and delete only posts that match their participant id", async () => {
+  it("lets an attendee edit and delete only posts with a private owner credential", async () => {
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    saveOwnerCredential("post:board-a:mine");
     mockGetBoardPosts.mockResolvedValue({
       aliasId: "sunday",
       boardId: "board-a",
@@ -408,7 +422,7 @@ describe("BoardPage", () => {
         "sunday",
         "post:board-a:mine",
         expect.objectContaining({
-          authorId: "p1",
+          ownerCredential: `bpo_${"a".repeat(43)}`,
           text: "Updated question",
         }),
       );
@@ -425,7 +439,7 @@ describe("BoardPage", () => {
       expect(mockDeleteOwnBoardPost).toHaveBeenCalledWith(
         "sunday",
         "post:board-a:mine",
-        { authorId: "p1" },
+        { ownerCredential: `bpo_${"a".repeat(43)}` },
       );
     });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /Delete this post/i })).not.toBeInTheDocument());
@@ -434,6 +448,7 @@ describe("BoardPage", () => {
   it("keeps post deletion locked while pending and shows a retryable error", async () => {
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    saveOwnerCredential("post:board-a:mine");
     mockGetBoardPosts.mockResolvedValue({
       aliasId: "sunday",
       boardId: "board-a",
@@ -480,6 +495,7 @@ describe("BoardPage", () => {
 
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    saveOwnerCredential("post:board-a:1");
     mockGetBoardPosts
       .mockResolvedValueOnce({
         aliasId: "sunday",
@@ -532,6 +548,7 @@ describe("BoardPage", () => {
 
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    saveOwnerCredential("post:board-a:1");
     mockGetBoardPosts
       .mockResolvedValueOnce({
         aliasId: "sunday",
@@ -591,6 +608,7 @@ describe("BoardPage", () => {
 
     localStorage.setItem("worshipsyncBoardName", "Alex");
     localStorage.setItem("worshipsyncBoardParticipantId", "p1");
+    saveOwnerCredential("post:board-a:1");
     mockGetBoardPosts
       .mockResolvedValueOnce({
         aliasId: "sunday",

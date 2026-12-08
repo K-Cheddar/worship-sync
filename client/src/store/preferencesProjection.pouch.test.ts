@@ -85,6 +85,8 @@ const liveLeaves = async (db: PouchDB.Database, id: string) => {
   const doc = await db.get(id, { conflicts: true });
   return 1 + (doc._conflicts?.length ?? 0);
 };
+const persistedPreferences = (value: PreferencesType) =>
+  JSON.parse(JSON.stringify(value)) as PreferencesType;
 
 afterEach(async () => {
   stops.splice(0).reverse().forEach((stop) => stop());
@@ -204,6 +206,50 @@ it("drops a delayed stale read and projects the latest PouchDB winner", async ()
   await db.put({ ...current, preferences: { ...initial, defaultSlidesPerRow: 6 } });
   releaseRead();
   await waitFor(() => expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(6));
+});
+
+it("retries read failures without a tight loop and prioritizes a newer invalidation", async () => {
+  const db = database("preferences-projection-read-retry");
+  await db.put({ _id: PREFERENCES_POUCH_ID, preferences: defaultPreferencesValue, docType: "preferences" });
+  const store = makeStore();
+  const allDocs = db.allDocs.bind(db);
+  let readCount = 0;
+  let failNextRead = false;
+  let publishChange!: (ids: readonly string[]) => void;
+  let errorCount = 0;
+  const retryDb = {
+    name: db.name,
+    allDocs: async (options: PouchDB.Core.AllDocsOptions) => {
+      readCount += 1;
+      if (failNextRead) {
+        failNextRead = false;
+        throw new Error("temporary PouchDB read failure");
+      }
+      return allDocs(options);
+    },
+  } as unknown as PouchDB.Database;
+  const stop = startPreferencesProjection(retryDb, store as never, {
+    isCurrentSession: () => true,
+    isMusic: false,
+    subscribe: (listener) => {
+      publishChange = listener;
+      return () => {};
+    },
+    onError: () => { errorCount += 1; },
+  });
+  stops.push(stop);
+  await waitFor(() => expect(store.getState().undoable.present.preferences.isInitialized).toBe(true));
+  expect(readCount).toBe(1);
+
+  failNextRead = true;
+  publishChange([PREFERENCES_POUCH_ID]);
+  await waitFor(() => expect(errorCount).toBe(1));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(readCount).toBe(2);
+
+  publishChange([PREFERENCES_POUCH_ID]);
+  await waitFor(() => expect(readCount).toBe(3));
+  expect(errorCount).toBe(1);
 });
 
 it("coalesces duplicate invalidations into one read and no Redux update", async () => {
@@ -379,10 +425,12 @@ it("converges both projections to the PouchDB winner after independent offline e
   await local.sync(remote);
   const winner = (await local.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences;
   expect((await remote.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences).toEqual(winner);
-  await waitFor(() => expect(a.getState().undoable.present.preferences.preferences).toEqual(winner));
-  await waitFor(() => expect(b.getState().undoable.present.preferences.preferences).toEqual(winner));
-  expect(a.getState().undoable.present.preferences.preferences).toEqual(
-    b.getState().undoable.present.preferences.preferences,
+  await waitFor(() => expect([
+    persistedPreferences(a.getState().undoable.present.preferences.preferences),
+    persistedPreferences(b.getState().undoable.present.preferences.preferences),
+  ]).toEqual([winner, winner]));
+  expect(persistedPreferences(a.getState().undoable.present.preferences.preferences)).toEqual(
+    persistedPreferences(b.getState().undoable.present.preferences.preferences),
   );
   expect(await liveLeaves(local, PREFERENCES_POUCH_ID)).toBe(2);
 });

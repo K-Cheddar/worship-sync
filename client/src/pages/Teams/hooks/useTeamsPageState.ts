@@ -9,6 +9,7 @@ import {
 import {
   getTeamScheduleDetail,
   getTeamsBootstrap,
+  listServicePlans,
   reorderTeamPositions,
   type TeamSchedulePayload,
 } from "../../../api/auth";
@@ -24,6 +25,7 @@ import { resolveChurchToolbarLogoUrls } from "../../../utils/churchBranding";
 import { normalizeUsPhoneNumberForComparison } from "../../../utils/phoneNumber";
 import { teamsDataKeys } from "../teamsConstants";
 import type { TeamsData, TeamsDataKey, TeamsScheduleDrafts } from "../types";
+import type { ServicePlanSummary } from "../../../types/servicePlan";
 import {
   buildTeamsDataFromBootstrap,
   emptyData,
@@ -51,6 +53,7 @@ import {
   isServicePlanTemplateUpdatedEvent,
   useTeamsLiveSync,
   type ServicePlanTemplateRemovedEvent,
+  type ServicePlanTemplatesInvalidatedEvent,
   type ServicePlanTemplateUpdatedEvent,
   type TeamsStreamEvent,
 } from "./useTeamsLiveSync";
@@ -115,8 +118,8 @@ const teamsDataKeyEquals = (a: unknown, b: unknown) => deepEqual(a, b);
 
 export const useTeamsPageState = (
   onTemplateEvent?: (
-    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent,
-  ) => void,
+    event: ServicePlanTemplateUpdatedEvent | ServicePlanTemplateRemovedEvent | ServicePlanTemplatesInvalidatedEvent,
+  ) => boolean | void | Promise<boolean | void>,
   onRecovery?: () => void,
 ) => {
   const context = useContext(GlobalInfoContext);
@@ -192,9 +195,12 @@ export const useTeamsPageState = (
   }, []);
   const [selectedScheduleId, setSelectedScheduleId] = useState("");
   const [scheduleHydrationRequestId, setScheduleHydrationRequestId] = useState("");
-  /** Bumped when another admin changes a service plan, so the Plans page can
-   * refetch its summary list instead of showing stale "has plan" badges. */
-  const [servicePlansRevision, setServicePlansRevision] = useState(0);
+  const [servicePlanSummariesState, setServicePlanSummariesState] = useState<{
+    churchId: string;
+    identityScopeKey: string;
+    plans: ServicePlanSummary[];
+  } | null>(null);
+  const servicePlanSummaryRequestRef = useRef<Promise<boolean> | null>(null);
   const [scheduleDrafts, setScheduleDrafts] = useState<TeamsScheduleDrafts>({});
   const dataRef = useRef(data);
   const selectedScheduleIdRef = useRef(selectedScheduleId);
@@ -209,6 +215,9 @@ export const useTeamsPageState = (
   const lastSuccessfulBootstrapAtRef = useRef(0);
   // Timestamp of the last local optimistic edit, used to gate inbound sync.
   const lastLocalEditAtRef = useRef(0);
+  // A request started before a local edit must not apply its older detail after
+  // the short edit cooldown has elapsed.
+  const localTeamsEditGenerationRef = useRef(0);
   // Number of teams saves still in flight (schedule grid, position reorder, …).
   // Schedule assignment saves in particular are serialized and can take longer
   // than the fixed edit cooldown to drain; inbound sync stays gated while any
@@ -234,6 +243,9 @@ export const useTeamsPageState = (
   const deferredRefreshTimeoutRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
+  const teamsStreamRefreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const teamsStreamRefreshInFlightRef = useRef(false);
+  const teamsStreamRefreshPendingRef = useRef(false);
   // Drives the global "Synced ⇄ Syncing…" toolbar chip for teams edits. Counts
   // real saves in flight (not cache writes — there is no cache); a single
   // begin/end pair is dispatched per active burst, with a short linger so a fast
@@ -365,6 +377,7 @@ export const useTeamsPageState = (
       // an actual in-flight save rather than flashing after one has completed.
       if (!applyingRemoteRef.current) {
         lastLocalEditAtRef.current = Date.now();
+        localTeamsEditGenerationRef.current += 1;
       }
       setData(updater);
     },
@@ -380,6 +393,7 @@ export const useTeamsPageState = (
     <T>(run: Promise<T>): Promise<T> => {
       pendingTeamsSavesRef.current += 1;
       lastLocalEditAtRef.current = Date.now();
+      localTeamsEditGenerationRef.current += 1;
       beginTeamsAutosave();
       run
         .catch(() => undefined)
@@ -492,8 +506,28 @@ export const useTeamsPageState = (
   // Schedules hydrated on demand this session, kept so a bootstrap refetch (which
   // returns out-of-window schedules as summaries) doesn't blank the open grid.
   const hydratedSchedulesRef = useRef(new Map<string, TeamSchedule>());
+  // All bootstrap projections share one generation so an older response cannot
+  // overwrite a newer invalidation or restore data after access is revoked.
+  const teamsProjectionVersionRef = useRef(0);
+  const teamsCacheExpiredRef = useRef(false);
+
+  const expireTeamsAuthorization = useCallback(() => {
+    teamsProjectionVersionRef.current += 1;
+    teamsCacheExpiredRef.current = true;
+    updateSelfMemberIdentity(null);
+    setEditableMemberIds(new Set());
+    setTeamProfileReadyMemberIds(new Set());
+    dataRef.current = emptyData;
+    setData(emptyData);
+    hydratedSchedulesRef.current.clear();
+    setSelectedScheduleId("");
+    selectedScheduleIdRef.current = "";
+    setScheduleHydrationRequestId("");
+  }, [updateSelfMemberIdentity]);
 
   const denyTeamsAccess = useCallback(() => {
+    teamsProjectionVersionRef.current += 1;
+    teamsCacheExpiredRef.current = false;
     accessDeniedRef.current = true;
     setAccessDenied(true);
     setMembershipAccessGranted(false);
@@ -580,8 +614,10 @@ export const useTeamsPageState = (
       // re-run is waiting on it. Stale writes after a real church switch are
       // guarded by comparing against the latest churchId instead.
       const load = (async () => {
+        const projectionVersion = ++teamsProjectionVersionRef.current;
         const response = await getTeamsBootstrap(churchId);
         if (
+          projectionVersion !== teamsProjectionVersionRef.current ||
           churchIdRef.current !== churchId ||
           identityScopeRef.current !== identityScopeKey
         ) return;
@@ -870,8 +906,10 @@ export const useTeamsPageState = (
   }, [churchId, updateSelfMemberIdentity, withRetainedHydration]);
 
   const loadTeamsProjection = useCallback(async (ignoreLocalEditCooldown: boolean) => {
+    const projectionVersion = ++teamsProjectionVersionRef.current;
     const response = await getTeamsBootstrap(churchId);
     if (
+      projectionVersion !== teamsProjectionVersionRef.current ||
       !isMountedRef.current ||
       churchIdRef.current !== churchId ||
       identityScopeRef.current !== identityScopeKey
@@ -1223,11 +1261,205 @@ export const useTeamsPageState = (
     }, LOCAL_EDIT_COOLDOWN_MS);
   }, [backgroundRefresh, isLocalEditCoolingDown]);
 
-  // Apply a pushed scheduling-grid change from another admin. The event carries
-  // the full schedule doc, so we merge it straight into state via the same
-  // upsert/remove paths a local save uses — no refetch needed.
+  const refreshServicePlanSummaries = useCallback(() => {
+    if (!churchId || !context?.canViewServices) return Promise.resolve(false);
+    if (servicePlanSummaryRequestRef.current) return servicePlanSummaryRequestRef.current;
+    const requestChurchId = churchId;
+    const requestIdentity = identityScopeKey;
+    const request = listServicePlans(requestChurchId)
+      .then((response) => {
+        if (
+          churchIdRef.current !== requestChurchId ||
+          identityScopeRef.current !== requestIdentity ||
+          !isMountedRef.current
+        ) return false;
+        setServicePlanSummariesState({
+          churchId: requestChurchId,
+          identityScopeKey: requestIdentity,
+          plans: response.servicePlans || [],
+        });
+        return true;
+      })
+      .catch((error: unknown) => {
+        if (churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity) {
+          console.error("Could not refresh service plan summaries after a live change.", error);
+        }
+        return false;
+      })
+      .finally(() => {
+        if (servicePlanSummaryRequestRef.current === request) {
+          servicePlanSummaryRequestRef.current = null;
+        }
+      });
+    servicePlanSummaryRequestRef.current = request;
+    return request;
+  }, [churchId, context?.canViewServices, identityScopeKey]);
+
+  const refreshTeamsFromStream = useCallback(async () => {
+    if (!churchId || accessDeniedRef.current) return false;
+    if (teamsStreamRefreshInFlightRef.current) {
+      teamsStreamRefreshPendingRef.current = true;
+      return false;
+    }
+    teamsStreamRefreshInFlightRef.current = true;
+    let refreshed = true;
+    try {
+      do {
+        teamsStreamRefreshPendingRef.current = false;
+        if (isLocalEditCoolingDown()) {
+          teamsStreamRefreshPendingRef.current = true;
+          scheduleDeferredBackgroundRefresh();
+          refreshed = false;
+          break;
+        }
+        const requestChurchId = churchId;
+        const requestIdentity = identityScopeKey;
+        const projectionVersion = ++teamsProjectionVersionRef.current;
+        const requestedScheduleId = selectedScheduleIdRef.current;
+        hydratedSchedulesRef.current.clear();
+        hydratedScheduleIdsRef.current.clear();
+        try {
+          const projection = await getTeamsBootstrap(requestChurchId);
+          if (projectionVersion !== teamsProjectionVersionRef.current || !isMountedRef.current || churchIdRef.current !== requestChurchId || identityScopeRef.current !== requestIdentity) {
+            refreshed = false;
+            break;
+          }
+          if (isLocalEditCoolingDown()) {
+            teamsStreamRefreshPendingRef.current = true;
+            scheduleDeferredBackgroundRefresh();
+            refreshed = false;
+            break;
+          }
+          applyTeamsProjection(projection);
+          if (requestedScheduleId && selectedScheduleIdRef.current === requestedScheduleId) {
+            try {
+              const detail = await getTeamScheduleDetail(requestChurchId, requestedScheduleId);
+              if (projectionVersion === teamsProjectionVersionRef.current && isMountedRef.current && churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity && selectedScheduleIdRef.current === requestedScheduleId) {
+                mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])]);
+              }
+            } catch (error) {
+              if (getApiErrorStatus(error) === 403) {
+                denyTeamsAccess();
+                refreshed = false;
+                break;
+              }
+              if (getApiErrorStatus(error) !== 404) {
+                console.error("Could not refresh the selected team schedule.", error);
+                refreshed = false;
+              }
+            }
+          }
+        } catch (error) {
+          if (getApiErrorStatus(error) === 403 && churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity) {
+            denyTeamsAccess();
+            refreshed = false;
+            break;
+          }
+          console.error("Could not refresh Teams after a live change.", error);
+          refreshed = false;
+          break;
+        }
+      } while (teamsStreamRefreshPendingRef.current);
+    } finally {
+      teamsStreamRefreshInFlightRef.current = false;
+      if (teamsStreamRefreshPendingRef.current && isMountedRef.current) {
+        teamsStreamRefreshPendingRef.current = false;
+        teamsStreamRefreshTimeoutRef.current = setTimeout(() => {
+          teamsStreamRefreshTimeoutRef.current = null;
+          void refreshTeamsFromStream();
+        }, 300);
+      }
+    }
+    return refreshed;
+  }, [applyTeamsProjection, churchId, denyTeamsAccess, identityScopeKey, isLocalEditCoolingDown, mergeHydratedSchedules, scheduleDeferredBackgroundRefresh]);
+
+  const refreshSelectedScheduleFromStream = useCallback(async (scheduleIds: string[]) => {
+    const scheduleId = scheduleIds.length === 1 ? scheduleIds[0] : "";
+    const requestChurchId = churchId;
+    const requestIdentity = identityScopeKey;
+    const localEditGeneration = localTeamsEditGenerationRef.current;
+    if (
+      !scheduleId ||
+      !requestChurchId ||
+      accessDeniedRef.current ||
+      selectedScheduleIdRef.current !== scheduleId
+    ) return await refreshTeamsFromStream();
+    if (isLocalEditCoolingDown()) {
+      scheduleDeferredBackgroundRefresh();
+      return false;
+    }
+
+    const projectionVersion = ++teamsProjectionVersionRef.current;
+    try {
+      const detail = await getTeamScheduleDetail(requestChurchId, scheduleId);
+      if (
+        projectionVersion !== teamsProjectionVersionRef.current ||
+        !isMountedRef.current ||
+        churchIdRef.current !== requestChurchId ||
+        identityScopeRef.current !== requestIdentity
+      ) return false;
+      if (localTeamsEditGenerationRef.current !== localEditGeneration) {
+        if (isLocalEditCoolingDown()) {
+          scheduleDeferredBackgroundRefresh();
+          return false;
+        }
+        return await refreshTeamsFromStream();
+      }
+      if (selectedScheduleIdRef.current !== scheduleId || isLocalEditCoolingDown()) {
+        scheduleDeferredBackgroundRefresh();
+        return false;
+      }
+      mergeHydratedSchedules([detail.schedule, ...(detail.relatedSchedules || [])]);
+      return true;
+    } catch (error) {
+      if (getApiErrorStatus(error) === 403) {
+        if (churchIdRef.current === requestChurchId && identityScopeRef.current === requestIdentity) {
+          denyTeamsAccess();
+        }
+        return false;
+      }
+      if (getApiErrorStatus(error) === 404) return await refreshTeamsFromStream();
+      console.error("Could not refresh the selected team schedule after a live change.", error);
+      return await refreshTeamsFromStream();
+    }
+  }, [churchId, denyTeamsAccess, identityScopeKey, isLocalEditCoolingDown, mergeHydratedSchedules, refreshTeamsFromStream, scheduleDeferredBackgroundRefresh]);
+
+  // Apply protected invalidations through the narrowest refresh justified by
+  // the event. Cross-instance and coalesced changes without an exact schedule
+  // identity continue through the full authorized bootstrap path.
   const applyTeamsStreamEvent = useCallback(
-    (event: TeamsStreamEvent) => {
+    async (event: TeamsStreamEvent) => {
+      if (event.type === "access-revoked") {
+        denyTeamsAccess();
+        return true;
+      }
+      if (event.type === "authorization-expired") {
+        expireTeamsAuthorization();
+        return true;
+      }
+      if (event.type === "teams-data-changed") {
+        const scope = event.scope || "all";
+        if (scope === "teams" || scope === "all") {
+          if (
+            scope === "teams" &&
+            Array.isArray(event.scheduleIds) &&
+            event.scheduleIds.length > 0 &&
+            event.scheduleIds.every((scheduleId) => typeof scheduleId === "string" && scheduleId.trim())
+          ) {
+            return await refreshSelectedScheduleFromStream(
+              [...new Set(event.scheduleIds.map((scheduleId) => scheduleId.trim()))],
+            );
+          }
+          return await refreshTeamsFromStream();
+        }
+        if (scope === "service-plans" || scope === "all") {
+          return await refreshServicePlanSummaries();
+        }
+        if (scope === "templates" || scope === "all") {
+          return await onTemplateEvent?.({ type: "service-plan-templates-invalidated" });
+        }
+        return true;
+      }
       if (
         event.type === "schedule-updated" &&
         "schedule" in event &&
@@ -1243,7 +1475,7 @@ export const useTeamsPageState = (
         } finally {
           applyingRemoteRef.current = false;
         }
-        return;
+        return true;
       }
       if (
         event.type === "schedule-removed" &&
@@ -1276,7 +1508,7 @@ export const useTeamsPageState = (
           selectedScheduleIdRef.current = nextSelectedScheduleId;
           writeSelectedScheduleId(churchIdRef.current, nextSelectedScheduleId);
         }
-        return;
+        return true;
       }
       if (event.type === "team-positions-reordered") {
         if (isLocalEditCoolingDown()) {
@@ -1284,7 +1516,7 @@ export const useTeamsPageState = (
         } else {
           void backgroundRefresh();
         }
-        return;
+        return true;
       }
       // Service plans aren't part of TeamsData — the Plans page keeps its own
       // summary list — so just bump a revision the page can watch to refetch,
@@ -1293,29 +1525,41 @@ export const useTeamsPageState = (
         event.type === "service-plan-updated" ||
         event.type === "service-plan-removed"
       ) {
-        setServicePlansRevision((current) => current + 1);
-        return;
+        return await refreshServicePlanSummaries();
       }
       if (
         isServicePlanTemplateUpdatedEvent(event) ||
         isServicePlanTemplateRemovedEvent(event)
-      ) onTemplateEvent?.(event);
+      ) return await onTemplateEvent?.(event);
+      return true;
     },
     [
       backgroundRefresh,
+      denyTeamsAccess,
+      expireTeamsAuthorization,
       isLocalEditCoolingDown,
       removeData,
       scheduleDeferredBackgroundRefresh,
+      refreshSelectedScheduleFromStream,
+      refreshTeamsFromStream,
+      refreshServicePlanSummaries,
       upsertData,
       onTemplateEvent,
     ],
   );
 
-  const { connectionState, reconnectVersion } = useTeamsLiveSync(
+  const teamsLiveSync = useTeamsLiveSync(
     churchId,
     applyTeamsStreamEvent,
     Boolean(context?.canUseTeamsLiveSync),
   );
+  const { connectionState, reconnectVersion } = teamsLiveSync;
+
+  useEffect(() => {
+    if (!teamsLiveSync.authorizationFresh || !teamsCacheExpiredRef.current) return;
+    teamsCacheExpiredRef.current = false;
+    void backgroundRefresh();
+  }, [backgroundRefresh, teamsLiveSync.authorizationFresh]);
 
   const handledReconnectVersionRef = useRef(0);
   const handledReconnectChurchIdRef = useRef("");
@@ -1406,6 +1650,9 @@ export const useTeamsPageState = (
       if (deferredRefreshTimeoutRef.current) {
         clearTimeout(deferredRefreshTimeoutRef.current);
       }
+      if (teamsStreamRefreshTimeoutRef.current) {
+        clearTimeout(teamsStreamRefreshTimeoutRef.current);
+      }
     };
   }, []);
 
@@ -1425,6 +1672,17 @@ export const useTeamsPageState = (
     !accessDenied && (canViewTeams || membershipAccessGranted);
   const hasBroadTeamsReadAccess = Boolean(context?.hasBroadTeamsReadAccess);
   const canViewServices = Boolean(context?.canViewServices);
+  const servicePlanSummaries = useMemo(() => canViewServices &&
+    servicePlanSummariesState?.churchId === churchId &&
+    servicePlanSummariesState.identityScopeKey === identityScopeKey
+    ? servicePlanSummariesState.plans
+    : [], [canViewServices, churchId, identityScopeKey, servicePlanSummariesState]);
+  const servicePlanSummariesLoaded = canViewServices &&
+    servicePlanSummariesState?.churchId === churchId &&
+    servicePlanSummariesState.identityScopeKey === identityScopeKey;
+  const clearServicePlanSummariesForAuthorization = useCallback(() => {
+    setServicePlanSummariesState(null);
+  }, []);
   const canManageTeamAvailability =
     canEditTeams || pageData.teams.some((team) => canEditTeam(team.teamId));
   const availableNavSections = useMemo(
@@ -1457,7 +1715,12 @@ export const useTeamsPageState = (
     canManageTeamAvailability,
     pageData,
     normalizedPageData,
-    servicePlansRevision,
+    servicePlanSummaries,
+    servicePlanSummariesLoaded,
+    clearServicePlanSummariesForAuthorization,
+    teamsAuthorizationFresh: teamsLiveSync.authorizationFresh,
+    teamsAuthorizationLeaseKnown: teamsLiveSync.authorizationLeaseKnown,
+    refreshServicePlanSummaries,
     selectedScheduleId,
     /** Non-empty while the open schedule's assignments are being fetched. */
     hydratingScheduleId,
@@ -1497,7 +1760,12 @@ export const useTeamsPageState = (
     canManageTeamAvailability,
     pageData,
     normalizedPageData,
-    servicePlansRevision,
+    servicePlanSummaries,
+    servicePlanSummariesLoaded,
+    clearServicePlanSummariesForAuthorization,
+    teamsLiveSync.authorizationFresh,
+    teamsLiveSync.authorizationLeaseKnown,
+    refreshServicePlanSummaries,
     selectedScheduleId,
     hydratingScheduleId,
     hydrateSchedules,

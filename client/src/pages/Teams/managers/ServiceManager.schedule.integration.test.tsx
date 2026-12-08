@@ -24,7 +24,13 @@ jest.mock("firebase/database", () => ({
 jest.mock("../../../context/globalInfo", () => ({
   GlobalInfoContext: jest.requireActual("react").createContext({ churchId: "church-main" }),
   globalHostId: "boundary-client",
-  globalFireDbInfo: { db: "test-rtdb", churchId: "church-main", writeCapabilities: { serviceManagement: true } },
+  globalFireDbInfo: {
+    db: "test-rtdb",
+    churchId: "church-main",
+    servicePersistenceMode: "legacy",
+    writeCapabilities: { serviceManagement: true, serviceRuntime: true },
+  },
+  getWriteAuthorityRevision: () => 1,
 }));
 jest.mock("../../../context/churchServiceTimeZone", () => ({
   useChurchServiceTimeZone: () => ({ timeZone: "America/New_York", status: "ready", isConfigured: true }),

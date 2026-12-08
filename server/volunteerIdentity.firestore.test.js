@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { initializeApp, deleteApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+import { getDatabase } from "firebase-admin/database";
 import {
   createVolunteerIdentityOperations,
   volunteerIdentityClaimId,
@@ -151,7 +152,7 @@ const createRequest = ({ churchId, userId, params = {}, body = {} }) => {
     headers: { "x-csrf-token": csrfToken },
     session: {
       csrfToken,
-      auth: { sessionKind: "human", userId, churchId },
+      auth: { sessionKind: "human", userId, churchId, issuedAt: Date.now() },
     },
   };
 };
@@ -267,8 +268,12 @@ test("Firestore serializes simultaneous roster links for one account", { skip: !
 });
 
 test("Firestore removal and a racing link cannot leave a partial identity", { skip: !enabled }, async () => {
-  const app = initializeApp({ projectId: "demo-worshipsync" }, `identity-removal-${randomUUID()}`);
+  const app = initializeApp({
+    projectId: "demo-worshipsync",
+    databaseURL: `https://${process.env.RTDB_NAMESPACE || "demo-worshipsync-default-rtdb"}.firebaseio.com`,
+  }, `identity-removal-${randomUUID()}`);
   const db = getFirestore(app);
+  const rtdb = getDatabase(app);
   const churchId = `identity_remove_${randomUUID().replaceAll("-", "")}`;
   const churchB = `${churchId}_other_church`;
   const adminId = `${churchId}_admin`;
@@ -278,6 +283,7 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
 
   const auth = await import("../authService.js");
   auth.setServerFirestoreForTests(db);
+  auth.setServerRealtimeDatabaseForTests(rtdb);
 
   try {
     await Promise.all([
@@ -357,10 +363,24 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
     ]);
     assert.equal(memberB.userId, targetId);
     assert.equal(memberB.linkedAt, "linked-b");
+    const removedMembership = await db
+      .collection("memberships")
+      .doc(`${churchId}_${targetId}`)
+      .get();
+    assert.equal(removedMembership.get("status"), "removed");
+    assert.ok(removedMembership.get("permissionsRevision") > 0);
+    const removalOutbox = await db
+      .collection("authorizationOutbox")
+      .where("churchId", "==", churchId)
+      .where("subjectId", "==", `${churchId}_${targetId}`)
+      .get();
+    assert.equal(removalOutbox.size, 1);
+    assert.equal(removalOutbox.docs[0].get("kind"), "membership");
     assert.equal(
-      (await db.collection("memberships").doc(`${churchId}_${targetId}`).get()).exists,
-      false,
+      removalOutbox.docs[0].get("revision"),
+      removedMembership.get("permissionsRevision"),
     );
+    assert.equal(removalOutbox.docs[0].get("record")?.active, false);
     assert.equal(
       (await db
         .collection("teamVolunteerIdentityClaims")
@@ -382,6 +402,9 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
     });
   } finally {
     auth.setServerFirestoreForTests(null);
+    auth.setServerRealtimeDatabaseForTests(null);
+    await rtdb.ref(`churches/${churchId}`).remove();
+    await rtdb.ref(`authorization/restrictiveFences/membership/${churchId}_${targetId}`).remove();
     for (const collection of [
       "churches",
       "memberships",
@@ -390,6 +413,7 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
       "teamVolunteerIdentityClaims",
       "teamSchedules",
       "securityEvents",
+      "authorizationOutbox",
     ]) {
       const rows = await db
         .collection(collection)
@@ -406,8 +430,12 @@ test("Firestore removal and a racing link cannot leave a partial identity", { sk
 });
 
 test("Firestore permanent roster deletion releases only its church claim during a racing replacement link", { skip: !enabled }, async () => {
-  const app = initializeApp({ projectId: "demo-worshipsync" }, `identity-delete-${randomUUID()}`);
+  const app = initializeApp({
+    projectId: "demo-worshipsync",
+    databaseURL: `https://${process.env.RTDB_NAMESPACE || "demo-worshipsync-default-rtdb"}.firebaseio.com`,
+  }, `identity-delete-${randomUUID()}`);
   const db = getFirestore(app);
+  const rtdb = getDatabase(app);
   const suffix = randomUUID().replaceAll("-", "");
   const churchA = `identity_delete_a_${suffix}`;
   const churchB = `identity_delete_b_${suffix}`;
@@ -419,6 +447,7 @@ test("Firestore permanent roster deletion releases only its church claim during 
   const scheduleB = `${churchB}_schedule`;
   const auth = await import("../authService.js");
   auth.setServerFirestoreForTests(db);
+  auth.setServerRealtimeDatabaseForTests(rtdb);
 
   try {
     await Promise.all([
@@ -540,6 +569,13 @@ test("Firestore permanent roster deletion releases only its church claim during 
     });
   } finally {
     auth.setServerFirestoreForTests(null);
+    auth.setServerRealtimeDatabaseForTests(null);
+    await Promise.all([
+      rtdb.ref(`churches/${churchA}`).remove(),
+      rtdb.ref(`churches/${churchB}`).remove(),
+      rtdb.ref(`authorization/restrictiveFences/membership/${churchA}_${userId}`).remove(),
+      rtdb.ref(`authorization/restrictiveFences/membership/${churchB}_${userId}`).remove(),
+    ]);
     for (const collection of ["churches", "memberships", "users", "teamRosterMembers", "teamVolunteerIdentityClaims", "teamSchedules", "securityEvents"]) {
       const rows = await db
         .collection(collection)

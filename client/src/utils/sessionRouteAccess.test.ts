@@ -41,8 +41,24 @@ describe("sessionRouteAccess", () => {
         sessionKind: "human",
         loginState: "success",
         access: "full",
+        boardAccess: { moderate: true, administer: true },
       }),
     ).toBe(true);
+  });
+
+  it("allows a board-only human while blocking unrelated Controller surfaces", () => {
+    const boardOnly = {
+      sessionKind: "human" as const,
+      loginState: "success" as const,
+      access: "none" as const,
+      controllerAccess: "none" as const,
+      permissions: { teams: "none" as const, services: "none" as const },
+      boardAccess: { moderate: true, administer: false },
+    };
+    expect(isRouteAllowedForSession("/boards/controller", boardOnly)).toBe(true);
+    expect(isRouteAllowedForSession("/projector", boardOnly)).toBe(false);
+    expect(isRouteAllowedForSession("/resources", boardOnly)).toBe(false);
+    expect(isRouteAllowedForSession("/account", boardOnly)).toBe(true);
   });
 
   it("allows current-service for human sessions with Teams view access", () => {
@@ -321,6 +337,7 @@ describe("sessionRouteAccess", () => {
       isRouteAllowedForSession("/boards/controller", {
         sessionKind: "workstation",
         access: "music",
+        boardAccess: { moderate: false, administer: false },
       }),
     ).toBe(false);
   });

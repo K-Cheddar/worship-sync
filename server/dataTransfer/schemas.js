@@ -31,8 +31,9 @@ export const portableServiceGroupLabel = (service, services) => {
   return descriptions.sort((a, b) => a.localeCompare(b)).join(LIST_DELIMITER);
 };
 
-export const buildPortableDatasets = ({ members = [], teams = [], positions = [], services = [], schedules = [] }, { timeZone = "UTC" } = {}) => {
+export const buildPortableDatasets = ({ members = [], teams = [], positions = [], teamCategories = [], services = [], schedules = [] }, { timeZone = "UTC" } = {}) => {
   const teamsById = new Map(teams.map((team) => [team.teamId, team]));
+  const categoriesById = new Map(teamCategories.map((category) => [category.categoryId, category]));
   const positionsById = new Map(positions.map((position) => [position.positionId, position]));
   const membersById = new Map(members.map((member) => [member.memberId, member]));
   const serviceById = new Map(services.map((service) => [service.serviceId || service.id, service]));
@@ -59,7 +60,13 @@ export const buildPortableDatasets = ({ members = [], teams = [], positions = []
       memberTeamIds.join(LIST_DELIMITER), (member.positionIds || []).join(LIST_DELIMITER)];
   });
   const teamRows = teams.map((team) => [team.name, team.description, Boolean(team.usesMicrophoneAssignments), Boolean(team.usesIemAssignments), archived(team), team.teamId, serializePortableEntityIcon(team.icon)]);
-  const positionRows = positions.map((position) => [position.name, teamsById.get(position.teamId)?.name, position.description, position.groupId, position.order, archived(position), position.positionId, position.teamId, serializePortableEntityIcon(position.icon)]);
+  const positionRows = positions.map((position) => {
+    const category = categoriesById.get(position.categoryId);
+    const categoryName = category?.churchId === position.churchId && category?.teamId === position.teamId
+      ? category.name
+      : position.groupId;
+    return [position.name, teamsById.get(position.teamId)?.name, position.description, categoryName, position.order, archived(position), position.positionId, position.teamId, serializePortableEntityIcon(position.icon)];
+  });
   const serviceRows = services.flatMap((service) => {
     const requirements = Array.isArray(service.positionRequirements) ? service.positionRequirements : [];
     const rows = requirements.length ? requirements : [null];

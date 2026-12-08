@@ -822,6 +822,33 @@ describe("Home", () => {
     openSpy.mockRestore();
   });
 
+  it("gives a board-only member a direct Boards entry without Controller or Teams access", () => {
+    render(
+      <MemoryRouter initialEntries={["/home"]}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext({
+          access: "none",
+          controllerAccess: "none",
+          role: "member",
+          permissions: { teams: "none", services: "none" },
+          canViewTeams: false,
+          canViewServices: false,
+          canModerateBoards: true,
+          canAdministerBoards: false,
+          boardAccess: { moderate: true, administer: false },
+        }) as any}>
+          <ControllerInfoContext.Provider value={createMockControllerContext() as any}>
+            <Home />
+          </ControllerInfoContext.Provider>
+        </GlobalInfoContext.Provider>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Boards" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Board moderation/i })).toHaveAttribute("href", "/boards/controller");
+    expect(screen.queryByRole("link", { name: /^Presentation\b/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /^Teams and Services\b/i })).not.toBeInTheDocument();
+  });
+
   it.each(["none", "view", "music", "full"] as const)(
     "gives a %s Controller human without normal Teams access a My teams entry",
     (access) => {
@@ -1012,8 +1039,8 @@ describe("Home", () => {
       screen.queryByRole("link", { name: /Board moderation/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("link", { name: /^Credits Editor\b/ }),
-    ).toHaveAttribute("href", "/credits-editor");
+      screen.getByRole("button", { name: /Board moderation.*Sign in required/i }),
+    ).toBeInTheDocument();
   });
 
   it("shows an offline demo hub with locked sign-in previews for guests", async () => {
@@ -1244,6 +1271,9 @@ describe("Home", () => {
             createMockGlobalContext({
               loginState: "success",
               access: "view",
+              role: "member",
+              canModerateBoards: false,
+              boardAccess: { moderate: false, administer: false },
             }) as any
           }
         >
@@ -1279,6 +1309,9 @@ describe("Home", () => {
             createMockGlobalContext({
               loginState: "success",
               access: "music",
+              role: "member",
+              canModerateBoards: false,
+              boardAccess: { moderate: false, administer: false },
             }) as any
           }
         >
