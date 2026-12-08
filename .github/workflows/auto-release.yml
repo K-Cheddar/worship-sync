@@ -40,7 +40,8 @@ jobs:
 
       # Keep release-time tests as a safety net for directly updated master refs.
       - name: Test
-        run: npm test
+        # Match the per-job PR worker cap while still running the complete, unsharded suite.
+        run: npm test -- --maxWorkers=2
         working-directory: client
 
       # This build uploads browser source maps to Sentry. Heroku builds its own
