@@ -3339,19 +3339,20 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       setAuthError("");
       const auth = getHumanAuth();
       const user = auth.currentUser;
-      const desktopResend = !user
-        ? isElectron()
-          ? getPendingDesktopEmailResendState()
-          : isCapacitorNative()
-            ? await getNativePendingDesktopEmailResendState()
-            : null
-        : null;
-      if (!user && !desktopResend) {
-        setAuthError(AUTH_SIGN_IN_AGAIN_MESSAGE);
-        return {};
-      }
 
       try {
+        const desktopResend = !user
+          ? isElectron()
+            ? getPendingDesktopEmailResendState()
+            : isCapacitorNative()
+              ? await getNativePendingDesktopEmailResendState()
+              : null
+          : null;
+        if (!user && !desktopResend) {
+          setAuthError(AUTH_SIGN_IN_AGAIN_MESSAGE);
+          return {};
+        }
+
         const idToken = user ? await user.getIdToken(true) : undefined;
         const response = await resendEmailCodeRequest({
           ...(idToken ? { idToken } : {}),

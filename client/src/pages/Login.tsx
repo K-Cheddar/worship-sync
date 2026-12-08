@@ -41,6 +41,7 @@ import {
 } from "../utils/emailFormat";
 import {
   getOrCreateDeviceId,
+  getHumanApiToken,
   getLastSignInMethod,
   getPendingProviderRedirectState,
   getPendingDesktopAuthState,
@@ -417,7 +418,10 @@ const Login = () => {
         return stored;
       })
       .then((stored) => {
-        if (!cancelled) setPendingDesktopAuth(stored);
+        if (!cancelled) {
+          pendingDesktopAuthRef.current = stored;
+          setPendingDesktopAuth(stored);
+        }
       })
       .catch(() => {
         if (!cancelled) setLocalAuthError("Secure device storage is unavailable. Restart WorshipSync before using browser sign-in.");
@@ -678,6 +682,7 @@ const Login = () => {
     );
     if (
       context?.bootstrapStatus !== "ready" ||
+      isRestoringNativeDesktopAuth ||
       context?.sessionKind !== "human" ||
       context?.loginState === "loading" ||
       hasAlternateAuthFlow ||
@@ -692,6 +697,7 @@ const Login = () => {
   }, [
     activeProviderSignIn,
     context?.bootstrapStatus,
+    isRestoringNativeDesktopAuth,
     context?.loginState,
     context?.pendingEmailVerificationId,
     context?.sessionKind,
@@ -743,8 +749,11 @@ const Login = () => {
     "/home";
 
   const clearPendingDesktopAuth = useCallback((expectedDesktopAuthId?: string) => {
-    const idToClear = expectedDesktopAuthId || pendingDesktopAuthRef.current?.desktopAuthId;
-    setPendingDesktopAuth(null);
+    const current = pendingDesktopAuthRef.current;
+    if (expectedDesktopAuthId && current?.desktopAuthId !== expectedDesktopAuthId) return;
+    const idToClear = expectedDesktopAuthId || current?.desktopAuthId;
+    pendingDesktopAuthRef.current = null;
+    if (isMountedRef.current) setPendingDesktopAuth(null);
     if (isNativeRuntime) {
       void setNativePendingDesktopAuthState(null, idToClear).catch(() => {
         if (isMountedRef.current) setLocalAuthError("Could not clear the saved sign-in request from secure device storage.");
@@ -752,7 +761,7 @@ const Login = () => {
     } else {
       setPendingDesktopAuthState(null);
     }
-    clearProviderSignInAttempt();
+    if (isMountedRef.current) clearProviderSignInAttempt();
   }, [clearProviderSignInAttempt, isNativeRuntime]);
 
   useEffect(() => {
@@ -806,7 +815,28 @@ const Login = () => {
       });
       if (!isMountedRef.current || pendingDesktopAuthRef.current?.desktopAuthId !== request.desktopAuthId) return;
 
-      if (response.status === "pending" || response.status === "completed") {
+      if (response.status === "pending" || response.status === "exchanging") {
+        return;
+      }
+
+      if (response.status === "completed") {
+        const hasUsableSession = context?.loginState === "success" &&
+          context?.sessionKind === "human" &&
+          Boolean(response.userId) &&
+          context?.userId === response.userId &&
+          (!isNativeRuntime || Boolean(getHumanApiToken()));
+        clearPendingDesktopAuth(request.desktopAuthId);
+        if (!hasUsableSession) {
+          setInfoBanner("");
+          const isDifferentActiveAccount =
+            context?.loginState === "success" &&
+            context?.sessionKind === "human" &&
+            Boolean(context?.userId && response.userId) &&
+            context?.userId !== response.userId;
+          setLocalAuthError(isDifferentActiveAccount
+            ? "This sign-in completed for a different account than the one currently on this device. Sign out, then start a new sign-in to continue."
+            : "This sign-in completed, but WorshipSync could not restore a usable session on this device. Start a new sign-in to continue.");
+        }
         return;
       }
 
@@ -959,6 +989,7 @@ const Login = () => {
         };
         if (isNativeRuntime) await setNativePendingDesktopAuthState(nextPendingAuth);
         else setPendingDesktopAuthState(nextPendingAuth);
+        pendingDesktopAuthRef.current = nextPendingAuth;
         setPendingDesktopAuth(nextPendingAuth);
         setActiveProviderSignIn(null);
         await openDesktopBrowserUrl(response.browserUrl);
@@ -1585,7 +1616,7 @@ const Login = () => {
     }
     // Not while a code is outstanding: nothing is opening until it is entered.
     if (isFinishingSignIn && mode !== "code") {
-      return "Opening WorshipSync…";
+      return localAuthError || "Opening WorshipSync…";
     }
     if (mode === "forgotPassword") {
       if (forgotPasswordEmailSent) {
@@ -1596,7 +1627,7 @@ const Login = () => {
       }
       return infoBanner;
     }
-    return context?.authError || infoBanner;
+    return localAuthError || context?.authError || infoBanner;
   })();
 
   const canResendCode =

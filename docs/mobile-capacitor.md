@@ -19,6 +19,31 @@ The helper validates `https://local.worshipsync.net:5000/api/version` with TLS v
 
 For local API development without external delivery or background dispatch, run `npm run dev:safe` from the repository root. It sets `WORSHIPSYNC_DISABLE_EXTERNAL_DELIVERY=true`, `WORSHIPSYNC_DISABLE_BACKGROUND_WORKERS=true`, and disables bulk schedule SMS dispatch while starting the normal server and client; automatic Android networking follows the same default-on behavior and can be disabled with `WORSHIPSYNC_ANDROID_NETWORKING=false`. It explicitly selects legacy CouchDB auth for local compatibility unless `COUCHDB_AUTH_MODE` is already set; legacy mode is not tenant isolation and must not be treated as production remediation. Normal server startup requires an explicit `COUCHDB_AUTH_MODE=legacy` or `COUCHDB_AUTH_MODE=scoped` selection.
 
+## Phase 5B runtime verification
+
+The available Windows host has the `Medium_Phone_API_37.0` AVD and Android API 37 emulator (`emulator-5554`). Recheck the device before each run. If it is stopped, set the SDK path and launch the AVD:
+
+```powershell
+$env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+& "$env:ANDROID_SDK_ROOT\platform-tools\adb.exe" devices -l
+& "$env:ANDROID_SDK_ROOT\emulator\emulator.exe" -avd Medium_Phone_API_37.0
+```
+
+Use a reachable local development backend or an explicitly approved non-production HTTPS API. Keep the API's normal TLS verification enabled, use test accounts and tenant data, and confirm `/api/version` reports the same `couchDbAuthMode` as the client `VITE_COUCHDB_AUTH_MODE`. The default local backend is `https://local.worshipsync.net:5000/`; `npm run dev:safe` from the repository root starts it with external delivery and background workers disabled. For a staging API, set `WORSHIPSYNC_ANDROID_DEV_API_URL` to its approved HTTPS base URL in the development terminal. Do not point a test run at production or change production configuration.
+
+The first native build may need the Gradle 8.14.3 distribution and Android Gradle Plugin/Google Services artifacts. Keep these dependencies in the local Gradle cache or allow the build host to reach `services.gradle.org`, `dl.google.com`, and `repo.maven.apache.org` before starting the install.
+
+Keep `npm run dev:safe` running in one terminal. In a second PowerShell terminal, install and launch the verified development build on the attached API 37 emulator:
+
+```powershell
+$env:ANDROID_SDK_ROOT = Join-Path $env:LOCALAPPDATA "Android\Sdk"
+npm.cmd run cap:run:android --prefix client -- --serial emulator-5554
+```
+
+Before the interactive run, confirm the host can reach the selected `/api/version` endpoint and install the existing public mkcert root CA into the emulator if using the local HTTPS backend. Then verify Google and Microsoft browser handoff with test accounts, email-code verification and resend, return from a warm browser, process kill/reopen after sign-in, and session restoration. Also search the Song Library, inspect details and lyrics, edit and save a song/arrangement, then attach a library song to a test service plan. Exercise nested-dialog back, pending-save back, and route back on the Android hardware-back control. Record backend mode, emulator/API level, app version, and each result; never include tokens or secrets in the report.
+
+For PWA sign-off, serve the built web app from an approved HTTPS test origin, install it through the browser, and check standalone launch, offline launch, reconnect, and a user-approved service-worker update. For Electron sign-off, use a working desktop host with the same approved backend, run `npm.cmd run build:electron --prefix client`, launch the Electron app, and verify provider return, session restoration, external links, Song Library editing, and service-plan attachment. Record a separate result for each runtime; a successful web build does not count as an installed-runtime journey.
+
 For Android Studio development, first run the root `npm run dev` workflow and confirm the local API is ready. Then run `npm run cap:sync:android:dev --prefix client` before clicking Run in Android Studio. This always copies `dist-capacitor-development` into the native project. Open the project with `npm run cap:open:android --prefix client`. After any production packaging or production sync, run the development sync command again before using Android Studio's Run action.
 
 The Android network security override lives only under `app/src/debug`; release builds use normal platform certificate validation. Production Capacitor builds use `https://www.worshipsync.net/` by default and do not need the local proxy.

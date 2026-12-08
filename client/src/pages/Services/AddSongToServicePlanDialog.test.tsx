@@ -143,6 +143,49 @@ describe("AddSongToServicePlanDialog", () => {
     expect(mockedSaveServicePlan).not.toHaveBeenCalled();
   });
 
+  it("reports a failed local recovery transaction before changing the service plan", async () => {
+    const user = userEvent.setup();
+    const putSpy = jest.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function () {
+      throw new DOMException("simulated storage quota failure", "QuotaExceededError");
+    });
+    renderDialog({ canEditServices: true });
+
+    await screen.findByRole("combobox", { name: "Add to section:" });
+    await user.click(screen.getByRole("button", { name: "Add to plan" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This device could not save attachment recovery details. The service plan was not changed. Try again when device storage is available.",
+    );
+    expect(mockedSaveServicePlan).not.toHaveBeenCalled();
+    putSpy.mockRestore();
+  });
+
+  it("reports an attempted-checkpoint transaction failure before the plan write", async () => {
+    const user = userEvent.setup();
+    const originalPut = IDBObjectStore.prototype.put;
+    let putCount = 0;
+    const putSpy = jest.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      putCount += 1;
+      if (putCount === 2) {
+        throw new DOMException("simulated checkpoint quota failure", "QuotaExceededError");
+      }
+      return originalPut.apply(this, args);
+    });
+    renderDialog({ canEditServices: true });
+
+    await screen.findByRole("combobox", { name: "Add to section:" });
+    await user.click(screen.getByRole("button", { name: "Add to plan" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This device could not confirm the attachment recovery checkpoint. The service plan was not changed. Try again when device storage is available.",
+    );
+    expect(mockedSaveServicePlan).not.toHaveBeenCalled();
+    putSpy.mockRestore();
+  });
+
   it("retries a failed service-plan list request and shows pending feedback", async () => {
     const user = userEvent.setup();
     let resolvePlans!: (result: { success: true; servicePlans: ServicePlanSummary[] }) => void;

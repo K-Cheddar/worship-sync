@@ -566,8 +566,13 @@ export type PendingDesktopEmailResendState = {
 
 export const getNativePendingDesktopEmailResendState = async (): Promise<PendingDesktopEmailResendState | null> => {
   if (!isCapacitorNative()) return null;
+  let raw: string | null;
   try {
-    const raw = await getNativeSecureString(NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY);
+    raw = await getNativeSecureString(NATIVE_PENDING_DESKTOP_EMAIL_RESEND_KEY);
+  } catch {
+    throw new Error("Could not read the saved email verification request from secure device storage. Restart WorshipSync before trying again.");
+  }
+  try {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingDesktopEmailResendState>;
     if (typeof parsed.desktopAuthId !== "string" || typeof parsed.desktopAuthSecret !== "string") return null;

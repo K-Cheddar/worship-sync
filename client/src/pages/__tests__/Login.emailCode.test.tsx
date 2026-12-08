@@ -618,16 +618,19 @@ describe("Login email-code sign-in", () => {
     expect(screen.getByLabelText("Digit 1 of 6")).toBeInTheDocument();
   });
 
-  it("hides unsupported provider actions on native and keeps email/password sign-in", () => {
+  it("keeps native provider actions and email/password sign-in available", async () => {
     jest.spyOn(platformCapabilities, "getPlatformCapabilities").mockReturnValue(
       platformCapabilities.resolvePlatformCapabilities("capacitor"),
     );
 
     renderLogin();
 
-    expect(screen.queryByRole("button", { name: "Continue with Google" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Continue with Microsoft" })).not.toBeInTheDocument();
-    expect(screen.getByText(/Google and Microsoft sign-in aren’t available in this app yet/)).toBeInTheDocument();
+    const googleButton = await screen.findByRole("button", {
+      name: "Continue with Google",
+    });
+    await waitFor(() => expect(googleButton).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Continue with Microsoft" })).toBeEnabled();
+    expect(screen.queryByText(/Google and Microsoft sign-in aren’t available in this app yet/)).not.toBeInTheDocument();
     expect(screen.getByLabelText(/Email/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Password/i, { selector: "input" })).toBeInTheDocument();
   });

@@ -173,6 +173,60 @@ describe("servicePlanSongAttachmentRecovery", () => {
     expect(window.localStorage.getItem(key)).toBe(JSON.stringify(changedByOlderWindow));
   });
 
+  it("does not treat an older timestamp as proof that changed recovery evidence was superseded", async () => {
+    const newerIndexedDbRecord = await saveServicePlanSongAttachmentRecovery(
+      makeRecord("timestamp-conflict", 20, {
+        status: "prepared",
+        everAttempted: false,
+        priorReferenceIds: [],
+      }),
+    );
+    const olderLegacyRecord = makeRecord("timestamp-conflict", 10, {
+      status: "uncertain",
+      everAttempted: true,
+      priorReferenceIds: ["previous-reference"],
+    });
+    const key = legacyKey(olderLegacyRecord, 1);
+    const raw = JSON.stringify(olderLegacyRecord);
+    window.localStorage.setItem(key, raw);
+
+    await expect(readServicePlanSongAttachmentRecovery(olderLegacyRecord))
+      .rejects.toThrow(/review the saved service plan/i);
+    expect(window.localStorage.getItem(key)).toBe(raw);
+    await expect(readServicePlanSongAttachmentRecovery(newerIndexedDbRecord))
+      .rejects.toThrow(/review the saved service plan/i);
+  });
+
+  it("does not remove a legacy source changed while IndexedDB migration is in flight", async () => {
+    const record = makeRecord("legacy-write-during-migration", 10);
+    const changedRecord = {
+      ...record,
+      status: "uncertain" as const,
+      everAttempted: true,
+      priorReferenceIds: ["uncertain-reference"],
+      updatedAt: 9,
+    };
+    const key = legacyKey(record, 1);
+    window.localStorage.setItem(key, JSON.stringify(record));
+
+    const originalPut = IDBObjectStore.prototype.put;
+    jest.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      const result = originalPut.apply(this, args);
+      window.localStorage.setItem(key, JSON.stringify(changedRecord));
+      return result;
+    });
+
+    await expect(readServicePlanSongAttachmentRecovery(record))
+      .rejects.toThrow(/review the saved service plan/i);
+    expect(window.localStorage.getItem(key)).toBe(JSON.stringify(changedRecord));
+    jest.restoreAllMocks();
+    await expect(readServicePlanSongAttachmentRecovery(record))
+      .rejects.toThrow(/review the saved service plan/i);
+  });
+
   it("keeps repeated song attachments under their own operation IDs", async () => {
     const first = await saveServicePlanSongAttachmentRecovery(makeRecord("repeat-one", 1));
     const second = await saveServicePlanSongAttachmentRecovery(makeRecord("repeat-two", 2));

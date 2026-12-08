@@ -4,7 +4,7 @@
 - **Phase 1 closeout review date:** December 5, 2026
 **Phase 3 implementation review date:** December 6, 2026
 **Phase 4 implementation review date:** December 7, 2026
-**Current phase:** Phase 4 client implementation and browser/build verification are recorded below; installed PWA, native-device, and Electron runtime sign-off remains open. Phases 5–6 remain proposed.
+**Current phase:** Phase 5 implementation and the Phase 5A reliability closeout are recorded below. Phase 5B installed PWA, native-device, and Electron runtime sign-off remains open. Phase 6 remains proposed.
 **Scope:** Song Library browsing and editing, song details, creation/import discovery, direct service-plan attachment, and safe local recovery, preserving the Phase 1 safety guarantees and Phase 2 shared responsive application shell.
 
 ## Roadmap
@@ -414,6 +414,26 @@ The default full client Jest command did not pass: it includes `mobile-poc` Jest
 #### Remaining verification
 
 Phase 5 implementation is in place, but platform release sign-off remains open. Verify native Google/Microsoft sign-in and email verification against the configured Firebase project; keyboard and viewport resizing; iOS safe areas; nested-overlay back, router history, and unsaved edits; process kill/restart and offline recovery; file selection and external resource handoff; installed-PWA offline/update behavior; Electron startup, external links, owner windows, tray, display output, and packaging; and real performance/memory with long multilingual songs and multiple arrangements. Repeat startup and reconnect with a reachable backend. Keep fixture timings separate from physical-device measurements.
+
+### Phase 5A reliability closeout - December 7, 2026
+
+#### Confirmed findings and corrections
+
+- Jest had two `testPathIgnorePatterns` declarations, so the later one dropped the mobile proof-of-concept exclusion. The config now has one list. The application Jest discovery returns 878 paths: no `mobile-poc` or `e2e/critical` tests; the one RTDB emulator suite remains separate and skips unless its emulator is configured. The proof-of-concept's own Node test command remains independent.
+- Desktop broker exchange had a read/validate/session/create/complete sequence that allowed two server instances to accept the same code before either marked it used. Exchange and browser-completion ownership now use Firestore transactions. Exchange codes are consumed when one server claims them; a short claim lease makes abandoned claims terminal, and terminal status remains queryable without keeping exchange credentials reusable.
+- Completed broker status now identifies the Firebase user that completed the request. A restored local session counts as success only when its user ID matches; secure pending-request restoration also finishes before the Login route may redirect. A stale callback or completed request cannot clear a replacement request.
+- Attachment migration no longer treats a timestamp as proof that two legacy records are equivalent. It compares operation intent, prior reference IDs, status, and attempted-write evidence. IndexedDB commits before cleanup, and localStorage cleanup removes only the exact captured value. A changed older-window value is retained and blocks the next mutation for review. This is not an atomic transaction across IndexedDB and localStorage.
+- Native secure-storage read and write errors are visible and actionable. Email resend reads its saved native broker secret inside its error boundary. An attachment checkpoint failure tells the user the plan was not changed.
+- One Capacitor Android back event can invoke multiple screen listeners. The app now dispatches one synthetic Escape per JavaScript event turn and leaves overlay ownership with the existing modal stack. The native entry screen also hides the combined workstation/display pairing chooser on Capacitor because display pairing is unsupported there.
+
+The API 37 AVD is available on the development host, but `https://local.worshipsync.net:5000/api/version` was unreachable during this closeout. Live Firebase provider exchange, email resend, authenticated Song Library edits, and the complete Phase 5B journey therefore remain unverified until a reachable approved development or staging backend is available. Follow the reproducible checks in [the Phase 5B runtime runbook](mobile-capacitor.md#phase-5b-runtime-verification).
+
+#### Automated verification
+
+- Jest discovery found 878 test paths, with zero `mobile-poc` and zero `e2e/critical` paths. Four shards completed with **877 suites passed, 1 RTDB emulator suite skipped, 10,542 tests passed, and 2 emulator-only tests skipped**. The independent mobile POC command passed **16/16** tests.
+- The focused desktop-auth broker run passed **12/12** adversarial tests, including concurrent requests across two service instances sharing a transaction-capable Firestore fixture, code replay, account-identity races, claim expiry, trusted-device revocation, and credential compensation after persistence failures. This is a deterministic persistence integration fixture, not a live Firestore emulator run.
+- TypeScript, strict ESLint, and `build:strict` passed. Production Capacitor assets and Electron bundles built successfully. Credential scans passed for web, Capacitor, and Electron assets; the Android production asset audit passed for 375 files; and the maintained SQLite/PouchDB patch check passed. Vite emitted large-chunk and mixed static/dynamic `songV2Writer` warnings; the builds completed. The production Android build-config preflight still stops because `VITE_COUCHDB_AUTH_MODE` is not explicitly set to match the selected backend. No production configuration was changed.
+- The Android development asset build and Capacitor sync completed and verified the development manifest. `cap:run:android` could not assemble/install a fresh APK: the Gradle wrapper download was denied by the host network, and running the cached Gradle 8.14.3 binary directly then failed to resolve Android Gradle Plugin `8.13.0` and Google Services `4.4.4` from Google Maven/Maven Central (`Permission denied: getsockopt`). No new APK was installed or launched. The API 37 AVD is present; the local development `/api/version` endpoint was also unreachable.
 
 ### Phase 6 recommendations (not started)
 

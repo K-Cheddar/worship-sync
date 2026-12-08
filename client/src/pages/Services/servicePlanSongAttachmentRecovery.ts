@@ -242,19 +242,6 @@ const sameRecoveryContent = (
   left.priorReferenceIds.every((id, index) => id === right.priorReferenceIds[index]) &&
   left.status === right.status && left.everAttempted === right.everAttempted;
 
-const isOlderCompatibleCopy = (
-  candidate: ServicePlanSongAttachmentRecovery,
-  current: ServicePlanSongAttachmentRecovery,
-) => {
-  if (!sameIntent(candidate.intent, current.intent)) return false;
-  const candidateRevision = candidate.storageRevision;
-  const currentRevision = current.storageRevision;
-  if (candidateRevision !== undefined && currentRevision !== undefined) {
-    return candidateRevision < currentRevision && candidate.updatedAt <= current.updatedAt;
-  }
-  return candidate.updatedAt < current.updatedAt;
-};
-
 const selectNewest = (records: ServicePlanSongAttachmentRecovery[]) =>
   [...records].sort((left, right) =>
     (right.storageRevision ?? 0) - (left.storageRevision ?? 0) ||
@@ -281,8 +268,7 @@ const legacySourceKeyIsSafe = (
   group: RecoveryEntry[],
 ) => {
   if (operation) {
-    return sameRecoveryContent(entry.record, operation.record) ||
-      isOlderCompatibleCopy(entry.record, operation.record);
+    return sameRecoveryContent(entry.record, operation.record);
   }
   return group.every((candidate) => sameRecoveryContent(entry.record, candidate.record));
 };
@@ -361,8 +347,7 @@ const reconcileLegacyRecords = async (
             conflict = true;
           }
         } else if (operation && legacy.some((entry) =>
-          !sameRecoveryContent(entry.record, operation.record) &&
-          !isOlderCompatibleCopy(entry.record, operation.record))) {
+          !sameRecoveryContent(entry.record, operation.record))) {
           conflict = true;
         }
       });
@@ -385,18 +370,27 @@ const reconcileLegacyRecords = async (
       // Once the IndexedDB transaction commits, remove only the exact local
       // value copied. A changed value from an older open app remains for the
       // next reconciliation pass instead of being deleted as stale data.
+      let changedSource = false;
+      let sourceStorageUnavailable = false;
       safeLegacySnapshots.forEach(({ sourceKey, sourceRaw }) => {
         try {
           if (window.localStorage.getItem(sourceKey) === sourceRaw) {
             window.localStorage.removeItem(sourceKey);
+          } else {
+            changedSource = true;
           }
         } catch {
+          sourceStorageUnavailable = true;
           // The durable IndexedDB copy is authoritative; an old shadow can be
           // retried on the next read if browser storage is temporarily blocked.
         }
       });
-      if (conflict) {
+      if (conflict || changedSource) {
         reject(new Error(CONFLICTING_RECOVERY_MESSAGE));
+        return;
+      }
+      if (sourceStorageUnavailable) {
+        reject(new Error(UNAVAILABLE_MESSAGE));
         return;
       }
       resolve(result);
@@ -414,8 +408,7 @@ const readOperationRecords = async (scope: SearchScope) => {
     const operation = group.find((entry): entry is OperationEntry => entry.kind === "operation");
     const legacy = group.filter((entry): entry is LegacyEntry => entry.kind === "legacy");
     if (operation) {
-      if (legacy.some((entry) => !sameRecoveryContent(entry.record, operation.record) &&
-        !isOlderCompatibleCopy(entry.record, operation.record))) {
+      if (legacy.some((entry) => !sameRecoveryContent(entry.record, operation.record))) {
         throw new Error(CONFLICTING_RECOVERY_MESSAGE);
       }
       resolved.push(operation.record);
@@ -551,8 +544,7 @@ export const clearServicePlanSongAttachmentRecovery = async (
         return;
       }
       if (entries.some((entry) => entry.kind === "legacy" &&
-        !sameRecoveryContent(entry.record, operation.record) &&
-        !isOlderCompatibleCopy(entry.record, operation.record))) {
+        !sameRecoveryContent(entry.record, operation.record))) {
         stale = true;
         return;
       }

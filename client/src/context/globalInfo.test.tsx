@@ -20,6 +20,7 @@ import { requestAuthRecovery } from "../api/authErrorBus";
 import * as firebaseApps from "../firebase/apps";
 import * as environmentUtils from "../utils/environment";
 import * as platformCapabilityUtils from "../utils/platformCapabilities";
+import * as secureNativeStorage from "../utils/secureNativeStorage";
 import { AccountPageProvider } from "../pages/Account/AccountPageContext";
 import AccountPeoplePage from "../pages/Account/pages/AccountPeoplePage";
 import UserSection from "../containers/Toolbar/ToolbarElements/UserSection";
@@ -27,10 +28,12 @@ import { ToastContext } from "./toastContext";
 import type { MemberPermissions, NotificationCategory } from "../api/authTypes";
 import {
   getPendingDesktopEmailResendState,
+  getNativePendingDesktopEmailResendState,
   getPendingProviderRedirectState,
   getPendingLinkCredentialState,
   getPendingLinkState,
   setPendingDesktopEmailResendState,
+  setNativePendingDesktopEmailResendState,
   setPendingProviderRedirectState,
   setPendingLinkCredentialState,
   setPendingLinkState,
@@ -3231,5 +3234,108 @@ describe("GlobalInfoProvider auth regression coverage", () => {
       desktopAuthId: "desktop-auth-1",
       desktopAuthSecret: "desktop-secret-1",
     });
+  });
+
+  it("resends email code with the secure broker secret in Capacitor when no Firebase user exists", async () => {
+    const secureValues = new Map<string, string>();
+    const getSpy = jest.spyOn(secureNativeStorage, "getNativeSecureString")
+      .mockImplementation(async (key) => secureValues.get(key) ?? null);
+    const setSpy = jest.spyOn(secureNativeStorage, "setNativeSecureString")
+      .mockImplementation(async (key, value) => { secureValues.set(key, value); });
+    const removeSpy = jest.spyOn(secureNativeStorage, "removeNativeSecureValue")
+      .mockImplementation(async (key) => { secureValues.delete(key); });
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities("capacitor"),
+    );
+    mockHumanAuth.currentUser = null;
+    await setNativePendingDesktopEmailResendState({
+      desktopAuthId: "native-desktop-auth-1",
+      desktopAuthSecret: "native-desktop-secret-1",
+    });
+
+    try {
+      renderProvider(
+        <>
+          <AuthActionsProbe />
+          <CodeActionsProbe />
+        </>,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("probe-auth-status")).toHaveTextContent("online");
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Resend code" }));
+
+      await waitFor(() => {
+        expect(authApi.resendEmailCode).toHaveBeenCalledWith(expect.objectContaining({
+          pendingAuthId: "pending-auth-code",
+          desktopAuthId: "native-desktop-auth-1",
+          desktopAuthSecret: "native-desktop-secret-1",
+        }));
+      });
+      expect(await getNativePendingDesktopEmailResendState()).toEqual({
+        desktopAuthId: "native-desktop-auth-1",
+        desktopAuthSecret: "native-desktop-secret-1",
+      });
+    } finally {
+      getSpy.mockRestore();
+      setSpy.mockRestore();
+      removeSpy.mockRestore();
+      delete (window as Window & { Capacitor?: unknown }).Capacitor;
+      jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
+      );
+    }
+  });
+
+  it("shows a secure-storage error when Capacitor cannot read its email-resend secret", async () => {
+    const getSpy = jest.spyOn(secureNativeStorage, "getNativeSecureString")
+      .mockImplementation(async (key) => {
+        if (key.includes("native_desktop_email_resend")) {
+          throw new Error("Keychain unavailable");
+        }
+        return null;
+      });
+    Object.defineProperty(window, "Capacitor", {
+      configurable: true,
+      value: { isNativePlatform: () => true, getPlatform: () => "android" },
+    });
+    jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(true);
+    mockGetPlatformCapabilities.mockReturnValue(
+      platformCapabilityUtils.resolvePlatformCapabilities("capacitor"),
+    );
+    mockHumanAuth.currentUser = null;
+
+    try {
+      renderProvider(
+        <>
+          <AuthActionsProbe />
+          <CodeActionsProbe />
+        </>,
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("probe-auth-status")).toHaveTextContent("online");
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Resend code" }));
+
+      await waitFor(() => expect(screen.getByTestId("probe-auth-error")).toHaveTextContent(
+        "Could not read the saved email verification request from secure device storage. Restart WorshipSync before trying again.",
+      ));
+      expect(authApi.resendEmailCode).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      delete (window as Window & { Capacitor?: unknown }).Capacitor;
+      jest.mocked(environmentUtils.isCapacitorNative).mockReturnValue(false);
+      mockGetPlatformCapabilities.mockReturnValue(
+        platformCapabilityUtils.resolvePlatformCapabilities("desktop-browser"),
+      );
+    }
   });
 });

@@ -272,6 +272,17 @@ describe("authStorage native browser sign-in handoff", () => {
     await setNativePendingDesktopEmailResendState(null);
     expect(await getNativePendingDesktopEmailResendState()).toBeNull();
   });
+
+  it("reports a failed secure read of the code resend secret", async () => {
+    const secureStorage = jest.requireMock("./secureNativeStorage") as {
+      getNativeSecureString: jest.Mock;
+    };
+    secureStorage.getNativeSecureString.mockRejectedValueOnce(new Error("Keychain unavailable"));
+
+    await expect(getNativePendingDesktopEmailResendState()).rejects.toThrow(
+      /secure device storage/i,
+    );
+  });
 });
 
 const HUMAN_API_TOKEN_KEY = "worshipsync_human_api_token";

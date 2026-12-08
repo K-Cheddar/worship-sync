@@ -703,8 +703,12 @@ const AddSongToServicePlanDialog = ({
               everAttempted: true,
               updatedAt: Date.now(),
             };
-            recovery = await saveServicePlanSongAttachmentRecovery(recovery);
-            recoveryRecordRef.current = recovery;
+            try {
+              recovery = await saveServicePlanSongAttachmentRecovery(recovery);
+              recoveryRecordRef.current = recovery;
+            } catch {
+              throw new Error("This device could not confirm the attachment recovery checkpoint. The service plan was not changed. Try again when device storage is available.");
+            }
           },
         }, { priorReferenceIds });
         if (!isOwnerCurrent(intent, requestSessionId, requestStateKey)) return;
