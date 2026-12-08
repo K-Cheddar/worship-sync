@@ -5373,10 +5373,11 @@ export const createTeamsAuthHandlers = ({
     churchId,
     { truncatedCollections } = {},
   ) => {
+    const categoryCollection = collectionName === COLLECTIONS.teamCategories;
     const docs = await queryDocs(
       collectionName,
       [{ field: "churchId", value: churchId }],
-      { limit: TEAM_COLLECTION_QUERY_LIMIT, includeDocumentId: true },
+      { limit: TEAM_COLLECTION_QUERY_LIMIT, includeDocumentId: categoryCollection },
     );
     // A full page back means there may be more rows we silently dropped. Surface
     // it so a church outgrowing the cap is observable instead of quietly losing
@@ -5389,10 +5390,17 @@ export const createTeamsAuthHandlers = ({
       if (truncatedCollections) truncatedCollections.push(collectionName);
     }
     return docs
-      .map(({ documentId, ...doc }) => ({
-        ...doc,
-        [idField]: documentId || doc.id,
-      }))
+      .map((doc) => {
+        if (categoryCollection) {
+          const { documentId, ...category } = doc;
+          return { ...category, [idField]: documentId || category.id };
+        }
+        // Preserve the existing identity projection for established records;
+        // some legacy schedule fixtures intentionally carry a display ID that
+        // differs from the Firestore document key. Only categories require
+        // their document key to be the immutable authorization identity.
+        return { [idField]: doc.id, ...doc };
+      })
       .sort(
         (a, b) =>
           new Date(a.createdAt || 0).getTime() -
