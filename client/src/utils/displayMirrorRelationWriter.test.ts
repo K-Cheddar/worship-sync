@@ -137,6 +137,13 @@ describe("writeActiveDisplayMirrorRelation", () => {
   });
 
   it("commits an explicitly allowed Projector-to-Monitor relationship", async () => {
+    values.set("churches/church/data/displayMirrorSettings", {
+      out_tv2: {
+        configured: true,
+        sourceIds: ["monitor"],
+        preferredSourceId: "monitor",
+      },
+    });
     values.set(path, {
       out_tv2: { type: "projector", info: { name: "TV2 staged" }, followingOutputId: "" },
       monitor: { type: "monitor", info: { name: "Stage" }, followingOutputId: "" },

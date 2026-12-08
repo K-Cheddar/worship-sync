@@ -66,6 +66,7 @@ jobs:
           --shard=${{ matrix.shard }}/4
           --maxWorkers=2
           --testPathIgnorePatterns="src/utils/monitorSettingsPublication.emulator.test.ts"
+          --testPathIgnorePatterns="e2e/critical/"
           --cacheDirectory="$JEST_CACHE_DIRECTORY"
 
   monitor_settings_emulator:

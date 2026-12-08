@@ -421,7 +421,13 @@ describe("presentation output registry lifecycle", () => {
     loadRegistry(withSource);
     store.dispatch(setDisplayMirrorSettingsForChurch({
       churchId: "church-a",
-      data: null,
+      data: {
+        out_tv2: {
+          configured: true,
+          sourceIds: ["out_source"],
+          preferredSourceId: "out_source",
+        },
+      },
     }));
     store.dispatch(setOutputTransmitting({ outputId: "out_source", value: true }));
     store.dispatch(setOutputTransmitting({ outputId: "out_tv2", value: true }));

@@ -18,6 +18,7 @@ import {
 } from "../../store/displayMirrorSettingsSlice";
 import {
   presentationSlice,
+  selectResolvedOutputSlot,
   setOutputTransmitting,
   syncOutputSlots,
   updatePresentation,
@@ -341,7 +342,7 @@ describe("Aux Controller preview video continuity", () => {
     pause.mockClear();
     seek.mockClear();
 
-    await user.click(screen.getByRole("button", { name: "Mirror Main (Projector)" }));
+    await user.click(screen.getByRole("button", { name: "Mirror Main" }));
 
     expect(stagedCard).not.toHaveAttribute("hidden");
     expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
@@ -437,9 +438,13 @@ describe("Aux Controller preview video continuity", () => {
     let destinationBaseline = 0;
 
     for (let cycle = 0; cycle < 3; cycle += 1) {
-      await user.click(screen.getByRole("button", { name: "Mirror Main (Projector)" }));
+      await user.click(screen.getByRole("button", { name: "Mirror Main" }));
       expect(stagedCard).not.toHaveAttribute("hidden");
-      await screen.findByTestId("current-lane-local-video");
+      await waitFor(() => {
+        expect(
+          selectResolvedOutputSlot(store.getState(), "out_lobby").info.name,
+        ).toBe("Main camera");
+      });
       await waitForRealtimeOutputCount("main-local-video", "out_lobby", 1);
       destinationBaseline ||= activeRealtimeOutputCount("main-local-video", "out_lobby");
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
