@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 export const MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS = 400;
-export const TEAM_SCHEDULE_CHANGE_BASELINE_VERSION = 1;
+export const TEAM_SCHEDULE_CHANGE_BASELINE_VERSION = 2;
 
 const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 const sortedStrings = (values) => [...new Set((Array.isArray(values) ? values : [])
@@ -39,6 +39,10 @@ const normalizeOccurrence = (occurrence) => {
     name: clean(occurrence?.name),
     startsAt: clean(occurrence?.startsAt),
     serviceDate: clean(occurrence?.serviceDate),
+    cancellationState: clean(occurrence?.cancellationState || occurrence?.status ||
+      (occurrence?.cancelledAt || occurrence?.canceledAt || occurrence?.cancelled === true ||
+        occurrence?.canceled === true ? "cancelled" : "active")),
+    cancellationId: clean(occurrence?.cancellationId || occurrence?.cancellationEventId),
   };
 };
 
@@ -62,6 +66,28 @@ export const createTeamScheduleChangeBaseline = ({
   if (!schedule?.churchId || !schedule?.scheduleId || !schedule?.teamId) {
     throw new TypeError("A church, team, and saved schedule are required for a change baseline.");
   }
+  const assignmentCellCount = Object.values(schedule.assignments || {})
+    .reduce((total, row) => total + Object.keys(row || {}).length, 0);
+  const base = {
+    baselineVersion: TEAM_SCHEDULE_CHANGE_BASELINE_VERSION,
+    churchId: String(schedule.churchId),
+    scheduleId: String(schedule.scheduleId),
+    teamId: String(schedule.teamId),
+    source: source === "legacy_initialization" ? "legacy_initialization" : "publication",
+    createdAt: clean(createdAt),
+    scheduleRevision: clean(schedule.updatedAt),
+  };
+  if (assignmentCellCount > MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS) {
+    return {
+      ...base,
+      trackingAvailable: false,
+      trackingUnavailableReason: "assignment_cell_limit_exceeded",
+      assignmentCellCount,
+      occurrences: [],
+      assignmentSlots: [],
+      positionNames: {},
+    };
+  }
   const occurrencesById = new Map((Array.isArray(schedule.occurrences) ? schedule.occurrences : [])
     .map(normalizeOccurrence).filter(Boolean).map((row) => [row.occurrenceId, row]));
   const normalizedPositionNames = safePositionNames(positionNames);
@@ -69,13 +95,8 @@ export const createTeamScheduleChangeBaseline = ({
     .filter((guest) => clean(guest?.guestId))
     .map((guest) => [clean(guest.guestId), clean(guest.name)]));
   const slots = [];
-  let assignmentCellCount = 0;
   for (const [occurrenceId, row] of Object.entries(schedule.assignments || {})) {
     for (const [cellKey, cell] of Object.entries(row || {})) {
-      assignmentCellCount += 1;
-      if (assignmentCellCount > MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS) {
-        throw new RangeError(`Schedule change tracking supports at most ${MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS} assignment cells.`);
-      }
       const memberId = primaryMemberIdFromCell(cell);
       if (!memberId) continue;
       const occurrence = occurrencesById.get(occurrenceId) || normalizeOccurrence({ occurrenceId });
@@ -84,6 +105,14 @@ export const createTeamScheduleChangeBaseline = ({
       slots.push({
         occurrenceId,
         logicalOccurrenceId: occurrence.logicalOccurrenceId,
+        serviceId: occurrence.serviceId,
+        serviceIds: occurrence.serviceIds,
+        groupId: occurrence.groupId,
+        serviceName: occurrence.name,
+        startsAt: occurrence.startsAt,
+        serviceDate: occurrence.serviceDate,
+        cancellationState: occurrence.cancellationState,
+        cancellationId: occurrence.cancellationId,
         cellKey: String(cellKey),
         positionId,
         ...(normalizedPositionNames[positionId] ? { positionName: normalizedPositionNames[positionId] } : {}),
@@ -100,13 +129,9 @@ export const createTeamScheduleChangeBaseline = ({
     .filter(Boolean)
     .sort((left, right) => left.occurrenceId.localeCompare(right.occurrenceId));
   return {
-    baselineVersion: TEAM_SCHEDULE_CHANGE_BASELINE_VERSION,
-    churchId: String(schedule.churchId),
-    scheduleId: String(schedule.scheduleId),
-    teamId: String(schedule.teamId),
-    source: source === "legacy_initialization" ? "legacy_initialization" : "publication",
-    createdAt: clean(createdAt),
-    scheduleRevision: clean(schedule.updatedAt),
+    ...base,
+    trackingAvailable: true,
+    assignmentCellCount,
     occurrences,
     assignmentSlots: slots.sort((left, right) => left.occurrenceId.localeCompare(right.occurrenceId) ||
       left.cellKey.localeCompare(right.cellKey) || left.memberId.localeCompare(right.memberId)),
@@ -175,31 +200,98 @@ const matchOccurrences = (beforeOccurrences, afterOccurrences) => {
 const slotKey = (occurrenceId, cellKey) => JSON.stringify([occurrenceId, cellKey]);
 const affectedMemberIdsFor = (before, after) => [...new Set([before?.memberId, after?.memberId].filter(Boolean))].sort();
 
-const changeIdentity = (change) => JSON.stringify([
-  change.category,
-  change.occurrenceIdentity || "",
-  ...(change.affectedMemberIds || []),
-  change.before?.occurrenceId || "",
-  change.before?.cellKey || "",
-  change.before?.assignmentGeneration || "",
-  change.after?.occurrenceId || "",
-  change.after?.cellKey || "",
-  change.after?.assignmentGeneration || "",
-  ...(change.fieldsChanged || []),
-  change.beforeOccurrence?.serviceDate || "",
-  change.beforeOccurrence?.startsAt || "",
-  change.beforeOccurrence?.name || "",
-  change.afterOccurrence?.serviceDate || "",
-  change.afterOccurrence?.startsAt || "",
-  change.afterOccurrence?.name || "",
+const stableValue = (value) => {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.keys(value).sort().map((key) => [key, stableValue(value[key])]));
+  }
+  return value;
+};
+
+const assignmentIdentityForChange = (slot) => slot ? [
+  clean(slot.memberId), clean(slot.logicalOccurrenceId), clean(slot.occurrenceId),
+  String(slot.cellKey || ""), clean(slot.positionId), clean(slot.assignmentGeneration),
+] : null;
+
+const assignmentContentForChange = (slot) => slot ? {
+  memberId: clean(slot.memberId),
+  assignmentGeneration: clean(slot.assignmentGeneration),
+  assignmentCreatedAt: clean(slot.assignmentCreatedAt),
+  occurrenceId: clean(slot.occurrenceId),
+  logicalOccurrenceId: clean(slot.logicalOccurrenceId),
+  cellKey: String(slot.cellKey || ""),
+  positionId: clean(slot.positionId),
+  positionName: clean(slot.positionName),
+  serviceName: clean(slot.serviceName),
+  serviceDate: clean(slot.serviceDate),
+  startsAt: clean(slot.startsAt),
+  serviceId: clean(slot.serviceId),
+  serviceIds: sortedStrings(slot.serviceIds),
+  groupId: clean(slot.groupId),
+  cancellationState: clean(slot.cancellationState || "active"),
+  guestName: clean(slot.guestName),
+} : null;
+
+const occurrenceContentForChange = (occurrence) => occurrence ? {
+  occurrenceId: clean(occurrence.occurrenceId),
+  logicalOccurrenceId: clean(occurrence.logicalOccurrenceId),
+  serviceId: clean(occurrence.serviceId),
+  serviceIds: sortedStrings(occurrence.serviceIds?.length ? occurrence.serviceIds : [occurrence.serviceId]),
+  groupId: clean(occurrence.groupId),
+  name: clean(occurrence.name),
+  serviceDate: clean(occurrence.serviceDate),
+  startsAt: clean(occurrence.startsAt),
+  cancellationState: clean(occurrence.cancellationState || "active"),
+  cancellationId: clean(occurrence.cancellationId),
+} : null;
+
+const changePurposeFor = (category) => ({
+  assignment_added: "initial_assignment",
+  assignment_removed: "assignment_removal",
+  assignment_reassigned: "assignment_update",
+  position_changed: "assignment_update",
+  position_name_changed: "assignment_update",
+  service_details_changed: "assignment_update",
+}[category] || "schedule_change_review");
+
+const stableChangeIdentity = (change) => JSON.stringify([
+  String(change.category || ""),
+  String(change.purpose || changePurposeFor(change.category)),
+  clean(change.occurrenceIdentity),
+  [...new Set((change.affectedMemberIds || []).map(clean).filter(Boolean))].sort(),
+  assignmentIdentityForChange(change.before),
+  assignmentIdentityForChange(change.after),
+  (change.beforeAssignments || []).map(assignmentIdentityForChange).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  (change.afterAssignments || []).map(assignmentIdentityForChange).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
 ]);
+
+export const teamScheduleChangeContentFingerprint = (change) => createHash("sha256")
+  .update(JSON.stringify(stableValue({
+    purpose: String(change?.purpose || changePurposeFor(change?.category)),
+    category: String(change?.category || ""),
+    occurrenceIdentity: clean(change?.occurrenceIdentity),
+    affectedMemberIds: [...new Set((change?.affectedMemberIds || []).map(clean).filter(Boolean))].sort(),
+    before: assignmentContentForChange(change?.before),
+    after: assignmentContentForChange(change?.after),
+    beforeAssignments: (change?.beforeAssignments || []).map(assignmentContentForChange)
+      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+    afterAssignments: (change?.afterAssignments || []).map(assignmentContentForChange)
+      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+    beforeOccurrence: occurrenceContentForChange(change?.beforeOccurrence),
+    afterOccurrence: occurrenceContentForChange(change?.afterOccurrence),
+    fieldsChanged: [...new Set(change?.fieldsChanged || [])].sort(),
+    cancellationState: clean(change?.cancellationState),
+  })))
+  .digest("hex");
 
 const makeChange = (change) => {
   const complete = { ...change, affectedMemberIds: affectedMemberIdsFor(change.before, change.after) };
   if (!complete.affectedMemberIds.length && Array.isArray(change.affectedMemberIds)) {
     complete.affectedMemberIds = [...new Set(change.affectedMemberIds.filter(Boolean))].sort();
   }
-  complete.changeId = createHash("sha256").update(changeIdentity(complete)).digest("hex");
+  complete.purpose = String(change.purpose || changePurposeFor(change.category));
+  complete.changeId = createHash("sha256").update(stableChangeIdentity(complete)).digest("hex");
+  complete.changeFingerprint = teamScheduleChangeContentFingerprint(complete);
   return complete;
 };
 
@@ -213,6 +305,8 @@ const materialOccurrenceFields = (before, after) => {
       JSON.stringify(sortedStrings(after?.serviceIds?.length ? after.serviceIds : [after?.serviceId]))) {
     changed.push("serviceIdentity");
   }
+  if (clean(before?.cancellationState || "active") !== clean(after?.cancellationState || "active") ||
+      clean(before?.cancellationId) !== clean(after?.cancellationId)) changed.push("cancellationState");
   return changed;
 };
 
@@ -226,11 +320,45 @@ export const diffTeamScheduleChangeBaseline = ({ baseline, schedule, positionNam
       baseline.scheduleId !== schedule.scheduleId || baseline.teamId !== schedule.teamId) {
     throw new TypeError("A matching schedule and publication baseline are required.");
   }
+  if (baseline.trackingAvailable === false) {
+    return {
+      scheduleId: schedule.scheduleId,
+      churchId: schedule.churchId,
+      teamId: schedule.teamId,
+      baselineSource: baseline.source || "publication",
+      baselineRevision: baseline.scheduleRevision || "",
+      scheduleRevision: clean(schedule.updatedAt),
+      trackingAvailable: false,
+      trackingUnavailableReason: baseline.trackingUnavailableReason || "historical_tracking_unavailable",
+      changeCount: 0,
+      affectedVolunteerCount: 0,
+      categoryCounts: { newAssignments: 0, removedAssignments: 0, reassignedSlots: 0,
+        positionChanges: 0, positionNameChanges: 0, serviceChanges: 0 },
+      changes: [],
+    };
+  }
   const current = createTeamScheduleChangeBaseline({
     schedule,
     positionNames,
     createdAt: "",
   });
+  if (current.trackingAvailable === false) {
+    return {
+      scheduleId: schedule.scheduleId,
+      churchId: schedule.churchId,
+      teamId: schedule.teamId,
+      baselineSource: baseline.source || "publication",
+      baselineRevision: baseline.scheduleRevision || "",
+      scheduleRevision: clean(schedule.updatedAt),
+      trackingAvailable: false,
+      trackingUnavailableReason: "current_schedule_assignment_cell_limit_exceeded",
+      changeCount: 0,
+      affectedVolunteerCount: 0,
+      categoryCounts: { newAssignments: 0, removedAssignments: 0, reassignedSlots: 0,
+        positionChanges: 0, positionNameChanges: 0, serviceChanges: 0 },
+      changes: [],
+    };
+  }
   const beforeOccurrences = baseline.occurrences || [];
   const afterOccurrences = current.occurrences || [];
   const matches = matchOccurrences(beforeOccurrences, afterOccurrences);
@@ -360,6 +488,7 @@ export const diffTeamScheduleChangeBaseline = ({ baseline, schedule, positionNam
       .forEach((slot) => affectedMemberIds.add(slot.memberId));
     afterSlots.filter((slot) => slot.occurrenceId === afterId)
       .forEach((slot) => affectedMemberIds.add(slot.memberId));
+    const currentAffectedMemberIds = new Set(afterSlots.filter((slot) => slot.occurrenceId === afterId).map((slot) => slot.memberId));
     for (const memberId of affectedMemberIds) {
       const beforeAssignments = beforeMembersByOccurrence.get(JSON.stringify([beforeOccurrence.occurrenceId, memberId])) || [];
       const afterAssignments = afterMembersByOccurrence.get(JSON.stringify([beforeOccurrence.occurrenceId, memberId])) || [];
@@ -371,6 +500,7 @@ export const diffTeamScheduleChangeBaseline = ({ baseline, schedule, positionNam
         afterOccurrence,
         beforeAssignments,
         afterAssignments,
+        currentAffected: currentAffectedMemberIds.has(memberId),
         fieldsChanged,
       }));
     }

@@ -69,6 +69,81 @@ const mixedDetails = [
     afterAssignments: [current({ memberId: "member-casey", startsAt: "2026-12-13T15:30:00.000Z",
       communicationEvidence: [{ state: "failed", channel: "email" }] })] },
 ];
+const reviewAssignments = (memberId, overrides = {}) => [{
+  occurrenceId: "service-a@2026-12-13",
+  logicalOccurrenceId: "service-a@2026-12-13",
+  serviceName: "Sunday Gathering",
+  serviceDate: "2026-12-13",
+  startsAt: "2026-12-13T15:00:00.000Z",
+  cellKey: "camera::0",
+  positionId: "camera",
+  positionName: "Camera 1",
+  memberId,
+  assignmentGeneration: `generation-${memberId}`,
+  ...overrides,
+}];
+const proposal = (memberId, name, overrides = {}) => ({
+  memberId,
+  name,
+  items: [{
+    differenceId: `difference-${memberId}`,
+    contentFingerprint: `content-${memberId}`,
+    kind: memberId === "member-james" ? "initial_assignment" : "assignment_update",
+    purpose: memberId === "member-james" ? "schedule_initial_notification" : "schedule_change_assignment_update",
+    previousAssignments: [],
+    currentAssignments: reviewAssignments(memberId),
+    previousContentKnown: false,
+    evidenceState: "no_matching_evidence",
+    changeIds: ["change-added"],
+    changeFingerprints: ["fingerprint-added"],
+  }],
+  changeIds: ["change-added"],
+  changeFingerprints: ["fingerprint-added"],
+  addressedChannels: [],
+  evidenceState: "no_matching_evidence",
+  channels: {
+    email: { eligible: true, reason: "Ready for review", destinationFingerprint: "destination-email", eligibilityFingerprint: "eligibility-email" },
+    sms: { eligible: true, reason: "Ready for review", destinationFingerprint: "destination-sms", eligibilityFingerprint: "eligibility-sms" },
+  },
+  ...overrides,
+});
+const reviewPayload = (scheduleId, stale = false, updated = false) => ({
+  success: true,
+  scheduleId,
+  scheduleRevision: "2026-12-04T12:00:00.000Z",
+  state: "ready",
+  summary: makeSummary(scheduleId, 5, 4),
+  details: mixedDetails,
+  proposals: [
+    proposal("member-james", "James Williams", { items: [
+      { ...proposal("member-james", "James Williams").items[0],
+        currentAssignments: reviewAssignments("member-james", updated ? { startsAt: "2026-12-13T15:30:00.000Z" } : {}) },
+      { ...proposal("member-james", "James Williams").items[0],
+        differenceId: "difference-james-second", kind: "assignment_update",
+        purpose: "schedule_change_assignment_update", previousContentKnown: true,
+        evidenceState: "exact_content_known", changeIds: ["change-position"], changeFingerprints: ["fingerprint-position"],
+        previousAssignments: reviewAssignments("member-james", { serviceName: "Christmas Eve Service",
+          serviceDate: "2026-12-24", startsAt: "2026-12-24T20:00:00.000Z", cellKey: "audio::0",
+          positionId: "audio", positionName: "Audio" }),
+        currentAssignments: reviewAssignments("member-james", { serviceName: "Christmas Eve Service",
+          serviceDate: "2026-12-24", startsAt: "2026-12-24T20:00:00.000Z", cellKey: "presentation::0",
+          positionId: "presentation", positionName: "Presentation" }),
+      },
+    ] }),
+    proposal("member-sam", "Sam Parker"),
+    proposal("member-alex", "Alex Johnson", { channels: {
+      email: { eligible: false, reason: "Email notifications are turned off." },
+      sms: { eligible: false, reason: "Text consent is not available." },
+    } }),
+  ],
+  blocked: [
+    { memberId: "member-casey", name: "Casey Morgan", state: "uncertain", items: [proposal("member-casey", "Casey Morgan").items[0]], pendingCommunications: [{ channel: "email", state: "uncertain" }] },
+    { memberId: "member-riley", name: "Riley Morgan", state: "queued", items: [proposal("member-riley", "Riley Morgan").items[0]], pendingCommunications: [{ channel: "email", state: "queued" }] },
+  ],
+  addressed: [{ memberId: "member-jordan", name: "Jordan Lee", assignments: [{ assignment: reviewAssignments("member-jordan")[0], channels: ["email"], evidenceState: "exact_content_known" }] }],
+  reviewContextFingerprint: stale && updated ? "b".repeat(64) : "a".repeat(64),
+  communicationEvidenceComplete: true,
+});
 const largeDetails = (scheduleId) => Array.from({ length: 80 }, (_, index) => ({
   changeId: `large-${index}`,
   category: "assignment_added",
@@ -98,23 +173,57 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 780 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
   const errors = [];
   const requests = [];
+  const reviewPosts = [];
   const summaryAttempts = new Map();
+  const detailAttempts = new Map();
+  const stalePosts = new Map();
   let releaseLoading;
   page.on("pageerror", (error) => errors.push(error.message));
   await page.route("**/api/churches/church-a/team-schedules/**/changes**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
     requests.push({ method: request.method(), path: url.pathname });
-    if (request.method() !== "GET") {
-      await route.fulfill({ status: 405, json: { message: "Only read requests are allowed in this fixture." } });
+    const match = url.pathname.match(/team-schedules\/([^/]+)\/changes(\/details|\/review)?$/);
+    const scheduleId = decodeURIComponent(match?.[1] || "");
+    const routeType = match?.[2] || "";
+    if (routeType === "/review" && request.method() === "POST") {
+      const body = request.postDataJSON();
+      reviewPosts.push({ scheduleId, ...body });
+      if (scheduleId === "schedule-stale") {
+        const count = (stalePosts.get(scheduleId) || 0) + 1;
+        stalePosts.set(scheduleId, count);
+        if (count === 1) {
+          await route.fulfill({ status: 409, json: { errorMessage: "Schedule updates or communication eligibility changed. Refresh the review before preparing it." } });
+          return;
+        }
+      }
+      const channel = body.channel;
+      await route.fulfill({ status: 200, json: {
+        success: true, state: "prepared_review", messageSent: false, scheduleId, channel,
+        selectedMemberIds: body.memberIds, selectedVolunteerCount: body.memberIds.length,
+        selectedChangeCount: body.memberIds.includes("member-james") ? 2 : 1,
+        reviewedAt: "2026-12-04T12:00:00.000Z", reviewExpiresAt: "2026-12-04T12:05:00.000Z",
+        reviewToken: "signed-review-token-fixture",
+        previews: body.memberIds.map((memberId) => ({ memberId,
+          memberName: memberId === "member-james" ? "James Williams" : "Sam Parker",
+          subject: channel === "email" ? "Schedule update for James" : "",
+          body: "Your Sunday Gathering schedule has been updated. Camera 1 · December 13 · 10:00 AM.",
+          ...(channel === "sms" ? { smsMeasurement: { characterCount: 84, unitCount: 84, segmentCount: 1, encoding: "gsm7" } } : {}),
+          itemCount: memberId === "member-james" ? 2 : 1, evidenceState: "no_matching_evidence",
+        })),
+        note: "Prepared only; no message sent.",
+      } });
       return;
     }
-    const match = url.pathname.match(/team-schedules\/([^/]+)\/changes(\/details)?$/);
-    const scheduleId = decodeURIComponent(match?.[1] || "");
-    const detailsRequest = Boolean(match?.[2]);
+    if (request.method() !== "GET") {
+      await route.fulfill({ status: 405, json: { message: "Unsupported request in this fixture." } });
+      return;
+    }
+    const detailsRequest = routeType === "/details";
     if (scheduleId === "schedule-loading" && !detailsRequest) {
       await new Promise((resolve) => { releaseLoading = resolve; });
     }
+    if (detailsRequest) detailAttempts.set(scheduleId, (detailAttempts.get(scheduleId) || 0) + 1);
     if (scheduleId === "schedule-error" && !detailsRequest) {
       const attempt = (summaryAttempts.get(scheduleId) || 0) + 1;
       summaryAttempts.set(scheduleId, attempt);
@@ -125,15 +234,10 @@ try {
     }
     const changeCount = scheduleId === "schedule-none" ? 0 : scheduleId === "schedule-large" ? 80 : 5;
     const summary = makeSummary(scheduleId, changeCount, scheduleId === "schedule-large" ? 80 : 4);
-    await route.fulfill({ status: 200, json: detailsRequest ? {
-      success: true,
-      scheduleId,
-      scheduleRevision: "2026-12-04T12:00:00.000Z",
-      state: "ready",
-      summary,
-      details: scheduleId === "schedule-large" ? largeDetails(scheduleId) : mixedDetails,
-      communicationEvidenceComplete: true,
-    } : {
+    await route.fulfill({ status: 200, json: detailsRequest ? (scheduleId === "schedule-large" ? {
+      ...reviewPayload(scheduleId), proposals: [], blocked: [], addressed: [],
+      details: largeDetails(scheduleId), reviewContextFingerprint: "c".repeat(64),
+    } : reviewPayload(scheduleId, scheduleId === "schedule-stale", scheduleId === "schedule-stale" && detailAttempts.get(scheduleId) > 1)) : {
       success: true,
       scheduleId,
       scheduleRevision: "2026-12-04T12:00:00.000Z",
@@ -143,23 +247,25 @@ try {
   });
 
   await page.goto("http://127.0.0.1:3121/e2e/schedule-change-review-fixture.html");
-  const review = page.getByRole("button", { name: "Review changes" });
+  const review = page.getByRole("button", { name: "Review schedule updates" });
   await review.waitFor();
-  assert.match(await page.locator("[aria-labelledby='schedule-change-summary-heading']").innerText(), /5 meaningful differences/);
+  assert.match(await page.locator("[aria-labelledby='schedule-change-summary-heading']").innerText(), /5 meaningful changes since publication/);
   await review.focus();
   await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog", { name: "Schedule changes" });
+  const dialog = page.getByRole("dialog", { name: "Review schedule updates" });
   await dialog.waitFor();
-  await dialog.getByRole("heading", { name: /James Williams/ }).waitFor();
-  assert.match(await dialog.innerText(), /This view is read-only/);
-  assert.match(await dialog.innerText(), /Earlier message text is not stored here/);
-  assert.match(await dialog.innerText(), /James Williams \u00b7 Assignment added/);
-  assert.match(await dialog.innerText(), /Delivery confirmed by text/);
-  assert.match(await dialog.innerText(), /Delivery outcome needs review/);
-  assert.match(await dialog.innerText(), /Delivery failed/);
-  assert.match(await dialog.innerText(), /No matching initial message record found/);
+  await dialog.getByRole("heading", { name: "Updates available for review" }).waitFor();
+  assert.match(await dialog.innerText(), /James Williams/);
+  assert.match(await dialog.innerText(), /Previously known: Christmas Eve Service.*Audio/);
+  assert.match(await dialog.innerText(), /Current: Christmas Eve Service.*Presentation/);
+  assert.match(await dialog.innerText(), /Alex Johnson/);
+  assert.match(await dialog.innerText(), /Existing communication in progress/);
+  assert.match(await dialog.innerText(), /Changes requiring attention/);
+  assert.match(await dialog.innerText(), /Already up to date/);
+  assert.match(await dialog.innerText(), /Not available by email/);
+  assert.match(await dialog.innerText(), /Factual changes since publication/);
   assert.equal(await dialog.getByRole("button", { name: /send|authorize|dismiss|mark reviewed/i }).count(), 0,
-    "the review exposes no delivery authorization or dismissal control");
+    "review preparation exposes no notification dispatch or permanent dismissal control");
 
   const widths = [360, 390, 768, 1024, 1280, 1920];
   const layouts = [];
@@ -186,32 +292,74 @@ try {
   }
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
-  assert.equal(await review.evaluate((button) => button === document.activeElement), true, "Escape restores focus to Review changes");
+  assert.equal(await review.evaluate((button) => button === document.activeElement), true, "Escape restores focus to Review schedule updates");
+
+  await review.click();
+  const activeDialog = page.getByRole("dialog", { name: "Review schedule updates" });
+  await activeDialog.getByRole("heading", { name: "Updates available for review" }).waitFor();
+  await activeDialog.getByRole("checkbox", { name: "Include James Williams" }).check();
+  await activeDialog.getByRole("button", { name: "Prepare review" }).click();
+  await activeDialog.getByRole("heading", { name: "Review prepared" }).waitFor();
+  assert.match(await activeDialog.innerText(), /Nothing was sent/);
+  assert.match(await activeDialog.innerText(), /Schedule update for James/);
+  assert.match(await activeDialog.innerText(), /10:00 AM/);
+  assert.equal(reviewPosts.at(-1).channel, "email");
+  assert.deepEqual(reviewPosts.at(-1).memberIds, ["member-james"], "the selected volunteer subset remains exact");
+  assert.equal(reviewPosts.at(-1).reviewContextFingerprint, "a".repeat(64));
+  assert.equal(reviewPosts.at(-1).scheduleId, "schedule-mixed");
+
+  await activeDialog.getByRole("button", { name: "Back to review" }).click();
+  await activeDialog.getByRole("radio", { name: "Text message" }).check();
+  assert.match(await activeDialog.innerText(), /Selections were cleared/);
+  await activeDialog.getByRole("checkbox", { name: "Include James Williams" }).check();
+  await activeDialog.getByRole("button", { name: "Prepare review" }).click();
+  await activeDialog.getByText(/Estimated text: 1 segment/).waitFor();
+  assert.equal(reviewPosts.at(-1).channel, "sms");
+  assert.deepEqual(reviewPosts.at(-1).memberIds, ["member-james"]);
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "Stale review" }).click();
+  const staleEntry = page.getByRole("button", { name: "Review schedule updates" });
+  await staleEntry.waitFor();
+  await staleEntry.click();
+  const staleDialog = page.getByRole("dialog", { name: "Review schedule updates" });
+  await staleDialog.getByRole("heading", { name: "Updates available for review" }).waitFor();
+  await staleDialog.getByRole("checkbox", { name: "Include James Williams" }).check();
+  await staleDialog.getByRole("button", { name: "Prepare review" }).click();
+  await staleDialog.getByRole("alert").getByText(/Schedule updates or communication eligibility changed/).waitFor();
+  await staleDialog.getByRole("button", { name: "Refresh review" }).click();
+  await staleDialog.getByRole("heading", { name: "Updates available for review" }).waitFor();
+  await staleDialog.getByRole("button", { name: "Prepare review" }).click();
+  await staleDialog.getByRole("heading", { name: "Review prepared" }).waitFor();
+  assert.equal(reviewPosts.at(-1).reviewContextFingerprint, "b".repeat(64), "refreshed review binds new factual content");
+  assert.match(await staleDialog.innerText(), /10:00 AM/);
+  await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "No changes" }).click();
-  await page.getByRole("heading", { name: "Schedule changes to review" }).waitFor({ state: "detached" });
+  await page.getByRole("dialog", { name: "Review schedule updates" }).waitFor({ state: "detached" });
   await page.getByText("Schedule assignments remain available here while changes are reviewed.").waitFor();
-  assert.equal(await page.getByRole("heading", { name: "Schedule changes to review" }).count(), 0,
-    "a zero-difference schedule has no banner");
+  assert.equal(await page.getByRole("dialog", { name: "Review schedule updates" }).count(), 0,
+    "a zero-difference schedule remains closed until an editor opens its review");
 
   await page.getByRole("button", { name: "Failed summary" }).click();
-  await page.getByText("Schedule changes could not be checked.").waitFor();
-  assert.equal(await page.getByRole("heading", { name: "Schedule changes to review" }).count(), 0,
+  await page.getByText("The summary could not be checked. You can still refresh the review.").waitFor();
+  assert.equal(await page.getByText(/5 meaningful changes/).count(), 0,
     "a failed summary never becomes a false zero or stale count");
   await page.getByRole("button", { name: "Retry" }).click();
-  await page.getByRole("heading", { name: "Schedule changes to review" }).waitFor();
+  await page.getByText(/5 meaningful changes since publication/).waitFor();
 
   await page.getByRole("button", { name: "Loading summary" }).click();
   await page.getByText(/Checking saved schedule changes/).waitFor();
   assert.equal(typeof releaseLoading, "function");
   releaseLoading();
-  await page.getByRole("button", { name: "Review changes" }).waitFor();
+  await page.getByRole("button", { name: "Review schedule updates" }).waitFor();
 
   await page.getByRole("button", { name: "Large schedule" }).click();
-  await page.getByText(/80 meaningful differences/).waitFor();
-  await page.getByRole("button", { name: "Review changes" }).click();
-  const largeDialog = page.getByRole("dialog", { name: "Schedule changes" });
+  await page.getByText(/80 meaningful changes since publication/).waitFor();
+  await page.getByRole("button", { name: "Review schedule updates" }).click();
+  const largeDialog = page.getByRole("dialog", { name: "Review schedule updates" });
   await largeDialog.waitFor();
+  await largeDialog.getByText(/Factual changes since publication/).click();
   const largeScroll = await largeDialog.locator("[data-testid='modal-content']").evaluate((element) => ({
     scrollHeight: element.scrollHeight,
     clientHeight: element.clientHeight,
@@ -227,13 +375,17 @@ try {
   await page.getByText("You have read-only access to this schedule.").waitFor();
   assert.equal(requests.length, requestsBeforeLimited, "read-only schedule access does not load editor change data");
   await page.getByRole("button", { name: "Switch to editor access" }).click();
-  await page.getByRole("button", { name: "Review changes" }).waitFor();
+  await page.getByRole("button", { name: "Review schedule updates" }).waitFor();
 
   assert.ok(requests.length > 0);
-  assert.ok(requests.every((request) => request.method === "GET" && request.path.includes("/changes")),
-    "summary and details review issue no mutation or message dispatch requests");
+  assert.ok(requests.every((request) => request.path.includes("/changes") &&
+    (request.method === "GET" || (request.method === "POST" && request.path.endsWith("/changes/review")))),
+  "the only review mutation is the non-sending selected-scope preparation request");
+  assert.equal(reviewPosts.length, 4, "each preparation request represents one review and none trigger another communication API");
+  assert.ok(reviewPosts.every((payload) => payload.memberIds.length === 1 && payload.reviewContextFingerprint),
+    "each preparation binds an explicit recipient subset and review context");
   assert.deepEqual(errors, []);
-  console.log("PASS schedule change review at 360, 390, 768, 1024, 1280, and 1920px; states, evidence, large details, keyboard focus, limited access, and read-only requests verified");
+  console.log("PASS schedule change review at 360, 390, 768, 1024, 1280, and 1920px; recipient selection, channel-specific previews, stale refresh, exclusions, pending/addressed states, keyboard focus, limited access, and no-dispatch preparation verified");
   console.log(JSON.stringify({ screenshots: screenshotDirectory, layouts, requestCount: requests.length }, null, 2));
 } finally {
   await browser?.close();

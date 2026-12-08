@@ -133,6 +133,7 @@ const Fixture = () => {
             ["schedule-none", "No changes"],
             ["schedule-error", "Failed summary"],
             ["schedule-loading", "Loading summary"],
+            ["schedule-stale", "Stale review"],
             ["schedule-large", "Large schedule"],
           ].map(([id, label]) => (
             <button key={id} type="button" className="min-h-[42px] rounded border border-gray-700 px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyan-300"

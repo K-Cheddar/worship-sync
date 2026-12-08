@@ -5,6 +5,7 @@ import {
   diffTeamScheduleChangeBaseline,
   MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS,
   teamScheduleChangeBaselineId,
+  teamScheduleChangeContentFingerprint,
 } from "./teamScheduleChangeTracking.js";
 
 const occurrence = (occurrenceId, serviceId = "service-a", changes = {}) => ({
@@ -263,10 +264,50 @@ test("position name changes are material when both boundary labels are known", (
   assert.equal(result.changes[0].after.positionName, "Camera 2");
 });
 
-test("oversized schedule snapshots fail closed at the existing 400-cell send bound", () => {
+test("stable change identity stays fixed while exact content fingerprints distinguish reviewed names", () => {
+  const baseline = baselineFor();
+  const cameraTwo = diff(baseline, schedule(), { camera: "Camera 2" }).changes[0];
+  const stageCamera = diff(baseline, schedule(), { camera: "Stage Camera" }).changes[0];
+  assert.equal(cameraTwo.changeId, stageCamera.changeId);
+  assert.notEqual(cameraTwo.changeFingerprint, stageCamera.changeFingerprint);
+});
+
+test("content fingerprints use canonical ordering and property order", () => {
+  const first = {
+    category: "service_details_changed",
+    occurrenceIdentity: "group:worship@2026-12-13",
+    affectedMemberIds: ["member-b", "member-a"],
+    fieldsChanged: ["serviceIdentity", "startsAt"],
+    beforeOccurrence: { serviceIds: ["service-b", "service-a"], name: "Gathering", startsAt: "11:00" },
+    afterOccurrence: { name: "Gathering", startsAt: "10:30", serviceIds: ["service-a", "service-b"] },
+    beforeAssignments: [{ memberId: "member-b", cellKey: "camera::0", positionId: "camera" },
+      { memberId: "member-a", cellKey: "audio::0", positionId: "audio" }],
+    afterAssignments: [{ memberId: "member-a", positionId: "audio", cellKey: "audio::0" },
+      { positionId: "camera", cellKey: "camera::0", memberId: "member-b" }],
+  };
+  const second = {
+    ...first,
+    affectedMemberIds: ["member-a", "member-b"],
+    fieldsChanged: ["startsAt", "serviceIdentity"],
+    beforeOccurrence: { startsAt: "11:00", name: "Gathering", serviceIds: ["service-a", "service-b"] },
+    afterOccurrence: { serviceIds: ["service-b", "service-a"], startsAt: "10:30", name: "Gathering" },
+    beforeAssignments: [...first.beforeAssignments].reverse(),
+    afterAssignments: [...first.afterAssignments].reverse(),
+  };
+  assert.equal(teamScheduleChangeContentFingerprint(first), teamScheduleChangeContentFingerprint(second));
+});
+
+test("oversized schedules retain a publication baseline marked unavailable without truncation", () => {
   const assignments = { "service-a@2026-12-13": {} };
   for (let index = 0; index <= MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS; index += 1) {
     assignments["service-a@2026-12-13"][`camera::${index}`] = { primaryMemberId: `member-${index}` };
   }
-  assert.throws(() => baselineFor(schedule({ assignments })), /at most 400 assignment cells/);
+  const largeSchedule = schedule({ assignments });
+  const baseline = baselineFor(largeSchedule);
+  assert.equal(baseline.trackingAvailable, false);
+  assert.equal(baseline.assignmentCellCount, MAX_TRACKED_SCHEDULE_ASSIGNMENT_CELLS + 1);
+  assert.deepEqual(baseline.assignmentSlots, []);
+  const result = diff(baseline, largeSchedule);
+  assert.equal(result.trackingAvailable, false);
+  assert.equal(result.trackingUnavailableReason, "assignment_cell_limit_exceeded");
 });

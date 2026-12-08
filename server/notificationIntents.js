@@ -30,6 +30,7 @@ import { publishedScheduleAssignmentSnapshotHash } from "./schedulingPublishedSc
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 import { acceptedScheduleAssignmentCoveragePatch, isScheduleAssignmentCoverageAccepted, scheduleAssignmentCoverageRows } from "./scheduleAssignmentEmailDelivery.js";
+import { createScheduleCommunicationContentSnapshot, scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
 import { evaluateUpcomingServiceReminderSpacing } from "./schedulingUpcomingServiceReminderPolicy.js";
 import {
@@ -348,7 +349,12 @@ export const createNotificationIntentHandlers = ({
           current.assignmentGeneration && current.assignmentGeneration !== row.assignmentGeneration)) continue;
       const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current: current || {}, recipientId: memberId,
         channel: "sms", purpose: assignmentAutomation ? intent.intentType : "schedule_initial_notification",
-        event, intentId: intent.intentId, attemptId: attempt.attemptId, providerMessageId, acceptedAt });
+        event, intentId: intent.intentId, attemptId: attempt.attemptId, providerMessageId, acceptedAt,
+        communicationContent: (() => {
+          const content = scheduleCommunicationContentForCoverage(
+            attempt?.communicationContentSnapshot || intent?.communicationContentSnapshot, row);
+          return content ? { ...content, deliveryConfirmed: attempt?.status === "delivered" } : null;
+        })() });
       await write(COLLECTIONS.notificationDeliveries, row.id, {
         churchId: intent.churchId, teamId: intent.teamId, deliveryKey: row.deliveryKey,
         recipientId: memberId, memberId, event, subject: scheduleId,
@@ -2733,8 +2739,10 @@ export const createNotificationIntentHandlers = ({
   };
 
   const markProviderCallStarted = async ({ churchId, intentId, attemptId, approvalVersion,
-    automaticContext = null, replacementDispatchPatch = {}, assignmentCoverage = [], assignmentTimeZone = "UTC" }) => {
+    automaticContext = null, replacementDispatchPatch = {}, assignmentCoverage = [], assignmentTimeZone = "UTC",
+    expectedSourceFingerprint = "", messageFingerprint = "" }) => {
     const db = requireFirestore();
+    let communicationContentSnapshot = null;
     const assertCurrentReplacementDispatch = async (intent, read) => {
       if (intent?.intentType !== "replacement_request") return;
       const claimId = intent.vacancyClaimId || replacementVacancyClaimId({
@@ -2765,8 +2773,64 @@ export const createNotificationIntentHandlers = ({
           claim.vacancyGeneration !== intent.vacancyGeneration || claim.status !== "active" || claim.releasedAt) {
         throw httpError(409, "This invitation or vacancy changed before contacting the provider. Review it again.");
       }
+      return { schedule, occurrence };
     };
-    const makePatch = (intent, attempt, acceptedCoverage = []) => {
+    const makeInitialSmsCommunicationContentSnapshot = ({ intent, schedule, coverage, positions }) => {
+      if (intent?.intentType !== "schedule_initial_notification" || intent.channel !== "sms") return null;
+      const occurrenceById = new Map((schedule?.occurrences || []).map((row) => [row?.occurrenceId, row]));
+      const positionById = new Map((positions || []).map((position) => [position?.positionId || "", position]));
+      return createScheduleCommunicationContentSnapshot({
+        recipientId: intent.memberId,
+        channel: "sms",
+        purpose: "schedule_initial_notification",
+        templateVersion: "schedule-initial-sms-v1",
+        messageFingerprint: hashValue(String(intent.message || "")),
+        assignments: (coverage || []).map((row) => ({
+          ...row,
+          recipientId: intent.memberId,
+          occurrence: occurrenceById.get(row.occurrenceId),
+          position: positionById.get(row.positionId),
+        })),
+      });
+    };
+    const replacementCommunicationContentFor = async (intent, read) => {
+      const checked = await assertCurrentReplacementDispatch(intent, read);
+      const positionId = String(intent.cellKey || "").split("::")[0];
+      const position = positionId ? await read(COLLECTIONS.teamPositions, positionId) : null;
+      if (!checked || !position || position.churchId !== churchId || position.teamId !== checked.schedule.teamId || position.archivedAt) {
+        throw httpError(409, "The invitation position changed before contacting the provider. Review it again.");
+      }
+      if (expectedSourceFingerprint) {
+        const holderId = readAssignmentCellHolderId(checked.schedule.assignments?.[intent.occurrenceId]?.[intent.cellKey]);
+        const sourceMaterial = {
+          scheduleId: checked.schedule.scheduleId || intent.sourceId,
+          published: Boolean(checked.schedule.sentAt),
+          occurrenceId: checked.occurrence.occurrenceId,
+          serviceName: checked.occurrence.name || "",
+          startsAt: checked.occurrence.startsAt || "",
+          cellKey: intent.cellKey,
+          holderId,
+          positionName: normalize(position.name || position.label),
+          response: checked.schedule.responses?.[intent.occurrenceId]?.[intent.cellKey]?.response || "",
+        };
+        if (hashValue(JSON.stringify(sourceMaterial)) !== expectedSourceFingerprint) {
+          throw httpError(409, "The invitation details changed before provider dispatch. Review the current invitation again.");
+        }
+      }
+      return createScheduleCommunicationContentSnapshot({
+        recipientId: intent.memberId,
+        channel: "sms",
+        purpose: "replacement_request",
+        templateVersion: "replacement-invitation-sms-v1",
+        messageFingerprint,
+        assignments: [{ recipientId: intent.memberId,
+          occurrenceId: checked.occurrence.occurrenceId,
+          logicalOccurrenceId: checked.occurrence.logicalOccurrenceId || checked.occurrence.occurrenceId,
+          occurrence: checked.occurrence, cellKey: intent.cellKey,
+          positionId, position, assignmentStatus: "assigned" }],
+      });
+    };
+    const makePatch = (intent, attempt, acceptedCoverage = [], contentSnapshot = null) => {
       const currentAuthorization = intent?.automaticAuthorization;
       const authorizationMatches = automaticContext
         ? automaticContext.kind === "automatic_availability"
@@ -2793,7 +2857,12 @@ export const createNotificationIntentHandlers = ({
           attempt.providerCallStarted !== false || hasConfirmedSmsEvidence(attempt) || attempt.outcome === "unknown") {
         throw httpError(409, "This send claim changed before contacting the provider. Review delivery history.");
       }
-      return { providerCallStarted: true, providerCallStartedAt: nowIso(), updatedAt: nowIso(),
+      const dispatchAuthorizedAt = nowIso();
+      return { providerCallStarted: true, providerCallStartedAt: dispatchAuthorizedAt, updatedAt: dispatchAuthorizedAt,
+        ...(contentSnapshot ? { communicationContentSnapshot: {
+          ...contentSnapshot,
+          dispatchAuthorizedAt,
+        } } : {}),
         ...(intent.intentType === "schedule_initial_notification" || intent.automaticAuthorization?.kind === "automatic_scheduling"
           ? { assignmentCoverage: acceptedCoverage,
           assignmentCoverageCapturedAt: nowIso() } : {}),
@@ -2873,7 +2942,7 @@ export const createNotificationIntentHandlers = ({
         }
       }
       if (intent?.intentType === "replacement_request") {
-        await assertCurrentReplacementDispatch(intent, async (collection, id) => {
+        communicationContentSnapshot = await replacementCommunicationContentFor(intent, async (collection, id) => {
           const snapshot = await transaction.get(db.collection(collection).doc(id));
           return snapshot.exists ? { id: snapshot.id, ...snapshot.data() } : null;
         });
@@ -2899,19 +2968,29 @@ export const createNotificationIntentHandlers = ({
             snapshot.data().teamId !== schedule.teamId || snapshot.data().archivedAt)) {
           throw httpError(409, "An assignment position changed before SMS dispatch.");
         }
+        communicationContentSnapshot = makeInitialSmsCommunicationContentSnapshot({
+          intent,
+          schedule,
+          coverage: acceptedCoverage,
+          positions: positions.map((snapshot, index) => ({ positionId: positionIds[index], ...snapshot.data() })),
+        });
       }
-      const patch = makePatch(intent, attempt, acceptedCoverage);
+      const patch = makePatch(intent, attempt, acceptedCoverage, communicationContentSnapshot);
       transaction.set(attemptRef, patch, { merge: true });
       if (intent?.intentType === "schedule_initial_notification") {
         transaction.set(intentRef, { assignmentCoverage: acceptedCoverage,
-          assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt, updatedAt: patch.updatedAt }, { merge: true });
+          assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
+          ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
+          updatedAt: patch.updatedAt }, { merge: true });
       }
       if (intent?.automaticAuthorization?.kind === "automatic_scheduling") {
         transaction.set(intentRef, { assignmentCoverage: acceptedCoverage,
           assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt, updatedAt: patch.updatedAt }, { merge: true });
       }
       if (intent.intentType === "replacement_request") {
-        transaction.set(intentRef, { ...replacementDispatchPatch, updatedAt: patch.updatedAt }, { merge: true });
+        transaction.set(intentRef, { ...replacementDispatchPatch,
+          ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
+          updatedAt: patch.updatedAt }, { merge: true });
       }
       return patch;
     });
@@ -2972,7 +3051,9 @@ export const createNotificationIntentHandlers = ({
           throw error;
         }
       }
-      await assertCurrentReplacementDispatch(intent, getDoc);
+      if (intent?.intentType === "replacement_request") {
+        communicationContentSnapshot = await replacementCommunicationContentFor(intent, getDoc);
+      }
       acceptedCoverage = intent?.intentType === "schedule_initial_notification"
         ? initialScheduleSmsCoverageSnapshot({ churchId, scheduleId: intent.sourceId,
           schedule: await getDoc(COLLECTIONS.teamSchedules, intent.sourceId), memberId: intent.memberId,
@@ -2981,17 +3062,31 @@ export const createNotificationIntentHandlers = ({
           (!acceptedCoverage.length || JSON.stringify(acceptedCoverage) !== JSON.stringify(assignmentCoverage))) {
         throw httpError(409, "The volunteer's assignment coverage changed before SMS dispatch. Review the schedule again.");
       }
-      const patch = makePatch(intent, attempt, acceptedCoverage);
+      if (intent?.intentType === "schedule_initial_notification") {
+        const schedule = await getDoc(COLLECTIONS.teamSchedules, intent.sourceId);
+        const positionIds = [...new Set(acceptedCoverage.map((row) => row.positionId))];
+        const positions = await Promise.all(positionIds.map(async (positionId) => ({
+          positionId,
+          ...(await getDoc(COLLECTIONS.teamPositions, positionId) || {}),
+        })));
+        communicationContentSnapshot = makeInitialSmsCommunicationContentSnapshot({
+          intent, schedule, coverage: acceptedCoverage, positions,
+        });
+      }
+      const patch = makePatch(intent, attempt, acceptedCoverage, communicationContentSnapshot);
       await setDoc(COLLECTIONS.smsDeliveryAttempts, attemptId, patch, { merge: true });
       if (intent?.intentType === "schedule_initial_notification") await setDoc(COLLECTIONS.notificationIntents,
         intentId, { assignmentCoverage: acceptedCoverage, assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
+          ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
           updatedAt: patch.updatedAt }, { merge: true });
       if (intent?.automaticAuthorization?.kind === "automatic_scheduling") await setDoc(COLLECTIONS.notificationIntents,
         intentId, { assignmentCoverage: acceptedCoverage, assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
           updatedAt: patch.updatedAt }, { merge: true });
       if (intent.intentType === "replacement_request") {
         await setDoc(COLLECTIONS.notificationIntents, intentId,
-          { ...replacementDispatchPatch, updatedAt: patch.updatedAt }, { merge: true });
+          { ...replacementDispatchPatch,
+            ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
+            updatedAt: patch.updatedAt }, { merge: true });
       }
       return patch;
     });
@@ -3187,7 +3282,11 @@ export const createNotificationIntentHandlers = ({
       }
       await markProviderCallStarted({ churchId, intentId, attemptId, approvalVersion,
         automaticContext: automaticContext ? { ...automaticContext, claimToken: automaticContext.claimToken } : null,
-        replacementDispatchPatch, assignmentCoverage, assignmentTimeZone });
+        replacementDispatchPatch, assignmentCoverage, assignmentTimeZone,
+        expectedSourceFingerprint: intent.intentType === "replacement_request"
+          ? intent.approvalSnapshot?.sourceFingerprint || "" : "",
+        messageFingerprint: intent.intentType === "replacement_request"
+          ? hashValue(String(dispatchCheck.message || "")) : "" });
       providerCallStarted = true;
       try {
         result = await provider.sendMessage({ to: dispatchCheck.phoneNumber, body: dispatchCheck.message, statusCallbackUrl });

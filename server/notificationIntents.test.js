@@ -27,6 +27,8 @@ import { createScheduleSmsRunBudget } from "./scheduleSmsDispatchBudget.js";
 import { createReadyChurchMessagingConfig } from "./testSmsConfiguration.js";
 import { resolveOccurrenceIdentity } from "../shared/teamScheduleOccurrences.ts";
 
+const testHashValue = (value) => `h_${Buffer.from(String(value)).toString("hex")}`;
+
 const firestoreEmulatorAvailable = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
 const firestoreEmulatorProjectId = "demo-worshipsync";
 
@@ -2408,11 +2410,50 @@ test("live automatic schedule SMS uses the durable provider attempt and does not
   assert.equal(intent.deliveryAuthorization.kind, "automatic");
   assert.equal(intent.deliveryAuthorization.actionId, action.actionId);
   assert.equal(intent.approvedByUid, undefined, "automatic dispatch does not impersonate a manual approver");
+  const communicatedSnapshot = intent.communicationContentSnapshot;
+  assert.equal(communicatedSnapshot.channel, "sms");
+  assert.equal(communicatedSnapshot.purpose, "schedule_initial_notification");
+  assert.equal(communicatedSnapshot.templateVersion, "schedule-initial-sms-v1");
+  assert.equal(communicatedSnapshot.messageFingerprint, testHashValue(String(intent.message)));
+  assert.equal(communicatedSnapshot.assignments[0].serviceName, "Sunday service");
+  assert.equal(communicatedSnapshot.assignments[0].positionName, "Worship");
+  assert.equal(communicatedSnapshot.assignments[0].startsAt, schedule.occurrences[0].startsAt);
+  assert.equal(JSON.stringify(communicatedSnapshot).includes(String(intent.message)), false,
+    "the projection stores a message fingerprint and assignment facts, not the SMS body");
+  assert.equal(JSON.stringify(communicatedSnapshot).includes("+14155550123"), false,
+    "the projection does not duplicate the recipient phone number");
+  const [attempt] = [...h.storeFor("smsDeliveryAttempts").values()];
+  assert.equal(attempt.communicationContentSnapshot.messageFingerprint, communicatedSnapshot.messageFingerprint);
+  const [delivery] = [...h.storeFor("notificationDeliveries").values()];
+  assert.equal(delivery.communicatedContentByChannel.sms.assignment.serviceName, "Sunday service");
+  assert.equal(delivery.communicatedContentByChannel.sms.assignment.positionName, "Worship");
+  assert.equal(delivery.communicatedContentByChannel.sms.providerAccepted, true);
 
   const repeated = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
     scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
   assert.equal(repeated.smsAcceptedCount, 1);
   assert.equal(h.providerCalls, 1, "accepted schedule/member identity is not sent again");
+});
+
+test("uncertain initial SMS keeps prepared content but does not advance accepted communicated state", async () => {
+  const { h, fixedNow, teamId, schedule, action, claimToken } = seedAutomaticScheduleSmsHarness({
+    serverGate: true,
+    providerSend: async () => { throw Object.assign(new Error("Provider response was lost."), { code: "ECONNRESET" }); },
+  });
+  const result = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
+    scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
+  assert.equal(result.smsUncertainCount, 1, JSON.stringify(result));
+  const [intent] = [...h.storeFor("notificationIntents").values()];
+  const [attempt] = [...h.storeFor("smsDeliveryAttempts").values()];
+  assert.equal(intent.status, "unknown");
+  assert.equal(intent.communicationContentSnapshot.templateVersion, "schedule-initial-sms-v1",
+    "the actual dispatch content remains available for late provider reconciliation");
+  assert.equal(attempt.communicationContentSnapshot.messageFingerprint, intent.communicationContentSnapshot.messageFingerprint);
+  const acceptedProjection = [...h.storeFor("notificationDeliveries").values()]
+    .find((delivery) => delivery.communicatedContentByChannel?.sms);
+  assert.equal(acceptedProjection, undefined,
+    "an uncertain provider outcome is not treated as accepted communication");
+  assert.equal(h.providerCalls, 1);
 });
 
 test("automatic follow-up and reminder SMS protect active and uncertain provider attempts", async () => {

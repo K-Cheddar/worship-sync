@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { createScheduleCommunicationContentSnapshot } from "./scheduleCommunicatedState.js";
 import {
   acceptScheduleAssignmentEmail,
   acceptLateScheduleAssignmentEmailReceipt,
@@ -118,16 +119,29 @@ test("overlapping manual or automatic claims cannot both acquire the same assign
 test("a late provider acceptance repairs an expired uncertain intent and assignment coverage", async () => {
   const db = createMemoryFirestore();
   const ref = db.collection("notificationIntents").doc("intent");
-  const coverageRows = makeCoverage(db);
-  await ref.set(makeIntent({ status: "sending", claimToken: "original-claim",
-    sendLeaseExpiresAt: "2026-11-30T11:59:00.000Z", assignmentCoverage: [{ id: "slot" }] }));
-  await coverageRows[0].ref.set({ status: "sending", claimToken: "original-claim" });
+  const coverageRows = makeCoverage(db).map((row) => ({ ...row, logicalOccurrenceId: "service-lineage",
+    positionId: "camera", assignmentGeneration: "generation-1", assignmentCreatedAt: "2026-11-30T10:00:00.000Z" }));
+  const communicationContentSnapshot = createScheduleCommunicationContentSnapshot({
+    recipientId: "member", channel: "email", purpose: "schedule_assignment_email_notification",
+    templateVersion: "schedule-assignment-email-v1", messageFingerprint: hashValue("exact rendered message"),
+    assignments: [{ recipientId: "member", assignmentGeneration: "generation-1",
+      assignmentCreatedAt: "2026-11-30T10:00:00.000Z", occurrenceId: "service", logicalOccurrenceId: "service-lineage",
+      cellKey: "position::0", positionId: "camera", positionName: "Camera 1", serviceName: "Sunday Service",
+      serviceDate: "2026-12-13", startsAt: "2026-12-13T15:00:00.000Z" }],
+  });
+  await ref.set(makeIntent({ status: "sending", channel: "email", intentType: "schedule_assignment_email_notification",
+    communicationContentSnapshot: { ...communicationContentSnapshot, dispatchedAt: "2026-11-30T11:55:00.000Z" },
+    claimToken: "original-claim", sendLeaseExpiresAt: "2026-11-30T11:59:00.000Z", assignmentCoverage: [{ id: "slot" }] }));
+  await coverageRows[0].ref.set({ status: "sending", claimToken: "original-claim", recipientId: "member",
+    assignmentGeneration: "generation-1" });
 
   const recovery = await claimScheduleAssignmentEmail({ db, ref, coverageRows,
     recipientId: "member", claimToken: "replacement-claim", timestamp, now });
   assert.equal(recovery.terminal, "review");
   assert.equal((await ref.get()).data().status, "unknown");
   assert.equal((await coverageRows[0].ref.get()).data().status, "unknown");
+  assert.equal((await coverageRows[0].ref.get()).data().communicatedContentByChannel, undefined,
+    "an uncertain provider result does not advance communicated state");
 
   const accepted = await acceptScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
     claimToken: "original-claim", providerMessageId: "provider-123", timestamp });
@@ -138,7 +152,49 @@ test("a late provider acceptance repairs an expired uncertain intent and assignm
   assert.equal(intent.providerMessageId, "provider-123");
   assert.equal(coverage.status, "sent");
   assert.deepEqual(coverage.acceptedMembers, ["member"]);
+  assert.equal(coverage.communicatedContentByChannel.email.assignment.startsAt, "2026-12-13T15:00:00.000Z",
+    "late acceptance retains the actual historical content, not a later schedule reconstruction");
+  assert.equal(coverage.communicatedContentByChannel.email.assignment.positionName, "Camera 1");
+  assert.match(coverage.communicatedContentByChannel.email.contentFingerprint, /^[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(coverage.communicatedContentByChannel).includes("exact rendered message"), false);
+  assert.equal(JSON.stringify(coverage.communicatedContentByChannel).includes("volunteer@example.com"), false);
 });
+
+test("one accepted email records compact content for every assignment it covered", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("multi-assignment-intent");
+  const coverageRows = ["first", "second"].map((id, index) => ({
+    ...makeCoverage(db, id)[0], occurrenceId: `service-${index + 1}`,
+    logicalOccurrenceId: `service-lineage-${index + 1}`, cellKey: `camera::${index}`,
+    positionId: "camera", assignmentGeneration: `generation-${index + 1}`,
+    assignmentCreatedAt: `2026-11-30T10:0${index}:00.000Z`,
+  }));
+  const communicationContentSnapshot = createScheduleCommunicationContentSnapshot({
+    recipientId: "member", channel: "email", purpose: "schedule_assignment_email_notification",
+    templateVersion: "schedule-assignment-email-v1", messageFingerprint: hashValue("two service assignment email"),
+    assignments: coverageRows.map((row, index) => ({ recipientId: "member", occurrenceId: row.occurrenceId,
+      logicalOccurrenceId: row.logicalOccurrenceId, cellKey: row.cellKey, positionId: row.positionId,
+      positionName: index ? "Audio" : "Camera 1", serviceName: index ? "Evening Service" : "Sunday Service",
+      serviceDate: index ? "2026-12-20" : "2026-12-13", startsAt: index
+        ? "2026-12-20T23:00:00.000Z" : "2026-12-13T15:00:00.000Z",
+      assignmentGeneration: row.assignmentGeneration, assignmentCreatedAt: row.assignmentCreatedAt })),
+  });
+  await ref.set(makeIntent({ status: "sending", channel: "email", intentType: "schedule_assignment_email_notification",
+    claimToken: "multi-claim", communicationContentSnapshot: { ...communicationContentSnapshot,
+      dispatchedAt: "2026-11-30T11:55:00.000Z" } }));
+  await Promise.all(coverageRows.map((row) => row.ref.set({ status: "sending", claimToken: "multi-claim",
+    recipientId: "member", assignmentGeneration: row.assignmentGeneration })));
+
+  assert.equal(await acceptScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "multi-claim", providerMessageId: "two-service-provider-message", timestamp }), true);
+  const first = (await coverageRows[0].ref.get()).data().communicatedContentByChannel.email.assignment;
+  const second = (await coverageRows[1].ref.get()).data().communicatedContentByChannel.email.assignment;
+  assert.equal(first.serviceName, "Sunday Service");
+  assert.equal(first.positionName, "Camera 1");
+  assert.equal(second.serviceName, "Evening Service");
+  assert.equal(second.positionName, "Audio");
+});
+
 
 test("a late authenticated email receipt resolves uncertainty without reopening a terminal invitation", async () => {
   const db = createMemoryFirestore();

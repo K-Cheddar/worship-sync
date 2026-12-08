@@ -89,6 +89,10 @@ import type {
   TeamScheduleAssignments,
   TeamScheduleCellAssignment,
   TeamScheduleChangeDetail,
+  TeamScheduleChangeProposal,
+  TeamScheduleChangeBlocked,
+  TeamScheduleChangeAddressed,
+  TeamScheduleChangePreparedReview,
   TeamScheduleChangeSummary,
   TeamScheduleGuest,
   TeamSchedulePublicSnapshot,
@@ -1794,9 +1798,10 @@ export const getTeamScheduleChangeSummary = async (churchId: string, scheduleId:
     success: boolean;
     scheduleId: string;
     scheduleRevision: string;
-    state: "ready" | "not_published";
+    state: "ready" | "not_published" | "tracking_unavailable";
     summary: TeamScheduleChangeSummary | null;
     initialized?: boolean;
+    trackingUnavailableReason?: string;
   }>(`api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes`);
 
 export const getTeamScheduleChangeDetails = async (churchId: string, scheduleId: string) =>
@@ -1804,12 +1809,28 @@ export const getTeamScheduleChangeDetails = async (churchId: string, scheduleId:
     success: boolean;
     scheduleId: string;
     scheduleRevision: string;
-    state: "ready" | "not_published";
+    state: "ready" | "not_published" | "tracking_unavailable";
     summary: TeamScheduleChangeSummary | null;
     details: TeamScheduleChangeDetail[];
+    proposals: TeamScheduleChangeProposal[];
+    blocked: TeamScheduleChangeBlocked[];
+    addressed: TeamScheduleChangeAddressed[];
+    proposalCount: number;
+    reviewUnavailableReason: string;
+    reviewContextFingerprint: string;
+    trackingUnavailableReason?: string;
     communicationEvidenceComplete: boolean;
     initialized?: boolean;
   }>(`api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/details`);
+
+export const prepareTeamScheduleChangeReview = async (
+  churchId: string,
+  scheduleId: string,
+  body: { channel: "email" | "sms"; memberIds: string[]; reviewContextFingerprint: string },
+) => apiFetch<TeamScheduleChangePreparedReview>(
+  `api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/review`,
+  { method: "POST", body: JSON.stringify(body) },
+);
 
 export const createTeamIntakeForm = async (
   churchId: string,

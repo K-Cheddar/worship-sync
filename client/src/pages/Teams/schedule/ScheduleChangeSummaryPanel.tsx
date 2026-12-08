@@ -1,15 +1,21 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Modal from "../../../components/Modal/Modal";
 import {
   getTeamScheduleChangeDetails,
   getTeamScheduleChangeSummary,
+  prepareTeamScheduleChangeReview,
 } from "../../../api/auth";
 import type {
+  TeamScheduleChangeAddressed,
   TeamScheduleChangeAssignment,
-  TeamScheduleChangeCommunicationEvidence,
+  TeamScheduleChangeBlocked,
+  TeamScheduleChangeChannelEligibility,
   TeamScheduleChangeDetail,
+  TeamScheduleChangePreparedReview,
+  TeamScheduleChangeProposal,
+  TeamScheduleChangeProposalItem,
   TeamScheduleChangeSummary,
 } from "../../../api/authTypes";
 
@@ -21,7 +27,8 @@ type Props = {
   serviceTimeZone?: string;
 };
 
-type SummaryState = "loading" | "ready" | "error";
+type LoadState = "loading" | "ready" | "error";
+type Channel = "email" | "sms";
 
 const CATEGORY_LABELS: Record<TeamScheduleChangeDetail["category"], string> = {
   assignment_added: "Assignment added",
@@ -30,22 +37,6 @@ const CATEGORY_LABELS: Record<TeamScheduleChangeDetail["category"], string> = {
   position_changed: "Position changed",
   position_name_changed: "Position name changed",
   service_details_changed: "Service details changed",
-};
-
-const evidenceLabel = (evidence: TeamScheduleChangeCommunicationEvidence) => {
-  if (evidence.state === "provider_accepted") {
-    const channel = evidence.channel === "sms" ? "text" : "email";
-    return evidence.deliveryConfirmed
-      ? `Delivery confirmed by ${channel}`
-      : `Accepted by ${channel} provider`;
-  }
-  if (evidence.state === "uncertain") return "Delivery outcome needs review";
-  if (evidence.state === "processing") return "Message processing";
-  if (evidence.state === "retry_pending") return "Waiting to retry";
-  if (evidence.state === "queued") return "Queued for delivery";
-  if (evidence.state === "failed") return "Delivery failed";
-  if (evidence.state === "history_incomplete") return "Communication history could not be fully checked";
-  return "No matching initial message record found";
 };
 
 const formatDate = (value?: string) => {
@@ -61,258 +52,381 @@ const formatTime = (value?: string, timeZone?: string) => {
   const instant = value ? new Date(value) : null;
   if (!instant || Number.isNaN(instant.getTime())) return "Time unavailable";
   try {
-    return instant.toLocaleTimeString(undefined, {
-      hour: "numeric",
-      minute: "2-digit",
-      ...(timeZone ? { timeZone } : {}),
-    });
+    return instant.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit",
+      ...(timeZone ? { timeZone } : {}) });
   } catch {
     return "Time unavailable";
   }
 };
 
-const serviceLine = (occurrence?: TeamScheduleChangeDetail["beforeOccurrence"], timeZone?: string) => {
-  if (!occurrence) return "";
-  return [occurrence.name || "Service", formatDate(occurrence.serviceDate || occurrence.startsAt),
-    formatTime(occurrence.startsAt, timeZone)].join(" · ");
-};
-
 const assignmentLine = (assignment?: TeamScheduleChangeAssignment, timeZone?: string) => {
   if (!assignment) return "No current assignment";
   return [assignment.serviceName || "Service", assignment.positionName || assignment.positionId || "Position",
-    formatDate(assignment.serviceDate || assignment.startsAt),
-    formatTime(assignment.startsAt, timeZone)].filter(Boolean).join(" · ");
+    formatDate(assignment.serviceDate || assignment.startsAt), formatTime(assignment.startsAt, timeZone)]
+    .filter(Boolean).join(" · ");
 };
 
-const personName = (change: TeamScheduleChangeDetail, memberId?: string) =>
-  change.affectedPeople?.find((person) => person.memberId === memberId)?.name || "Former volunteer";
+const evidenceLabel = (state: string) => ({
+  exact_content_known: "Earlier message details are known",
+  assignment_coverage_content_unknown: "A matching assignment was accepted, but its earlier details are unavailable",
+  no_matching_evidence: "No matching accepted message was found",
+}[state] || "Communication history could not be fully checked");
 
-const changeHeading = (change: TeamScheduleChangeDetail) => {
-  const beforeName = personName(change, change.before?.memberId);
-  const afterName = personName(change, change.after?.memberId);
-  if (change.category === "assignment_reassigned") return `${beforeName} → ${afterName}`;
-  return `${personName(change, change.affectedMemberIds[0])} · ${CATEGORY_LABELS[change.category]}`;
-};
+const itemLabel = (item: TeamScheduleChangeProposalItem) => item.kind === "initial_assignment"
+  ? "New assignment" : item.kind === "assignment_removal" ? "Assignment removed" : "Schedule update";
 
-const EvidenceList = ({
-  evidence,
-  serviceDetailsChanged,
-}: {
-  evidence?: TeamScheduleChangeCommunicationEvidence[];
-  serviceDetailsChanged?: boolean;
-}) => {
-  if (!evidence?.length) return null;
-  return (
-    <div className="mt-2 space-y-1 text-xs text-gray-300">
-      {evidence.map((item, index) => (
-        <div key={`${item.state}:${item.channel}:${item.acceptedAt || item.updatedAt || index}`}>
-          {evidenceLabel(item)}
-          {item.acceptedAt ? ` · ${new Date(item.acceptedAt).toLocaleString()}` : ""}
-          {serviceDetailsChanged && item.state === "provider_accepted"
-            ? " · Earlier message details are unavailable"
-            : ""}
-          {item.note ? ` · ${item.note}` : ""}
-        </div>
-      ))}
-    </div>
-  );
-};
+const ProposalItem = ({ item, timeZone }: { item: TeamScheduleChangeProposalItem; timeZone?: string }) => (
+  <div className="border-l-2 border-gray-600 pl-3">
+    <p className="text-xs font-semibold text-cyan-100">{itemLabel(item)}</p>
+    {item.previousAssignments.length ? <div className="mt-1 text-xs text-gray-300">
+      <span className="font-medium text-gray-400">Previously known: </span>
+      {item.previousAssignments.map((assignment) => assignmentLine(assignment, timeZone)).join("; ")}
+    </div> : null}
+    {item.currentAssignments.length ? <div className="mt-1 text-xs text-gray-200">
+      <span className="font-medium text-gray-400">Current: </span>
+      {item.currentAssignments.map((assignment) => assignmentLine(assignment, timeZone)).join("; ")}
+    </div> : null}
+    <p className="mt-1 text-xs text-gray-400">{evidenceLabel(item.evidenceState)}</p>
+  </div>
+);
 
-const AssignmentDetail = ({
-  label,
-  assignment,
-  timeZone,
-  serviceDetailsChanged,
-}: {
-  label: string;
-  assignment?: TeamScheduleChangeAssignment;
-  timeZone?: string;
-  serviceDetailsChanged?: boolean;
-}) => {
-  if (!assignment) return null;
-  return (
-    <div className="min-w-0">
-      <div className="text-xs font-semibold uppercase tracking-wide text-gray-400">{label}</div>
-      <div className="mt-1 break-words text-sm text-gray-100">{assignmentLine(assignment, timeZone)}</div>
-      <EvidenceList evidence={assignment.communicationEvidence} serviceDetailsChanged={serviceDetailsChanged} />
-    </div>
-  );
-};
+const channelReason = (eligibility: TeamScheduleChangeChannelEligibility) => eligibility.reason ||
+  (eligibility.eligible ? "Ready for review" : "Not available");
 
-const renderChangeDetails = (change: TeamScheduleChangeDetail, timeZone?: string) => {
-  if (change.category === "service_details_changed") {
-    return (
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <div className="min-w-0">
-          <div className="text-xs font-semibold uppercase tracking-wide text-gray-400">Before</div>
-          <p className="mt-1 break-words text-sm text-gray-100">{serviceLine(change.beforeOccurrence, timeZone)}</p>
-          {change.beforeAssignments?.map((assignment) => (
-            <AssignmentDetail key={`${assignment.memberId}:${assignment.cellKey}`} label="Position"
-              assignment={assignment} timeZone={timeZone} serviceDetailsChanged />
-          ))}
-        </div>
-        <div className="min-w-0">
-          <div className="text-xs font-semibold uppercase tracking-wide text-gray-400">Now</div>
-          <p className="mt-1 break-words text-sm text-gray-100">{serviceLine(change.afterOccurrence, timeZone)}</p>
-          {change.afterAssignments?.map((assignment) => (
-            <AssignmentDetail key={`${assignment.memberId}:${assignment.cellKey}`} label="Position"
-              assignment={assignment} timeZone={timeZone} serviceDetailsChanged />
-          ))}
-        </div>
-      </div>
-    );
-  }
-  return (
-    <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-      <AssignmentDetail label="Before" assignment={change.before} timeZone={timeZone} />
-      <AssignmentDetail label="Now" assignment={change.after} timeZone={timeZone} />
-    </div>
-  );
-};
-
-const ScheduleChangeSummaryPanel = ({
-  churchId,
-  scheduleId,
-  scheduleRevision,
-  positionsRevision,
-  serviceTimeZone,
-}: Props) => {
-  const requestSequence = useRef(0);
-  const [summaryState, setSummaryState] = useState<SummaryState>("loading");
+const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, positionsRevision,
+  serviceTimeZone }: Props) => {
+  const summarySequence = useRef(0);
+  const detailsSequence = useRef(0);
+  const prepareSequence = useRef(0);
+  const channelRef = useRef<Channel>("email");
+  const [summaryState, setSummaryState] = useState<LoadState>("loading");
   const [summary, setSummary] = useState<TeamScheduleChangeSummary | null>(null);
-  const [summaryError, setSummaryError] = useState("");
+  const [summarySourceState, setSummarySourceState] = useState("loading");
+  const [trackingUnavailableReason, setTrackingUnavailableReason] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsError, setDetailsError] = useState("");
+  const [detailsState, setDetailsState] = useState("");
   const [details, setDetails] = useState<TeamScheduleChangeDetail[] | null>(null);
-  const [detailsComplete, setDetailsComplete] = useState(true);
+  const [proposals, setProposals] = useState<TeamScheduleChangeProposal[]>([]);
+  const [blocked, setBlocked] = useState<TeamScheduleChangeBlocked[]>([]);
+  const [addressed, setAddressed] = useState<TeamScheduleChangeAddressed[]>([]);
+  const [evidenceComplete, setEvidenceComplete] = useState(true);
+  const [reviewUnavailableReason, setReviewUnavailableReason] = useState("");
+  const [reviewContextFingerprint, setReviewContextFingerprint] = useState("");
+  const [channel, setChannel] = useState<Channel>("email");
+  const [selectedMemberIds, setSelectedMemberIds] = useState<Set<string>>(() => new Set());
+  const [selectionNotice, setSelectionNotice] = useState("");
+  const [preparedReview, setPreparedReview] = useState<TeamScheduleChangePreparedReview | null>(null);
+  const [prepareLoading, setPrepareLoading] = useState(false);
+  const [prepareError, setPrepareError] = useState("");
   const [detailsRetry, setDetailsRetry] = useState(0);
+  const [summaryRetry, setSummaryRetry] = useState(0);
+  channelRef.current = channel;
+  const invalidatePreparation = useCallback(() => {
+    prepareSequence.current += 1;
+    setPrepareLoading(false);
+    setPreparedReview(null);
+    setPrepareError("");
+  }, []);
 
   useEffect(() => {
-    const sequence = ++requestSequence.current;
+    const sequence = ++summarySequence.current;
     let active = true;
-    setSummary(null);
-    setSummaryError("");
+    invalidatePreparation();
     setSummaryState("loading");
+    setSummary(null);
+    setSummarySourceState("loading");
+    setTrackingUnavailableReason("");
     setDetailsOpen(false);
     setDetails(null);
+    setProposals([]);
+    setBlocked([]);
+    setAddressed([]);
+    setSelectedMemberIds(new Set());
+    setPreparedReview(null);
     void getTeamScheduleChangeSummary(churchId, scheduleId).then((response) => {
-      if (!active || sequence !== requestSequence.current) return;
+      if (!active || sequence !== summarySequence.current) return;
       setSummary(response.state === "ready" ? response.summary : null);
+      setSummarySourceState(response.state);
+      setTrackingUnavailableReason(response.trackingUnavailableReason || "");
       setSummaryState("ready");
-    }).catch((error: unknown) => {
-      if (!active || sequence !== requestSequence.current) return;
-      setSummaryError(error instanceof Error ? error.message : "Could not load schedule changes.");
+    }).catch(() => {
+      if (!active || sequence !== summarySequence.current) return;
       setSummaryState("error");
     });
-    return () => {
-      active = false;
-    };
-  }, [churchId, scheduleId, scheduleRevision, positionsRevision]);
+    return () => { active = false; };
+  }, [churchId, scheduleId, scheduleRevision, positionsRevision, summaryRetry, invalidatePreparation]);
 
   useEffect(() => {
     if (!detailsOpen) return;
-    const sequence = ++requestSequence.current;
+    const sequence = ++detailsSequence.current;
     let active = true;
+    invalidatePreparation();
     setDetailsLoading(true);
     setDetailsError("");
     setDetails(null);
+    setReviewContextFingerprint("");
+    setPreparedReview(null);
     void getTeamScheduleChangeDetails(churchId, scheduleId).then((response) => {
-      if (!active || sequence !== requestSequence.current) return;
+      if (!active || sequence !== detailsSequence.current) return;
+      setDetailsState(response.state);
       setDetails(response.state === "ready" ? response.details : []);
       setSummary(response.summary);
-      setDetailsComplete(response.communicationEvidenceComplete);
+      setEvidenceComplete(response.communicationEvidenceComplete);
+      setProposals(response.proposals || []);
+      setBlocked(response.blocked || []);
+      setAddressed(response.addressed || []);
+      setReviewUnavailableReason(response.reviewUnavailableReason || response.trackingUnavailableReason || "");
+      setReviewContextFingerprint(response.reviewContextFingerprint || "");
+      setSelectedMemberIds((previous) => {
+        const stillEligible = new Set((response.proposals || []).filter((proposal) => proposal.channels?.[channelRef.current]?.eligible)
+          .map((proposal) => proposal.memberId));
+        const next = new Set([...previous].filter((id) => stillEligible.has(id)));
+        return next;
+      });
     }).catch((error: unknown) => {
-      if (!active || sequence !== requestSequence.current) return;
-      setDetailsError(error instanceof Error ? error.message : "Could not load change details.");
+      if (!active || sequence !== detailsSequence.current) return;
+      setDetailsError(error instanceof Error ? error.message : "Could not load schedule updates.");
     }).finally(() => {
-      if (active && sequence === requestSequence.current) setDetailsLoading(false);
+      if (active && sequence === detailsSequence.current) setDetailsLoading(false);
     });
-    return () => {
-      active = false;
-    };
-  }, [churchId, scheduleId, detailsOpen, scheduleRevision, positionsRevision, detailsRetry]);
+    return () => { active = false; };
+  }, [churchId, scheduleId, detailsOpen, scheduleRevision, positionsRevision, detailsRetry, invalidatePreparation]);
 
-  if (summaryState === "loading" && !detailsOpen) {
-    return <p role="status" className="mt-2 text-xs text-gray-400">Checking saved schedule changes…</p>;
-  }
-  if (summaryState === "error" && !detailsOpen) {
-    return (
-      <div role="alert" className="mt-2 flex min-w-0 flex-wrap items-center gap-2 rounded border border-amber-700/60 bg-amber-950/20 px-3 py-2 text-sm text-amber-100">
-        <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
-        <span className="min-w-0 flex-1">Schedule changes could not be checked.</span>
-        <Button variant="tertiary" className="!min-h-[40px]" onClick={() => {
-          setSummaryState("loading");
-          setSummaryError("");
-          const sequence = ++requestSequence.current;
-          void getTeamScheduleChangeSummary(churchId, scheduleId).then((response) => {
-            if (sequence !== requestSequence.current) return;
-            setSummary(response.state === "ready" ? response.summary : null);
-            setSummaryState("ready");
-          }).catch((error: unknown) => {
-            if (sequence !== requestSequence.current) return;
-            setSummaryError(error instanceof Error ? error.message : "Could not load schedule changes.");
-            setSummaryState("error");
-          });
-        }}>
-          <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden />
-          Retry
-        </Button>
-        {summaryError ? <span className="min-w-0 text-xs text-amber-100/75">{summaryError}</span> : null}
-      </div>
-    );
-  }
+  const refreshDetails = () => {
+    invalidatePreparation();
+    setDetailsRetry((value) => value + 1);
+  };
+
+  const handleChannelChange = (next: Channel) => {
+    if (next === channel) return;
+    setChannel(next);
+    setSelectedMemberIds(new Set());
+    setSelectionNotice("Selections were cleared because each review covers one channel.");
+    invalidatePreparation();
+  };
+
+  const selectAllEligible = () => {
+    invalidatePreparation();
+    setSelectedMemberIds(new Set(proposals.filter((proposal) => proposal.channels[channel]?.eligible)
+      .map((proposal) => proposal.memberId)));
+    setSelectionNotice("");
+  };
+
+  const toggleRecipient = (memberId: string) => {
+    invalidatePreparation();
+    setSelectedMemberIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(memberId)) next.delete(memberId);
+      else next.add(memberId);
+      return next;
+    });
+    setSelectionNotice("");
+  };
+
+  const prepareReview = async () => {
+    const sequence = ++prepareSequence.current;
+    setPrepareLoading(true);
+    setPrepareError("");
+    setPreparedReview(null);
+    try {
+      const response = await prepareTeamScheduleChangeReview(churchId, scheduleId, {
+        channel,
+        memberIds: [...selectedMemberIds],
+        reviewContextFingerprint,
+      });
+      if (sequence !== prepareSequence.current) return;
+      setPreparedReview(response);
+    } catch (error) {
+      if (sequence !== prepareSequence.current) return;
+      setPrepareError(error instanceof Error ? error.message : "Could not prepare this review.");
+    } finally {
+      if (sequence === prepareSequence.current) setPrepareLoading(false);
+    }
+  };
+
+  const eligibleProposals = proposals.filter((proposal) => proposal.channels[channel]?.eligible);
+  const excludedProposals = proposals.filter((proposal) => !proposal.channels[channel]?.eligible);
+  const selectedProposals = eligibleProposals.filter((proposal) => selectedMemberIds.has(proposal.memberId));
+  const selectedChangeCount = selectedProposals.reduce((total, proposal) => total + proposal.items.length, 0);
+  const historyMessage = evidenceComplete ? "" : "Communication history is incomplete. No update review can be prepared safely.";
+
   return (
     <>
-      {summary && summary.changeCount > 0 ? <section aria-labelledby="schedule-change-summary-heading"
-        className="mt-2 flex min-w-0 flex-col gap-2 rounded-md border border-amber-700/50 bg-amber-950/20 px-3 py-2 text-sm text-amber-50 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+      <section aria-labelledby="schedule-change-summary-heading"
+        className="mt-2 flex min-w-0 flex-col gap-2 rounded-md border border-gray-700 bg-gray-900/45 px-3 py-2 text-sm text-gray-100 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <div className="min-w-0">
-          <h2 id="schedule-change-summary-heading" className="font-semibold">Schedule changes to review</h2>
-          <p className="mt-0.5 break-words text-amber-100/80">
-            {summary.changeCount} meaningful {summary.changeCount === 1 ? "difference" : "differences"} · {summary.affectedVolunteerCount} {summary.affectedVolunteerCount === 1 ? "volunteer affected" : "volunteers affected"}
-          </p>
+          <h2 id="schedule-change-summary-heading" className="font-semibold">Schedule updates</h2>
+          {summaryState === "loading" ? <p role="status" className="mt-0.5 text-xs text-gray-400">Checking saved schedule changes…</p> : null}
+          {summaryState === "ready" && summarySourceState === "ready" && summary?.changeCount ? (
+            <p className="mt-0.5 break-words text-xs text-gray-300">
+              {summary.changeCount} meaningful {summary.changeCount === 1 ? "change" : "changes"} since publication · Communication review is calculated separately.
+            </p>
+          ) : null}
+          {summaryState === "ready" && summarySourceState === "ready" && !summary?.changeCount ? (
+            <p className="mt-0.5 break-words text-xs text-gray-300">Your changes are saved. Review who may need an update.</p>
+          ) : null}
+          {summarySourceState === "tracking_unavailable" ? (
+            <p className="mt-0.5 break-words text-xs text-amber-100">{trackingUnavailableReason || "Schedule change tracking is unavailable for this schedule."}</p>
+          ) : null}
+          {summaryState === "error" ? <p role="status" className="mt-0.5 text-xs text-amber-100">The summary could not be checked. You can still refresh the review.</p> : null}
         </div>
-        <Button variant="secondary" className="!min-h-[42px] shrink-0 self-start sm:self-auto" onClick={() => setDetailsOpen(true)}>
-          Review changes
-        </Button>
-      </section> : null}
-      <Modal isOpen={detailsOpen} onClose={() => setDetailsOpen(false)} title="Schedule changes"
-        description="Read-only details of saved schedule differences and available communication evidence. No messages will be authorized or sent from this view."
-        size="lg" contentClassName="max-h-[70vh] overflow-y-auto">
-        <div className="space-y-4">
-          <p className="text-sm text-gray-300">This view is read-only. It does not authorize or send messages.</p>
-          <p className="text-xs text-gray-400">Earlier message text is not stored here. Delivery evidence can confirm a matching assignment and channel, but not exactly what the volunteer saw.</p>
-          {detailsLoading ? <p role="status" className="text-sm text-gray-300">Loading saved changes…</p> : null}
-          {detailsError ? (
-            <div role="alert" className="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100">
-              <p>Change details could not be loaded.</p>
-              <Button variant="tertiary" className="mt-2 !min-h-[40px]" onClick={() => {
-                setDetails(null);
-                setDetailsError("");
-                setDetailsRetry((attempt) => attempt + 1);
-              }}>Retry</Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-2 self-start sm:self-auto">
+          {summaryState === "error" ? <Button variant="tertiary" className="!min-h-[42px]" onClick={() => {
+            setSummaryRetry((value) => value + 1);
+          }}><RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden />Retry</Button> : null}
+          {summarySourceState !== "not_published" ? <Button variant="secondary" className="!min-h-[42px]"
+            onClick={() => setDetailsOpen(true)}>Review schedule updates</Button> : null}
+        </div>
+      </section>
+
+      <Modal isOpen={detailsOpen} onClose={() => { invalidatePreparation(); setDetailsOpen(false); }} title="Review schedule updates"
+        description="See which changes may still need communication. Preparing a review sends no messages."
+        size="lg" contentClassName="max-h-[82vh] overflow-y-auto">
+        <div className="space-y-5">
+          <p className="text-sm text-gray-300">Select volunteers to include all of their listed updates. Choose one channel for each prepared review. Nothing is sent here.</p>
+          {detailsLoading ? <p role="status" className="text-sm text-gray-300">Loading saved schedule updates…</p> : null}
+          {detailsError ? <div role="alert" className="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100">
+            <p>Schedule updates could not be loaded.</p>
+            <Button variant="tertiary" className="mt-2 !min-h-[42px]" onClick={refreshDetails}>Refresh review</Button>
+          </div> : null}
+          {!detailsLoading && detailsState === "tracking_unavailable" ? (
+            <div role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">
+              {trackingUnavailableReason || "Schedule change tracking is unavailable for this schedule."}
             </div>
           ) : null}
-          {!detailsLoading && details && !detailsComplete ? (
-            <p role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">
-              Communication history is incomplete. Some previous delivery details may be unavailable.
-            </p>
-          ) : null}
-          {!detailsLoading && details?.length === 0 ? (
-            <p className="rounded border border-gray-700 bg-gray-900/50 p-3 text-sm text-gray-200">
-              No outstanding schedule differences were found. The schedule may have changed while this view was opening.
-            </p>
-          ) : null}
-          {!detailsLoading ? details?.map((change) => (
-            <article key={change.changeId} className="min-w-0 rounded-md border border-gray-700 bg-gray-900/45 p-3">
-              <h3 className="break-words text-sm font-semibold text-gray-100">{changeHeading(change)}</h3>
-              <p className="mt-1 text-xs text-cyan-100">{CATEGORY_LABELS[change.category]}</p>
-              <div className="mt-3">{renderChangeDetails(change, serviceTimeZone)}</div>
-              {change.category === "service_details_changed" && change.communicationDetailsAvailable === false ? (
-                <p className="mt-2 text-xs text-gray-400">The earlier message content was not stored, so this view cannot confirm which service details the volunteer received.</p>
+          {!detailsLoading && detailsState === "not_published" ? <p className="rounded border border-gray-700 p-3 text-sm text-gray-200">Publish this schedule before reviewing updates.</p> : null}
+          {!detailsLoading && historyMessage ? <p role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">{historyMessage}</p> : null}
+          {reviewUnavailableReason && detailsState === "ready" ? <p role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">{reviewUnavailableReason}</p> : null}
+
+          {!detailsLoading && detailsState === "ready" && evidenceComplete ? <>
+            <section aria-labelledby="change-review-available-heading" className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 id="change-review-available-heading" className="font-semibold text-gray-100">Updates available for review</h3>
+                  <p className="mt-0.5 text-xs text-gray-400">{proposals.length} volunteers · {proposals.reduce((sum, row) => sum + row.items.length, 0)} applicable changes</p>
+                </div>
+                <Button variant="tertiary" className="!min-h-[42px]" onClick={refreshDetails}>
+                  <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden />Refresh
+                </Button>
+              </div>
+              <fieldset className="rounded-md border border-gray-700 p-3">
+                <legend className="px-1 text-sm font-medium text-gray-200">Review channel</legend>
+                <div className="flex flex-wrap gap-4">
+                  <label className="inline-flex min-h-[44px] items-center gap-2 text-sm text-gray-100">
+                    <input type="radio" name="schedule-change-channel" value="email" checked={channel === "email"}
+                      onChange={() => handleChannelChange("email")} />Email
+                  </label>
+                  <label className="inline-flex min-h-[44px] items-center gap-2 text-sm text-gray-100">
+                    <input type="radio" name="schedule-change-channel" value="sms" checked={channel === "sms"}
+                      onChange={() => handleChannelChange("sms")} />Text message
+                  </label>
+                </div>
+                <p className="mt-1 text-xs text-gray-400">Email and text are reviewed separately. A volunteer needs only one selected channel for this review.</p>
+              </fieldset>
+              {selectionNotice ? <p role="status" className="text-xs text-amber-100">{selectionNotice}</p> : null}
+              {eligibleProposals.length ? <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-gray-300">{eligibleProposals.length} eligible by {channel === "sms" ? "text" : "email"}</p>
+                <Button variant="tertiary" className="!min-h-[42px]" onClick={selectAllEligible}>Select all eligible</Button>
+              </div> : null}
+              {eligibleProposals.map((proposal) => <label key={proposal.memberId}
+                className="flex min-w-0 cursor-pointer gap-3 rounded-md border border-gray-700 bg-gray-900/50 p-3 hover:border-gray-500">
+                <input type="checkbox" className="mt-1 h-5 w-5 shrink-0" checked={selectedMemberIds.has(proposal.memberId)}
+                  onChange={() => toggleRecipient(proposal.memberId)} aria-label={`Include ${proposal.name}`} />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-gray-100">{proposal.name}</span>
+                    <span className="text-xs text-emerald-200">Ready for {channel === "sms" ? "text" : "email"}</span>
+                  </span>
+                  <span className="mt-2 block space-y-2">{proposal.items.map((item) => <ProposalItem key={item.differenceId} item={item} timeZone={serviceTimeZone} />)}</span>
+                </span>
+              </label>)}
+              {!eligibleProposals.length && !proposals.length && !blocked.length && !addressed.length ? (
+                <p className="rounded border border-gray-700 bg-gray-900/50 p-3 text-sm text-gray-200">No outstanding schedule updates need review.</p>
               ) : null}
-            </article>
-          )) : null}
+            </section>
+
+            {excludedProposals.length ? <section aria-labelledby="change-review-excluded-heading" className="space-y-2">
+              <h3 id="change-review-excluded-heading" className="font-semibold text-gray-100">Not available by {channel === "sms" ? "text" : "email"}</h3>
+              {excludedProposals.map((proposal) => <div key={proposal.memberId} className="rounded border border-gray-700 p-3 text-sm">
+                <p className="font-medium text-gray-200">{proposal.name}</p>
+                <p className="mt-1 text-xs text-gray-400">{channelReason(proposal.channels[channel])}</p>
+                <p className="mt-1 text-xs text-gray-500">{proposal.items.length} {proposal.items.length === 1 ? "change" : "changes"} remain available for review.</p>
+              </div>)}
+            </section> : null}
+
+            {blocked.some((row) => row.state === "uncertain") ? <section aria-labelledby="change-review-attention-heading" className="space-y-2">
+              <h3 id="change-review-attention-heading" className="font-semibold text-gray-100">Changes requiring attention</h3>
+              {blocked.filter((row) => row.state === "uncertain").map((row) => <div key={`${row.memberId}:${row.state}`} className="rounded border border-amber-700/50 bg-amber-950/15 p-3 text-sm">
+                <p className="font-medium text-gray-100">{row.name}</p>
+                <p className="mt-1 text-xs text-amber-100">A delivery outcome needs review before another update can be prepared.</p>
+                <p className="mt-1 text-xs text-gray-400">{row.items.length} related {row.items.length === 1 ? "change" : "changes"}</p>
+              </div>)}
+            </section> : null}
+
+            {blocked.some((row) => row.state === "queued") ? <section aria-labelledby="change-review-pending-heading" className="space-y-2">
+              <h3 id="change-review-pending-heading" className="font-semibold text-gray-100">Existing communication in progress</h3>
+              {blocked.filter((row) => row.state === "queued").map((row) => <div key={`${row.memberId}:${row.state}`} className="rounded border border-gray-700 p-3 text-sm">
+                <p className="font-medium text-gray-100">{row.name}</p>
+                <p className="mt-1 text-xs text-gray-400">An existing schedule message is queued or processing.</p>
+                <p className="mt-1 text-xs text-gray-400">{row.items.length} related {row.items.length === 1 ? "change" : "changes"}</p>
+              </div>)}
+            </section> : null}
+
+            {addressed.length ? <section aria-labelledby="change-review-addressed-heading" className="space-y-2">
+              <h3 id="change-review-addressed-heading" className="font-semibold text-gray-100">Already up to date</h3>
+              {addressed.map((row) => <div key={row.memberId} className="rounded border border-gray-700 p-3 text-sm">
+                <p className="font-medium text-gray-100">{row.name}</p>
+                <p className="mt-1 text-xs text-gray-400">{row.assignments.some((item) => item.invitationAccepted)
+                  ? "This volunteer accepted a replacement invitation with these current details."
+                  : `Current details were accepted by ${row.assignments.flatMap((item) => item.channels).map((value) => value === "sms" ? "text" : "email").filter((value, index, values) => values.indexOf(value) === index).join(" and ") || "a communication channel"}.`}</p>
+              </div>)}
+            </section> : null}
+
+            {details?.length ? <details className="rounded border border-gray-700 p-3">
+              <summary className="cursor-pointer text-sm font-medium text-gray-200">Factual changes since publication ({details.length})</summary>
+              <div className="mt-3 space-y-3">
+                {details.map((change) => <article key={change.changeId} className="rounded bg-gray-900/50 p-3">
+                  <p className="font-medium text-gray-100">{CATEGORY_LABELS[change.category]}</p>
+                  <p className="mt-1 text-xs text-gray-400">{change.affectedPeople?.map((person) => person.name).join(", ") || "Volunteer"}</p>
+                  {change.before ? <p className="mt-1 text-xs text-gray-300">Before: {assignmentLine(change.before, serviceTimeZone)}</p> : null}
+                  {change.after ? <p className="mt-1 text-xs text-gray-300">Now: {assignmentLine(change.after, serviceTimeZone)}</p> : null}
+                  {change.beforeOccurrence ? <p className="mt-1 text-xs text-gray-300">Before: {[change.beforeOccurrence.name, formatDate(change.beforeOccurrence.serviceDate || change.beforeOccurrence.startsAt), formatTime(change.beforeOccurrence.startsAt, serviceTimeZone)].filter(Boolean).join(" · ")}</p> : null}
+                  {change.afterOccurrence ? <p className="mt-1 text-xs text-gray-300">Now: {[change.afterOccurrence.name, formatDate(change.afterOccurrence.serviceDate || change.afterOccurrence.startsAt), formatTime(change.afterOccurrence.startsAt, serviceTimeZone)].filter(Boolean).join(" · ")}</p> : null}
+                </article>)}
+              </div>
+            </details> : null}
+
+            {selectionNotice && !selectedMemberIds.size ? null : null}
+            {prepareError ? <div role="alert" className="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100">
+              <p>Review could not be prepared. It may be out of date.</p><p className="mt-1 text-xs">{prepareError}</p>
+              <Button variant="tertiary" className="mt-2 !min-h-[42px]" onClick={refreshDetails}>Refresh review</Button>
+            </div> : null}
+            {!preparedReview ? <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gray-700 pt-4">
+              <p className="text-xs text-gray-300">{selectedMemberIds.size} selected volunteers · {selectedChangeCount} changes included</p>
+              <Button disabled={!selectedMemberIds.size || !selectedChangeCount || prepareLoading || !reviewContextFingerprint}
+                onClick={() => void prepareReview()} className="!min-h-[44px]">
+                {prepareLoading ? "Preparing…" : "Prepare review"}
+              </Button>
+            </div> : null}
+
+            {preparedReview ? <section aria-labelledby="prepared-schedule-change-review-heading" className="space-y-3 rounded-md border border-emerald-700/50 bg-emerald-950/15 p-3">
+              <h3 id="prepared-schedule-change-review-heading" className="font-semibold text-emerald-100">Review prepared</h3>
+              <p role="status" className="text-sm text-emerald-50">Nothing was sent. Sending schedule updates is not available yet. This review expires {new Date(preparedReview.reviewExpiresAt).toLocaleTimeString()}.</p>
+              <p className="text-xs text-gray-300">{preparedReview.selectedVolunteerCount} volunteers · {preparedReview.selectedChangeCount} changes · {preparedReview.channel === "sms" ? "Text message" : "Email"}</p>
+              {preparedReview.previews.map((preview) => <article key={preview.memberId} className="min-w-0 rounded border border-gray-700 bg-gray-950/50 p-3">
+                <h4 className="font-medium text-gray-100">{preview.memberName}</h4>
+                {preview.subject ? <p className="mt-1 text-xs text-gray-400">Subject: {preview.subject}</p> : null}
+                <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-sm text-gray-200">{preview.body}</pre>
+                {preview.smsMeasurement ? <p className="mt-2 text-xs text-gray-400">Estimated text: {preview.smsMeasurement.segmentCount} segment{preview.smsMeasurement.segmentCount === 1 ? "" : "s"} · {preview.smsMeasurement.encoding.toUpperCase()}</p> : null}
+              </article>)}
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" className="!min-h-[42px]" onClick={() => setPreparedReview(null)}>Back to review</Button>
+                <Button variant="tertiary" className="!min-h-[42px]" onClick={refreshDetails}>Refresh updates</Button>
+              </div>
+            </section> : null}
+          </> : null}
         </div>
       </Modal>
     </>

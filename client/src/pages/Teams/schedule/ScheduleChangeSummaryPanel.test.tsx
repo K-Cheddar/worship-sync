@@ -1,10 +1,13 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
   getTeamScheduleChangeDetails,
   getTeamScheduleChangeSummary,
+  prepareTeamScheduleChangeReview,
 } from "../../../api/auth";
 import type {
-  TeamScheduleChangeDetail,
+  TeamScheduleChangeAssignment,
+  TeamScheduleChangePreparedReview,
+  TeamScheduleChangeProposal,
   TeamScheduleChangeSummary,
 } from "../../../api/authTypes";
 import ScheduleChangeSummaryPanel from "./ScheduleChangeSummaryPanel";
@@ -12,6 +15,7 @@ import ScheduleChangeSummaryPanel from "./ScheduleChangeSummaryPanel";
 jest.mock("../../../api/auth", () => ({
   getTeamScheduleChangeDetails: jest.fn(),
   getTeamScheduleChangeSummary: jest.fn(),
+  prepareTeamScheduleChangeReview: jest.fn(),
 }));
 
 const summary: TeamScheduleChangeSummary = {
@@ -23,99 +27,179 @@ const summary: TeamScheduleChangeSummary = {
   scheduleRevision: "2026-12-02T12:00:00.000Z",
   changeCount: 1,
   affectedVolunteerCount: 1,
-  categoryCounts: {
-    newAssignments: 1,
-    removedAssignments: 0,
-    reassignedSlots: 0,
-    positionChanges: 0,
-    positionNameChanges: 0,
-    serviceChanges: 0,
+  categoryCounts: { newAssignments: 1, removedAssignments: 0, reassignedSlots: 0,
+    positionChanges: 0, positionNameChanges: 0, serviceChanges: 0 },
+};
+
+const assignment: TeamScheduleChangeAssignment = {
+  occurrenceId: "service-a@2026-12-13",
+  logicalOccurrenceId: "service-a@2026-12-13",
+  serviceName: "Sunday Service",
+  serviceDate: "2026-12-13",
+  startsAt: "2026-12-13T15:00:00.000Z",
+  cellKey: "camera::0",
+  positionId: "camera",
+  positionName: "Camera 1",
+  memberId: "member-a",
+  assignmentGeneration: "generation-a",
+};
+
+const proposal: TeamScheduleChangeProposal = {
+  memberId: "member-a",
+  name: "James Williams",
+  items: [{ differenceId: "difference-a", contentFingerprint: "fingerprint-a", kind: "initial_assignment",
+    purpose: "schedule_initial_notification", previousAssignments: [], currentAssignments: [assignment],
+    previousContentKnown: false, evidenceState: "no_matching_evidence", changeIds: ["change-a"], changeFingerprints: ["change-fingerprint-a"] }],
+  changeIds: ["change-a"],
+  changeFingerprints: ["change-fingerprint-a"],
+  addressedChannels: [],
+  evidenceState: "no_matching_evidence",
+  channels: {
+    email: { eligible: true, reason: "", destinationFingerprint: "destination-hash", eligibilityFingerprint: "eligibility-hash" },
+    sms: { eligible: false, reason: "Text consent is needed for this phone number." },
   },
 };
 
-const detail: TeamScheduleChangeDetail = {
-  changeId: "change-a",
-  category: "assignment_added",
-  occurrenceIdentity: "service-a@2026-12-13",
-  affectedMemberIds: ["member-a"],
-  affectedPeople: [{ memberId: "member-a", name: "James Williams" }],
-  after: {
-    occurrenceId: "service-a@2026-12-13",
-    logicalOccurrenceId: "service-a@2026-12-13",
-    serviceName: "Sunday Service",
-    serviceDate: "2026-12-13",
-    startsAt: "2026-12-13T15:00:00.000Z",
-    cellKey: "camera::0",
-    positionId: "camera",
-    positionName: "Camera 1",
-    memberId: "member-a",
-    assignmentGeneration: "generation-a",
-    communicationEvidence: [{
-      state: "provider_accepted",
-      channel: "email",
-      acceptedAt: "2026-12-02T12:00:00.000Z",
-      deliveryConfirmed: false,
-    }],
-  },
-};
-
-const props = {
-  churchId: "church-a",
+const prepared: TeamScheduleChangePreparedReview = {
+  success: true,
+  state: "prepared_review",
+  messageSent: false,
   scheduleId: "schedule-a",
-  scheduleRevision: "2026-12-02T12:00:00.000Z",
-  positionsRevision: "camera:Camera 1",
-  serviceTimeZone: "UTC",
+  channel: "email",
+  selectedMemberIds: ["member-a"],
+  selectedVolunteerCount: 1,
+  selectedChangeCount: 1,
+  reviewedAt: "2026-12-02T12:00:00.000Z",
+  reviewExpiresAt: "2026-12-02T12:05:00.000Z",
+  reviewToken: "signed-review-token",
+  previews: [{ memberId: "member-a", memberName: "James Williams", subject: "Your schedule has been updated",
+    body: "Hello James,\n\nYour schedule has been updated.", itemCount: 1, evidenceState: "no_matching_evidence" }],
+  note: "This review is prepared for the next phase. Schedule updates cannot be sent from this screen yet.",
 };
+
+const props = { churchId: "church-a", scheduleId: "schedule-a", scheduleRevision: "2026-12-02T12:00:00.000Z",
+  positionsRevision: "camera:Camera 1", serviceTimeZone: "UTC" };
+const detailsResponse = (overrides = {}) => ({ success: true, scheduleId: "schedule-a",
+  scheduleRevision: props.scheduleRevision, state: "ready" as const, summary,
+  details: [], proposals: [proposal], blocked: [], addressed: [], proposalCount: 1,
+  reviewUnavailableReason: "", reviewContextFingerprint: "a".repeat(64), communicationEvidenceComplete: true,
+  ...overrides });
 
 describe("ScheduleChangeSummaryPanel", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({
-      success: true,
-      scheduleId: "schedule-a",
-      scheduleRevision: props.scheduleRevision,
-      state: "ready",
-      summary,
-    });
-    jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue({
-      success: true,
-      scheduleId: "schedule-a",
-      scheduleRevision: props.scheduleRevision,
-      state: "ready",
-      summary,
-      details: [detail],
-      communicationEvidenceComplete: true,
-    });
+    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
+      scheduleRevision: props.scheduleRevision, state: "ready", summary });
+    jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse());
+    jest.mocked(prepareTeamScheduleChangeReview).mockResolvedValue(prepared);
   });
 
-  it("shows only a meaningful summary and opens read-only evidence details", async () => {
+  it("shows saved-change context, selects a recipient, and prepares previews without sending", async () => {
     render(<ScheduleChangeSummaryPanel {...props} />);
 
-    expect(await screen.findByRole("heading", { name: "Schedule changes to review" })).toBeInTheDocument();
-    expect(screen.getByText("1 meaningful difference · 1 volunteer affected")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Review changes" }));
-
-    expect(await screen.findByRole("heading", { name: "James Williams · Assignment added" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Schedule updates" })).toBeInTheDocument();
+    expect(await screen.findByText(/1 meaningful change since publication/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review schedule updates" }));
+    expect(await screen.findByText("James Williams")).toBeInTheDocument();
+    expect(screen.getByText(/select volunteers to include all of their listed updates/i)).toBeInTheDocument();
     expect(screen.getByText(/Camera 1/)).toBeInTheDocument();
-    expect(screen.getByText(/Accepted by email provider/)).toBeInTheDocument();
-    expect(screen.getByText("This view is read-only. It does not authorize or send messages.")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Include James Williams" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare review" }));
+    await waitFor(() => expect(prepareTeamScheduleChangeReview).toHaveBeenCalledWith("church-a", "schedule-a", {
+      channel: "email", memberIds: ["member-a"], reviewContextFingerprint: "a".repeat(64),
+    }));
+    expect(await screen.findByRole("heading", { name: "Review prepared" })).toBeInTheDocument();
+    expect(screen.getByText(/Nothing was sent/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
   });
 
-  it("does not show zero counts when the summary request fails and allows retry", async () => {
-    jest.mocked(getTeamScheduleChangeSummary)
-      .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValueOnce({ success: true, scheduleId: "schedule-a", scheduleRevision: props.scheduleRevision,
-        state: "ready", summary });
+  it("clears a selected audience when switching channels and explains why", async () => {
     render(<ScheduleChangeSummaryPanel {...props} />);
-
-    expect(await screen.findByText("Schedule changes could not be checked.")).toBeInTheDocument();
-    expect(screen.queryByText(/0 meaningful/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("heading", { name: "Schedule changes to review" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Review schedule updates" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Include James Williams" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Text message" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Selections were cleared because each review covers one channel.");
+    expect(screen.getByText("Not available by text")).toBeInTheDocument();
+    expect(screen.getByText("Text consent is needed for this phone number.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare review" })).toBeDisabled();
   });
 
-  it("ignores a stale response after switching schedules", async () => {
+  it("ignores a prepared response after the leader changes channels", async () => {
+    let resolvePrepare!: (response: TeamScheduleChangePreparedReview) => void;
+    jest.mocked(prepareTeamScheduleChangeReview).mockImplementation(() => new Promise((resolve) => {
+      resolvePrepare = resolve;
+    }));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Review schedule updates" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Include James Williams" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare review" }));
+    await waitFor(() => expect(prepareTeamScheduleChangeReview).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("radio", { name: "Text message" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Selections were cleared because each review covers one channel.");
+    await act(async () => {
+      resolvePrepare(prepared);
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Review prepared" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare review" })).toBeDisabled();
+  });
+
+  it("ignores a prepared response after the review is refreshed", async () => {
+    let resolvePrepare!: (response: TeamScheduleChangePreparedReview) => void;
+    jest.mocked(prepareTeamScheduleChangeReview).mockImplementation(() => new Promise((resolve) => {
+      resolvePrepare = resolve;
+    }));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Review schedule updates" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Include James Williams" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare review" }));
+    await waitFor(() => expect(prepareTeamScheduleChangeReview).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(getTeamScheduleChangeDetails).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      resolvePrepare(prepared);
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("heading", { name: "Review prepared" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Include James Williams" })).toBeChecked();
+  });
+
+  it("shows incomplete evidence and does not offer review preparation", async () => {
+    jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse({ communicationEvidenceComplete: false,
+      proposals: [], reviewUnavailableReason: "Communication history is incomplete, so no update can be prepared safely." }));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Review schedule updates" }));
+    expect(await screen.findByText("Communication history is incomplete. No update review can be prepared safely.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Prepare review" })).not.toBeInTheDocument();
+  });
+
+  it("shows the entry point when factual changes are net zero", async () => {
+    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
+      scheduleRevision: props.scheduleRevision, state: "ready", summary: { ...summary, changeCount: 0,
+        affectedVolunteerCount: 0 } });
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    expect(await screen.findByText("Your changes are saved. Review who may need an update.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review schedule updates" })).toBeInTheDocument();
+  });
+
+  it("shows a clear message when tracking is unavailable", async () => {
+    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
+      scheduleRevision: props.scheduleRevision, state: "tracking_unavailable", summary: null,
+      trackingUnavailableReason: "This schedule is larger than the supported tracking limit." });
+    jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse({ state: "tracking_unavailable",
+      summary: null, details: [], proposals: [], reviewUnavailableReason: "This schedule is larger than the supported tracking limit.",
+      trackingUnavailableReason: "This schedule is larger than the supported tracking limit." }));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    expect(await screen.findByText("This schedule is larger than the supported tracking limit.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review schedule updates" }));
+    expect(await screen.findByText("This schedule is larger than the supported tracking limit.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Prepare review" })).not.toBeInTheDocument();
+  });
+
+  it("ignores a stale summary response after switching schedules", async () => {
     let resolveFirst!: (response: Awaited<ReturnType<typeof getTeamScheduleChangeSummary>>) => void;
     jest.mocked(getTeamScheduleChangeSummary).mockImplementation((churchId: string, scheduleId: string) => {
       if (scheduleId === "schedule-a") return new Promise((resolve) => { resolveFirst = resolve; });
@@ -125,24 +209,18 @@ describe("ScheduleChangeSummaryPanel", () => {
     });
     const view = render(<ScheduleChangeSummaryPanel {...props} />);
     view.rerender(<ScheduleChangeSummaryPanel {...props} scheduleId="schedule-b" scheduleRevision="new-revision" />);
-    expect(await screen.findByText("2 meaningful differences · 2 volunteers affected")).toBeInTheDocument();
-
+    expect(await screen.findByText(/2 meaningful changes since publication/)).toBeInTheDocument();
     resolveFirst({ success: true, scheduleId: "schedule-a", scheduleRevision: props.scheduleRevision,
       state: "ready", summary });
-    await screen.findByText("2 meaningful differences · 2 volunteers affected");
-    expect(screen.queryByText("1 meaningful difference · 1 volunteer affected")).not.toBeInTheDocument();
+    await screen.findByText(/2 meaningful changes since publication/);
+    expect(screen.queryByText(/1 meaningful change since publication/)).not.toBeInTheDocument();
   });
 
-  it("renders no banner when there are no outstanding differences", async () => {
-    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({
-      success: true,
-      scheduleId: "schedule-a",
-      scheduleRevision: props.scheduleRevision,
-      state: "ready",
-      summary: { ...summary, changeCount: 0, affectedVolunteerCount: 0 },
-    });
-    const { container } = render(<ScheduleChangeSummaryPanel {...props} />);
-    await waitFor(() => expect(container.textContent).toBe("") );
-    expect(screen.queryByRole("heading", { name: "Schedule changes to review" })).not.toBeInTheDocument();
+  it("retries summary loading after an error", async () => {
+    jest.mocked(getTeamScheduleChangeSummary).mockRejectedValueOnce(new Error("offline"));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    expect(await screen.findByText("The summary could not be checked. You can still refresh the review.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(/1 meaningful change since publication/)).toBeInTheDocument();
   });
 });

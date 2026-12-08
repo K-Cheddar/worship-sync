@@ -1,6 +1,7 @@
 import { deliveryKey } from "./notificationLedger.js";
 import { readAssignmentCellHolderId, readAssignmentResponse } from "./scheduleResponses.js";
 import { replacementVacancyClaimId, replacementVacancyGeneration } from "./replacementInvitationIdentity.js";
+import { scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 
 export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots,
   purpose = "schedule_assignment_email_notification", hashValue }) => {
@@ -69,7 +70,7 @@ export const isScheduleAssignmentCoverageAcceptedForChannel = (row, recipientId,
 };
 
 export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipientId, channel, purpose, event,
-  intentId, attemptId = "", providerMessageId, acceptedAt }) => {
+  intentId, attemptId = "", providerMessageId, acceptedAt, communicationContent = null }) => {
   const legacyReceipts = !Array.isArray(current.acceptedReceipts) && current.providerMessageId ? [{
     channel: current.channel || "email", purpose: current.purpose || current.intentType || "schedule_assignment_email_notification",
     event: current.event || event, intentId: current.intentId || "", attemptId: current.attemptId || "",
@@ -78,8 +79,26 @@ export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipien
   const receipts = [...(current.acceptedReceipts?.length ? current.acceptedReceipts : legacyReceipts)];
   const receiptKey = String(attemptId || `${intentId}|${providerMessageId}`);
   if (!receipts.some((row) => String(row.attemptId || `${row.intentId}|${row.providerMessageId}`) === receiptKey)) {
-    receipts.push({ channel, purpose, event, intentId, attemptId, providerMessageId, acceptedAt });
+    receipts.push({ channel, purpose, event, intentId, attemptId, providerMessageId, acceptedAt,
+      ...(communicationContent?.contentFingerprint ? { contentFingerprint: communicationContent.contentFingerprint } : {}) });
   }
+  const communicatedPurposes = new Set([
+    "schedule_assignment_email_notification", "schedule_initial_notification",
+    "schedule_change_assignment_update", "schedule_change_assignment_removal", "schedule_change_service_update",
+  ]);
+  const communicationMatches = communicationContent && communicationContent.recipientId === recipientId &&
+    communicationContent.channel === channel && communicationContent.purpose === purpose &&
+    communicatedPurposes.has(purpose) && communicationContent.assignment?.recipientId === recipientId &&
+    String(communicationContent.assignment?.assignmentGeneration || "") ===
+      String(coverageAssignmentGeneration(current, communicationContent) || "");
+  const currentByChannel = current.communicatedContentByChannel && typeof current.communicatedContentByChannel === "object"
+    ? current.communicatedContentByChannel : {};
+  const currentContent = currentByChannel[channel];
+  const dispatchAt = communicationContent?.dispatchedAt || communicationContent?.dispatchAuthorizedAt || acceptedAt;
+  const previousDispatchAt = currentContent?.dispatchedAt || currentContent?.dispatchAuthorizedAt || currentContent?.acceptedAt || "";
+  const shouldAdvanceContent = Boolean(communicationMatches) &&
+    (!previousDispatchAt || !Number.isFinite(Date.parse(previousDispatchAt)) || !Number.isFinite(Date.parse(dispatchAt)) ||
+      Date.parse(dispatchAt) >= Date.parse(previousDispatchAt));
   return {
     status: "sent",
     acceptedMembers: [...new Set([...(current.acceptedMembers || []),
@@ -94,8 +113,24 @@ export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipien
     channel: current.channel || channel,
     purpose: current.purpose || purpose,
     event: current.event || event,
+    ...(shouldAdvanceContent ? { communicatedContentByChannel: {
+      ...currentByChannel,
+      [channel]: {
+        ...communicationContent,
+        acceptedAt,
+        providerAccepted: true,
+        deliveryConfirmed: channel === "sms" && (communicationContent.deliveryConfirmed === true ||
+          currentContent?.contentFingerprint === communicationContent.contentFingerprint && currentContent?.deliveryConfirmed === true),
+        intentId,
+        attemptId,
+        providerMessageId,
+      },
+    } } : {}),
   };
 };
+
+const coverageAssignmentGeneration = (current, communicationContent) => current.assignmentGeneration ||
+  communicationContent.assignment.assignmentGeneration || "";
 
 /** A new, authorized manual Send may revive work automation suppressed before dispatch. */
 export const rearmSuppressedScheduleAssignmentEmailForManual = async ({ db, ref, actionRef = null,
@@ -259,7 +294,8 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
     const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current, recipientId,
       channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
       event: coverageRows[index].event || "schedule.assigned", intentId: ref.id,
-      attemptId: intent.attemptId || "", providerMessageId, acceptedAt });
+      attemptId: intent.attemptId || "", providerMessageId, acceptedAt,
+      communicationContent: scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]) });
     transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
       ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
       ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),
@@ -318,7 +354,8 @@ export const acceptLateScheduleAssignmentEmailReceipt = async ({ db, ref, covera
     const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current: current || {}, recipientId,
       channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
       event: coverageRows[index].event || current?.event || "schedule.assigned", intentId: ref.id,
-      attemptId: intent.attemptId || "", providerMessageId, acceptedAt });
+      attemptId: intent.attemptId || "", providerMessageId, acceptedAt,
+      communicationContent: scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]) });
     transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
       ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
       ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),
@@ -405,7 +442,12 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
   if (typeof validateDispatch === "function" && !await validateDispatch({ transaction, intent })) return false;
   const timestamp = dispatchClaimedAt.toISOString();
   transaction.set(ref, { providerDispatchClaimToken: claimToken,
-    providerDispatchClaimedAt: timestamp, updatedAt: timestamp, ...dispatchAuthorizationPatch }, { merge: true });
+    providerDispatchClaimedAt: timestamp,
+    ...(intent.communicationContentSnapshot ? { communicationContentSnapshot: {
+      ...intent.communicationContentSnapshot,
+      dispatchedAt: timestamp,
+    } } : {}),
+    updatedAt: timestamp, ...dispatchAuthorizationPatch }, { merge: true });
   for (const row of coverageRows) {
     transaction.set(row.ref, { providerDispatchClaimToken: claimToken,
       providerDispatchClaimedAt: timestamp, updatedAt: timestamp }, { merge: true });

@@ -1161,6 +1161,77 @@ export type TeamScheduleChangeSummary = {
   };
 };
 
+export type TeamScheduleChangeProposalItem = {
+  differenceId: string;
+  contentFingerprint: string;
+  kind: "initial_assignment" | "assignment_update" | "assignment_removal";
+  purpose: string;
+  previousAssignments: TeamScheduleChangeAssignment[];
+  currentAssignments: TeamScheduleChangeAssignment[];
+  previousContentKnown: boolean;
+  evidenceState: "exact_content_known" | "assignment_coverage_content_unknown" | "no_matching_evidence";
+  changeIds: string[];
+  changeFingerprints: string[];
+};
+
+export type TeamScheduleChangeChannelEligibility = {
+  eligible: boolean;
+  reason: string;
+  destinationFingerprint?: string;
+  eligibilityFingerprint?: string;
+};
+
+export type TeamScheduleChangeProposal = {
+  memberId: string;
+  name: string;
+  items: TeamScheduleChangeProposalItem[];
+  changeIds: string[];
+  changeFingerprints: string[];
+  addressedChannels: string[];
+  evidenceState: TeamScheduleChangeProposalItem["evidenceState"];
+  channels: { email: TeamScheduleChangeChannelEligibility; sms: TeamScheduleChangeChannelEligibility };
+};
+
+export type TeamScheduleChangeBlocked = {
+  memberId: string;
+  name: string;
+  state: "uncertain" | "queued";
+  items: TeamScheduleChangeProposalItem[];
+  pendingCommunications: { channel: string; state: string }[];
+};
+
+export type TeamScheduleChangeAddressed = {
+  memberId: string;
+  name: string;
+  assignments: { assignment: TeamScheduleChangeAssignment; channels: string[]; evidenceState: string; invitationAccepted?: boolean }[];
+};
+
+export type TeamScheduleChangePreview = {
+  memberId: string;
+  memberName: string;
+  subject: string;
+  body: string;
+  smsMeasurement?: { characterCount: number; unitCount: number; segmentCount: number; encoding: "gsm7" | "ucs2" };
+  itemCount: number;
+  evidenceState: string;
+};
+
+export type TeamScheduleChangePreparedReview = {
+  success: boolean;
+  state: "prepared_review";
+  messageSent: false;
+  scheduleId: string;
+  channel: "email" | "sms";
+  selectedMemberIds: string[];
+  selectedVolunteerCount: number;
+  selectedChangeCount: number;
+  reviewedAt: string;
+  reviewExpiresAt: string;
+  reviewToken: string;
+  previews: TeamScheduleChangePreview[];
+  note: string;
+};
+
 export type PublishedScheduleNotificationStatus = {
   enabled: boolean;
   channels?: { email: boolean; sms: boolean };

@@ -1799,6 +1799,77 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(providerCalls.length, callsBeforeChangeRead,
       "summary and details reads never authorize or dispatch another notification");
 
+    const samProposal = reassignmentDetails.payload.proposals.find((row) => row.memberId === samId);
+    assert.ok(samProposal, "a newly assigned active roster volunteer receives a recipient-focused initial proposal");
+    assert.equal(samProposal.channels.email.eligible, true,
+      "the server checks current team membership, contact, preference and email readiness for the selected channel");
+    assert.equal(JSON.stringify(reassignmentDetails.payload).includes("sam@example.com"), false,
+      "the review exposes no raw contact destinations");
+    const reviewPost = async ({ body, session = adminSession, csrfToken = authMeResponse.payload.csrfToken,
+      targetChurchId = churchId } = {}) => {
+      const response = makeResponse();
+      await authHandlers.prepareTeamScheduleChangeReview({
+        params: { churchId: targetChurchId, scheduleId: routeScheduleId },
+        headers: { "x-csrf-token": csrfToken }, session, body, query: {},
+      }, response);
+      return response;
+    };
+    const routeActionIntentsBeforeReview = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", routeActionId).get();
+    const occurrenceBeforeReview = currentPublishedRouteSchedule.occurrences[0];
+    const movedStart = new Date(Date.parse(occurrenceBeforeReview.startsAt) + 30 * 60_000).toISOString();
+    await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
+      occurrences: [{ ...occurrenceBeforeReview, startsAt: movedStart }], updatedAt: new Date().toISOString(),
+    });
+    const staleReview = await reviewPost({ body: { channel: "email", memberIds: [samId],
+      reviewContextFingerprint: reassignmentDetails.payload.reviewContextFingerprint } });
+    assert.equal(staleReview.statusCode, 409,
+      "a service-time edit after details load invalidates the reviewed proposal before preparation");
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "rejecting a stale review never invokes the provider");
+    const refreshedReassignmentDetails = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(refreshedReassignmentDetails.statusCode, 200, JSON.stringify(refreshedReassignmentDetails.payload));
+    const refreshedSamProposal = refreshedReassignmentDetails.payload.proposals.find((row) => row.memberId === samId);
+    assert.ok(refreshedSamProposal.items.some((item) => item.currentAssignments.some((row) => row.startsAt === movedStart)),
+      "the refreshed selected scope binds the current saved service time");
+    assert.notEqual(refreshedReassignmentDetails.payload.reviewContextFingerprint,
+      reassignmentDetails.payload.reviewContextFingerprint,
+      "a meaningful service-time change produces a new review context fingerprint");
+    const preparedChangeReview = await reviewPost({ body: { channel: "email", memberIds: [samId],
+      reviewContextFingerprint: refreshedReassignmentDetails.payload.reviewContextFingerprint } });
+    assert.equal(preparedChangeReview.statusCode, 200, JSON.stringify(preparedChangeReview.payload));
+    assert.equal(preparedChangeReview.payload.state, "prepared_review");
+    assert.equal(preparedChangeReview.payload.messageSent, false);
+    assert.deepEqual(preparedChangeReview.payload.selectedMemberIds, [samId],
+      "the prepared contract includes only the explicitly selected volunteer");
+    assert.match(preparedChangeReview.payload.previews[0].body, /Sunday Gathering/);
+    const expectedMovedTime = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", hour: "numeric", minute: "2-digit" })
+      .format(new Date(movedStart));
+    assert.ok(preparedChangeReview.payload.previews[0].body.includes(expectedMovedTime),
+      "the preview uses the refreshed actual current service time");
+    assert.equal(JSON.stringify(preparedChangeReview.payload).includes("sam@example.com"), false);
+    assert.ok(preparedChangeReview.payload.reviewToken.length > 20,
+      "the prepared scope is represented by a signed short-lived review token");
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "preparing a change review never dispatches a message");
+    assert.equal((await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", routeActionId).get()).size, routeActionIntentsBeforeReview.size,
+    "preparing a review creates no delivery intents or assignment coverage");
+    const scopedCsrfResponse = makeResponse();
+    await authHandlers.getAuthMe({ params: {}, headers: {}, session: scopedReadOnlySession, body: {}, query: {} }, scopedCsrfResponse);
+    assert.equal(scopedCsrfResponse.statusCode, 200, JSON.stringify(scopedCsrfResponse.payload));
+    const deniedReviewPrepare = await reviewPost({ session: scopedReadOnlySession,
+      csrfToken: scopedCsrfResponse.payload.csrfToken,
+      body: { channel: "email", memberIds: [samId],
+        reviewContextFingerprint: refreshedReassignmentDetails.payload.reviewContextFingerprint } });
+    assert.equal(deniedReviewPrepare.statusCode, 403,
+      "preparing a schedule review rechecks current Team edit permission");
+    const crossTenantReviewPrepare = await reviewPost({ targetChurchId: `other-${churchId}`,
+      body: { channel: "email", memberIds: [samId],
+        reviewContextFingerprint: refreshedReassignmentDetails.payload.reviewContextFingerprint } });
+    assert.equal(crossTenantReviewPrepare.statusCode, 404,
+      "review preparation cannot authorize a cross-tenant schedule reference");
+
     const unpublishResponse = makeResponse();
     await authHandlers.unpublishTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
       headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, unpublishResponse);

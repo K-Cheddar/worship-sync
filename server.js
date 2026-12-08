@@ -1610,6 +1610,10 @@ app.get(
   "/api/churches/:churchId/team-schedules/:scheduleId/changes/details",
   authHandlers.getTeamScheduleChangeDetails,
 );
+app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/review",
+  authHandlers.prepareTeamScheduleChangeReview,
+);
 app.get(
   "/api/churches/:churchId/team-schedules/:scheduleId/email-operations",
   authHandlers.getTeamScheduleEmailOperations,
