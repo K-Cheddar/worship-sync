@@ -79,8 +79,35 @@ const project = (
   stops.push(stopFeed, stopProjection);
   return store;
 };
+const waitForProjectedSlidesPerRow = (
+  store: ReturnType<typeof makeStore>,
+  expected: number,
+) => new Promise<void>((resolve) => {
+  let unsubscribe = () => {};
+  const check = () => {
+    if (store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow === expected) {
+      unsubscribe();
+      resolve();
+    }
+  };
+  unsubscribe = store.subscribe(check);
+  check();
+});
 
 const updateSequence = async (db: PouchDB.Database) => (await db.info()).update_seq;
+type SavedPreferencesReadResult = { rows: Array<{ doc: Record<string, unknown> }> };
+const savedPreferencesReadResult = (defaultSlidesPerRow: number): SavedPreferencesReadResult => ({
+  rows: [{
+    doc: {
+      _id: PREFERENCES_POUCH_ID,
+      docType: "preferences",
+      preferences: { ...defaultPreferencesValue, defaultSlidesPerRow },
+    },
+  }],
+});
+const flushMicrotasks = async () => {
+  for (let index = 0; index < 5; index += 1) await Promise.resolve();
+};
 const liveLeaves = async (db: PouchDB.Database, id: string) => {
   const doc = await db.get(id, { conflicts: true });
   return 1 + (doc._conflicts?.length ?? 0);
@@ -204,6 +231,103 @@ it("drops a delayed stale read and projects the latest PouchDB winner", async ()
   await db.put({ ...current, preferences: { ...initial, defaultSlidesPerRow: 6 } });
   releaseRead();
   await waitFor(() => expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(6));
+});
+
+it("promptly rereads after an incoming invalidation supersedes a saved-settings read", async () => {
+  jest.useFakeTimers();
+  const reads: Array<(result: SavedPreferencesReadResult) => void> = [];
+  const delayedDb = {
+    name: "preferences-superseded-read",
+    allDocs: () => new Promise<SavedPreferencesReadResult>((resolve) => reads.push(resolve)),
+  } as unknown as PouchDB.Database;
+  const store = makeStore();
+  let currentSession = true;
+  let invalidate!: (ids: readonly string[]) => void;
+  const stop = startPreferencesProjection(delayedDb, store as never, {
+    isCurrentSession: () => currentSession,
+    isMusic: false,
+    subscribe: (listener) => {
+      invalidate = listener;
+      return () => {};
+    },
+  });
+
+  try {
+    jest.advanceTimersByTime(0);
+    expect(reads).toHaveLength(1);
+    reads[0](savedPreferencesReadResult(4));
+    await flushMicrotasks();
+    expect(store.getState().undoable.present.preferences.isInitialized).toBe(true);
+
+    invalidate([PREFERENCES_POUCH_ID]);
+    jest.advanceTimersByTime(0);
+    expect(reads).toHaveLength(2);
+
+    // The first read observed an older winner. This feed invalidation arrives
+    // while that read is still pending, so its result must be discarded.
+    invalidate([PREFERENCES_POUCH_ID]);
+    invalidate([PREFERENCES_POUCH_ID, QUICK_LINKS_POUCH_ID]);
+    invalidate([MONITOR_SETTINGS_POUCH_ID]);
+    reads[1](savedPreferencesReadResult(9));
+    await flushMicrotasks();
+    jest.advanceTimersByTime(0);
+
+    expect(reads).toHaveLength(3);
+    reads[2](savedPreferencesReadResult(6));
+    await flushMicrotasks();
+    expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(6);
+
+    invalidate([PREFERENCES_POUCH_ID]);
+    jest.advanceTimersByTime(0);
+    expect(reads).toHaveLength(4);
+    currentSession = false;
+    stop();
+    reads[3](savedPreferencesReadResult(7));
+    await flushMicrotasks();
+    expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(6);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
+});
+
+it("backs off before retrying an actual saved-settings read failure", async () => {
+  jest.useFakeTimers();
+  let readCount = 0;
+  let errorCount = 0;
+  const delayedDb = {
+    name: "preferences-read-error",
+    allDocs: () => {
+      readCount += 1;
+      if (readCount === 1) return Promise.reject(new Error("temporary settings read failure"));
+      return Promise.resolve(savedPreferencesReadResult(6));
+    },
+  } as unknown as PouchDB.Database;
+  const store = makeStore();
+  const stop = startPreferencesProjection(delayedDb, store as never, {
+    isCurrentSession: () => true,
+    isMusic: false,
+    subscribe: () => () => {},
+    onError: () => { errorCount += 1; },
+  });
+
+  try {
+    jest.advanceTimersByTime(0);
+    await flushMicrotasks();
+    expect(readCount).toBe(1);
+    expect(errorCount).toBe(1);
+    expect(store.getState().undoable.present.preferences.isInitialized).toBe(true);
+
+    jest.advanceTimersByTime(999);
+    expect(readCount).toBe(1);
+    jest.advanceTimersByTime(1);
+    expect(readCount).toBe(2);
+    await flushMicrotasks();
+    expect(store.getState().undoable.present.preferences.preferences.defaultSlidesPerRow).toBe(6);
+  } finally {
+    stop();
+    jest.useRealTimers();
+  }
 });
 
 it("coalesces duplicate invalidations into one read and no Redux update", async () => {
@@ -379,8 +503,10 @@ it("converges both projections to the PouchDB winner after independent offline e
   await local.sync(remote);
   const winner = (await local.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences;
   expect((await remote.get<{ preferences: PreferencesType }>(PREFERENCES_POUCH_ID)).preferences).toEqual(winner);
-  await waitFor(() => expect(a.getState().undoable.present.preferences.preferences).toEqual(winner));
-  await waitFor(() => expect(b.getState().undoable.present.preferences.preferences).toEqual(winner));
+  await Promise.all([
+    waitForProjectedSlidesPerRow(a, winner.defaultSlidesPerRow),
+    waitForProjectedSlidesPerRow(b, winner.defaultSlidesPerRow),
+  ]);
   expect(a.getState().undoable.present.preferences.preferences).toEqual(
     b.getState().undoable.present.preferences.preferences,
   );
