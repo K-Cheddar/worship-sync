@@ -364,6 +364,12 @@ export type TeamPosition = {
   icon?: import("../components/icons/iconTypes").PositionIcon;
   // optional umbrella grouping (e.g. "Camera" for Roving/Stationary Camera)
   groupId?: string;
+  /** Stable team-owned grouping identity. `groupId` remains legacy display metadata. */
+  categoryId?: string | null;
+  /** Current category display projection; never an authorization input. */
+  categoryName?: string;
+  categoryOrder?: number;
+  categoryStatus?: "active" | "archived";
   // explicit display order within the team; also drives schedule column order
   order?: number;
   /**
@@ -377,6 +383,24 @@ export type TeamPosition = {
   defaultMicrophoneId?: string | null;
   defaultIemId?: string | null;
   archivedAt?: string | null;
+};
+
+export type TeamCategory = {
+  categoryId: string;
+  churchId: string;
+  teamId: string;
+  name: string;
+  order: number;
+  status: "active" | "archived";
+  reviewRequired?: boolean;
+  reviewedAt?: string;
+  reviewedByUid?: string;
+  archivedAt?: string | null;
+  revision: number;
+  createdAt?: string;
+  createdByUid?: string;
+  updatedAt?: string;
+  updatedByUid?: string;
 };
 
 export type TeamRecord = {
@@ -637,6 +661,7 @@ export type TeamsBootstrap = {
   success: boolean;
   members: TeamRosterMember[];
   positions: TeamPosition[];
+  teamCategories?: TeamCategory[];
   teams: TeamRecord[];
   teamRoles?: TeamRole[];
   qualificationAreas?: TeamQualificationArea[];

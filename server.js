@@ -1671,6 +1671,34 @@ app.post(
   "/api/churches/:churchId/team-positions",
   authHandlers.createTeamPosition,
 );
+app.post(
+  "/api/churches/:churchId/team-categories",
+  authHandlers.createTeamCategory,
+);
+app.post(
+  "/api/churches/:churchId/team-categories/reorder",
+  authHandlers.reorderTeamCategories,
+);
+app.post(
+  "/api/churches/:churchId/team-categories/:categoryId",
+  authHandlers.renameTeamCategory,
+);
+app.post(
+  "/api/churches/:churchId/team-categories/:categoryId/review",
+  authHandlers.reviewTeamCategory,
+);
+app.post(
+  "/api/churches/:churchId/team-categories/:categoryId/archive",
+  authHandlers.archiveTeamCategory,
+);
+app.post(
+  "/api/churches/:churchId/team-categories/:categoryId/delete",
+  authHandlers.deleteTeamCategory,
+);
+app.post(
+  "/api/churches/:churchId/team-positions/:positionId/category",
+  authHandlers.assignTeamPositionCategory,
+);
 // Registered before the :positionId route so "reorder" is not read as a positionId.
 app.post(
   "/api/churches/:churchId/team-positions/reorder",

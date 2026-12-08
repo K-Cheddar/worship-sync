@@ -195,6 +195,13 @@ export const projectTeamsBootstrapForAccess = ({ data, access } = {}) => {
   const positions = (
     Array.isArray(source.positions) ? source.positions : []
   ).filter((position) => position && projectedTeamIds.has(position.teamId));
+  const teamCategories = (
+    Array.isArray(source.teamCategories) ? source.teamCategories : []
+  ).filter((category) =>
+    category && category.categoryId && category.churchId &&
+    projectedTeamIds.has(category.teamId) &&
+    sourceTeamById.get(category.teamId)?.churchId === category.churchId,
+  );
   const positionById = new Map(
     positions.map((position) => [position.positionId, position]),
   );
@@ -501,6 +508,7 @@ export const projectTeamsBootstrapForAccess = ({ data, access } = {}) => {
     editableMemberIds,
     teamProfileReadyMemberIds,
     positions,
+    teamCategories,
     teams,
     teamRoles,
     qualificationAreas,

@@ -243,11 +243,25 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Implementation status:** Implemented on `in-progress-4` behind `AUTHZ_GRANULAR_ENFORCEMENT`; new endpoint only. Existing single-cell, batch, publication, membership, and notification paths retain their existing behavior.
 - **Verification status:** Scoped Firestore emulator suite passed **5/5** with required-emulator enforcement; baseline RTDB passed **4/4**; candidate RTDB passed **19/19**, including the interrupted protocol-v1 dry-run regression. `authLifecycleGuards` passed **128/128** after preserving its existing CSRF error response. Initial CI run [#564](https://github.com/K-Cheddar/worship-sync/actions/runs/47939236104) exposed that compatibility assertion; the follow-up fix is on `in-progress-4`. Final pushed-commit checks are tracked on [draft PR #462](https://github.com/K-Cheddar/worship-sync/pull/462). Local synthetic measurements are recorded in [the prototype contract](schedule-mutation-prototype.md).
 - **Deployment status:** Not deployed. Production granular enforcement remains disabled; no production data or configuration was accessed.
-- **Dependencies:** AUTH-001 evaluator/capability registry and AUTH-002 membership revisions. Production rollout still depends on AUTH-004 grant migration and TEAM-001 stable categories.
+- **Dependencies:** AUTH-001 evaluator/capability registry, AUTH-002 membership revisions, and TEAM-001 stable category identities. Production rollout still depends on AUTH-004 grant migration, TEAM-002 leadership management, and complete route coverage.
 - **Acceptance:** Individual cells and all move/swap endpoints are authorized; mixed unauthorized batches reject atomically; transaction retries re-read authority/ownership; same-cell stale edits conflict; replay, undo and redo use current authority.
 - **Source evidence:** [schedule mutation prototype](schedule-mutation-prototype.md), [mutation architecture](mutation-architecture.md).
 - **Owner:** Unassigned; requires assignment.
 - **Blockers:** No blocker for the isolated prototype. Production rollout remains blocked on the dependencies above and coverage of every schedule write/read path.
+- **Relevant commits:** Pending final commit.
+
+## TEAM-001 — Stable category entities
+
+- **Description:** Replace free-text position grouping labels as resource identities with stable church/team-owned categories while preserving the existing position and schedule records.
+- **Priority:** High prerequisite for scoped leadership and AUTH-004 grant mapping.
+- **Implementation status:** Implemented on `in-progress-4`; isolated category collection, authoritative position references, guarded management operations, legacy migration CLI, bootstrap/schedule/export projections, and AUTH-003 evaluator integration are complete for isolated development.
+- **Verification status:** Focused client tests passed **21/21**. Required Firestore emulator suites passed **10/10**, including category permissions/lifecycle, transaction-time membership recheck, dry-run/resume/idempotence, exact-label ambiguity, concurrent legacy-label changes, and scoped schedule category ownership. Client ESLint and TypeScript checks passed. Emulator operation measurements are recorded in the [migration runbook](team-categories-migration.md). Full CI on the final pushed commit is pending.
+- **Deployment status:** Not deployed. The migration tool was not run against a remote project; production category migration and granular enforcement remain disabled.
+- **Dependencies:** AUTH-001, AUTH-002 membership state, and the AUTH-003 scoped mutation prototype. This implementation does not create category grants.
+- **Acceptance:** Stable immutable category IDs; same-team/church checks; archived categories do not authorize; no cross-team position move with a category; ambiguous normalized labels stay separate and flagged; position IDs, qualifications, assignments, and schedules remain unchanged.
+- **Source evidence:** [category migration and compatibility runbook](team-categories-migration.md), [schedule mutation prototype](schedule-mutation-prototype.md), `server/teamCategories.js`, `server/teamsAuthHandlers.js`, `client/src/pages/Teams/managers/PositionManager.tsx`.
+- **Owner:** Unassigned; requires assignment.
+- **Blockers:** Full CI evidence on the final pushed commit; no production rollout is part of this increment.
 - **Relevant commits:** Pending final commit.
 
 ## AUTH-004 — Permission migration infrastructure
@@ -257,25 +271,11 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Implementation status:** Not started.
 - **Verification status:** Not verified.
 - **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001, owner-approved mapping, stable entity IDs.
+- **Dependencies:** AUTH-001, TEAM-001 stable category identities, and owner-approved grant mapping. TEAM-001 must close before category grants are mapped.
 - **Acceptance:** Idempotent migration preserves current access, reports ambiguous records, supports rollback, and does not infer authority from labels.
 - **Source evidence:** [migration roadmap](migration-roadmap-and-acceptance.md).
 - **Owner:** Unassigned; requires assignment.
 - **Blockers:** Grant model and product mapping are not implemented.
-- **Relevant commits:** None.
-
-## TEAM-001 — Stable category entities
-
-- **Description:** Replace free-text position grouping labels with stable church/team-owned categories.
-- **Priority:** High prerequisite for scoped leadership.
-- **Implementation status:** Not started.
-- **Verification status:** Existing source audit only.
-- **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001 and migration report for ambiguous legacy labels.
-- **Acceptance:** Stable IDs, ownership, lifecycle, revisions, and server-validated position references; ambiguous labels do not broaden access.
-- **Source evidence:** [authorization contract](authorization-contract.md), `client/src/api/authTypes.ts`.
-- **Owner:** Unassigned; requires assignment.
-- **Blockers:** Separate category migration increment.
 - **Relevant commits:** None.
 
 ## TEAM-002 — Category and position leadership
@@ -285,7 +285,7 @@ Implementation progress is separate from security severity. A Critical or High f
 - **Implementation status:** Not started.
 - **Verification status:** Not verified.
 - **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001, AUTH-003, TEAM-001.
+- **Dependencies:** AUTH-001, AUTH-003, TEAM-001, and AUTH-004. TEAM-002 remains out of scope for this increment.
 - **Acceptance:** No cross-category draft, contact, availability-reason, or write access; moves and revocations are rechecked at commit.
 - **Source evidence:** [authorization contract](authorization-contract.md), [data and revocation](data-and-revocation.md).
 - **Owner:** Unassigned; requires assignment.

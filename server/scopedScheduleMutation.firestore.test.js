@@ -144,9 +144,9 @@ const createCoreFixture = async (db, suffix, options = {}) => {
     db.collection(COLLECTIONS.churches).doc(churchB).set({ churchId: churchB, name: "Church B", status: "active" }),
     db.collection(COLLECTIONS.teams).doc(teamA).set({ teamId: teamA, churchId: churchA, status: "active", memberIds: [] }),
     db.collection(COLLECTIONS.teams).doc(teamB).set({ teamId: teamB, churchId: churchA, status: "active", memberIds: [] }),
-    db.collection("scheduleMutationPrototypeCategories").doc(cameraCategoryA).set({ categoryId: cameraCategoryA, churchId: churchA, teamId: teamA, name: "Media", status: "active" }),
-    db.collection("scheduleMutationPrototypeCategories").doc(audioCategoryA).set({ categoryId: audioCategoryA, churchId: churchA, teamId: teamA, name: "Audio", status: "active" }),
-    db.collection("scheduleMutationPrototypeCategories").doc(cameraCategoryB).set({ categoryId: cameraCategoryB, churchId: churchA, teamId: teamB, name: "Media", status: "active" }),
+    db.collection(COLLECTIONS.teamCategories).doc(cameraCategoryA).set({ categoryId: cameraCategoryA, churchId: churchA, teamId: teamA, name: "Media", status: "active", revision: 1 }),
+    db.collection(COLLECTIONS.teamCategories).doc(audioCategoryA).set({ categoryId: audioCategoryA, churchId: churchA, teamId: teamA, name: "Audio", status: "active", revision: 1 }),
+    db.collection(COLLECTIONS.teamCategories).doc(cameraCategoryB).set({ categoryId: cameraCategoryB, churchId: churchA, teamId: teamB, name: "Media", status: "active", revision: 1 }),
     db.collection("scheduleMutationPrototypeServiceTypes").doc(sunday).set({ serviceTypeId: sunday, churchId: churchA, name: "Sunday", status: "active" }),
     db.collection("scheduleMutationPrototypeServiceTypes").doc(evening).set({ serviceTypeId: evening, churchId: churchA, name: "Evening", status: "active" }),
     db.collection("scheduleMutationPrototypeServiceTypes").doc(`${sunday}-b`).set({ serviceTypeId: `${sunday}-b`, churchId: churchA, name: "Sunday", status: "active" }),
@@ -803,10 +803,33 @@ test("Firestore emulator records small and larger sparse-mutation read/write mea
       assignments: {},
       responses: {},
     });
+    let categoryAuthorizationReads = 0;
+    const countedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === "runTransaction") {
+          return (callback, options) => target.runTransaction((transaction) => callback({
+            get: async (reference) => {
+              if (reference.path?.startsWith(`${COLLECTIONS.teamCategories}/`)) {
+                categoryAuthorizationReads += 1;
+              }
+              return transaction.get(reference);
+            },
+            update: (...args) => transaction.update(...args),
+            create: (...args) => transaction.create(...args),
+            set: (...args) => transaction.set(...args),
+            delete: (...args) => transaction.delete(...args),
+          }), options);
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    setServerFirestoreForTests(countedDb);
     const smallStart = Date.now();
     const small = await callScoped(leader, smallScheduleId, envelope("measure-small", [operation(
       "assign", smallOccurrence.occurrenceId, fixture.cameraA, null, fixture.members.camera,
     )]));
+    setServerFirestoreForTests(db);
     const smallLatencyMs = Date.now() - smallStart;
     const multiChanges = Array.from({ length: 5 }, (_, index) => ({
       occurrenceId: fixture.occurrencesA.get(`large-${index + 1}`),
@@ -821,11 +844,13 @@ test("Firestore emulator records small and larger sparse-mutation read/write mea
     assert.equal(large.statusCode, 200, JSON.stringify(large.payload));
     assert.equal(small.payload.metrics.writesInFinalAttempt, 2);
     assert.equal(large.payload.metrics.writesInFinalAttempt, 2);
+    assert.equal(categoryAuthorizationReads, 1);
     assert.ok(large.payload.metrics.readsInFinalAttempt > small.payload.metrics.readsInFinalAttempt);
     console.log(JSON.stringify({
       measurements: {
         smallScheduleBytes: Buffer.byteLength(JSON.stringify((await readSchedule(db, smallScheduleId)).data())),
         largerScheduleBytes: largeBytes,
+        categoryAuthorizationReads,
         singleCell: { latencyMs: smallLatencyMs, ...small.payload.metrics },
         fiveCell: { latencyMs: largeLatencyMs, ...large.payload.metrics },
       },

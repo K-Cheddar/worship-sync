@@ -64,6 +64,7 @@ import type {
   RedeemDisplayPairingResponse,
   RedeemWorkstationPairingResponse,
   TeamRecord,
+  TeamCategory,
   TeamPosition,
   TeamQualificationArea,
   TeamQualificationLevel,
@@ -1443,6 +1444,11 @@ export type TeamPositionPayload = {
   teamId: string;
 };
 
+export type TeamCategoryPayload = {
+  teamId: string;
+  name: string;
+};
+
 export type TeamPayload = {
   name: string;
   description?: string;
@@ -2491,6 +2497,67 @@ export const deleteTeamPosition = async (
       body: JSON.stringify({}),
     },
   );
+
+export const createTeamCategory = async (
+  churchId: string,
+  body: TeamCategoryPayload,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const renameTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  body: { name: string; expectedRevision: number },
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const reviewTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/review`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const reorderTeamCategories = async (
+  churchId: string,
+  body: { teamId: string; categoryIds: string[]; expectedRevisions: Record<string, number> },
+) => apiFetch<{ success: boolean; categories: TeamCategory[] }>(
+  `api/churches/${churchId}/team-categories/reorder`,
+  { method: "POST", body: JSON.stringify(body) },
+);
+
+export const archiveTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean; category: TeamCategory }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/archive`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const deleteTeamCategory = async (
+  churchId: string,
+  categoryId: string,
+  expectedRevision: number,
+) => apiFetch<{ success: boolean }>(
+  `api/churches/${churchId}/team-categories/${categoryId}/delete`,
+  { method: "POST", body: JSON.stringify({ expectedRevision }) },
+);
+
+export const assignTeamPositionCategory = async (
+  churchId: string,
+  positionId: string,
+  body: { categoryId: string | null; expectedCategoryId: string | null },
+) => apiFetch<{ success: boolean; position: TeamPosition }>(
+  `api/churches/${churchId}/team-positions/${positionId}/category`,
+  { method: "POST", body: JSON.stringify(body) },
+);
 
 export const createTeamRole = async (churchId: string, body: TeamRolePayload) =>
   apiFetch<{ success: boolean; role: TeamRole }>(

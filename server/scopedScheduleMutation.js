@@ -3,8 +3,8 @@ import { getCapabilityDefinition } from "../shared/authorization/capabilities.js
 import { evaluateCapability } from "../shared/authorization/evaluator.js";
 import { mapLegacyPrincipalToGrants } from "../shared/authorization/legacyCompatibility.js";
 import { membershipPermissionRevision } from "./authorizationRevisions.js";
+import { TEAM_CATEGORY_COLLECTION } from "./teamCategories.js";
 
-export const SCHEDULE_MUTATION_PROTOTYPE_CATEGORIES = "scheduleMutationPrototypeCategories";
 export const SCHEDULE_MUTATION_PROTOTYPE_SERVICE_TYPES = "scheduleMutationPrototypeServiceTypes";
 
 const MAX_MUTATION_CELLS = 250;
@@ -446,7 +446,7 @@ export const createScopedScheduleMutationExecutor = ({
           return categoryId;
         }).filter(Boolean))];
         const categories = await Promise.all(categoryIds.map((id) =>
-          readEntity(transaction, db.collection(SCHEDULE_MUTATION_PROTOTYPE_CATEGORIES), id)));
+          readEntity(transaction, db.collection(TEAM_CATEGORY_COLLECTION), id)));
         const categoryById = new Map(categories.filter(Boolean).map((category) => [category.id, category]));
         if (categories.some((category) => !category || !isActive(category) || category.churchId !== normalizedChurchId || category.teamId !== teamId)) {
           throw resourceChanged();

@@ -129,6 +129,7 @@ Shared identity parity and preservation clarified by the October 21, 2026 Shared
 4. Reconciliation either preserves every source value or reports a conflict for the operator; it never resolves a collision by dropping data.
 5. Missing publication metadata means Published for legacy schedule documents.
 6. Schedule visibility changes do not mutate assignments or notification history. Notification delivery happens only through an explicit send action.
+7. Position categories have stable team-owned identities. Category rename/reorder and position reassignment preserve position IDs and saved schedule data.
 
 ## Important scenarios
 
@@ -146,6 +147,8 @@ Shared identity parity and preservation clarified by the October 21, 2026 Shared
 | Send an assignment update | Send only after an explicit send action, with deduplication/relevant-update behavior. |
 
 ## Product decisions
+
+Stable position categories (product-owner request, 2026-12-07): use stable team-owned category IDs for position grouping while keeping existing position IDs, qualifications, volunteer links, and schedule assignment references intact. Exact legacy labels map within one team; normalized spelling/spacing variants remain separate and are flagged for review. Blank labels stay unassigned. `groupId` remains display compatibility during migration and never establishes authorization. Archiving is blocked while active positions use a category; archived position references remain until explicitly cleared. Permanent removal requires no remaining position references. This increment adds no category leadership grants or production migration. See the [TEAM-001 category migration and compatibility runbook](../permissions/team-categories-migration.md).
 
 Administrator service availability editing (current product-owner request, 2026-11-02): add a collapsible availability section to the full member editor with current and next month shown by default and later months available by navigation. Save only changed occurrence keys through a church-wide authorized, revision-checked operation; keep Not set as absence of a preference and retain unsaved edits for conflict review. Do not extend the capability to team-scoped managers or change intake, scheduling eligibility, assignments, or notifications.
 
@@ -193,6 +196,7 @@ These references locate current code, not additional product requirements.
 - Availability suggestion: client/src/pages/Teams/intakeAvailabilitySuggestion.ts
 - Service-plan occurrence lookup: client/src/pages/Services/servicePlanOccurrences.ts and client/src/utils/servicePlanKeys.ts
 - Server validation, persistence, member/public reads, and explicit sending: server/teamsAuthHandlers.js
+- Stable category ownership, migration and lifecycle: [TEAM-001 migration runbook](../permissions/team-categories-migration.md), `server/teamCategories.js`, and the Positions manager.
 - Public schedule occurrence staffing and export rendering: client/src/pages/Teams/TeamSchedulePublic.tsx and client/src/pages/Teams/schedule/scheduleRequirements.ts
 - Focused current tests: client/src/pages/Teams/schedule/, client/src/utils/teamScheduleOccurrences.test.ts, client/src/pages/Services/servicePlanOccurrences.test.ts, and server/teamsApi.test.js
 

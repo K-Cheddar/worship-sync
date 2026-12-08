@@ -26,6 +26,7 @@ export type OccurrenceSummaryPosition = {
   positionId: string;
   name: string;
   groupId?: string;
+  categoryId?: string | null;
   /** Staffing target for this position on the occurrence (baseline + added slots). */
   requiredCount: number;
   /** Primary assignees first (in slot order), then shadows. */
@@ -33,9 +34,8 @@ export type OccurrenceSummaryPosition = {
 };
 
 /**
- * Positions clustered for display/export. Positions that share a `groupId`
- * (e.g. several camera roles) stay together; ungrouped positions each stand
- * alone.
+ * Positions clustered for display/export. Stable category IDs define migrated
+ * groups; legacy group labels remain a display-only fallback during cutover.
  */
 export type OccurrenceSummaryGroup = {
   key: string;
@@ -108,7 +108,8 @@ export const buildOccurrenceSummaryGroups = ({
     positions.push({
       positionId: column.positionId,
       name: column.position.name,
-      groupId: column.position.groupId,
+      groupId: column.position.categoryName || column.position.groupId,
+      categoryId: column.position.categoryId,
       requiredCount: staffingColumns.length,
       members: [...primaries, ...shadows],
     });
@@ -116,12 +117,14 @@ export const buildOccurrenceSummaryGroups = ({
 
   const groups: OccurrenceSummaryGroup[] = [];
   positions.forEach((position) => {
-    const key = position.groupId
-      ? `group:${position.groupId}`
+    const key = position.categoryId
+      ? `category:${position.categoryId}`
+      : position.groupId
+        ? `legacy-group:${position.groupId}`
       : `solo:${position.positionId}`;
     const last = groups[groups.length - 1];
-    // Only merge into the previous block when both share a real group id.
-    if (last && last.key === key && position.groupId) {
+    // Display names can change; the stable identity controls migrated groups.
+    if (last && last.key === key && (position.categoryId || position.groupId)) {
       last.positions.push(position);
     } else {
       groups.push({ key, positions: [position] });

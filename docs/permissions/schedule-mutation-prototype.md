@@ -2,11 +2,11 @@
 
 ## Hypothesis and scope
 
-The AUTH-003 prototype implements server-mediated, cell-scoped assignment edits while retaining the current per-team `teamSchedules/{scheduleId}` document. It is an isolated development proof, not a migration of existing schedule write paths or production enablement. Granular production enforcement remains disabled. Stable production category migration remains TEAM-001.
+The AUTH-003 prototype implements server-mediated, cell-scoped assignment edits while retaining the current per-team `teamSchedules/{scheduleId}` document. It is an isolated development proof, not a migration of existing schedule write paths or production enablement. Granular production enforcement remains disabled. TEAM-001 now provides the authoritative `teamCategories/{categoryId}` records used by this prototype; category production migration and enforcement remain disabled.
 
 The prototype route is `POST /api/churches/:churchId/team-schedules/:scheduleId/assignments/scoped`. It requires the normal app session and CSRF validation, and is hidden unless `AUTHZ_GRANULAR_ENFORCEMENT=true` is valid for the runtime. Production also requires the existing explicit approval flag; that flag has not been enabled. Existing single-cell, batch, publication and notification paths retain their current team-level behavior and are not redirected through this endpoint.
 
-Category and service-type ownership in this prototype comes from authoritative documents in `scheduleMutationPrototypeCategories` and `scheduleMutationPrototypeServiceTypes`. Emulator fixtures seed those documents with stable IDs and church/team ownership. The prototype does not infer category scope from names or free-text labels, and it does not create or migrate production category records. Current `memberships/{membershipId}` is read in the transaction; the prototype consumes its legacy role/permissions plus optional `authorizationGrants` and `permissionsRevision`. It does not add a grant-management UI or production grant migration.
+Category ownership comes from authoritative `teamCategories/{categoryId}` documents and position `categoryId` references. Service-type ownership remains in `scheduleMutationPrototypeServiceTypes`; emulator fixtures seed those synthetic service-type documents. The evaluator does not infer category scope from names, qualifications, or free-text labels. It reads current position/category ownership and category status in the mutation transaction, so a renamed category retains its identity, a moved position uses its current category, and an archived or cross-team category conflicts. The prototype consumes current `memberships/{membershipId}` legacy role/permissions plus optional `authorizationGrants` and `permissionsRevision`. It does not add a grant-management UI or production grant migration.
 
 ## Proposed mutation envelope
 
@@ -46,7 +46,7 @@ The route path supplies the schedule and church IDs; the body accepts no actor o
 
 | Scenario | Required behavior |
 |---|---|
-| Scope and tenant checks | Church admin, team, category and position grants; service-type restriction; same category name in another team; qualification without a leadership grant; cross-church schedule. |
+| Scope and tenant checks | Church admin, team, authoritative category and position grants; service-type restriction; same category name in another team; qualification without a leadership grant; cross-church schedule. |
 | Operation coverage | Assign, remove, replace, move, swap, shadow, reverse-shadow, undo and redo against stable position slot keys. |
 | Concurrency | Two separate cells on the same schedule both survive transaction contention; same-cell edits from a shared baseline produce one success and one stale-cell conflict. |
 | Atomic batch | Mixed authorized/unauthorized cells and cross-scope moves/swaps reject with no partial schedule write. |
@@ -82,4 +82,4 @@ The prototype patches the current schedule document and relies on Firestore tran
 - This route does not make granular authority safe across every existing schedule write path. Keep it isolated until all protected routes and read projections are reviewed in later increments.
 - Scoped read projections are not implemented. This route returns result metadata only and never returns a schedule, volunteer data, restricted fields or conflict candidates.
 - Publication, unpublication, membership management, permission management, notifications and auto-scheduling are outside this route.
-- AUTH-004 grant migration, TEAM-001 production categories, TEAM-002 leadership management UI and staged production verification remain separate increments. Do not start them automatically.
+- TEAM-001 stable categories precedes AUTH-004 grant migration; TEAM-002 leadership management follows both. These remain isolated increments, with production migration, rollout and staged verification requiring their own approval. Do not start follow-on work automatically.

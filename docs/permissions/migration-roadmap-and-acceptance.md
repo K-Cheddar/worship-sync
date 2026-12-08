@@ -75,7 +75,9 @@ Acceptance: deny by default; route × principal × tenant matrix passes; permiss
 
 ### Phase 3 — Granular team leadership
 
-**3A. Stable categories.** Add owned category entity and migrate position labels to stable category IDs. Ambiguous or empty values stay unscoped until reviewed.
+**3A. TEAM-001 stable categories.** Add the owned category entity and migrate position labels to stable category IDs. Empty values stay unassigned. Normalized label variants remain separate and flagged for review.
+
+**Required order:** TEAM-001 stable category entities → AUTH-004 permission grant migration → TEAM-002 category/position leadership management. AUTH-004 starts after TEAM-001 so grant migration can rely on stable category identities and its ambiguity report. TEAM-002 must not start before both are complete.
 
 **3B. Scoped roster/training operations.** Separate category participation, position, training and availability capabilities. Protect shared identity and cross-team profile slices.
 

@@ -236,6 +236,7 @@ export const COLLECTIONS = {
   teamRosterMembers: "teamRosterMembers",
   teamVolunteerIdentityClaims: "teamVolunteerIdentityClaims",
   teamPositions: "teamPositions",
+  teamCategories: "teamCategories",
   teams: "teams",
   teamRoles: "teamRoles",
   teamQualificationAreas: "teamQualificationAreas",
