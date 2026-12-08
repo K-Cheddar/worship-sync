@@ -14,6 +14,7 @@ import ControllerInfoProvider, {
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
 import {
+  isContentReplicationIdle,
   hasSuccessfulInitialContentReplication,
   hasSuccessfulLiveContentReplication,
 } from "../utils/contentReplicationActivity";
@@ -292,9 +293,9 @@ describe("ControllerInfoProvider", () => {
     const seededDb = mockPouchInstances.find(
       (instance) =>
         instance.name === "worship-sync-demo-guest" &&
-        instance.bulkDocs.mock.calls.length > 0,
+        instance.originalBulkDocs.mock.calls.length > 0,
     );
-    expect(seededDb?.bulkDocs).toHaveBeenCalledWith(
+    expect(seededDb?.originalBulkDocs).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({ _id: "ItemLists" }),
         expect.objectContaining({ _id: "offline-demo-outline" }),
@@ -524,12 +525,14 @@ describe("controller replication 413 batch policy", () => {
       </Provider>,
     );
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
 
     for (let index = 0; index < 5; index += 1) {
       const current = liveSyncHandles[liveSyncHandles.length - 1];
       act(() => current.emit("error", { status: 413, message: "Content Too Large" }));
       await waitFor(() => expect(liveSyncHandles).toHaveLength(index + 2));
       expect(current.cancel).toHaveBeenCalledTimes(1);
+      expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
     }
 
     const smallestBatch = liveSyncHandles[liveSyncHandles.length - 1];
@@ -542,6 +545,7 @@ describe("controller replication 413 batch policy", () => {
     }));
     expect(smallestBatch.cancel).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("message")).toHaveTextContent("one database document is too large");
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 
   it("replaces an auth-failed live handle after renewing the session", async () => {
@@ -564,11 +568,25 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(liveSyncHandles).toHaveLength(2));
     expect(failedHandle.cancel).toHaveBeenCalledTimes(1);
     expect(liveSyncHandles[1].cancel).not.toHaveBeenCalled();
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
+
+    act(() => {
+      failedHandle.emit("active");
+      failedHandle.emit("paused");
+      failedHandle.emit("complete");
+      failedHandle.emit("denied", { status: 403, name: "forbidden" });
+      failedHandle.emit("error", { status: 500, message: "stale failure" });
+    });
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+    expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
+
     act(() => liveSyncHandles[1].emit("active"));
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
     expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
     act(() => liveSyncHandles[1].emit("paused"));
     await waitFor(() => expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(true));
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 
   it("excludes the legacy media aggregate from startup and reconnect pulls", async () => {
@@ -597,6 +615,45 @@ describe("controller replication 413 batch policy", () => {
     expect(replicationCalls.find(({ options }) => options?.retry === false)?.options).toEqual(expect.objectContaining({
       selector: { _id: { $ne: "media" } },
     }));
+  });
+
+  it("keeps one bounded writer installed across initial, live, and manual content pulls", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test");
+    expect(localDb).toBeDefined();
+    const guardedBulkDocs = localDb!.bulkDocs;
+    expect(guardedBulkDocs).not.toBe(localDb!.originalBulkDocs);
+
+    const tombstones = Array.from({ length: 9 }, (_, index) => ({
+      _id: "resolved-conflicts",
+      _rev: `21-deleted-${index}`,
+      _deleted: true,
+      _revisions: { start: 21, ids: [`deleted-${index}`, `parent-${index}`] },
+    }));
+    localDb!.originalBulkDocs.mockClear();
+    await act(async () => {
+      await localDb!.bulkDocs({ docs: tombstones, new_edits: false });
+    });
+    expect(localDb!.originalBulkDocs.mock.calls.map(([request]) =>
+      (request as { docs: unknown[] }).docs.length)).toEqual([4, 4, 1]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+    await waitFor(() => expect(replicationCalls.filter(({ options }) => options?.retry === false)).toHaveLength(1));
+    expect(localDb!.bulkDocs).toBe(guardedBulkDocs);
   });
 
   it("does not expose initial content replication as complete until its successful pull settles", async () => {
@@ -673,7 +730,9 @@ describe("controller replication 413 batch policy", () => {
     const databaseName = "worship-sync-startup-test-church";
     expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
     expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
-
+    await waitFor(() => expect(isContentReplicationIdle(databaseName)).toBe(false));
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent("completed");
+    expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes");
     act(() => initialPullHandles.at(-1)!.emit("complete"));
     await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
     expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
