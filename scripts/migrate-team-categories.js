@@ -120,6 +120,7 @@ for (const team of teams) {
     ambiguous: plan.ambiguous,
     malformed: plan.malformed,
     deterministicIdConflicts: plan.conflicts,
+    unresolvedReviewItems: plan.ambiguous.length + plan.malformed.length,
     alreadyAssigned: plan.alreadyAssigned.length,
     unassigned: plan.unassigned.length,
     eligiblePositions: selected.length,
@@ -202,10 +203,12 @@ console.log(JSON.stringify({
   transactionConflicts,
   preflightConflicts,
   verificationFailures: verification,
+  unresolvedReviewItems: results.reduce((total, report) => total + report.unresolvedReviewItems, 0),
   teams: results,
   dryRunWrites: dryRun ? 0 : undefined,
 }, null, 2));
 
-if (verification.length || transactionConflicts || preflightConflicts) process.exitCode = 2;
+if (verification.length || transactionConflicts || preflightConflicts ||
+    results.some((report) => report.unresolvedReviewItems > 0)) process.exitCode = 2;
 await db.terminate();
 if (firebaseApp) await firebaseApp.delete();

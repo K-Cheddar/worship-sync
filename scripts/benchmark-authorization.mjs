@@ -35,7 +35,14 @@ const evaluate = (candidate) => evaluateCapability({
 
 const expandedPrincipal = {
   ...principal,
-  grants: Array.from({ length: 100 }, (_, index) => ({ ...grant, id: `benchmark-grant-${index}` })),
+  grants: [
+    ...Array.from({ length: 99 }, (_, index) => ({
+      ...grant,
+      id: `benchmark-grant-${index}`,
+      capability: "teams.schedule.publish",
+    })),
+    { ...grant, id: "benchmark-grant-last-match" },
+  ],
 };
 const legacyPrincipal = {
   sessionKind: "human", authenticated: true, churchId, role: "member",
@@ -53,23 +60,30 @@ const summarize = (name, values) => {
   };
 };
 
+let benchmarkSink = 0;
+const consume = (value) => {
+  if (Array.isArray(value?.grants)) benchmarkSink += value.grants.length + 1;
+  else if (typeof value?.status === "string") benchmarkSink += value.status.length + (value.grantId?.length || 0);
+  else benchmarkSink += value == null ? 1 : 2;
+};
+
 const measureSync = (name, operation) => {
-  for (let index = 0; index < 2_000; index += 1) operation();
+  for (let index = 0; index < 2_000; index += 1) consume(operation());
   const values = [];
   for (let batch = 0; batch < batches; batch += 1) {
     const start = performance.now();
-    for (let index = 0; index < iterationsPerBatch; index += 1) operation();
+    for (let index = 0; index < iterationsPerBatch; index += 1) consume(operation());
     values.push(((performance.now() - start) * 1_000_000) / iterationsPerBatch);
   }
   return summarize(name, values);
 };
 
 const measureAsync = async (name, operation) => {
-  for (let index = 0; index < 2_000; index += 1) await operation();
+  for (let index = 0; index < 2_000; index += 1) consume(await operation());
   const values = [];
   for (let batch = 0; batch < batches; batch += 1) {
     const start = performance.now();
-    for (let index = 0; index < iterationsPerBatch; index += 1) await operation();
+    for (let index = 0; index < iterationsPerBatch; index += 1) consume(await operation());
     values.push(((performance.now() - start) * 1_000_000) / iterationsPerBatch);
   }
   return summarize(name, values);
@@ -102,7 +116,7 @@ const legacyOnlyAdapter = createAuthorizationAdapter({
 
 const results = [
   measureSync("pure-evaluator-1-grant", () => evaluate(principal)),
-  measureSync("pure-evaluator-100-grants", () => evaluate(expandedPrincipal)),
+  measureSync("pure-evaluator-100-grants-late-match", () => evaluate(expandedPrincipal)),
   measureSync("legacy-principal-adapter", () => adaptLegacyPrincipal(legacyPrincipal)),
   await measureAsync("legacy-only-adapter", () => legacyOnlyAdapter({})),
   await measureAsync("legacy-plus-shadow-adapter", () => adapter({})),
@@ -125,6 +139,7 @@ console.log(JSON.stringify({
   environment: "local synthetic Node.js microbenchmark; warmup 2,000, 25 batches x 1,000 decisions",
   measurements: results,
   integration: {
+    benchmarkSink,
     resolverCalls: contextResolutions,
     resolverCallsPerDecision: 1,
     shadowMismatchLogCount: logs.length,

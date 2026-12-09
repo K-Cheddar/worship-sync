@@ -113,7 +113,16 @@ import {
 } from "./server/currentServiceWorkspace.js";
 import { createTeamsAuthHandlers } from "./server/teamsAuthHandlers.js";
 import { effectiveBoardAccess } from "./server/boardAccessPolicy.js";
-import { AUTHORIZATION_POLICY_VERSION } from "./shared/authorization/evaluator.js";
+import { AUTHORIZATION_SHADOW_FACTS } from "./server/authorizationShadowFacts.js";
+import {
+  AUTHORIZATION_POLICY_VERSION,
+  validateAuthorizationGrant,
+} from "./shared/authorization/evaluator.js";
+import {
+  createLegacyAuthoritativeMembershipState,
+  projectMembershipForLegacyEndpoints,
+  resolveMembershipAuthorizationState,
+} from "./shared/authorization/membershipState.js";
 import {
   buildAuthorizationOutboxEvent,
   buildApplicationCredentialAuthorizationRecord,
@@ -450,6 +459,13 @@ const membershipAccessWasReduced = (previous, next) => {
         membershipAccessLevel(nextPermissions.teamScopes[teamId])) return true;
   }
   return previousPermissions.boards.moderate && !nextPermissions.boards.moderate;
+};
+const assertLegacyPermissionMutationAllowed = (membership) => {
+  const state = resolveMembershipAuthorizationState(membership);
+  if (!state.valid) throw httpError(503, "Current authorization state could not be verified.", "AUTHORIZATION_UNAVAILABLE");
+  if (state.source === "grant-authoritative") {
+    throw httpError(409, "This member's permissions require a grant-aware client.", "AUTHORIZATION_SOURCE_CHANGED");
+  }
 };
 const memberAccessConflict = () => httpError(409,
   "Access changed. Close and reopen access settings to review the latest changes.",
@@ -2179,9 +2195,16 @@ const updateDeviceAuthorization = async ({
 };
 
 const makeMembershipAuthorizationChange = (membership, changes, updatedAt = nowIso()) => {
+  const currentState = resolveMembershipAuthorizationState(membership);
+  if (!currentState.valid) throw authorizationStateUnavailable();
+  const authorizationState = changes.authorizationState ||
+    (currentState.source === "shadow-prepared"
+      ? createLegacyAuthoritativeMembershipState()
+      : membership.authorizationState || createLegacyAuthoritativeMembershipState());
   const next = {
     ...membership,
     ...changes,
+    authorizationState,
     membershipId: membership.membershipId || membership.id ||
       `${changes.churchId || membership.churchId}_${changes.userId || membership.userId}`,
     permissionsRevision: nextMembershipPermissionRevision(membership),
@@ -2191,6 +2214,108 @@ const makeMembershipAuthorizationChange = (membership, changes, updatedAt = nowI
   return {
     membership: next,
     event: membershipAuthorizationOutboxEvent(next, updatedAt),
+  };
+};
+
+const makeRecoveryMembershipAuthorizationChange = ({
+  membership,
+  changes,
+  church,
+  actorId,
+  recoveryId,
+  updatedAt = nowIso(),
+}) => {
+  const state = resolveMembershipAuthorizationState(membership);
+  if (!state.valid) throw authorizationStateUnavailable();
+  if (state.source !== "grant-authoritative") {
+    return makeMembershipAuthorizationChange(membership, {
+      ...changes,
+      authorizationState: createLegacyAuthoritativeMembershipState(),
+    }, updatedAt);
+  }
+  if (!Array.isArray(membership.authorizationGrants) || !church || church.status !== CHURCH_STATUS_ACTIVE) {
+    throw authorizationStateUnavailable();
+  }
+  const ownership = {
+    churches: { [membership.churchId || changes.churchId]: church },
+    teams: {}, categories: {}, positions: {}, serviceTypes: {},
+  };
+  const churchId = membership.churchId || changes.churchId;
+  const hasValidAdministratorGrant = membership.authorizationGrants.some((grant) =>
+    grant?.capability === "church.admin" && grant?.scope?.type === "church" && grant.scope.id === churchId &&
+    validateAuthorizationGrant(grant, churchId, ownership, Date.parse(updatedAt)).valid);
+  let grants = membership.authorizationGrants;
+  if (!hasValidAdministratorGrant) {
+    const grantId = `g_recovery_${hashValue(`${churchId}\0${membership.membershipId || membership.id || ""}\0${recoveryId}`).slice(0, 40)}`;
+    if (grants.some((grant) => grant?.id === grantId)) throw authorizationStateUnavailable();
+    const actor = actorId || "account-recovery";
+    const grant = {
+      id: grantId,
+      capability: "church.admin",
+      scope: { type: "church", id: churchId },
+      status: "active",
+      grantRevision: 1,
+      provenance: { type: "account-recovery", actorId: actor },
+      createdAt: updatedAt,
+      updatedAt,
+      createdBy: actor,
+      updatedBy: actor,
+    };
+    if (!validateAuthorizationGrant(grant, churchId, ownership, Date.parse(updatedAt)).valid) {
+      throw authorizationStateUnavailable();
+    }
+    grants = [...grants, grant];
+  }
+  const { preparedPermissionRevision: _preparedPermissionRevision, preparedAt: _preparedAt,
+    preparedBy: _preparedBy, ...authoritativeState } = state.state;
+  return makeMembershipAuthorizationChange(membership, {
+    ...changes,
+    authorizationGrants: grants,
+    authorizationState: {
+      ...authoritativeState,
+      source: "grant-authoritative",
+      grantSchemaVersion: authoritativeState.grantSchemaVersion || 1,
+      migrationVersion: authoritativeState.migrationVersion || 1,
+      updatedAt,
+      updatedBy: actorId || "account-recovery",
+    },
+  }, updatedAt);
+};
+
+const prepareInviteMembershipAuthorization = (previousMembership, updatedAt = nowIso()) => {
+  const legacyState = createLegacyAuthoritativeMembershipState();
+  if (!previousMembership) return { fields: { authorizationState: legacyState }, revokedGrantCount: 0 };
+  const state = resolveMembershipAuthorizationState(previousMembership);
+  if (!state.valid) throw authorizationStateUnavailable();
+  const grants = previousMembership.authorizationGrants;
+  if (state.source === "grant-authoritative" && !Array.isArray(grants)) throw authorizationStateUnavailable();
+  if (state.source !== "grant-authoritative") {
+    return {
+      fields: {
+        authorizationState: legacyState,
+        ...(Array.isArray(grants) ? { authorizationGrants: grants } : {}),
+      },
+      revokedGrantCount: 0,
+    };
+  }
+  const revokedBy = "system:invitation-reactivation";
+  let revokedGrantCount = 0;
+  const authorizationGrants = grants.map((grant) => {
+    if (!grant || typeof grant !== "object" || Array.isArray(grant) || grant.status !== "active") return grant;
+    revokedGrantCount += 1;
+    return {
+      ...grant,
+      status: "revoked",
+      grantRevision: (Number.isSafeInteger(grant.grantRevision) ? grant.grantRevision : 1) + 1,
+      revokedAt: updatedAt,
+      revokedBy,
+      updatedAt,
+      updatedBy: revokedBy,
+    };
+  });
+  return {
+    fields: { authorizationState: legacyState, authorizationGrants },
+    revokedGrantCount,
   };
 };
 
@@ -5099,12 +5224,15 @@ const buildHumanBootstrap = async ({
   profileDisplayName = "",
   csrfToken: csrfTokenOverride = undefined,
 }) => {
+  const projected = projectMembershipForLegacyEndpoints({ membership, church });
+  if (!projected.valid) throw authorizationStateUnavailable();
+  const compatibilityMembership = projected.membership;
   const permissions = await normalizeMembershipPermissionsForChurch({
-    permissions: membership.permissions,
-    role: membership.role,
+    permissions: compatibilityMembership.permissions,
+    role: compatibilityMembership.role,
     churchId: church.churchId,
   });
-  return {
+  const bootstrap = {
     authenticated: true,
     credentialActive: true,
     sessionKind: SESSION_KIND_HUMAN,
@@ -5118,7 +5246,7 @@ const buildHumanBootstrap = async ({
         : ensureSessionCsrfToken(req),
     database: church.contentDatabaseKey,
     uploadPreset: church.cloudinaryUploadPreset || "bpqu4ma5",
-    role: membership.role,
+    role: compatibilityMembership.role,
     membership: {
       membershipId: membership.membershipId || membership.id || membershipIdFor({
         churchId: church.churchId,
@@ -5130,21 +5258,21 @@ const buildHumanBootstrap = async ({
       policyVersion: membership.authorizationPolicyVersion || AUTHORIZATION_POLICY_VERSION,
     },
     controllerAccess: normalizeControllerAccess(
-      membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+      compatibilityMembership.role === "admin" ? "full" : compatibilityMembership.controllerAccess ?? compatibilityMembership.appAccess,
       "view",
     ),
     appAccess: legacyAppAccessForController(
       normalizeControllerAccess(
-        membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+        compatibilityMembership.role === "admin" ? "full" : compatibilityMembership.controllerAccess ?? compatibilityMembership.appAccess,
         "view",
       ),
     ),
     permissions,
     boardAccess: effectiveBoardAccess({
       sessionKind: SESSION_KIND_HUMAN,
-      role: membership.role,
+      role: compatibilityMembership.role,
       controllerAccess: normalizeControllerAccess(
-        membership.role === "admin" ? "full" : membership.controllerAccess ?? membership.appAccess,
+        compatibilityMembership.role === "admin" ? "full" : compatibilityMembership.controllerAccess ?? compatibilityMembership.appAccess,
         "view",
       ),
       permissions,
@@ -5180,6 +5308,13 @@ const buildHumanBootstrap = async ({
         (Number.isSafeInteger(device?.authorizationRevision) ? device.authorizationRevision : null),
     },
   };
+  Object.defineProperty(bootstrap, AUTHORIZATION_SHADOW_FACTS, {
+    value: {
+      source: projected.source,
+      grants: Array.isArray(membership.authorizationGrants) ? membership.authorizationGrants : [],
+    },
+  });
+  return bootstrap;
 };
 
 /**
@@ -5730,6 +5865,7 @@ const createChurchWithRootAdmin = async ({
     churchId,
     userId: uid,
     role: "admin",
+    authorizationState: createLegacyAuthoritativeMembershipState(),
     controllerAccess: "full",
     appAccess: "full",
     permissions: normalizeMembershipPermissions(null, "admin"),
@@ -5899,6 +6035,13 @@ const acceptInviteMembership = async ({ invite, user }) => {
           transaction.update(inviteRef, { status: "expired" });
           return { expired: true };
         }
+        if (inviteData.authorizationGrants !== undefined &&
+            (!Array.isArray(inviteData.authorizationGrants) || inviteData.authorizationGrants.length > 0)) {
+          throw httpError(409, "This invitation's grants require grant-aware review before it can be accepted.");
+        }
+        if (!["admin", "member"].includes(inviteData.role)) {
+          throw httpError(409, "This invitation has no safe, explicit membership role. Ask the sender to issue a new invite.");
+        }
 
         const acceptedControllerAccess = normalizeControllerAccess(
           inviteData.controllerAccess ?? inviteData.appAccess,
@@ -5971,6 +6114,10 @@ const acceptInviteMembership = async ({ invite, user }) => {
             })
           : null;
 
+        const previousMembership = membershipSnap.exists
+          ? { membershipId, ...membershipSnap.data() }
+          : null;
+        const authorizationTransition = prepareInviteMembershipAuthorization(previousMembership);
         const nextMembershipBase = {
           membershipId,
           churchId,
@@ -5982,10 +6129,8 @@ const acceptInviteMembership = async ({ invite, user }) => {
           status: "active",
           createdAt: acceptedInvite.createdAt,
           createdByUid: acceptedInvite.createdByUid,
+          ...authorizationTransition.fields,
         };
-        const previousMembership = membershipSnap.exists
-          ? { membershipId, ...membershipSnap.data() }
-          : null;
         const revised = previousMembership
           ? makeMembershipAuthorizationChange(previousMembership, nextMembershipBase)
           : {
@@ -6000,8 +6145,21 @@ const acceptInviteMembership = async ({ invite, user }) => {
           revised.membership,
           revised.membership.authorizationUpdatedAt,
         );
+        const authorizationAuditEvent = authorizationTransition.revokedGrantCount
+          ? createSecurityEventRecord({
+              type: "invitation_reactivated_membership_grants_revoked",
+              churchId,
+              userId: user.uid,
+              targetUserId: user.uid,
+              revokedGrantCount: authorizationTransition.revokedGrantCount,
+              permissionsRevision: revised.membership.permissionsRevision,
+            })
+          : null;
         transaction.set(membershipRef, revised.membership);
         stageAuthorizationOutboxEvent(transaction, db, membershipEvent);
+        if (authorizationAuditEvent) {
+          transaction.create(db.collection(COLLECTIONS.securityEvents).doc(authorizationAuditEvent.eventId), authorizationAuditEvent);
+        }
 
         const nextAdminCount =
           adminSnapshot.docs.some((doc) => doc.id === membershipId) ||
@@ -6022,7 +6180,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
           expired: false,
           acceptedInvite,
           authorizationOutboxEventId: membershipEvent.eventId,
-          auditEvents: linkPlan?.auditEvent ? [linkPlan.auditEvent] : [],
+          auditEvents: [authorizationAuditEvent, linkPlan?.auditEvent].filter(Boolean),
         };
       });
     } catch (error) {
@@ -6068,6 +6226,9 @@ const acceptInviteMembership = async ({ invite, user }) => {
             { merge: true },
           );
           throw httpError(400, "This invite has expired");
+        }
+        if (!["admin", "member"].includes(latestInvite.role)) {
+          throw httpError(409, "This invitation has no safe, explicit membership role. Ask the sender to issue a new invite.");
         }
 
         const acceptedControllerAccess = normalizeControllerAccess(
@@ -6130,6 +6291,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
           : null;
 
         const previousMembership = await getDoc(COLLECTIONS.memberships, membershipId);
+        const authorizationTransition = prepareInviteMembershipAuthorization(previousMembership);
         const nextMembershipBase = {
           membershipId,
           churchId,
@@ -6141,6 +6303,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
           status: "active",
           createdAt: acceptedInvite.createdAt,
           createdByUid: acceptedInvite.createdByUid,
+          ...authorizationTransition.fields,
         };
         const revised = previousMembership
           ? makeMembershipAuthorizationChange(previousMembership, nextMembershipBase)
@@ -6156,12 +6319,25 @@ const acceptInviteMembership = async ({ invite, user }) => {
           revised.membership,
           revised.membership.authorizationUpdatedAt,
         );
+        const authorizationAuditEvent = authorizationTransition.revokedGrantCount
+          ? createSecurityEventRecord({
+              type: "invitation_reactivated_membership_grants_revoked",
+              churchId,
+              userId: user.uid,
+              targetUserId: user.uid,
+              revokedGrantCount: authorizationTransition.revokedGrantCount,
+              permissionsRevision: revised.membership.permissionsRevision,
+            })
+          : null;
         await setDoc(
           COLLECTIONS.memberships,
           membershipId,
           revised.membership,
         );
         await setDoc(COLLECTIONS.authorizationOutbox, membershipEvent.eventId, membershipEvent);
+        if (authorizationAuditEvent) {
+          await setDoc(COLLECTIONS.securityEvents, authorizationAuditEvent.eventId, authorizationAuditEvent);
+        }
         const memberships = await listMembershipsForChurch(churchId);
         const adminCount = memberships.filter(
           (item) => item.role === "admin" && item.status === "active",
@@ -6186,7 +6362,7 @@ const acceptInviteMembership = async ({ invite, user }) => {
         return {
           acceptedInvite,
           authorizationOutboxEventId: membershipEvent.eventId,
-          auditEvents: linkPlan?.auditEvent ? [linkPlan.auditEvent] : [],
+          auditEvents: [authorizationAuditEvent, linkPlan?.auditEvent].filter(Boolean),
         };
       }),
     );
@@ -6458,6 +6634,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
       ) {
         throw httpError(400, "That member is not an active church admin.");
       }
+      assertLegacyPermissionMutationAllowed(membershipData);
       const fenceOperationRef = await restrictiveAuthorizationFences.getForTransaction(
         transaction,
         db,
@@ -6546,6 +6723,7 @@ const demoteAdminMembership = async ({ churchId, userId, actorUid }) => {
       ) {
         throw httpError(400, "That member is not an active church admin.");
       }
+      assertLegacyPermissionMutationAllowed(membership);
       const membershipsBeforeDemotion = await listMembershipsForChurch(churchId);
       const activeAdminCount = membershipsBeforeDemotion.filter(
         (item) => item.role === "admin" && item.status === "active",
@@ -6618,6 +6796,7 @@ const promoteAdminMembership = async ({ churchId, userId, actorUid }) => {
       if (membershipData.status !== "active") {
         throw httpError(400, "Only active members can be made admins.");
       }
+      assertLegacyPermissionMutationAllowed(membershipData);
       if (membershipData.role === "admin") {
         throw httpError(400, "That member is already a church admin.");
       }
@@ -6671,6 +6850,7 @@ const promoteAdminMembership = async ({ churchId, userId, actorUid }) => {
     if (membership.status !== "active") {
       throw httpError(400, "Only active members can be made admins.");
     }
+    assertLegacyPermissionMutationAllowed(membership);
     if (membership.role === "admin") {
       throw httpError(400, "That member is already a church admin.");
     }
@@ -6724,6 +6904,7 @@ const updateMemberAccessSettings = async ({
   const membershipId = membershipIdFor({ churchId, userId });
   const buildUpdate = async (membership, transaction) => {
     if (membership.status !== "active") throw httpError(400, "Only active members can be updated.");
+    assertLegacyPermissionMutationAllowed(membership);
     if (membership.role !== expectedRole) throw memberAccessConflict();
     if (accessRevision && accessRevision !== membershipAccessRevision(membership)) throw memberAccessConflict();
     // Older callers can still save unrelated access. Changing a scope requires
@@ -6902,6 +7083,8 @@ const approveRecoveryRequest = async (recoveryRequest) => {
       }
 
       const existingMembership = (await transaction.get(membershipRef)).data();
+      const churchSnapshot = await transaction.get(churchRef);
+      const church = churchSnapshot.exists ? { churchId: churchSnapshot.id, ...churchSnapshot.data() } : null;
       const adminSnapshot = await transaction.get(
         db
           .collection(COLLECTIONS.memberships)
@@ -6910,7 +7093,12 @@ const approveRecoveryRequest = async (recoveryRequest) => {
           .where("status", "==", "active"),
       );
 
-      const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+      const revised = makeRecoveryMembershipAuthorizationChange({
+        membership: existingMembership || {},
+        actorId: "recovery-link",
+        recoveryId: recoveryRequest.requestId,
+        church,
+        changes: {
         membershipId,
         churchId: recoveryRequest.churchId,
         userId: recoveryRequest.requesterUid,
@@ -6924,6 +7112,7 @@ const approveRecoveryRequest = async (recoveryRequest) => {
         status: "active",
         createdAt: requestData.createdAt || nowIso(),
         createdByUid: "recovery",
+        },
       });
       transaction.set(membershipRef, revised.membership);
       stageAuthorizationOutboxEvent(transaction, db, revised.event);
@@ -6967,7 +7156,13 @@ const approveRecoveryRequest = async (recoveryRequest) => {
     logCommittedSecurityEvents(transactionResult.auditEvents);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
-    const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+    const church = await getDoc(COLLECTIONS.churches, recoveryRequest.churchId);
+    const revised = makeRecoveryMembershipAuthorizationChange({
+      membership: existingMembership || {},
+      actorId: "recovery-link",
+      recoveryId: recoveryRequest.requestId,
+      church,
+      changes: {
       membershipId,
       churchId: recoveryRequest.churchId,
       userId: recoveryRequest.requesterUid,
@@ -6980,6 +7175,7 @@ const approveRecoveryRequest = async (recoveryRequest) => {
       status: "active",
       createdAt: nowIso(),
       createdByUid: "recovery",
+      },
     });
     await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
     await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
@@ -7042,7 +7238,12 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
       const membershipRef = db
         .collection(COLLECTIONS.memberships)
         .doc(membershipId);
-      const existingMembership = (await transaction.get(membershipRef)).data();
+      const [membershipSnapshot, churchSnapshot] = await Promise.all([
+        transaction.get(membershipRef),
+        transaction.get(churchRef),
+      ]);
+      const existingMembership = membershipSnapshot.data();
+      const church = churchSnapshot.exists ? { churchId: churchSnapshot.id, ...churchSnapshot.data() } : null;
       const adminSnapshot = await transaction.get(
         db
           .collection(COLLECTIONS.memberships)
@@ -7050,7 +7251,12 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
           .where("role", "==", "admin")
           .where("status", "==", "active"),
       );
-      const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+      const revised = makeRecoveryMembershipAuthorizationChange({
+        membership: existingMembership || {},
+        actorId: "support-recovery",
+        recoveryId: `support:${churchId}:${userId}:${membershipPermissionRevision(existingMembership || {})}`,
+        church,
+        changes: {
         membershipId,
         churchId,
         userId,
@@ -7064,6 +7270,7 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
         status: "active",
         createdAt: nowIso(),
         createdByUid: "support",
+        },
       });
       transaction.set(membershipRef, revised.membership);
       stageAuthorizationOutboxEvent(transaction, db, revised.event);
@@ -7090,7 +7297,13 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
     logCommittedSecurityEvents([result.auditEvent]);
   } else {
     const existingMembership = await getDoc(COLLECTIONS.memberships, membershipId);
-    const revised = makeMembershipAuthorizationChange(existingMembership || {}, {
+    const church = await getDoc(COLLECTIONS.churches, churchId);
+    const revised = makeRecoveryMembershipAuthorizationChange({
+      membership: existingMembership || {},
+      actorId: "support-recovery",
+      recoveryId: `support:${churchId}:${userId}:${membershipPermissionRevision(existingMembership || {})}`,
+      church,
+      changes: {
       membershipId,
       churchId,
       userId,
@@ -7103,6 +7316,7 @@ const supportRecoverAdminMembership = async ({ churchId, userId }) => {
       status: "active",
       createdAt: nowIso(),
       createdByUid: "support",
+      },
     });
     await setDoc(COLLECTIONS.memberships, membershipId, revised.membership);
     await setDoc(COLLECTIONS.authorizationOutbox, revised.event.eventId, revised.event);
@@ -9401,6 +9615,7 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
     ? authorizationShadow.compare
     : undefined,
   addSecurityEvent,
+  createSecurityEventRecord,
   // Shared so member contact addresses normalize identically to account
   // emails; divergence here would make linked/unlinked comparisons unreliable.
   normalizeEmail,

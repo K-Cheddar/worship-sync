@@ -1,5 +1,6 @@
 import { effectiveBoardAccess } from "./boardAccessPolicy.js";
 import { classifyAuthorizationError } from "./authorizationResult.js";
+import { AUTHORIZATION_SHADOW_FACTS, copyAuthorizationShadowFacts } from "./authorizationShadowFacts.js";
 
 /**
  * App-session middleware used by boards admin, song-audio, and related mounts.
@@ -13,6 +14,7 @@ export const createAppSessionGuards = ({
 }) => {
   const compareShadow = (req, capability, legacyAllowed, route) => {
     if (!shadowAuthorization || !req?.appSession?.churchId) return;
+    const membershipFacts = req.appSession[AUTHORIZATION_SHADOW_FACTS];
     try {
       void Promise.resolve(shadowAuthorization({
         principal: req.appSession,
@@ -32,6 +34,12 @@ export const createAppSessionGuards = ({
               serviceTypes: {},
             }
           : undefined,
+        ...(capability === "boards.moderate" && legacyAllowed === true &&
+            req.appSession.sessionKind === "human" && req.appSession.controllerAccess === "full" &&
+            req.appSession.role !== "admin" && req.appSession.permissions?.boards?.moderate !== true &&
+            membershipFacts?.source !== "grant-authoritative"
+          ? { classificationHint: "confirmed-legacy-vulnerability" }
+          : {}),
         route,
       })).catch(() => {});
     } catch {
@@ -76,6 +84,7 @@ export const createAppSessionGuards = ({
             bootstrap.sessionKind === "workstation" &&
             String(req.headers?.["x-workstation-token"] || "").trim() !== "",
         };
+        copyAuthorizationShadowFacts(bootstrap, req.appSession);
         return next();
       }
 

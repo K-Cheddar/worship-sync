@@ -68,6 +68,7 @@ jest/
 node-compile-cache/
 
 artifacts/
+/.migration-reports/
 
 # Temporary Superpowers agent planning files
 docs/superpowers/plans/

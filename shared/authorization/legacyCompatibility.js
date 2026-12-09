@@ -45,14 +45,10 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
       add("controller.presentation.operate");
       add("controller.presentation.content.edit");
       add("controller.liveOutput.control");
-      add("boards.view");
-      add("boards.moderate");
-      add("boards.administer");
       if (type === "human") {
         add("controller.library.manage");
         add("controller.music.edit");
         add("controller.resources.access");
-        add("boards.delete");
       }
     } else if (type === "human" && controllerAccess === "music") {
       add("controller.presentation.view");
@@ -65,6 +61,9 @@ export const mapLegacyPrincipalToGrants = (legacy = {}) => {
       add("controller.presentation.view");
     }
 
+    // Board authority is a separate permission family. Historical UI guards
+    // also granted moderation to Controller Full users; the durable policy
+    // intentionally does not carry that coupling forward.
     const boardAccess = legacy.boardAccess;
     if (boardAccess?.moderate === true ||
         (type === "human" && permissions.boards?.moderate === true)) {

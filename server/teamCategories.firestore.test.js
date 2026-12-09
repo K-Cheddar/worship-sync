@@ -114,23 +114,31 @@ const callHandler = async (name, context, params = {}, body = {}) => {
 };
 
 const migrationCommand = async (args) => {
-  const { stdout } = await execFileAsync(process.execPath, [
-    "scripts/migrate-team-categories.js",
-    `--project=${projectId}`,
-    ...args,
-  ], {
-    cwd: process.cwd(),
-    encoding: "utf8",
-    maxBuffer: 2 * 1024 * 1024,
-    env: {
-      ...process.env,
-      FIREBASE_PROJECT_ID: "",
-      FIREBASE_ENVIRONMENT: "",
-      TEAM_CATEGORY_STAGING_PROJECT_ID: "",
-      GCLOUD_PROJECT: projectId,
-    },
-  });
-  return JSON.parse(stdout.trim());
+  let stdout;
+  let commandExitCode = 0;
+  try {
+    ({ stdout } = await execFileAsync(process.execPath, [
+      "scripts/migrate-team-categories.js",
+      `--project=${projectId}`,
+      ...args,
+    ], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      maxBuffer: 2 * 1024 * 1024,
+      env: {
+        ...process.env,
+        FIREBASE_PROJECT_ID: "",
+        FIREBASE_ENVIRONMENT: "",
+        TEAM_CATEGORY_STAGING_PROJECT_ID: "",
+        GCLOUD_PROJECT: projectId,
+      },
+    }));
+  } catch (error) {
+    if (error.code !== 2 || !error.stdout) throw error;
+    stdout = error.stdout;
+    commandExitCode = error.code;
+  }
+  return { ...JSON.parse(stdout.trim()), commandExitCode };
 };
 
 test("category management checks current team authority and preserves position history", { skip: !emulatorEnabled }, async () => {
@@ -265,6 +273,9 @@ test("category management checks current team authority and preserves position h
       expectedRevision: order.payload.categories[1].revision,
     });
     assert.equal(archivedCategory.statusCode, 200, JSON.stringify(archivedCategory.payload));
+    const categoryAudit = await db.collection(COLLECTIONS.securityEvents).where("churchId", "==", churchId).get();
+    assert.equal(categoryAudit.docs.filter((document) => document.data().type === "team_position_category_changed").length, 1);
+    assert.equal(categoryAudit.docs.filter((document) => document.data().type === "team_category_archived").length, 1);
     const blockedDelete = await callHandler("deleteTeamCategory", manager, { categoryId: stableId }, {
       expectedRevision: archivedCategory.payload.category.revision,
     });
@@ -371,11 +382,15 @@ test("legacy category migration is dry-run safe, resumable, idempotent, and team
 
     const dryRun = await migrationCommand([`--church=${churchId}`, "--dry-run"]);
     assert.equal(dryRun.mode, "dry-run");
+    assert.equal(dryRun.commandExitCode, 2);
+    assert.equal(dryRun.unresolvedReviewItems, 1);
     assert.equal(dryRun.dryRunWrites, 0);
     assert.equal(dryRun.transactionWrites, 0);
     assert.equal((await db.collection(COLLECTIONS.teamCategories).where("churchId", "==", churchId).get()).size, 0);
 
     const firstBatch = await migrationCommand([`--church=${churchId}`, "--apply", "--limit=2", "--page-size=1"]);
+    assert.equal(firstBatch.commandExitCode, 2);
+    assert.equal(firstBatch.unresolvedReviewItems, 1);
     assert.equal(firstBatch.selectedPositions, 2);
     assert.equal(firstBatch.transactionCount, 2);
     assert.equal(firstBatch.transactionWrites, 4);

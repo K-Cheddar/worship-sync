@@ -72,4 +72,5 @@ The isolated AUTH-001 foundation is now implemented on `in-progress-4`; its shad
 6. [Sensitive data, revocation, and offline continuity](data-and-revocation.md) — data surfaces, live access, device scope, proposed revocation targets, and continuity lease.
 7. [Industry benchmark and OWASP ASVS 5.0 L2 map](benchmark-and-asvs.md) — verified official product documentation and requirement-to-control mapping.
 8. [Migration, roadmap, and release acceptance](migration-roadmap-and-acceptance.md) — backward compatibility, rollback, phased work, tests, and release gates.
+9. [AUTH-004 permission grant migration and lifecycle](authorization-grant-migration.md) — durable membership authority, scoped migration, conflicts, rollback, invitations, and development-only lifecycle.
 

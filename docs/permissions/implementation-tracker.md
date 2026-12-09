@@ -266,17 +266,18 @@ Implementation progress is separate from security severity. A Critical or High f
 
 ## AUTH-004 — Permission migration infrastructure
 
-- **Description:** Safely migrate legacy role/team-lead fields into durable grants with dry-run, conflict reporting, rollback, and audit.
+- **Description:** Safely migrate legacy role and permission fields into durable grants with dry-run, conflict reporting, rollback, and audit.
 - **Priority:** High before evaluator rollout.
-- **Implementation status:** Not started.
-- **Verification status:** Not verified.
-- **Deployment status:** Not deployed.
-- **Dependencies:** AUTH-001, TEAM-001 stable category identities, and owner-approved grant mapping. TEAM-001 must close before category grants are mapped.
-- **Acceptance:** Idempotent migration preserves current access, reports ambiguous records, supports rollback, and does not infer authority from labels.
-- **Source evidence:** [migration roadmap](migration-roadmap-and-acceptance.md).
-- **Owner:** Unassigned; requires assignment.
-- **Blockers:** Grant model and product mapping are not implemented.
-- **Relevant commits:** None.
+- **Implementation status:** Implemented on `in-progress-4`. Versioned membership source state prevents legacy/grant unions; deterministic migration prepares inert grants; protected grant lifecycle supports create, modify, revoke, safe pre-cutover rollback, and guarded activation.
+- **Verification status:** Focused authorization unit suites passed **26/26**. Required Firestore/Auth/RTDB emulator suite passed **7/7**, including dry-run zero writes, ten-membership cohort apply, explicit-grant preservation, unsafe scope/provenance/invitation review, resume/idempotence, concurrent edit conflict, audit failure rollback, grant ownership, last-admin, restrictive fence, legacy writer rejection, and invite reactivation. TEAM-001 category emulator suite passed **5/5**, including transactional position-category and archive audit. Final pushed-commit Checks are pending.
+- **Deployment status:** Not deployed. Migration CLI is limited to loopback Firestore emulator project `demo-worshipsync`; production migration, granular enforcement, rule activation, and membership cutover remain disabled.
+- **Dependencies:** AUTH-001 evaluator and AUTH-002 revision/fencing foundation; completed TEAM-001 stable category identities; owner-approved AUTH-004 mapping. AUTH-003 remains a prototype only.
+- **Acceptance:** Migration is church-scoped, dry-run by default, bounded, resumable, idempotent, transactionally verified, and reports unresolved rows without treating pagination completion as success. Legacy, prepared, and grant-authoritative membership states never union management authority. Valid independent grants outside legacy mapping are listed as potential cutover expansions by family and scope type and require shadow verification; mismatch approval is required before activation.
+- **Source evidence:** [AUTH-004 migration and lifecycle runbook](authorization-grant-migration.md), `scripts/migrate-authorization-grants.js`, `server/authorizationGrantMigration.js`, `server/authorizationGrantLifecycle.js`, and `shared/authorization/membershipState.js`.
+- **Representative emulator measurements:** 15 memberships inspected, 10 prepared and 6 unresolved; 89 Firestore reads, 30 writes, 10 migration transactions, about **0.9 s**. Prepared document sizes averaged **4,061 B before / 47,565 B estimated after** across the cohort, with a maximum **16,141 B** after. Grant counts were 0 minimum, 2 median, and 25 maximum. Lifecycle create/modify/revoke main transactions used 7/8/8 reads and 3/4/4 writes; fencing and outbox delivery are additional. Synthetic evaluator/shadow timing and limitations are recorded in the runbook.
+- **Owner:** Unassigned; production rollout requires an assigned migration and release owner.
+- **Blockers / next gate:** Final pushed-commit Checks are pending. Complete endpoint/client coverage, supported-client policy, AUTH-003 credential/device/error-handling follow-ups, staging mismatch review, SEC-001 CouchDB isolation, and SEC-008 deployed-rule evidence remain production gates. Do not begin TEAM-002 automatically.
+- **Relevant commits:** Pending final commit.
 
 ## TEAM-002 — Category and position leadership
 

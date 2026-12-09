@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createAuthorizationAdapter } from "./authorizationAdapter.js";
 import {
+  classifyAuthorizationShadowComparison,
   createAuthorizationShadowRecorder,
   createLegacyShadowEvaluator,
 } from "./authorizationShadow.js";
+import { AUTHORIZATION_SHADOW_FACTS } from "./authorizationShadowFacts.js";
 
 const churchId = "church-private-id";
 const churchResource = { churchId, scope: { type: "church", id: churchId } };
@@ -41,7 +43,7 @@ test("shadow evaluation returns indeterminate when authorization facts are missi
   assert.equal(result.reasonCode, "AUTHORIZATION_CONTEXT_INCOMPLETE");
   assert.equal(events.length, 1);
   assert.equal(events[0].event, "authorization_shadow_unavailable");
-  assert.equal(events[0].classification, "comparison_unavailable");
+  assert.equal(events[0].classification, "indeterminate");
   assert.equal(events[0].legacy, "allow");
   assert.notEqual(events[0].churchRef, churchId);
 });
@@ -62,7 +64,7 @@ test("shadow evaluation uses explicitly supplied ownership and records only defi
   assert.equal(result.status, "deny");
   assert.equal(events.length, 1);
   assert.equal(events[0].event, "authorization_shadow_mismatch");
-  assert.equal(events[0].classification, "policy_mismatch");
+  assert.equal(events[0].classification, "unexpected-access-reduction");
   assert.equal(events[0].legacy, "allow");
   assert.equal(events[0].granular, "deny");
   assert.notEqual(events[0].churchRef, churchId);
@@ -100,6 +102,71 @@ test("shadow diagnostics are bounded and deduplicated for both mismatches and un
   assert.equal(recorder.getSize(), 2);
   assert.equal(events.length, 3);
   assert.equal(events[1].event, "authorization_shadow_unavailable");
+  assert.equal(events[1].classification, "indeterminate");
+});
+
+test("shadow classifications separate compatibility, known legacy vulnerability, expansion and reduction", () => {
+  assert.equal(classifyAuthorizationShadowComparison({
+    legacyDecision: true,
+    authorization: { status: "allow" },
+  }), "intended-compatibility");
+  assert.equal(classifyAuthorizationShadowComparison({
+    legacyDecision: true,
+    authorization: { status: "deny" },
+    classificationHint: "confirmed-legacy-vulnerability",
+  }), "confirmed-legacy-vulnerability");
+  assert.equal(classifyAuthorizationShadowComparison({
+    legacyDecision: false,
+    authorization: { status: "allow" },
+  }), "unexpected-access-expansion");
+  assert.equal(classifyAuthorizationShadowComparison({
+    legacyDecision: true,
+    authorization: { status: "deny" },
+  }), "unexpected-access-reduction");
+  assert.equal(classifyAuthorizationShadowComparison({
+    legacyDecision: { status: "indeterminate" },
+    authorization: { status: "allow" },
+  }), "indeterminate");
+});
+
+test("grant-authoritative shadow uses durable grants even when legacy fields deny", async () => {
+  const events = [];
+  const recorder = createAuthorizationShadowRecorder({ enabled: true, logger: (event) => events.push(event) });
+  const principal = { ...completeHuman, permissions: { teams: "none" } };
+  Object.defineProperty(principal, AUTHORIZATION_SHADOW_FACTS, {
+    value: {
+      source: "grant-authoritative",
+      grants: [{ id: "teams-view", capability: "teams.view", scope: { type: "church", id: churchId }, status: "active" }],
+    },
+  });
+  const evaluate = createLegacyShadowEvaluator({ enabled: true, recorder, route: "teams.read" });
+  const result = await evaluate({
+    principal,
+    churchId,
+    capability: "teams.view",
+    legacyDecision: false,
+    resource: churchResource,
+    ownership: completeOwnership,
+  });
+  assert.equal(result.status, "allow");
+  assert.equal(events[0].classification, "unexpected-access-expansion");
+});
+
+test("Controller Full board carryover is recorded as a confirmed legacy vulnerability", async () => {
+  const events = [];
+  const recorder = createAuthorizationShadowRecorder({ enabled: true, logger: (event) => events.push(event) });
+  const evaluate = createLegacyShadowEvaluator({ enabled: true, recorder, route: "boards.moderate" });
+  const result = await evaluate({
+    principal: { ...completeHuman, appAccess: "full", controllerAccess: "full" },
+    churchId,
+    capability: "boards.moderate",
+    legacyDecision: true,
+    classificationHint: "confirmed-legacy-vulnerability",
+    resource: churchResource,
+    ownership: completeOwnership,
+  });
+  assert.equal(result.status, "deny");
+  assert.equal(events[0].classification, "confirmed-legacy-vulnerability");
 });
 
 test("shadow-only adapter returns the legacy decision without waiting for context reads", async () => {

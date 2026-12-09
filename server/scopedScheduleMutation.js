@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { getCapabilityDefinition } from "../shared/authorization/capabilities.js";
 import { evaluateCapability } from "../shared/authorization/evaluator.js";
-import { mapLegacyPrincipalToGrants } from "../shared/authorization/legacyCompatibility.js";
+import { resolveMembershipAuthorizationGrants } from "../shared/authorization/membershipState.js";
 import { membershipPermissionRevision } from "./authorizationRevisions.js";
 import { TEAM_CATEGORY_COLLECTION } from "./teamCategories.js";
 
@@ -457,14 +457,19 @@ export const createScopedScheduleMutationExecutor = ({
           return !serviceType || !isActive(serviceType) || serviceType.churchId !== normalizedChurchId;
         })) throw resourceChanged();
 
-        const legacyGrants = mapLegacyPrincipalToGrants({
-          type: "human",
-          churchId: normalizedChurchId,
-          role: currentMembership.role,
-          permissions: currentMembership.permissions || {},
+        const selectedGrantSource = resolveMembershipAuthorizationGrants({
+          membership: currentMembership,
+          legacyPrincipal: {
+            type: "human",
+            churchId: normalizedChurchId,
+            role: currentMembership.role,
+            permissions: currentMembership.permissions || {},
+            controllerAccess: currentMembership.controllerAccess ?? currentMembership.appAccess,
+            volunteerId: currentMembership.volunteerId,
+          },
         });
-        const explicitGrants = currentMembership.authorizationGrants || [];
-        const effectiveGrants = [...legacyGrants, ...explicitGrants];
+        if (!selectedGrantSource.valid) throw authorizationUnavailable();
+        const effectiveGrants = selectedGrantSource.grants;
         const cellContexts = envelope.changes.map((change) => {
           const position = positionById.get(change.slot.positionId);
           const occurrence = targetOccurrences.get(change.occurrenceId);

@@ -81,6 +81,18 @@ test("legacy Board-only policy never becomes Controller or church admin authorit
   assert.deepEqual(legacy.grants.map((grant) => grant.capability), ["boards.view", "boards.moderate"]);
 });
 
+test("Controller Full migration does not infer independent Board moderation", () => {
+  const controller = adaptLegacyPrincipal({
+    sessionKind: "human",
+    churchId: "c1",
+    role: "member",
+    controllerAccess: "full",
+    permissions: { teams: "none", services: "none" },
+  });
+  assert.equal(controller.grants.some((grant) => grant.capability === "controller.music.edit"), true);
+  assert.equal(controller.grants.some((grant) => grant.capability === "boards.moderate"), false);
+});
+
 test("shadow diagnostics are redacted, deduplicated, and mismatch-only", () => {
   const logs = [];
   let now = 10_000;

@@ -1,6 +1,7 @@
 import { normalizeServicePlanSourceImport, normalizePlanningCenterPdfMatchKey, normalizeServicePlanImportSourceState } from "../shared/servicePlanImportMetadata.ts";
 import crypto from "node:crypto";
 import { createVolunteerMutations } from "./volunteerMutations.js";
+import { copyAuthorizationShadowFacts } from "./authorizationShadowFacts.js";
 import { createVolunteerPersonalAccess, DEFAULT_VOLUNTEER_ACCESS_TTL_MS } from "./volunteerPersonalAccess.js";
 import { createVolunteerPortalHandlers } from "./volunteerPortalHandlers.js";
 import { createVolunteerRecovery } from "./volunteerRecovery.js";
@@ -250,6 +251,7 @@ export const createTeamsAuthHandlers = ({
   persistTeamIntakeSubmission,
   scheduleAssignmentResponseDigest,
   addSecurityEvent,
+  createSecurityEventRecord,
   assertCsrf,
   createId,
   deleteDoc,
@@ -306,14 +308,88 @@ export const createTeamsAuthHandlers = ({
   deleteVolunteerRosterMember,
   logAuthEvent,
 }) => {
-  const requireTeamsEdit = requireTeamsEditSession || requireAdminSession;
-  const requireServicesEdit = requireServicesEditSession || requireTeamsEdit;
-  const requireTeamsEditForTeam =
-    requireTeamsEditForTeamSession ||
-    ((req, churchId) => requireTeamsEdit(req, churchId));
+  const legacyRequireTeamsEdit = requireTeamsEditSession || requireAdminSession;
+  const legacyRequireServicesEdit = requireServicesEditSession || legacyRequireTeamsEdit;
+  const legacyRequireTeamsEditForTeam = requireTeamsEditForTeamSession ||
+    ((req, churchId) => legacyRequireTeamsEdit(req, churchId));
   const requireTeamsView = requireTeamsViewSession || requireAdminSession;
-  const requireServicesView =
+  const legacyRequireServicesView =
     requireServicesViewSession || requireServicePlansViewSession || requireTeamsView;
+  const observePermissionDecision = ({ req, principal = null, churchId, capability, allowed, error, teamId = "", route }) => {
+    if (!shadowAuthorization || !churchId) return;
+    const legacyDecision = error && Number(error.statusCode || error.status) >= 500
+      ? { status: "indeterminate", reasonCode: "LEGACY_CONTEXT_UNAVAILABLE" }
+      : allowed;
+    void Promise.resolve().then(async () => {
+      const currentPrincipal = principal || await resolveRequestBootstrap?.(req) || null;
+      const church = typeof currentPrincipal?.churchStatus === "string"
+        ? { churchId, status: currentPrincipal.churchStatus }
+        : await getChurchById?.(churchId);
+      const team = teamId ? await getDoc(COLLECTIONS.teams, teamId) : null;
+      const normalizedTeam = team ? {
+        ...team,
+        teamId: team.teamId || team.id || teamId,
+        status: team.archivedAt ? "archived" : team.status || "active",
+      } : null;
+      return shadowAuthorization({
+        principal: currentPrincipal,
+        churchId,
+        capability,
+        legacyDecision,
+        resource: normalizedTeam
+          ? { ...normalizedTeam, churchId, scope: { type: "team", id: teamId } }
+          : { churchId, scope: { type: "church", id: churchId } },
+        ownership: church ? {
+          churches: { [churchId]: { ...church, churchId, status: church.status || "active" } },
+          teams: normalizedTeam ? { [teamId]: normalizedTeam } : {},
+          categories: {},
+          positions: {},
+          serviceTypes: {},
+        } : undefined,
+        route,
+      });
+    }).catch(() => {});
+  };
+  const requireTeamsEdit = async (req, churchId) => {
+    try {
+      const principal = await legacyRequireTeamsEdit(req, churchId);
+      observePermissionDecision({ req, principal, churchId, capability: "teams.admin", allowed: true, route: "teams.church-edit" });
+      return principal;
+    } catch (error) {
+      observePermissionDecision({ req, churchId, capability: "teams.admin", allowed: false, error, route: "teams.church-edit" });
+      throw error;
+    }
+  };
+  const requireServicesEdit = async (req, churchId) => {
+    try {
+      const principal = await legacyRequireServicesEdit(req, churchId);
+      observePermissionDecision({ req, principal, churchId, capability: "services.plan.edit", allowed: true, route: "services.edit" });
+      return principal;
+    } catch (error) {
+      observePermissionDecision({ req, churchId, capability: "services.plan.edit", allowed: false, error, route: "services.edit" });
+      throw error;
+    }
+  };
+  const requireServicesView = async (req, churchId) => {
+    try {
+      const principal = await legacyRequireServicesView(req, churchId);
+      observePermissionDecision({ req, principal, churchId, capability: "services.plan.view", allowed: true, route: "services.view" });
+      return principal;
+    } catch (error) {
+      observePermissionDecision({ req, churchId, capability: "services.plan.view", allowed: false, error, route: "services.view" });
+      throw error;
+    }
+  };
+  const requireTeamsEditForTeam = async (req, churchId, teamId) => {
+    try {
+      const principal = await legacyRequireTeamsEditForTeam(req, churchId, teamId);
+      observePermissionDecision({ req, principal, churchId, teamId, capability: "teams.admin", allowed: true, route: "teams.team-edit" });
+      return principal;
+    } catch (error) {
+      observePermissionDecision({ req, churchId, teamId, capability: "teams.admin", allowed: false, error, route: "teams.team-edit" });
+      throw error;
+    }
+  };
   const requireServicesWorkspaceView =
     requireServicesWorkspaceViewSession || requireServicesView;
   const requireBroadTeamsView =
@@ -331,7 +407,7 @@ export const createTeamsAuthHandlers = ({
     const memberTeamIds = [...(access.memberTeamIds || [])];
     try {
       void Promise.resolve(shadowAuthorization({
-        principal: { ...bootstrap, memberTeamIds },
+        principal: copyAuthorizationShadowFacts(bootstrap, { ...bootstrap, memberTeamIds }),
         churchId,
         capability: editable ? "teams.schedule.viewDraft" : "teams.schedule.viewPublished",
         legacyDecision: canViewTeam(access, teamId),
@@ -14162,6 +14238,15 @@ export const createTeamsAuthHandlers = ({
       label: "Team",
     });
     const admin = await requireTeamsEditForTeam(req, churchId, existing.teamId);
+    observePermissionDecision({
+      req,
+      principal: admin,
+      churchId,
+      teamId: existing.teamId,
+      capability: "teams.schedule.publish",
+      allowed: true,
+      route: published ? "teams.schedule.publish" : "teams.schedule.unpublish",
+    });
     const actorUid = sessionActorUid(admin);
     const updatedAt = nowIso();
     const update = { published, updatedAt, updatedByUid: actorUid };
@@ -18719,6 +18804,15 @@ export const createTeamsAuthHandlers = ({
           req.params.churchId,
           schedule,
         );
+        observePermissionDecision({
+          req,
+          principal: admin,
+          churchId: req.params.churchId,
+          teamId: schedule.teamId,
+          capability: "notifications.schedule.send",
+          allowed: true,
+          route: "notifications.schedule.send",
+        });
 
         const [members, positions, teams] = await Promise.all([
           listTeamCollectionForChurch(
@@ -19360,7 +19454,7 @@ export const createTeamsAuthHandlers = ({
         }
         const categoryId = createId("teamCategory");
         const now = nowIso();
-        const category = await withTeamCategoryMutation({
+        const result = await withTeamCategoryMutation({
           req, churchId, teamId,
           task: async ({ transaction, db, userId }) => {
             const categoriesQuery = db.collection(COLLECTIONS.teamCategories)
@@ -19389,6 +19483,7 @@ export const createTeamsAuthHandlers = ({
             return record;
           },
         });
+        const category = result;
         emitTeamsEvent(churchId, "team-positions-reordered");
         await addSecurityEvent({ type: "team_category_created", churchId, userId: category.createdByUid, teamId, categoryId });
         return res.json({ success: true, category });
@@ -19522,25 +19617,28 @@ export const createTeamsAuthHandlers = ({
         if (!existing || existing.churchId !== churchId || !existing.teamId) throw httpError(404, "Category not found.");
         const expectedRevision = req.body?.expectedRevision;
         if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 1) throw httpError(400, "Category revision is required.");
-        const category = await withTeamCategoryMutation({
+        const result = await withTeamCategoryMutation({
           req, churchId, teamId: existing.teamId,
           task: async ({ transaction, db, userId }) => {
             const ref = db.collection(COLLECTIONS.teamCategories).doc(categoryId);
             const snapshot = await transaction.get(ref);
             const current = teamCategoryFromSnapshot(snapshot, churchId, existing.teamId);
             if (!current || current.revision !== expectedRevision) throw httpError(409, "This category changed. Refresh and try again.");
-            if (current.status !== "active") return current;
+            if (current.status !== "active") return { category: current, auditEvent: null };
             const positionSnapshot = await transaction.get(db.collection(COLLECTIONS.teamPositions)
               .where("churchId", "==", churchId).where("teamId", "==", existing.teamId).where("categoryId", "==", categoryId));
             const activePositions = positionSnapshot.docs.filter((doc) => !doc.data().archivedAt);
             if (activePositions.length) throw httpError(409, "Move or unassign active positions before archiving this category.");
             const next = { ...current, status: "archived", archivedAt: nowIso(), revision: current.revision + 1, updatedAt: nowIso(), updatedByUid: userId };
             transaction.update(ref, { status: next.status, archivedAt: next.archivedAt, revision: next.revision, updatedAt: next.updatedAt, updatedByUid: userId });
-            return next;
+            const auditEvent = createSecurityEventRecord({ type: "team_category_archived", churchId, userId, teamId: next.teamId, categoryId });
+            transaction.create(db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId), auditEvent);
+            return { category: next, auditEvent };
           },
         });
+        const category = result.category;
         emitTeamsEvent(churchId, "team-positions-reordered");
-        await addSecurityEvent({ type: "team_category_archived", churchId, userId: category.updatedByUid || "", teamId: category.teamId, categoryId });
+        if (result.auditEvent) logAuthEvent?.("log", result.auditEvent.type, result.auditEvent);
         return res.json({ success: true, category });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not archive this category.");
@@ -19592,7 +19690,7 @@ export const createTeamsAuthHandlers = ({
             Object.keys(req.body || {}).some((key) => !["categoryId", "expectedCategoryId"].includes(key))) {
           throw httpError(400, "Position category is invalid.");
         }
-        const position = await withTeamCategoryMutation({
+        const result = await withTeamCategoryMutation({
           req, churchId, teamId: existing.teamId,
           task: async ({ transaction, db, userId }) => {
             const positionRef = db.collection(COLLECTIONS.teamPositions).doc(positionId);
@@ -19628,11 +19726,14 @@ export const createTeamsAuthHandlers = ({
               categoryUpdatedAt,
               categoryUpdatedByUid: userId,
             });
-            return next;
+            const auditEvent = createSecurityEventRecord({ type: "team_position_category_changed", churchId, userId, teamId: next.teamId, positionId, categoryId });
+            transaction.create(db.collection(COLLECTIONS.securityEvents).doc(auditEvent.eventId), auditEvent);
+            return { position: next, auditEvent };
           },
         });
+        const position = result.position;
         emitTeamsEvent(churchId, "team-positions-reordered");
-        await addSecurityEvent({ type: "team_position_category_changed", churchId, userId: position.categoryUpdatedByUid, teamId: position.teamId, positionId, categoryId });
+        if (result.auditEvent) logAuthEvent?.("log", result.auditEvent.type, result.auditEvent);
         return res.json({ success: true, position });
       } catch (error) {
         return sendTeamsJsonError(res, error, "Could not update this position's category.");
@@ -22638,6 +22739,14 @@ export const createTeamsAuthHandlers = ({
         await assertCsrf(req);
         const churchId = req.params.churchId;
         const admin = await requireServicesEdit(req, churchId);
+        observePermissionDecision({
+          req,
+          principal: admin,
+          churchId,
+          capability: "services.plan.publish",
+          allowed: true,
+          route: "services.plan.publish",
+        });
         const actorUid = sessionActorUid(admin);
         const planKey = decodeURIComponent(req.params.planKey);
         const docId = buildServicePlanDocId(churchId, planKey);

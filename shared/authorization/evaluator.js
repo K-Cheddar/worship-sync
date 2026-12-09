@@ -9,6 +9,7 @@ export const AUTHORIZATION_STATUSES = Object.freeze(["allow", "deny", "indetermi
 const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const hasId = (value) => typeof value === "string" && value.length > 0 && value.trim() === value;
+const hasResourceId = (value) => hasId(value) && value.length <= 500 && !/[\/\u0000-\u001f]/.test(value);
 const byId = (collection, id) =>
   isRecord(collection) && typeof id === "string" && own(collection, id)
     ? collection[id]
@@ -16,6 +17,63 @@ const byId = (collection, id) =>
 const isActive = (record) => isRecord(record) &&
   record.status !== "archived" && record.status !== "deleted" && record.status !== "inactive" &&
   !record.archivedAt && !record.deletedAt && record.active !== false;
+
+const validateScopeOwnership = (grant, churchId, directory) => {
+  const scope = grant?.scope;
+  if (!isRecord(scope)) return { valid: false, reasonCode: "INVALID_SCOPE" };
+  if (scope.type === "self") return { valid: true };
+  if (scope.type === "church") {
+    if (scope.id !== churchId) return { valid: false, reasonCode: "TENANT_MISMATCH" };
+    const church = byId(directory?.churches, churchId);
+    return isActive(church) && (!church.churchId || church.churchId === churchId)
+      ? { valid: true }
+      : { valid: false, reasonCode: "RESOURCE_NOT_FOUND" };
+  }
+  if (scope.type === "team") {
+    const team = byId(directory?.teams, scope.id);
+    if (!isActive(team)) return { valid: false, reasonCode: "RESOURCE_NOT_FOUND" };
+    if (team.churchId !== churchId || (team.teamId && team.teamId !== scope.id)) {
+      return { valid: false, reasonCode: "TENANT_MISMATCH" };
+    }
+    return { valid: true };
+  }
+  if (scope.type === "category" || scope.type === "position") {
+    const resource = byId(directory?.[scope.type === "category" ? "categories" : "positions"], scope.id);
+    if (!isActive(resource) || !hasId(resource.teamId)) return { valid: false, reasonCode: "RESOURCE_NOT_FOUND" };
+    if ((resource[`${scope.type}Id`] && resource[`${scope.type}Id`] !== scope.id) ||
+        (resource.churchId && resource.churchId !== churchId)) {
+      return { valid: false, reasonCode: "INCONSISTENT_OWNERSHIP" };
+    }
+    const team = byId(directory?.teams, resource.teamId);
+    if (!isActive(team)) return { valid: false, reasonCode: "RESOURCE_NOT_FOUND" };
+    if (team.churchId !== churchId || (team.teamId && team.teamId !== resource.teamId)) {
+      return { valid: false, reasonCode: "INCONSISTENT_OWNERSHIP" };
+    }
+    if (scope.type === "position" && resource.categoryId !== undefined && resource.categoryId !== null) {
+      const category = byId(directory?.categories, resource.categoryId);
+      if (!isActive(category) || category.teamId !== resource.teamId ||
+          (category.churchId && category.churchId !== churchId)) {
+        return { valid: false, reasonCode: "INCONSISTENT_OWNERSHIP" };
+      }
+    }
+    if (scope.type === "category" && resource.churchId && resource.churchId !== churchId) {
+      return { valid: false, reasonCode: "INCONSISTENT_OWNERSHIP" };
+    }
+    return { valid: true };
+  }
+  if (scope.type === "serviceType") {
+    const serviceType = byId(directory?.serviceTypes, scope.id);
+    if (!isActive(serviceType)) return { valid: false, reasonCode: "RESOURCE_NOT_FOUND" };
+    if (serviceType.churchId !== churchId || (serviceType.serviceTypeId && serviceType.serviceTypeId !== scope.id)) {
+      return { valid: false, reasonCode: "TENANT_MISMATCH" };
+    }
+    return { valid: true };
+  }
+  return { valid: false, reasonCode: "INVALID_SCOPE" };
+};
+
+export const validateAuthorizationGrantScopeOwnership = (grant, churchId, directory) =>
+  validateScopeOwnership(grant, churchId, directory);
 
 const decision = (status, reasonCode, extra = {}) => ({
   status,
@@ -37,22 +95,56 @@ const validRestrictions = (restrictions) => {
   for (const key of allowedKeys) {
     if (!own(restrictions, key)) continue;
     const ids = restrictions[key];
-    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => !hasId(id))) return { valid: false };
+    if (!Array.isArray(ids) || ids.length === 0 || ids.some((id) => !hasResourceId(id))) return { valid: false };
     if (new Set(ids).size !== ids.length) return { valid: false };
     normalized[key] = ids;
   }
   return { valid: true, value: normalized };
 };
 
-const validateGrant = (grant, churchId, directory, now) => {
+export const validateAuthorizationGrant = (grant, churchId, directory, now, { allowRevoked = false } = {}) => {
   if (!isRecord(grant)) return { valid: false, reasonCode: "MALFORMED_GRANT" };
   const allowedKeys = new Set([
     "id", "capability", "scope", "restrictions", "expiresAt", "status", "revision", "source",
+    "grantRevision", "createdAt", "updatedAt", "createdBy", "updatedBy", "revokedAt", "revokedBy",
+    "provenance", "migration",
   ]);
   if (Object.keys(grant).some((key) => !allowedKeys.has(key))) {
     return { valid: false, reasonCode: "MALFORMED_GRANT" };
   }
-  if (!hasId(grant.id) || !hasId(grant.capability) || grant.status !== "active") {
+  if (!hasResourceId(grant.id) || !hasId(grant.capability) || !["active", "revoked"].includes(grant.status)) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.status === "active" && (grant.revokedAt !== undefined || grant.revokedBy !== undefined)) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.status === "revoked" && (grant.revokedAt === undefined || grant.revokedBy === undefined)) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  for (const field of ["createdAt", "updatedAt", "revokedAt"]) {
+    if (grant[field] !== undefined && (typeof grant[field] !== "string" ||
+        !/^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(grant[field]) ||
+        !Number.isFinite(Date.parse(grant[field])))) {
+      return { valid: false, reasonCode: "MALFORMED_GRANT" };
+    }
+  }
+  for (const field of ["createdBy", "updatedBy", "revokedBy", "source"]) {
+    if (grant[field] !== undefined && !hasId(grant[field])) return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.grantRevision !== undefined && (!Number.isSafeInteger(grant.grantRevision) || grant.grantRevision < 1)) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.provenance !== undefined && (!isRecord(grant.provenance) ||
+      Object.keys(grant.provenance).some((key) => !["type", "field", "version", "actorId", "reference"].includes(key)) ||
+      !hasId(grant.provenance.type) ||
+      ["field", "actorId", "reference"].some((field) => grant.provenance[field] !== undefined && !hasId(grant.provenance[field])) ||
+      (grant.provenance.version !== undefined && (!Number.isSafeInteger(grant.provenance.version) || grant.provenance.version < 1)))) {
+    return { valid: false, reasonCode: "MALFORMED_GRANT" };
+  }
+  if (grant.migration !== undefined && (!isRecord(grant.migration) ||
+      Object.keys(grant.migration).some((key) => !["name", "version", "sourceFingerprint"].includes(key)) ||
+      !hasId(grant.migration.name) || !Number.isSafeInteger(grant.migration.version) || grant.migration.version < 1 ||
+      (grant.migration.sourceFingerprint !== undefined && !hasId(grant.migration.sourceFingerprint)))) {
     return { valid: false, reasonCode: "MALFORMED_GRANT" };
   }
   const definition = getCapabilityDefinition(grant.capability);
@@ -63,7 +155,7 @@ const validateGrant = (grant, churchId, directory, now) => {
   }
   if (scope.type === "self") {
     if (Object.keys(scope).some((key) => key !== "type")) return { valid: false, reasonCode: "INVALID_SCOPE" };
-  } else if (Object.keys(scope).some((key) => key !== "type" && key !== "id") || !hasId(scope.id)) {
+  } else if (Object.keys(scope).some((key) => key !== "type" && key !== "id") || !hasResourceId(scope.id)) {
     return { valid: false, reasonCode: "INVALID_SCOPE" };
   }
   if (!definition.grantScopes.includes(scope.type)) {
@@ -85,7 +177,7 @@ const validateGrant = (grant, churchId, directory, now) => {
     }
     const expiresAt = Date.parse(grant.expiresAt);
     if (!Number.isFinite(expiresAt)) return { valid: false, reasonCode: "MALFORMED_GRANT" };
-    if (expiresAt <= now) return { valid: false, reasonCode: "GRANT_EXPIRED" };
+    if (expiresAt <= now && grant.status !== "revoked") return { valid: false, reasonCode: "GRANT_EXPIRED" };
   }
   const restrictionResult = validRestrictions(grant.restrictions);
   if (!restrictionResult.valid) return { valid: false, reasonCode: "MALFORMED_GRANT" };
@@ -104,8 +196,16 @@ const validateGrant = (grant, churchId, directory, now) => {
       }
     }
   }
+  if (grant.status === "revoked") {
+    return allowRevoked
+      ? { valid: false, revoked: true, reasonCode: "GRANT_REVOKED", grant, definition, scope, restrictions }
+      : { valid: false, reasonCode: "GRANT_REVOKED" };
+  }
   return { valid: true, grant, definition, scope, restrictions };
 };
+
+const validateGrant = (grant, churchId, directory, now) =>
+  validateAuthorizationGrant(grant, churchId, directory, now);
 
 const resolveTargetScope = ({ resource, principal, directory, churchId }) => {
   if (!isRecord(resource)) return { complete: false };
@@ -334,6 +434,7 @@ export const evaluateCapability = ({
   for (const grant of grants) {
     const candidate = validateGrant(grant, churchId, ownership, now);
     if (candidate.valid) valid.push(candidate);
+    else if (candidate.reasonCode === "GRANT_REVOKED") continue;
     else if (candidate.reasonCode === "GRANT_EXPIRED") expired = true;
     else if (candidate.reasonCode === "UNKNOWN_CAPABILITY") unknownCapability = true;
     else if (candidate.reasonCode === "INVALID_SCOPE") invalidScope = true;

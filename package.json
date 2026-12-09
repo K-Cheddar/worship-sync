@@ -64,6 +64,8 @@
     "migrate:service-persistence": "node scripts/migrate-service-persistence.js",
     "migrate:team-categories": "node scripts/migrate-team-categories.js",
     "migrate:team-categories:dry-run": "node scripts/migrate-team-categories.js --dry-run",
+    "migrate:authorization-grants": "node scripts/migrate-authorization-grants.js",
+    "migrate:authorization-grants:dry-run": "node scripts/migrate-authorization-grants.js --dry-run",
     "migrate:songs-v2": "node --import tsx scripts/migrate-songs-v2.js",
     "migrate:songs-v2:dry-run": "node --import tsx scripts/migrate-songs-v2.js --dry-run",
     "firebase:update-indexes": "firebase deploy --only firestore:indexes"

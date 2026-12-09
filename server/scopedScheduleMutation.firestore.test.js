@@ -92,6 +92,14 @@ const createContext = async ({ db, churchId, suffix, role = "member", grants = [
     permissions: { teams: "none", teamScopes: {} },
     permissionsRevision: 1,
     authorizationGrants: grants,
+    ...(grants.length ? { authorizationState: {
+      version: 1,
+      source: "grant-authoritative",
+      grantSchemaVersion: 1,
+      migrationVersion: 1,
+      updatedAt: new Date().toISOString(),
+      updatedBy: userId,
+    } } : {}),
     status: "active",
   });
   const me = createRes();

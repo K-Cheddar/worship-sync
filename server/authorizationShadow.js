@@ -5,6 +5,7 @@ import {
   evaluateCapability,
 } from "../shared/authorization/evaluator.js";
 import { resolveAuthorizationFeatureFlags } from "../shared/authorization/featureFlags.js";
+import { AUTHORIZATION_SHADOW_FACTS } from "./authorizationShadowFacts.js";
 
 const processRedactionKey = randomBytes(32);
 const redactedIdentifier = (value) => createHmac("sha256", processRedactionKey)
@@ -19,6 +20,18 @@ const decisionStatus = (decision) => {
     : "indeterminate";
 };
 
+export const classifyAuthorizationShadowComparison = ({ legacyDecision, authorization, classificationHint } = {}) => {
+  const legacy = decisionStatus(legacyDecision);
+  const granular = decisionStatus(authorization);
+  if (legacy === "indeterminate" || granular === "indeterminate") return "indeterminate";
+  if (legacy === granular) return "intended-compatibility";
+  if (classificationHint === "confirmed-legacy-vulnerability" && legacy === "allow" && granular === "deny") {
+    return "confirmed-legacy-vulnerability";
+  }
+  if (legacy === "deny" && granular === "allow") return "unexpected-access-expansion";
+  return "unexpected-access-reduction";
+};
+
 export const createAuthorizationShadowRecorder = ({
   enabled = false,
   logger = (event) => console.warn("[authorization shadow mismatch]", JSON.stringify(event)),
@@ -28,20 +41,21 @@ export const createAuthorizationShadowRecorder = ({
 } = {}) => {
   const lastEmittedAt = new Map();
 
-  const record = ({ legacyDecision, authorization, capability, churchId, principalType, route }) => {
+  const record = ({ legacyDecision, authorization, capability, churchId, principalType, route, classificationHint }) => {
     if (!enabled || !authorization || !["allow", "deny", "indeterminate"].includes(authorization.status)) {
       return false;
     }
     const legacy = decisionStatus(legacyDecision);
     const unavailable = legacy === "indeterminate" || authorization.status === "indeterminate";
     if (!unavailable && legacy === authorization.status) return false;
+    const classification = classifyAuthorizationShadowComparison({ legacyDecision, authorization, classificationHint });
     const event = unavailable ? "authorization_shadow_unavailable" : "authorization_shadow_mismatch";
     const reasonCode = authorization.status === "indeterminate"
       ? authorization.reasonCode
       : legacy === "indeterminate"
         ? legacyDecision?.reasonCode || "LEGACY_CONTEXT_UNAVAILABLE"
         : authorization.reasonCode;
-    const key = [event, route, capability, principalType, legacy, authorization.status, reasonCode].join("|");
+    const key = [event, route, capability, principalType, classification, legacy, authorization.status, reasonCode].join("|");
     const currentTime = now();
     const previous = lastEmittedAt.get(key);
     if (previous !== undefined && currentTime - previous < dedupeMs) return false;
@@ -56,7 +70,7 @@ export const createAuthorizationShadowRecorder = ({
       capability,
       principalType,
       churchRef: churchId ? redactedIdentifier(churchId) : null,
-      classification: unavailable ? "comparison_unavailable" : "policy_mismatch",
+      classification,
       legacy,
       granular: authorization.status,
       reasonCode: String(reasonCode || "UNKNOWN").slice(0, 80),
@@ -72,9 +86,13 @@ export const createLegacyShadowEvaluator = ({
   recorder,
   now = () => Date.now(),
   route,
-}) => async ({ principal, churchId, capability, legacyDecision, resource, ownership }) => {
+}) => async ({ principal, churchId, capability, legacyDecision, resource, ownership, classificationHint }) => {
   if (!enabled) return null;
-  const normalized = adaptLegacyPrincipal(principal);
+  const normalizedLegacy = adaptLegacyPrincipal(principal);
+  const durableFacts = principal?.[AUTHORIZATION_SHADOW_FACTS];
+  const normalized = durableFacts?.source === "grant-authoritative"
+    ? { ...normalizedLegacy, grants: Array.isArray(durableFacts.grants) ? durableFacts.grants : [] }
+    : normalizedLegacy;
   const authorization = evaluateCapability({
     principal: normalized,
     churchId,
@@ -90,6 +108,7 @@ export const createLegacyShadowEvaluator = ({
     churchId,
     principalType: normalized.type,
     route,
+    classificationHint,
   });
   return authorization;
 };
