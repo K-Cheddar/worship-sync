@@ -7,7 +7,8 @@ import {
   useState,
 } from "react";
 import { useStore } from "react-redux";
-import { Link2, MonitorPlay, MonitorX, Trash2 } from "lucide-react";
+import { Link2, MonitorPlay, MonitorX, MoreHorizontal, Plus } from "lucide-react";
+import cn from "classnames";
 import Menu from "../../components/Menu/Menu";
 import { useElectronWindows } from "../../hooks/useElectronWindows";
 import { isElectronDisplayWindowOpen } from "../../utils/isElectronDisplayWindowOpen";
@@ -22,6 +23,7 @@ import Input from "../../components/Input/Input";
 import Select from "../../components/Select/Select";
 import Toggle from "../../components/Toggle/Toggle";
 import DeleteModal from "../../components/Modal/DeleteModal";
+import Modal from "../../components/Modal/Modal";
 import { useDispatch, useSelector } from "../../hooks";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import {
@@ -221,10 +223,14 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   const [newType, setNewType] = useState<DisplayOutputType>("projector");
   const [newName, setNewName] = useState("");
   const [existingOutputId, setExistingOutputId] = useState("");
+  const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
+  const [addDialogStep, setAddDialogStep] = useState<"choices" | "create" | "existing">("choices");
   useEffect(() => {
     setExistingOutputId("");
     setNewName("");
     setNewType(activeControllerProfile.type === "overlay" ? "stream" : "projector");
+    setIsAddDialogOpen(false);
+    setAddDialogStep("choices");
   }, [activeControllerId, activeControllerProfile.type, churchId]);
   const [isAddingDisplay, setIsAddingDisplay] = useState(false);
   const [displayPendingRemoval, setDisplayPendingRemoval] =
@@ -336,7 +342,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   useEffect(() => flushPendingWrite, [flushPendingWrite]);
 
   const handleAdd = useCallback(async () => {
-    if ((!isRegistryManager && !hasActiveControllerContext) || !canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return;
+    if ((!isRegistryManager && !hasActiveControllerContext) || !canConfigureDisplays || !isRegistryLoaded || !areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay) return false;
     setIsAddingDisplay(true);
     const startedFor = { firebaseDb, churchId };
     const addAction = addDisplayOutput({ type: newType, name: newName });
@@ -351,7 +357,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
       );
       if (!mirrorSettingSaved) {
         showToast("Couldn't initialize mirror settings for that display. Check your connection and try again.", "error");
-        return;
+        return false;
       }
       if (!isCurrentPersistenceOwner(startedFor)) {
         await removeDisplayMirrorOutputReferences(
@@ -360,7 +366,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           outputId,
           [],
         );
-        return;
+        return false;
       }
       dispatch(updateDisplayMirrorSettingLocal({
         churchId: churchId ?? "",
@@ -379,14 +385,14 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           outputId,
           store.getState().displayOutputs.list,
         );
-        return;
+        return false;
       }
       if (!isCurrentPersistenceOwner(startedFor)) {
         showToast(
           "The display was saved to the previous church, but its controller assignment was skipped after switching churches.",
           "error",
         );
-        return;
+        return false;
       }
       setNewName("");
       if (hasActiveControllerContext && !isRegistryManager) {
@@ -394,17 +400,22 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           activeControllerId,
           outputId,
           true,
-          `The display was added, but it could not be assigned to ${activeControllerProfile.name}. Use Assign existing to add it.`,
+          `The display was added, but it could not be assigned to ${activeControllerProfile.name}. Choose Use existing from Add display to assign it.`,
         );
         if (!isCurrentPersistenceOwner(startedFor)) {
           showToast(
             "The display was saved to the previous church, but its controller assignment was skipped after switching churches.",
             "error",
           );
-          return;
+          return false;
         }
-        if (!assigned) return;
+        if (!assigned) {
+          setExistingOutputId(outputId);
+          setAddDialogStep("existing");
+          return false;
+        }
       }
+      return true;
     } finally {
       setIsAddingDisplay(false);
     }
@@ -525,10 +536,36 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
     [activeControllerProfile, pushOutputs],
   );
   const handleAssignExisting = useCallback(async () => {
-    if (!existingOutputId || !hasActiveControllerContext) return;
+    if (!existingOutputId || !hasActiveControllerContext) return false;
     const saved = await assignOutput(activeControllerId, existingOutputId, true);
     if (saved) setExistingOutputId("");
+    return saved;
   }, [activeControllerId, assignOutput, existingOutputId, hasActiveControllerContext]);
+
+  const canOpenAddDialog =
+    canConfigureDisplays &&
+    isRegistryLoaded &&
+    areControllerProfilesLoaded &&
+    mirrorSettings.ready &&
+    (isControllerView || isRegistryManager);
+  const isAddDialogBusy =
+    isAddingDisplay ||
+    Boolean(existingOutputId && isPending(activeControllerId, existingOutputId));
+  const openAddDialog = () => {
+    setAddDialogStep(isRegistryManager ? "create" : "choices");
+    setIsAddDialogOpen(true);
+  };
+  const closeAddDialog = () => {
+    if (isAddDialogBusy) return;
+    setIsAddDialogOpen(false);
+    setAddDialogStep("choices");
+  };
+  const createDisplay = async () => {
+    if (await handleAdd()) setIsAddDialogOpen(false);
+  };
+  const assignExistingDisplay = async () => {
+    if (await handleAssignExisting()) setIsAddDialogOpen(false);
+  };
 
   /**
    * Desktop only: open a real window for this display, optionally on a chosen
@@ -636,20 +673,43 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
   );
 
   return (
-    <div className="mx-auto flex w-full max-w-xl flex-col gap-3">
+    <div className="mx-auto flex w-full min-w-0 max-w-7xl flex-col gap-3">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-2xl font-semibold text-white">
+          {isRegistryManager ? "Church display registry" : "Displays"}
+        </h2>
+        <div className="flex items-center gap-2">
+          <Button
+            svg={Plus}
+            variant="secondary"
+            disabled={!canOpenAddDialog || isAddingDisplay}
+            onClick={openAddDialog}
+          >
+            Add display
+          </Button>
+          {isControllerView && (
+            <Menu
+              menuItems={[
+                {
+                  text: "Manage church display registry",
+                  to: "/controller/display-registry",
+                },
+              ]}
+              TriggeringButton={
+                <Button
+                  variant="tertiary"
+                  padding="p-1"
+                  svg={MoreHorizontal}
+                  aria-label="Display configuration actions"
+                />
+              }
+            />
+          )}
+        </div>
+      </header>
       <p className="text-sm text-gray-300">
         Add a display for each screen that needs its own content. A disabled display receives nothing.
       </p>
-      {isControllerView && (
-        <Button
-          component="link"
-          to="/controller/display-registry"
-          variant="tertiary"
-          className="self-start"
-        >
-          Manage church display registry
-        </Button>
-      )}
 
       {!isRegistryLoaded && (
         <p className="text-xs text-gray-400" role="status">
@@ -695,66 +755,20 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
           </div>
         )}
 
-        {isControllerView && (
-          <div className="rounded-md border border-white/12 bg-black/20 p-3">
-            <p className="text-sm font-semibold text-white">Assign an existing display</p>
-            <p className="mt-1 text-xs text-gray-300">
-              Add an existing church display to {activeControllerProfile.name}.
-            </p>
-            <div className="mt-2 flex flex-wrap items-end gap-2">
-              <Select
-                className="min-w-0 flex-1"
-                label="Existing display"
-                value={existingOutputId}
-                options={[
-                  { value: "", label: "Choose a display" },
-                  ...existingAssignmentCandidates.map((output) => {
-                    const sharedWith = getControllersClaimingOutput(
-                      controllerProfiles,
-                      output.id,
-                      activeControllerId,
-                    );
-                    return {
-                      value: output.id,
-                      label: `${output.name} · ${DISPLAY_OUTPUT_TYPE_LABELS[output.type]}${output.enabled ? "" : " · disabled"}${sharedWith.length ? ` · already assigned to ${sharedWith.map((profile) => profile.name).join(", ")}` : ""}`,
-                    };
-                  }),
-                ]}
-                onChange={setExistingOutputId}
-              />
-              <Button
-                onClick={() => void handleAssignExisting()}
-                disabled={
-                  !existingOutputId ||
-                  !canConfigureDisplays ||
-                  !areControllerProfilesLoaded ||
-                  !isRegistryLoaded ||
-                  isPending(activeControllerId, existingOutputId)
-                }
-              >
-                {isPending(activeControllerId, existingOutputId) ? "Assigning..." : "Assign existing"}
-              </Button>
-            </div>
-            {existingAssignmentCandidates.length === 0 && (
-              <p className="mt-2 text-xs text-gray-400">No eligible existing displays are available to assign.</p>
-            )}
-            {existingOutputId && getControllersClaimingOutput(controllerProfiles, existingOutputId, activeControllerId).length > 0 && (
-              <p className="mt-2 text-xs text-amber-200">
-                This display is shared. Both controllers can send to it; the last send wins.
-              </p>
-            )}
-          </div>
-        )}
-
         <DndContext onDragEnd={isRegistryManager ? handleDragEnd : undefined} sensors={sensors}>
           <SortableContext items={isRegistryManager ? pushOutputIds : []}>
-            <ul className="flex flex-col gap-2">
+            <div className="@container w-full min-w-0">
+            <ul className={cn(
+              "grid min-w-0 grid-cols-1 gap-3",
+              visibleOutputs.length > 1 && "@[760px]:grid-cols-2",
+            )}>
               {visibleOutputs.map((output) => (
                 <SortableDisplayOutputRow
                   key={output.id}
                   id={output.id}
                   name={output.name}
                   canReorder={canConfigureDisplays && isRegistryManager && isPushOutputType(output.type)}
+                  className={visibleOutputs.length === 1 ? "max-w-2xl" : undefined}
                 >
                   <div className="flex items-center gap-2">
                     <DisplayNameField
@@ -818,33 +832,44 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                         aria-label={`Copy screen link for ${output.name}`}
                         onClick={() => void handleCopyLink(output)}
                       />
-                      {!isBuiltInOutputId(output.id) && (
-                        <Button
-                          variant="tertiary"
-                          padding="p-1"
-                          svg={Trash2}
-                          aria-label={`Delete ${output.name} church-wide`}
-                          title="Delete display for the whole church"
-                          onClick={() => setDisplayPendingRemoval(output)}
-                        >
-                          Delete
-                        </Button>
-                      )}
-                      {isControllerView && isPushOutputType(output.type) && controllerOwnsOutput(activeControllerProfile, output.id) && (
-                        <Button
-                          variant="tertiary"
-                          className="text-xs"
-                          disabled={isPending(activeControllerId, output.id)}
-                          aria-label={`Remove ${output.name} from ${activeControllerProfile.name}`}
-                          onClick={() => void assignOutput(
-                            activeControllerId,
-                            output.id,
-                            false,
-                            `Couldn't remove ${output.name} from this controller. Check your connection and try again.`,
-                          )}
-                        >
-                          {isPending(activeControllerId, output.id) ? "Removing..." : "Remove from this controller"}
-                        </Button>
+                      {(!isBuiltInOutputId(output.id) || (
+                        isControllerView &&
+                        isPushOutputType(output.type) &&
+                        controllerOwnsOutput(activeControllerProfile, output.id)
+                      )) && (
+                        <Menu
+                          menuItems={[
+                            ...(!isBuiltInOutputId(output.id)
+                              ? [{
+                                  text: "Delete church-wide",
+                                  variant: "destructive" as const,
+                                  onClick: () => setDisplayPendingRemoval(output),
+                                }]
+                              : []),
+                            ...(isControllerView && isPushOutputType(output.type) && controllerOwnsOutput(activeControllerProfile, output.id)
+                              ? [{
+                                  text: isPending(activeControllerId, output.id)
+                                    ? "Removing..."
+                                    : "Remove from this controller",
+                                  disabled: isPending(activeControllerId, output.id),
+                                  onClick: () => void assignOutput(
+                                    activeControllerId,
+                                    output.id,
+                                    false,
+                                    `Couldn't remove ${output.name} from this controller. Check your connection and try again.`,
+                                  ),
+                                }]
+                              : []),
+                          ]}
+                          TriggeringButton={
+                            <Button
+                              variant="tertiary"
+                              padding="p-1"
+                              svg={MoreHorizontal}
+                              aria-label={`More options for ${output.name}`}
+                            />
+                          }
+                        />
                       )}
                     </div>
                   </div>
@@ -882,7 +907,11 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                         output.type,
                       );
                       return (
-                        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-white/10 pt-2">
+                        <div className="mt-2 space-y-2 border-t border-white/10 pt-2">
+                          <p className="text-xs font-semibold text-gray-200">
+                            Display defaults
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                           {SETTING_TOGGLES.filter((setting) =>
                             getApplicableSettingKeys(output.type).includes(
                               setting.key,
@@ -904,59 +933,60 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                               }
                             />
                           ))}
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-2">
                           {applicable.includes("clockFontSize") &&
                             resolved.showClock && (
-                              <>
-                                <Input
-                                  className="w-24"
-                                  type="number"
-                                  label="Clock size"
-                                  aria-label={`Clock size for ${output.name}`}
-                                  value={resolved.clockFontSize}
-                                  onChange={(value) =>
-                                    applyAndPersistDebounced(
-                                      setDisplayOutputSettings({
-                                        id: output.id,
-                                        settings: {
-                                          clockFontSize: Number(value),
-                                        },
-                                      }),
-                                      SETTING_SAVE_ERROR,
-                                    )
-                                  }
-                                />
-                              </>
+                              <Input
+                                className="min-w-0"
+                                type="number"
+                                label="Clock size"
+                                labelFontSize="text-xs"
+                                aria-label={`Clock size for ${output.name}`}
+                                value={resolved.clockFontSize}
+                                onChange={(value) =>
+                                  applyAndPersistDebounced(
+                                    setDisplayOutputSettings({
+                                      id: output.id,
+                                      settings: {
+                                        clockFontSize: Number(value),
+                                      },
+                                    }),
+                                    SETTING_SAVE_ERROR,
+                                  )
+                                }
+                              />
                             )}
                           {applicable.includes("timerFontSize") &&
                             resolved.showTimer && (
-                              <>
-                                <Input
-                                  className="w-24"
-                                  type="number"
-                                  label="Timer size"
-                                  aria-label={`Timer size for ${output.name}`}
-                                  value={resolved.timerFontSize}
-                                  onChange={(value) =>
-                                    applyAndPersistDebounced(
-                                      setDisplayOutputSettings({
-                                        id: output.id,
-                                        settings: {
-                                          timerFontSize: Number(value),
-                                        },
-                                      }),
-                                      SETTING_SAVE_ERROR,
-                                    )
-                                  }
-                                />
-                              </>
+                              <Input
+                                className="min-w-0"
+                                type="number"
+                                label="Timer size"
+                                labelFontSize="text-xs"
+                                aria-label={`Timer size for ${output.name}`}
+                                value={resolved.timerFontSize}
+                                onChange={(value) =>
+                                  applyAndPersistDebounced(
+                                    setDisplayOutputSettings({
+                                      id: output.id,
+                                      settings: {
+                                        timerFontSize: Number(value),
+                                      },
+                                    }),
+                                    SETTING_SAVE_ERROR,
+                                  )
+                                }
+                              />
                             )}
                           {applicable.includes("transitionDurationMs") && (
                             <Input
-                              className="w-28"
+                              className="min-w-0"
                               type="number"
                               min={0}
                               max={3000}
                               label="Transition (ms)"
+                              labelFontSize="text-xs"
                               aria-label={`Transition duration for ${output.name}`}
                               value={resolved.transitionDurationMs}
                               onChange={(value) =>
@@ -975,11 +1005,12 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                           {applicable.includes("localVideoVolume") &&
                             resolved.localVideoAudioEnabled && (
                               <Input
-                                className="w-24"
+                                className="min-w-0"
                                 type="number"
                                 min={0}
                                 max={100}
                                 label="Video volume"
+                                labelFontSize="text-xs"
                                 aria-label={`Video volume for ${output.name}`}
                                 value={resolved.localVideoVolume}
                                 onChange={(value) =>
@@ -995,6 +1026,7 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                                 }
                               />
                             )}
+                          </div>
                         </div>
                       );
                     })()}
@@ -1012,50 +1044,143 @@ const DisplayOutputsPanel = ({ scope = "controller" }: DisplayOutputsPanelProps)
                     onChanged={refreshScreens}
                   />
 
-                  <p className="mt-2 truncate text-xs text-gray-400">
-                    {getScreenPath(output)}
-                  </p>
                 </SortableDisplayOutputRow>
               ))}
             </ul>
+            </div>
           </SortableContext>
         </DndContext>
 
         {visibleOutputs.length === 0 && isControllerView && (
           <p className="rounded-md border border-dashed border-white/20 px-3 py-5 text-center text-sm text-gray-300">
-            No displays are assigned to {activeControllerProfile.name} yet. Add a display or assign an existing one below.
+            No displays are assigned to {activeControllerProfile.name} yet. Choose Add display to create a display or use one from the church registry.
           </p>
         )}
-
-        <div className="rounded-md border border-white/12 bg-black/20 p-3">
-          <p className="text-sm font-semibold text-white">Add a display</p>
-          <p className="mt-1 text-xs text-gray-300">
-            {isControllerView
-              ? "Open the screen link on that machine to point it at the new display."
-              : "New displays added here stay unassigned until a controller adds them."}
-          </p>
-          <div className="mt-2 flex flex-wrap items-end gap-2">
+      </fieldset>
+      <Modal
+        isOpen={isAddDialogOpen}
+        onClose={closeAddDialog}
+        title="Add display"
+        description={isRegistryManager
+          ? "Create a church display. It will stay unassigned until a controller adds it."
+          : `Create a new display for ${activeControllerProfile.name}, or use one from the church registry.`}
+        size="sm"
+        busy={isAddDialogBusy}
+        contentPadding="p-4"
+      >
+        {addDialogStep === "choices" ? (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Button
+              svg={Plus}
+              variant="secondary"
+              className="justify-center"
+              onClick={() => setAddDialogStep("create")}
+            >
+              Create new
+            </Button>
+            {isControllerView && (
+              <Button
+                svg={Link2}
+                variant="tertiary"
+                className="justify-center"
+                onClick={() => setAddDialogStep("existing")}
+              >
+                Use existing
+              </Button>
+            )}
+          </div>
+        ) : addDialogStep === "create" ? (
+          <div className="flex flex-col gap-3">
             <Select
-              className="w-40"
+              className="w-full"
               label="Type"
               value={newType}
               options={TYPE_OPTIONS}
+              disabled={isAddDialogBusy}
               onChange={(value) => setNewType(value as DisplayOutputType)}
             />
             <Input
-              className="min-w-0 flex-1"
+              className="w-full"
               label="Name"
               aria-label="New display name"
               value={newName}
               placeholder="Lobby"
+              disabled={isAddDialogBusy}
               onChange={(value) => setNewName(String(value))}
             />
-            <Button onClick={() => void handleAdd()} disabled={!areControllerProfilesLoaded || !mirrorSettings.ready || isAddingDisplay || (!isControllerView && !isRegistryManager)}>
-              {isAddingDisplay ? "Adding..." : "Add"}
-            </Button>
+            {isRegistryManager && (
+              <p className="text-xs text-gray-300">
+                This display will stay unassigned until a controller adds it.
+              </p>
+            )}
+            <div className="flex justify-between gap-2">
+              {!isRegistryManager ? (
+                <Button
+                  variant="tertiary"
+                  disabled={isAddDialogBusy}
+                  onClick={() => setAddDialogStep("choices")}
+                >
+                  Back
+                </Button>
+              ) : <span />}
+              <Button
+                disabled={!newName.trim() || !canOpenAddDialog || isAddDialogBusy}
+                onClick={() => void createDisplay()}
+              >
+                {isAddingDisplay ? "Adding..." : "Create display"}
+              </Button>
+            </div>
           </div>
-        </div>
-      </fieldset>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <Select
+              className="w-full"
+              label="Existing display"
+              value={existingOutputId}
+              options={[
+                { value: "", label: "Choose a display" },
+                ...existingAssignmentCandidates.map((output) => {
+                  const sharedWith = getControllersClaimingOutput(
+                    controllerProfiles,
+                    output.id,
+                    activeControllerId,
+                  );
+                  return {
+                    value: output.id,
+                    label: `${output.name} · ${DISPLAY_OUTPUT_TYPE_LABELS[output.type]}${output.enabled ? "" : " · disabled"}${sharedWith.length ? ` · already assigned to ${sharedWith.map((profile) => profile.name).join(", ")}` : ""}`,
+                  };
+                }),
+              ]}
+              disabled={!canOpenAddDialog || isAddDialogBusy || existingAssignmentCandidates.length === 0}
+              onChange={setExistingOutputId}
+            />
+            {existingAssignmentCandidates.length === 0 ? (
+              <p className="text-xs text-gray-400">
+                No eligible existing displays are available to assign.
+              </p>
+            ) : existingOutputId && getControllersClaimingOutput(controllerProfiles, existingOutputId, activeControllerId).length > 0 ? (
+              <p className="text-xs text-amber-200">
+                This display is shared. Both controllers can send to it; the last send wins.
+              </p>
+            ) : null}
+            <div className="flex justify-between gap-2">
+              <Button
+                variant="tertiary"
+                disabled={isAddDialogBusy}
+                onClick={() => setAddDialogStep("choices")}
+              >
+                Back
+              </Button>
+              <Button
+                disabled={!existingOutputId || !canOpenAddDialog || isAddDialogBusy}
+                onClick={() => void assignExistingDisplay()}
+              >
+                {isPending(activeControllerId, existingOutputId) ? "Assigning..." : "Use existing"}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
       {displayPendingRemoval && (
         <DeleteModal
           isOpen

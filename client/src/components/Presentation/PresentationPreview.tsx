@@ -62,6 +62,8 @@ type PresentationPreviewProps = {
   /** The last known hidden state is being retained without a fresh connection. */
   contentHiddenUnconfirmed?: boolean;
   contentHiddenUnconfirmedLabel?: "Offline" | "Syncing";
+  /** Optional fixed height for the title bar in compact nested previews. */
+  previewHeaderClassName?: string;
   /** Multiplier for DisplayWindow width (vw). Default 1; use 2 for double-size previews. */
   previewScale?: number;
   /**
@@ -112,6 +114,7 @@ const PresentationPreview = ({
   showContentHiddenIndicator = false,
   contentHiddenUnconfirmed = false,
   contentHiddenUnconfirmedLabel = "Offline",
+  previewHeaderClassName,
   previewScale = 1,
   fillWidth = false,
   centerPreview = false,
@@ -455,6 +458,7 @@ const PresentationPreview = ({
                   minimalHeader
                     ? "flex items-center justify-center"
                     : "grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2",
+                  previewHeaderClassName,
                 )}
               >
                 <span

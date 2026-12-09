@@ -9,6 +9,7 @@ type SortableDisplayOutputRowProps = {
   name: string;
   children: ReactNode;
   canReorder?: boolean;
+  className?: string;
 };
 
 /**
@@ -23,6 +24,7 @@ const SortableDisplayOutputRow = ({
   name,
   children,
   canReorder = true,
+  className,
 }: SortableDisplayOutputRowProps) => {
   const {
     attributes,
@@ -38,7 +40,8 @@ const SortableDisplayOutputRow = ({
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
       className={cn(
-        "flex items-start gap-2 rounded-md border border-white/12 bg-black/30 p-3",
+        "flex min-w-0 w-full items-start gap-2 rounded-md border border-white/12 bg-black/30 p-3",
+        className,
         isDragging && "opacity-60",
       )}
     >

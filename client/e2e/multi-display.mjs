@@ -37,6 +37,9 @@ const captureViewportScreenshot = async (page, target, path, runtime) => {
     animations: "disabled",
   });
 };
+const waitForLayoutFrames = (page) => page.evaluate(
+  () => new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame))),
+);
 const waitForVisibleDisplayText = async (page, stage, expectedText, runtime) => {
   const text = stage
     .locator(".display-box-text, .monitor-display-box-text")
@@ -256,18 +259,85 @@ try {
       await page.getByRole("button", { name: "Open display configuration" }).click();
       const configuration = page.getByTestId("display-configuration");
       const tvsRow = configuration.getByLabel("Name for TVs").locator("xpath=ancestor::li[1]");
-      await tvsRow.getByRole("combobox", { name: "Mirror source" }).click();
-      await page.getByRole("option", { name: "Stage" }).click();
+      const tv2Row = configuration.getByLabel("Name for TV2").locator("xpath=ancestor::li[1]");
+      for (const row of [tvsRow, tv2Row]) {
+        await row.getByRole("combobox", { name: "Mirror source" }).click();
+        await page.getByRole("option", { name: "Stage" }).click();
+      }
       await page.waitForFunction(async (runtimeName) => {
         const settings = await window.__multiDisplayReadRemote(`churches/multi-display-${runtimeName}-fixture/data/displayMirrorSettings`);
-        return settings?.out_tvs?.sourceIds?.[0] === "monitor" && settings.out_tvs.sourceIds.length === 1;
+        return settings?.out_tvs?.sourceIds?.[0] === "monitor" && settings.out_tvs.sourceIds.length === 1 &&
+          settings?.out_tv2?.sourceIds?.[0] === "monitor" && settings.out_tv2.sourceIds.length === 1;
       }, runtime.toLowerCase());
+
+      const outputRows = [tvsRow, tv2Row];
+      const measureRows = async () => Promise.all(outputRows.map(async (row) => {
+        const box = await row.boundingBox();
+        assert.ok(box, `${runtime}: display card has a measured layout box`);
+        return box;
+      }));
+      await page.setViewportSize({ width: 1280, height: 900 });
+      const desktopRows = await measureRows();
+      assert.ok(Math.abs(desktopRows[0].y - desktopRows[1].y) < 2 && desktopRows[1].x > desktopRows[0].x, `${runtime}: wide workspace places display cards in two columns`);
+      await page.setViewportSize({ width: 768, height: 1024 });
+      const tabletRows = await measureRows();
+      assert.ok(Math.abs(tabletRows[0].x - tabletRows[1].x) < 2 && tabletRows[1].y > tabletRows[0].y, `${runtime}: narrower workspace stacks display cards in one column`);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${runtime}: responsive display configuration has no horizontal overflow`);
+      if (screenshotDirectory && runtime === "Chromium") {
+        await configuration.screenshot({ path: join(screenshotDirectory, `${runtime.toLowerCase()}-display-cards-tablet.png`) });
+      }
+      await page.setViewportSize({ width: 1280, height: 900 });
+      if (screenshotDirectory && runtime === "Chromium") {
+        await configuration.screenshot({ path: join(screenshotDirectory, `${runtime.toLowerCase()}-display-cards-desktop.png`) });
+      }
+
+      // A single card is capped even when the container can hold two columns.
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({ type: "controllerProfiles/setControllerProfileOutputs", payload: { id: "controller_tvs", outputIds: ["out_tvs"] } });
+      });
+      await page.getByLabel("Name for TV2").waitFor({ state: "detached" });
+      const singleCard = await configuration.getByLabel("Name for TVs").locator("xpath=ancestor::li[1]").boundingBox();
+      assert.ok(singleCard && singleCard.width <= 673 && singleCard.width < desktopRows[1].x - desktopRows[0].x + desktopRows[0].width, `${runtime}: one display card stays capped instead of stretching across the workspace`);
+      await page.evaluate(() => {
+        window.__multiDisplayStore.dispatch({ type: "controllerProfiles/setControllerProfileOutputs", payload: { id: "controller_tvs", outputIds: ["out_tvs", "out_tv2"] } });
+      });
+      await page.getByLabel("Name for TV2").waitFor();
+
       await page.getByRole("button", { name: "Close display configuration" }).click();
 
+      const destinationCard = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TVs$/ }).locator("xpath=ancestor::section[1]");
+      const tv2Card = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TV2$/ }).locator("xpath=ancestor::section[1]");
       const mirrorAction = page.getByRole("button", { name: /^Mirror Stage/ });
+      assert.equal(await mirrorAction.count(), 2, `${runtime}: both configured destinations have an independent mirror action`);
+      const tv2MirrorAction = tv2Card.getByRole("button", { name: "Mirror Stage" });
+      const tv2Expand = tv2Card.getByRole("button", { name: "Expand mirror display preview" });
+      await tv2MirrorAction.click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "monitor");
+      assert.equal(await tv2Expand.getAttribute("aria-expanded"), "false", `${runtime}: starting a mirror keeps the other destination's preview collapsed`);
+      assert.equal(await tv2Card.getByRole("heading", { name: "Mirror source: Stage", exact: true }).count(), 0, `${runtime}: collapsed mirroring destination does not mount a secondary source preview`);
+
+      const collapsedAction = destinationCard.getByRole("button", { name: "Mirror Stage" });
+      const collapsedExpand = destinationCard.getByRole("button", { name: "Expand mirror display preview" });
+      assert.equal(await collapsedExpand.getAttribute("aria-expanded"), "false", `${runtime}: mirror previews start collapsed`);
+      const collapsedHeight = (await destinationCard.boundingBox())?.height;
+      assert.ok(collapsedHeight, `${runtime}: collapsed destination card has a measurable height`);
+      await collapsedAction.click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "monitor");
+      assert.equal(await destinationCard.getByRole("button", { name: "Expand mirror display preview" }).getAttribute("aria-expanded"), "false", `${runtime}: starting mirroring does not expand the destination preview`);
+      assert.equal(await destinationCard.getByTestId("mirror-secondary-preview-out_tvs").count(), 0, `${runtime}: collapsed mirroring reserves no secondary preview region`);
+      const mirroredCollapsedHeight = (await destinationCard.boundingBox())?.height;
+      assert.ok(mirroredCollapsedHeight && Math.abs(mirroredCollapsedHeight - collapsedHeight) < 2, `${runtime}: collapsed independent and mirroring card heights match`);
+      await destinationCard.getByRole("button", { name: "Stop mirroring" }).click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "");
+      const stoppedCollapsedHeight = (await destinationCard.boundingBox())?.height;
+      assert.ok(stoppedCollapsedHeight && Math.abs(stoppedCollapsedHeight - collapsedHeight) < 2, `${runtime}: stopping mirroring leaves collapsed card height unchanged`);
+
+      await destinationCard.getByRole("button", { name: "Expand mirror display preview" }).click();
+      // TV2 already follows this source while its own secondary preview is
+      // collapsed. TVs must still render its source in its own expanded region.
       const sourceTitle = page.getByRole("heading", { name: "Mirror source: Stage", exact: true });
       await sourceTitle.waitFor();
-      await mirrorAction.waitFor();
+      await collapsedAction.waitFor();
       const sourceCard = sourceTitle.locator("xpath=ancestor::section[1]");
       const sourceStage = sourceCard.locator("[data-testid='content-hidden-preview-stage'] .aspect-video").first();
       const nextSlide = sourceCard.getByTestId("monitor-next-slide-layout");
@@ -289,19 +359,21 @@ try {
       };
       if (screenshotDirectory) {
         await page.setViewportSize({ width: 1280, height: 900 });
-        await captureViewportScreenshot(page, sourceCard, join(screenshotDirectory, `${runtime.toLowerCase()}-real-source-desktop.png`), runtime);
+        await captureViewportScreenshot(page, destinationCard, join(screenshotDirectory, `${runtime.toLowerCase()}-real-source-desktop.png`), runtime);
       }
       await sourceMetrics();
       await page.setViewportSize({ width: 768, height: 1024 });
-      await sourceCard.scrollIntoViewIfNeeded();
+      await destinationCard.scrollIntoViewIfNeeded();
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${runtime}: real source preview fits the narrow controller width`);
       await sourceMetrics();
       if (screenshotDirectory) {
-        await captureViewportScreenshot(page, sourceCard, join(screenshotDirectory, `${runtime.toLowerCase()}-real-source-narrow.png`), runtime);
+        await captureViewportScreenshot(page, destinationCard, join(screenshotDirectory, `${runtime.toLowerCase()}-real-source-narrow.png`), runtime);
       }
 
       await page.setViewportSize({ width: 1280, height: 900 });
-      await mirrorAction.click();
+      await waitForLayoutFrames(page);
+      const expandedHeight = (await destinationCard.boundingBox())?.height;
+      await collapsedAction.click();
       await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "monitor");
       const stagedTitle = page.getByRole("heading", { name: "Staged for TVs", exact: true });
       await stagedTitle.waitFor();
@@ -316,6 +388,9 @@ try {
       assert.ok(Math.abs((stagedBox.x + stagedBox.width / 2) - (stagedTitleBox.x + stagedTitleBox.width / 2)) < 2, `${runtime}: staged preview title is centered over its stage`);
       await waitForVisibleDisplayText(page, stagedStage, "TVs staged message", runtime);
       assert.match(await stagedStage.innerText(), /TVs staged message/, `${runtime}: real staged preview shows the destination's independent content`);
+      await waitForLayoutFrames(page);
+      const mirroredExpandedHeight = (await destinationCard.boundingBox())?.height;
+      assert.ok(expandedHeight && mirroredExpandedHeight && Math.abs(expandedHeight - mirroredExpandedHeight) < 2, `${runtime}: expanded independent and mirroring card heights match`);
       if (screenshotDirectory) {
         await captureViewportScreenshot(page, stagedSection, join(screenshotDirectory, `${runtime.toLowerCase()}-real-staged-desktop.png`), runtime);
       }
@@ -328,13 +403,16 @@ try {
         await captureViewportScreenshot(page, stagedSection, join(screenshotDirectory, `${runtime.toLowerCase()}-real-staged-narrow.png`), runtime);
       }
       await page.setViewportSize({ width: 1280, height: 900 });
-      await page.getByRole("button", { name: "Stop mirroring" }).click();
+      await destinationCard.getByRole("button", { name: "Stop mirroring" }).click();
       await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tvs?.followingOutputId === "");
       assert.equal(await sourceTitle.isVisible(), true, `${runtime}: source preview returns after Stop`);
       assert.equal(await stagedTitle.isVisible(), false, `${runtime}: staged preview hides after Stop`);
       assert.deepEqual(errors, [], `${runtime}: no browser runtime errors during real preview layout`);
       return;
     }
+    await tvs.getByRole("button", { name: "Expand mirror display preview" }).click();
+    const sourcePreview = tvs.getByTestId("preview-Mirror source: Sanctuary");
+    await sourcePreview.waitFor();
     if (screenshotDirectory) {
       await page.setViewportSize({ width: 1280, height: 900 });
       await captureViewportScreenshot(page, tvs, join(screenshotDirectory, `${runtime.toLowerCase()}-mirror-source-preview-desktop.png`), runtime);
@@ -342,8 +420,6 @@ try {
       await captureViewportScreenshot(page, tvs, join(screenshotDirectory, `${runtime.toLowerCase()}-mirror-source-preview-narrow.png`), runtime);
       await page.setViewportSize({ width: 1280, height: 900 });
     }
-    const sourcePreview = tvs.getByTestId("preview-Mirror source: Sanctuary");
-    await sourcePreview.waitFor();
     const sourceFrame = tvs.getByTestId("mirror-preview-frame").first();
     const [sourceBox, sourceFrameBox] = await Promise.all([
       sourcePreview.boundingBox(),
@@ -449,6 +525,10 @@ try {
       "Sanctuary message",
       `${runtime}: mirror renders the configured source; local=${JSON.stringify(await page.evaluate(() => window.__multiDisplayStore.getState().presentation.outputs))}`,
     );
+    const tv2ExpandPreview = tv2.getByRole("button", { name: "Expand mirror display preview" });
+    assert.equal(await tv2ExpandPreview.getAttribute("aria-expanded"), "false", `${runtime}: mirroring leaves TV2's secondary preview collapsed`);
+    assert.equal(await page.getByTestId("preview-Staged for TV2").count(), 0, `${runtime}: collapsed mirroring does not mount a secondary preview`);
+    await tv2ExpandPreview.click();
     assert.equal(await page.getByTestId("preview-Staged for TV2").getAttribute("data-info-name"), "TV2 staged message", `${runtime}: destination staging stays independent`);
     const mirroredState = await page.evaluate((path) => window.__multiDisplayReadRemote(path), presentationOutputsPath);
     assert.equal(
@@ -557,6 +637,10 @@ try {
     assert.match(await monitorSurface.innerText(), /Sanctuary message/, `${runtime}: monitor physically renders the projector source content`);
     assert.equal(await page.getByTestId("preview-Stage").getAttribute("data-rendering-output-id"), "projector", `${runtime}: the effective monitor preview identifies the projector as renderer`);
     assert.equal(await page.getByTestId("preview-Stage").getAttribute("data-render-mode"), "effective", `${runtime}: the main monitor preview is effective`);
+    const stageExpandPreview = stagePreview.getByRole("button", { name: "Expand mirror display preview" });
+    assert.equal(await stageExpandPreview.getAttribute("aria-expanded"), "false", `${runtime}: mirroring leaves the stage's secondary preview collapsed`);
+    assert.equal(await page.getByTestId("preview-Staged for Stage").count(), 0, `${runtime}: collapsed stage preview does not mount staged content`);
+    await stageExpandPreview.click();
     assert.equal(await page.getByTestId("preview-Staged for Stage").getAttribute("data-rendering-output-id"), "monitor", `${runtime}: the independently staged monitor preview keeps its own renderer`);
     assert.equal(await page.getByTestId("preview-Staged for Stage").getAttribute("data-render-mode"), "independent", `${runtime}: the staged monitor preview is independent`);
     await stagePreview.getByRole("button", { name: "Stop mirroring" }).click();
@@ -579,12 +663,14 @@ try {
     assert.equal(await displayConfiguration.getByLabel("Name for TV2").count(), 1, `${runtime}: Displays opens filtered to the active controller's TV2`);
     assert.equal(await displayConfiguration.getByLabel("Name for Sanctuary").count(), 0, `${runtime}: the initial view hides another controller's display`);
     assert.equal(await displayConfiguration.getByRole("radio").count(), 0, `${runtime}: controller display settings have no scope selector`);
-    await displayConfiguration.getByRole("link", { name: "Manage church display registry" }).click();
+    await displayConfiguration.getByRole("button", { name: "Display configuration actions" }).click();
+    await page.getByRole("menuitem", { name: "Manage church display registry" }).click();
     await displayConfiguration.getByRole("heading", { name: "Church display registry" }).waitFor();
     assert.equal(await displayConfiguration.getByLabel("Name for Sanctuary").count(), 1, `${runtime}: registry manager exposes another controller's display`);
     assert.match(await displayConfiguration.innerText(), /Foyer Board/, `${runtime}: registry manager includes pull displays`);
-    await displayConfiguration.getByLabel("New display name").fill("Registry Lobby");
-    await displayConfiguration.getByRole("button", { name: "Add", exact: true }).click();
+    await displayConfiguration.getByRole("button", { name: "Add display" }).click();
+    await page.getByLabel("New display name").fill("Registry Lobby");
+    await page.getByRole("button", { name: "Create display" }).click();
     await page.waitForFunction(() => window.__multiDisplayStore.getState().displayOutputs.list.some((output) => output.name === "Registry Lobby"));
     assert.equal(await page.evaluate(() => {
       const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Registry Lobby");
@@ -592,25 +678,32 @@ try {
     }), false, `${runtime}: a display created in the church registry stays unassigned`);
     await displayConfiguration.getByRole("link", { name: "Back to controller displays" }).click();
 
-    const existingDisplay = displayConfiguration.getByRole("combobox", { name: "Existing display" });
+    await displayConfiguration.getByRole("button", { name: "Add display" }).click();
+    await page.getByRole("button", { name: "Use existing" }).click();
+    const existingDisplay = page.getByRole("combobox", { name: "Existing display" });
     await existingDisplay.click();
     await page.getByRole("option", { name: /Registry Lobby.*Projector/ }).click();
-    await displayConfiguration.getByRole("button", { name: "Assign existing" }).click();
+    await page.getByRole("button", { name: "Use existing" }).click();
     await page.waitForFunction(() => {
       const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Registry Lobby");
       return output && window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes(output.id);
     });
-    await existingDisplay.click();
+    await displayConfiguration.getByRole("button", { name: "Add display" }).click();
+    await page.getByRole("button", { name: "Use existing" }).click();
+    await page.getByRole("combobox", { name: "Existing display" }).click();
     await page.getByRole("option", { name: /Sanctuary.*Projector/ }).click();
-    await displayConfiguration.getByRole("button", { name: "Assign existing" }).click();
+    assert.equal(await page.getByText(/This display is shared/).isVisible(), true, `${runtime}: assigning a shared display explains last-send-wins behavior`);
+    await page.getByRole("button", { name: "Use existing" }).click();
     await page.waitForFunction(() => window.__multiDisplayStore.getState().controllerProfiles.list.find((profile) => profile.id === "controller_tvs")?.outputIds.includes("projector"));
     assert.equal(await displayConfiguration.getByLabel("Name for Sanctuary").count(), 1, `${runtime}: assigning an existing display adds one row`);
     assert.ok(await page.evaluate(() => window.__multiDisplayStore.getState().displayOutputs.list.some((output) => output.id === "projector")), `${runtime}: assignment keeps the church-wide display intact`);
 
-    const newDisplayName = displayConfiguration.getByLabel("New display name");
+    await displayConfiguration.getByRole("button", { name: "Add display" }).click();
+    await page.getByRole("button", { name: "Create new" }).click();
+    const newDisplayName = page.getByLabel("New display name");
     await newDisplayName.fill("Lobby Extra");
-    assert.equal(await displayConfiguration.getByRole("group", { name: "Initial controller assignment" }).count(), 0, `${runtime}: creation has no multi-controller assignment editor`);
-    await displayConfiguration.getByRole("button", { name: "Add", exact: true }).click();
+    assert.equal(await page.getByRole("group", { name: "Initial controller assignment" }).count(), 0, `${runtime}: creation has no multi-controller assignment editor`);
+    await page.getByRole("button", { name: "Create display" }).click();
     await page.waitForFunction(() => window.__multiDisplayStore.getState().displayOutputs.list.some((output) => output.name === "Lobby Extra"));
     await page.waitForFunction(() => {
       const output = window.__multiDisplayStore.getState().displayOutputs.list.find((candidate) => candidate.name === "Lobby Extra");
@@ -624,8 +717,10 @@ try {
     assert.equal(newDisplay?.configured, true, `${runtime}: the new display persists an explicit mirror configuration`);
     assert.deepEqual(newDisplay?.sourceIds ?? [], [], `${runtime}: the explicit configuration has no allowed sources`);
     assert.equal(newDisplay?.preferredSourceId, "", `${runtime}: the empty configuration has no preferred source`);
-    await page.waitForFunction(() => document.querySelector('[data-testid="display-configuration"] input[aria-label="New display name"]')?.value === "");
-    assert.equal(await displayConfiguration.getByRole("link", { name: "Manage church display registry" }).count(), 1, `${runtime}: controller settings retain a path to unassigned-display management`);
+    await page.getByLabel("New display name").waitFor({ state: "detached" });
+    await displayConfiguration.getByRole("button", { name: "Display configuration actions" }).click();
+    assert.equal(await page.getByRole("menuitem", { name: "Manage church display registry" }).count(), 1, `${runtime}: controller settings retain a path to unassigned-display management`);
+    await page.keyboard.press("Escape");
     const tv2SettingsRow = displayConfiguration.getByLabel("Name for TV2").locator("xpath=ancestor::li[1]");
     assert.equal((await tv2SettingsRow.getByRole("combobox", { name: "Mirror source" }).innerText()).trim(), "TVs", `${runtime}: the configured source persists as one selected choice`);
     await page.setViewportSize({ width: 768, height: 1024 });
@@ -651,13 +746,16 @@ try {
     await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.out_tv2?.followingOutputId === "out_tvs");
     await page.waitForFunction(() => document.querySelector('[data-testid="preview-TV2"]')?.getAttribute("data-rendering-output-id") === "out_tvs");
     assert.equal(await page.getByTestId("preview-TV2").getAttribute("data-render-mode"), "effective", `${runtime}: live TV2 preview uses effective rendering identity`);
+    const tv2PreviewToggle = tv2.getByRole("button", { name: /Expand mirror display preview|Collapse mirror display preview/ });
+    if (await tv2PreviewToggle.getAttribute("aria-expanded") === "false") await tv2PreviewToggle.click();
     assert.equal(await page.getByTestId("preview-Staged for TV2").getAttribute("data-rendering-output-id"), "out_tv2", `${runtime}: staged TV2 preview keeps its own rendering identity`);
     assert.equal(await page.getByTestId("preview-Staged for TV2").getAttribute("data-render-mode"), "independent", `${runtime}: staged TV2 preview is independent while mirroring`);
     assert.equal(await tv2Surface.getByTestId("projector-clock-timer").count(), 0, `${runtime}: TV2 adopts the source's hidden clock and timer settings`);
 
     await page.getByRole("button", { name: "Open display configuration" }).click();
     const tvsRow = displayConfiguration.getByLabel("Name for TVs").locator("xpath=ancestor::li[1]");
-    await tvsRow.getByRole("button", { name: "Delete TVs church-wide" }).click();
+    await tvsRow.getByRole("button", { name: "More options for TVs" }).click();
+    await page.getByRole("menuitem", { name: "Delete church-wide" }).click();
     const deleteDialog = page.getByRole("dialog", { name: "Delete display church-wide" });
     await deleteDialog.getByRole("button", { name: "Delete display" }).click();
     await page.waitForFunction(() => !window.__multiDisplayStore.getState().displayOutputs.list.some((output) => output.id === "out_tvs"));

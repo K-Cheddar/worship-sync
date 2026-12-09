@@ -35,6 +35,7 @@ const MirrorDisplayPreview = ({
     fillWidth: true,
     centerPreview: true,
     isVisible,
+    previewHeaderClassName: "h-7 min-h-7",
   };
 
   return (

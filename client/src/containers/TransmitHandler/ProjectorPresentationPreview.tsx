@@ -28,6 +28,7 @@ type ProjectorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  previewHeaderClassName?: string;
   /** Which content owner this preview represents. */
   renderMode?: DisplayRenderMode;
 };
@@ -46,6 +47,7 @@ const ProjectorPresentationPreview = memo(
     outputId = "projector",
     name = "Projector",
     footer,
+    previewHeaderClassName,
     renderMode = "effective",
   }: ProjectorPresentationPreviewProps) => {
     const renderIdentity = useSelector((state) =>
@@ -74,6 +76,7 @@ const ProjectorPresentationPreview = memo(
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
         renderIdentity={renderIdentity}
         prevInfo={prevInfo}

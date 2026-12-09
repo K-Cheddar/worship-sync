@@ -118,9 +118,11 @@ const DisplayScreensSection = ({
   );
 
   return (
-    <div className="mt-2 border-t border-white/10 pt-2">
-      <p className="text-xs font-semibold text-gray-200">Screens</p>
-      <p className="text-[11px] text-gray-400">
+    <details className="mt-2 border-t border-white/10 pt-2">
+      <summary className="cursor-pointer text-xs font-semibold text-gray-200">
+        Screen-specific settings ({screens.length + Number(Boolean(localScreen))})
+      </summary>
+      <p className="mt-1 text-[11px] text-gray-400">
         Paired devices showing this display. Settings here apply to that screen
         only.
       </p>
@@ -251,7 +253,7 @@ const DisplayScreensSection = ({
           );
         })}
       </ul>
-    </div>
+    </details>
   );
 };
 

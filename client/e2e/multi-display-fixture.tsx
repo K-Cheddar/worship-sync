@@ -360,8 +360,7 @@ const FixtureApp = () => {
                 {showDisplayConfiguration && (
                   <section data-testid="display-configuration" aria-label="Display configuration">
                     {isRegistryManager && (
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <h2>Church display registry</h2>
+                      <div className="mb-2 flex justify-end gap-2">
                         <Link to="/controller/displays">Back to controller displays</Link>
                       </div>
                     )}

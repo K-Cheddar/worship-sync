@@ -29,6 +29,7 @@ type MonitorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  previewHeaderClassName?: string;
   /** Which content owner this preview represents. */
   renderMode?: DisplayRenderMode;
 };
@@ -47,6 +48,7 @@ const MonitorPresentationPreview = memo(
     outputId = "monitor",
     name = "Monitor",
     footer,
+    previewHeaderClassName,
     renderMode = "effective",
   }: MonitorPresentationPreviewProps) => {
     const renderIdentity = useSelector((state) =>
@@ -71,6 +73,7 @@ const MonitorPresentationPreview = memo(
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
         renderIdentity={renderIdentity}
         prevInfo={prevInfo}

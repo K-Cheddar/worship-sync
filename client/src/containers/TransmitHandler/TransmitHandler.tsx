@@ -172,18 +172,6 @@ const TransmitHandler = ({
     controllerProfile.id,
     followingOutputIdByOutputId,
   ]);
-  const sourcePreviewOwnerById = useMemo(() => {
-    const visibleIds = new Set(visibleOutputs.map((output) => output.id));
-    const owners: Record<string, string> = {};
-    for (const output of visibleOutputs) {
-      const sourceId = mirrorSettingByOutputId[output.id]?.sourceIds[0];
-      if (sourceId && !visibleIds.has(sourceId) && !owners[sourceId]) {
-        owners[sourceId] = output.id;
-      }
-    }
-    return owners;
-  }, [visibleOutputs, mirrorSettingByOutputId]);
-
   // The overlay controller's focused header acts on the first stream output it
   // shows; per-stream control lives on each tile below it.
   const primaryStreamOutput = visibleOutputs.find(
@@ -559,14 +547,8 @@ const TransmitHandler = ({
               const sourceOutput = displayOutputs.find(
                 (candidate) => candidate.id === sourceOutputId,
               );
-              const sourceIsVisible = visibleOutputs.some(
-                (candidate) => candidate.id === sourceOutputId,
-              );
-              const sourcePreviewOwnerId = sourcePreviewOwnerById[sourceOutputId];
               const sourcePreview =
-                sourceOutput &&
-                !sourceIsVisible &&
-                sourcePreviewOwnerId === output.id ? (
+                sourceOutput ? (
                   <MirrorDisplayPreview
                     output={sourceOutput}
                     name={`Mirror source: ${sourceOutput.name}`}
@@ -576,11 +558,6 @@ const TransmitHandler = ({
                     isVisible={isPreviewActive}
                   />
                 ) : undefined;
-              const sourcePreviewLocation = sourceIsVisible
-                ? sourceOutput?.name
-                : sourceOutput && sourcePreviewOwnerId !== output.id
-                  ? `the ${sourceOutput.name} preview above`
-                  : undefined;
               const stagedPreview = (
                 <MirrorDisplayPreview
                   output={output}
@@ -597,7 +574,6 @@ const TransmitHandler = ({
                   controllerId={controllerProfile.id}
                   sourceOutputId={sourceOutputId}
                   sourcePreview={sourcePreview}
-                  sourcePreviewLocation={sourcePreviewLocation}
                   stagedPreview={stagedPreview}
                   previewsActive={isPreviewActive}
                 />

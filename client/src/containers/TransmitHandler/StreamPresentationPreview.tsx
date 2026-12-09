@@ -32,6 +32,7 @@ type StreamPresentationPreviewProps = {
   showFocusedStreamControls: boolean;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  previewHeaderClassName?: string;
   /** Render this display's staged slot instead of its mirrored source. */
   renderMode?: DisplayRenderMode;
 };
@@ -52,6 +53,7 @@ const StreamPresentationPreview = memo(
     outputId = "stream",
     name = "Stream",
     footer,
+    previewHeaderClassName,
     renderMode = "effective",
   }: StreamPresentationPreviewProps) => {
     const globalInfo = useContext(GlobalInfoContext);
@@ -86,6 +88,7 @@ const StreamPresentationPreview = memo(
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
         renderIdentity={renderIdentity}
         prevInfo={prevInfo}
