@@ -1,6 +1,8 @@
 # Duplicated PouchDB revision tree investigation
 
-**Status: investigation complete for the supplied metadata; production recovery remains unproven.** Work is on `hotfix/local-revision-tree-recovery`, based on `origin/master` at `cf4b8014a121e6ff4410f6081dd6962b00a11ecd`. The supplied JSON was read from Downloads and was not added to Git. All database operations below used disposable `fake-indexeddb` PouchDB instances with random names. No production database was accessed or changed.
+**Status: supplied-metadata investigation complete; affected-profile recovery awaits the read-only checks below.** Work is on `hotfix/local-revision-tree-recovery`. The supplied JSON was read from Downloads and was not added to Git. Earlier database experiments used disposable PouchDB databases. No production database was modified.
+
+**Current direction (2026-12-09):** the pathological disposable Chromium result came from rebuilding reconstructed historical leaf paths. The operator reports that a fresh incognito installation against the actual production CouchDB works at the default revision limit. These observations do not establish that the reconstructed fixture matches today's remote replication payload. After checking the affected profile for unsynchronized leaves, prefer ordinary PouchDB recreation with its default settings. The prior 2,100-limit and custom-database-alias proposal is superseded by this direction.
 
 ## PouchDB version and relevant behavior
 
@@ -40,6 +42,8 @@ The repeated paths are structurally consistent in the metadata:
 - The stored winner is a live leaf and the record is not marked deleted.
 
 These measurements verify the supplied tree statistics. The remote tree and remote revision limit were not included, so the claim that all remote leaves match is still user-reported, not independently verified. Metadata alone cannot establish that any corresponding body or attachment bytes exist.
+
+
 
 ## Root cause assessment
 
@@ -86,113 +90,50 @@ After a disposable full parent unification and using a target opened with `revs_
 
 No supported PouchDB 9.0.0 API was found that repairs the existing tree while preserving its current revision limit and all represented ancestry.
 
-## Initial full-data recovery candidate (superseded for the next experiment)
+## Current incident check and recovery plan (2026-12-09)
 
-This section records the more elaborate candidate considered before the Chromium shadow-replica follow-up below. The supported shadow-replica approach is now the preferred next experiment; it still requires full-data validation before use on an affected installation.
+The prior Chromium proof remains valid only for the supplied reconstructed historical leaf paths: recreating that synthetic source and pulling it into PouchDB at the default 1,000 revision limit reproduced many repeated tree entries. It did not use the production CouchDB replication payload. The operator reports that a fresh incognito installation against the actual production database works at the default revision limit. Run the diagnostics below to compare the affected local tree, the healthy local tree, and today's remote response before deleting anything.
 
-At the time of the initial report, before testing the supported shadow-replica approach, the only candidate taken forward was a staged shadow-database rebuild based on a custom reconstruction, while retaining the original as rollback. The Chromium follow-up below supersedes that reconstruction approach. The safety requirements that still apply to a full-data proof are:
+The proof harness is [revision-tree-recovery-proof.mjs](../scripts/revision-tree-recovery-proof.mjs). Its completed benchmark results and limitations remain in the investigation above; do not repeat that benchmark for this incident.
 
-1. Stop all writers for the database and create a complete, consistent offline backup of every IndexedDB store. Include bodies, attachment blobs and mappings, local documents, and replication checkpoint records.
-2. In a new database, reconstruct a document's tree only if a guard confirms the same ancestry, one known parent per revision identity, consistent non-availability flags, consistent deleted state, and no missing/cyclic generations. Reconcile `available` only when its revision body is verified in the backup. Refuse ambiguous documents and leave the original untouched.
-3. For this record, use a revision limit above the reconstructed 2,051 path (2,100 was sufficient in the disposable test). This is fixture-specific, raises history retention and storage, and needs product-level review; it is not a general safe default.
-4. Transfer every unique live and deleted leaf body plus every required available internal revision body, preserving attachment digests and bytes and all offline-only documents. Recalculate and compare winners, conflicts, deletion state, and complete ancestry.
-5. Do not copy old checkpoints into a replacement with a different sequence map. Let real replication from sequence zero establish new checkpoints; do not advance them artificially. Verify replication both ways against disposable peers.
-6. Keep the old database until the replacement reopens, passes integrity comparisons, completes replication, and survives a subsequent offline edit and sync. Then switch the database name/config atomically and retain rollback for a defined period.
+### CouchDB 3.5.4 applicability
 
-The exact metadata experiment supports the tree-topology portion of this plan. It does **not** prove body/attachment integrity, preservation of internal available revisions, offline changes elsewhere in the database, checkpoint correctness, or safe browser/PWA/Electron cutover. Because stock outgoing replication from the unnormalized exact tree OOMed in the cold-target test, a migration may need a read-only full-database export path instead of PouchDB replication as its source. That export path must itself be proven against a full clone.
+CouchDB 3.5.4 release notes include revision-tree merge and stemming fixes: collapse duplicate revisions before stemming, handle replicated revisions with different parents, and stem duplicate-containing trees consistently. These are CouchDB server write-path fixes. They do not change PouchDB 9.0.0's browser IndexedDB adapter or repair an existing local Chrome tree. If the deployed server is older, these fixes may matter for future remote writes when the remote tree has the affected shape. They are not a reason to raise the local limit or perform structural repair when the actual remote already creates a healthy default-limit incognito replica. The script below reads the served server version, the exact database's `_revs_limit`, and the current remote leaf ancestry. A cluster can serve different nodes; check each node if the deployment is clustered.
 
-## Prevention recommendation and minimal implementation plan
+Sources: [CouchDB 3.5.4 release notes](https://docs.couchdb.org/en/stable/whatsnew/3.5.html), [`GET /{db}/_revs_limit`](https://docs.couchdb.org/en/stable/api/database/misc.html#db-revs-limit), [revision-difference API](https://docs.couchdb.org/en/stable/api/database/misc.html#db-revs-diff).
 
-1. Prepare an upstream PouchDB regression report/patch for overlapping clipped ancestry. The fix must account for a globally connected ancestry longer than `revs_limit`; simply merging roots can violate the configured depth, while restemming recreates the duplicates. Do not bump the dependency without this regression coverage.
-2. In the app, instrument per-document revision-tree node count, unique revision count, leaf-entry count, maximum depth, and metadata bytes at safe maintenance/export boundaries. The current incoming-write guard estimates incoming revisions; it does not bound an already-large local tree.
-3. Add a guarded shadow migration only after full-database proof. It must include a persistent resumable phase marker, single-writer ownership across tabs and Electron, complete backup/rollback, and no checkpoint copying into a different sequence map.
-4. Keep revision transfer semantically complete: deduplicate repeated occurrences by revision identity for body fetches without dropping unique live or deleted leaves. Any upstream or app change must preserve all legitimate leaves and unsynchronized writes.
+### Read-only diagnostics
 
-Focused tests to add before shipping a repair:
-
-- Same-limit overlapping-history reproduction that creates a repeated deleted leaf and `available`/`missing` variants; assert bounded node growth and stable maximum depth.
-- Exact-tree topology fixture generated from synthetic IDs (do not commit the exported production fixture); assert roots, unique revision identities, repeated-leaf suffix compatibility, and parent consistency.
-- `allDocs`, `changes(style: "all_docs")`, and cold-target replication assertions: exactly 180 unique leaves are processed once, including 177 deleted leaves; no dropped conflicts or body reads caused by duplicate occurrences.
-- Refusal tests for competing known parents, different deleted flags, incompatible non-status options, missing leaf bodies, unavailable attachment bytes, or generation cycles.
-- Full disposable IndexedDB migration test with an attachment, an offline-only document, local docs, existing checkpoints, and an unaffected document. Compare every leaf, winner, conflict list, available revision body hash, attachment byte hash, checkpoint policy, and a subsequent real replication.
-- Run the same migration lifecycle against browser/PWA IndexedDB and Electron's packaged client storage before deployment.
-
-The initial investigation did not add a production repair or test suite. The follow-up below adds a focused disposable Chromium proof; it still does not add a production repair or automatic recovery.
-
-## Evidence still needed from the affected installation
-
-- A full read-only local database backup or isolated clone with all stores, bodies, attachments, local docs, and checkpoints. The supplied export contains metadata only.
-- A remote export for the same document, remote `revs_limit`, and local/remote checkpoint and update-sequence details. The reported matching leaf IDs alone cannot verify full integrity.
-- The affected build/commit and a Chrome heap/task trace around content-only startup, including whether `itemCacheSync`'s whole-database `allDocs` hydration is active when memory rises.
-- A disposable browser/PWA and Electron test profile loaded from the full clone. Do not open the production profile for the repair experiment.
-- Confirmation from the full backup that every `available` revision has a matching body row and that local-only edits and attachment bytes can be exported and restored.
-
-## Follow-up: upstream fixes and Chromium shadow-replica proof (2026-12-09)
-
-This follow-up supersedes the earlier proposed custom full-tree reconstruction as the next recovery experiment. A supported PouchDB shadow replica with a fixture-scoped revision limit succeeded in Chromium. A default-limit shadow replica reproduced the duplicate-node shape, so deleting/recreating a local database and using PouchDB's default 1,000 limit is not a reliable fix.
-
-### Established upstream solutions and applicability
-
-- [PouchDB issue #9085](https://github.com/apache/pouchdb/issues/9085) reports a tombstone that is not propagated from CouchDB to PouchDB with a very low `revs_limit`. It is a deletion-semantics failure, not the 136,916-node/OOM mechanism in this fixture. It reinforces the need to compare every tombstone during recovery.
-- [CouchDB issue #6170](https://github.com/apache/couchdb/issues/6170) concerns a broken leaf after replication when `stem_interactive_updates = false`. Its upstream work is relevant to revision-tree merging, but it does not change the PouchDB browser implementation.
-- The requested [CouchDB commit a9e353a](https://github.com/apache/couchdb/commit/a9e353ac6e60bca9abf2e457651d727564229e6a) implements “collapse duplicate revs before stemming”: merge complete leaf paths first, then apply the configured depth limit. Later CouchDB fixes refined the same repair path. The [CouchDB 3.5.4 release notes](https://docs.couchdb.org/en/stable/whatsnew/3.5.html) list #6179 and #6195 among the revision-tree merge/stemming fixes. These fixes apply to CouchDB writes; they do not patch PouchDB's local IndexedDB adapter. Upgrading CouchDB can repair a server tree when that document is next written, but compaction or an upgrade alone is not a proven rewrite of an existing tree.
-- The installed application and server package both resolve PouchDB 9.0.0. The [PouchDB releases page](https://github.com/apache/pouchdb/releases) still lists 9.0.0 as the latest published release. Its merge implementation stems each root-to-leaf path and then merges the clipped paths without joining roots. The browser proof below confirms that the default 1,000-limit replica can therefore recreate the duplication from clean revision paths. No dependency bump currently supplies the CouchDB correction.
-- PouchDB's supported `revs_limit` constructor option and replication APIs are sufficient to create and populate a disposable shadow database. [Compaction](https://pouchdb.com/guides/compact-and-destroy.html) removes eligible old revision bodies; it does not coalesce the stored revision-tree topology. There is no supported in-place “normalize this existing tree” API.
-
-### Disposable Chromium proof
-
-The repeatable harness is [revision-tree-recovery-proof.mjs](../scripts/revision-tree-recovery-proof.mjs). It reads the private export from the supplied path, writes no fixture data to the repository, starts a fresh Playwright Chromium context, and uses PouchDB 9.0.0's IndexedDB (`idb`) adapter. It seeds only temporary databases through PouchDB APIs; the raw IndexedDB metadata reads are read-only. The private fixture contains no document bodies or attachment bytes, so the harness supplies synthetic bodies and one synthetic attachment.
-
-Run it with:
+1. In each profile, open WorshipSync and DevTools Console. Set `DATABASE_NAME` in [browser-revision-tree-diagnostic.js](../scripts/browser-revision-tree-diagnostic.js) to the exact active local name (`worship-sync-<activeDatabaseKey>`), and `DOCUMENT_ID` to the exact credits document ID (the app uses the `credits-outline-<outlineId>` format). Paste the full file in the Console. Save the JSON output from the affected profile and the healthy incognito profile. It reads one `document-store` row in a readonly IndexedDB transaction and reports node and leaf duplicates, unique leaves, stored ancestry depths, and metadata bytes.
+2. On the affected profile, first save or copy any open editor drafts, finish or cancel in-flight saves, wait for content replication to settle, and close other WorshipSync tabs and windows. Set the same database name in [browser-local-leaf-audit.js](../scripts/browser-local-leaf-audit.js) and paste it in Console. It scans `document-store` with a readonly cursor (no PouchDB changes feed) and downloads a JSON list of every unique local leaf revision, including tombstones. Confirm the file name printed in the Console matches a file in Downloads; this export is an audit input, not a data backup.
+3. From the repository root, run the targeted remote inspection and optional audit:
 
 ```powershell
-node scripts/revision-tree-recovery-proof.mjs --fixture 'C:\Users\KPC\Downloads\worshipsync-local-revision-tree.json'
+node --env-file=.env scripts/inspect-couchdb-recovery.mjs `
+  --database YOUR_CHURCH_KEY `
+  --document-id YOUR_CREDITS_DOCUMENT_ID `
+  --local-audit 'C:\Users\YOU\Downloads\worship-sync-local-leaves.json'
 ```
 
-The disposable source was seeded from the fixture's unique leaf paths at a local `revs_limit` of 2,100. The same source was then replicated through PouchDB into a new default-limit local replica and into a new 2,100-limit shadow replica:
+The script performs only GET requests plus bounded POST requests to CouchDB's supported `_revs_diff` endpoint. It emits the served CouchDB version, database info and revision limit, current leaves and each returned `_revisions` ancestry length, then compares each local unique leaf ID against CouchDB. Use the same database key and credits document ID as the browser runs. Omit `--local-audit` if only checking remote version, revision limit, and ancestry. Credentials come from the ignored local `.env` and are not printed.
 
-| Chromium IDB database | Nodes | Unique revision IDs | Leaf entries | Deleted leaves | Maximum depth |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Stem-free source fixture | 2,418 | 2,418 | 180 | 177 | 2,051 |
-| Fresh local replica at 1,000 | 118,122 | 2,418 | 180 | 177 | 1,000 |
-| Fresh shadow replica at 2,100 | 2,418 | 2,418 | 180 | 177 | 2,051 |
+The browser audit reports PouchDB metadata availability flags but does not read local bodies or attachment blobs. `_revs_diff` says whether CouchDB recognizes a revision ID; it does not prove a retrievable body or attachment is available. Any request errors, invalid rows, exclusions, or unknown body status must stay visible in the recovery decision. Keep the downloaded export private: it contains local document IDs and revision IDs, but no bodies.
 
-Both targets retained the same 180 unique leaves and two live conflicts. The shadow preserved the winning revision and the synthetic attachment bytes. Before rebuilding, the ordinary local replica created a synthetic offline-only document and completed a full bidirectional sync; the shadow received that document from the source. The shadow replication was cancelled after a batch, retried through PouchDB, and then replayed unchanged: the retry completed, the source/target update sequences matched, and the replay wrote zero documents. The one-document `allDocs({include_docs:true, update_seq:true})` read completed in 30 ms on the 1,000-limit replica and 2 ms on the shadow in this run.
+### Decide whether the affected replica can be rebuilt
 
-This is real Chromium IndexedDB evidence, not a full production recovery proof. The source is a disposable local PouchDB representation, not the affected CouchDB server; the fixture has no original bodies, attachments, other local documents, or checkpoints. The timing is for a one-document fixture and is not a heap comparison. No installed Chrome profile, PWA profile, Electron store, or production database was opened.
+- If the affected and incognito browser diagnostics show the pathological tree only in the affected profile, the current remote document has ordinary ancestry, and the affected audit reports zero CouchDB-missing revisions with zero request errors, this is evidence of a local-profile problem. Review exclusions and confirm there are no unsaved drafts or pending application mutations. A clean `_revs_diff` result is a leaf-revision identity comparison, not a body-integrity certificate.
+- If CouchDB reports any local leaf revision as missing, treat it as unsynchronized work. Preserve the complete original Chrome profile and do not delete the database until that revision is successfully synced or separately exported and verified. A missing ID may be a conflict or tombstone; preserve it regardless of whether the operator recognizes it.
+- If the local audit has errors or exclusions that are not understood, do not infer that the replica is clean. Rerun after quiescing writers or resolve the specific access or format issue first.
+- Drafts held in React, Redux, or editor component memory are not included in IndexedDB metadata. Copy or save each draft and wait for queued mutations to settle before the audit. No metadata-only script can prove those drafts are absent.
 
-### Recommended staged recovery
+### Operator-assisted standard replica recreation
 
-For this fixture, the simplest recovery candidate is a new local content replica with `revs_limit: 2100`, populated by the existing remote-to-local PouchDB replication path. The original local database remains intact for rollback. A fresh database at the ordinary 1,000 limit is specifically ruled out by the Chromium result above.
+Proceed only after the audit gate above is clear and drafts are saved.
 
-1. Work from a complete backup or disposable copy. Stop local content writers across tabs/windows and freeze edits during recovery.
-2. Run one successful, non-live bidirectional sync from the old local content database to its CouchDB peer using the existing PouchDB sync path. Require completion with no denied documents or write failures. The reported replication-only run completed with zero incoming writes; the proof also pushed a separate offline-only document before rebuilding. If sync fails, do not switch databases.
-3. Confirm the old local `update_seq` remains unchanged between the successful sync and cutover. If any writer changed it, sync again before proceeding. This uses a supported sequence read but does not itself establish that the remote has acknowledged changes.
-4. Create a new, per-installation shadow content database with `revs_limit: 2100`. Pull it from the remote using the same content selector and normal replication checkpoints. Do not copy the old database's `_local` checkpoints into the shadow.
-5. Before switching, compare the complete live document set, winners, conflict leaves, deleted leaves, attachment hashes/bytes, and required local-only changes against the synchronized source. Require the new database to reopen and complete a second unchanged replication without rewriting documents.
-6. Switch only the content-database name for that installation and keep the old database untouched for rollback. Keep the 2,100 setting attached to the recovered database while running PouchDB 9.0.0; reopening it at 1,000 would allow a later write to stem the tree again. Do not reset authentication, preferences, Bible databases, media caches, or other local stores.
+1. In Chrome, open `chrome://version` and note the affected profile's **Profile Path**. Close every Chrome window and verify Chrome has exited so the backup is consistent. Copy the entire profile directory to a separate backup location with enough free space. Check that the copy contains the profile's `Preferences` and `IndexedDB` data and that the copy operation completed. Keep this backup unchanged for rollback.
+2. Reopen Chrome in the affected profile and the WorshipSync origin. Open DevTools > **Application** > **IndexedDB**. Select only `worship-sync-<activeDatabaseKey>` and use **Delete database**. Wait until DevTools shows it removed, then reload. Do not clear all site data. If deletion is blocked, close other WorshipSync windows and retry once; if still blocked, stop rather than clearing unrelated site data. This is the only destructive step and is manually initiated by the operator after backup and audit.
+3. Reload WorshipSync. The existing initializer recreates the normal `worship-sync-<activeDatabaseKey>` local database using its default PouchDB revision limit and pulls through the standard replication path. Do not create an alias, change `revs_limit`, edit checkpoints, or run tree repair.
+4. Wait for initial content replication to complete. Verify the credits document and representative offline content render correctly; rerun the browser diagnostic and compare its leaf IDs and counts with the healthy incognito profile and remote report. Close and reopen once, then verify the normal replica still loads and syncs.
+5. If setup fails, content is incomplete, or the fresh tree again becomes pathological, stop editing and close Chrome. Restore the backed-up whole profile directory, then reopen the original installation. Keep the backup until the rebuilt profile has passed normal operation.
 
-There is no cheap, reliable unsynchronized-change check in the current app. It does not keep a separate durable dirty-document journal, and local `update_seq` alone does not say whether the remote has acknowledged a write. A successful full sync while writers are quiescent is the available supported precondition. The existing replication-only measurement makes that practical for the reported installation, but it must still be checked on a full clone before production use.
-
-The 2,100 limit is based on this document's measured 2,051 connected ancestry. It is not a global setting and must not be applied to other databases without evidence. The current app does not support a shadow content database name, so the recovery cannot be safely invoked in the shipped application yet.
-
-### Minimal application support and prevention
-
-The smallest app change needed for a controlled recovery is an explicit, per-installation content-database alias plus a scoped `revs_limit: 2100` option for that shadow only. The current content initializer in `controllerInfo.tsx` hardcodes `worship-sync-${activeDatabaseKey}`; it already owns the initial pull, content selector, and bidirectional sync that the shadow can reuse. Keep the old database name available for rollback. Do not add a general migration framework or clear other local databases.
-
-I did not add that production cutover in this follow-up. The full remote revision tree, full local data/attachment export, and a copied affected Chrome profile are not available, so lossless cutover and remote checkpoint behavior are not yet proven. The next product build should offer a deliberate/manual recovery on an isolated profile, not automatically destroy or replace a local database.
-
-For recurrence prevention:
-
-1. Confirm the deployed CouchDB version. If it predates 3.5.4, upgrade to a release containing the revision-tree merge/stemming fixes, then verify the affected server document after a normal revision write. This fixes server-side stemming only.
-2. File/track the corresponding merge-before-stem correction upstream in PouchDB. Do not carry a permanent local fork. Until an upstream PouchDB release includes it, the fixture-scoped 2,100 local override is a targeted workaround for this recovered database, not a general default.
-3. Keep local and remote revision limits consistent for normal installations. The local 2,100 exception is temporary and scoped to the recovered replica; do not change the remote limit or every local database. Continue ordinary compaction for storage maintenance, but do not treat it as a structural repair.
-4. Existing bounded incoming revision writes limit transaction size; they do not normalize an already-large revision tree or prevent PouchDB's stem/remerge shape. No replication pacing change is supported by this experiment.
-
-### Remaining validation before recovering the affected installation
-
-- Obtain a full read-only local clone and matching remote export; confirm deployed CouchDB version and database `revs_limit`.
-- Run the same standard shadow replication in an isolated Chrome profile against a disposable CouchDB clone. Verify all real document bodies, all conflicts/tombstones, attachment digests and bytes, local-only content, and checkpoints.
-- Run the lifecycle in the supported PWA and packaged Electron runtimes. Test interrupted clone, retry, reopen, offline edit, and successful sync after cutover.
-- Test at least one subsequent edit to the pathological document and verify the recovered replica remains bounded at its scoped 2,100 limit. Verify the application keeps that option when reopening the shadow.
-- Do not operate on the affected production browser profile until those checks pass; its local database remains untouched.
+If the real remote response and fresh incognito remain healthy at the default limit, ordinary recreation of the affected local content database is the recovery priority. The old reconstructed fixture does not justify custom database aliases, elevated limits, remote changes, checkpoint editing, or structural rewrites.
