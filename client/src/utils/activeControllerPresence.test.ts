@@ -1,9 +1,12 @@
 import {
   beginActiveControllerPresence,
   getControllerPresenceScope,
+  getContentDatabaseClientPresence,
+  isOnlyActiveContentDatabaseClient,
   isOnlyActiveController,
   notifyActiveControllerPresenceChanged,
   subscribeToActiveControllerPresence,
+  waitForExclusiveContentDatabaseClient,
 } from "./activeControllerPresence";
 
 describe("active Controller presence inventory", () => {
@@ -58,5 +61,43 @@ describe("active Controller presence inventory", () => {
     expect(isOnlyActiveController(scope, "host-1")).toBe(false);
     presence.release();
     jest.useRealTimers();
+  });
+
+  it("blocks recovery while any other application client is present", () => {
+    const scope = getControllerPresenceScope("church-1", "content-db");
+    const presence = beginActiveControllerPresence(scope);
+    presence.publish(["host-1"], []);
+    expect(getContentDatabaseClientPresence(scope, "host-1")).toBe("unknown");
+    expect(isOnlyActiveContentDatabaseClient(scope, "host-1")).toBe(false);
+
+    presence.publish(["host-1"], ["host-1", "pwa-host"]);
+
+    expect(isOnlyActiveController(scope, "host-1")).toBe(true);
+    expect(getContentDatabaseClientPresence(scope, "host-1")).toBe("busy");
+    expect(isOnlyActiveContentDatabaseClient(scope, "host-1")).toBe(false);
+
+    presence.publish(["host-1"], ["host-1"]);
+    expect(isOnlyActiveContentDatabaseClient(scope, "host-1")).toBe(true);
+    presence.release();
+  });
+
+  it("waits for a fresh exclusive application snapshot and fails closed on uncertainty", async () => {
+    const scope = getControllerPresenceScope("church-1", "content-db");
+    const presence = beginActiveControllerPresence(scope);
+    const wait = waitForExclusiveContentDatabaseClient(scope, "host-1", 5_000);
+    presence.publish(["host-1"], ["host-1", "host-2"]);
+    presence.publish(["host-1"], ["host-1"]);
+    await expect(wait).resolves.toBe(true);
+
+    jest.useFakeTimers();
+    presence.publish(["host-1"], ["host-1", "host-2"]);
+    const busyWait = waitForExclusiveContentDatabaseClient(scope, "host-1", 100);
+    jest.advanceTimersByTime(100);
+    await expect(busyWait).resolves.toBe(false);
+    jest.useRealTimers();
+
+    presence.publish(null, null);
+    expect(getContentDatabaseClientPresence(scope, "host-1")).toBe("unknown");
+    presence.release();
   });
 });

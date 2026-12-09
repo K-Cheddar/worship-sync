@@ -36,6 +36,18 @@ jest.mock("../utils/startupDiagnostics", () => {
   };
 });
 
+jest.mock("../utils/contentDatabaseRecovery", () => ({
+  acquireContentSessionLock: jest.fn().mockResolvedValue(null),
+  cleanupRetainedContentDatabase: jest.fn().mockResolvedValue("not-due"),
+  getPersistedContentDatabaseRecovery: jest.fn().mockResolvedValue(undefined),
+  isContentRecoveryEnabledForTenant: jest.fn(() => false),
+  prepareContentDatabaseRecovery: jest.fn(),
+  retryContentDatabaseRecovery: jest.fn(),
+  runContentDatabaseRecovery: jest.fn(),
+  setContentDatabaseRecoveryDeferred: jest.fn(),
+  tryAcquireContentRecoveryLock: jest.fn().mockResolvedValue(null),
+}));
+
 const mockPouchInstances: Array<{
   name: string;
   get: jest.Mock;

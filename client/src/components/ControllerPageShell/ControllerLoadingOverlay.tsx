@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useContext, useMemo, useState } from "react";
 import {
   BOOTSTRAP_LOADING_MESSAGES,
   RotatingLoadingMessage,
@@ -11,6 +11,7 @@ import {
   getStartupStageLabel,
 } from "./DbStartupStatusUi";
 import Button from "../Button/Button";
+import { ControllerInfoContext } from "../../context/controllerInfo";
 import type {
   ConnectionStatus,
   ControllerStartupInfo,
@@ -33,6 +34,18 @@ const ControllerLoadingOverlay = ({
   startupInfo,
   subscribeToStartupActivity,
 }: ControllerLoadingOverlayProps) => {
+  const controllerInfo = useContext(ControllerInfoContext);
+  const [retryingRecovery, setRetryingRecovery] = useState(false);
+  const recovery = controllerInfo?.contentDatabaseRecovery;
+  const retryRecovery = async () => {
+    if (!controllerInfo?.retryContentDatabaseRecovery || retryingRecovery) return;
+    setRetryingRecovery(true);
+    try {
+      await controllerInfo.retryContentDatabaseRecovery();
+    } catch {
+      setRetryingRecovery(false);
+    }
+  };
   const fallbackStartupInfo = useMemo(() => {
     const now = Date.now();
     return {
@@ -59,6 +72,76 @@ const ControllerLoadingOverlay = ({
     isComplete || Boolean(failure),
     subscribeToStartupActivity,
   );
+
+  if (recovery?.status === "optimizing") {
+    return (
+      <div
+        data-testid="content-database-recovery-overlay"
+        role="status"
+        aria-live="polite"
+        aria-busy="true"
+        className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-4 bg-homepage-canvas/85 px-4 text-center text-white backdrop-blur-[2px]"
+      >
+        <WorshipSyncLoadingContent>
+          <p className="text-base font-semibold">Optimizing offline content</p>
+          <p className="max-w-lg text-sm leading-5 text-gray-200">
+            WorshipSync is refreshing your local content database to improve performance.
+          </p>
+        </WorshipSyncLoadingContent>
+      </div>
+    );
+  }
+
+  if (recovery?.status === "deferred") {
+    const message = recovery.message ||
+      "WorshipSync couldn't safely refresh the local content database. Your original local content is still in place.";
+    const canRetryRecovery = recovery.reason !== "replacement-missing-after-cutover" &&
+      recovery.reason !== "recovery-disabled-after-deferral" &&
+      !(recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
+    if (dbProgress === 100) {
+      return (
+        <div
+          role="alert"
+          className="fixed top-0 inset-x-0 z-[60] flex flex-wrap items-center justify-center gap-3 border-b border-yellow-400/40 bg-yellow-950 px-4 py-2 text-center text-sm text-white shadow-lg"
+        >
+          <span>{message}</span>
+          {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
+            <Button
+              onClick={() => void retryRecovery()}
+              disabled={retryingRecovery}
+              variant="cta"
+              padding="px-3 py-1"
+            >
+              {retryingRecovery ? "Preparing retry…" : "Retry recovery"}
+            </Button>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div
+        data-testid="content-database-recovery-deferred"
+        className="fixed inset-0 z-[60] flex h-dvh min-h-0 w-full flex-col items-center justify-center gap-5 bg-homepage-canvas/90 px-4 text-center text-white backdrop-blur-[2px]"
+      >
+        <WorshipSyncLoadingContent>
+          <div role="alert" className="space-y-2">
+            <p className="text-base font-semibold">Recovery paused</p>
+            <p className="max-w-lg text-sm leading-5 text-gray-200">{message}</p>
+          </div>
+          {canRetryRecovery && controllerInfo?.retryContentDatabaseRecovery && (
+            <Button
+              onClick={() => void retryRecovery()}
+              disabled={retryingRecovery}
+              variant="cta"
+              padding="px-4 py-2"
+            >
+              {retryingRecovery ? "Preparing retry…" : "Retry recovery"}
+            </Button>
+          )}
+        </WorshipSyncLoadingContent>
+      </div>
+    );
+  }
 
   if (dbProgress === 100) {
     if (!failure && connectionStatus?.status !== "retrying" && connectionStatus?.status !== "failed") return null;

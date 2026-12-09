@@ -39,7 +39,8 @@ const ControllerPageShell = ({
   mainClassName = "flex flex-1 relative min-h-0 bg-homepage-canvas",
   layoutRef,
 }: ControllerPageShellProps) => {
-  const isStartupLoading = dbProgress !== 100;
+  const isStartupLoading =
+    dbProgress !== 100 || startupInfo?.stage === "optimizing-offline-content";
 
   return (
     <ThumbnailPreviewModeProvider>

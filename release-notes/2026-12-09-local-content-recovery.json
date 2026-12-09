@@ -1,0 +1,7 @@
+{
+  "id": "automatic-local-content-recovery",
+  "date": "2026-12-09",
+  "type": "improved",
+  "title": "More reliable offline content",
+  "description": "When local content metadata becomes unusually large, WorshipSync can rebuild its local replica after checking saved changes, then keep the original available during rollback."
+}
