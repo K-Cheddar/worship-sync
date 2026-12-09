@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { createScheduleCommunicationContentSnapshot } from "./scheduleCommunicatedState.js";
+import { createScheduleCommunicationContentSnapshot, scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 import {
   acceptScheduleAssignmentEmail,
   acceptLateScheduleAssignmentEmailReceipt,
+  acceptedScheduleAssignmentCoveragePatch,
   claimScheduleAssignmentEmail,
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
@@ -15,6 +16,75 @@ import {
 } from "./scheduleAssignmentEmailDelivery.js";
 
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
+
+test("coverage projection preserves dispatch order and content identity excludes delivery metadata", () => {
+  const coverage = { occurrenceId: "service", coverageOccurrenceId: "service", cellKey: "camera::0",
+    assignmentGeneration: "generation-1" };
+  const base = { recipientId: "member", channel: "email", purpose: "schedule_assignment_email_notification",
+    templateVersion: "schedule-assignment-email-v1", messageFingerprint: hashValue("schedule message"),
+    assignments: [{ recipientId: "member", occurrenceId: "service", cellKey: "camera::0",
+      positionId: "camera", positionName: "Camera 1", assignmentGeneration: "generation-1" }] };
+  const first = scheduleCommunicationContentForCoverage({ ...createScheduleCommunicationContentSnapshot(base),
+    dispatchedAt: "2026-12-01T10:00:00.000Z" }, coverage);
+  const later = scheduleCommunicationContentForCoverage({ ...createScheduleCommunicationContentSnapshot(base),
+    dispatchedAt: "2026-12-01T11:00:00.000Z", acceptedAt: "2026-12-01T12:00:00.000Z" }, coverage);
+  assert.equal(first.dispatchedAt, "2026-12-01T10:00:00.000Z");
+  assert.equal(later.dispatchedAt, "2026-12-01T11:00:00.000Z");
+  assert.equal(first.contentFingerprint, later.contentFingerprint,
+    "dispatch and provider receipt metadata do not change communicated content identity");
+});
+
+test("older accepted assignment receipts cannot replace accepted removals for email or SMS", () => {
+  const coverage = { occurrenceId: "service", coverageOccurrenceId: "service", cellKey: "camera::0",
+    assignmentGeneration: "generation-1" };
+  for (const channel of ["email", "sms"]) {
+    const makeContent = ({ purpose, assignmentStatus = "assigned", positionName = "Camera 1", dispatchedAt }) => {
+      const snapshot = createScheduleCommunicationContentSnapshot({ recipientId: "member", channel, purpose,
+        templateVersion: `${channel}-v1`, messageFingerprint: hashValue(`${channel}|${purpose}|${positionName}`),
+        assignments: [{ recipientId: "member", occurrenceId: "service", cellKey: "camera::0",
+          positionId: "camera", positionName, assignmentGeneration: "generation-1", assignmentStatus }] });
+      return scheduleCommunicationContentForCoverage({ ...snapshot, dispatchedAt }, coverage);
+    };
+    const removal = makeContent({ purpose: "schedule_change_assignment_removal", assignmentStatus: "removed",
+      dispatchedAt: "2026-12-01T11:00:00.000Z" });
+    const olderAssignment = makeContent({ purpose: "schedule_assignment_email_notification",
+      dispatchedAt: "2026-12-01T10:00:00.000Z" });
+    const current = { assignmentGeneration: "generation-1", communicatedContentByChannel: { [channel]: removal } };
+    const result = acceptedScheduleAssignmentCoveragePatch({ current, recipientId: "member", channel,
+      purpose: olderAssignment.purpose, event: "schedule.assigned", intentId: `intent-${channel}`,
+      attemptId: `attempt-${channel}`, providerMessageId: `provider-${channel}`,
+      acceptedAt: "2026-12-01T12:00:00.000Z", communicationContent: olderAssignment });
+    const resultingContent = result.communicatedContentByChannel?.[channel] || current.communicatedContentByChannel[channel];
+    assert.equal(resultingContent.contentFingerprint, removal.contentFingerprint);
+    assert.equal(resultingContent.assignment.assignmentStatus, "removed");
+    assert.equal(result.acceptedReceipts.length, 1, "late provider acceptance remains recorded as a receipt");
+  }
+});
+
+test("different content with missing or equal dispatch timestamps does not invent an order", () => {
+  const coverage = { occurrenceId: "service", coverageOccurrenceId: "service", cellKey: "camera::0",
+    assignmentGeneration: "generation-1" };
+  const makeContent = (positionName, dispatchedAt) => {
+    const snapshot = createScheduleCommunicationContentSnapshot({ recipientId: "member", channel: "email",
+      purpose: "schedule_assignment_email_notification", templateVersion: "email-v1",
+      messageFingerprint: hashValue(positionName), assignments: [{ recipientId: "member", occurrenceId: "service",
+        cellKey: "camera::0", positionId: "camera", positionName, assignmentGeneration: "generation-1" }] });
+    return scheduleCommunicationContentForCoverage({ ...snapshot, ...(dispatchedAt ? { dispatchedAt } : {}) }, coverage);
+  };
+  for (const [currentContent, incoming] of [
+    [makeContent("Current", "2026-12-01T11:00:00.000Z"), makeContent("Incoming", "2026-12-01T11:00:00.000Z")],
+    [makeContent("Current", "2026-12-01T11:00:00.000Z"), makeContent("Incoming", "")],
+    [makeContent("Current", ""), makeContent("Incoming", "2026-12-01T12:00:00.000Z")],
+  ]) {
+    const result = acceptedScheduleAssignmentCoveragePatch({ current: { assignmentGeneration: "generation-1",
+      communicatedContentByChannel: { email: currentContent } }, recipientId: "member", channel: "email",
+    purpose: incoming.purpose, event: "schedule.assigned", intentId: hashValue(JSON.stringify(incoming)),
+    providerMessageId: hashValue(incoming.contentFingerprint), acceptedAt: "2026-12-01T13:00:00.000Z",
+    communicationContent: incoming });
+    assert.equal((result.communicatedContentByChannel?.email || currentContent).contentFingerprint,
+      currentContent.contentFingerprint);
+  }
+});
 
 test("assignment coverage stays channel-specific while retaining legacy email evidence", () => {
   const smsAccepted = { status: "sent", recipientId: "member-a", acceptedMembers: ["member-a"], acceptedChannels: ["sms"] };

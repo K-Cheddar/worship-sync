@@ -20,18 +20,31 @@ test("Firestore config revisions fence concurrent operator writes and reject dup
       collection.doc(churchId).delete(),
       collection.doc(otherChurchId).delete(),
     ]);
+    let transactionEntrants = 0;
+    let releaseTransactions;
+    const bothTransactionsReady = new Promise((resolve) => { releaseTransactions = resolve; });
+    const coordinatedDb = {
+      collection: (...args) => db.collection(...args),
+      runTransaction: async (...args) => {
+        transactionEntrants += 1;
+        if (transactionEntrants === 2) releaseTransactions();
+        await bothTransactionsReady;
+        return db.runTransaction(...args);
+      },
+    };
     const writes = await Promise.allSettled([
       updateChurchMessagingConfiguration({
-        db, churchId, expectedRevision: 0,
+        db: coordinatedDb, churchId, expectedRevision: 0,
         changes: { twilioAccountSid: `AC${"a".repeat(32)}`, senderPhoneNumber: "+14155550991" },
         now: "2026-12-03T12:00:00.000Z",
       }),
       updateChurchMessagingConfiguration({
-        db, churchId, expectedRevision: 0,
+        db: coordinatedDb, churchId, expectedRevision: 0,
         changes: { twilioAccountSid: `AC${"a".repeat(32)}`, senderPhoneNumber: "+14155550992" },
         now: "2026-12-03T12:00:00.000Z",
       }),
     ]);
+    assert.equal(transactionEntrants, 2, "both revision-zero transactions reach the barrier before either begins");
     assert.equal(writes.filter((result) => result.status === "fulfilled").length, 1);
     assert.equal(writes.filter((result) => result.status === "rejected" && result.reason.code === "messaging_configuration_revision_conflict").length, 1);
     const saved = (await collection.doc(churchId).get()).data();

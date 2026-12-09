@@ -37,6 +37,28 @@ const schedule = ({ slots = [], occurrenceRow = occurrence(), updatedAt = "2026-
   };
 };
 
+const threeSabbathSchedule = ({ removedFirst = false, changedSecond = false } = {}) => {
+  const occurrences = [1, 2, 3].map((index) => ({
+    occurrenceId: `sabbath-${index}`,
+    logicalOccurrenceId: `sabbath-lineage-${index}`,
+    serviceId: "weekly-service",
+    serviceIds: ["weekly-service"],
+    name: "Sabbath Service",
+    serviceDate: `2026-12-${String(6 + 7 * (index - 1)).padStart(2, "0")}`,
+    startsAt: `2026-12-${String(6 + 7 * (index - 1)).padStart(2, "0")}T15:00:00.000Z`,
+    ...(index === 2 && changedSecond ? { startsAt: "2026-12-13T16:00:00.000Z" } : {}),
+  }));
+  const assignments = {};
+  const primaryAssignmentCreatedAt = {};
+  occurrences.forEach((row, index) => {
+    if (index === 0 && removedFirst) return;
+    assignments[row.occurrenceId] = { "camera::0": { primaryMemberId: "james" } };
+    primaryAssignmentCreatedAt[row.occurrenceId] = { "camera::0": `2026-12-01T1${index}:00:00.000Z` };
+  });
+  return { churchId: "church-a", teamId: "team-a", scheduleId: "weekly-schedule", updatedAt: "2026-12-07T12:00:00.000Z",
+    occurrences, assignments, primaryAssignmentCreatedAt };
+};
+
 const cell = (memberId, cellKey = "camera::0", extra = {}) => ({
   memberId,
   occurrenceId: "service-a@2026-12-13",
@@ -54,7 +76,8 @@ const currentAssignments = (value) => createTeamScheduleChangeBaseline({ schedul
   positionNames: { camera: "Camera 1", audio: "Audio", presentation: "Presentation" } }).assignmentSlots;
 const changesFor = (baseline, value) => diffTeamScheduleChangeBaseline({ baseline, schedule: value,
   positionNames: { camera: "Camera 1", audio: "Audio", presentation: "Presentation" } }).changes;
-const accepted = (assignment, { channel = "email", purpose = "schedule_initial_notification", acceptedAt = "2026-12-07T11:00:00.000Z" } = {}) => {
+const accepted = (assignment, { channel = "email", purpose = "schedule_initial_notification", acceptedAt = "2026-12-07T11:00:00.000Z",
+  dispatchedAt } = {}) => {
   const snapshot = createScheduleCommunicationContentSnapshot({
     recipientId: assignment.memberId,
     channel,
@@ -64,6 +87,7 @@ const accepted = (assignment, { channel = "email", purpose = "schedule_initial_n
     assignments: [assignment],
   });
   return { recipientId: assignment.memberId, channel, purpose, state: "provider_accepted", acceptedAt,
+    ...(dispatchedAt ? { dispatchedAt } : {}),
     assignment: snapshot.assignments[0] };
 };
 
@@ -122,7 +146,8 @@ test("an accepted replacement invitation addresses its exact responsibility with
   const historical = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, assigned),
     currentAssignments: [current], legacyCoverage: [{ recipientId: "replacement-volunteer", channel: "email",
       purpose: "replacement_request", logicalOccurrenceId: current.logicalOccurrenceId,
-      occurrenceId: current.occurrenceId, cellKey: current.cellKey }] });
+      occurrenceId: current.occurrenceId, cellKey: current.cellKey,
+      assignmentGeneration: current.assignmentGeneration }] });
   assert.equal(historical.proposals[0].items[0].kind, "assignment_update",
     "historical invitation acceptance prevents a duplicate initial assignment recommendation");
   assert.equal(historical.proposals[0].items[0].evidenceState, "assignment_coverage_content_unknown");
@@ -199,7 +224,8 @@ test("unknown historical coverage is retained as unknown and incomplete history 
   const moved = schedule({ slots: [cell("member-a")], occurrenceRow: occurrence({ startsAt: "2026-12-13T15:30:00.000Z" }) });
   const changes = changesFor(baseline, moved);
   const legacy = reconcileScheduleCommunicationProposals({ changes, currentAssignments: currentAssignments(moved),
-    legacyCoverage: [{ recipientId: "member-a", logicalOccurrenceId: "service-a@2026-12-13", cellKey: "camera::0" }] });
+    legacyCoverage: [{ recipientId: "member-a", logicalOccurrenceId: "service-a@2026-12-13", cellKey: "camera::0",
+      assignmentGeneration: currentAssignments(moved)[0].assignmentGeneration }] });
   assert.equal(legacy.proposals[0].evidenceState, "assignment_coverage_content_unknown");
   const incomplete = reconcileScheduleCommunicationProposals({ changes, currentAssignments: currentAssignments(moved),
     acceptedCommunications: [accepted(currentAssignments(moved)[0])], historyComplete: false });
@@ -242,6 +268,116 @@ test("an accepted removal suppresses a repeated removal but does not cover a res
     currentAssignments: currentAssignments(restored), acceptedCommunications: [removalReceipt] });
   assert.equal(afterRestore.proposals.length, 1);
   assert.equal(afterRestore.proposals[0].items[0].kind, "initial_assignment");
+});
+
+test("three recurring Sabbath assignments reconcile removal, one service change, and an unchanged service independently", () => {
+  const published = threeSabbathSchedule();
+  const baseline = makeBaseline(published);
+  const publishedRows = currentAssignments(published);
+  const changed = threeSabbathSchedule({ removedFirst: true, changedSecond: true });
+  const current = currentAssignments(changed);
+  const result = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, changed),
+    currentAssignments: current, acceptedCommunications: publishedRows.map((row, index) => accepted(row,
+      { dispatchedAt: `2026-12-01T1${index}:00:00.000Z` })) });
+
+  const proposal = result.proposals.find((row) => row.memberId === "james");
+  assert.equal(proposal.items.length, 2);
+  assert.deepEqual(proposal.items.map((item) => item.kind).sort(), ["assignment_removal", "assignment_update"]);
+  assert.equal(proposal.items.find((item) => item.kind === "assignment_removal").previousAssignments[0].logicalOccurrenceId,
+    "sabbath-lineage-1");
+  assert.equal(proposal.items.find((item) => item.kind === "assignment_update").currentAssignments[0].logicalOccurrenceId,
+    "sabbath-lineage-2");
+  assert.ok(proposal.addressedChannels.includes("email"));
+  assert.equal(proposal.items.some((item) => item.currentAssignments.some((row) =>
+    row.logicalOccurrenceId === "sabbath-lineage-3")), false,
+  "the unchanged third service is addressed without becoming an actionable item");
+
+  const unrelatedOnly = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, changed),
+    currentAssignments: current, acceptedCommunications: [accepted(publishedRows[2])] });
+  assert.ok(unrelatedOnly.proposals.find((row) => row.memberId === "james")?.items.some((item) =>
+    item.kind === "assignment_update" && item.currentAssignments[0].logicalOccurrenceId === "sabbath-lineage-2"),
+  "acceptance for the third service cannot cover the second service");
+
+  const pendingFirst = { memberId: "james", channel: "email", state: "uncertain", assignmentCoverage: [{
+    occurrenceId: publishedRows[0].occurrenceId, logicalOccurrenceId: publishedRows[0].logicalOccurrenceId,
+    cellKey: publishedRows[0].cellKey, assignmentGeneration: publishedRows[0].assignmentGeneration,
+  }] };
+  const scopedPending = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, changed),
+    currentAssignments: current, acceptedCommunications: publishedRows.map((row) => accepted(row)),
+    pendingCommunications: [pendingFirst] });
+  assert.equal(scopedPending.blocked[0].items[0].kind, "assignment_removal");
+  assert.ok(scopedPending.proposals[0].items.some((item) => item.kind === "assignment_update" &&
+    item.currentAssignments[0].logicalOccurrenceId === "sabbath-lineage-2"),
+  "uncertainty for the removed first service does not block the changed second service");
+});
+
+test("legacy coverage plus pending work blocks, while exact accepted content remains addressed", () => {
+  const published = schedule({ slots: [cell("member-a")] });
+  const baseline = makeBaseline(published);
+  const moved = schedule({ slots: [cell("member-a")], occurrenceRow: occurrence({ startsAt: "2026-12-13T15:30:00.000Z" }) });
+  const current = currentAssignments(moved)[0];
+  const legacyCoverage = [{ recipientId: "member-a", channel: "email", logicalOccurrenceId: current.logicalOccurrenceId,
+    occurrenceId: current.occurrenceId, cellKey: current.cellKey, assignmentGeneration: current.assignmentGeneration }];
+  const pending = [{ memberId: "member-a", channel: "email", state: "retry_pending", assignmentCoverage: [{
+    occurrenceId: current.occurrenceId, logicalOccurrenceId: current.logicalOccurrenceId,
+    cellKey: current.cellKey, assignmentGeneration: current.assignmentGeneration,
+  }] }];
+  const blocked = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, moved), currentAssignments: [current],
+    legacyCoverage, pendingCommunications: pending });
+  assert.equal(blocked.blocked.length, 1);
+  assert.equal(blocked.proposals.length, 0);
+
+  const acceptedCurrent = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, moved),
+    currentAssignments: [current], acceptedCommunications: [accepted(current)], legacyCoverage, pendingCommunications: pending });
+  assert.equal(acceptedCurrent.proposals.length, 0);
+  assert.equal(acceptedCurrent.blocked.length, 0, "accepted current content resolves an obsolete retry state");
+  assert.equal(acceptedCurrent.addressed[0].assignments[0].evidenceState, "exact_content_known");
+});
+
+test("legacy and uncertain removal history stay reviewable without inventing old content", () => {
+  const published = schedule({ slots: [cell("member-a")] });
+  const old = currentAssignments(published)[0];
+  const exactLegacy = [{ recipientId: "member-a", channel: "email", occurrenceId: old.occurrenceId,
+    logicalOccurrenceId: old.logicalOccurrenceId, cellKey: old.cellKey, assignmentGeneration: old.assignmentGeneration }];
+  const noCurrentFacts = reconcileScheduleCommunicationProposals({ currentAssignments: [], legacyCoverage: exactLegacy });
+  assert.equal(noCurrentFacts.proposals[0].items[0].kind, "assignment_removal");
+  assert.deepEqual(noCurrentFacts.proposals[0].items[0].previousAssignments, []);
+  assert.equal(noCurrentFacts.proposals[0].items[0].evidenceState, "assignment_coverage_content_unknown");
+
+  const baseline = makeBaseline(published);
+  const removed = schedule();
+  const pending = [{ memberId: "member-a", channel: "email", state: "uncertain", assignmentCoverage: [{
+    occurrenceId: old.occurrenceId, logicalOccurrenceId: old.logicalOccurrenceId,
+    cellKey: old.cellKey, assignmentGeneration: old.assignmentGeneration,
+  }] }];
+  const blocked = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, removed), currentAssignments: [],
+    pendingCommunications: pending });
+  assert.equal(blocked.proposals.length, 0);
+  assert.equal(blocked.blocked[0].state, "uncertain");
+  assert.equal(blocked.blocked[0].items[0].kind, "assignment_removal");
+  assert.deepEqual(blocked.blocked[0].items[0].previousAssignments, []);
+
+  const removalReceipt = accepted({ ...old, assignmentStatus: "removed" }, {
+    purpose: "schedule_change_assignment_removal", channel: "sms" });
+  const superseded = reconcileScheduleCommunicationProposals({ currentAssignments: [],
+    acceptedCommunications: [accepted(old, { channel: "email" }), removalReceipt] });
+  assert.equal(superseded.proposals.length, 0);
+  assert.equal(superseded.addressed.length, 1, "accepted removal suppresses older assignment evidence across channels");
+});
+
+test("conflicting accepted content without a reliable dispatch order becomes scoped uncertainty", () => {
+  const published = schedule({ slots: [cell("member-a")] });
+  const baseline = makeBaseline(published);
+  const moved = schedule({ slots: [cell("member-a")], occurrenceRow: occurrence({ startsAt: "2026-12-13T15:30:00.000Z" }) });
+  const current = currentAssignments(moved)[0];
+  const original = currentAssignments(published)[0];
+  const first = accepted({ ...original, startsAt: "2026-12-13T16:00:00.000Z" });
+  const second = accepted({ ...original, startsAt: "2026-12-13T15:30:00.000Z" });
+  const result = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, moved),
+    currentAssignments: [current], acceptedCommunications: [first, second] });
+  assert.equal(result.proposals.length, 0);
+  assert.equal(result.blocked[0].state, "uncertain");
+  assert.equal(result.blocked[0].items[0].currentAssignments[0].startsAt, current.startsAt);
 });
 
 test("email and text previews use one content model and never invent old information or a live response URL", () => {

@@ -2391,11 +2391,18 @@ test("automatic SMS review-required evidence remains counted after the recipient
   assert.equal(h.providerCalls, 0);
 });
 
-test("live automatic schedule SMS uses the durable provider attempt and does not replay accepted delivery", async () => {
+test("link-only automatic schedule SMS does not claim assignment details it did not render", async () => {
   const logs = [];
   const { h, fixedNow, teamId, schedule, action, claimToken } = seedAutomaticScheduleSmsHarness({
     serverGate: true, logger: { info() {}, warn(...args) { logs.push(args); }, error(...args) { logs.push(args); } },
   });
+  const prepared = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
+    scheduleId: schedule.scheduleId, action, claimToken, mode: "execute", now: () => fixedNow });
+  assert.equal(prepared.preparedOnly, true);
+  const preparedIntent = [...h.storeFor("notificationIntents").values()][0];
+  h.storeFor("notificationIntents").set(preparedIntent.intentId, { ...preparedIntent,
+    communicationContentSnapshot: { version: 1, recipientId: preparedIntent.memberId, channel: "sms",
+      purpose: "schedule_initial_notification", assignments: [{ occurrenceId: "stale", cellKey: "stale::0" }] } });
   const first = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
     scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
   assert.equal(first.completed, true, JSON.stringify({ first, logs,
@@ -2410,24 +2417,14 @@ test("live automatic schedule SMS uses the durable provider attempt and does not
   assert.equal(intent.deliveryAuthorization.kind, "automatic");
   assert.equal(intent.deliveryAuthorization.actionId, action.actionId);
   assert.equal(intent.approvedByUid, undefined, "automatic dispatch does not impersonate a manual approver");
-  const communicatedSnapshot = intent.communicationContentSnapshot;
-  assert.equal(communicatedSnapshot.channel, "sms");
-  assert.equal(communicatedSnapshot.purpose, "schedule_initial_notification");
-  assert.equal(communicatedSnapshot.templateVersion, "schedule-initial-sms-v1");
-  assert.equal(communicatedSnapshot.messageFingerprint, testHashValue(String(intent.message)));
-  assert.equal(communicatedSnapshot.assignments[0].serviceName, "Sunday service");
-  assert.equal(communicatedSnapshot.assignments[0].positionName, "Worship");
-  assert.equal(communicatedSnapshot.assignments[0].startsAt, schedule.occurrences[0].startsAt);
-  assert.equal(JSON.stringify(communicatedSnapshot).includes(String(intent.message)), false,
-    "the projection stores a message fingerprint and assignment facts, not the SMS body");
-  assert.equal(JSON.stringify(communicatedSnapshot).includes("+14155550123"), false,
-    "the projection does not duplicate the recipient phone number");
+  assert.equal(intent.message.includes("/s#v_"), true);
+  assert.equal(intent.communicationContentSnapshot, null,
+    "the rendered personal-link message contains no structured assignment details");
   const [attempt] = [...h.storeFor("smsDeliveryAttempts").values()];
-  assert.equal(attempt.communicationContentSnapshot.messageFingerprint, communicatedSnapshot.messageFingerprint);
+  assert.equal(attempt.communicationContentSnapshot, null);
   const [delivery] = [...h.storeFor("notificationDeliveries").values()];
-  assert.equal(delivery.communicatedContentByChannel.sms.assignment.serviceName, "Sunday service");
-  assert.equal(delivery.communicatedContentByChannel.sms.assignment.positionName, "Worship");
-  assert.equal(delivery.communicatedContentByChannel.sms.providerAccepted, true);
+  assert.equal(delivery.communicatedContentByChannel, undefined,
+    "link-only provider acceptance remains historical coverage with unknown content");
 
   const repeated = await h.handler.dispatchAutomatically({ churchId: h.churchId, teamId,
     scheduleId: schedule.scheduleId, action, claimToken, mode: "live", now: () => fixedNow });
@@ -2435,7 +2432,7 @@ test("live automatic schedule SMS uses the durable provider attempt and does not
   assert.equal(h.providerCalls, 1, "accepted schedule/member identity is not sent again");
 });
 
-test("uncertain initial SMS keeps prepared content but does not advance accepted communicated state", async () => {
+test("uncertain link-only initial SMS retains unknown content and does not advance communicated state", async () => {
   const { h, fixedNow, teamId, schedule, action, claimToken } = seedAutomaticScheduleSmsHarness({
     serverGate: true,
     providerSend: async () => { throw Object.assign(new Error("Provider response was lost."), { code: "ECONNRESET" }); },
@@ -2446,9 +2443,10 @@ test("uncertain initial SMS keeps prepared content but does not advance accepted
   const [intent] = [...h.storeFor("notificationIntents").values()];
   const [attempt] = [...h.storeFor("smsDeliveryAttempts").values()];
   assert.equal(intent.status, "unknown");
-  assert.equal(intent.communicationContentSnapshot.templateVersion, "schedule-initial-sms-v1",
-    "the actual dispatch content remains available for late provider reconciliation");
-  assert.equal(attempt.communicationContentSnapshot.messageFingerprint, intent.communicationContentSnapshot.messageFingerprint);
+  assert.match(intent.message, /\/s#v_/);
+  assert.equal(intent.communicationContentSnapshot, null,
+    "the actual personal-link message includes no structured assignment details");
+  assert.equal(attempt.communicationContentSnapshot, null);
   const acceptedProjection = [...h.storeFor("notificationDeliveries").values()]
     .find((delivery) => delivery.communicatedContentByChannel?.sms);
   assert.equal(acceptedProjection, undefined,

@@ -83,13 +83,19 @@ const scopedRun = (fixture, processor, mode = "execute") => processor.run({
 test("Firestore processor dry run is read-only and concurrent runs create one cycle and claim once", { skip: !enabled }, async () => {
   const fixture = await createFixture(randomUUID());
   let calls = 0;
+  let markProviderEntered;
+  const providerEntered = new Promise((resolve) => { markProviderEntered = resolve; });
+  let releaseProvider;
+  const providerGate = new Promise((resolve) => { releaseProvider = resolve; });
+  let firstRun;
   const processor = processorFor({
     db: fixture.db,
     processorStateNamespace: fixture.namespace,
     createAvailabilityRequest: async (requestOptions = {}) => {
       if (requestOptions.dryRun) return { formId: "preview-form-id", recipientCount: 4, skippedRecipientCount: 1 };
       calls += 1;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      markProviderEntered();
+      await providerGate;
       return { formId: "stable-form-id", recipientCount: 4, skippedRecipientCount: 1 };
     },
   });
@@ -100,10 +106,12 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", fixture.churchId).get()).size, 0);
     assert.equal((await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId).get()).size, 0);
 
-    const [first, second] = await Promise.all([
-      scopedRun(fixture, processor),
-      scopedRun(fixture, processor),
-    ]);
+    firstRun = scopedRun(fixture, processor);
+    await providerEntered;
+    const second = await scopedRun(fixture, processor);
+    assert.equal(second.skipped, true, "the second run starts after the first has entered its provider callback");
+    releaseProvider();
+    const first = await firstRun;
     const cycles = await fixture.db.collection(COLLECTIONS.teamSchedulingCycles).where("churchId", "==", fixture.churchId).get();
     const actionRows = await fixture.db.collection(COLLECTIONS.teamSchedulingActions).where("churchId", "==", fixture.churchId).get();
     assert.equal(calls, 1, JSON.stringify({ calls, first: first.summary, second: second.summary,
@@ -118,8 +126,7 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
     assert.equal(first.summary.completed + second.summary.completed, 1);
     assert.equal(first.summary.waitingForDelivery + second.summary.waitingForDelivery, 0);
     assert.equal(first.summary.reviewRequired + second.summary.reviewRequired, 0);
-    assert.equal([first, second].filter((result) => result.skipped).length, 1,
-      "one overlapping mutating run must skip while the distributed lease is held");
+    assert.notEqual(first.skipped, true);
     const waitingActions = actionRows.docs.map((doc) => doc.data()).filter((action) =>
       ["availability_follow_up", "leader_summary"].includes(action.actionType));
     assert.equal(waitingActions.length, 2);
@@ -135,6 +142,8 @@ test("Firestore processor dry run is read-only and concurrent runs create one cy
     assert.equal(recovered.expiredExecutionLeaseRecovered, true);
     assert.equal((await leaseRef.get()).data().state, "released");
   } finally {
+    releaseProvider();
+    await firstRun?.catch(() => undefined);
     await fixture.cleanup();
   }
 });

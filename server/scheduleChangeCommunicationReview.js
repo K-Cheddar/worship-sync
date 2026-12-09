@@ -11,8 +11,16 @@ const slotKey = (assignment) => JSON.stringify([
   clean(assignment?.recipientId || assignment?.memberId),
   clean(assignment?.logicalOccurrenceId || assignment?.occurrenceId),
   String(assignment?.cellKey || ""),
+  clean(assignment?.assignmentGeneration),
 ]);
 const occurrenceIdFor = (assignment) => clean(assignment?.logicalOccurrenceId || assignment?.occurrenceId);
+const sameOccurrence = (left, right) => Boolean(left && right && (
+  occurrenceIdFor(left) && occurrenceIdFor(left) === occurrenceIdFor(right) ||
+  clean(left.occurrenceId) && clean(left.occurrenceId) === clean(right.occurrenceId)
+));
+const sameGeneration = (left, right) => clean(left?.assignmentGeneration) === clean(right?.assignmentGeneration);
+const sameSlot = (left, right) => sameOccurrence(left, right) &&
+  String(left?.cellKey || "") === String(right?.cellKey || "");
 
 const exactAssignmentContent = (left = {}, right = {}) =>
   left.assignmentStatus !== "removed" && right.assignmentStatus !== "removed" &&
@@ -24,78 +32,63 @@ const exactAssignmentContent = (left = {}, right = {}) =>
   clean(left.groupId) === clean(right.groupId) &&
   clean(left.cancellationState || "active") === clean(right.cancellationState || "active");
 
-const identityMatchesCurrent = (row, current, aliases) => {
+const identityMatchesCurrent = (row, current) => {
   if (row.recipientId !== current.memberId && row.memberId !== current.memberId) return false;
-  if (String(row.assignment?.cellKey || row.cellKey || "") !== String(current.cellKey || "")) return false;
-  const rowOccurrence = occurrenceIdFor(row.assignment || row);
-  return rowOccurrence && (rowOccurrence === occurrenceIdFor(current) || rowOccurrence === clean(current.occurrenceId) ||
-    aliases.has(rowOccurrence));
+  const assignment = row.assignment || row;
+  return sameSlot(assignment, current) && sameGeneration(assignment, current);
 };
 
-const acceptedResponsibilityMatchesCurrent = (row, current, aliases, changes, acceptedRows, currentAssignments) => {
-  if (identityMatchesCurrent(row, current, aliases)) return true;
+const assignmentRows = (change, side) => [change?.[side], ...(change?.[`${side}Assignments`] || [])].filter(Boolean);
+
+const factMapsAcceptedToCurrent = (change, previous, current) => {
+  if (change.category !== "position_changed" || !sameSlot(previous, current)) return false;
+  const beforeRows = assignmentRows(change, "before");
+  const afterRows = assignmentRows(change, "after");
+  const afterMatches = afterRows.some((row) => row.memberId === current.memberId && sameSlot(row, current) &&
+    sameGeneration(row, current));
+  return afterMatches && beforeRows.some((row) => row.memberId === previous.recipientId && sameSlot(row, previous) &&
+    sameGeneration(row, previous));
+};
+
+const acceptedResponsibilityMatchesCurrent = (row, current, changes, acceptedRows, currentAssignments) => {
+  if (identityMatchesCurrent(row, current)) return true;
   const assignment = row.assignment;
   if (!assignment || row.recipientId !== current.memberId && row.memberId !== current.memberId) return false;
-  const previousOccurrence = occurrenceIdFor(assignment);
+  if (changes.some((change) => factMapsAcceptedToCurrent(change, assignment, current))) return true;
+
+  // If the role changed more than once, the final diff may omit an intermediate
+  // role. Only fold that history when this volunteer has one current cell in
+  // this exact occurrence and an authoritative final position change exists.
   const sameOccurrenceCurrent = currentAssignments.filter((candidate) => candidate.memberId === current.memberId &&
-    (occurrenceIdFor(candidate) === occurrenceIdFor(current) || aliases.has(occurrenceIdFor(candidate))));
-  if (sameOccurrenceCurrent.length !== 1) return false;
-  const mappedPositionChange = changes.some((change) => change.category === "position_changed" &&
-    [change.after, ...(change.afterAssignments || [])].some((after) => after?.memberId === current.memberId &&
-      after.cellKey === current.cellKey && (after.logicalOccurrenceId === occurrenceIdFor(current) ||
-        after.occurrenceId === current.occurrenceId)) &&
-    [change.before, ...(change.beforeAssignments || [])].some((before) => before?.memberId === current.memberId &&
-      (before.logicalOccurrenceId === previousOccurrence || before.occurrenceId === assignment.occurrenceId ||
-        aliases.has(previousOccurrence))));
-  if (!mappedPositionChange) return false;
-
-  // If the published role changed more than once before this review, the final
-  // schedule diff does not contain the intermediate role. In the unambiguous
-  // one-responsibility case, use the latest accepted role for that occurrence
-  // as the previous content and fold earlier accepted roles into that same
-  // update. Multiple current responsibilities remain deliberately unmapped.
+    sameOccurrence(candidate, current));
+  if (sameOccurrenceCurrent.length !== 1 || !sameOccurrence(assignment, current)) return false;
+  if (!changes.some((change) => change.category === "position_changed" &&
+      assignmentRows(change, "after").some((after) => after.memberId === current.memberId && sameSlot(after, current)))) return false;
   const sameOccurrenceAccepted = acceptedRows.filter((candidate) => candidate.assignment &&
-    candidate.recipientId === current.memberId && (occurrenceIdFor(candidate.assignment) === previousOccurrence ||
-      aliases.has(occurrenceIdFor(candidate.assignment))));
-  const latestRow = sameOccurrenceAccepted.reduce((latest, candidate) => {
-    const candidateAt = Date.parse(candidate.dispatchedAt || candidate.acceptedAt || "") || 0;
-    const latestAt = Date.parse(latest?.dispatchedAt || latest?.acceptedAt || "") || 0;
-    return !latest || candidateAt > latestAt || candidateAt === latestAt &&
-      compareText(candidate.assignment?.cellKey, latest.assignment?.cellKey) > 0 ? candidate : latest;
-  }, null);
-  return latestRow?.assignment?.cellKey === assignment.cellKey;
-};
-
-const changeAliasesFor = (changes, memberId) => {
-  const aliases = new Set();
-  for (const change of changes) {
-    if (!(change.affectedMemberIds || []).includes(memberId)) continue;
-    aliases.add(clean(change.occurrenceIdentity));
-    for (const occurrence of [change.beforeOccurrence, change.afterOccurrence]) {
-      if (occurrence?.logicalOccurrenceId) aliases.add(clean(occurrence.logicalOccurrenceId));
-      if (occurrence?.occurrenceId) aliases.add(clean(occurrence.occurrenceId));
-    }
-    for (const assignment of [change.before, change.after, ...(change.beforeAssignments || []), ...(change.afterAssignments || [])]) {
-      if (assignment?.logicalOccurrenceId) aliases.add(clean(assignment.logicalOccurrenceId));
-      if (assignment?.occurrenceId) aliases.add(clean(assignment.occurrenceId));
-    }
-  }
-  return aliases;
+    candidate.recipientId === current.memberId && sameOccurrence(candidate.assignment, current));
+  const timed = sameOccurrenceAccepted.filter((candidate) => {
+    const value = candidate.dispatchedAt || candidate.dispatchAuthorizedAt || "";
+    return Number.isFinite(Date.parse(value));
+  });
+  const latestRow = timed.length ? timed.reduce((latest, candidate) =>
+    Date.parse(candidate.dispatchedAt || candidate.dispatchAuthorizedAt) >
+      Date.parse(latest.dispatchedAt || latest.dispatchAuthorizedAt) ? candidate : latest) :
+    sameOccurrenceAccepted.length === 1 ? sameOccurrenceAccepted[0] : null;
+  return latestRow === row;
 };
 
 const changeTouchesCurrent = (change, current) => {
   if (!(change.affectedMemberIds || []).includes(current.memberId)) return false;
+  const factOccurrenceIds = [change.occurrenceIdentity, change.beforeOccurrence?.logicalOccurrenceId,
+    change.beforeOccurrence?.occurrenceId, change.afterOccurrence?.logicalOccurrenceId,
+    change.afterOccurrence?.occurrenceId].map(clean).filter(Boolean);
   if (change.category === "service_details_changed") return change.currentAffected !== false &&
-    (clean(change.occurrenceIdentity) === occurrenceIdFor(current) ||
-      clean(change.afterOccurrence?.logicalOccurrenceId) === occurrenceIdFor(current) ||
-      clean(change.afterOccurrence?.occurrenceId) === current.occurrenceId);
-  return [change.before, change.after, ...(change.beforeAssignments || []), ...(change.afterAssignments || [])]
-    .some((assignment) => assignment && (assignment.memberId === current.memberId) &&
-      ((assignment.occurrenceId === current.occurrenceId && assignment.cellKey === current.cellKey) ||
-        (assignment.logicalOccurrenceId && assignment.logicalOccurrenceId === occurrenceIdFor(current))));
+    factOccurrenceIds.some((identity) => identity === occurrenceIdFor(current) || identity === clean(current.occurrenceId));
+  return [...assignmentRows(change, "before"), ...assignmentRows(change, "after")]
+    .some((assignment) => assignment.memberId === current.memberId && sameSlot(assignment, current));
 };
 
-const pendingTouches = (pending, memberId, assignments, aliases) => (pending || []).filter((row) => {
+const pendingTouches = (pending, memberId, assignments) => (pending || []).filter((row) => {
   const rowMemberId = clean(row.memberId || row.recipientId);
   if (rowMemberId !== memberId) return false;
   const coverage = Array.isArray(row.assignmentCoverage) ? row.assignmentCoverage
@@ -104,30 +97,54 @@ const pendingTouches = (pending, memberId, assignments, aliases) => (pending || 
   return coverage.some((slot) => {
     const occurrence = clean(slot.logicalOccurrenceId || slot.occurrenceId || slot.coverageOccurrenceId);
     const currentOrHistoricalMatch = assignments.some((assignment) => {
-      if (assignment.cellKey !== slot.cellKey ||
-          !(assignment.occurrenceId === occurrence || occurrenceIdFor(assignment) === occurrence || aliases.has(occurrence))) return false;
+      if (String(assignment.cellKey || "") !== String(slot.cellKey || "") ||
+          !(occurrenceIdFor(assignment) === occurrence || clean(assignment.occurrenceId) === occurrence)) return false;
       const pendingGeneration = clean(slot.assignmentGeneration || row.assignmentGeneration);
       const currentGeneration = clean(assignment.assignmentGeneration);
-      // Pending work belongs to the exact assignment generation. An uncertain
-      // result for an obsolete holder generation cannot block a new assignment.
-      return !pendingGeneration || !currentGeneration || pendingGeneration === currentGeneration;
+      return pendingGeneration === currentGeneration;
     });
     return currentOrHistoricalMatch;
   });
 });
 
 const latestByChannelAndCell = (rows) => {
-  const latest = new Map();
+  const groups = new Map();
   for (const row of rows) {
     if (row.state !== "provider_accepted" || !row.assignment) continue;
     const assignment = row.assignment;
     const key = `${row.recipientId}|${row.channel}|${slotKey(assignment)}`;
-    const previous = latest.get(key);
-    const rowAt = Date.parse(row.dispatchedAt || row.acceptedAt || "") || 0;
-    const previousAt = Date.parse(previous?.dispatchedAt || previous?.acceptedAt || "") || 0;
-    if (!previous || rowAt >= previousAt) latest.set(key, row);
+    groups.set(key, [...(groups.get(key) || []), row]);
   }
-  return [...latest.values()];
+  const accepted = [];
+  const conflicts = [];
+  for (const rowsForCoverage of groups.values()) {
+    const distinct = new Map();
+    for (const row of rowsForCoverage) {
+      const identity = row.contentFingerprint || JSON.stringify([row.purpose || "", row.messageFingerprint || "", row.assignment]);
+      const existing = distinct.get(identity);
+      if (!existing || (!existing.dispatchedAt && row.dispatchedAt) ||
+          Date.parse(row.dispatchedAt || row.dispatchAuthorizedAt || "") >
+            Date.parse(existing.dispatchedAt || existing.dispatchAuthorizedAt || "")) distinct.set(identity, row);
+    }
+    const variants = [...distinct.values()];
+    if (variants.length === 1) {
+      accepted.push(variants[0]);
+      continue;
+    }
+    const timed = variants.map((row) => ({ row, at: Date.parse(row.dispatchedAt || row.dispatchAuthorizedAt || "") }));
+    const max = Math.max(...timed.map((entry) => entry.at));
+    const winners = timed.filter((entry) => entry.at === max);
+    if (timed.every((entry) => Number.isFinite(entry.at)) && winners.length === 1) accepted.push(winners[0].row);
+    else {
+      const first = variants[0];
+      conflicts.push({ memberId: first.recipientId, channel: first.channel, state: "uncertain",
+        assignmentCoverage: [{ occurrenceId: first.assignment.occurrenceId,
+          logicalOccurrenceId: first.assignment.logicalOccurrenceId || first.assignment.occurrenceId,
+          cellKey: first.assignment.cellKey, assignmentGeneration: first.assignment.assignmentGeneration || "" }],
+        source: "conflicting_accepted_communication_timestamps" });
+    }
+  }
+  return { accepted, conflicts };
 };
 
 const makeDifference = ({ memberId, kind, previousAssignments = [], currentAssignments = [], changeIds = [],
@@ -171,11 +188,14 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
   acceptedCommunications = [], legacyCoverage = [], pendingCommunications = [], historyComplete = true } = {}) => {
   if (!historyComplete) return { historyComplete: false, proposals: [], blocked: [], addressed: [] };
 
-  const accepted = latestByChannelAndCell(acceptedCommunications);
+  const acceptedResult = latestByChannelAndCell(acceptedCommunications);
+  const accepted = acceptedResult.accepted;
+  const allPending = [...pendingCommunications, ...acceptedResult.conflicts];
   const memberIds = new Set([
     ...currentAssignments.map((row) => clean(row.memberId)).filter(Boolean),
     ...accepted.map((row) => clean(row.recipientId)).filter(Boolean),
     ...legacyCoverage.map((row) => clean(row.recipientId || row.memberId)).filter(Boolean),
+    ...allPending.map((row) => clean(row.memberId || row.recipientId)).filter(Boolean),
   ]);
   const proposals = [];
   const blocked = [];
@@ -184,31 +204,30 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
   for (const memberId of [...memberIds].sort(compareText)) {
     const current = currentAssignments.filter((row) => clean(row.memberId) === memberId);
     const facts = changes.filter((change) => (change.affectedMemberIds || []).includes(memberId));
-    const aliases = changeAliasesFor(facts, memberId);
-    current.forEach((row) => {
-      aliases.add(occurrenceIdFor(row));
-      aliases.add(clean(row.occurrenceId));
-    });
-    const memberAccepted = accepted.filter((row) => row.recipientId === memberId && identityMatchesCurrent(row, {
-      memberId,
-      occurrenceId: row.assignment?.occurrenceId,
-      logicalOccurrenceId: row.assignment?.logicalOccurrenceId,
-      cellKey: row.assignment?.cellKey,
-    }, aliases));
-    const memberLegacy = legacyCoverage.filter((row) => clean(row.recipientId || row.memberId) === memberId &&
-      aliases.has(clean(row.logicalOccurrenceId || row.occurrenceId || row.coverageOccurrenceId)));
-    const memberPending = pendingTouches(pendingCommunications, memberId, current, aliases);
+    const memberAccepted = accepted.filter((row) => row.recipientId === memberId);
+    const memberLegacy = legacyCoverage.filter((row) => clean(row.recipientId || row.memberId) === memberId);
+    const memberPending = allPending.filter((row) => clean(row.memberId || row.recipientId) === memberId);
     const memberItems = [];
     const memberAddressed = [];
 
+    const legacyMatches = (row, assignment) => {
+      const rowOccurrence = clean(row.logicalOccurrenceId || row.occurrenceId || row.coverageOccurrenceId);
+      return rowOccurrence && (rowOccurrence === occurrenceIdFor(assignment) || rowOccurrence === clean(assignment.occurrenceId)) &&
+        String(row.cellKey || "") === String(assignment.cellKey || "") &&
+        clean(row.assignmentGeneration) === clean(assignment.assignmentGeneration);
+    };
+    const removalAcceptedFor = (assignment) => memberAccepted.filter((row) => row.assignment?.assignmentStatus === "removed" &&
+      row.recipientId === memberId && sameSlot(row.assignment, assignment) && sameGeneration(row.assignment, assignment));
+    const acceptedRemovalApplies = (assignment) => removalAcceptedFor(assignment).length > 0;
+
     for (const assignment of current) {
       const relatedFacts = facts.filter((change) => changeTouchesCurrent(change, assignment));
-      const currentAliases = new Set([occurrenceIdFor(assignment), clean(assignment.occurrenceId),
-        ...changeAliasesFor(relatedFacts, memberId)]);
       const matchingStates = memberAccepted.filter((row) => acceptedResponsibilityMatchesCurrent(row, assignment,
-        currentAliases, relatedFacts, memberAccepted, current));
-      const acceptedRemovals = matchingStates.filter((row) => row.assignment?.assignmentStatus === "removed");
+        relatedFacts, memberAccepted, current));
+      const acceptedRemovals = memberAccepted.filter((row) => row.assignment?.assignmentStatus === "removed" &&
+        sameSlot(row.assignment, assignment));
       const exactStates = matchingStates.filter((row) => row.assignment?.assignmentStatus !== "removed" &&
+        (sameGeneration(row.assignment, assignment) || row.purpose === "replacement_request" && row.invitationAccepted === true) &&
         exactAssignmentContent(row.assignment, assignment));
       if (exactStates.length) {
         memberAddressed.push({ assignment, channels: sortedUnique(exactStates.map((row) => row.channel)),
@@ -216,23 +235,22 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
           invitationAccepted: exactStates.some((row) => row.purpose === "replacement_request" && row.invitationAccepted === true) });
         continue;
       }
-      const relevantPending = memberPending.filter((row) => pendingTouches([row], memberId, [assignment], currentAliases));
+      const relevantPending = pendingTouches(memberPending, memberId, [assignment]);
       const previousStates = matchingStates.filter((row) => row.assignment?.assignmentStatus !== "removed");
-      const previousAssignments = previousStates.map((row) => row.assignment);
-      const legacy = memberLegacy.some((row) => {
-        const rowCell = String(row.cellKey || "");
-        const rowOccurrence = clean(row.logicalOccurrenceId || row.occurrenceId || row.coverageOccurrenceId);
-        const rowGeneration = clean(row.assignmentGeneration || "");
-        return currentAliases.has(rowOccurrence) && (!rowCell || rowCell === assignment.cellKey) &&
-          (!rowGeneration || rowGeneration === clean(assignment.assignmentGeneration || ""));
-      });
-      if (!relatedFacts.length && !previousStates.length && !acceptedRemovals.length) continue;
+      const previousAssignments = [...new Map(previousStates.map((row) => [slotKey(row.assignment), row.assignment])).values()];
+      const legacyRows = memberLegacy.filter((row) => legacyMatches(row, assignment));
+      const legacy = legacyRows.length > 0;
+      if (!relatedFacts.length && !previousStates.length && !acceptedRemovals.length && !legacy) continue;
+      if (!relatedFacts.length && !previousStates.length && !acceptedRemovals.length && legacy && !relevantPending.length) {
+        memberAddressed.push({ assignment, channels: sortedUnique(legacyRows.map((row) => row.channel)),
+          evidenceState: "assignment_coverage_content_unknown" });
+        continue;
+      }
       const newlyAssigned = relatedFacts.some((change) =>
-        (change.category === "assignment_added" && change.after?.memberId === memberId) ||
-        (change.category === "assignment_reassigned" && change.after?.memberId === memberId));
+        ["assignment_added", "assignment_reassigned"].includes(change.category) &&
+        assignmentRows(change, "after").some((after) => after.memberId === memberId && sameSlot(after, assignment)));
       const restoredAfterRemoval = acceptedRemovals.some((row) =>
-        row.assignment?.cellKey === assignment.cellKey &&
-        occurrenceIdFor(row.assignment) === occurrenceIdFor(assignment));
+        sameSlot(row.assignment, assignment));
       const kind = previousStates.length || legacy ? "assignment_update"
         : newlyAssigned || restoredAfterRemoval ? "initial_assignment" : "assignment_update";
       const evidenceState = previousStates.length ? "exact_content_known"
@@ -249,65 +267,70 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
       } else memberItems.push(item);
     }
 
-    // A communicated assignment can be removed after publication and return to
-    // the same baseline. The accepted responsibility remains the source of the
-    // removal proposal until an accepted removal state supersedes it.
-    for (const row of memberAccepted) {
-      const previous = row.assignment;
-      if (!previous) continue;
-      if (previous.assignmentStatus === "removed") {
-        const removalStillApplies = !current.some((assignment) => assignment.cellKey === previous.cellKey &&
-          (occurrenceIdFor(assignment) === occurrenceIdFor(previous) ||
-            changeAliasesFor(facts, memberId).has(occurrenceIdFor(assignment))));
-        if (removalStillApplies) memberAddressed.push({ assignment: previous, channels: [row.channel],
-          evidenceState: "exact_content_known", purpose: row.purpose });
-        continue;
+    const removalCandidates = new Map();
+    const addRemovalCandidate = ({ assignment, evidenceState, channels = [], source }) => {
+      if (!assignment || assignment.memberId && assignment.memberId !== memberId) return;
+      const candidate = { ...assignment, memberId };
+      const key = slotKey(candidate);
+      const previous = removalCandidates.get(key);
+      if (!previous || evidenceState === "exact_content_known") {
+        removalCandidates.set(key, { assignment: candidate, evidenceState, channels, sources: [source] });
+      } else {
+        removalCandidates.set(key, { ...previous, channels: [...previous.channels, ...channels],
+          sources: [...previous.sources, source] });
       }
-      const allAliases = changeAliasesFor(facts, memberId);
-      const sameOccurrenceNow = current.filter((assignment) => occurrenceIdFor(assignment) === occurrenceIdFor(previous) ||
-        allAliases.has(occurrenceIdFor(assignment)));
-      const relatedChanges = facts.filter((change) => [change.before, change.after,
-        ...(change.beforeAssignments || []), ...(change.afterAssignments || [])].some((assignment) =>
-        assignment?.memberId === memberId && assignment?.cellKey === previous.cellKey &&
-        (assignment?.occurrenceId === previous.occurrenceId || assignment?.logicalOccurrenceId === occurrenceIdFor(previous))) ||
-        change.category === "position_changed" && [change.after, ...(change.afterAssignments || [])].some((after) =>
-          after?.memberId === memberId && sameOccurrenceNow.some((assignment) => assignment.cellKey === after.cellKey)));
-      const previousAliases = new Set([occurrenceIdFor(previous), ...changeAliasesFor(relatedChanges, memberId)]);
-      const sameSlotNow = sameOccurrenceNow.some((assignment) => assignment.cellKey === previous.cellKey);
-      const positionMoveStillApplies = sameOccurrenceNow.length === 1 && relatedChanges.some((change) =>
-        change.category === "position_changed" &&
-        [change.after, ...(change.afterAssignments || [])].some((after) => after?.memberId === memberId &&
-          sameOccurrenceNow.some((assignment) => assignment.cellKey === after.cellKey)));
-      if (sameSlotNow || positionMoveStillApplies) continue;
-      const removalFact = facts.filter((change) =>
-        (change.category === "assignment_removed" && change.before?.cellKey === previous.cellKey) ||
-        (change.category === "assignment_reassigned" && change.before?.cellKey === previous.cellKey));
-      const previousPending = memberPending.filter((pending) => pendingTouches([pending], memberId,
-        [{ ...previous, memberId }], previousAliases));
-      const alreadyProposed = memberItems.some((item) => item.previousAssignments.some((slot) =>
-        slot.cellKey === previous.cellKey && occurrenceIdFor(slot) === occurrenceIdFor(previous)));
-      if (alreadyProposed) continue;
-      const kind = sameOccurrenceNow.length ? "assignment_update" : "assignment_removal";
-      const item = makeDifference({ memberId, kind, previousAssignments: [previous],
-        currentAssignments: sameOccurrenceNow, changeIds: removalFact.map((change) => change.changeId),
-        changeFingerprints: removalFact.map((change) => change.changeFingerprint), evidenceState: "exact_content_known" });
+    };
+    memberAccepted.forEach((row) => {
+      if (row.assignment?.assignmentStatus === "removed") {
+        if (!current.some((assignment) => sameSlot(assignment, row.assignment) && sameGeneration(assignment, row.assignment))) {
+          memberAddressed.push({ assignment: row.assignment, channels: [row.channel], evidenceState: "exact_content_known",
+            purpose: row.purpose });
+        }
+      } else if (row.assignment) addRemovalCandidate({ assignment: row.assignment,
+        evidenceState: "exact_content_known", channels: [row.channel], source: "accepted_content" });
+    });
+    memberLegacy.forEach((row) => {
+      const occurrence = clean(row.logicalOccurrenceId || row.occurrenceId || row.coverageOccurrenceId);
+      if (!occurrence || !row.cellKey) return;
+      addRemovalCandidate({ assignment: { recipientId: memberId, memberId, occurrenceId: row.occurrenceId || occurrence,
+        logicalOccurrenceId: row.logicalOccurrenceId || occurrence, cellKey: row.cellKey,
+        assignmentGeneration: row.assignmentGeneration || "" }, evidenceState: "assignment_coverage_content_unknown",
+      channels: [row.channel], source: "legacy_coverage" });
+    });
+    const removedFacts = facts.filter((change) => ["assignment_removed", "assignment_reassigned"].includes(change.category));
+    for (const change of removedFacts) {
+      for (const previous of assignmentRows(change, "before")) {
+        if (previous.memberId === memberId && !current.some((assignment) => sameSlot(assignment, previous))) {
+          addRemovalCandidate({ assignment: previous, evidenceState: "no_matching_evidence", channels: [], source: change.changeId });
+        }
+      }
+    }
+
+    for (const candidate of removalCandidates.values()) {
+      const previous = candidate.assignment;
+      const sameResponsibilityNow = current.some((assignment) => sameSlot(assignment, previous));
+      if (sameResponsibilityNow) continue;
+      const alreadyFoldedIntoPositionUpdate = memberItems.some((item) => item.kind === "assignment_update" &&
+        item.previousAssignments.some((row) => sameSlot(row, previous) && sameGeneration(row, previous)) &&
+        item.currentAssignments.some((row) => sameOccurrence(row, previous)));
+      if (alreadyFoldedIntoPositionUpdate) continue;
+      if (acceptedRemovalApplies(previous)) continue;
+      const relatedRemovalFacts = removedFacts.filter((change) => assignmentRows(change, "before")
+        .some((row) => row.memberId === memberId && sameSlot(row, previous) && sameGeneration(row, previous)));
+      const hasAcceptedOrLegacyEvidence = candidate.evidenceState !== "no_matching_evidence";
+      const previousPending = pendingTouches(memberPending, memberId, [previous]);
+      if (!hasAcceptedOrLegacyEvidence && !previousPending.length) continue;
+      const exactPrevious = candidate.evidenceState === "exact_content_known" ? [previous] : [];
+      const evidenceState = exactPrevious.length ? "exact_content_known" : "assignment_coverage_content_unknown";
+      const item = makeDifference({ memberId, kind: "assignment_removal", previousAssignments: exactPrevious,
+        changeIds: relatedRemovalFacts.map((change) => change.changeId),
+        changeFingerprints: relatedRemovalFacts.map((change) => change.changeFingerprint), evidenceState });
       if (previousPending.length) {
         blocked.push({ memberId, state: previousPending.some((pending) => ["uncertain", "review_required"].includes(pending.state))
           ? "uncertain" : "queued", items: [item], pendingCommunications: previousPending.map((pending) => ({
           channel: pending.channel || "", state: pending.state,
         })) });
       } else memberItems.push(item);
-    }
-
-    // A historical accepted coverage receipt without structured content proves
-    // that the assignment was covered, but cannot create a rollout backlog on
-    // its own. It only affects an already meaningful factual change.
-    if (!memberItems.length && memberLegacy.length && facts.length) {
-      const relevant = current.filter((assignment) => facts.some((change) => changeTouchesCurrent(change, assignment)));
-      if (relevant.length) memberItems.push(makeDifference({ memberId,
-        kind: "assignment_update", currentAssignments: relevant,
-        changeIds: facts.map((row) => row.changeId), changeFingerprints: facts.map((row) => row.changeFingerprint),
-        evidenceState: "assignment_coverage_content_unknown" }));
     }
 
     if (memberItems.length) proposals.push({ memberId, items: memberItems,

@@ -2740,7 +2740,7 @@ export const createNotificationIntentHandlers = ({
 
   const markProviderCallStarted = async ({ churchId, intentId, attemptId, approvalVersion,
     automaticContext = null, replacementDispatchPatch = {}, assignmentCoverage = [], assignmentTimeZone = "UTC",
-    expectedSourceFingerprint = "", messageFingerprint = "" }) => {
+    expectedSourceFingerprint = "", messageFingerprint = "", renderedMessage = "" }) => {
     const db = requireFirestore();
     let communicationContentSnapshot = null;
     const assertCurrentReplacementDispatch = async (intent, read) => {
@@ -2775,8 +2775,9 @@ export const createNotificationIntentHandlers = ({
       }
       return { schedule, occurrence };
     };
-    const makeInitialSmsCommunicationContentSnapshot = ({ intent, schedule, coverage, positions }) => {
+    const makeInitialSmsCommunicationContentSnapshot = ({ intent, schedule, coverage, positions, message }) => {
       if (intent?.intentType !== "schedule_initial_notification" || intent.channel !== "sms") return null;
+      if (!String(message || "").includes("You're serving:")) return null;
       const occurrenceById = new Map((schedule?.occurrences || []).map((row) => [row?.occurrenceId, row]));
       const positionById = new Map((positions || []).map((position) => [position?.positionId || "", position]));
       return createScheduleCommunicationContentSnapshot({
@@ -2784,7 +2785,7 @@ export const createNotificationIntentHandlers = ({
         channel: "sms",
         purpose: "schedule_initial_notification",
         templateVersion: "schedule-initial-sms-v1",
-        messageFingerprint: hashValue(String(intent.message || "")),
+        messageFingerprint: hashValue(String(message || "")),
         assignments: (coverage || []).map((row) => ({
           ...row,
           recipientId: intent.memberId,
@@ -2859,10 +2860,9 @@ export const createNotificationIntentHandlers = ({
       }
       const dispatchAuthorizedAt = nowIso();
       return { providerCallStarted: true, providerCallStartedAt: dispatchAuthorizedAt, updatedAt: dispatchAuthorizedAt,
-        ...(contentSnapshot ? { communicationContentSnapshot: {
-          ...contentSnapshot,
-          dispatchAuthorizedAt,
-        } } : {}),
+        ...(intent.intentType === "schedule_initial_notification"
+          ? { communicationContentSnapshot: contentSnapshot ? { ...contentSnapshot, dispatchAuthorizedAt } : null }
+          : contentSnapshot ? { communicationContentSnapshot: { ...contentSnapshot, dispatchAuthorizedAt } } : {}),
         ...(intent.intentType === "schedule_initial_notification" || intent.automaticAuthorization?.kind === "automatic_scheduling"
           ? { assignmentCoverage: acceptedCoverage,
           assignmentCoverageCapturedAt: nowIso() } : {}),
@@ -2973,6 +2973,7 @@ export const createNotificationIntentHandlers = ({
           schedule,
           coverage: acceptedCoverage,
           positions: positions.map((snapshot, index) => ({ positionId: positionIds[index], ...snapshot.data() })),
+          message: renderedMessage,
         });
       }
       const patch = makePatch(intent, attempt, acceptedCoverage, communicationContentSnapshot);
@@ -2980,7 +2981,7 @@ export const createNotificationIntentHandlers = ({
       if (intent?.intentType === "schedule_initial_notification") {
         transaction.set(intentRef, { assignmentCoverage: acceptedCoverage,
           assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
-          ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
+          communicationContentSnapshot: patch.communicationContentSnapshot || null,
           updatedAt: patch.updatedAt }, { merge: true });
       }
       if (intent?.automaticAuthorization?.kind === "automatic_scheduling") {
@@ -3070,14 +3071,14 @@ export const createNotificationIntentHandlers = ({
           ...(await getDoc(COLLECTIONS.teamPositions, positionId) || {}),
         })));
         communicationContentSnapshot = makeInitialSmsCommunicationContentSnapshot({
-          intent, schedule, coverage: acceptedCoverage, positions,
+          intent, schedule, coverage: acceptedCoverage, positions, message: renderedMessage,
         });
       }
       const patch = makePatch(intent, attempt, acceptedCoverage, communicationContentSnapshot);
       await setDoc(COLLECTIONS.smsDeliveryAttempts, attemptId, patch, { merge: true });
       if (intent?.intentType === "schedule_initial_notification") await setDoc(COLLECTIONS.notificationIntents,
         intentId, { assignmentCoverage: acceptedCoverage, assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
-          ...(patch.communicationContentSnapshot ? { communicationContentSnapshot: patch.communicationContentSnapshot } : {}),
+          communicationContentSnapshot: patch.communicationContentSnapshot || null,
           updatedAt: patch.updatedAt }, { merge: true });
       if (intent?.automaticAuthorization?.kind === "automatic_scheduling") await setDoc(COLLECTIONS.notificationIntents,
         intentId, { assignmentCoverage: acceptedCoverage, assignmentCoverageCapturedAt: patch.assignmentCoverageCapturedAt,
@@ -3286,7 +3287,8 @@ export const createNotificationIntentHandlers = ({
         expectedSourceFingerprint: intent.intentType === "replacement_request"
           ? intent.approvalSnapshot?.sourceFingerprint || "" : "",
         messageFingerprint: intent.intentType === "replacement_request"
-          ? hashValue(String(dispatchCheck.message || "")) : "" });
+          ? hashValue(String(dispatchCheck.message || "")) : "",
+        renderedMessage: dispatchCheck.message || "" });
       providerCallStarted = true;
       try {
         result = await provider.sendMessage({ to: dispatchCheck.phoneNumber, body: dispatchCheck.message, statusCallbackUrl });

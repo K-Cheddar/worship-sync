@@ -18004,7 +18004,7 @@ export const createTeamsAuthHandlers = ({
             content.assignment.occurrenceId === occurrenceId && content.assignment.cellKey === cellKey &&
             String(content.assignment.assignmentGeneration || "") === String(record.assignmentGeneration || "")) {
           assignmentFromContent(content, recipientId, channel, purpose, acceptedAt,
-            content.dispatchedAt || content.dispatchAuthorizedAt || acceptedAt);
+            content.dispatchedAt || content.dispatchAuthorizedAt || "");
         } else {
           addLegacyCoverage({ recipientId, channel, purpose, occurrenceId,
             logicalOccurrenceId: record.logicalOccurrenceId, cellKey,
@@ -18035,7 +18035,7 @@ export const createTeamsAuthHandlers = ({
         acceptedCommunications.push({ recipientId, channel: intent.channel, purpose: "replacement_request",
           state: "provider_accepted", invitationAccepted: true,
           acceptedAt: intent.replacementRespondedAt || intent.providerAcceptedAt || intent.sentAt || "",
-          dispatchedAt: content.dispatchedAt || content.dispatchAuthorizedAt || intent.providerAcceptedAt || "",
+          dispatchedAt: content.dispatchedAt || content.dispatchAuthorizedAt || "",
           contentFingerprint: content.contentFingerprint || "", assignment });
       } else {
         addLegacyCoverage({ recipientId, channel: intent.channel, purpose: "replacement_request",

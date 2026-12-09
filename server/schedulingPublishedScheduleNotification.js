@@ -22,6 +22,7 @@ import {
 import { publishedScheduleNotificationChannelIncludes, resolvePublishedScheduleNotificationChannel,
   schedulingSettingsIdFor } from "./schedulingCycles.js";
 import { buildAcceptedAssignmentConfirmationFollowUpWork } from "./schedulingAssignmentConfirmationFollowUp.js";
+import { createScheduleCommunicationContentSnapshot } from "./scheduleCommunicatedState.js";
 
 const MAX_RECIPIENTS = 200;
 const MAX_SLOTS = 400;
@@ -610,11 +611,38 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         timestamp: () => stamp(now) });
       return { review: true };
     }
+    const communicationContentSnapshot = createScheduleCommunicationContentSnapshot({
+      recipientId: freshRecipient.memberId,
+      channel: "email",
+      purpose: "schedule_assignment_email_notification",
+      templateVersion: "schedule-assignment-email-v1",
+      messageFingerprint: fingerprint,
+      assignments: claimedSlots.map((slot) => ({
+        recipientId: freshRecipient.memberId,
+        occurrenceId: slot.occurrenceId,
+        logicalOccurrenceId: slot.occurrence.logicalOccurrenceId || slot.occurrenceId,
+        serviceId: slot.occurrence.serviceId || "",
+        serviceIds: slot.occurrence.serviceIds || [],
+        groupId: slot.occurrence.groupId || "",
+        serviceName: clean(slot.occurrence.name) || "Service",
+        serviceDate: String(slot.occurrence.serviceDate || ""),
+        startsAt: String(slot.occurrence.startsAt || ""),
+        cancellationState: slot.occurrence.cancellationState || "active",
+        cancellationId: slot.occurrence.cancellationId || "",
+        assignmentGeneration: slot.assignmentGeneration || "",
+        assignmentCreatedAt: slot.assignmentCreatedAt || "",
+        cellKey: slot.cellKey,
+        positionId: String(slot.cellKey || "").split("::")[0],
+        positionName: clean(slot.position?.name || slot.position?.label) || "Volunteer position",
+      })),
+    });
     await db.runTransaction(async (transaction) => {
       const [actionSnapshot, intentSnapshot] = await Promise.all([transaction.get(actionRef), transaction.get(ref)]);
       if (!actionSnapshot.exists || actionSnapshot.data().state !== "claimed" || actionSnapshot.data().claimToken !== action.claimToken ||
           !intentSnapshot.exists || intentSnapshot.data().claimToken !== claimToken || intentSnapshot.data().status !== "sending") return;
-      transaction.set(ref, { messageFingerprint: fingerprint, createdByRunId: runId || null, updatedAt: stamp(now) }, { merge: true });
+      transaction.set(ref, { messageFingerprint: fingerprint,
+        ...(communicationContentSnapshot ? { communicationContentSnapshot } : {}),
+        createdByRunId: runId || null, updatedAt: stamp(now) }, { merge: true });
     });
     const preDispatch = await readAuthorization({ db, action, claimToken: action.claimToken, now });
     if (!preDispatch.eligible) {

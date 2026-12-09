@@ -185,6 +185,27 @@ describe("ScheduleChangeSummaryPanel", () => {
     expect(screen.getByRole("button", { name: "Review schedule updates" })).toBeInTheDocument();
   });
 
+  it("shows actionable and blocked communication evidence when factual changes are net zero", async () => {
+    jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
+      scheduleRevision: props.scheduleRevision, state: "ready", summary: { ...summary, changeCount: 0,
+        affectedVolunteerCount: 0 } });
+    jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse({
+      summary: { ...summary, changeCount: 0, affectedVolunteerCount: 0 }, details: [], proposals: [proposal],
+      blocked: [{ memberId: "member-b", name: "Sam Rivera", state: "uncertain", items: [proposal.items[0]],
+        pendingCommunications: [{ channel: "sms", state: "uncertain" }] }],
+      proposalCount: 1,
+    }));
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    expect(await screen.findByText("Your changes are saved. Review who may need an update.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review schedule updates" }));
+    expect(await screen.findByText("Updates available for review")).toBeInTheDocument();
+    expect(screen.getByText("James Williams")).toBeInTheDocument();
+    expect(screen.getByText("Changes requiring attention")).toBeInTheDocument();
+    expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
+    expect(screen.getByText(/delivery outcome needs review/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Prepare review" })).toBeDisabled();
+  });
+
   it("shows a clear message when tracking is unavailable", async () => {
     jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
       scheduleRevision: props.scheduleRevision, state: "tracking_unavailable", summary: null,

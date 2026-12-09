@@ -10,6 +10,7 @@ import { claimManualPublishedScheduleEmail, releaseManualPublishedScheduleEmail 
 import { teamScheduleChangeBaselineId } from "./teamScheduleChangeTracking.js";
 import {
   acceptScheduleAssignmentEmail,
+  acceptLateScheduleAssignmentEmailReceipt,
   confirmScheduleAssignmentEmailDispatch,
   isScheduleAssignmentCoverageAccepted,
 } from "./scheduleAssignmentEmailDelivery.js";
@@ -1358,6 +1359,7 @@ test("published schedule email prepares durably, groups private assignments, rec
         second: {
           [`${positionId}::1`]: { primaryMemberId: alexId },
           [`${positionId}::2`]: { primaryMemberId: accountlessId },
+          [`${positionId}::3`]: { primaryMemberId: samId },
         },
       },
       guests: [{ guestId, name: "Casey Guest", email: "casey.guest@example.com" }],
@@ -1518,7 +1520,7 @@ test("published schedule email prepares durably, groups private assignments, rec
           failureClassification: doc.data().failureClassification || null,
         })),
       })}`);
-    assert.equal(providerCalls.length, 4, "the first live pass attempts each currently eligible recipient once");
+    assert.equal(providerCalls.length, 5, "the first live pass attempts each currently eligible recipient once");
     now = new Date(now.getTime() + 60_000);
     const retryChangeIntent = await db.collection(COLLECTIONS.notificationIntents).doc(
       preparedRows.docs.find((doc) => doc.data().recipientId === retryChangeId).id,
@@ -1529,8 +1531,8 @@ test("published schedule email prepares durably, groups private assignments, rec
     const retryRun = await run("live");
     assert.ok(retryRun.summary.reviewRequired >= 1,
       "a changed destination remains visible for review after the retryable recipient is handled");
-    assert.equal(providerCalls.length, 5, "only Alex is retried; the now-ineligible retry recipient is suppressed");
-    assert.equal(acceptedProviderCalls.length, 2, "Alex and the accountless roster member each have one accepted send");
+    assert.equal(providerCalls.length, 6, "only Alex is retried; the now-ineligible retry recipient is suppressed");
+    assert.equal(acceptedProviderCalls.length, 3, "Alex, Sam, and the accountless roster member each have one accepted send");
     assert.equal(new Set(providerCalls.filter((call) => call.to === "alex@example.com")
       .map((call) => call.idempotencyKey)).size, 1, "the retry keeps the original provider idempotency key");
     assert.ok(providerCalls.every((call) => call.tags?.type === "schedule_assigned"), "the published schedule action dispatches email only");
@@ -1554,8 +1556,7 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(statusByMember.get(guestId).status, "suppressed");
     assert.equal(statusByMember.get(guestId).suppressionReason, "guest_assignment_unsupported");
     assert.equal(statusByMember.get(accountlessId).status, "sent");
-    assert.equal(statusByMember.get(samId).status, "suppressed");
-    assert.equal(statusByMember.get(samId).suppressionReason, "already_sent_manually");
+    assert.equal(statusByMember.get(samId).status, "sent");
     assert.equal(statusByMember.get(noEmailId).status, "suppressed");
     assert.equal(statusByMember.get(noEmailId).suppressionReason, "email_contact_unavailable");
     assert.equal(statusByMember.get(preferenceId).status, "suppressed");
@@ -1573,18 +1574,69 @@ test("published schedule email prepares durably, groups private assignments, rec
     const integrationLedgerRows = await db.collection(COLLECTIONS.notificationDeliveries).where("churchId", "==", churchId).get();
     const acceptedLedgerRows = integrationLedgerRows.docs.map((doc) => doc.data())
       .filter((row) => row.status === "sent" && Array.isArray(row.acceptedMembers));
-    assert.equal(acceptedLedgerRows.length, 3,
+    assert.equal(acceptedLedgerRows.length, 4,
       "accepted automatic emails are recorded in the manual schedule ledger alongside nonterminal coverage reservations");
     assert.ok(integrationLedgerRows.docs.some((doc) => doc.data().deliveryKey === manualKey),
       "the pre-existing manual schedule delivery remains in the ledger");
     assert.equal(acceptedLedgerRows.some((row) => row.recipientId === contactChangeId), false,
       "a changed destination is held for review without creating accepted ledger coverage");
 
+    const samEmail = providerCalls.find((call) => call.to === "sam@example.com");
+    assert.ok(samEmail);
+    assert.match(samEmail.textBody, /Christmas Rehearsal/);
+    assert.doesNotMatch(samEmail.textBody, /Sunday Gathering/,
+      "the email excludes the first service already covered by a manual delivery");
+    const samSnapshot = statusByMember.get(samId).communicationContentSnapshot;
+    assert.equal(samSnapshot.assignments.length, 1, "automatic email captures only the claimed uncovered assignment");
+    assert.equal(samSnapshot.assignments[0].occurrenceId, "second");
+    assert.equal(samSnapshot.assignments[0].cellKey, `${positionId}::3`);
+    assert.equal(samSnapshot.templateVersion, "schedule-assignment-email-v1");
+    assert.equal(samSnapshot.messageFingerprint, statusByMember.get(samId).messageFingerprint);
+    assert.ok(samSnapshot.dispatchedAt, "the exact content snapshot carries the provider dispatch time");
+    const samCoverage = acceptedLedgerRows.find((row) => row.recipientId === samId &&
+      row.occurrence === `second#${positionId}::3`);
+    assert.ok(samCoverage.communicatedContentByChannel?.email, JSON.stringify({ samSnapshot, samCoverage }));
+    assert.equal(samCoverage.communicatedContentByChannel.email.assignment.occurrenceId, "second");
+    assert.equal(samCoverage.communicatedContentByChannel.email.dispatchedAt, samSnapshot.dispatchedAt);
+
+    const uncertainIntentRef = db.collection(COLLECTIONS.notificationIntents).doc(statusByMember.get(uncertainId).intentId);
+    const uncertainIntentBeforeReceipt = (await uncertainIntentRef.get()).data();
+    const uncertainSnapshot = uncertainIntentBeforeReceipt.communicationContentSnapshot;
+    assert.ok(uncertainSnapshot?.assignments?.length, "uncertain provider work retains its exact dispatched content");
+    assert.ok(uncertainSnapshot.dispatchedAt);
+    const uncertainEmail = providerCalls.find((call) => call.to === "uncertain@example.com");
+    assert.ok(uncertainEmail);
+    assert.match(uncertainEmail.textBody, /Sunday Gathering/);
+    const uncertainCoverageRows = uncertainIntentBeforeReceipt.assignmentCoverage.map((slot) => ({
+      ...slot,
+      ref: db.collection(COLLECTIONS.notificationDeliveries).doc(slot.id),
+      event: "schedule.assigned",
+    }));
+    assert.equal(await acceptLateScheduleAssignmentEmailReceipt({ db, ref: uncertainIntentRef,
+      coverageRows: uncertainCoverageRows, recipientId: uncertainId,
+      providerMessageId: "late-uncertain-provider-acceptance", timestamp: () => now.toISOString() }), true);
+    const lateAcceptedIntent = (await uncertainIntentRef.get()).data();
+    assert.deepEqual(lateAcceptedIntent.communicationContentSnapshot, uncertainSnapshot);
+    const lateAcceptedCoverage = (await uncertainCoverageRows[0].ref.get()).data();
+    assert.equal(lateAcceptedCoverage.communicatedContentByChannel.email.dispatchedAt, uncertainSnapshot.dispatchedAt);
+    assert.equal(lateAcceptedCoverage.communicatedContentByChannel.email.assignment.positionName,
+      uncertainSnapshot.assignments[0].positionName);
+
     const acceptedAttemptCount = providerCalls.length;
     await run("live");
     assert.equal(providerCalls.length, acceptedAttemptCount, "accepted email intents are not resent on a repeated processor run");
     assert.equal((await db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).get()).data().responses.first[`${positionId}::1`].response,
       "accepted", "notification delivery leaves volunteer responses unchanged");
+
+    const samIntentRef = db.collection(COLLECTIONS.notificationIntents).doc(statusByMember.get(samId).intentId);
+    const historicalSamSnapshot = (await samIntentRef.get()).data().communicationContentSnapshot;
+    await db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).update({
+      occurrences: schedule.occurrences.map((row) => row.occurrenceId === "second"
+        ? { ...row, startsAt: "2026-12-13T20:00:00.000Z" } : row),
+    });
+    assert.deepEqual((await samIntentRef.get()).data().communicationContentSnapshot, historicalSamSnapshot,
+      "later schedule edits do not reconstruct or mutate accepted historical communication");
+    await db.collection(COLLECTIONS.teamSchedules).doc(scheduleId).update({ occurrences: schedule.occurrences });
 
     const makePublishedAction = (publishedSchedule) => {
       const publishedActionId = hashValue(`${churchId}|published_schedule_assignment_email|${publishedSchedule.scheduleId}`);

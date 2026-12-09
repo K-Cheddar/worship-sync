@@ -76,16 +76,25 @@ export const scheduleCommunicationContentForCoverage = (snapshot, coverage) => {
   const match = (snapshot.assignments || []).find((row) => row.recipientId === snapshot.recipientId &&
     row.occurrenceId === occurrenceId && row.cellKey === cellKey &&
     row.assignmentGeneration === generation);
-  return match ? {
+  if (!match) return null;
+  const content = {
     version: snapshot.version,
     recipientId: snapshot.recipientId,
     channel: snapshot.channel,
     purpose: snapshot.purpose,
     templateVersion: snapshot.templateVersion,
     messageFingerprint: snapshot.messageFingerprint,
-    contentFingerprint: digest({ ...snapshot, assignments: [match], contentFingerprint: undefined }),
+    assignments: [match],
+  };
+  return {
+    ...content,
+    contentFingerprint: digest(content),
     assignment: match,
-  } : null;
+    ...(snapshot.dispatchedAt ? { dispatchedAt: snapshot.dispatchedAt } : {}),
+    ...(snapshot.dispatchAuthorizedAt ? { dispatchAuthorizedAt: snapshot.dispatchAuthorizedAt } : {}),
+    ...(snapshot.acceptedAt ? { acceptedAt: snapshot.acceptedAt } : {}),
+    ...(snapshot.deliveryConfirmed === true ? { deliveryConfirmed: true } : {}),
+  };
 };
 
 /** Canonical state fingerprint used by revision-bound leader reviews. */

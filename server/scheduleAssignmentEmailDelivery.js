@@ -94,11 +94,18 @@ export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipien
   const currentByChannel = current.communicatedContentByChannel && typeof current.communicatedContentByChannel === "object"
     ? current.communicatedContentByChannel : {};
   const currentContent = currentByChannel[channel];
-  const dispatchAt = communicationContent?.dispatchedAt || communicationContent?.dispatchAuthorizedAt || acceptedAt;
-  const previousDispatchAt = currentContent?.dispatchedAt || currentContent?.dispatchAuthorizedAt || currentContent?.acceptedAt || "";
-  const shouldAdvanceContent = Boolean(communicationMatches) &&
-    (!previousDispatchAt || !Number.isFinite(Date.parse(previousDispatchAt)) || !Number.isFinite(Date.parse(dispatchAt)) ||
-      Date.parse(dispatchAt) >= Date.parse(previousDispatchAt));
+  const dispatchTime = (content) => {
+    const value = content?.dispatchedAt || content?.dispatchAuthorizedAt || "";
+    const parsed = Date.parse(value);
+    return value && Number.isFinite(parsed) ? parsed : null;
+  };
+  const incomingDispatchAt = dispatchTime(communicationContent);
+  const previousDispatchAt = dispatchTime(currentContent);
+  const sameContent = Boolean(communicationContent?.contentFingerprint &&
+    currentContent?.contentFingerprint === communicationContent.contentFingerprint);
+  const mayAdvanceContent = sameContent || !currentContent ||
+    incomingDispatchAt !== null && previousDispatchAt !== null && incomingDispatchAt > previousDispatchAt;
+  const shouldAdvanceContent = Boolean(communicationMatches && mayAdvanceContent);
   return {
     status: "sent",
     acceptedMembers: [...new Set([...(current.acceptedMembers || []),
@@ -116,7 +123,12 @@ export const acceptedScheduleAssignmentCoveragePatch = ({ current = {}, recipien
     ...(shouldAdvanceContent ? { communicatedContentByChannel: {
       ...currentByChannel,
       [channel]: {
-        ...communicationContent,
+        ...(sameContent ? communicationContent : {}),
+        ...(sameContent ? currentContent : communicationContent),
+        ...(sameContent && !currentContent?.dispatchedAt && communicationContent?.dispatchedAt
+          ? { dispatchedAt: communicationContent.dispatchedAt } : {}),
+        ...(sameContent && !currentContent?.dispatchAuthorizedAt && communicationContent?.dispatchAuthorizedAt
+          ? { dispatchAuthorizedAt: communicationContent.dispatchAuthorizedAt } : {}),
         acceptedAt,
         providerAccepted: true,
         deliveryConfirmed: channel === "sms" && (communicationContent.deliveryConfirmed === true ||
