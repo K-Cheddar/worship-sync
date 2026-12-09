@@ -9,6 +9,24 @@ import {
 
 export const CONTENT_DATABASE_RECOVERY_VERSION = 1;
 export const CONTENT_DATABASE_RECOVERY_ROLLBACK_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+const configuredHealthCheckInterval = Number(
+  import.meta.env?.VITE_CONTENT_DB_HEALTH_CHECK_INTERVAL_MS,
+);
+export const CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS = Number.isFinite(configuredHealthCheckInterval) &&
+  configuredHealthCheckInterval >= 24 * 60 * 60 * 1000 &&
+  configuredHealthCheckInterval <= 365 * 24 * 60 * 60 * 1000
+  ? configuredHealthCheckInterval
+  : DEFAULT_CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS;
+const RECOVERY_RETRY_BASE_MS = 15 * 60 * 1000;
+const RECOVERY_RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+const BACKOFF_RECOVERY_FAILURES = new Set<ContentRecoveryReason>([
+  "inspection-incomplete",
+  "replication-incomplete",
+  "replacement-verification-failed",
+  "revision-content-unavailable",
+  "network-or-authentication",
+]);
 const RECOVERY_STATE_DATABASE = "worshipsync-content-recovery-state";
 const RECOVERY_STATE_STORE = "states";
 const MAX_REVS_DIFF_REVISIONS = 100;
@@ -60,7 +78,10 @@ export type ContentDatabaseRecoveryRecord = {
   missingRevisionCount?: number;
   originalUpdateSequence?: unknown;
   lastFailureAt?: number;
+  retryAfter?: number;
   attemptCount: number;
+  lastSuccessfulInspectionAt?: number;
+  generationId?: string;
   completedAt?: number;
   cleanupAfter?: number;
   originalDatabaseCleanedAt?: number;
@@ -140,6 +161,13 @@ const recoveryStateKey = (tenantId: string, baseDatabaseName: string) =>
     typeof globalThis.location === "undefined" ? "unknown-origin" : globalThis.location.origin,
     tenantId,
     baseDatabaseName,
+  ]);
+
+const legacyRecoveryStateKey = (tenantId: string, baseDatabaseName: string) =>
+  JSON.stringify([
+    typeof globalThis.location === "undefined" ? "unknown-origin" : globalThis.location.origin,
+    tenantId,
+    baseDatabaseName,
     CONTENT_DATABASE_RECOVERY_VERSION,
   ]);
 
@@ -177,8 +205,24 @@ const readRecoveryRecord = async (tenantId: string, baseDatabaseName: string) =>
   try {
     return await new Promise<ContentDatabaseRecoveryRecord | undefined>((resolve, reject) => {
       const transaction = database.transaction(RECOVERY_STATE_STORE, "readonly");
-      const request = transaction.objectStore(RECOVERY_STATE_STORE).get(key);
-      request.onsuccess = () => resolve(request.result as ContentDatabaseRecoveryRecord | undefined);
+      const store = transaction.objectStore(RECOVERY_STATE_STORE);
+      const request = store.get(key);
+      request.onsuccess = () => {
+        if (request.result) {
+          resolve(request.result as ContentDatabaseRecoveryRecord);
+          return;
+        }
+        const legacyRequest = store.get(legacyRecoveryStateKey(tenantId, baseDatabaseName));
+        legacyRequest.onsuccess = () => resolve(legacyRequest.result
+          ? {
+            ...(legacyRequest.result as ContentDatabaseRecoveryRecord),
+            key,
+          }
+          : undefined);
+        legacyRequest.onerror = () => reject(
+          legacyRequest.error ?? new Error("recovery-state-read-failed"),
+        );
+      };
       request.onerror = () => reject(request.error ?? new Error("recovery-state-read-failed"));
       transaction.onabort = () => reject(transaction.error ?? new Error("recovery-state-read-aborted"));
     });
@@ -200,6 +244,30 @@ const writeRecoveryRecord = async (record: ContentDatabaseRecoveryRecord) => {
   } finally {
     database.close();
   }
+};
+
+const recoveryRetryAfter = (attemptCount: number, reason: ContentRecoveryReason) => {
+  if (!BACKOFF_RECOVERY_FAILURES.has(reason) || attemptCount < 1) return undefined;
+  const exponent = Math.min(20, Math.max(0, attemptCount - 1));
+  return Date.now() + Math.min(RECOVERY_RETRY_MAX_MS, RECOVERY_RETRY_BASE_MS * (2 ** exponent));
+};
+
+const resolveLatestSelectedGeneration = async (
+  tenantId: string,
+  initial: ContentDatabaseRecoveryRecord,
+) => {
+  let current = initial;
+  const visited = new Set([current.baseDatabaseName]);
+  while (current.status === "complete" && current.selectedDatabaseName !== current.baseDatabaseName) {
+    const selected = current.selectedDatabaseName;
+    if (visited.has(selected)) break;
+    visited.add(selected);
+    const next = await readRecoveryRecord(tenantId, selected);
+    if (!next) break;
+    if (next.status !== "complete") return next;
+    current = next;
+  }
+  return current;
 };
 
 const inspectContentDatabaseInWorker = (
@@ -283,7 +351,10 @@ export const getPersistedContentDatabaseRecovery = async (
         reason: "recovery-state-unavailable",
       };
     }
-    const record = await readRecoveryRecord(tenantId, baseDatabaseName);
+    const storedRecord = await readRecoveryRecord(tenantId, baseDatabaseName);
+    const record = storedRecord?.status === "complete"
+      ? await resolveLatestSelectedGeneration(tenantId, storedRecord)
+      : storedRecord;
     if (!record || record.status === "healthy") return undefined;
     if (record.status === "eligible" || record.status === "running") {
       const deferredRecord: ContentDatabaseRecoveryRecord = {
@@ -295,7 +366,7 @@ export const getPersistedContentDatabaseRecovery = async (
       await writeRecoveryRecord(deferredRecord);
       return {
         enabled: false,
-        selectedDatabaseName: baseDatabaseName,
+        selectedDatabaseName: record.selectedDatabaseName,
         status: "deferred",
         reason: deferredRecord.reason,
         record: deferredRecord,
@@ -321,10 +392,6 @@ export const getPersistedContentDatabaseRecovery = async (
         status: "complete",
         record,
       };
-    }
-    if (replacementExists === false) {
-      const originalExists = await indexedDbExists(`_pouch_${baseDatabaseName}`);
-      if (originalExists === false) return undefined;
     }
     const deferredRecord: ContentDatabaseRecoveryRecord = {
       ...record,
@@ -368,7 +435,10 @@ export const prepareContentDatabaseRecovery = async ({
   }
 
   try {
-    const current = await readRecoveryRecord(tenantId, baseDatabaseName);
+    const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
+    const current = stored?.status === "complete"
+      ? await resolveLatestSelectedGeneration(tenantId, stored)
+      : stored;
     if (current?.status === "complete") {
       const replacementExists = await indexedDbExists(`_pouch_${current.selectedDatabaseName}`);
       if (replacementExists === null) {
@@ -381,33 +451,6 @@ export const prepareContentDatabaseRecovery = async ({
         };
       }
       if (!replacementExists) {
-        const originalExists = await indexedDbExists(`_pouch_${baseDatabaseName}`);
-        if (originalExists === false) {
-          const freshRecord: ContentDatabaseRecoveryRecord = {
-            ...current,
-            status: "healthy",
-            selectedDatabaseName: baseDatabaseName,
-            replacementDatabaseName: undefined,
-            originalMetrics: undefined,
-            replacementMetrics: undefined,
-            originalUpdateSequence: undefined,
-            completedAt: undefined,
-            cleanupAfter: undefined,
-            originalDatabaseCleanedAt: undefined,
-            originalRetainedBecauseChanged: undefined,
-          };
-          await writeRecoveryRecord(freshRecord);
-          return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: freshRecord };
-        }
-        if (originalExists === null) {
-          return {
-            enabled: true,
-            selectedDatabaseName: baseDatabaseName,
-            status: "deferred",
-            reason: "recovery-unsupported",
-            record: current,
-          };
-        }
         const missingReplacementRecord: ContentDatabaseRecoveryRecord = {
           ...current,
           status: "deferred",
@@ -422,6 +465,50 @@ export const prepareContentDatabaseRecovery = async ({
           record: missingReplacementRecord,
         };
       }
+      const lastInspectedAt = current.lastSuccessfulInspectionAt ?? current.completedAt ?? 0;
+      if (Date.now() - lastInspectedAt >= CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS) {
+        const inspection = await inspectContentDatabaseInWorker(current.selectedDatabaseName);
+        if (inspection.kind !== "complete" || !inspection.metrics || !inspection.leaves || !inspection.localDocumentIds) {
+          return {
+            enabled: true,
+            selectedDatabaseName: current.selectedDatabaseName,
+            status: "deferred",
+            reason: "inspection-incomplete",
+            record: current,
+          };
+        }
+        if (inspection.metrics.complexDocumentCount > 0) {
+          const nextGeneration: ContentDatabaseRecoveryRecord = {
+            key: recoveryStateKey(tenantId, current.selectedDatabaseName),
+            tenantId,
+            baseDatabaseName: current.selectedDatabaseName,
+            version: CONTENT_DATABASE_RECOVERY_VERSION,
+            status: "eligible",
+            selectedDatabaseName: current.selectedDatabaseName,
+            originalMetrics: inspection.metrics,
+            attemptCount: 0,
+            generationId: crypto.randomUUID(),
+          };
+          await writeRecoveryRecord(nextGeneration);
+          return {
+            enabled: true,
+            selectedDatabaseName: current.selectedDatabaseName,
+            status: "optimizing",
+            record: nextGeneration,
+          };
+        }
+        const inspected: ContentDatabaseRecoveryRecord = {
+          ...current,
+          lastSuccessfulInspectionAt: Date.now(),
+        };
+        await writeRecoveryRecord(inspected);
+        return {
+          enabled: true,
+          selectedDatabaseName: current.selectedDatabaseName,
+          status: "complete",
+          record: inspected,
+        };
+      }
       return {
         enabled: true,
         selectedDatabaseName: current.selectedDatabaseName,
@@ -429,22 +516,35 @@ export const prepareContentDatabaseRecovery = async ({
         record: current,
       };
     }
-    if (current?.status === "healthy") {
+    if (
+      current?.status === "healthy" &&
+      current.lastSuccessfulInspectionAt &&
+      Date.now() - current.lastSuccessfulInspectionAt < CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
+    ) {
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: current };
     }
     if (current?.status === "deferred") {
       return {
         enabled: true,
-        selectedDatabaseName: baseDatabaseName,
+        selectedDatabaseName: current.selectedDatabaseName,
         status: "deferred",
         reason: current.reason,
         record: current,
       };
     }
     if (current?.status === "eligible" || current?.status === "running") {
+      if (current.retryAfter && Date.now() < current.retryAfter) {
+        return {
+          enabled: true,
+          selectedDatabaseName: current.selectedDatabaseName,
+          status: "deferred",
+          reason: current.reason,
+          record: current,
+        };
+      }
       return {
         enabled: true,
-        selectedDatabaseName: baseDatabaseName,
+        selectedDatabaseName: current.selectedDatabaseName,
         status: "optimizing",
         record: current,
       };
@@ -458,9 +558,10 @@ export const prepareContentDatabaseRecovery = async ({
       version: CONTENT_DATABASE_RECOVERY_VERSION,
       status: "healthy",
       selectedDatabaseName: baseDatabaseName,
-      attemptCount: 0,
+      attemptCount: current?.attemptCount ?? 0,
     };
     if (inspection.kind === "missing") {
+      baseRecord.lastSuccessfulInspectionAt = Date.now();
       await writeRecoveryRecord(baseRecord);
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
     }
@@ -480,6 +581,7 @@ export const prepareContentDatabaseRecovery = async ({
       };
     }
     if (inspection.metrics.complexDocumentCount === 0) {
+      baseRecord.lastSuccessfulInspectionAt = Date.now();
       await writeRecoveryRecord(baseRecord);
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
     }
@@ -508,13 +610,51 @@ export const prepareContentDatabaseRecovery = async ({
 
 export const retryContentDatabaseRecovery = async (record?: ContentDatabaseRecoveryRecord) => {
   if (!record) return false;
+  if (record.retryAfter && Date.now() < record.retryAfter) return false;
   const next: ContentDatabaseRecoveryRecord = {
     ...record,
     status: "eligible",
     reason: undefined,
+    retryAfter: undefined,
   };
   await writeRecoveryRecord(next);
   return true;
+};
+
+/** Persist a one-shot inspection request from credible local replication diagnostics. */
+export const requestContentDatabaseHealthInspection = async (
+  tenantId: string,
+  activeDatabaseName: string,
+) => {
+  let updated = false;
+  const database = await openRecoveryStateDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(RECOVERY_STATE_STORE, "readwrite");
+      const request = transaction.objectStore(RECOVERY_STATE_STORE).openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const record = cursor.value as ContentDatabaseRecoveryRecord;
+        if (
+          record.tenantId === tenantId &&
+          (record.baseDatabaseName === activeDatabaseName ||
+            record.selectedDatabaseName === activeDatabaseName) &&
+          (record.status === "healthy" || record.status === "complete")
+        ) {
+          cursor.update({ ...record, lastSuccessfulInspectionAt: 0 });
+          updated = true;
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error ?? new Error("recovery-state-read-failed"));
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error("recovery-state-write-aborted"));
+    });
+  } finally {
+    database.close();
+  }
+  return updated;
 };
 
 export const setContentDatabaseRecoveryDeferred = async (
@@ -528,6 +668,7 @@ export const setContentDatabaseRecoveryDeferred = async (
     reason,
     missingRevisionCount,
     lastFailureAt: Date.now(),
+    retryAfter: recoveryRetryAfter(record.attemptCount, reason),
   };
   await writeRecoveryRecord(next);
   return next;
@@ -537,57 +678,102 @@ export const cleanupRetainedContentDatabase = async (
   record: ContentDatabaseRecoveryRecord,
   canCleanup: () => boolean,
 ) => {
-  if (
-    record.status !== "complete" ||
-    !record.cleanupAfter ||
-    Date.now() < record.cleanupAfter ||
-    record.originalDatabaseCleanedAt ||
-    record.originalRetainedBecauseChanged
-  ) return "not-due" as const;
-  if (!canCleanup()) return "deferred" as const;
-  let originalDb: PouchDB.Database | undefined;
+  if (record.status !== "complete") return "not-due" as const;
+  let allRecords: ContentDatabaseRecoveryRecord[];
+  let stateDatabase: IDBDatabase | undefined;
   try {
-    const pouchName = `_pouch_${record.baseDatabaseName}`;
-    const originalExists = await indexedDbExists(pouchName);
-    if (originalExists === null) return "deferred" as const;
-    if (!originalExists) {
-      const cleaned: ContentDatabaseRecoveryRecord = {
-        ...record,
-        cleanupAfter: undefined,
-        originalDatabaseCleanedAt: Date.now(),
-      };
-      await writeRecoveryRecord(cleaned);
-      return "already-absent" as const;
-    }
-
-    originalDb = new PouchDB(record.baseDatabaseName);
-    const info = await originalDb.info();
-    if (
-      record.originalUpdateSequence === undefined ||
-      stableSequence(info.update_seq) !== stableSequence(record.originalUpdateSequence)
-    ) {
-      const retained: ContentDatabaseRecoveryRecord = {
-        ...record,
-        cleanupAfter: undefined,
-        originalRetainedBecauseChanged: true,
-      };
-      await writeRecoveryRecord(retained);
-      return "retained-after-changes" as const;
-    }
-    if (!canCleanup()) return "deferred" as const;
-    await originalDb.destroy();
-    const cleaned: ContentDatabaseRecoveryRecord = {
-      ...record,
-      cleanupAfter: undefined,
-      originalDatabaseCleanedAt: Date.now(),
-    };
-    await writeRecoveryRecord(cleaned);
-    return "cleaned" as const;
+    const openedStateDatabase = await openRecoveryStateDatabase();
+    stateDatabase = openedStateDatabase;
+    allRecords = await new Promise<ContentDatabaseRecoveryRecord[]>((resolve, reject) => {
+      const transaction = openedStateDatabase.transaction(RECOVERY_STATE_STORE, "readonly");
+      const request = transaction.objectStore(RECOVERY_STATE_STORE).getAll();
+      request.onsuccess = () => resolve(request.result as ContentDatabaseRecoveryRecord[]);
+      request.onerror = () => reject(request.error ?? new Error("recovery-state-read-failed"));
+      transaction.onabort = () => reject(transaction.error ?? new Error("recovery-state-read-aborted"));
+    });
   } catch {
     return "deferred" as const;
   } finally {
-    await originalDb?.close().catch(() => undefined);
+    stateDatabase?.close();
   }
+  const chain = [record];
+  const visited = new Set([record.baseDatabaseName]);
+  let cursor = record;
+  while (true) {
+    let parent: ContentDatabaseRecoveryRecord | undefined;
+    for (const candidate of allRecords) {
+      if (
+        candidate.tenantId === record.tenantId &&
+        candidate.status === "complete" &&
+        candidate.selectedDatabaseName === cursor.baseDatabaseName &&
+        candidate.baseDatabaseName !== cursor.baseDatabaseName
+      ) {
+        parent = candidate;
+        break;
+      }
+    }
+    if (!parent || visited.has(parent.baseDatabaseName)) break;
+    visited.add(parent.baseDatabaseName);
+    chain.push(parent);
+    cursor = parent;
+  }
+
+  const cleanOne = async (candidate: ContentDatabaseRecoveryRecord) => {
+    if (candidate.originalRetainedBecauseChanged) return "retained-after-changes" as const;
+    if (
+      !candidate.cleanupAfter ||
+      Date.now() < candidate.cleanupAfter ||
+      candidate.originalDatabaseCleanedAt
+    ) return "not-due" as const;
+    if (!canCleanup()) return "deferred" as const;
+    let originalDb: PouchDB.Database | undefined;
+    try {
+      const originalExists = await indexedDbExists(`_pouch_${candidate.baseDatabaseName}`);
+      if (originalExists === null) return "deferred" as const;
+      if (!originalExists) {
+        await writeRecoveryRecord({
+          ...candidate,
+          cleanupAfter: undefined,
+          originalDatabaseCleanedAt: Date.now(),
+        });
+        return "already-absent" as const;
+      }
+      originalDb = new PouchDB(candidate.baseDatabaseName);
+      const info = await originalDb.info();
+      if (
+        candidate.originalUpdateSequence === undefined ||
+        stableSequence(info.update_seq) !== stableSequence(candidate.originalUpdateSequence)
+      ) {
+        await writeRecoveryRecord({
+          ...candidate,
+          cleanupAfter: undefined,
+          originalRetainedBecauseChanged: true,
+        });
+        return "retained-after-changes" as const;
+      }
+      if (!canCleanup()) return "deferred" as const;
+      await originalDb.destroy();
+      await writeRecoveryRecord({
+        ...candidate,
+        cleanupAfter: undefined,
+        originalDatabaseCleanedAt: Date.now(),
+      });
+      return "cleaned" as const;
+    } catch {
+      return "deferred" as const;
+    } finally {
+      await originalDb?.close().catch(() => undefined);
+    }
+  };
+
+  let outcome: "not-due" | "deferred" | "cleaned" | "already-absent" | "retained-after-changes" = "not-due";
+  for (const candidate of chain) {
+    const result = await cleanOne(candidate);
+    if (result === "retained-after-changes") outcome = result;
+    else if (result === "deferred" && outcome !== "retained-after-changes") outcome = result;
+    else if ((result === "cleaned" || result === "already-absent") && outcome === "not-due") outcome = result;
+  }
+  return outcome;
 };
 
 const stableSequence = (value: unknown) => {
@@ -756,10 +942,15 @@ const verifyRevisionBodiesAndAttachments = async (
   sourceDb: PouchDB.Database,
   replacementDb: PouchDB.Database,
   leaves: LocalRevisionLeaf[],
+  pathologicalDocumentIds: ReadonlySet<string>,
 ) => {
   let attachmentBytes = 0;
-  for (let offset = 0; offset < leaves.length; offset += 100) {
-    const batch = leaves.slice(offset, offset + 100);
+  for (let offset = 0; offset < leaves.length;) {
+    // A bulkGet for an incident document expands its entire stored ancestry.
+    // Read those leaves individually so a batch cannot multiply that peak.
+    const batchSize = pathologicalDocumentIds.has(leaves[offset].documentId) ? 1 : 25;
+    const batch = leaves.slice(offset, offset + batchSize);
+    offset += batch.length;
     const sourceDocuments = await readRevisionBodyBatch(sourceDb, batch);
     const replacementDocuments = await readRevisionBodyBatch(replacementDb, batch);
     for (const leaf of batch) {
@@ -847,13 +1038,20 @@ export const runContentDatabaseRecovery = async ({
   if (!record || (record.status !== "eligible" && record.status !== "running")) {
     throw new Error("recovery-not-eligible");
   }
+  if (record.retryAfter && Date.now() < record.retryAfter) {
+    return {
+      status: "deferred",
+      record,
+      reason: record.reason ?? "network-or-authentication",
+    };
+  }
   if (!isExclusive() || !isCurrent()) {
     const deferred = await setContentDatabaseRecoveryDeferred(record, "multiple-contexts");
     return { status: "deferred", record: deferred, reason: "multiple-contexts" };
   }
 
   const replacementDatabaseName = record.replacementDatabaseName ??
-    `${baseDatabaseName}-recovery-v${CONTENT_DATABASE_RECOVERY_VERSION}`;
+    `${baseDatabaseName}-recovery-${crypto.randomUUID()}`;
   const startedRecord: ContentDatabaseRecoveryRecord = {
     ...record,
     status: "running",
@@ -877,6 +1075,7 @@ export const runContentDatabaseRecovery = async ({
         status: "running",
         reason,
         lastFailureAt: Date.now(),
+        retryAfter: recoveryRetryAfter(record!.attemptCount, reason),
         missingRevisionCount,
       };
       await writeRecoveryRecord(resumable);
@@ -995,8 +1194,7 @@ export const runContentDatabaseRecovery = async ({
         const after = replacementById.get(id);
         return !after || (
           !isPathologicalRevisionTree(after) &&
-          after.duplicateNodeEntries <= Math.max(16, before.duplicateNodeEntries * 0.1) &&
-          after.metadataBytes <= before.metadataBytes * 0.5
+          after.duplicateNodeEntries <= Math.max(16, before.duplicateNodeEntries * 0.1)
         );
       });
       const structuralReduction = originalSnapshot.metrics.duplicateNodeEntries > 0 &&
@@ -1004,7 +1202,7 @@ export const runContentDatabaseRecovery = async ({
           32,
           Math.floor(originalSnapshot.metrics.duplicateNodeEntries * 0.01),
         ) &&
-        replacementSnapshot.metrics.metadataBytes <= originalSnapshot.metrics.metadataBytes * 0.5;
+        replacementSnapshot.metrics.complexDocumentCount === 0;
       if (uncoveredLeafCount || !complexDocumentImproved || !structuralReduction) {
         return await defer("replacement-verification-failed");
       }
@@ -1014,6 +1212,7 @@ export const runContentDatabaseRecovery = async ({
           sourceDb,
           replacementDb,
           originalSnapshot.leaves,
+          new Set(originalSnapshot.complexDocuments?.map(({ documentId }) => documentId) ?? []),
         );
       } catch {
         revisionContentAvailable = false;
@@ -1035,6 +1234,8 @@ export const runContentDatabaseRecovery = async ({
         replacementDatabaseName,
         originalMetrics: originalSnapshot.metrics,
         replacementMetrics: replacementSnapshot.metrics,
+        lastSuccessfulInspectionAt: now,
+        retryAfter: undefined,
         auditCompleted: true,
         missingRevisionCount: 0,
         originalUpdateSequence: originalInfoBefore.update_seq,
@@ -1075,6 +1276,6 @@ export const inspectRecoveryTreePair = (
 ) => Boolean(
   replacement &&
   !isPathologicalRevisionTree(replacement) &&
-  replacement.metadataBytes <= source.metadataBytes * 0.5 &&
-  replacement.duplicateNodeEntries <= Math.max(32, Math.floor(source.duplicateNodeEntries * 0.01)),
+  replacement.duplicateNodeEntries <= Math.max(32, Math.floor(source.duplicateNodeEntries * 0.01)) &&
+  replacement.nodeEntries <= source.nodeEntries - Math.min(source.duplicateNodeEntries, Math.floor(source.duplicateNodeEntries * 0.9)),
 );

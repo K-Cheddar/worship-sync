@@ -1,9 +1,13 @@
 import PouchDB from "pouchdb-browser";
 import {
+  acquireContentSessionLock,
   cleanupRetainedContentDatabase,
   getPersistedContentDatabaseRecovery,
   prepareContentDatabaseRecovery,
+  requestContentDatabaseHealthInspection,
+  retryContentDatabaseRecovery,
   runContentDatabaseRecovery,
+  tryAcquireContentRecoveryLock,
 } from "../src/utils/contentDatabaseRecovery";
 
 console.log("content recovery browser entry loaded");
@@ -11,10 +15,13 @@ console.log("content recovery browser entry loaded");
 declare global {
   interface Window {
     runContentDatabaseRecoveryProof: () => Promise<Record<string, unknown>>;
+    runProductionShapedRecoveryProof: (fixture: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    probeRecoveryLock: (mode: "shared" | "exclusive") => Promise<boolean>;
+    releaseRecoveryLock: () => void;
   }
 }
 
-const assert = (condition: unknown, message: string) => {
+const assert = (condition: unknown, message: string): asserts condition => {
   if (!condition) throw new Error(message);
 };
 
@@ -56,7 +63,32 @@ const readRawMetadata = async (databaseName: string, documentId: string) => {
   }
 };
 
-const duplicateIndexedDbTreeForFixture = async (databaseName: string, documentId: string) => {
+const ageRecoveryInspection = async (tenantId: string, databaseName: string) => {
+  const database = await openIdb("worshipsync-content-recovery-state");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction("states", "readwrite");
+      const store = transaction.objectStore("states");
+      const request = store.openCursor();
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const record = cursor.value as { tenantId?: string; baseDatabaseName?: string; [key: string]: unknown };
+        if (record.tenantId === tenantId && record.baseDatabaseName === databaseName) {
+          cursor.update({ ...record, lastSuccessfulInspectionAt: 0, retryAfter: 0 });
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error ?? new Error("test-recovery-state-read-failed"));
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error("test-recovery-state-write-aborted"));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const duplicateIndexedDbTreeForFixture = async (databaseName: string, documentId: string, copies = 350) => {
   // Test fixture only: reproduce repeated rev-tree entries inside real Chromium IndexedDB.
   const database = await openIdb(`_pouch_${databaseName}`);
   try {
@@ -80,7 +112,7 @@ const duplicateIndexedDbTreeForFixture = async (databaseName: string, documentId
           reject(new Error("test-rev-tree-missing"));
           return;
         }
-        metadata.rev_tree = Array.from({ length: 600 }, () =>
+        metadata.rev_tree = Array.from({ length: copies }, () =>
           metadata.rev_tree!.map((branch) => structuredClone(branch)),
         ).flat();
         store.put({ ...row, data: serialized ? JSON.stringify(metadata) : metadata });
@@ -155,6 +187,20 @@ const recoveryOptions = (tenantId: string, source: PouchDB.Database, remote: Pou
   isCurrent: () => true,
 });
 
+window.probeRecoveryLock = async (mode) => {
+  const lease = mode === "shared"
+    ? await acquireContentSessionLock("browser-lock-fixture")
+    : await tryAcquireContentRecoveryLock("browser-lock-fixture");
+  if (!lease) return false;
+  lockLease = lease;
+  return true;
+};
+let lockLease: { release: () => void } | null = null;
+window.releaseRecoveryLock = () => {
+  lockLease?.release();
+  lockLease = null;
+};
+
 window.runContentDatabaseRecoveryProof = async () => {
   const prefix = `content-recovery-${crypto.randomUUID()}`;
   const createdDatabases: PouchDB.Database[] = [];
@@ -205,6 +251,79 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(workers.count() === scansAfterHealthy, "healthy database was scanned again");
     workers.restore();
 
+    const healthyRemote = new PouchDB(`${healthyBase}-remote`);
+    createdDatabases.push(healthyRemote);
+    await healthyRemote.put({ _id: "ordinary", value: true });
+    await healthyDb.replicate.from(healthyRemote);
+    assert(
+      await requestContentDatabaseHealthInspection(`${prefix}-healthy-tenant`, healthyBase),
+      "credible diagnostic did not request a targeted health inspection",
+    );
+    await duplicateIndexedDbTreeForFixture(healthyBase, "ordinary", 1_200);
+    const becamePathological = await prepareContentDatabaseRecovery({
+      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+    });
+    assert(becamePathological.status === "optimizing", "a previously healthy database was not reinspected after its health interval");
+    const firstHealthyRecovery = await runContentDatabaseRecovery(
+      recoveryOptions(`${prefix}-healthy-tenant`, healthyDb, healthyRemote),
+    );
+    assert(firstHealthyRecovery.status === "complete", "later pathology was not recovered");
+    const firstGeneration = new PouchDB(firstHealthyRecovery.record.selectedDatabaseName);
+    createdDatabases.push(firstGeneration);
+    await ageRecoveryInspection(`${prefix}-healthy-tenant`, healthyBase);
+    await duplicateIndexedDbTreeForFixture(firstGeneration.name, "ordinary", 1_200);
+    const recoveredAgain = await prepareContentDatabaseRecovery({
+      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+    });
+    assert(recoveredAgain.status === "optimizing" && recoveredAgain.selectedDatabaseName === firstGeneration.name,
+      "a previously recovered generation was not reinspected for later pathology");
+    const secondHealthyRecovery = await runContentDatabaseRecovery(
+      recoveryOptions(`${prefix}-healthy-tenant`, firstGeneration, healthyRemote),
+    );
+    assert(secondHealthyRecovery.status === "complete", "previously recovered generation did not recover again");
+    assert(secondHealthyRecovery.record.selectedDatabaseName !== firstHealthyRecovery.record.selectedDatabaseName,
+      "subsequent recovery reused an earlier generation name");
+    const latestAfterDisable = await getPersistedContentDatabaseRecovery(`${prefix}-healthy-tenant`, healthyBase);
+    assert(latestAfterDisable?.selectedDatabaseName === secondHealthyRecovery.record.selectedDatabaseName,
+      "recovery configuration lookup selected an older generation");
+    await healthyDb.put({ _id: "unsynced-earlier-generation-edit", value: "retain" });
+    const earlierGenerationCleanup = await cleanupRetainedContentDatabase(
+      { ...firstHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      () => true,
+    );
+    assert(earlierGenerationCleanup === "retained-after-changes",
+      "cleanup deleted an earlier retained generation containing later work");
+    const retainedBeforeChain = new PouchDB(healthyBase);
+    const retainedBeforeChainEdit = await retainedBeforeChain.get("unsynced-earlier-generation-edit");
+    const fullGenerationChainCleanup = await cleanupRetainedContentDatabase(
+      { ...secondHealthyRecovery.record, cleanupAfter: Date.now() - 1 },
+      () => true,
+    );
+    const retainedAfterChain = new PouchDB(healthyBase);
+    const retainedAfterChainEdit = await retainedAfterChain.get("unsynced-earlier-generation-edit");
+    assert(fullGenerationChainCleanup === "retained-after-changes" &&
+      retainedBeforeChainEdit.value === "retain" && retainedAfterChainEdit.value === "retain",
+    `cleanup of the latest generation failed to preserve an older changed ancestor (before=${String(retainedBeforeChainEdit.value)}, after=${String(retainedAfterChainEdit.value)}, outcome=${fullGenerationChainCleanup})`);
+    await retainedBeforeChain.close();
+    await retainedAfterChain.close();
+
+    stage = "successful recovery with small whole-database metadata reduction";
+    const smallReductionBase = `${prefix}-small-reduction`;
+    const smallReduction = await seedReplicas(smallReductionBase, 1_200);
+    createdDatabases.push(smallReduction.remote, smallReduction.source);
+    const smallReductionPrepared = await prepareContentDatabaseRecovery({
+      tenantId: `${prefix}-small-reduction-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: smallReduction.source.name, enabled: true,
+    });
+    assert(smallReductionPrepared.status === "optimizing", "small-reduction fixture pathology was not detected");
+    const smallReductionResult = await runContentDatabaseRecovery(
+      recoveryOptions(`${prefix}-small-reduction-tenant`, smallReduction.source, smallReduction.remote),
+    );
+    assert(smallReductionResult.status === "complete", "recovery rejected a pathological tree with large healthy metadata");
+    assert(
+      smallReductionResult.record.replacementMetrics!.metadataBytes >= smallReductionResult.record.originalMetrics!.metadataBytes * 0.5,
+      "small-reduction fixture did not retain at least half of whole-database metadata",
+    );
+
     stage = "pathology detection and interrupted replication";
     const baseName = `${prefix}-resume`;
     const { remote, source, pathologyId, tombstoneId, tombstoneRevision } = await seedReplicas(baseName, 170);
@@ -235,11 +354,22 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(interruptedAttempt.status === "deferred" && interruptedAttempt.record.status === "running", "interrupted recovery did not remain resumable");
 
     stage = "resume and verify replacement";
+    await ageRecoveryInspection(`${prefix}-resume-tenant`, source.name);
+    const memoryBefore = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
+    const recoveryStartedAt = performance.now();
+    let sampledHeapPeak = memoryBefore;
+    const heapSampler = window.setInterval(() => {
+      const value = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize;
+      if (typeof value === "number") sampledHeapPeak = Math.max(sampledHeapPeak ?? 0, value);
+    }, 20);
     const resumed = await runContentDatabaseRecovery(recoveryOptions(`${prefix}-resume-tenant`, source, remote));
+    window.clearInterval(heapSampler);
+    const recoveryDurationMs = Math.round(performance.now() - recoveryStartedAt);
+    const memoryAfter = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
     assert(resumed.status === "complete", `retry did not complete: ${resumed.status}`);
     assert(resumed.record.originalMetrics?.duplicateNodeEntries! > 1_000, "original complexity was not recorded");
     assert(resumed.record.replacementMetrics?.duplicateNodeEntries === 0, "replacement retained duplicate nodes");
-    assert(resumed.record.replacementMetrics!.metadataBytes < resumed.record.originalMetrics!.metadataBytes * 0.5, "replacement metadata was not substantially smaller");
+    assert(resumed.record.replacementMetrics!.duplicateNodeEntries === 0, "replacement retained duplicate nodes");
 
     const replacement = new PouchDB(resumed.record.selectedDatabaseName);
     createdDatabases.push(replacement);
@@ -392,6 +522,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     const authFailure = await runContentDatabaseRecovery(recoveryOptions(`${prefix}-auth-tenant`, auth.source, auth.remote));
     (auth.remote as unknown as { revsDiff: typeof auth.remote.revsDiff }).revsDiff = originalRevsDiff;
     assert(authFailure.status === "deferred" && authFailure.reason === "network-or-authentication", "authentication failure did not defer recovery");
+    assert(!await retryContentDatabaseRecovery(authFailure.record), "recovery retry ignored its backoff");
     (auth.remote as unknown as { revsDiff: () => Promise<never> }).revsDiff = async () => {
       throw Object.assign(new TypeError("Failed to fetch"), { status: 0 });
     };
@@ -403,6 +534,10 @@ window.runContentDatabaseRecoveryProof = async () => {
     stage = "complete";
     return {
       freshAndHealthyBypass: true,
+      healthyReinspectionAndSecondGeneration: true,
+      recoverySucceededWithLessThanFiftyPercentMetadataReduction: true,
+      targetedDiagnosticReinspection: true,
+      cleanupPreservedEarlierChangedGeneration: true,
       detectedDuplicateNodes: before.record?.originalMetrics?.duplicateNodeEntries,
       interruptedThenResumed: true,
       replacementDuplicateNodes: resumed.record.replacementMetrics?.duplicateNodeEntries,
@@ -414,6 +549,11 @@ window.runContentDatabaseRecoveryProof = async () => {
       missingReplacementDeferred: missingReplacementState.reason,
       authenticationFailureDeferred: authFailure.reason,
       networkFailureDeferred: networkFailure.reason,
+      chromiumRecoveryDurationMs: recoveryDurationMs,
+      chromiumHeapBeforeBytes: memoryBefore,
+      chromiumHeapPeakSampleBytes: sampledHeapPeak,
+      chromiumHeapAfterBytes: memoryAfter,
+      memoryMetricNote: "Chrome performance.memory samples only; null means unavailable. This synthetic IndexedDB fixture is not a production-shaped memory result.",
     };
   } catch (error) {
     if (error && typeof error === "object") {
@@ -422,5 +562,120 @@ window.runContentDatabaseRecoveryProof = async () => {
     throw error;
   } finally {
     await Promise.all(createdDatabases.map((database) => database.destroy().catch(() => undefined)));
+  }
+};
+
+window.runProductionShapedRecoveryProof = async (fixture) => {
+  const wrapper = fixture as {
+    documentId?: string;
+    metadataRecord?: { data?: string };
+  };
+  assert(typeof wrapper.documentId === "string", "private recovery fixture has no document ID");
+  assert(typeof wrapper.metadataRecord?.data === "string", "private recovery fixture has no serialized metadata");
+  const metadata = JSON.parse(wrapper.metadataRecord.data) as {
+    winningRev?: string;
+    rev_tree?: Array<{ pos: number; ids: unknown }>;
+  };
+  assert(Array.isArray(metadata.rev_tree), "private recovery fixture has no revision tree");
+  const leaves = new Map<string, { revisionId: string; deleted: boolean }>();
+  const stack = metadata.rev_tree.map((branch) => ({ position: branch.pos, node: branch.ids }));
+  while (stack.length) {
+    const current = stack.pop()!;
+    const [hash, options = {}, children = []] = current.node as [string, { deleted?: boolean }, unknown[]];
+    const revisionId = `${current.position}-${hash}`;
+    if (children.length === 0) leaves.set(revisionId, { revisionId, deleted: options.deleted === true });
+    else for (const child of children) stack.push({ position: current.position + 1, node: child });
+  }
+  const prefix = `production-shaped-recovery-${crypto.randomUUID()}`;
+  const remote = new PouchDB(`${prefix}-remote`);
+  const source = new PouchDB(`${prefix}-source`);
+  const databases: PouchDB.Database[] = [remote, source];
+  const heapBefore = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
+  let heapPeak = heapBefore;
+  const sampler = window.setInterval(() => {
+    const value = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize;
+    if (typeof value === "number") heapPeak = Math.max(heapPeak ?? 0, value);
+  }, 20);
+  try {
+    await Promise.all([remote.info(), source.info()]);
+    const winner = typeof metadata.winningRev === "string" ? metadata.winningRev : [...leaves.keys()][0];
+    const leafDocuments = [...leaves.values()].map(({ revisionId, deleted }) => {
+      const separator = revisionId.indexOf("-");
+      const generation = Number(revisionId.slice(0, separator));
+      const hash = revisionId.slice(separator + 1);
+      const doc: Record<string, unknown> = {
+        _id: wrapper.documentId!,
+        _rev: revisionId,
+        _revisions: { start: generation, ids: [hash] },
+        recoveryFixtureBody: "browser verification payload",
+      };
+      if (deleted) doc._deleted = true;
+      if (revisionId === winner && !deleted) {
+        doc._attachments = {
+          "fixture.txt": {
+            content_type: "text/plain",
+            data: btoa("production-shaped fixture attachment"),
+          },
+        };
+      }
+      return doc;
+    });
+    const imported = await remote.bulkDocs(leafDocuments, { new_edits: false });
+    assert(!imported.some((row: { error?: unknown }) => row.error), "private fixture leaf bodies could not be seeded");
+    await source.replicate.from(remote);
+
+    // Install only the private revision-tree metadata into this disposable Chromium PouchDB
+    // fixture; production databases are never structurally edited by this proof.
+    const idb = await openIdb(`_pouch_${source.name}`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = idb.transaction("document-store", "readwrite");
+        const store = transaction.objectStore("document-store");
+        const request = store.get(wrapper.documentId);
+        request.onsuccess = () => {
+          if (!request.result) {
+            transaction.abort();
+            reject(new Error("production-fixture-metadata-row-missing"));
+            return;
+          }
+          const row = request.result as { id: string; data: string | Record<string, unknown> };
+          const serialized = typeof row.data === "string";
+          const localMetadata = (serialized ? JSON.parse(row.data as string) : row.data) as Record<string, unknown>;
+          localMetadata.rev_tree = metadata.rev_tree;
+          if (metadata.winningRev) localMetadata.winningRev = metadata.winningRev;
+          store.put({ ...row, data: serialized ? JSON.stringify(localMetadata) : localMetadata });
+        };
+        request.onerror = () => reject(request.error ?? new Error("production-fixture-metadata-read-failed"));
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error ?? new Error("production-fixture-metadata-write-aborted"));
+      });
+    } finally {
+      idb.close();
+    }
+    const prepared = await prepareContentDatabaseRecovery({
+      tenantId: `${prefix}-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: source.name, enabled: true,
+    });
+    assert(prepared.status === "optimizing", "production-shaped tree was not detected");
+    const runStartedAt = performance.now();
+    const result = await runContentDatabaseRecovery(recoveryOptions(`${prefix}-tenant`, source, remote));
+    const durationMs = Math.round(performance.now() - runStartedAt);
+    const heapAfter = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
+    if (result.status === "complete") databases.push(new PouchDB(result.record.selectedDatabaseName));
+    return {
+      status: result.status,
+      reason: result.status === "deferred" ? result.reason : null,
+      sourceNodeEntries: prepared.record?.originalMetrics?.nodeEntries ?? null,
+      sourceDuplicateNodeEntries: prepared.record?.originalMetrics?.duplicateNodeEntries ?? null,
+      sourceUniqueLeaves: prepared.record?.originalMetrics?.uniqueLeafCount ?? leaves.size,
+      sourceMetadataBytes: prepared.record?.originalMetrics?.metadataBytes ?? null,
+      recoveryDurationMs: durationMs,
+      chromeHeapBeforeBytes: heapBefore,
+      chromeHeapPeakSampleBytes: heapPeak,
+      chromeHeapAfterBytes: heapAfter,
+      browserMeasurementOnly: true,
+    };
+  } finally {
+    window.clearInterval(sampler);
+    await Promise.all(databases.map((database) => database.destroy().catch(() => undefined)));
   }
 };

@@ -32,10 +32,7 @@ import {
   subscribeToFirebaseWriteSession,
 } from "../utils/firebaseWriteSession";
 import {
-  getControllerPresenceScope,
-  isOnlyActiveContentDatabaseClient,
   subscribeToActiveControllerPresence,
-  waitForExclusiveContentDatabaseClient,
 } from "../utils/activeControllerPresence";
 import { useLocation } from "react-router-dom";
 import { useStore } from "react-redux";
@@ -102,6 +99,7 @@ import {
   prepareContentDatabaseRecovery,
   retryContentDatabaseRecovery,
   runContentDatabaseRecovery,
+  requestContentDatabaseHealthInspection,
   setContentDatabaseRecoveryDeferred,
   tryAcquireContentRecoveryLock,
   type ContentDatabaseRecoveryRecord,
@@ -1554,7 +1552,8 @@ const ControllerInfoProvider = ({ children }: any) => {
       )
     ) return;
     if (activeContentRecovery.record) {
-      await retryContentDatabaseRecovery(activeContentRecovery.record);
+      const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
+      if (!accepted) return;
     }
     recordStartupDiagnostic("content", "recovery.retry.requested", {
       attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
@@ -1830,20 +1829,14 @@ const ControllerInfoProvider = ({ children }: any) => {
           if (
             prepared.status === "complete" &&
             prepared.record?.cleanupAfter &&
-            Date.now() >= prepared.record.cleanupAfter &&
-            typeof hostId === "string"
+            Date.now() >= prepared.record.cleanupAfter
           ) {
             const cleanupLease = await tryAcquireContentRecoveryLock(
               churchId || activeDatabaseKey,
             );
             if (cleanupLease) {
-              const presenceScope = getControllerPresenceScope(
-                churchId || "",
-                activeDatabaseKey,
-              );
               const canCleanup = () => isCurrentSession() &&
-                cleanupLease.mode === "exclusive" &&
-                isOnlyActiveContentDatabaseClient(presenceScope, hostId);
+                cleanupLease.mode === "exclusive";
               const cleanupOutcome = await cleanupRetainedContentDatabase(
                 prepared.record,
                 canCleanup,
@@ -2587,19 +2580,6 @@ const ControllerInfoProvider = ({ children }: any) => {
         ) {
           const abortController = new AbortController();
           contentRecoveryAbortRef.current = abortController;
-          const presenceScope = getControllerPresenceScope(
-            churchId || "",
-            activeDatabaseKey,
-          );
-          await waitForExclusiveContentDatabaseClient(
-            presenceScope,
-            typeof hostId === "string" ? hostId : "",
-          );
-          if (!isActivePull()) {
-            abortController.abort();
-            void remoteDb.close();
-            return;
-          }
           recordStartupDiagnostic("content", "recovery.audit.started", {
             attempt: (activeContentRecovery.record?.attemptCount ?? 0) + 1,
           });
@@ -2612,9 +2592,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             replicationOptions: REPLICATION_OPTIONS.content,
             signal: abortController.signal,
             isExclusive: () => Boolean(
-              contentRecoveryLeaseRef.current?.mode === "exclusive" &&
-              typeof hostId === "string" &&
-              isOnlyActiveContentDatabaseClient(presenceScope, hostId),
+              contentRecoveryLeaseRef.current?.mode === "exclusive",
             ),
             isCurrent: () => isActivePull() &&
               contentRecoverySourceDbRef.current === localDb &&
@@ -2719,6 +2697,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           batchSize: replicationOptions.batch_size,
           batchesLimit: replicationOptions.batches_limit,
         });
+        let consecutiveComplexityFailures = 0;
         const revisionWrites = installBoundedRevisionWrites(
           localDb as unknown as {
             bulkDocs: (...args: unknown[]) => Promise<unknown[]>;
@@ -2777,6 +2756,21 @@ const ControllerInfoProvider = ({ children }: any) => {
                 metrics,
                 outcome,
               );
+              const complexBatch = summary.maxLeafCountPerDocument >= 25 ||
+                summary.estimatedMetadataComplexity >= 8_000 ||
+                summary.maxRevisionHistoryDepth >= 500;
+              if (outcome === "failure" && metrics.failedDocumentCount > 0 && complexBatch) {
+                consecutiveComplexityFailures += 1;
+                if (consecutiveComplexityFailures >= 2 && isContentDatabaseRecoveryEnabled) {
+                  void requestContentDatabaseHealthInspection(
+                    churchId || activeDatabaseKey,
+                    localDb.name,
+                  ).catch(() => undefined);
+                  consecutiveComplexityFailures = 0;
+                }
+              } else if (outcome === "complete") {
+                consecutiveComplexityFailures = 0;
+              }
               if (outcome === "complete") {
                 if (
                   sourceBatchSequence === null ||
@@ -3174,6 +3168,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     contentAccountId,
     protectContentDatabase,
     exposeOriginalContentDatabaseAfterDeferral,
+    isContentDatabaseRecoveryEnabled,
   ]);
 
   useEffect(() => {
