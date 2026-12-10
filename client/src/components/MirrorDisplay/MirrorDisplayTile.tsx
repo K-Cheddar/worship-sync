@@ -34,6 +34,8 @@ type MirrorDisplayTileProps = {
   /** Read-only independent destination preview, kept mounted across mirror changes. */
   stagedPreview?: MirrorPreviewElement;
   previewsActive?: boolean;
+  controlsVisible?: boolean;
+  isMobile?: boolean;
 };
 
 const MirrorDisplayTile = ({
@@ -44,6 +46,8 @@ const MirrorDisplayTile = ({
   sourcePreview,
   stagedPreview,
   previewsActive = true,
+  controlsVisible = true,
+  isMobile = false,
 }: MirrorDisplayTileProps) => {
   const [mirrorPreviewState, setMirrorPreviewState] = useState({
     expanded: false,
@@ -86,12 +90,14 @@ const MirrorDisplayTile = ({
 
   const sourcePreviewContent = isValidElement(sourcePreview)
     ? cloneElement(sourcePreview as MirrorPreviewElement, {
-        isVisible: previewsActive && !isFollowing && !isMirrorPreviewCollapsed,
+        isVisible:
+          previewsActive && controlsVisible && !isFollowing && !isMirrorPreviewCollapsed,
       })
     : sourcePreview;
   const stagedPreviewContent = isValidElement(stagedPreview)
     ? cloneElement(stagedPreview as MirrorPreviewElement, {
-        isVisible: previewsActive && isFollowing && !isMirrorPreviewCollapsed,
+        isVisible:
+          previewsActive && controlsVisible && isFollowing && !isMirrorPreviewCollapsed,
       })
     : stagedPreview;
   const isMirrorPreviewAvailable = Boolean(
@@ -104,14 +110,24 @@ const MirrorDisplayTile = ({
 
   return (
     <div
-      className={cn("flex w-full flex-col items-center gap-2", className)}
+      className={cn(
+        "flex w-full flex-col items-center gap-1",
+        className,
+      )}
+      inert={controlsVisible ? undefined : true}
+      aria-hidden={controlsVisible ? undefined : true}
       aria-busy={isFollowingPending}
     >
       <div className="flex w-full items-center gap-1">
         <Button
           svg={isFollowing ? Link2Off : Link2}
           variant={isFollowing ? "secondary" : "tertiary"}
-          className="min-w-0 flex-1 justify-center text-sm"
+          padding="py-0 px-2.5"
+          iconSize="sm"
+          className={cn(
+            "min-w-0 flex-1 justify-center text-sm",
+            isMobile ? "h-[44px] min-h-[44px]" : "h-8 min-h-8",
+          )}
           aria-label={isFollowing ? "Stop mirroring" : `Mirror ${configuredSource ? labelForOutput(configuredSource) : "display"}`}
           aria-pressed={isFollowing}
           disabled={isFollowingPending || (!isFollowing && !configuredSource)}
@@ -139,8 +155,10 @@ const MirrorDisplayTile = ({
             padding="p-1"
             gap="gap-0"
             iconSize="sm"
-            className="shrink-0 justify-center"
-            style={{ width: 40, height: 40, minWidth: 40, minHeight: 40 }}
+            className={cn(
+              "shrink-0 justify-center",
+              isMobile ? "h-[44px] min-h-[44px] w-[44px]" : "h-8 min-h-8 w-10",
+            )}
             aria-label={isMirrorPreviewCollapsed ? "Expand mirror display preview" : "Collapse mirror display preview"}
             aria-expanded={!isMirrorPreviewCollapsed}
             aria-controls={mirrorPreviewId}
@@ -178,7 +196,7 @@ const MirrorDisplayTile = ({
       {isMirrorPreviewAvailable && mirrorPreviewState.hasBeenOpened && (
         <div
           id={mirrorPreviewId}
-          className="mt-2 w-full"
+          className="mt-1 w-full"
           hidden={isMirrorPreviewCollapsed}
           data-testid={`mirror-secondary-preview-${outputId}`}
         >

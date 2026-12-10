@@ -11,9 +11,13 @@ import { useSelector } from "../../hooks";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type ProjectorPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
@@ -28,6 +32,8 @@ type ProjectorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
   previewHeaderClassName?: string;
   /** Which content owner this preview represents. */
   renderMode?: DisplayRenderMode;
@@ -36,6 +42,7 @@ type ProjectorPresentationPreviewProps = {
 const ProjectorPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
@@ -47,6 +54,8 @@ const ProjectorPresentationPreview = memo(
     outputId = "projector",
     name = "Projector",
     footer,
+    footerVisible,
+    headerStatus,
     previewHeaderClassName,
     renderMode = "effective",
   }: ProjectorPresentationPreviewProps) => {
@@ -86,6 +95,7 @@ const ProjectorPresentationPreview = memo(
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
         quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
         hideQuickLinks={readOnly}
         minimalHeader={readOnly}
         isMobile={isMobile}
@@ -94,6 +104,8 @@ const ProjectorPresentationPreview = memo(
         fillWidth={fillWidth}
         centerPreview={centerPreview}
         footer={previewFooter}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
       />

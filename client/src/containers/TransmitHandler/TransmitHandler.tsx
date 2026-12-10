@@ -17,14 +17,23 @@ import {
   clearStream,
   selectOutputSlot,
   selectOutputSlots,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  selectOutputFollowingName,
 } from "../../store/presentationSlice";
 import Button from "../../components/Button/Button";
 import { ControllerInfoContext } from "../../context/controllerInfo";
 import { GlobalInfoContext } from "../../context/globalInfo";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
-import QuickLink from "../../components/QuickLink/QuickLink";
 import cn from "classnames";
-import { ChevronDown, MonitorUp, MonitorX } from "lucide-react";
+import {
+  ChevronDown,
+  MessagesSquare,
+  MonitorUp,
+  MonitorX,
+} from "lucide-react";
+import OverlappingDisplaysIcon from "../../components/QuickLink/OverlappingDisplaysIcon";
+import type { ContextualQuickLinkItem } from "../../components/QuickLink/ContextualQuickLink";
 import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
 import MonitorPresentationPreview from "./MonitorPresentationPreview";
@@ -43,6 +52,7 @@ import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
 import { useActiveControllerProfile } from "../../context/activeController";
 import { getControllerOutputs } from "../../utils/controllerProfiles";
 import MirrorDisplayTile from "../../components/MirrorDisplay/MirrorDisplayTile";
+import AnimateCollapse from "../../components/AnimateCollapse/AnimateCollapse";
 import {
   selectDisplayMirrorSettingsChurchId,
   selectDisplayMirrorSettingsLoaded,
@@ -50,10 +60,74 @@ import {
 } from "../../store/displayMirrorSettingsSlice";
 import { normalizeDisplayMirrorSetting } from "../../utils/displayMirrorSettings";
 
-/** Stream quick links shown below the preview on overlay controller (max count). */
-const OVERLAY_STREAM_QUICK_LINKS_VISIBLE = 10;
-
 export type TransmitScreen = "projector" | "monitor" | "stream";
+
+type TransmitPanelVisibility = {
+  mirrorControlsOpenByOutputId: Record<string, boolean>;
+  boardPanelVisible: boolean;
+  boardSectionOpen: boolean;
+};
+
+const DEFAULT_TRANSMIT_PANEL_VISIBILITY: TransmitPanelVisibility = {
+  mirrorControlsOpenByOutputId: {},
+  boardPanelVisible: false,
+  boardSectionOpen: false,
+};
+
+const getTransmitPanelVisibilityStorageKey = (
+  churchId: string | undefined,
+  controllerId: string,
+) =>
+  `worshipsync:transmit-panel-visibility:v1:${encodeURIComponent(churchId || "local")}:${encodeURIComponent(controllerId)}`;
+
+const readTransmitPanelVisibility = (key: string): TransmitPanelVisibility => {
+  try {
+    if (typeof window === "undefined") return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    const storedValue = window.localStorage.getItem(key);
+    if (!storedValue) return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    const parsed: unknown = JSON.parse(storedValue);
+    if (!parsed || typeof parsed !== "object") {
+      return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    }
+
+    const storedMirrorControls = (
+      parsed as Partial<TransmitPanelVisibility>
+    ).mirrorControlsOpenByOutputId;
+    const mirrorControlsOpenByOutputId: Record<string, boolean> = {};
+    if (storedMirrorControls && typeof storedMirrorControls === "object") {
+      for (const [outputId, isOpen] of Object.entries(storedMirrorControls)) {
+        if (typeof isOpen === "boolean") {
+          mirrorControlsOpenByOutputId[outputId] = isOpen;
+        }
+      }
+    }
+
+    const storedVisibility = parsed as Partial<TransmitPanelVisibility>;
+    return {
+      mirrorControlsOpenByOutputId,
+      boardPanelVisible: storedVisibility.boardPanelVisible === true,
+      boardSectionOpen:
+        typeof storedVisibility.boardSectionOpen === "boolean"
+          ? storedVisibility.boardSectionOpen
+          : storedVisibility.boardPanelVisible === true,
+    };
+  } catch {
+    return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+  }
+};
+
+const writeTransmitPanelVisibility = (
+  key: string,
+  visibility: TransmitPanelVisibility,
+) => {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(key, JSON.stringify(visibility));
+    }
+  } catch {
+    // Storage may be unavailable in private browsing; the live UI still works.
+  }
+};
 
 const DEFAULT_TRANSMIT_SCREENS: TransmitScreen[] = [
   "projector",
@@ -144,6 +218,28 @@ const TransmitHandler = ({
     }
     return following;
   }, shallowEqual);
+  const followingOutputNameByOutputId = useSelector((state) => {
+    const followingNames: Record<string, string> = {};
+    for (const output of visibleOutputs) {
+      followingNames[output.id] = selectOutputFollowingName(state, output.id);
+    }
+    return followingNames;
+  }, shallowEqual);
+  const boardAliasIdByOutputId = useSelector((state) => {
+    const aliases: Record<string, string> = {};
+    for (const output of visibleOutputs) {
+      if (output.type !== "projector" && output.type !== "monitor") continue;
+      const renderIdentity = selectDisplayRenderIdentity(
+        state,
+        output.id,
+        "effective",
+        output.type,
+      );
+      aliases[output.id] =
+        selectDisplayRenderSlot(state, renderIdentity, output.type).boardAliasId ?? "";
+    }
+    return aliases;
+  }, shallowEqual);
   const mirrorSettingByOutputId = useMemo(() => {
     if (!mirrorSettingsReady) return {};
     const rawSettings =
@@ -192,8 +288,6 @@ const TransmitHandler = ({
         .itemContentBlocked,
   );
 
-  const timers = useSelector((state) => state.timers.timers);
-
   const dispatch = useDispatch();
 
   const isMediaExpanded = useSelector(
@@ -222,7 +316,56 @@ const TransmitHandler = ({
     }
     return "";
   });
-  const [isBoardSectionOpen, setIsBoardSectionOpen] = useState(false);
+  const panelVisibilityStorageKey = getTransmitPanelVisibilityStorageKey(
+    churchId,
+    controllerProfile.id,
+  );
+  const [storedPanelVisibility, setStoredPanelVisibility] = useState(() => ({
+    key: panelVisibilityStorageKey,
+    value: readTransmitPanelVisibility(panelVisibilityStorageKey),
+  }));
+  const panelVisibility =
+    storedPanelVisibility.key === panelVisibilityStorageKey
+      ? storedPanelVisibility.value
+      : readTransmitPanelVisibility(panelVisibilityStorageKey);
+  const isMirrorControlsOpenByOutputId =
+    panelVisibility.mirrorControlsOpenByOutputId;
+  const isBoardPanelVisible = panelVisibility.boardPanelVisible;
+  const isBoardSectionOpen = panelVisibility.boardSectionOpen;
+  const savePanelVisibility = useCallback(
+    (nextVisibility: TransmitPanelVisibility) => {
+      writeTransmitPanelVisibility(panelVisibilityStorageKey, nextVisibility);
+      setStoredPanelVisibility({
+        key: panelVisibilityStorageKey,
+        value: nextVisibility,
+      });
+    },
+    [panelVisibilityStorageKey],
+  );
+  const toggleMirrorControls = useCallback((outputId: string) => {
+    savePanelVisibility({
+      ...panelVisibility,
+      mirrorControlsOpenByOutputId: {
+        ...panelVisibility.mirrorControlsOpenByOutputId,
+        [outputId]: !panelVisibility.mirrorControlsOpenByOutputId[outputId],
+      },
+    });
+  }, [panelVisibility, savePanelVisibility]);
+  const toggleBoardPanel = useCallback(() => {
+    savePanelVisibility({
+      ...panelVisibility,
+      boardPanelVisible: !panelVisibility.boardPanelVisible,
+      boardSectionOpen: !panelVisibility.boardPanelVisible
+        ? true
+        : panelVisibility.boardSectionOpen,
+    });
+  }, [panelVisibility, savePanelVisibility]);
+  const toggleBoardSection = useCallback(() => {
+    savePanelVisibility({
+      ...panelVisibility,
+      boardSectionOpen: !panelVisibility.boardSectionOpen,
+    });
+  }, [panelVisibility, savePanelVisibility]);
 
   const liveByOutputId = useSelector((state) => {
     const map: Record<string, boolean> = {};
@@ -292,52 +435,63 @@ const TransmitHandler = ({
   }, [boardHostOutputId, showBoardSection, visibleOutputs]);
 
   const boardSection = showBoardSection ? (
-    <div className="relative shrink-0 overflow-hidden rounded-sm border border-white/12 bg-black/30">
-      <button
-        type="button"
-        onClick={() => setIsBoardSectionOpen((open) => !open)}
-        className={cn(
-          "flex w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 py-1 text-xs font-semibold transition-colors",
-          isBoardSectionOpen && "border-b border-white/10",
-          "hover:bg-black/40 active:bg-black/50",
-          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-500/60",
-        )}
-        aria-expanded={isBoardSectionOpen}
-        aria-controls="discussion-board-panel"
-      >
-        <span className="truncate min-w-0 text-left">Discussion Board</span>
-        <ChevronDown
-          className={cn(
-            "size-3.5 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none",
-            isBoardSectionOpen ? "rotate-180" : "rotate-0",
-          )}
-          aria-hidden
-        />
-      </button>
+    <AnimateCollapse
+      open={isBoardPanelVisible}
+      className="w-full shrink-0"
+      unmountOnExit
+    >
       <div
-        id="discussion-board-panel"
-        className={cn(
-          "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
-          isBoardSectionOpen ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-        )}
+        data-testid="discussion-board-controls"
+        className="relative w-full shrink-0 overflow-hidden rounded-sm border border-white/12 bg-black/30"
       >
-        <div
-          className="min-h-0 overflow-hidden"
-          inert={isBoardSectionOpen ? undefined : true}
+        <button
+          type="button"
+          data-testid="discussion-board-header"
+          onClick={toggleBoardSection}
+          className={cn(
+            "flex h-8 min-h-8 w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 text-xs font-semibold transition-colors",
+            isMobile && "h-[44px] min-h-[44px]",
+            isBoardSectionOpen && "border-b border-white/10",
+            "hover:bg-black/40 active:bg-black/50",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-500/60",
+          )}
+          aria-expanded={isBoardSectionOpen}
+          aria-controls="discussion-board-panel"
         >
-          <div className="pb-2 pr-2">
-            <BoardMonitorPreview
-              aliasId={boardAliasId}
-              boardCapableOutputs={boardCapableOutputs}
-              isOpen={isBoardSectionOpen}
-              isMobile={isMobile}
-              previewScale={previewScale}
-              fillWidth={fillWidth}
-            />
+          <span className="truncate min-w-0 text-left">Discussion Board</span>
+          <ChevronDown
+            className={cn(
+              "size-3.5 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none",
+              isBoardSectionOpen ? "rotate-180" : "rotate-0",
+            )}
+            aria-hidden
+          />
+        </button>
+        <div
+          id="discussion-board-panel"
+          className={cn(
+            "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
+            isBoardSectionOpen ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+          )}
+        >
+          <div
+            className="min-h-0 overflow-hidden"
+            inert={isBoardSectionOpen ? undefined : true}
+          >
+            <div className="pb-2 pr-2">
+              <BoardMonitorPreview
+                aliasId={boardAliasId}
+                boardCapableOutputs={boardCapableOutputs}
+                isOpen={isBoardPanelVisible && isBoardSectionOpen}
+                isMobile={isMobile}
+                previewScale={previewScale}
+                fillWidth={fillWidth}
+              />
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </AnimateCollapse>
   ) : null;
 
   const showBulkControls = !readOnly && visibleOutputs.length >= 2;
@@ -402,14 +556,6 @@ const TransmitHandler = ({
     }
     return map;
   }, [allQuickLinks, visibleOutputs]);
-
-  const overlayStreamQuickLinksBelowPreview = useMemo(() => {
-    if (!primaryStreamOutput) return [];
-    const actionable = (
-      quickLinksByOutputId[primaryStreamOutput.id] ?? []
-    ).filter((link) => link.action !== "clear");
-    return actionable.slice(0, OVERLAY_STREAM_QUICK_LINKS_VISIBLE);
-  }, [primaryStreamOutput, quickLinksByOutputId]);
 
   return (
     <ErrorBoundary>
@@ -547,6 +693,97 @@ const TransmitHandler = ({
               const sourceOutput = displayOutputs.find(
                 (candidate) => candidate.id === sourceOutputId,
               );
+              const followingOutputId =
+                followingOutputIdByOutputId[output.id] ?? "";
+              const followingSource = displayOutputs.find(
+                (candidate) => candidate.id === followingOutputId,
+              );
+              const followingSourceName =
+                followingSource?.name ||
+                followingOutputNameByOutputId[output.id] ||
+                followingOutputId;
+              const isFollowing = Boolean(followingOutputId);
+              const isHeldMirror =
+                isFollowing &&
+                (!followingSource?.enabled || followingOutputId !== sourceOutputId);
+              const mirrorTooltip = isFollowing
+                ? `Mirroring ${followingSourceName}${isHeldMirror ? " (source unavailable or no longer configured)" : ""}`
+                : `Mirror ${sourceOutput?.name ?? "display"}`;
+              const boardIsActive = Boolean(boardAliasIdByOutputId[output.id]);
+              const mirrorControlsVisible =
+                isMirrorControlsOpenByOutputId[output.id] ?? false;
+              const contextualQuickLinksForOutput: ContextualQuickLinkItem[] = [];
+
+              if (!readOnly && (sourceOutputId || isFollowing)) {
+                contextualQuickLinksForOutput.push({
+                  id: `mirroring-${output.id}`,
+                  label: "Mirroring",
+                  ariaLabel: "Mirroring",
+                  tooltip: mirrorTooltip,
+                  statusDescription: isFollowing
+                    ? isHeldMirror
+                      ? `Mirroring ${followingSourceName}; the source is unavailable or no longer configured.`
+                      : `Currently mirroring ${followingSourceName}.`
+                    : `Not currently mirroring. Configured source: ${sourceOutput?.name ?? "Unavailable display"}.`,
+                  icon: OverlappingDisplaysIcon,
+                  isExpanded: mirrorControlsVisible,
+                  isActive: isFollowing && !isHeldMirror,
+                  isWarning: isHeldMirror,
+                  onClick: () => toggleMirrorControls(output.id),
+                });
+              }
+
+              if (
+                !readOnly &&
+                showBoardSection &&
+                output.id === boardAnchorOutputId
+              ) {
+                contextualQuickLinksForOutput.push({
+                  id: `discussion-board-${output.id}`,
+                  label: "Board",
+                  ariaLabel: "Discussion Board",
+                  tooltip: "Discussion Board",
+                  statusDescription: boardIsActive
+                    ? `Discussion Board is displayed on ${output.name}.`
+                    : "Discussion Board is not currently displayed.",
+                  icon: MessagesSquare,
+                  isExpanded: isBoardPanelVisible,
+                  isActive: boardIsActive,
+                  onClick: toggleBoardPanel,
+                });
+              }
+
+              const headerStatus = (
+                <>
+                  {isFollowing && (
+                    <span
+                      role="img"
+                      aria-label={mirrorTooltip}
+                      title={mirrorTooltip}
+                      className={cn(
+                        "inline-flex shrink-0 items-center",
+                        isHeldMirror ? "text-amber-300" : "text-green-400",
+                      )}
+                    >
+                      <OverlappingDisplaysIcon className="size-3.5" />
+                    </span>
+                  )}
+                  {boardIsActive && (
+                    <span
+                      role="img"
+                      aria-label={`Discussion Board displayed on ${output.name}`}
+                      title="Discussion Board"
+                      className="inline-flex shrink-0 items-center text-green-400"
+                    >
+                      <MessagesSquare
+                        className="size-3.5"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </span>
+                  )}
+                </>
+              );
               const sourcePreview =
                 sourceOutput ? (
                   <MirrorDisplayPreview
@@ -555,7 +792,7 @@ const TransmitHandler = ({
                     renderMode="effective"
                     isMobile={isMobile}
                     previewScale={previewScale}
-                    isVisible={isPreviewActive}
+                    isVisible={isPreviewActive && mirrorControlsVisible}
                   />
                 ) : undefined;
               const stagedPreview = (
@@ -565,7 +802,7 @@ const TransmitHandler = ({
                   renderMode="independent"
                   isMobile={isMobile}
                   previewScale={previewScale}
-                  isVisible={isPreviewActive}
+                  isVisible={isPreviewActive && mirrorControlsVisible}
                 />
               );
               const displayFooter = !readOnly ? (
@@ -575,7 +812,9 @@ const TransmitHandler = ({
                   sourceOutputId={sourceOutputId}
                   sourcePreview={sourcePreview}
                   stagedPreview={stagedPreview}
-                  previewsActive={isPreviewActive}
+                  previewsActive={isPreviewActive && mirrorControlsVisible}
+                  controlsVisible={mirrorControlsVisible}
+                  isMobile={isMobile}
                 />
               ) : undefined;
               const board = output.id === boardAnchorOutputId ? boardSection : null;
@@ -589,12 +828,15 @@ const TransmitHandler = ({
                       name={output.name}
                       toggleIsTransmitting={toggleByOutputId[output.id]}
                       quickLinks={quickLinksForOutput}
+                      contextualQuickLinks={contextualQuickLinksForOutput}
                       isMobile={isMobile}
                       previewScale={previewScale}
                       fillWidth={fillWidth}
                       readOnly={readOnly}
                       isVisible={isPreviewActive}
+                      footerVisible={mirrorControlsVisible}
                       footer={displayFooter}
+                      headerStatus={headerStatus}
                     />
                     {board}
                   </Fragment>
@@ -609,12 +851,15 @@ const TransmitHandler = ({
                       name={output.name}
                       toggleIsTransmitting={toggleByOutputId[output.id]}
                       quickLinks={quickLinksForOutput}
+                      contextualQuickLinks={contextualQuickLinksForOutput}
                       isMobile={isMobile}
                       previewScale={previewScale}
                       fillWidth={fillWidth}
                       readOnly={readOnly}
                       isVisible={isPreviewActive}
+                      footerVisible={mirrorControlsVisible}
                       footer={displayFooter}
+                      headerStatus={headerStatus}
                     />
                     {board}
                   </Fragment>
@@ -628,6 +873,7 @@ const TransmitHandler = ({
                     name={output.name}
                     toggleIsTransmitting={toggleByOutputId[output.id]}
                     quickLinks={quickLinksForOutput}
+                    contextualQuickLinks={contextualQuickLinksForOutput}
                     variant={variant}
                     showFocusedStreamControls={showFocusedStreamControls}
                     isMobile={isMobile}
@@ -635,24 +881,10 @@ const TransmitHandler = ({
                     fillWidth={fillWidth}
                     readOnly={readOnly}
                     isVisible={isPreviewActive}
+                    footerVisible={mirrorControlsVisible}
                     footer={displayFooter}
+                    headerStatus={headerStatus}
                   />
-                  {!readOnly &&
-                    variant === "overlayStreamFocus" &&
-                    output.id === primaryStreamOutput?.id &&
-                    overlayStreamQuickLinksBelowPreview.length > 0 && (
-                      <ul className="grid w-full shrink-0 grid-cols-4 gap-2 border-t border-white/12 py-1 pt-2">
-                        {overlayStreamQuickLinksBelowPreview.map((link) => (
-                          <QuickLink
-                            key={link.id}
-                            timers={timers}
-                            displayType="stream"
-                            isMobile={isMobile}
-                            {...link}
-                          />
-                        ))}
-                      </ul>
-                    )}
                 </Fragment>
               );
             })}

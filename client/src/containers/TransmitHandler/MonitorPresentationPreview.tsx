@@ -12,9 +12,13 @@ import { useSelector } from "../../hooks";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type MonitorPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
@@ -29,6 +33,8 @@ type MonitorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
   previewHeaderClassName?: string;
   /** Which content owner this preview represents. */
   renderMode?: DisplayRenderMode;
@@ -37,6 +43,7 @@ type MonitorPresentationPreviewProps = {
 const MonitorPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
@@ -48,6 +55,8 @@ const MonitorPresentationPreview = memo(
     outputId = "monitor",
     name = "Monitor",
     footer,
+    footerVisible,
+    headerStatus,
     previewHeaderClassName,
     renderMode = "effective",
   }: MonitorPresentationPreviewProps) => {
@@ -83,6 +92,7 @@ const MonitorPresentationPreview = memo(
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
         quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
         hideQuickLinks={readOnly}
         minimalHeader={readOnly}
         isMobile={isMobile}
@@ -91,6 +101,8 @@ const MonitorPresentationPreview = memo(
         fillWidth={fillWidth}
         centerPreview={centerPreview}
         footer={footer}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
         previewOverride={

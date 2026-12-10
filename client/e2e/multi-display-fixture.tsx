@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import { Provider } from "react-redux";
 import "../src/index.css";
@@ -17,7 +17,12 @@ import DisplayOutputsPanel from "../src/containers/TransmitHandler/DisplayOutput
 import DisplayWindow from "../src/components/DisplayWindow/DisplayWindow";
 import { useSelector } from "../src/hooks";
 import { getVideoBackgroundMediaKey } from "../src/utils/videoBackgroundPlayback";
-import type { Box, MediaType, VideoBackgroundPlaybackCue } from "../src/types";
+import type {
+  Box,
+  MediaType,
+  QuickLinkType,
+  VideoBackgroundPlaybackCue,
+} from "../src/types";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext, globalFireDbInfo } from "../src/context/globalInfo";
 import { ToastContext } from "../src/context/toastContext";
@@ -25,6 +30,7 @@ import ActiveControllerContext from "../src/context/activeController";
 import { setControllerProfilesForChurch } from "../src/store/controllerProfilesSlice";
 import { setDisplayMirrorSettingsForChurch } from "../src/store/displayMirrorSettingsSlice";
 import { setDisplayOutputsForChurch } from "../src/store/displayOutputsSlice";
+import { setQuickLinks } from "../src/store/preferencesSlice";
 import {
   selectOutputSlot,
   selectResolvedOutputSlot,
@@ -42,6 +48,11 @@ if (!runtimeId || !/^(chromium|electron)$/.test(runtimeId)) {
   throw new Error("A runtime-specific isolated fixture id is required.");
 }
 const churchId = `multi-display-${runtimeId}-fixture`;
+for (const controllerId of ["presentation", "controller_tvs"]) {
+  window.localStorage.removeItem(
+    `worshipsync:transmit-panel-visibility:v1:${encodeURIComponent(churchId)}:${encodeURIComponent(controllerId)}`,
+  );
+}
 const firebaseProjectId = "demo-worshipsync-multi-display";
 const databasePort = Number(new URL(window.location.href).searchParams.get("databasePort"));
 if (!Number.isInteger(databasePort) || databasePort < 1 || databasePort > 65535) {
@@ -326,11 +337,19 @@ const FixtureDisplaySurface = ({
 const FixtureApp = () => {
   const [controllerId, setControllerId] = useState("controller_tvs");
   const [showDisplayConfiguration, setShowDisplayConfiguration] = useState(false);
+  const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 768);
   const isRegistryManager = useLocation().pathname === "/controller/display-registry";
+
+  useEffect(() => {
+    const updateTouchLayout = () => setIsMobile(window.innerWidth <= 768);
+    window.addEventListener("resize", updateTouchLayout);
+    return () => window.removeEventListener("resize", updateTouchLayout);
+  }, []);
+
   return (
     <Provider store={store}>
       <GlobalInfoContext.Provider value={{ ...globalInfo, access: "full" } as never}>
-        <ControllerInfoContext.Provider value={null as never}>
+        <ControllerInfoContext.Provider value={{ isMobile } as never}>
           <ActiveControllerContext.Provider value={controllerId}>
             <ToastContext.Provider value={{ showToast: () => "fixture", updateToast: () => undefined, removeToast: () => undefined }}>
               <main className="mx-auto flex min-h-screen w-full max-w-4xl flex-col gap-4 bg-slate-950 p-4 text-white">
@@ -393,6 +412,7 @@ const fixtureWindow = window as Window & {
   __multiDisplaySetHeldSource?: (name: string) => Promise<void>;
   __multiDisplayMarkHeldReload?: () => void;
   __multiDisplayDebug?: () => unknown;
+  __multiDisplaySeedQuickLinks?: () => void;
 };
 fixtureWindow.__multiDisplayStore = store;
 fixtureWindow.__multiDisplayReadRemote = async (path) =>
@@ -421,6 +441,25 @@ fixtureWindow.__multiDisplaySetHeldSource = async (name: string) => {
 };
 fixtureWindow.__multiDisplayMarkHeldReload = () =>
   sessionStorage.setItem(`${seedKey}-held-reload`, "true");
+fixtureWindow.__multiDisplaySeedQuickLinks = () =>
+  store.dispatch(
+    setQuickLinks([
+      {
+        id: "fixture-monitor-quick-link-one",
+        label: "11 AM Countdown",
+        displayType: "monitor",
+        canDelete: false,
+        presentationInfo: info("Monitor saved link one", 11, "monitor") as QuickLinkType["presentationInfo"],
+      },
+      {
+        id: "fixture-monitor-quick-link-two",
+        label: "Genesis 1:1 NKJV",
+        displayType: "monitor",
+        canDelete: false,
+        presentationInfo: info("Monitor saved link two", 12, "monitor") as QuickLinkType["presentationInfo"],
+      },
+    ]),
+  );
 fixtureWindow.__multiDisplayDebug = () => ({
   churchId: globalFireDbInfo.churchId,
   displays: store.getState().displayOutputs,

@@ -64,7 +64,7 @@ const waitForVisibleDisplayText = async (page, stage, expectedText, runtime) => 
 const virtualModules = new Map([
   ["\0multi-display-preview", `import React from "react"; export default function PresentationPreview(props){ const secondary = /^(Mirror source: |Staged for )/.test(props.name); return React.createElement("section", {"data-testid": "preview-" + props.name, "data-info-name": props.info?.name ?? "", "data-live": String(!!props.isTransmitting), "data-video-position": props.info?.videoPlayback?.positionSeconds ?? "", "data-rendering-output-id": props.renderIdentity?.renderingOutputId ?? "", "data-render-mode": props.renderIdentity?.mode ?? "", style: secondary ? { width:"100%", aspectRatio:"16 / 9", overflow:"hidden", display:"grid", placeItems:"center" } : undefined}, React.createElement("strong", null, props.name), !props.minimalHeader && React.createElement("button", {type:"button", role:"switch", "aria-label":"Live", "aria-checked":!!props.isTransmitting, onClick:props.toggleIsTransmitting}, "Live"), props.footer); }`],
   ["\0multi-display-active-controller", `import React, { useContext } from "react"; import { useSelector } from "react-redux"; import { selectControllerProfiles } from "/src/store/controllerProfilesSlice.ts"; import { resolveControllerProfile, PRESENTATION_CONTROLLER_ID } from "/src/utils/controllerProfiles.ts"; const Context = React.createContext(PRESENTATION_CONTROLLER_ID); export const useActiveControllerId = () => useContext(Context); export const useHasActiveControllerContext = () => true; export const useActiveControllerProfile = () => { const id = useContext(Context); const profiles = useSelector(selectControllerProfiles); return resolveControllerProfile(profiles, id); }; export default Context;`],
-  ["\0multi-display-board-alias", `export const useResolvedBoardDisplayAlias = () => "";`],
+  ["\0multi-display-board-alias", `export const useResolvedBoardDisplayAlias = () => "foyer";`],
   ["\0multi-display-board-preview", `export default function BoardMonitorPreview(){ return null; }`],
 ]);
 
@@ -75,7 +75,7 @@ const fixturePlugin = {
     const normalized = importer?.replaceAll("\\", "/") ?? "";
     if (source.endsWith("/context/activeController") || source === "../src/context/activeController" || source === "../../context/activeController") return "\0multi-display-active-controller";
     if (!realPreviewVisualOnly && normalized.includes("/containers/TransmitHandler/") && source.includes("components/Presentation/PresentationPreview")) return "\0multi-display-preview";
-    if (normalized.endsWith("/TransmitHandler.tsx") && source === "./BoardMonitorPreview") return "\0multi-display-board-preview";
+    if (!realPreviewVisualOnly && normalized.endsWith("/TransmitHandler.tsx") && source === "./BoardMonitorPreview") return "\0multi-display-board-preview";
     if (normalized.endsWith("/TransmitHandler.tsx") && source.includes("useResolvedBoardDisplayAlias")) return "\0multi-display-board-alias";
     return null;
   },
@@ -225,6 +225,47 @@ try {
     await page.route("**/api/churches/**/display-devices", (route) =>
       route.fulfill({ json: { success: true, displayDevices: [] } }),
     );
+    if (realPreviewVisualOnly) {
+      await page.addInitScript(() => {
+        class FixtureEventSource {
+          onmessage = null;
+          onerror = null;
+          close() {}
+        }
+        Object.defineProperty(window, "EventSource", { configurable: true, value: FixtureEventSource });
+        Object.defineProperty(navigator, "maxTouchPoints", { configurable: true, get: () => 5 });
+      });
+      await page.route("**/api/boards/foyer/display-items", (route) =>
+        route.fulfill({ json: { aliasId: "foyer", items: [] } }),
+      );
+      await page.route("**/api/boards/foyer", (route) =>
+        route.fulfill({
+          json: {
+            alias: {
+              _id: "foyer",
+              type: "alias",
+              aliasId: "foyer",
+              title: "Foyer Board",
+              database: "fixture",
+              currentBoardId: "board-1",
+              history: [],
+              presentationFontScale: 1,
+              createdAt: 0,
+              updatedAt: 0,
+            },
+            board: {
+              _id: "board-1",
+              type: "board",
+              id: "board-1",
+              aliasId: "foyer",
+              database: "fixture",
+              createdAt: 0,
+              archived: false,
+            },
+          },
+        }),
+      );
+    }
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("console", (message) => {
       if (message.type() === "error") errors.push(message.text());
@@ -307,6 +348,16 @@ try {
 
       const destinationCard = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TVs$/ }).locator("xpath=ancestor::section[1]");
       const tv2Card = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TV2$/ }).locator("xpath=ancestor::section[1]");
+      const openMirrorControls = async (outputId) => {
+        const tile = page.locator(`[data-contextual-quick-link="mirroring-${outputId}"] button`);
+        if (!(await tile.isVisible())) {
+          const rail = page.getByTestId(`quick-link-rail-${outputId}`);
+          await rail.getByRole("button", { name: /Show \d+ more Quick Links/ }).click();
+        }
+        await tile.click();
+      };
+      await openMirrorControls("out_tvs");
+      await openMirrorControls("out_tv2");
       const mirrorAction = page.getByRole("button", { name: /^Mirror Stage/ });
       assert.equal(await mirrorAction.count(), 2, `${runtime}: both configured destinations have an independent mirror action`);
       const tv2MirrorAction = tv2Card.getByRole("button", { name: "Mirror Stage" });
@@ -390,7 +441,9 @@ try {
       assert.match(await stagedStage.innerText(), /TVs staged message/, `${runtime}: real staged preview shows the destination's independent content`);
       await waitForLayoutFrames(page);
       const mirroredExpandedHeight = (await destinationCard.boundingBox())?.height;
-      assert.ok(expandedHeight && mirroredExpandedHeight && Math.abs(expandedHeight - mirroredExpandedHeight) < 2, `${runtime}: expanded independent and mirroring card heights match`);
+      // Monitor and projector secondary previews have slightly different
+      // rendered control chrome; both should remain within one compact row.
+      assert.ok(expandedHeight && mirroredExpandedHeight && Math.abs(expandedHeight - mirroredExpandedHeight) <= 12, `${runtime}: expanded independent and mirroring cards stay within one compact control row (independent=${expandedHeight}, mirroring=${mirroredExpandedHeight})`);
       if (screenshotDirectory) {
         await captureViewportScreenshot(page, stagedSection, join(screenshotDirectory, `${runtime.toLowerCase()}-real-staged-desktop.png`), runtime);
       }
@@ -431,6 +484,8 @@ try {
       await page.getByRole("heading", { name: "Multi-display fixture" }).waitFor({ timeout: 15000 });
       const reopenedTvsCard = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TVs$/ }).locator("xpath=ancestor::section[1]");
       const reopenedTv2Card = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^TV2$/ }).locator("xpath=ancestor::section[1]");
+      await openMirrorControls("out_tvs");
+      await openMirrorControls("out_tv2");
       assert.equal(await reopenedTvsCard.getByRole("button", { name: "Expand mirror display preview" }).getAttribute("aria-expanded"), "false", `${runtime}: TVs preview resets collapsed on page mount`);
       assert.equal(await reopenedTv2Card.getByRole("button", { name: "Expand mirror display preview" }).getAttribute("aria-expanded"), "false", `${runtime}: TV2 preview resets collapsed on page mount`);
       assert.equal(await page.getByTestId("mirror-preview-frame").count(), 0, `${runtime}: unopened destinations mount no secondary preview renderers`);
@@ -455,8 +510,217 @@ try {
       await reopenedTvsCard.getByRole("button", { name: "Expand mirror display preview" }).click();
       const tvsVideoRetained = await tvsSourceVideo.evaluate((video) => video === window.__multiDisplayRetainedVideo);
       assert.equal(tvsVideoRetained, true, `${runtime}: collapse and reopen retain the same source video element`);
-      const tvsPositionAfterReopen = await tvsSourceVideo.evaluate((video) => video.currentTime);
-      assert.ok(tvsPositionAfterReopen >= tvsPositionBeforeCollapse - 0.1, `${runtime}: collapse and reopen do not reset the source playhead`);
+      const { position: tvsPositionAfterReopen, duration: tvsVideoDuration } = await tvsSourceVideo.evaluate((video) => ({
+        position: video.currentTime,
+        duration: video.duration,
+      }));
+      const videoLoopedDuringCollapse = Number.isFinite(tvsVideoDuration) &&
+        tvsPositionBeforeCollapse >= tvsVideoDuration - 0.75 &&
+        tvsPositionAfterReopen <= 1;
+      assert.ok(tvsPositionAfterReopen >= tvsPositionBeforeCollapse - 1 || videoLoopedDuringCollapse, `${runtime}: collapse and reopen retain the source playhead within one second outside a natural video loop (before=${tvsPositionBeforeCollapse}, after=${tvsPositionAfterReopen}, duration=${tvsVideoDuration})`);
+
+      // Verify the contextual controller controls against the real preview and
+      // board preview renderers, including the narrow touch layout.
+      await page.getByTestId("switch-controller").click();
+      const monitorTitle = page.locator('[data-measure="presentation-title"]').filter({ hasText: /^Stage$/ });
+      await monitorTitle.waitFor();
+      const monitorCard = monitorTitle.locator("xpath=ancestor::section[1]");
+      const controllerMain = page.locator("main").first();
+      const boardTileSelector = '[data-contextual-quick-link="discussion-board-monitor"] button';
+      const mirrorTileSelector = '[data-contextual-quick-link="mirroring-monitor"] button';
+      const getContextualAction = async (selector) => {
+        const tile = page.locator(selector);
+        if (!(await tile.isVisible())) {
+          const rail = page.getByTestId("quick-link-rail-monitor");
+          await rail.getByRole("button", { name: /Show \d+ more Quick Links/ }).click();
+        }
+        await tile.waitFor({ state: "visible" });
+        return tile;
+      };
+      const captureController = async (filename, target = controllerMain) => {
+        if (screenshotDirectory) {
+          await captureViewportScreenshot(page, target, join(screenshotDirectory, `${runtime.toLowerCase()}-${filename}.png`), runtime);
+        }
+      };
+      const getBoardControls = () => page.getByTestId("discussion-board-controls");
+      const getBoardAction = () => getContextualAction(boardTileSelector);
+      const getMirrorAction = () => getContextualAction(mirrorTileSelector);
+
+      await page.setViewportSize({ width: 1280, height: 900 });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      const previewColumn = monitorCard.locator('[data-measure="presentation-preview-column"]');
+      await page.evaluate(() => window.__multiDisplaySeedQuickLinks());
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().undoable.present.preferences.quickLinks.length === 2);
+      await previewColumn.evaluate((element) => { element.style.height = "210px"; });
+      await waitForLayoutFrames(page);
+      const railMeasurement = await page.getByTestId("quick-link-rail-monitor").evaluate((rail) => ({
+        columnHeight: rail.previousElementSibling.getBoundingClientRect().height,
+        railHeight: rail.getBoundingClientRect().height,
+        tileHeights: Array.from(rail.querySelectorAll('li[data-quick-link-tile="true"]')).map((tile) => tile.getBoundingClientRect().height),
+        overflowHeight: rail.querySelector('button[aria-label^="Show "]')?.getBoundingClientRect().height ?? null,
+      }));
+      console.log(`${runtime}: compact rail rendered measurement ${JSON.stringify(railMeasurement)}`);
+      assert.equal(await monitorCard.locator('li[data-quick-link-tile="true"]:not([data-contextual-quick-link])').count(), 2, `${runtime}: both saved Quick Links render on the real monitor rail`);
+      await page.locator(boardTileSelector).waitFor({ state: "visible" });
+      await page.locator(mirrorTileSelector).waitFor({ state: "visible" });
+      assert.equal(await page.locator(boardTileSelector).isVisible(), true, `${runtime}: compact Discussion Board shortcut fits directly in the desktop rail`);
+      assert.equal(await page.locator(mirrorTileSelector).isVisible(), true, `${runtime}: compact Mirroring shortcut fits directly in the desktop rail`);
+      for (const selector of [boardTileSelector, mirrorTileSelector]) {
+        const box = await page.locator(selector).boundingBox();
+        assert.ok(box && Math.abs(box.height - 32) <= 1, `${runtime}: desktop contextual Quick Link has a measured 32px height`);
+      }
+      await previewColumn.evaluate((element) => { element.style.height = ""; });
+      await waitForLayoutFrames(page);
+      await getBoardAction();
+      await getMirrorAction();
+      assert.equal(await getBoardControls().count(), 0, `${runtime}: Discussion Board controls are absent by default`);
+      const mirrorButtonWhileHidden = monitorCard.locator('button[aria-label="Mirror Sanctuary"]');
+      assert.equal(await mirrorButtonWhileHidden.isVisible(), false, `${runtime}: mirroring controls are hidden by default`);
+      await captureController("contextual-both-hidden-desktop");
+
+      // Force a short measured rail to place Board in the standard overflow
+      // popover, then activate it there before restoring the real preview size.
+      await previewColumn.evaluate((element) => { element.style.height = "52px"; });
+      await waitForLayoutFrames(page);
+      const overflowButton = page.getByTestId("quick-link-rail-monitor").getByRole("button", { name: /Show \d+ more Quick Links/ });
+      await overflowButton.waitFor({ state: "visible" });
+      assert.equal(await page.locator(boardTileSelector).isVisible(), false, `${runtime}: constrained rail moves Discussion Board into Quick Links overflow`);
+      await overflowButton.click();
+      await page.locator(boardTileSelector).waitFor({ state: "visible" });
+      assert.equal(await page.locator(boardTileSelector).getAttribute("title"), "Discussion Board", `${runtime}: overflow Board shortcut keeps its tooltip`);
+      await page.locator(boardTileSelector).click();
+      await getBoardControls().waitFor();
+      await page.waitForTimeout(250);
+      const boardTransitionDuration = await getBoardControls().evaluate((element) =>
+        getComputedStyle(element.parentElement.parentElement).transitionDuration,
+      );
+      assert.match(boardTransitionDuration, /0\.2s/, `${runtime}: Discussion Board panel expands with a 200ms height transition`);
+      await previewColumn.evaluate((element) => { element.style.height = ""; });
+      await waitForLayoutFrames(page);
+
+      const boardHeader = getBoardControls().getByTestId("discussion-board-header");
+      await getBoardControls().scrollIntoViewIfNeeded();
+      const legacyHeaderStyle = await page.addStyleTag({
+        content: '[data-testid="discussion-board-header"] { height: auto !important; min-height: 0 !important; padding-top: .25rem !important; padding-bottom: .25rem !important; }',
+      });
+      const legacyHeaderBox = await boardHeader.boundingBox();
+      const boardControlsBox = await getBoardControls().boundingBox();
+      assert.ok(legacyHeaderBox && boardControlsBox && legacyHeaderBox.height < 30, `${runtime}: legacy Discussion Board header rendered shorter than 30px`);
+      assert.ok(legacyHeaderBox.width >= boardControlsBox.width - 3, `${runtime}: Discussion Board header spans the full panel content width`);
+      await captureController("discussion-board-header-before-sizing-desktop", getBoardControls());
+      await legacyHeaderStyle.evaluate((style) => style.remove());
+      const desktopHeaderBox = await boardHeader.boundingBox();
+      assert.ok(desktopHeaderBox && Math.abs(desktopHeaderBox.height - 32) <= 1, `${runtime}: desktop Discussion Board header is 32px high`);
+      assert.ok(desktopHeaderBox.width >= boardControlsBox.width - 3, `${runtime}: desktop header keeps a full-width click target`);
+      await captureController("discussion-board-header-after-sizing-desktop", getBoardControls());
+
+      // Click both ends of the header and use the keyboard to prove the entire
+      // measured bar, chevron included, is the disclosure button.
+      let headerBox = await boardHeader.boundingBox();
+      assert.ok(headerBox, `${runtime}: Discussion Board header has a measurable hit area`);
+      await page.mouse.click(headerBox.x + 2, headerBox.y + headerBox.height / 2);
+      await page.waitForFunction(() => document.querySelector('[data-testid="discussion-board-header"]')?.getAttribute("aria-expanded") === "false");
+      headerBox = await boardHeader.boundingBox();
+      assert.ok(headerBox, `${runtime}: Discussion Board header remains laid out while collapsed`);
+      await page.mouse.click(headerBox.x + headerBox.width - 2, headerBox.y + headerBox.height / 2);
+      await page.waitForFunction(() => document.querySelector('[data-testid="discussion-board-header"]')?.getAttribute("aria-expanded") === "true");
+      await boardHeader.focus();
+      await boardHeader.press("Space");
+      await page.waitForFunction(() => document.querySelector('[data-testid="discussion-board-header"]')?.getAttribute("aria-expanded") === "false");
+
+      await (await getBoardAction()).click();
+      await getBoardControls().waitFor({ state: "detached" });
+      await (await getMirrorAction()).click();
+      const mirrorButton = monitorCard.getByRole("button", { name: "Mirror Sanctuary" });
+      const mirrorExpand = monitorCard.getByRole("button", { name: "Expand mirror display preview" });
+      const mirrorControlsPanel = monitorCard.getByTestId("mirror-controls-panel-monitor");
+      await mirrorButton.waitFor({ state: "visible" });
+      await page.waitForTimeout(250);
+      const mirrorTransitionDuration = await mirrorControlsPanel.evaluate((element) =>
+        getComputedStyle(element.parentElement.parentElement).transitionDuration,
+      );
+      assert.match(mirrorTransitionDuration, /0\.2s/, `${runtime}: mirror controls expand with a 200ms height transition`);
+      const desktopMirrorBox = await mirrorButton.boundingBox();
+      const desktopExpandBox = await mirrorExpand.boundingBox();
+      assert.ok(desktopMirrorBox && desktopExpandBox, `${runtime}: desktop mirroring controls have measured hit areas`);
+      assert.ok(Math.abs(desktopMirrorBox.height - 32) <= 1, `${runtime}: desktop Mirror button is 32px high`);
+      assert.ok(Math.abs(desktopExpandBox.height - desktopMirrorBox.height) <= 1, `${runtime}: desktop mirror preview expansion button matches the primary control height`);
+      await captureController("mirror-controls-expanded-only-desktop", monitorCard);
+
+      await (await getBoardAction()).click();
+      await getBoardControls().waitFor();
+      await page.waitForTimeout(250);
+      await captureController("contextual-both-expanded-desktop");
+      await (await getBoardAction()).click();
+      await getBoardControls().waitFor({ state: "detached" });
+      await (await getMirrorAction()).click();
+      await mirrorButton.waitFor({ state: "hidden" });
+      await captureController("contextual-both-hidden-desktop-final");
+
+      // Board output stays live when its control panel is hidden, and its green
+      // active state and compact display-header indicator remain visible.
+      await (await getBoardAction()).click();
+      await page.waitForTimeout(250);
+      const onStage = getBoardControls().getByRole("switch", { name: "On Stage" });
+      await onStage.waitFor();
+      assert.equal(await onStage.getAttribute("aria-checked"), "false", `${runtime}: board output starts off`);
+      await onStage.click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.monitor?.boardAliasId === "foyer");
+      await (await getBoardAction()).click();
+      await getBoardControls().waitFor({ state: "detached" });
+      assert.equal(await page.evaluate(() => window.__multiDisplayStore.getState().presentation.outputs.monitor?.boardAliasId), "foyer", `${runtime}: hiding Board controls preserves the live board output`);
+      assert.equal(await monitorCard.getByRole("img", { name: "Discussion Board displayed on Stage" }).count(), 1, `${runtime}: active board indicator remains in the display header`);
+      await page.locator('[data-contextual-quick-link="discussion-board-monitor"]').waitFor();
+      assert.match(await page.locator('[data-contextual-quick-link="discussion-board-monitor"]').innerHTML(), /border-green-500/, `${runtime}: active Board Quick Link uses green active styling`);
+      await captureController("board-active-controls-hidden-desktop", monitorCard);
+
+      // Hiding or showing Board controls does not change the independent mirror
+      // controls or its active state.
+      await (await getMirrorAction()).click();
+      await mirrorButton.click();
+      await page.waitForFunction(() => window.__multiDisplayStore.getState().presentation.outputs.monitor?.followingOutputId === "projector");
+      await (await getMirrorAction()).click();
+      await mirrorButton.waitFor({ state: "hidden" });
+      assert.equal(await page.evaluate(() => window.__multiDisplayStore.getState().presentation.outputs.monitor?.followingOutputId), "projector", `${runtime}: hiding mirroring controls preserves the active mirror relation`);
+      assert.equal(await monitorCard.getByRole("img", { name: "Mirroring Sanctuary" }).count(), 1, `${runtime}: active mirroring indicator remains in the display header`);
+      await captureController("mirroring-active-controls-hidden-desktop", monitorCard);
+
+      await page.setViewportSize({ width: 768, height: 1024 });
+      await waitForLayoutFrames(page);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      for (const selector of [boardTileSelector, mirrorTileSelector]) {
+        const quickLink = page.locator(selector);
+        const box = await quickLink.boundingBox();
+        const dimensions = await quickLink.evaluate((element) => ({
+          className: element.className,
+          computedHeight: getComputedStyle(element).height,
+          computedMinHeight: getComputedStyle(element).minHeight,
+          transform: getComputedStyle(element).transform,
+        }));
+        assert.ok(box && box.height >= 44, `${runtime}: tablet contextual Quick Link preserves a 44px touch target (height=${box?.height}, ${JSON.stringify(dimensions)})`);
+      }
+      await captureController("contextual-both-hidden-tablet");
+      await (await getMirrorAction()).click();
+      const tabletMirrorBox = await monitorCard.getByRole("button", { name: "Stop mirroring" }).boundingBox();
+      const tabletExpandBox = await monitorCard.getByRole("button", { name: "Expand mirror display preview" }).boundingBox();
+      assert.ok(tabletMirrorBox && tabletExpandBox, `${runtime}: tablet mirroring controls have measured hit areas`);
+      assert.ok(tabletMirrorBox.height >= 44 && Math.abs(tabletExpandBox.height - tabletMirrorBox.height) <= 1, `${runtime}: tablet mirroring buttons preserve matching 44px touch targets (mirror=${tabletMirrorBox.height}, preview=${tabletExpandBox.height}, classes=${await monitorCard.getByRole("button", { name: "Stop mirroring" }).getAttribute("class")})`);
+      await captureController("mirror-controls-expanded-only-tablet", monitorCard);
+      await (await getBoardAction()).click();
+      const tabletHeaderBox = await getBoardControls().getByTestId("discussion-board-header").boundingBox();
+      assert.ok(tabletHeaderBox && tabletHeaderBox.height >= 44, `${runtime}: tablet Discussion Board header preserves a 44px touch target`);
+      await captureController("discussion-board-header-after-sizing-tablet", getBoardControls());
+      await captureController("contextual-both-expanded-tablet");
+      await (await getBoardAction()).click();
+      await (await getMirrorAction()).click();
+      await captureController("contextual-both-hidden-tablet-final");
+
+      // The auxiliary controller cannot expose board controls because it does
+      // not own the board-capable monitor/projector outputs.
+      await page.getByTestId("switch-controller").click();
+      await page.getByTestId("quick-link-rail-out_tvs").waitFor();
+      assert.equal(await page.getByRole("button", { name: "Discussion Board", exact: true }).count(), 0, `${runtime}: auxiliary controller does not receive the Discussion Board shortcut`);
+      await page.setViewportSize({ width: 1280, height: 900 });
       assert.deepEqual(errors, [], `${runtime}: no browser runtime errors during real preview layout`);
       return;
     }

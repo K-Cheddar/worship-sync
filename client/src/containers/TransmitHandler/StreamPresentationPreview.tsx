@@ -13,9 +13,13 @@ import { useContext } from "react";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type StreamPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
@@ -32,6 +36,8 @@ type StreamPresentationPreviewProps = {
   showFocusedStreamControls: boolean;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
   previewHeaderClassName?: string;
   /** Render this display's staged slot instead of its mirrored source. */
   renderMode?: DisplayRenderMode;
@@ -40,6 +46,7 @@ type StreamPresentationPreviewProps = {
 const StreamPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
@@ -53,6 +60,8 @@ const StreamPresentationPreview = memo(
     outputId = "stream",
     name = "Stream",
     footer,
+    footerVisible,
+    headerStatus,
     previewHeaderClassName,
     renderMode = "effective",
   }: StreamPresentationPreviewProps) => {
@@ -97,8 +106,9 @@ const StreamPresentationPreview = memo(
         info={info}
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
-        quickLinks={variant === "overlayStreamFocus" ? [] : quickLinks}
-        hideQuickLinks={readOnly || variant === "overlayStreamFocus"}
+        quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
+        hideQuickLinks={readOnly}
         hideHeader={variant === "overlayStreamFocus"}
         minimalHeader={
           readOnly ||
@@ -122,6 +132,8 @@ const StreamPresentationPreview = memo(
         fillWidth={fillWidth}
         centerPreview={centerPreview ?? variant === "overlayStreamFocus"}
         footer={footer}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
       />

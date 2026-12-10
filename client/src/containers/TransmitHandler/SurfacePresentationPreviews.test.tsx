@@ -172,10 +172,10 @@ describe("TransmitHandler surface previews", () => {
     });
   });
 
-  it("wires stream overlay-only blocked flag and hides quick links in overlay focus", () => {
+  it("keeps the Quick Links rail available in overlay focus", () => {
     render(
       <StreamPresentationPreview
-        quickLinks={[{ id: "q1", label: "Link", action: "clear" } as never]}
+        quickLinks={[{ id: "q1", label: "Link", action: "slide" } as never]}
         toggleIsTransmitting={toggle}
         variant="overlayStreamFocus"
         showFocusedStreamControls
@@ -185,7 +185,8 @@ describe("TransmitHandler surface previews", () => {
     const preview = screen.getByTestId("presentation-preview-stream");
     expect(preview).toHaveAttribute("data-transmitting", "true");
     expect(preview).toHaveAttribute("data-item-blocked", "true");
-    expect(preview).toHaveAttribute("data-hide-quick-links", "true");
+    expect(preview).toHaveAttribute("data-hide-quick-links", "false");
+    expect(lastPreviewProps?.quickLinks).toHaveLength(1);
     expect(lastPreviewProps?.info).toEqual(
       mockState.presentation.outputs.stream.info,
     );
