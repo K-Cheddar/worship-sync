@@ -132,7 +132,7 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.queryByRole("button", { name: "Retry recovery" })).toBeNull();
   });
 
-  it("keeps sync deferral visible when the tenant is removed from the rollout", () => {
+  it("offers retry after a diagnostic startup paused a pending recovery", () => {
     render(
       <ControllerInfoContext.Provider value={{
         contentDatabaseRecovery: {
@@ -150,8 +150,8 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    expect(screen.getByRole("alert")).toHaveTextContent("synchronization is paused until recovery is re-enabled");
-    expect(screen.queryByRole("button", { name: "Retry recovery" })).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent("synchronization is paused");
+    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeInTheDocument();
   });
 
   it("keeps valid progress visible during slow startup", () => {

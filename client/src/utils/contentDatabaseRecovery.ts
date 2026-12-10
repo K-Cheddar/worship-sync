@@ -44,12 +44,13 @@ const KNOWN_POUCH_LOCAL_DOCUMENTS = new Set([
   "_local/lastSeq",
 ]);
 
-export type ContentRecoveryStatus = "disabled" | "healthy" | "optimizing" | "complete" | "deferred";
+export type ContentRecoveryStatus = "disabled" | "inspecting" | "healthy" | "unknown" | "optimizing" | "complete" | "deferred";
 export type ContentRecoveryReason =
   | "inspection-incomplete"
   | "recovery-unsupported"
   | "local-state-unaccounted"
   | "multiple-contexts"
+  | "single-context-prerequisite"
   | "revision-audit-incomplete"
   | "revision-content-unavailable"
   | "local-revisions-not-acknowledged"
@@ -66,7 +67,7 @@ export type ContentDatabaseRecoveryRecord = {
   tenantId: string;
   baseDatabaseName: string;
   version: number;
-  status: "healthy" | "eligible" | "running" | "complete" | "deferred";
+  status: "healthy" | "unknown" | "eligible" | "running" | "complete" | "deferred";
   phase?: "audit" | "media" | "replication" | "verification";
   startedAt?: number;
   reason?: ContentRecoveryReason;
@@ -81,11 +82,13 @@ export type ContentDatabaseRecoveryRecord = {
   retryAfter?: number;
   attemptCount: number;
   lastSuccessfulInspectionAt?: number;
+  lastInspectionAttemptAt?: number;
   generationId?: string;
   completedAt?: number;
   cleanupAfter?: number;
   originalDatabaseCleanedAt?: number;
   originalRetainedBecauseChanged?: boolean;
+  legacyContextPreparedAt?: number;
 };
 
 export type ContentRecoveryInspection = {
@@ -170,21 +173,6 @@ const legacyRecoveryStateKey = (tenantId: string, baseDatabaseName: string) =>
     baseDatabaseName,
     CONTENT_DATABASE_RECOVERY_VERSION,
   ]);
-
-export const parseContentRecoveryTenantAllowlist = (value: unknown): Set<string> =>
-  new Set(
-    String(value ?? "")
-      .split(",")
-      .map((tenant) => tenant.trim().toLowerCase())
-      .filter(Boolean),
-  );
-
-export const isContentRecoveryEnabledForTenant = (
-  tenantKey: string,
-  allowlist: ReadonlySet<string> = parseContentRecoveryTenantAllowlist(
-    import.meta.env.VITE_CONTENT_DB_RECOVERY_TENANTS,
-  ),
-) => allowlist.has(tenantKey.trim().toLowerCase());
 
 const openRecoveryStateDatabase = () => new Promise<IDBDatabase>((resolve, reject) => {
   const request = indexedDB.open(RECOVERY_STATE_DATABASE, 1);
@@ -335,7 +323,7 @@ const indexedDbExists = async (name: string): Promise<boolean | null> => {
   }
 };
 
-/** Honor an already completed selection even after the tenant leaves the rollout allowlist. */
+/** Honor a persisted generation selection when startup recovery is paused. */
 export const getPersistedContentDatabaseRecovery = async (
   tenantId: string,
   baseDatabaseName: string,
@@ -356,6 +344,14 @@ export const getPersistedContentDatabaseRecovery = async (
       ? await resolveLatestSelectedGeneration(tenantId, storedRecord)
       : storedRecord;
     if (!record || record.status === "healthy") return undefined;
+    if (record.status === "unknown") {
+      return {
+        enabled: false,
+        selectedDatabaseName: record.selectedDatabaseName,
+        status: "unknown",
+        record,
+      };
+    }
     if (record.status === "eligible" || record.status === "running") {
       const deferredRecord: ContentDatabaseRecoveryRecord = {
         ...record,
@@ -373,6 +369,19 @@ export const getPersistedContentDatabaseRecovery = async (
       };
     }
     if (record.status === "deferred") {
+      const selectedExists = await indexedDbExists(`_pouch_${record.selectedDatabaseName}`);
+      if (selectedExists !== true) {
+        const reason = selectedExists === false
+          ? "replacement-missing-after-cutover"
+          : "recovery-unsupported";
+        return {
+          enabled: false,
+          selectedDatabaseName: record.selectedDatabaseName,
+          status: "deferred",
+          reason,
+          record: { ...record, reason },
+        };
+      }
       const reason = record.reason === "replacement-missing-after-cutover"
         ? record.reason
         : "recovery-disabled-after-deferral";
@@ -421,19 +430,11 @@ export const getPersistedContentDatabaseRecovery = async (
 
 export const prepareContentDatabaseRecovery = async ({
   tenantId,
-  tenantKey,
   baseDatabaseName,
-  enabled,
 }: {
   tenantId: string;
-  tenantKey: string;
   baseDatabaseName: string;
-  enabled: boolean;
 }): Promise<PreparedContentDatabase> => {
-  if (!enabled || !isContentRecoveryEnabledForTenant(tenantKey)) {
-    return { enabled: false, selectedDatabaseName: baseDatabaseName, status: "disabled" };
-  }
-
   try {
     const stored = await readRecoveryRecord(tenantId, baseDatabaseName);
     const current = stored?.status === "complete"
@@ -465,16 +466,21 @@ export const prepareContentDatabaseRecovery = async ({
           record: missingReplacementRecord,
         };
       }
-      const lastInspectedAt = current.lastSuccessfulInspectionAt ?? current.completedAt ?? 0;
-      if (Date.now() - lastInspectedAt >= CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS) {
+      const lastInspectionAttemptAt = current.lastInspectionAttemptAt ??
+        current.lastSuccessfulInspectionAt ?? current.completedAt ?? 0;
+      if (Date.now() - lastInspectionAttemptAt >= CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS) {
         const inspection = await inspectContentDatabaseInWorker(current.selectedDatabaseName);
         if (inspection.kind !== "complete" || !inspection.metrics || !inspection.leaves || !inspection.localDocumentIds) {
+          const inspectionUnknown: ContentDatabaseRecoveryRecord = {
+            ...current,
+            lastInspectionAttemptAt: Date.now(),
+          };
+          await writeRecoveryRecord(inspectionUnknown);
           return {
             enabled: true,
             selectedDatabaseName: current.selectedDatabaseName,
-            status: "deferred",
-            reason: "inspection-incomplete",
-            record: current,
+            status: "complete",
+            record: inspectionUnknown,
           };
         }
         if (inspection.metrics.complexDocumentCount > 0) {
@@ -500,6 +506,7 @@ export const prepareContentDatabaseRecovery = async ({
         const inspected: ContentDatabaseRecoveryRecord = {
           ...current,
           lastSuccessfulInspectionAt: Date.now(),
+          lastInspectionAttemptAt: Date.now(),
         };
         await writeRecoveryRecord(inspected);
         return {
@@ -522,6 +529,13 @@ export const prepareContentDatabaseRecovery = async ({
       Date.now() - current.lastSuccessfulInspectionAt < CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
     ) {
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: current };
+    }
+    if (
+      current?.status === "unknown" &&
+      current.lastInspectionAttemptAt &&
+      Date.now() - current.lastInspectionAttemptAt < CONTENT_DATABASE_HEALTH_CHECK_INTERVAL_MS
+    ) {
+      return { enabled: true, selectedDatabaseName: current.selectedDatabaseName, status: "unknown", record: current };
     }
     if (current?.status === "deferred") {
       return {
@@ -562,26 +576,27 @@ export const prepareContentDatabaseRecovery = async ({
     };
     if (inspection.kind === "missing") {
       baseRecord.lastSuccessfulInspectionAt = Date.now();
+      baseRecord.lastInspectionAttemptAt = Date.now();
       await writeRecoveryRecord(baseRecord);
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
     }
     if (inspection.kind !== "complete" || !inspection.metrics || !inspection.leaves || !inspection.localDocumentIds) {
-      const deferredRecord: ContentDatabaseRecoveryRecord = {
+      const unknownHealthRecord: ContentDatabaseRecoveryRecord = {
         ...baseRecord,
-        status: "deferred",
-        reason: "inspection-incomplete",
+        status: "unknown",
+        lastInspectionAttemptAt: Date.now(),
       };
-      await writeRecoveryRecord(deferredRecord);
+      await writeRecoveryRecord(unknownHealthRecord);
       return {
         enabled: true,
         selectedDatabaseName: baseDatabaseName,
-        status: "deferred",
-        reason: deferredRecord.reason,
-        record: deferredRecord,
+        status: "unknown",
+        record: unknownHealthRecord,
       };
     }
     if (inspection.metrics.complexDocumentCount === 0) {
       baseRecord.lastSuccessfulInspectionAt = Date.now();
+      baseRecord.lastInspectionAttemptAt = Date.now();
       await writeRecoveryRecord(baseRecord);
       return { enabled: true, selectedDatabaseName: baseDatabaseName, status: "healthy", record: baseRecord };
     }
@@ -590,6 +605,7 @@ export const prepareContentDatabaseRecovery = async ({
       ...baseRecord,
       status: "eligible",
       originalMetrics: inspection.metrics,
+      lastInspectionAttemptAt: Date.now(),
     };
     await writeRecoveryRecord(eligibleRecord);
     return {
@@ -616,6 +632,7 @@ export const retryContentDatabaseRecovery = async (record?: ContentDatabaseRecov
     status: "eligible",
     reason: undefined,
     retryAfter: undefined,
+    legacyContextPreparedAt: Date.now(),
   };
   await writeRecoveryRecord(next);
   return true;
@@ -895,27 +912,16 @@ const readRevisionBodyBatch = async (
   return documents;
 };
 
-const readRevisionWithAttachments = async (
+const readRevisionAttachment = async (
   database: PouchDB.Database,
   leaf: LocalRevisionLeaf,
+  attachmentName: string,
 ) => {
-  const bulkDatabase = database as unknown as {
-    bulkGet: (options: {
-      docs: Array<{ id: string; rev: string }>;
-      attachments: boolean;
-      binary: boolean;
-    }) => Promise<BulkRevisionResult>;
+  const attachmentDatabase = database as unknown as {
+    getAttachment: (documentId: string, attachmentName: string, options: { rev: string }) => Promise<unknown>;
   };
-  if (typeof bulkDatabase.bulkGet !== "function") throw new Error("bulk-get-unavailable");
-  const response = await bulkDatabase.bulkGet({
-    docs: [{ id: leaf.documentId, rev: leaf.revisionId }],
-    attachments: true,
-    binary: true,
-  });
-  const document = response.results?.flatMap((row) => row.docs ?? [])
-    .find((entry) => entry.ok?._id === leaf.documentId && entry.ok?._rev === leaf.revisionId)?.ok;
-  if (!document) throw new Error("revision-attachment-body-unavailable");
-  return document;
+  if (typeof attachmentDatabase.getAttachment !== "function") throw new Error("attachment-read-unavailable");
+  return attachmentDatabase.getAttachment(leaf.documentId, attachmentName, { rev: leaf.revisionId });
 };
 
 const getAttachmentBytes = async (data: unknown): Promise<Uint8Array | null> => {
@@ -938,7 +944,7 @@ const getAttachmentBytes = async (data: unknown): Promise<Uint8Array | null> => 
 const areBytesEqual = (left: Uint8Array, right: Uint8Array) =>
   left.length === right.length && left.every((byte, index) => byte === right[index]);
 
-const verifyRevisionBodiesAndAttachments = async (
+export const verifyRevisionBodiesAndAttachments = async (
   sourceDb: PouchDB.Database,
   replacementDb: PouchDB.Database,
   leaves: LocalRevisionLeaf[],
@@ -965,29 +971,38 @@ const verifyRevisionBodiesAndAttachments = async (
         return false;
       }
       if (!attachmentNames.length) continue;
-      const sourceWithAttachments = await readRevisionWithAttachments(sourceDb, leaf);
-      const replacementWithAttachments = await readRevisionWithAttachments(replacementDb, leaf);
+      let revisionAttachmentBytes = 0;
       for (const name of attachmentNames) {
         const sourceAttachment = sourceAttachments[name];
         const replacementAttachment = replacementAttachments[name];
         if (
+          typeof sourceAttachment.digest !== "string" ||
+          !sourceAttachment.digest ||
           sourceAttachment.digest !== replacementAttachment.digest ||
           sourceAttachment.length !== replacementAttachment.length ||
           typeof sourceAttachment.length !== "number" ||
+          !Number.isSafeInteger(sourceAttachment.length) ||
           sourceAttachment.length < 0 ||
-          sourceAttachment.length > MAX_ATTACHMENT_BYTES_PER_REVISION ||
+          revisionAttachmentBytes + sourceAttachment.length > MAX_ATTACHMENT_BYTES_PER_REVISION ||
           attachmentBytes + sourceAttachment.length > MAX_ATTACHMENT_BYTES_PER_RECOVERY
         ) return false;
-        const sourceBytes = await getAttachmentBytes(sourceWithAttachments._attachments?.[name]?.data);
-        const replacementBytes = await getAttachmentBytes(replacementWithAttachments._attachments?.[name]?.data);
+        revisionAttachmentBytes += sourceAttachment.length;
+      }
+      attachmentBytes += revisionAttachmentBytes;
+
+      // Fetch bodies only after all metadata in this revision passes. Read one
+      // attachment at a time rather than expanding every body in the revision.
+      for (const name of attachmentNames) {
+        const sourceBody = await readRevisionAttachment(sourceDb, leaf, name);
+        const sourceBytes = await getAttachmentBytes(sourceBody);
+        if (!sourceBytes || sourceBytes.length !== sourceAttachments[name].length) return false;
+        const replacementBody = await readRevisionAttachment(replacementDb, leaf, name);
+        const replacementBytes = await getAttachmentBytes(replacementBody);
         if (
-          !sourceBytes ||
           !replacementBytes ||
-          sourceBytes.length !== sourceAttachment.length ||
-          replacementBytes.length !== sourceAttachment.length ||
+          replacementBytes.length !== sourceAttachments[name].length ||
           !areBytesEqual(sourceBytes, replacementBytes)
         ) return false;
-        attachmentBytes += replacementBytes.length;
       }
     }
   }
@@ -1060,6 +1075,7 @@ export const runContentDatabaseRecovery = async ({
     attemptCount: record.attemptCount + 1,
     startedAt: Date.now(),
     reason: undefined,
+    legacyContextPreparedAt: undefined,
   };
   await writeRecoveryRecord(startedRecord);
   record = startedRecord;

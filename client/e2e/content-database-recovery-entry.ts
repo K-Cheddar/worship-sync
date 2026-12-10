@@ -8,6 +8,7 @@ import {
   retryContentDatabaseRecovery,
   runContentDatabaseRecovery,
   tryAcquireContentRecoveryLock,
+  verifyRevisionBodiesAndAttachments,
 } from "../src/utils/contentDatabaseRecovery";
 
 console.log("content recovery browser entry loaded");
@@ -18,6 +19,7 @@ declare global {
     runProductionShapedRecoveryProof: (fixture: Record<string, unknown>) => Promise<Record<string, unknown>>;
     probeRecoveryLock: (mode: "shared" | "exclusive") => Promise<boolean>;
     releaseRecoveryLock: () => void;
+    runRecoverySafetyRegressionProof: () => Promise<Record<string, unknown>>;
   }
 }
 
@@ -63,6 +65,120 @@ const readRawMetadata = async (databaseName: string, documentId: string) => {
   }
 };
 
+window.runRecoverySafetyRegressionProof = async () => {
+  const tenantId = `selection-proof-${crypto.randomUUID()}`;
+  const baseDatabaseName = `worship-sync-${tenantId}`;
+  const generationOne = `${baseDatabaseName}-generation-1`;
+  const generationTwo = `${baseDatabaseName}-generation-2`;
+  const selectedDatabase = new PouchDB(generationTwo);
+  try {
+    await selectedDatabase.info();
+    const database = await openIdb("worshipsync-content-recovery-state");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction("states", "readwrite");
+        const store = transaction.objectStore("states");
+        const key = (name: string) => JSON.stringify([window.location.origin, tenantId, name]);
+        store.put({
+          key: key(baseDatabaseName), tenantId, baseDatabaseName,
+          status: "complete", selectedDatabaseName: generationOne, attemptCount: 1,
+        });
+        store.put({
+          key: key(generationOne), tenantId, baseDatabaseName: generationOne,
+          status: "complete", selectedDatabaseName: generationTwo, attemptCount: 1,
+        });
+        store.put({
+          key: key(generationTwo), tenantId, baseDatabaseName: generationTwo,
+          status: "deferred", selectedDatabaseName: generationTwo, attemptCount: 1,
+          reason: "network-or-authentication",
+        });
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error ?? new Error("selection-proof-write-aborted"));
+        transaction.onerror = () => reject(transaction.error ?? new Error("selection-proof-write-failed"));
+      });
+    } finally {
+      database.close();
+    }
+    const selected = await getPersistedContentDatabaseRecovery(tenantId, baseDatabaseName);
+    assert(
+      selected?.status === "deferred" && selected.selectedDatabaseName === generationTwo,
+      "disabled recovery did not preserve the latest deferred generation",
+    );
+
+    const leaf = { documentId: "oversized-proof", revisionId: "1-leaf", deleted: false };
+    const document = {
+      _id: leaf.documentId,
+      _rev: leaf.revisionId,
+      _attachments: { huge: { digest: "md5-huge", length: 64 * 1024 * 1024 + 1 } },
+    };
+    const makeDb = () => {
+      const calls: Array<Record<string, unknown>> = [];
+      const attachmentCalls: string[] = [];
+      return {
+        calls,
+        attachmentCalls,
+        getAttachment: async (_id: string, name: string) => {
+          attachmentCalls.push(name);
+          return new Uint8Array();
+        },
+        bulkGet: async (options: Record<string, unknown>) => {
+          calls.push(options);
+          return { results: [{ id: leaf.documentId, docs: [{ ok: document }] }] };
+        },
+      };
+    };
+    const source = makeDb();
+    const replacement = makeDb();
+    const attachmentVerified = await verifyRevisionBodiesAndAttachments(
+      source as never,
+      replacement as never,
+      [leaf],
+      new Set(),
+    );
+    assert(!attachmentVerified, "oversized attachment unexpectedly passed verification");
+    assert(source.calls.length === 1 && source.calls.every((call) => call.attachments !== true),
+      "oversized source attachment body was fetched before limit validation");
+    assert(replacement.calls.length === 1 && replacement.calls.every((call) => call.attachments !== true),
+      "oversized replacement attachment body was fetched before limit validation");
+    assert(source.attachmentCalls.length === 0 && replacement.attachmentCalls.length === 0,
+      "oversized attachment was fetched before limit validation");
+
+    const multiAttachmentDocument = {
+      _id: leaf.documentId,
+      _rev: leaf.revisionId,
+      _attachments: {
+        first: { digest: "md5-first", length: 40 * 1024 * 1024 },
+        second: { digest: "md5-second", length: 25 * 1024 * 1024 },
+      },
+    };
+    const cumulativeSource = makeDb();
+    const cumulativeReplacement = makeDb();
+    cumulativeSource.bulkGet = async (options) => {
+      cumulativeSource.calls.push(options);
+      return { results: [{ id: leaf.documentId, docs: [{ ok: multiAttachmentDocument }] }] };
+    };
+    cumulativeReplacement.bulkGet = async (options) => {
+      cumulativeReplacement.calls.push(options);
+      return { results: [{ id: leaf.documentId, docs: [{ ok: multiAttachmentDocument }] }] };
+    };
+    const cumulativeVerified = await verifyRevisionBodiesAndAttachments(
+      cumulativeSource as never,
+      cumulativeReplacement as never,
+      [leaf],
+      new Set(),
+    );
+    assert(!cumulativeVerified, "multiple oversized attachments unexpectedly passed verification");
+    assert(cumulativeSource.calls.length === 1 && cumulativeSource.calls.every((call) => call.attachments !== true),
+      "per-revision cumulative attachment limit was checked after loading bodies");
+    assert(cumulativeSource.attachmentCalls.length === 0 && cumulativeReplacement.attachmentCalls.length === 0,
+      "cumulative per-revision limit loaded an attachment body");
+
+    return { selectedDatabaseName: selected.selectedDatabaseName, oversizedBodyRequests: 0, cumulativeBodyRequests: 0 };
+  } finally {
+    await selectedDatabase.destroy().catch(() => undefined);
+  }
+};
+
 const ageRecoveryInspection = async (tenantId: string, databaseName: string) => {
   const database = await openIdb("worshipsync-content-recovery-state");
   try {
@@ -75,7 +191,12 @@ const ageRecoveryInspection = async (tenantId: string, databaseName: string) => 
         if (!cursor) return;
         const record = cursor.value as { tenantId?: string; baseDatabaseName?: string; [key: string]: unknown };
         if (record.tenantId === tenantId && record.baseDatabaseName === databaseName) {
-          cursor.update({ ...record, lastSuccessfulInspectionAt: 0, retryAfter: 0 });
+          cursor.update({
+            ...record,
+            lastSuccessfulInspectionAt: 0,
+            lastInspectionAttemptAt: 0,
+            retryAfter: 0,
+          });
         }
         cursor.continue();
       };
@@ -222,30 +343,25 @@ window.runContentDatabaseRecoveryProof = async () => {
     const freshBase = `${prefix}-fresh`;
     const workers = observeWorkers();
     const freshFirst = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-fresh-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: freshBase, enabled: true,
+      tenantId: `${prefix}-fresh-tenant`, baseDatabaseName: freshBase,
     });
     const scansAfterFresh = workers.count();
     const freshSecond = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-fresh-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: freshBase, enabled: true,
+      tenantId: `${prefix}-fresh-tenant`, baseDatabaseName: freshBase,
     });
     assert(freshFirst.status === "healthy" && freshSecond.status === "healthy", "fresh database did not bypass recovery");
     assert(workers.count() === scansAfterFresh, "fresh healthy marker was rescanned at startup");
-
-    const disabled = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-disabled`, tenantKey: "fixture-tenant", baseDatabaseName: `${prefix}-disabled`, enabled: false,
-    });
-    assert(disabled.status === "disabled", "disabled rollout enabled recovery");
 
     const healthyBase = `${prefix}-healthy`;
     const healthyDb = new PouchDB(healthyBase);
     createdDatabases.push(healthyDb);
     await healthyDb.put({ _id: "ordinary", value: true });
     const healthyFirst = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+      tenantId: `${prefix}-healthy-tenant`, baseDatabaseName: healthyBase,
     });
     const scansAfterHealthy = workers.count();
     const healthySecond = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+      tenantId: `${prefix}-healthy-tenant`, baseDatabaseName: healthyBase,
     });
     assert(healthyFirst.status === "healthy" && healthySecond.status === "healthy", "healthy database became eligible");
     assert(workers.count() === scansAfterHealthy, "healthy database was scanned again");
@@ -261,7 +377,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     );
     await duplicateIndexedDbTreeForFixture(healthyBase, "ordinary", 1_200);
     const becamePathological = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+      tenantId: `${prefix}-healthy-tenant`, baseDatabaseName: healthyBase,
     });
     assert(becamePathological.status === "optimizing", "a previously healthy database was not reinspected after its health interval");
     const firstHealthyRecovery = await runContentDatabaseRecovery(
@@ -273,7 +389,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     await ageRecoveryInspection(`${prefix}-healthy-tenant`, healthyBase);
     await duplicateIndexedDbTreeForFixture(firstGeneration.name, "ordinary", 1_200);
     const recoveredAgain = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-healthy-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: healthyBase, enabled: true,
+      tenantId: `${prefix}-healthy-tenant`, baseDatabaseName: healthyBase,
     });
     assert(recoveredAgain.status === "optimizing" && recoveredAgain.selectedDatabaseName === firstGeneration.name,
       "a previously recovered generation was not reinspected for later pathology");
@@ -312,7 +428,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     const smallReduction = await seedReplicas(smallReductionBase, 1_200);
     createdDatabases.push(smallReduction.remote, smallReduction.source);
     const smallReductionPrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-small-reduction-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: smallReduction.source.name, enabled: true,
+      tenantId: `${prefix}-small-reduction-tenant`, baseDatabaseName: smallReduction.source.name,
     });
     assert(smallReductionPrepared.status === "optimizing", "small-reduction fixture pathology was not detected");
     const smallReductionResult = await runContentDatabaseRecovery(
@@ -329,7 +445,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     const { remote, source, pathologyId, tombstoneId, tombstoneRevision } = await seedReplicas(baseName, 170);
     createdDatabases.push(remote, source);
     const before = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-resume-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: source.name, enabled: true,
+      tenantId: `${prefix}-resume-tenant`, baseDatabaseName: source.name,
     });
     assert(before.status === "optimizing", "pathological IndexedDB tree was not detected");
     assert((before.record?.originalMetrics?.duplicateNodeEntries ?? 0) > 1_000, "pathology metric did not include repeated nodes");
@@ -406,7 +522,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     createdDatabases.push(changedOriginal.remote, changedOriginal.source);
     stage = "prepare changed-original fixture";
     const changedPrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-changed-original-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: changedOriginal.source.name, enabled: true,
+      tenantId: `${prefix}-changed-original-tenant`, baseDatabaseName: changedOriginal.source.name,
     });
     assert(changedPrepared.status === "optimizing", "post-cutover-edit fixture pathology was not detected");
     stage = "recover changed-original fixture";
@@ -430,29 +546,29 @@ window.runContentDatabaseRecoveryProof = async () => {
     const missingReplacement = await seedReplicas(missingReplacementBase);
     createdDatabases.push(missingReplacement.remote, missingReplacement.source);
     const missingReplacementPrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-missing-replacement-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: missingReplacement.source.name, enabled: true,
+      tenantId: `${prefix}-missing-replacement-tenant`, baseDatabaseName: missingReplacement.source.name,
     });
     assert(missingReplacementPrepared.status === "optimizing", "missing-replacement pathology was not detected");
     const missingReplacementRecovery = await runContentDatabaseRecovery(
       recoveryOptions(`${prefix}-missing-replacement-tenant`, missingReplacement.source, missingReplacement.remote),
     );
     assert(missingReplacementRecovery.status === "complete", "missing-replacement fixture recovery did not complete");
-    const completedAfterAllowlistRemoval = await getPersistedContentDatabaseRecovery(
+    const persistedSelectionWithRecoveryPaused = await getPersistedContentDatabaseRecovery(
       `${prefix}-missing-replacement-tenant`,
       missingReplacement.source.name,
     );
     assert(
-      completedAfterAllowlistRemoval?.status === "complete" &&
-        completedAfterAllowlistRemoval.selectedDatabaseName === missingReplacementRecovery.record.selectedDatabaseName,
-      "completed generation was not honored after removing the rollout allowlist",
+      persistedSelectionWithRecoveryPaused?.status === "complete" &&
+        persistedSelectionWithRecoveryPaused.selectedDatabaseName === missingReplacementRecovery.record.selectedDatabaseName,
+      "completed generation was not honored when recovery startup was paused",
     );
     const lostReplacement = new PouchDB(missingReplacementRecovery.record.selectedDatabaseName);
     createdDatabases.push(lostReplacement);
     await lostReplacement.destroy();
     const missingReplacementState = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-missing-replacement-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: missingReplacement.source.name, enabled: true,
+      tenantId: `${prefix}-missing-replacement-tenant`, baseDatabaseName: missingReplacement.source.name,
     });
-    const missingReplacementAfterAllowlistRemoval = await getPersistedContentDatabaseRecovery(
+    const persistedMissingReplacementState = await getPersistedContentDatabaseRecovery(
       `${prefix}-missing-replacement-tenant`,
       missingReplacement.source.name,
     );
@@ -460,8 +576,8 @@ window.runContentDatabaseRecoveryProof = async () => {
       missingReplacementState.status === "deferred" &&
         missingReplacementState.reason === "replacement-missing-after-cutover" &&
         missingReplacementState.selectedDatabaseName === missingReplacementRecovery.record.selectedDatabaseName &&
-        missingReplacementAfterAllowlistRemoval?.status === "deferred" &&
-        missingReplacementAfterAllowlistRemoval.reason === "replacement-missing-after-cutover",
+        persistedMissingReplacementState?.status === "deferred" &&
+        persistedMissingReplacementState.reason === "replacement-missing-after-cutover",
       "missing completed replacement silently selected the older original",
     );
     assert((await missingReplacement.source.info()).doc_count > 0, "missing-replacement deferral changed the retained original");
@@ -472,7 +588,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     createdDatabases.push(unsafe.remote, unsafe.source);
     await unsafe.source.put({ _id: `${unsafeBase}-offline-edit`, value: "not on remote" });
     const unsafePrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-unsafe-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: unsafe.source.name, enabled: true,
+      tenantId: `${prefix}-unsafe-tenant`, baseDatabaseName: unsafe.source.name,
     });
     assert(unsafePrepared.status === "optimizing", "unsafe pathology was not detected");
     const refused = await runContentDatabaseRecovery(recoveryOptions(`${prefix}-unsafe-tenant`, unsafe.source, unsafe.remote));
@@ -487,7 +603,7 @@ window.runContentDatabaseRecoveryProof = async () => {
       disabledAfterDeferral?.status === "deferred" &&
         disabledAfterDeferral.reason === "recovery-disabled-after-deferral" &&
         disabledAfterDeferral.selectedDatabaseName === unsafe.source.name,
-      "removing a deferred tenant from the allowlist re-enabled ordinary sync",
+      "pausing a deferred recovery re-enabled ordinary sync",
     );
 
     stage = "unrecognized local control state";
@@ -496,7 +612,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     createdDatabases.push(localState.remote, localState.source);
     await localState.source.put({ _id: "_local/custom-app-state", value: "must be accounted for" });
     const localStatePrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-local-state-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: localState.source.name, enabled: true,
+      tenantId: `${prefix}-local-state-tenant`, baseDatabaseName: localState.source.name,
     });
     assert(localStatePrepared.status === "optimizing", "local-state pathology was not detected");
     const localStateResult = await runContentDatabaseRecovery(
@@ -512,7 +628,7 @@ window.runContentDatabaseRecoveryProof = async () => {
     const auth = await seedReplicas(authBase);
     createdDatabases.push(auth.remote, auth.source);
     const authPrepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-auth-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: auth.source.name, enabled: true,
+      tenantId: `${prefix}-auth-tenant`, baseDatabaseName: auth.source.name,
     });
     assert(authPrepared.status === "optimizing", "auth fixture pathology was not detected");
     const originalRevsDiff = auth.remote.revsDiff.bind(auth.remote);
@@ -544,7 +660,7 @@ window.runContentDatabaseRecoveryProof = async () => {
       conflictsTombstonesAttachmentsAndMediaPreserved: true,
       postRecoverySync: true,
       missingRevisionDeferred: refused.record.missingRevisionCount,
-      deferredTenantRemovedFromAllowlist: disabledAfterDeferral.reason,
+      deferredRecoveryPauseReason: disabledAfterDeferral.reason,
       unrecognizedLocalStateDeferred: localStateResult.reason,
       missingReplacementDeferred: missingReplacementState.reason,
       authenticationFailureDeferred: authFailure.reason,
@@ -653,7 +769,7 @@ window.runProductionShapedRecoveryProof = async (fixture) => {
       idb.close();
     }
     const prepared = await prepareContentDatabaseRecovery({
-      tenantId: `${prefix}-tenant`, tenantKey: "fixture-tenant", baseDatabaseName: source.name, enabled: true,
+      tenantId: `${prefix}-tenant`, baseDatabaseName: source.name,
     });
     assert(prepared.status === "optimizing", "production-shaped tree was not detected");
     const runStartedAt = performance.now();

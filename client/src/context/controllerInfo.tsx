@@ -95,7 +95,6 @@ import {
   acquireContentSessionLock,
   cleanupRetainedContentDatabase,
   getPersistedContentDatabaseRecovery,
-  isContentRecoveryEnabledForTenant,
   prepareContentDatabaseRecovery,
   retryContentDatabaseRecovery,
   runContentDatabaseRecovery,
@@ -194,6 +193,9 @@ export const getContentDatabaseRecoveryMessage = (
   if (recovery.reason === "multiple-contexts") {
     return "Another WorshipSync session is using this church. Close the other sessions, then retry.";
   }
+  if (recovery.reason === "single-context-prerequisite") {
+    return "Before recovery, save drafts, close every other WorshipSync tab or window in this browser profile or Electron installation, and reopen this updated app. This app version cannot detect older sessions that do not participate in recovery coordination.";
+  }
   if (recovery.reason === "local-revisions-not-acknowledged") {
     return "WorshipSync couldn't confirm that all local changes are on the server. Your original database is still in place. Contact support before clearing this browser's data.";
   }
@@ -204,7 +206,7 @@ export const getContentDatabaseRecoveryMessage = (
     return "WorshipSync couldn't verify that the recovered local database is available. It has kept the retained database untouched. Contact support before retrying or clearing this browser's data.";
   }
   if (recovery.reason === "recovery-disabled-after-deferral") {
-    return "Recovery is currently disabled for this church. Your existing local content remains available, but synchronization is paused until recovery is re-enabled.";
+    return "Recovery is paused for this startup mode. Your selected local content remains available; return to normal startup and retry to resume synchronization.";
   }
   if (recovery.reason === "network-or-authentication") {
     return "Connect to the internet, then retry. Your original local content is still in place.";
@@ -591,6 +593,8 @@ const ControllerInfoProvider = ({ children }: any) => {
   const contentRecoveryLeaseRef = useRef<ContentRecoveryLockLease | null>(null);
   const contentRecoverySourceDbRef = useRef<PouchDB.Database | null>(null);
   const contentRecoveryAbortRef = useRef<AbortController | null>(null);
+  const contentRecoveryInspectionPendingRef = useRef(false);
+  const contentRecoveryInspectionGenerationRef = useRef(0);
   const protectedContentDatabasesRef = useRef(new WeakSet<object>());
   const activeContentRecovery = contentRecoverySession.sessionKey === databaseSessionKey
     ? contentRecoverySession
@@ -605,8 +609,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     shouldInitializeContentDatabase &&
     isAuthenticatedSession &&
     !isGuestSession &&
-    startupDiagnosticMode === "off" &&
-    isContentRecoveryEnabledForTenant(activeDatabaseKey);
+    startupDiagnosticMode === "off";
   const contentDatabaseScope = db
     ? JSON.stringify([databaseSessionKey, db.name])
     : "";
@@ -938,6 +941,14 @@ const ControllerInfoProvider = ({ children }: any) => {
       });
       return;
     }
+    if (
+      isContentDatabaseRecoveryEnabled &&
+      (activeContentRecovery.status === "disabled" ||
+        activeContentRecovery.status === "inspecting")
+    ) {
+      setItemCacheHydratedFor(null);
+      return;
+    }
     const expectedName = selectedLocalContentDatabaseName;
     if (
       !db ||
@@ -1089,6 +1100,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     cacheSession,
     isGuestSession,
     isAuthenticatedSession,
+    isContentDatabaseRecoveryEnabled,
     isSequentialStartup,
     startupDiagnosticMode,
     dispatch,
@@ -1264,6 +1276,13 @@ const ControllerInfoProvider = ({ children }: any) => {
       remoteDb: PouchDB.Database,
       churchKey: string,
     ) => {
+      if (
+        (isContentDatabaseRecoveryEnabled &&
+          (activeContentRecovery.status === "disabled" ||
+            activeContentRecovery.status === "inspecting")) ||
+        activeContentRecovery.status === "optimizing" ||
+        activeContentRecovery.status === "deferred"
+      ) return;
       const generation = ++syncGenerationRef.current;
       const previousActivity = contentSyncActivityRef.current;
       const syncActivity = trackContentReplication(localDb.name);
@@ -1496,7 +1515,7 @@ const ControllerInfoProvider = ({ children }: any) => {
 
       startLiveSync();
     },
-    [getCouchSession],
+    [activeContentRecovery.status, getCouchSession, isContentDatabaseRecoveryEnabled],
   );
 
   const pullFromRemote = useCallback(() => {
@@ -1505,6 +1524,9 @@ const ControllerInfoProvider = ({ children }: any) => {
       !db ||
       !remote ||
       !isAuthenticatedSession ||
+      (isContentDatabaseRecoveryEnabled &&
+        (activeContentRecovery.status === "disabled" ||
+          activeContentRecovery.status === "inspecting")) ||
       activeContentRecovery.status === "optimizing" ||
       activeContentRecovery.status === "deferred"
     ) return;
@@ -1539,18 +1561,20 @@ const ControllerInfoProvider = ({ children }: any) => {
         }
       });
     manualContentPullRef.current = pull;
-  }, [db, isAuthenticatedSession, activeContentRecovery.status]);
+  }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
   const retryCurrentContentDatabaseRecovery = useCallback(async () => {
     if (activeContentRecovery.status !== "deferred") return;
     if (
       activeContentRecovery.reason === "replacement-missing-after-cutover" ||
-      activeContentRecovery.reason === "recovery-disabled-after-deferral" ||
       (
         activeContentRecovery.reason === "recovery-unsupported" &&
         activeContentRecovery.record?.status === "complete"
       )
     ) return;
+    if (!window.confirm(
+      "Save any edits and drafts, then close every other WorshipSync tab or window that shares this storage. Continue to reload and retry recovery?",
+    )) return;
     if (activeContentRecovery.record) {
       const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
       if (!accepted) return;
@@ -1819,13 +1843,18 @@ const ControllerInfoProvider = ({ children }: any) => {
 
         let dbName = baseDbName;
         if (isContentDatabaseRecoveryEnabled) {
+          contentRecoveryInspectionPendingRef.current = true;
+          contentRecoveryInspectionGenerationRef.current += 1;
+          setContentRecoverySession({
+            sessionKey: sessionAtStart,
+            status: "inspecting",
+          });
           let prepared = await prepareContentDatabaseRecovery({
             tenantId: churchId || activeDatabaseKey,
-            tenantKey: activeDatabaseKey,
             baseDatabaseName: baseDbName,
-            enabled: true,
           });
           if (!isCurrentSession()) return;
+          contentRecoveryInspectionPendingRef.current = false;
           if (
             prepared.status === "complete" &&
             prepared.record?.cleanupAfter &&
@@ -1835,8 +1864,12 @@ const ControllerInfoProvider = ({ children }: any) => {
               churchId || activeDatabaseKey,
             );
             if (cleanupLease) {
+              const legacyContextsClosed = window.confirm(
+                "WorshipSync can now remove the retained rollback database. Save any open drafts and close every other WorshipSync tab or window in this storage area. Continue with cleanup? Cancel keeps the retained database.",
+              );
               const canCleanup = () => isCurrentSession() &&
-                cleanupLease.mode === "exclusive";
+                cleanupLease.mode === "exclusive" &&
+                legacyContextsClosed;
               const cleanupOutcome = await cleanupRetainedContentDatabase(
                 prepared.record,
                 canCleanup,
@@ -1848,9 +1881,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               if (!isCurrentSession()) return;
               prepared = await prepareContentDatabaseRecovery({
                 tenantId: churchId || activeDatabaseKey,
-                tenantKey: activeDatabaseKey,
                 baseDatabaseName: baseDbName,
-                enabled: true,
               });
             }
           }
@@ -1862,6 +1893,10 @@ const ControllerInfoProvider = ({ children }: any) => {
             duplicateNodeEntries: prepared.record?.originalMetrics?.duplicateNodeEntries ?? null,
             complexDocumentCount: prepared.record?.originalMetrics?.complexDocumentCount ?? null,
           });
+
+          if (prepared.status === "optimizing" && !prepared.record?.legacyContextPreparedAt) {
+            prepared = { ...prepared, status: "deferred", reason: "single-context-prerequisite" };
+          }
 
           if (prepared.status === "optimizing") {
             const exclusiveLease = await tryAcquireContentRecoveryLock(
@@ -1939,9 +1974,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             contentRecoveryLeaseRef.current = sharedLease;
             prepared = await prepareContentDatabaseRecovery({
               tenantId: churchId || activeDatabaseKey,
-              tenantKey: activeDatabaseKey,
               baseDatabaseName: baseDbName,
-              enabled: true,
             });
             if (prepared.status === "optimizing") {
               if (prepared.record) {
@@ -1958,27 +1991,32 @@ const ControllerInfoProvider = ({ children }: any) => {
               return;
             }
             contentRecoveryLeaseRef.current = sharedLease;
-            prepared = await prepareContentDatabaseRecovery({
-              tenantId: churchId || activeDatabaseKey,
-              tenantKey: activeDatabaseKey,
-              baseDatabaseName: baseDbName,
-              enabled: true,
-            });
-            if (prepared.status === "optimizing") {
-              if (prepared.record) {
-                await setContentDatabaseRecoveryDeferred(prepared.record, "multiple-contexts");
+            if (prepared.status !== "deferred") {
+              prepared = await prepareContentDatabaseRecovery({
+                tenantId: churchId || activeDatabaseKey,
+                baseDatabaseName: baseDbName,
+              });
+              if (prepared.status === "optimizing") {
+                if (prepared.record) {
+                  await setContentDatabaseRecoveryDeferred(prepared.record, "multiple-contexts");
+                }
+                prepared = { ...prepared, status: "deferred", reason: "multiple-contexts" };
               }
-              prepared = { ...prepared, status: "deferred", reason: "multiple-contexts" };
             }
           }
 
           if (!isCurrentSession()) return;
+          contentRecoveryInspectionPendingRef.current = false;
+          if (
+            prepared.status === "optimizing" &&
+            !prepared.record?.legacyContextPreparedAt
+          ) {
+            prepared = { ...prepared, status: "deferred", reason: "single-context-prerequisite" };
+          }
           if (
             prepared.reason === "replacement-missing-after-cutover" ||
-            (
-              prepared.reason === "recovery-unsupported" &&
-              prepared.record?.status === "complete"
-            )
+            prepared.reason === "recovery-unsupported" ||
+            prepared.reason === "recovery-state-unavailable"
           ) {
             setContentRecoverySession({
               sessionKey: sessionAtStart,
@@ -2035,6 +2073,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             )
             : undefined;
           if (!isCurrentSession()) return;
+          if (previousRecovery) dbName = previousRecovery.selectedDatabaseName;
           if (previousRecovery?.status === "deferred") {
             setContentRecoverySession({
               sessionKey: sessionAtStart,
@@ -2059,13 +2098,10 @@ const ControllerInfoProvider = ({ children }: any) => {
             noteStartupActivity(sessionAtStart, true);
             if (
               previousRecovery.reason === "replacement-missing-after-cutover" ||
-              (
-                previousRecovery.reason === "recovery-unsupported" &&
-                previousRecovery.record?.status === "complete"
-              )
+              previousRecovery.reason === "recovery-unsupported" ||
+              previousRecovery.reason === "recovery-state-unavailable"
             ) return;
-          }
-          if (previousRecovery?.status === "complete") {
+          } else if (previousRecovery?.status === "complete") {
             dbName = previousRecovery.selectedDatabaseName;
             setContentRecoverySession({
               sessionKey: sessionAtStart,
@@ -2135,6 +2171,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         });
         noteStartupActivity(sessionAtStart, true);
       } catch (error) {
+        contentRecoveryInspectionPendingRef.current = false;
         if (!isCurrentSession()) return;
         console.error("Error in setupDb:", error);
         recordStartupDiagnostic("content", "database-setup.failed", {
@@ -2189,13 +2226,18 @@ const ControllerInfoProvider = ({ children }: any) => {
     if (isGuestSession) return true;
     const session = contentDatabaseSessionRef.current;
     return Boolean(
-      session && hasSuccessfulInitialContentReplication(db.name, session.token),
+      (!isContentDatabaseRecoveryEnabled ||
+        (activeContentRecovery.status !== "disabled" &&
+          activeContentRecovery.status !== "inspecting")) &&
+        session && hasSuccessfulInitialContentReplication(db.name, session.token),
     );
   }, [
     db,
     databaseSessionKey,
     isGuestSession,
     isAuthenticatedSession,
+    isContentDatabaseRecoveryEnabled,
+    activeContentRecovery.status,
     shouldInitializeContentDatabase,
   ]);
   const bootstrapReady = useSyncExternalStore(
@@ -2394,12 +2436,25 @@ const ControllerInfoProvider = ({ children }: any) => {
       !db ||
       !hasCouchSession ||
       !isAuthenticatedSession ||
+      (isContentDatabaseRecoveryEnabled &&
+        (activeContentRecovery.status === "disabled" ||
+          activeContentRecovery.status === "inspecting")) ||
       activeContentRecovery.status === "deferred" ||
       !canStartContentPull ||
       dbSessionRef.current !== databaseSessionKey ||
       initialRemoteDatabaseRef.current === db
     )
       return;
+    const inspectionGeneration = contentRecoveryInspectionGenerationRef.current;
+    if (
+      isContentDatabaseRecoveryEnabled &&
+      contentRecoveryInspectionPendingRef.current &&
+      activeContentRecovery.status !== "optimizing"
+    ) return;
+    if (
+      activeContentRecovery.status === "optimizing" &&
+      contentRecoverySourceDbRef.current !== db
+    ) return;
     let cancelled = false;
     let pullActive = true;
     let initialPullDiagnosticRun: StartupReplicationRun | null = null;
@@ -2440,7 +2495,9 @@ const ControllerInfoProvider = ({ children }: any) => {
     };
     const sessionAtStart = databaseSessionKey;
     const isCurrentSession = () =>
-      !cancelled && databaseSessionRef.current === sessionAtStart;
+      !cancelled &&
+      databaseSessionRef.current === sessionAtStart &&
+      inspectionGeneration === contentRecoveryInspectionGenerationRef.current;
     const isActivePull = () => pullActive && isCurrentSession();
     const localDb = db;
     const contentDatabaseSession = contentDatabaseSessionRef.current;
@@ -2650,11 +2707,13 @@ const ControllerInfoProvider = ({ children }: any) => {
             setDb(replacementDb);
             setIsDbSetup(true);
             setDbProgress(null);
+            initialRemoteDatabaseRef.current = null;
             setContentRecoverySession({
               sessionKey: sessionAtStart,
               status: "complete",
               record: recoveryResult.record,
             });
+            setInitialPullRestartVersion((current) => current + 1);
             setConnectionStatus({ status: "connecting", retryCount: 0 });
             recordStartupDiagnostic("content", "recovery.completed", {
               durationMs: Math.max(0, Date.now() - (recoveryResult.record.startedAt ?? Date.now())),

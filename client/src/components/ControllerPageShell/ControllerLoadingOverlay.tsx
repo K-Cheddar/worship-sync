@@ -96,7 +96,6 @@ const ControllerLoadingOverlay = ({
     const message = recovery.message ||
       "WorshipSync couldn't safely refresh the local content database. Your original local content is still in place.";
     const canRetryRecovery = recovery.reason !== "replacement-missing-after-cutover" &&
-      recovery.reason !== "recovery-disabled-after-deferral" &&
       !(recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete");
     if (dbProgress === 100) {
       return (

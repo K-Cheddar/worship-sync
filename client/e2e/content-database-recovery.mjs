@@ -23,9 +23,6 @@ const [proofBundle, workerBundle] = await Promise.all([
   build({
     ...esbuildOptions,
     entryPoints: ["e2e/content-database-recovery-entry.ts"],
-    define: {
-      "import.meta.env.VITE_CONTENT_DB_RECOVERY_TENANTS": '"fixture-tenant"',
-    },
   }),
   build({ ...esbuildOptions, entryPoints: ["src/utils/contentDatabaseRecovery.worker.ts"] }),
 ]);
@@ -101,6 +98,7 @@ try {
     }
   });
   assert.ok(outcome.ok, `Browser recovery proof failed: ${JSON.stringify(outcome)}`);
+  const safetyRegression = await page.evaluate(() => window.runRecoverySafetyRegressionProof());
   assert.deepEqual(pageErrors, [], "Chromium reported an uncaught browser error");
   const productionFixtureResult = fixtureRaw
     ? await page.evaluate(async () => {
@@ -112,6 +110,7 @@ try {
     runtime: "Chromium + PouchDB 9 IndexedDB",
     localStorageCoordination: "same-profile context deferred; independent profile acquired exclusive lock",
     result: outcome.result,
+    safetyRegression,
     productionShapedFixture: productionFixtureResult,
   }, null, 2));
 } finally {
