@@ -211,6 +211,18 @@ const slide = (name: string, mediaKey: string, background: string) => ({
   },
 });
 
+const openMirrorControls = async (
+  user: ReturnType<typeof userEvent.setup>,
+  outputId: string,
+) => {
+  await user.click(
+    within(screen.getByTestId(`quick-link-rail-${outputId}`)).getByRole(
+      "button",
+      { name: "Mirroring" },
+    ),
+  );
+};
+
 describe("Aux Controller preview video continuity", () => {
   const originalPlay = HTMLMediaElement.prototype.play;
   const originalPause = HTMLMediaElement.prototype.pause;
@@ -223,6 +235,7 @@ describe("Aux Controller preview video continuity", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
     Object.defineProperty(HTMLMediaElement.prototype, "play", {
       configurable: true,
       value: jest.fn().mockResolvedValue(undefined),
@@ -313,6 +326,7 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
+    await openMirrorControls(user, "out_lobby");
     expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
     await user.click(
       screen.getByRole("button", { name: "Expand mirror display preview" }),
@@ -433,6 +447,7 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
+    await openMirrorControls(user, "out_lobby");
     expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Mirror Main" }));
     expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
@@ -515,6 +530,9 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
+    for (const outputId of outputIds) {
+      await openMirrorControls(user, outputId);
+    }
     expect(
       screen.getAllByRole("button", { name: "Expand mirror display preview" }),
     ).toHaveLength(outputIds.length);
@@ -597,6 +615,7 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
+    await openMirrorControls(user, "out_lobby");
     await user.click(
       screen.getByRole("button", { name: "Expand mirror display preview" }),
     );
