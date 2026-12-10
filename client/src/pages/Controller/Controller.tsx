@@ -139,11 +139,16 @@ const Controller = () => {
       <ServicePlanningSyncFloatingWindow />
       {(access === "full" || access === "music") && <LyricsEditor />}
       <Button
-        className={cn("lg:hidden mr-2 h-1/4 z-10", isLyricsEditorOpen && "hidden")}
+        className={cn("lg:hidden mr-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10", isLyricsEditorOpen && "hidden")}
         svg={isLeftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
+        iconSize="sm"
+        aria-label={isLeftPanelOpen ? "Close outline panel" : "Open outline panel"}
+        aria-expanded={isLeftPanelOpen}
+        aria-controls="controller-left-panel"
         onClick={() => setIsLeftPanelOpen(!isLeftPanelOpen)}
       />
       <div
+        id="controller-left-panel"
         className={`flex flex-col border-r-2 border-gray-500 bg-homepage-canvas h-full lg:w-[15%] max-lg:absolute max-lg:left-0 transition-all ${isLeftPanelOpen ? "w-[60%] max-lg:z-10" : "w-0 max-lg:z-[-1]"
           }`}
         ref={leftPanelRef}
@@ -158,7 +163,7 @@ const Controller = () => {
         <EditorButtons access={access} />
         <ServiceItems />
       </div>
-      <div className="relative flex h-full min-h-0 w-[60%] flex-1 flex-col overflow-hidden">
+      <div className="relative flex h-full min-h-0 min-w-0 w-[60%] flex-1 flex-col overflow-hidden">
         <ControllerViewRouteGuard>
           <Routes>
             <Route path="/" element={<Item />} />
@@ -186,13 +191,18 @@ const Controller = () => {
         <>
           <Button
             className={cn(
-              "lg:hidden text-sm ml-2 justify-center h-1/4 z-10",
+              "lg:hidden ml-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10",
               isLyricsEditorOpen && "hidden"
             )}
             svg={isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
+            iconSize="sm"
+            aria-label={isRightPanelOpen ? "Close media panel" : "Open media panel"}
+            aria-expanded={isRightPanelOpen}
+            aria-controls="controller-right-panel"
             onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
           />
           <div
+            id="controller-right-panel"
             className={`flex flex-col h-full lg:w-[25%] bg-homepage-canvas border-gray-500 transition-all border-l-2 max-lg:right-0 max-lg:absolute ${isRightPanelOpen ? "w-[65%] max-lg:z-10" : "w-0 max-lg:z-[-1]"
               }`}
             ref={rightPanelRef}
@@ -202,6 +212,7 @@ const Controller = () => {
               svg={
                 isRightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine
               }
+              iconSize="sm"
               onClick={() => setIsRightPanelOpen(!isRightPanelOpen)}
             >
               Close Panel

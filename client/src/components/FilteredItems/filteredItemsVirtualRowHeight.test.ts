@@ -76,12 +76,33 @@ describe("estimateFilteredItemRowHeight", () => {
     expect(longTitle).toBeGreaterThan(shortTitle);
   });
 
+  it("accounts for compact song artist and key/arrangement lines", () => {
+    const item = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens" });
+    const titleAndArtist = estimateFilteredItemRowHeight(item, false, true, true, false, true, 260);
+    const titleArtistAndVersion = estimateFilteredItemRowHeight(item, false, true, true, false, true, 260, true);
+
+    expect(titleArtistAndVersion).toBeGreaterThan(titleAndArtist);
+  });
+
+  it("estimates compact titles beyond four wrapped lines", () => {
+    const fourLines = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens Again" });
+    const manyLines = baseItem({ name: "A Long Song Title That Wraps On Narrow Screens Again And Again And Again And Again" });
+
+    expect(
+      estimateFilteredItemRowHeight(manyLines, false, false, true, true, true, 240),
+    ).toBeGreaterThan(
+      estimateFilteredItemRowHeight(fourLines, false, false, true, true, true, 240),
+    );
+  });
+
   it("estimates the stacked action row for compact library columns", () => {
     const item = baseItem();
-    const desktopLibraryRow = estimateFilteredItemRowHeight(item, false, false, true);
-    const compactLibraryRow = estimateFilteredItemRowHeight(item, false, false, true, true);
+    const desktopLibraryRow = estimateFilteredItemRowHeight(item, false, false, false);
+    const compactLibraryRow = estimateFilteredItemRowHeight(item, false, false, true, false, false, 320);
+    const stackedSelectionRow = estimateFilteredItemRowHeight(item, false, false, true, true, true, 280);
 
     expect(compactLibraryRow).toBeGreaterThan(desktopLibraryRow);
+    expect(stackedSelectionRow).toBeGreaterThan(compactLibraryRow);
   });
 });
 

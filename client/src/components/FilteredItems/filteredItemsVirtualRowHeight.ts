@@ -1,6 +1,6 @@
 import type { filteredItemsListType } from "./FilteredItems";
 
-export const COLLAPSED_FILTERED_ITEM_ROW_HEIGHT = 40;
+export const COLLAPSED_FILTERED_ITEM_ROW_HEIGHT = 36;
 export const FILTERED_ITEM_ROW_GAP = 8;
 export const EXTERNAL_STATUS_ROW_HEIGHT = 72;
 export const EXTERNAL_RESULT_ROW_HEIGHT = 148;
@@ -10,11 +10,11 @@ export const EXTERNAL_RESULT_ROW_HEIGHT = 148;
 // height avoids a visible jump between the estimated and measured layout.
 const TITLE_LINE_HEIGHT = 24; // text-base line box
 const ARTIST_LINE_HEIGHT = 20; // text-sm line with no gap below the title
-const AUDIT_VALUE_LINE_HEIGHT = 16; // single-line update date or actor
-const ROW_VERTICAL_PADDING = 8; // py-1 (top + bottom)
-const COMPACT_ROW_VERTICAL_PADDING = 16; // py-2 (top + bottom)
-const ROW_BORDER = 2; // 1px border top + bottom
-const ACTION_ROW_HEIGHT = 44; // touch-sized primary and overflow actions
+const ROW_VERTICAL_PADDING = 4; // py-0.5 (top + bottom)
+const COMPACT_ROW_VERTICAL_PADDING = 8; // py-1 (top + bottom)
+const ROW_BORDER = 1; // border-b
+const DESKTOP_ROW_MIN_HEIGHT = 36;
+const COMPACT_ACTION_HEIGHT = 44;
 
 export const isFilteredItemLyricsExpanded = (
   item: filteredItemsListType,
@@ -38,32 +38,50 @@ export const estimateFilteredItemRowHeight = (
   item: filteredItemsListType | undefined,
   globalShowWords: boolean,
   hasArtist: boolean,
-  hasAuditMetadata = false,
   compactLayout = false,
   selectionMode = false,
+  stackCompactActions = false,
+  libraryWidth = 0,
+  hasSongVersionInfo = false,
 ): number => {
   if (!item) return COLLAPSED_FILTERED_ITEM_ROW_HEIGHT;
 
-  const charsPerLine = compactLayout ? (selectionMode ? 27 : 34) : 36;
-  const titleLines = Math.min(Math.max(1, Math.ceil(item.name.length / charsPerLine)), 4);
-  const titleBlock =
-    titleLines * TITLE_LINE_HEIGHT +
-    (hasArtist ? ARTIST_LINE_HEIGHT : 0) +
-    (hasAuditMetadata && compactLayout ? AUDIT_VALUE_LINE_HEIGHT : 0);
+  const estimatedWidth = libraryWidth || (compactLayout ? 320 : 1024);
+  const horizontalPadding = compactLayout ? 20 : 48;
+  const selectionWidth = selectionMode ? (compactLayout ? 44 : 24) : 0;
+  const iconWidth = compactLayout ? (stackCompactActions ? 0 : 24) : 24;
+  const actionWidth = compactLayout && !stackCompactActions ? 92 : 0;
+  const gaps = compactLayout
+    ? stackCompactActions
+      ? selectionMode ? 8 : 0
+      : 32
+    : 32;
+  const titleWidth = Math.max(
+    64,
+    estimatedWidth - horizontalPadding - selectionWidth - iconWidth - actionWidth - gaps,
+  );
+  const charsPerLine = compactLayout
+    ? Math.max(8, Math.floor(titleWidth / 8))
+    : 36;
+  const estimatedTitleLines = Math.max(1, Math.ceil(item.name.length / charsPerLine));
+  const titleLines = compactLayout
+    ? estimatedTitleLines
+    : Math.min(estimatedTitleLines, 4);
+  const metadataLineCount = Number(hasArtist) + Number(compactLayout && hasSongVersionInfo);
+  const titleBlock = Math.max(
+    compactLayout ? COMPACT_ACTION_HEIGHT : 0,
+    titleLines * TITLE_LINE_HEIGHT + metadataLineCount * ARTIST_LINE_HEIGHT,
+  );
   const verticalPadding = compactLayout
     ? COMPACT_ROW_VERTICAL_PADDING
     : ROW_VERTICAL_PADDING;
-  let collapsedHeight = Math.max(
-    titleBlock + verticalPadding + ROW_BORDER,
-    Math.max(ACTION_ROW_HEIGHT + verticalPadding + ROW_BORDER, COLLAPSED_FILTERED_ITEM_ROW_HEIGHT),
+  const stackedActionsHeight = compactLayout && stackCompactActions
+    ? COMPACT_ACTION_HEIGHT + 4
+    : 0;
+  const collapsedHeight = Math.max(
+    titleBlock + stackedActionsHeight + verticalPadding + ROW_BORDER,
+    compactLayout ? 0 : DESKTOP_ROW_MIN_HEIGHT,
   );
-  if (hasAuditMetadata) {
-    collapsedHeight = Math.max(
-      titleBlock + verticalPadding + ROW_BORDER,
-      ACTION_ROW_HEIGHT + verticalPadding + ROW_BORDER,
-      COLLAPSED_FILTERED_ITEM_ROW_HEIGHT,
-    );
-  }
 
   if (!isFilteredItemLyricsExpanded(item, globalShowWords)) {
     return collapsedHeight;

@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { configureStore } from "@reduxjs/toolkit";
+import { ArrowLeftFromLine, ArrowRightFromLine } from "lucide-react";
 import { Provider } from "react-redux";
 import { MemoryRouter } from "react-router-dom";
 import "../src/index.css";
 import FilteredItems from "../src/components/FilteredItems/FilteredItems";
+import ItemLibrary from "../src/containers/ItemLibrary/ItemLibrary";
 import AddSongToServicePlanDialog from "../src/pages/Services/AddSongToServicePlanDialog";
 import { ControllerInfoContext } from "../src/context/controllerInfo";
 import { GlobalInfoContext } from "../src/context/globalInfo";
@@ -28,8 +30,10 @@ import { overlaysSlice } from "../src/store/overlaysSlice";
 import { overlayTemplatesSlice } from "../src/store/overlayTemplatesSlice";
 import { preferencesSlice } from "../src/store/preferencesSlice";
 import type { DBItem, LibraryUsageContext } from "../src/types";
-import type { LibraryFilter } from "../src/store/itemLibraryUiSlice";
+import { itemLibraryUiSlice, type LibraryFilter } from "../src/store/itemLibraryUiSlice";
+import { itemListSlice } from "../src/store/itemListSlice";
 import { setActiveContentDatabase } from "../src/store/deferredItemMutations";
+import { ChurchServiceTimeZoneProvider } from "../src/context/churchServiceTimeZone";
 
 const songNames = [
   "Amazing Grace",
@@ -99,6 +103,8 @@ const docs = [...songDocs, customDoc, timerDoc];
 const serviceItems = docs.map(({ _id, name, type }) => ({ _id, name, type, listId: `${_id}-row` }));
 const editorFixtureMode = new URLSearchParams(window.location.search).get("editor") === "1";
 const controllerEditorFixtureMode = new URLSearchParams(window.location.search).get("controller-editor") === "1";
+const controllerLibraryFixtureMode = new URLSearchParams(window.location.search).get("controller-library") === "1";
+const controllerLibrarySize = Number(new URLSearchParams(window.location.search).get("large") || 0);
 const controllerEditorSong = {
   _id: "controller-editor-song",
   docType: "item",
@@ -163,14 +169,17 @@ const createSyntheticSongs = (count: number): DBItem[] => Array.from({ length: c
   slides: [],
   songMetadata: { artistName: index % 7 === 0 ? "" : `Synthetic Artist ${index % 60}` },
 })) as DBItem[];
+const controllerLibrarySongs = controllerLibraryFixtureMode && controllerLibrarySize > 0
+  ? [...songDocs, ...createSyntheticSongs(controllerLibrarySize)]
+  : songDocs;
 
 const store = configureStore({
   reducer: {
     allDocs: (state = {
       session: 1,
-      allSongDocs: songDocs,
-      allFreeFormDocs: [],
-      allTimerDocs: [],
+      allSongDocs: controllerLibrarySongs,
+      allFreeFormDocs: [customDoc],
+      allTimerDocs: [timerDoc],
       allBibleDocs: [],
       allServiceTimeDocs: [],
       allHeadingDocs: [],
@@ -178,6 +187,7 @@ const store = configureStore({
       songLibraryDiagnostics: [],
     }) => state,
     createItem: createItemSlice.reducer,
+    itemLibraryUi: itemLibraryUiSlice.reducer,
     autosaveIndicator: autosaveIndicatorSlice.reducer,
     controllerProfiles: controllerProfilesSlice.reducer,
     displayOutputs: displayOutputsSlice.reducer,
@@ -185,7 +195,7 @@ const store = configureStore({
     undoable: (state = {
       past: [],
       present: {
-        ...(controllerEditorFixtureMode ? { item: controllerEditorItem } : editorFixtureMode ? { item: {
+        ...(controllerLibraryFixtureMode ? { item: itemSlice.getInitialState() } : controllerEditorFixtureMode ? { item: controllerEditorItem } : editorFixtureMode ? { item: {
           _id: "responsive-controller-song",
           type: "song",
           name: "Controller fixture song",
@@ -196,7 +206,12 @@ const store = configureStore({
           slides: [],
           shouldSendTo: { projector: true, monitor: true, stream: true },
         } } : {}),
-        itemList: { outlineOwnerKey: "responsive-fixture", loadedOutlineId: "responsive-outline" },
+        itemList: {
+          ...itemListSlice.getInitialState(),
+          outlineOwnerKey: "responsive-fixture",
+          loadedOutlineId: "responsive-outline",
+        },
+        serviceTimes: { list: [], isInitialized: true },
                 overlay: overlaySlice.getInitialState(),
                 overlays: overlaysSlice.getInitialState(),
                 overlayTemplates: overlayTemplatesSlice.getInitialState(),
@@ -212,6 +227,10 @@ const store = configureStore({
             item: { ...state.present.item, isLyricsEditorOpen: action.payload },
           },
         };
+      }
+      const itemList = itemListSlice.reducer(state.present.itemList, action);
+      if (itemList !== state.present.itemList) {
+        return { ...state, present: { ...state.present, itemList } };
       }
       return state;
     },
@@ -249,7 +268,14 @@ const globalInfo = {
   permissions: { services: "edit" },
   canEditServices: true,
 } as any;
-const controllerInfo = { db: database, isMobile: false, isPhone: false } as any;
+const controllerInfo = {
+  db: database,
+  isMobile: false,
+  isPhone: false,
+  bootstrapReady: true,
+  startupInfo: { stage: "completed", failure: null },
+  connectionStatus: { status: "connected", retryCount: 0 },
+} as any;
 const standaloneContext = new URLSearchParams(window.location.search).get("context") !== "controller";
 const contentOwner = {
   scopeId: "responsive-fixture",
@@ -413,7 +439,109 @@ const ControllerEditorFixture = () => (
   </Provider>
 );
 
+const ControllerLibraryFixture = () => {
+  const [leftPanelOpen, setLeftPanelOpen] = useState(false);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
+  const outlineItems = useSelector((state) => state.undoable.present.itemList.list);
+
+  return (
+    <ActiveControllerProvider profileId={PRESENTATION_CONTROLLER_ID}>
+      <ControllerPageShell
+        user={globalInfo.user}
+        churchName={globalInfo.churchName}
+        dbProgress={100}
+        connectionStatus={{ status: "connected", retryCount: 0 }}
+      >
+        <Button
+          className="lg:hidden mr-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10"
+          svg={leftPanelOpen ? ArrowLeftFromLine : ArrowRightFromLine}
+          iconSize="sm"
+          aria-label={leftPanelOpen ? "Close outline panel" : "Open outline panel"}
+          aria-expanded={leftPanelOpen}
+          aria-controls="controller-left-panel"
+          onClick={() => setLeftPanelOpen((open) => !open)}
+        />
+        <aside
+          id="controller-left-panel"
+          data-testid="controller-left-panel"
+          className={`flex flex-col border-r-2 border-gray-500 bg-homepage-canvas h-full lg:w-[15%] max-lg:absolute max-lg:left-0 transition-all ${leftPanelOpen ? "w-[60%] max-lg:z-10" : "w-0 max-lg:z-[-1]"}`}
+        >
+          <Button
+            className="lg:hidden text-sm mb-2 justify-center"
+            aria-label="Close outline panel"
+            onClick={() => setLeftPanelOpen(false)}
+          >
+            Close Panel
+          </Button>
+          <div className="p-3">
+            <h2 className="font-semibold">Service outline</h2>
+            <p className="mt-3 rounded-md bg-cyan-950/30 p-2 text-sm text-cyan-100">Amazing Grace</p>
+          </div>
+        </aside>
+        <main
+          className="relative flex h-full min-h-0 min-w-0 w-[60%] flex-1 flex-col overflow-hidden"
+          data-testid="controller-library-panel"
+        >
+          <ItemLibrary usageContext="controller-item-library" />
+        </main>
+        <output data-testid="controller-outline-items" className="sr-only">
+          {JSON.stringify(outlineItems.map((item) => item._id))}
+        </output>
+        {globalInfo.access === "full" ? (
+          <>
+            <Button
+              className="lg:hidden ml-1 size-[44px] min-h-[44px] min-w-[44px] shrink-0 self-center p-1 z-10"
+              svg={rightPanelOpen ? ArrowRightFromLine : ArrowLeftFromLine}
+              iconSize="sm"
+              aria-label={rightPanelOpen ? "Close media panel" : "Open media panel"}
+              aria-expanded={rightPanelOpen}
+              aria-controls="controller-right-panel"
+              onClick={() => setRightPanelOpen((open) => !open)}
+            />
+            <aside
+              id="controller-right-panel"
+              data-testid="controller-right-panel"
+              className={`flex flex-col h-full lg:w-[25%] bg-homepage-canvas border-gray-500 transition-all border-l-2 max-lg:right-0 max-lg:absolute ${rightPanelOpen ? "w-[65%] max-lg:z-10" : "w-0 max-lg:z-[-1]"}`}
+            >
+              <Button
+                className="lg:hidden text-sm mb-2 justify-center"
+                aria-label="Close media panel"
+                onClick={() => setRightPanelOpen(false)}
+              >
+                Close Panel
+              </Button>
+              <div className="p-3">
+                <h2 className="font-semibold">Media and outputs</h2>
+              </div>
+            </aside>
+          </>
+        ) : null}
+      </ControllerPageShell>
+    </ActiveControllerProvider>
+  );
+};
+
 const Fixture = () => {
+  if (controllerLibraryFixtureMode) {
+    return (
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={globalInfo}>
+          <ChurchServiceTimeZoneProvider>
+            <ToastProvider>
+              <ResponsiveControllerInfoProvider>
+                <PresentationControllerModeProvider>
+                  <MemoryRouter initialEntries={["/controller"]}>
+                    <ControllerLibraryFixture />
+                  </MemoryRouter>
+                </PresentationControllerModeProvider>
+              </ResponsiveControllerInfoProvider>
+            </ToastProvider>
+          </ChurchServiceTimeZoneProvider>
+        </GlobalInfoContext.Provider>
+      </Provider>
+    );
+  }
+
   const standalone = standaloneContext;
   const editorMode = editorFixtureMode;
   const creationMode = new URLSearchParams(window.location.search).get("create") === "1";
@@ -542,7 +670,7 @@ const Fixture = () => {
   );
 };
 
-window.localStorage.setItem("worshipsync_presentation_controller_mode", controllerEditorFixtureMode || !standaloneContext ? "edit" : "present");
+window.localStorage.setItem("worshipsync_presentation_controller_mode", controllerEditorFixtureMode || controllerLibraryFixtureMode || !standaloneContext ? new URLSearchParams(window.location.search).get("mode") || "edit" : "present");
 document.documentElement.classList.add("dark");
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");

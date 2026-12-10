@@ -1,9 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   CalendarPlus,
   EllipsisVertical,
-  Eye,
   LayoutList,
   Pencil,
   Plus,
@@ -18,7 +17,6 @@ import {
   DropdownMenuTrigger,
 } from "../ui/DropdownMenu";
 import type { ServiceItem } from "../../types";
-import { alternatingAdminListRowBg } from "../../utils/listRowStripes";
 import { cn } from "../../utils/cnHelper";
 import {
   getItemTypeLabel,
@@ -35,13 +33,9 @@ export const FILTERED_ITEM_GRID_COLUMNS =
 export const FILTERED_DETAILS_GRID_COLUMNS =
   "grid gap-1 grid-cols-[20px_minmax(0,1fr)_9rem] md:gap-2 md:grid-cols-[20px_minmax(0,1fr)_21rem]";
 export const FILTERED_LIBRARY_GRID_COLUMNS =
-  "grid gap-2 grid-cols-[24px_minmax(16rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_auto]";
+  "grid items-center gap-2 grid-cols-[24px_minmax(15rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_14rem]";
 export const FILTERED_LIBRARY_SELECTION_GRID_COLUMNS =
-  "grid gap-2 grid-cols-[24px_24px_minmax(16rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_auto]";
-export const FILTERED_COMPACT_LIBRARY_GRID_COLUMNS =
-  "grid grid-cols-[24px_minmax(0,1fr)_auto_44px] gap-1";
-export const FILTERED_COMPACT_LIBRARY_SELECTION_GRID_COLUMNS =
-  "grid grid-cols-[44px_24px_minmax(0,1fr)_auto_44px] gap-1";
+  "grid items-center gap-2 grid-cols-[32px_24px_minmax(15rem,3fr)_minmax(7rem,1fr)_minmax(8rem,1fr)_14rem]";
 
 type FilteredItemProps = {
   index: number;
@@ -67,10 +61,13 @@ type FilteredItemProps = {
   useDetailsGrid?: boolean;
   selectionMode?: boolean;
   selected?: boolean;
+  selectionDisabled?: boolean;
   onSelectionChange?: (selected: boolean) => void;
   libraryColumns?: boolean;
   auditDisplay?: ItemLibraryAuditDisplay;
   compactLayout?: boolean;
+  stackCompactActions?: boolean;
+  compactAddAction?: boolean;
   standaloneLibrary?: boolean;
 };
 
@@ -97,15 +94,25 @@ const FilteredItem = ({
   useDetailsGrid = false,
   selectionMode = false,
   selected = false,
+  selectionDisabled = false,
   onSelectionChange,
   libraryColumns = false,
   auditDisplay,
   compactLayout = false,
+  stackCompactActions = false,
+  compactAddAction = false,
   standaloneLibrary = false,
 }: FilteredItemProps) => {
   const [justAdded, setJustAdded] = useState(false);
+  const addFeedbackTimeoutRef = useRef<number | null>(null);
   const canAdd = showAddButton ?? canMutateLibrary;
   const canDelete = showDelete ?? canMutateLibrary;
+
+  useEffect(() => () => {
+    if (addFeedbackTimeoutRef.current !== null) {
+      window.clearTimeout(addFeedbackTimeoutRef.current);
+    }
+  }, []);
 
   const updateWords = () => updateShowWords(!showWords, libraryIndex ?? index);
   const addItem = (sourceItem: ServiceItem) => {
@@ -117,7 +124,13 @@ const FilteredItem = ({
       background: sourceItem.background,
     });
     setJustAdded(true);
-    setTimeout(() => setJustAdded(false), 2000);
+    if (addFeedbackTimeoutRef.current !== null) {
+      window.clearTimeout(addFeedbackTimeoutRef.current);
+    }
+    addFeedbackTimeoutRef.current = window.setTimeout(() => {
+      addFeedbackTimeoutRef.current = null;
+      setJustAdded(false);
+    }, 2000);
   };
 
   const matchedWords = item.matchedWords;
@@ -125,15 +138,17 @@ const FilteredItem = ({
   const ItemTypeIcon = svgMap.get(item.type);
   const itemTypeLabel = getItemTypeLabel(item.type);
   const hasOverflowActions = Boolean(
-    onViewDetails || onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
+    onEdit || onAddToServicePlan || canDelete || (matchedWords && libraryColumns),
   );
   let rowColumns = FILTERED_ITEM_GRID_COLUMNS;
   if (useDetailsGrid) rowColumns = FILTERED_DETAILS_GRID_COLUMNS;
   if (libraryColumns) {
     if (compactLayout) {
-      rowColumns = selectionMode
-        ? FILTERED_COMPACT_LIBRARY_SELECTION_GRID_COLUMNS
-        : FILTERED_COMPACT_LIBRARY_GRID_COLUMNS;
+      rowColumns = stackCompactActions
+        ? selectionMode
+          ? "grid grid-cols-[44px_minmax(0,1fr)] gap-x-2 gap-y-1"
+          : "grid grid-cols-1 gap-y-1"
+        : "grid grid-cols-[20px_minmax(0,1fr)_auto] gap-1";
     } else {
       rowColumns = selectionMode
         ? FILTERED_LIBRARY_SELECTION_GRID_COLUMNS
@@ -152,10 +167,13 @@ const FilteredItem = ({
 
   const iconColumn = selectionMode ? "col-start-2" : "col-start-1";
   const nameColumn = selectionMode ? "col-start-3" : "col-start-2";
-  const compactActionsColumn = selectionMode ? "col-start-4" : "col-start-3";
   const wideUpdatedColumn = selectionMode ? "col-start-4" : "col-start-3";
   const wideUpdatedByColumn = selectionMode ? "col-start-5" : "col-start-4";
   const wideActionsColumn = selectionMode ? "col-start-6" : "col-start-5";
+  const detailsFromTitle = Boolean(onViewDetails && (standaloneLibrary || compactLayout));
+  const addActionLabel = justAdded
+    ? `Added to outline: ${item.name}`
+    : `Add to outline: ${item.name}`;
 
   return (
     <div
@@ -163,13 +181,14 @@ const FilteredItem = ({
       data-item-id={item._id}
       className={cn(
         "flex min-h-0 flex-col overflow-hidden border-b border-gray-700 transition-colors hover:bg-cyan-500/10",
-        alternatingAdminListRowBg(index),
+        index % 2 === 0 ? "bg-white/[0.035]" : "bg-white/[0.065]",
       )}
     >
       <div
         className={cn(
           "grid items-center gap-1 py-2 pl-2 pr-1 sm:pl-4 sm:pr-4",
-          libraryColumns && !compactLayout && "gap-2 py-1",
+          libraryColumns && !compactLayout && "gap-2 py-0.5",
+          libraryColumns && compactLayout && "py-1",
           rowColumns,
         )}
       >
@@ -178,37 +197,51 @@ const FilteredItem = ({
             checked={selected}
             onCheckedChange={(checked) => onSelectionChange?.(checked)}
             aria-label={`Select ${item.name}`}
-            className="col-start-1 row-start-1 flex size-11 items-center justify-center"
+            className={cn(
+              "col-start-1 row-start-1 flex items-center justify-center",
+              compactLayout ? "size-[44px]" : "size-8",
+            )}
+            disabled={selectionDisabled}
           />
         ) : null}
-        <span
-          className={cn(
-            iconColumn,
-            "row-start-1 flex min-w-0 items-center justify-center",
-          )}
-          role="img"
-          aria-label={itemTypeLabel}
-          title={itemTypeLabel}
-        >
-          {ItemTypeIcon ? (
-            <ItemTypeIcon
-              size={18}
-              color={iconColorMap.get(item.type)}
-              aria-hidden="true"
-            />
-          ) : null}
-        </span>
+        {!compactLayout ? (
+          <span
+            className={cn(
+              iconColumn,
+              "row-start-1 flex min-w-0 items-center justify-center",
+            )}
+            role="img"
+            aria-label={itemTypeLabel}
+            title={itemTypeLabel}
+          >
+            {ItemTypeIcon ? (
+              <ItemTypeIcon
+                size={18}
+                color={iconColorMap.get(item.type)}
+                aria-hidden="true"
+              />
+            ) : null}
+          </span>
+        ) : null}
         <div
           className={cn(
-            nameColumn,
+            compactLayout
+              ? stackCompactActions
+                ? selectionMode ? "col-start-2 row-start-1" : "col-start-1 row-start-1"
+                : "col-start-2 row-start-1"
+              : nameColumn,
             "row-start-1 flex min-w-0 items-center gap-2",
           )}
         >
           <div className="flex min-w-0 flex-1 flex-col gap-0" title={item.name}>
-            {standaloneLibrary && onViewDetails ? (
+            {detailsFromTitle ? (
               <button
                 type="button"
-                className="min-h-11 min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                className={cn(
+                  "min-w-0 w-full cursor-pointer rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-cyan-400",
+                  compactLayout ? "min-h-[44px]" : "min-h-0",
+                )}
+                data-testid="item-library-title"
                 aria-label={viewDetailsAriaLabel}
                 onClick={onViewDetails}
               >
@@ -251,14 +284,9 @@ const FilteredItem = ({
                 allowPartial
               />
             )}
-            {item.type === "song" && artistName && !(standaloneLibrary && onViewDetails) ? (
+            {item.type === "song" && artistName && !detailsFromTitle ? (
               <p className="truncate text-sm text-gray-400" title={artistName}>
                 {artistName}
-              </p>
-            ) : null}
-            {compactLayout && libraryColumns && auditDisplay && !standaloneLibrary ? (
-              <p className="text-xs leading-5 text-gray-400">
-                Updated {auditDisplay.updatedAt} <span aria-hidden="true">·</span> {auditDisplay.updatedBy}
               </p>
             ) : null}
           </div>
@@ -282,13 +310,15 @@ const FilteredItem = ({
         <div
           className={cn(
             "flex min-w-0 items-center justify-end gap-1",
-            compactLayout && libraryColumns
-              ? cn(compactActionsColumn, "col-span-2 row-start-1")
-              : compactLayout
-                ? cn(selectionMode ? "col-start-4" : "col-start-3", "row-start-1")
-              : libraryColumns
-                ? cn(wideActionsColumn, "row-start-1")
-                : "row-start-1 col-start-3",
+            compactLayout && stackCompactActions
+              ? cn(selectionMode ? "col-span-2 col-start-1" : "col-start-1", "row-start-2")
+              : compactLayout && libraryColumns
+                ? "col-start-3 row-start-1"
+                : compactLayout
+                  ? cn(selectionMode ? "col-start-4" : "col-start-3", "row-start-1")
+                  : libraryColumns
+                    ? cn(wideActionsColumn, "row-start-1")
+                    : "row-start-1 col-start-3",
           )}
         >
           {matchedWords && !libraryColumns ? (
@@ -298,33 +328,43 @@ const FilteredItem = ({
               svg={WholeWord}
               color="#fb923c"
               variant="tertiary"
+              iconSize="sm"
               aria-label={`${showWords ? "Hide" : "Show"} matching lyrics for ${item.name}`}
             />
           ) : null}
-          {onViewDetails && !standaloneLibrary ? (
+          {onViewDetails && !detailsFromTitle ? (
             <Button
               type="button"
               onClick={onViewDetails}
               svg={LayoutList}
               variant="tertiary"
               color="#22d3ee"
-              className="min-h-11"
+              iconSize="sm"
+              className="size-8 min-h-8 min-w-8 justify-center p-0"
               aria-label={viewDetailsAriaLabel}
-            >
-              <span className="sr-only sm:not-sr-only">View details</span>
-            </Button>
+            />
           ) : null}
           {canAdd ? (
             <Button
               variant="primary"
               color={justAdded ? "#84cc16" : "#22d3ee"}
-              className={cn("min-h-10 text-sm leading-4", compactLayout && "min-h-11 px-2")}
-              padding="py-1 px-2"
+              className={cn(
+                "text-sm leading-4",
+                compactAddAction && compactLayout
+                  ? "size-[44px] min-h-[44px] min-w-[44px] justify-center p-0"
+                  : "min-h-8 px-2 py-0.5",
+              )}
+              padding={compactAddAction && compactLayout ? "p-0" : "py-0.5 px-2"}
               disabled={justAdded}
               svg={justAdded ? Check : Plus}
+              iconSize="sm"
+              aria-label={compactAddAction && compactLayout ? addActionLabel : undefined}
+              title={compactAddAction && compactLayout ? addActionLabel : undefined}
               onClick={() => addItem(item)}
             >
-              {justAdded ? "Added." : addButtonLabel}
+              {compactAddAction && compactLayout
+                ? null
+                : justAdded ? "Added." : addButtonLabel}
             </Button>
           ) : null}
           {hasOverflowActions ? (
@@ -334,16 +374,15 @@ const FilteredItem = ({
                   type="button"
                   variant="tertiary"
                   svg={EllipsisVertical}
-                  className="size-11 min-h-11 min-w-11 shrink-0 justify-center p-0"
+                  iconSize="sm"
+                  className={cn(
+                    "shrink-0 justify-center p-0",
+                    compactLayout ? "size-[44px] min-h-[44px] min-w-[44px]" : "size-8 min-h-8 min-w-8",
+                  )}
                   aria-label={`Actions for ${item.name}`}
                 />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {onViewDetails ? (
-                  <DropdownMenuItem onSelect={onViewDetails}>
-                    <Eye />View details
-                  </DropdownMenuItem>
-                ) : null}
                 {onEdit ? (
                   <DropdownMenuItem onSelect={onEdit}>
                     <Pencil />Edit song

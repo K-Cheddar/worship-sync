@@ -12,10 +12,6 @@ import {
 } from "react-router-dom";
 
 import FilteredItems from "./FilteredItems";
-import {
-  FILTERED_ITEM_GRID_COLUMNS,
-  FILTERED_DETAILS_GRID_COLUMNS,
-} from "./FilteredItem";
 import { createItemSlice, initialCreateItemState } from "../../store/createItemSlice";
 import { createMockControllerContext, createMockGlobalContext } from "../../test/mocks";
 import { ControllerInfoContext } from "../../context/controllerInfo";
@@ -401,7 +397,7 @@ describe("FilteredItems", () => {
     { type: "song", label: "song", name: "Song title" },
     { type: "free", label: "custom item", name: "Custom title" },
     { type: "timer", label: "timer", name: "Timer title" },
-  ])("shows the type column and accessible $type icon", async ({ type, label, name }) => {
+  ])("keeps compact $type rows focused on their primary content", async ({ type, label, name }) => {
     const item = {
       _id: `${type}-1`,
       name,
@@ -432,19 +428,11 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    await waitFor(() => {
-      expect(screen.getByRole("img", { name: label })).toBeInTheDocument();
-    });
+    expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-library-layout", "compact");
+    expect(screen.queryByRole("img", { name: label })).not.toBeInTheDocument();
     expect(screen.queryByText("Type")).not.toBeInTheDocument();
     expect(screen.queryByText("Name")).not.toBeInTheDocument();
     expect(screen.queryByText("Actions")).not.toBeInTheDocument();
-    expect(screen.getByRole("img", { name: label })).toHaveAttribute(
-      "title",
-      label,
-    );
-    expect(screen.getByRole("img", { name: label })).toHaveClass(
-      "justify-center",
-    );
     expect(screen.getByTitle(name)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Add to outline/i })).toBeInTheDocument();
   });
@@ -511,7 +499,7 @@ describe("FilteredItems", () => {
     expect(screen.getByRole("button", { name: /Add to outline/i })).toBeInTheDocument();
   });
 
-  it("keeps the type column fixed while songs show artist metadata below the name on narrow layouts", async () => {
+  it("keeps artist metadata beside naturally wrapping song titles in compact rows", async () => {
     const song = {
       _id: "song-with-artist",
       name: "Song with artist",
@@ -546,18 +534,13 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    expect(FILTERED_ITEM_GRID_COLUMNS).toContain("20px_minmax(0,1fr)_9rem");
-    expect(FILTERED_ITEM_GRID_COLUMNS).toContain("md:grid-cols-[20px_minmax(0,1fr)_15rem]");
-    expect(FILTERED_DETAILS_GRID_COLUMNS).toContain("20px_minmax(0,1fr)_9rem");
-    expect(FILTERED_DETAILS_GRID_COLUMNS).toContain("md:grid-cols-[20px_minmax(0,1fr)_21rem]");
     await waitFor(() => {
       expect(screen.getByText("Traditional")).toBeInTheDocument();
     });
+    expect(screen.getByRole("button", { name: "View song details for Song with artist" })).toBeInTheDocument();
     expect(screen.queryByText("Artist")).not.toBeInTheDocument();
     expect(screen.getByText("Traditional")).toHaveClass("text-sm");
-    expect(screen.getByRole("img", { name: "song" })).toHaveClass(
-      "justify-center",
-    );
+    expect(screen.queryByRole("img", { name: "song" })).not.toBeInTheDocument();
   });
 
   it("keeps one search across filters and searches song lyrics, artists, and custom slide text", async () => {
@@ -666,7 +649,7 @@ describe("FilteredItems", () => {
     expect(searchInput).toHaveValue("");
   });
 
-  it("keeps a sorted row's lyrics expansion action attached to its source result", async () => {
+  it("keeps a sorted compact row's lyrics expansion action attached to its source result", async () => {
     const user = userEvent.setup();
     const sourceItems = [
       { _id: "z-song", name: "Zulu Chorus Song", type: "song", listId: "z-song", matchedWords: "red chorus passage" },
@@ -690,7 +673,8 @@ describe("FilteredItems", () => {
 
     const results = screen.getByTestId("filtered-items-results");
     await waitFor(() => expect(results).toHaveAttribute("data-search-query", "chorus"));
-    fireEvent.click(screen.getByRole("button", { name: "Sort by Name" }));
+    await user.click(screen.getByRole("button", { name: "Sort library results" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Name A–Z" }));
     const sortedRows = within(results).getAllByRole("listitem");
     expect(sortedRows.map((row) => row.getAttribute("data-item-id"))).toEqual(["a-song", "z-song"]);
     expect(sortedRows[0]).toHaveTextContent(/blue chorus passage/i);
@@ -742,23 +726,23 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    expect(screen.queryByRole("checkbox", { name: /^Select Custom/ })).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Select" }));
-    const selectAll = await screen.findByRole("button", { name: "Select all" });
+    expect(screen.getByRole("checkbox", { name: "Select Custom 00" })).toBeInTheDocument();
+    const selectAll = await screen.findByRole("checkbox", { name: "Select all matching items" });
     await waitFor(() => expect(selectAll).toBeEnabled());
     await user.click(selectAll);
     expect(screen.getByText("Delete selected (35)")).toBeInTheDocument();
     expect(screen.getAllByRole("checkbox", { name: /^Select Custom/ }).length).toBeLessThan(items.length);
 
     fireEvent.change(screen.getByLabelText(/Search/), { target: { value: "Custom" } });
-    expect(screen.getByText("Delete selected (0)")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Selection actions" })).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-search-query", "Custom"));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Select all" })).toBeEnabled());
-    await user.click(screen.getByRole("button", { name: "Select all" }));
+    const customSelectAll = screen.getByRole("checkbox", { name: "Select all matching items" });
+    await waitFor(() => expect(customSelectAll).toBeEnabled());
+    await user.click(customSelectAll);
     expect(screen.getByText("Delete selected (10)")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Songs" }));
-    expect(screen.getByText("Delete selected (0)")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Selection actions" })).not.toBeInTheDocument();
   });
 
   it("selects only saved library matches, excluding pinned and external results", async () => {
@@ -801,13 +785,12 @@ describe("FilteredItems", () => {
 
     expect(await screen.findByTitle("Amazing Grace")).toBeInTheDocument();
     expect(screen.getByText("Upcoming service")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Select" }));
     await waitFor(() => expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-search-query", "Amazing Grace"));
     await user.click(screen.getByRole("button", { name: "Search online by song title" }));
     expect(await screen.findByText("Online song matches")).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "Create song" })).toBeInTheDocument();
 
-    const selectAll = await screen.findByRole("button", { name: "Select all" });
+    const selectAll = await screen.findByRole("checkbox", { name: "Select all matching songs" });
     await waitFor(() => expect(selectAll).toBeEnabled());
     await user.click(selectAll);
     expect(screen.getByText("Delete selected (1)")).toBeInTheDocument();
@@ -815,7 +798,7 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("checkbox", { name: "Select External-only lyrics" })).not.toBeInTheDocument();
   });
 
-  it("shows sortable metadata columns in All Items and defaults creation by filter", async () => {
+  it("keeps compact sorting available and defaults creation by filter", async () => {
     const song = {
       _id: "all-song",
       name: "All Song",
@@ -864,11 +847,10 @@ describe("FilteredItems", () => {
 
     expect(screen.queryByText("Artist")).not.toBeInTheDocument();
     expect(screen.queryByText("Actions")).not.toBeInTheDocument();
-    expect(screen.getByRole("img", { name: "Type" })).toBeInTheDocument();
-    expect(screen.getByRole("img", { name: "song" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Sort by Name" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Sort by Updated" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Sort by Updated by" })).toBeInTheDocument();
+    expect(screen.getByTestId("filtered-items-results")).toHaveAttribute("data-library-layout", "compact");
+    expect(screen.getByRole("button", { name: "Sort library results" })).toBeInTheDocument();
+    expect(screen.queryByText("Updated")).not.toBeInTheDocument();
+    expect(screen.queryByText("Updated by")).not.toBeInTheDocument();
     expect(screen.queryAllByRole("columnheader")).toHaveLength(0);
     expect(screen.getByRole("button", { name: "All Items" })).toHaveClass(
       "bg-cyan-500/20",
@@ -933,7 +915,7 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("button", { name: "Delete Read Only Item" })).not.toBeInTheDocument();
   });
 
-  it("keeps a readable fallback when song artist metadata is missing", async () => {
+  it("keeps a readable compact title when song artist metadata is missing", async () => {
     const song = {
       _id: "song-without-artist",
       name: "Song without artist",
@@ -964,14 +946,12 @@ describe("FilteredItems", () => {
       </Provider>,
     );
 
-    await waitFor(() => {
-      expect(screen.getByRole("img", { name: "song" })).toBeInTheDocument();
-    });
+    expect(screen.getByRole("button", { name: "View song details for Song without artist" })).toBeInTheDocument();
     expect(screen.queryByTitle("No artist listed")).not.toBeInTheDocument();
     expect(screen.queryByText("—")).not.toBeInTheDocument();
   });
 
-  it("keeps the type icon visible when a virtualized lyric match expands", async () => {
+  it("keeps the title readable when a virtualized lyric match expands", async () => {
     const song = {
       _id: "song-lyric-match",
       name: "Song title",
@@ -1011,7 +991,8 @@ describe("FilteredItems", () => {
     await waitFor(() => {
       expect(screen.getByText("shepherd")).toBeInTheDocument();
     });
-    expect(screen.getByRole("img", { name: "song" })).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "song" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "View song details for Song title" })).toBeInTheDocument();
   });
 
   it("removes an attached MP3 from storage after deleting its song document", async () => {
@@ -1254,12 +1235,8 @@ describe("FilteredItems", () => {
     expect(screen.queryByRole("heading", { name: "Songs", level: 2 })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Create song" })).toHaveAttribute("href", "/song-library/create");
-    expect(screen.queryByRole("checkbox", { name: /^Select / })).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Select" }));
-    expect(screen.getByText("0 selected")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Select all matching songs" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox", { name: "Select A Long Song Title That Can Wrap Across The Narrow Library Row" })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Done" }));
 
     await user.click(screen.getByRole("button", { name: "Actions for A Long Song Title That Can Wrap Across The Narrow Library Row" }));
     expect(screen.getByRole("menuitem", { name: "Delete" })).toBeInTheDocument();
@@ -1296,8 +1273,7 @@ describe("FilteredItems", () => {
 
     expect(await screen.findByRole("button", { name: "View song details for View-only Song" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Create song" })).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole("button", { name: "Actions for View-only Song" }));
-    expect(screen.getByRole("menuitem", { name: "View details" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Actions for View-only Song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
   });
@@ -1510,13 +1486,10 @@ describe("FilteredItems", () => {
     });
 
     expect(screen.queryByRole("button", { name: /Add to outline/i })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Search online by song title/i })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /Search online by song title/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Create a new song/i })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /View song details/i })).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Actions for Living Hope" }));
-    expect(screen.queryByRole("menuitem", { name: "Edit song" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
-    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("button", { name: "Actions for Living Hope" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /^Attach$/i }));
 
@@ -1528,7 +1501,7 @@ describe("FilteredItems", () => {
       }),
     );
 
-    await user.click(screen.getByRole("button", { name: /View song details/i }));
+    await user.click(screen.getByRole("button", { name: "View song details for Living Hope" }));
     expect(
       await screen.findByRole("heading", { name: "Song details — Living Hope" }),
     ).toBeInTheDocument();

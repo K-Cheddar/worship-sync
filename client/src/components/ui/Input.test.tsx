@@ -2,12 +2,13 @@ import { render, screen } from "@testing-library/react";
 import Input from "./Input";
 
 describe("Input mobile touch sizing", () => {
-  it("keeps its desktop height and adds a fixed-rem mobile minimum", () => {
+  it("keeps its desktop sizing and adds a 44px mobile minimum", () => {
     render(<Input aria-label="Name" />);
 
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveClass(
-      "h-[2.25rem]",
-      "max-md:min-h-[2rem]",
+      "h-auto",
+      "min-h-8",
+      "max-md:min-h-[44px]",
     );
   });
 
@@ -18,7 +19,7 @@ describe("Input mobile touch sizing", () => {
       "max-md:min-h-0",
     );
     expect(screen.getByRole("textbox", { name: "Inline value" })).not.toHaveClass(
-      "max-md:min-h-[2rem]",
+      "max-md:min-h-[44px]",
     );
   });
 });

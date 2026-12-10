@@ -130,7 +130,7 @@ const Button = forwardRef<HTMLButtonElement | HTMLAnchorElement, ButtonProps>(
       variant === "textLink" ? "font-normal" : "font-semibold",
       "max-w-full justify-start",
       gap,
-      variant !== "textLink" && "max-md:min-h-[2rem]",
+      variant !== "textLink" && "min-h-8 min-w-8 max-md:min-h-[44px] max-md:min-w-[44px]",
       variant !== "textLink" && "disabled:opacity-65",
       disabled && "pointer-events-none cursor-not-allowed opacity-65",
       _padding,

@@ -123,6 +123,22 @@ test("selecting from a section enters the workspace with cached content", () => 
   expect(store.getState().undoable.present.item._id).toBe("B");
 });
 
+test("controller side-panel toggles expose and update their controlled panels", () => {
+  mount("/controller/songs");
+
+  const outlineToggle = screen.getByRole("button", { name: "Open outline panel" });
+  expect(outlineToggle).toHaveAttribute("aria-controls", "controller-left-panel");
+  expect(outlineToggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(outlineToggle);
+  expect(screen.getByRole("button", { name: "Close outline panel" })).toHaveAttribute("aria-expanded", "true");
+
+  const mediaToggle = screen.getByRole("button", { name: "Open media panel" });
+  expect(mediaToggle).toHaveAttribute("aria-controls", "controller-right-panel");
+  expect(mediaToggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(mediaToggle);
+  expect(screen.getByRole("button", { name: "Close media panel" })).toHaveAttribute("aria-expanded", "true");
+});
+
 test("the lyrics editor hides and restores the toolbar without replacing controller content", () => {
   mount();
   clickRow("A");

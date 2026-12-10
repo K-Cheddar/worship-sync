@@ -120,7 +120,7 @@ try {
   assert.equal(await page.getByRole("button", { name: /Add to outline/i }).count(), 0);
   assert.equal(await page.getByRole("group", { name: "Item type filters" }).count(), 0);
   assert.equal(await page.getByRole("listitem").count(), 8, "standalone mode contains songs only");
-  assert.equal(await page.locator("[role=checkbox]").count(), 0, "selection controls start hidden");
+  assert(await page.locator("[role=checkbox]").count() > 0, "eligible song rows expose selection checkboxes directly");
   assert.equal(await page.getByRole("button", { name: "Sort library results" }).count(), 1);
 
   const narrowMetrics = await longTitleButton.locator("span.text-base.font-medium").evaluate((element) => {
@@ -142,7 +142,7 @@ try {
   await page.screenshot({ path: resolve(screenshotDir, "song-library-390.png"), fullPage: true });
 
   await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
-  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 1);
+  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "the title already opens song details");
   assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 1);
   assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 1);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-row-actions-390.png"), fullPage: true });
@@ -222,20 +222,18 @@ try {
   assert.equal(await primaryNavigation.isVisible(), true, "primary navigation returns when the modal closes");
   assert.equal(await page.getByTestId("primary-navigation").count(), 1, "primary navigation returns to the library after closing");
 
-  await page.getByRole("button", { name: "Select" }).click();
-  await page.getByRole("button", { name: "Select all" }).click();
+  await page.getByRole("checkbox", { name: "Select all matching songs" }).click();
   assert.equal(await page.getByRole("status").filter({ hasText: "8 selected" }).count(), 1);
   assert.equal(await page.getByRole("button", { name: "Delete selected (8)" }).isEnabled(), true);
   await page.screenshot({ path: resolve(screenshotDir, "song-library-bulk-selection-390.png"), fullPage: true });
   await page.getByRole("button", { name: "Clear selection" }).click();
-  assert.equal(await page.getByRole("status").filter({ hasText: "0 selected" }).count(), 1);
-  await page.getByRole("button", { name: "Done" }).click();
+  assert.equal(await page.getByRole("group", { name: "Selection actions" }).count(), 0, "selection actions collapse after clearing");
 
   const search = page.getByRole("textbox", { name: "Search" });
   await search.fill("santo digno");
   const spanishSong = "Santo, Santo, Santo — El Señor es bueno";
   await page.getByRole("button", { name: `View song details for ${spanishSong}` }).waitFor();
-  assert.equal(await page.getByRole("status").filter({ hasText: "1 song matches your search" }).count(), 1);
+  assert.equal(await page.getByRole("status").filter({ hasText: "1 song found" }).count(), 1);
   await page.getByRole("button", { name: "Show lyrics" }).click();
   await page.screenshot({ path: resolve(screenshotDir, "song-library-lyrics-search-390.png"), fullPage: true });
   await search.fill("Amazing Grace");
@@ -271,7 +269,7 @@ try {
     await search.fill("Amazing Grace");
     await page.getByRole("button", { name: "View song details for Amazing Grace" }).waitFor();
     const clearButton = page.getByRole("button", { name: "Clear search" });
-    if (width <= 768) {
+    if (width < 768) {
       const clearBounds = await clearButton.boundingBox();
       const clearStyle = await clearButton.evaluate((element) => ({
         className: element.className,
@@ -327,25 +325,123 @@ try {
   await page.getByRole("button", { name: `View song details for ${longTitle}` }).waitFor();
   await page.getByRole("button", { name: `Actions for ${longTitle}` }).click();
   assert.equal(await page.getByRole("menuitem", { name: "Add to service plan" }).count(), 1, "service-plan access remains available to a read-only song user");
+  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "details remain on the title action");
   assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 0);
   assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 0);
   await page.keyboard.press("Escape");
   await page.screenshot({ path: resolve(screenshotDir, "song-library-read-only-390.png"), fullPage: true });
 
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?context=controller");
-  await page.getByRole("button", { name: /Add to outline/i }).first().waitFor();
-  assert.equal(await page.getByRole("group", { name: "Item type filters" }).count(), 1);
+  const controllerLibraryUrl = "http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?controller-library=1&access=full";
+  await page.evaluate(() => localStorage.setItem("worshipsync_presentation_controller_mode", "edit"));
+  const measuredControllerLibraryWidths = [];
+  for (const width of [320, 360, 375, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(controllerLibraryUrl);
+    const library = page.getByTestId("filtered-items-results");
+    await page.getByTestId("controller-library-panel").waitFor();
+    await page.getByRole("button", { name: "View song details for A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen" }).waitFor();
+    await page.waitForFunction(() => Number(document.querySelector('[data-testid="filtered-items-results"]')?.getAttribute("data-library-width")) > 0);
+    assert.equal(await library.getAttribute("data-library-layout"), "compact", `controller library is compact at ${width}px`);
+    assert.equal(await library.getAttribute("data-stack-compact-actions"), "true", `controller actions stack at ${width}px`);
+    const metrics = await page.getByTestId("item-library-title").first().evaluate((title) => {
+      const row = title.closest('[role="listitem"]');
+      const rowBounds = row.getBoundingClientRect();
+      const titleBounds = title.getBoundingClientRect();
+      const results = document.querySelector('[data-testid="filtered-items-results"]');
+      return {
+        rowWidth: rowBounds.width,
+        titleWidth: titleBounds.width,
+        titleHeight: titleBounds.height,
+        libraryWidth: Number(results?.getAttribute("data-library-width")),
+        whiteSpace: getComputedStyle(title.querySelector("span.text-base")).whiteSpace,
+        documentWidth: document.documentElement.scrollWidth,
+      };
+    });
+    assert(metrics.libraryWidth >= 200 && metrics.libraryWidth <= 360, `controller content width is measured from its real panel at ${width}px: ${JSON.stringify(metrics)}`);
+    measuredControllerLibraryWidths.push(metrics.libraryWidth);
+    assert(metrics.titleWidth / metrics.rowWidth >= 0.55, `title gets at least 55% of the row at ${width}px: ${JSON.stringify(metrics)}`);
+    assert.equal(metrics.whiteSpace, "normal", `long controller titles wrap at word boundaries at ${width}px`);
+    assert(metrics.titleHeight > 24, `long controller titles use multiple lines at ${width}px`);
+    assert.equal(metrics.documentWidth <= width, true, `controller shell has no horizontal overflow at ${width}px`);
+    assert(await page.getByRole("checkbox", { name: "Select all matching items" }).count() === 1, `edit mode exposes select all at ${width}px`);
+    assert(await page.getByRole("button", { name: /Add to outline: A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen/ }).count() === 1, `compact Add to outline action is present at ${width}px`);
+    await page.screenshot({ path: resolve(screenshotDir, `controller-library-edit-${width}.png`), fullPage: true });
+  }
+  assert(
+    measuredControllerLibraryWidths.some((width) => width >= 240 && width <= 320),
+    `controller checks include a real 240–320px library container (${measuredControllerLibraryWidths.join(", ")}px)`,
+  );
+
+  await page.setViewportSize({ width: 375, height: 844 });
+  await page.goto(controllerLibraryUrl);
+  const controllerPanel = page.getByTestId("controller-library-panel");
   const controllerSearch = page.getByRole("textbox").first();
-  await controllerSearch.fill("Welcome slides");
-  await page.getByText("Welcome slides").waitFor();
-  assert.equal(await page.getByText("Welcome slides").count(), 1);
-  await controllerSearch.fill("Five minute timer");
-  await page.getByText("Five minute timer").waitFor();
-  assert.equal(await page.getByText("Five minute timer").count(), 1);
+  const outlineToggle = page.locator('[aria-controls="controller-left-panel"]');
+  const mediaToggle = page.locator('[aria-controls="controller-right-panel"]');
+  const initialPanelWidth = await controllerPanel.evaluate((element) => element.getBoundingClientRect().width);
+  await outlineToggle.click();
+  assert.equal(await outlineToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await page.getByTestId("controller-left-panel").isVisible(), true);
+  assert.equal(await controllerPanel.evaluate((element) => element.getBoundingClientRect().width), initialPanelWidth, "opening the outline overlays the library instead of shrinking its title column");
+  await outlineToggle.click();
+  await mediaToggle.click();
+  assert.equal(await mediaToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await page.getByTestId("controller-right-panel").isVisible(), true);
+  await mediaToggle.click();
+  await page.screenshot({ path: resolve(screenshotDir, "controller-library-edit-375.png"), fullPage: true });
+
+  const longSong = "A Long Song Title That Can Wrap Across The Narrow Library Row On A Small Screen";
+  const addSong = page.getByRole("button", { name: `Add to outline: ${longSong}` });
+  await addSong.click();
+  await page.getByRole("button", { name: `Added to outline: ${longSong}` }).waitFor();
+  await page.waitForFunction(() => document.querySelector('[data-testid="controller-outline-items"]')?.textContent?.includes("responsive-song-2"));
+  await page.getByRole("button", { name: `Actions for ${longSong}` }).click();
+  assert.equal(await page.getByRole("menuitem", { name: "View details" }).count(), 0, "overflow does not repeat title details");
+  assert.equal(await page.getByRole("menuitem", { name: "Add to outline" }).count(), 0, "overflow does not repeat the primary Add action");
+  assert.equal(await page.getByRole("menuitem", { name: "Edit song" }).count(), 1);
+  assert.equal(await page.getByRole("menuitem", { name: "Delete" }).count(), 1);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: `View song details for ${longSong}` }).click();
+  await page.getByRole("heading", { name: "Song details" }).waitFor();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+
+  await page.getByRole("button", { name: "Custom", exact: true }).click();
+  await page.getByText("Welcome slides", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Timers", exact: true }).click();
+  await page.getByText("Five minute timer", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "All Items", exact: true }).click();
+  await controllerSearch.fill("Amazing Grace");
+  await page.getByRole("button", { name: "View song details for Amazing Grace" }).waitFor();
+  const artistRow = page.locator('[role="listitem"][data-item-id="responsive-song-1"]');
+  await artistRow.getByText("Chris Tomlin").waitFor();
+  await controllerSearch.fill("Be Thou My Vision");
+  const noArtistRow = page.locator('[role="listitem"][data-item-id="responsive-song-3"]');
+  await noArtistRow.getByText("Be Thou My Vision").waitFor();
+  assert.equal(await noArtistRow.getByText("Fixture artist").count(), 0, "rows without artist data stay clean");
   await page.getByRole("button", { name: "Clear search" }).click();
-  assert.equal(await page.getByRole("button", { name: "Select" }).count(), 1);
-  await page.screenshot({ path: resolve(screenshotDir, "controller-library-390.png"), fullPage: true });
+
+  await page.goto(`${controllerLibraryUrl}&mode=present`);
+  await page.getByTestId("controller-library-panel").waitFor();
+  assert.equal(await page.getByRole("checkbox").count(), 0, "present mode hides bulk selection checkboxes");
+  assert.equal(await page.getByRole("button", { name: /Add to outline:/ }).count() > 0, true, "present mode keeps Add to outline available");
+  await page.screenshot({ path: resolve(screenshotDir, "controller-library-present-375.png"), fullPage: true });
+
+  await page.evaluate(() => localStorage.setItem("worshipsync_presentation_controller_mode", "edit"));
+  await page.goto(`${controllerLibraryUrl}&large=350`);
+  const virtualResults = page.getByTestId("filtered-items-results");
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="filtered-items-results"] [role="listitem"][data-item-id]').length > 0);
+  const beforeScroll = await virtualResults.locator('[role="listitem"][data-item-id]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-item-id")));
+  assert(beforeScroll.length < 100, `the controller fixture virtualizes 350 additional songs (rendered ${beforeScroll.length} rows)`);
+  await virtualResults.evaluate((element) => element.scrollTo({ top: element.scrollHeight }));
+  await page.waitForFunction((before) => {
+    const after = Array.from(document.querySelectorAll('[data-testid="filtered-items-results"] [role="listitem"][data-item-id]'))
+      .map((row) => row.getAttribute("data-item-id"));
+    return after.length > 0 && after[0] !== before[0];
+  }, beforeScroll);
+  const afterScroll = await virtualResults.locator('[role="listitem"][data-item-id]').evaluateAll((rows) => rows.map((row) => row.getAttribute("data-item-id")));
+  assert.notDeepEqual(afterScroll, beforeScroll, "virtual scrolling advances through the controller library");
+  assert(afterScroll.some((id) => id?.startsWith("synthetic-song-")), "controller virtualization renders synthetic library songs after scrolling");
+  await page.screenshot({ path: resolve(screenshotDir, "controller-library-virtualized-bottom-430.png"), fullPage: false });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("http://127.0.0.1:3116/e2e/song-library-responsive-fixture.html?create=1");
