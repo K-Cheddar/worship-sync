@@ -3,10 +3,15 @@ import { RefreshCw } from "lucide-react";
 import Button from "../../../components/Button/Button";
 import Modal from "../../../components/Modal/Modal";
 import {
+  confirmTeamScheduleChangeReview,
+  getTeamScheduleChangeOperation,
+  getTeamScheduleChangeOperations,
   getTeamScheduleChangeDetails,
   getTeamScheduleChangeSummary,
   prepareTeamScheduleChangeReview,
+  recoverTeamScheduleChangeOperation,
 } from "../../../api/auth";
+import type { ScheduleEmailOperationStatus } from "../../../api/auth";
 import type {
   TeamScheduleChangeAddressed,
   TeamScheduleChangeAssignment,
@@ -73,7 +78,8 @@ const evidenceLabel = (state: string) => ({
 }[state] || "Communication history could not be fully checked");
 
 const itemLabel = (item: TeamScheduleChangeProposalItem) => item.kind === "initial_assignment"
-  ? "New assignment" : item.kind === "assignment_removal" ? "Assignment removed" : "Schedule update";
+  ? "New assignment" : item.kind === "assignment_removal" ? "Assignment removed"
+    : item.kind === "service_update" ? "Service details changed" : "Responsibility updated";
 
 const ProposalItem = ({ item, timeZone }: { item: TeamScheduleChangeProposalItem; timeZone?: string }) => (
   <div className="border-l-2 border-gray-600 pl-3">
@@ -120,6 +126,14 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
   const [preparedReview, setPreparedReview] = useState<TeamScheduleChangePreparedReview | null>(null);
   const [prepareLoading, setPrepareLoading] = useState(false);
   const [prepareError, setPrepareError] = useState("");
+  const [confirmLoading, setConfirmLoading] = useState(false);
+  const [confirmError, setConfirmError] = useState("");
+  const [operations, setOperations] = useState<ScheduleEmailOperationStatus[]>([]);
+  const [operationsLoading, setOperationsLoading] = useState(false);
+  const [operationsError, setOperationsError] = useState("");
+  const [operationsRetry, setOperationsRetry] = useState(0);
+  const [selectedOperationId, setSelectedOperationId] = useState("");
+  const [operationDetailLoading, setOperationDetailLoading] = useState(false);
   const [detailsRetry, setDetailsRetry] = useState(0);
   const [summaryRetry, setSummaryRetry] = useState(0);
   channelRef.current = channel;
@@ -143,6 +157,8 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
     setProposals([]);
     setBlocked([]);
     setAddressed([]);
+    setOperations([]);
+    setSelectedOperationId("");
     setSelectedMemberIds(new Set());
     setPreparedReview(null);
     void getTeamScheduleChangeSummary(churchId, scheduleId).then((response) => {
@@ -193,6 +209,54 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
     });
     return () => { active = false; };
   }, [churchId, scheduleId, detailsOpen, scheduleRevision, positionsRevision, detailsRetry, invalidatePreparation]);
+
+  useEffect(() => {
+    if (!detailsOpen) return;
+    let active = true;
+    setOperationsLoading(true);
+    setOperationsError("");
+    void getTeamScheduleChangeOperations(churchId, scheduleId).then((response) => {
+      if (active) setOperations(response.operations || []);
+    }).catch((error: unknown) => {
+      if (active) setOperationsError(error instanceof Error ? error.message : "Could not load delivery operations.");
+    }).finally(() => {
+      if (active) setOperationsLoading(false);
+    });
+    return () => { active = false; };
+  }, [churchId, scheduleId, detailsOpen, operationsRetry]);
+
+  useEffect(() => {
+    if (!detailsOpen) return;
+    const activeIds = operations.filter((operation) =>
+      ["pending", "claimed", "retryable_failure", "sms_queued"].includes(operation.state))
+      .map((operation) => operation.operationId);
+    if (!activeIds.length) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      void Promise.all(activeIds.map((operationId) => getTeamScheduleChangeOperation(
+        churchId, scheduleId, operationId, true).then((response) => response.operation)
+        .catch(() => null))).then((freshRows) => {
+        if (!active) return;
+        const fresh = freshRows.filter((row): row is ScheduleEmailOperationStatus => Boolean(row));
+        if (!fresh.length) return;
+        let progressChanged = false;
+        setOperations((current) => {
+          const byId = new Map(fresh.map((row) => [row.operationId, row]));
+          const next = current.map((row) => {
+            const updated = byId.get(row.operationId);
+            if (!updated) return row;
+            if (JSON.stringify(updated.progress) !== JSON.stringify(row.progress) || updated.state !== row.state) {
+              progressChanged = true;
+            }
+            return updated;
+          });
+          return next;
+        });
+        if (progressChanged) setDetailsRetry((value) => value + 1);
+      });
+    }, 6000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [churchId, scheduleId, detailsOpen, operations]);
 
   const refreshDetails = () => {
     invalidatePreparation();
@@ -246,11 +310,56 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
     }
   };
 
+  const confirmReview = async () => {
+    if (!preparedReview || confirmLoading) return;
+    setConfirmLoading(true);
+    setConfirmError("");
+    const reviewToken = preparedReview.reviewToken;
+    try {
+      let operation: ScheduleEmailOperationStatus;
+      try {
+        operation = (await confirmTeamScheduleChangeReview(churchId, scheduleId, reviewToken)).operation;
+      } catch (confirmFailure) {
+        const recovered = await recoverTeamScheduleChangeOperation(churchId, scheduleId, reviewToken);
+        if (!recovered.found || !recovered.operation) throw confirmFailure;
+        operation = recovered.operation;
+      }
+      setOperations((current) => [operation, ...current.filter((row) => row.operationId !== operation.operationId)]);
+      setSelectedOperationId(operation.operationId);
+      setPreparedReview(null);
+      setConfirmError("");
+      setOperationsRetry((value) => value + 1);
+      setDetailsRetry((value) => value + 1);
+    } catch (error: unknown) {
+      setConfirmError(error instanceof Error ? error.message : "Delivery could not be authorized. Refresh the review and try again.");
+    } finally {
+      setConfirmLoading(false);
+    }
+  };
+
+  const openOperation = async (operationId: string) => {
+    setSelectedOperationId(operationId);
+    setOperationDetailLoading(true);
+    try {
+      const response = await getTeamScheduleChangeOperation(churchId, scheduleId, operationId, true);
+      setOperations((current) => [response.operation, ...current.filter((row) => row.operationId !== operationId)]);
+      setDetailsRetry((value) => value + 1);
+    } catch (error: unknown) {
+      setOperationsError(error instanceof Error ? error.message : "Could not refresh this operation.");
+    } finally {
+      setOperationDetailLoading(false);
+    }
+  };
+
   const eligibleProposals = proposals.filter((proposal) => proposal.channels[channel]?.eligible);
   const excludedProposals = proposals.filter((proposal) => !proposal.channels[channel]?.eligible);
   const selectedProposals = eligibleProposals.filter((proposal) => selectedMemberIds.has(proposal.memberId));
   const selectedChangeCount = selectedProposals.reduce((total, proposal) => total + proposal.items.length, 0);
   const historyMessage = evidenceComplete ? "" : "Communication history is incomplete. No update review can be prepared safely.";
+  const operationOutcomeLabel = (status: ScheduleEmailOperationStatus["recipients"][number]["status"]) => ({
+    accepted: "Accepted", alreadyCovered: "Already covered", queued: "Queued", processing: "Processing",
+    waitingToRetry: "Waiting to retry", suppressed: "Suppressed", failed: "Failed", needsReview: "Uncertain · needs review",
+  }[status]);
 
   return (
     <>
@@ -285,7 +394,7 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
         description="See which changes may still need communication. Preparing a review sends no messages."
         size="lg" contentClassName="max-h-[82vh] overflow-y-auto">
         <div className="space-y-5">
-          <p className="text-sm text-gray-300">Select volunteers to include all of their listed updates. Choose one channel for each prepared review. Nothing is sent here.</p>
+          <p className="text-sm text-gray-300">Select volunteers to include all of their listed updates. Choose one channel for each review. Delivery starts only after you confirm the exact reviewed recipients.</p>
           {detailsLoading ? <p role="status" className="text-sm text-gray-300">Loading saved schedule updates…</p> : null}
           {detailsError ? <div role="alert" className="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100">
             <p>Schedule updates could not be loaded.</p>
@@ -299,6 +408,41 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
           {!detailsLoading && detailsState === "not_published" ? <p className="rounded border border-gray-700 p-3 text-sm text-gray-200">Publish this schedule before reviewing updates.</p> : null}
           {!detailsLoading && historyMessage ? <p role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">{historyMessage}</p> : null}
           {reviewUnavailableReason && detailsState === "ready" ? <p role="status" className="rounded border border-amber-700/50 bg-amber-950/20 p-3 text-sm text-amber-100">{reviewUnavailableReason}</p> : null}
+
+          <section aria-labelledby="schedule-change-operations-heading" className="space-y-2 rounded-md border border-gray-700 bg-gray-900/40 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 id="schedule-change-operations-heading" className="font-semibold text-gray-100">Delivery operations</h3>
+                <p className="mt-0.5 text-xs text-gray-400">Confirmed work continues after this window closes. Reopen this review to check outcomes.</p>
+              </div>
+              <Button variant="tertiary" className="!min-h-[42px]" onClick={() => setOperationsRetry((value) => value + 1)}>
+                <RefreshCw className="mr-1 h-3.5 w-3.5" aria-hidden />Refresh history
+              </Button>
+            </div>
+            {operationsLoading ? <p role="status" className="text-xs text-gray-400">Loading delivery operations…</p> : null}
+            {operationsError ? <p role="alert" className="text-xs text-amber-100">{operationsError}</p> : null}
+            {!operationsLoading && !operations.length ? <p className="text-xs text-gray-400">No confirmed delivery operations yet.</p> : null}
+            {operations.slice(0, 8).map((operation) => <article key={operation.operationId}
+              className="rounded border border-gray-700 bg-gray-950/50 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-sm font-medium text-gray-100">{operation.state === "completed" ? "Complete"
+                  : operation.state === "review_required" ? "Needs review"
+                    : operation.state === "sms_queued" ? "Text queued" : "Processing"}</p>
+                <span className="text-xs text-gray-400">{operation.progress.accepted} accepted · {operation.progress.queued + operation.progress.processing + operation.progress.waitingToRetry} pending · {operation.progress.failed} failed · {operation.progress.suppressed} suppressed · {operation.progress.needsReview} uncertain</span>
+              </div>
+              <p className="mt-1 text-xs text-gray-400">{new Date(operation.authorizedAt).toLocaleString()} · {operation.progress.total} volunteers</p>
+              {selectedOperationId === operation.operationId ? <div className="mt-2 space-y-1 border-t border-gray-700 pt-2">
+                {operation.recipients.map((recipient) => <p key={recipient.memberId} className="text-xs text-gray-300">
+                  <span className="font-medium">{recipient.memberName}</span>: {operationOutcomeLabel(recipient.status)}
+                  {recipient.reason ? ` · ${recipient.reason}` : ""}
+                </p>)}
+              </div> : null}
+              <Button variant="tertiary" className="mt-2 !min-h-[40px]" disabled={operationDetailLoading}
+                onClick={() => void openOperation(operation.operationId)}>
+                {operationDetailLoading && selectedOperationId === operation.operationId ? "Refreshing…" : selectedOperationId === operation.operationId ? "Refresh outcomes" : "Open outcomes"}
+              </Button>
+            </article>)}
+          </section>
 
           {!detailsLoading && detailsState === "ready" && evidenceComplete ? <>
             <section aria-labelledby="change-review-available-heading" className="space-y-3">
@@ -421,7 +565,7 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
 
             {preparedReview ? <section aria-labelledby="prepared-schedule-change-review-heading" className="space-y-3 rounded-md border border-emerald-700/50 bg-emerald-950/15 p-3">
               <h3 id="prepared-schedule-change-review-heading" className="font-semibold text-emerald-100">Review prepared</h3>
-              <p role="status" className="text-sm text-emerald-50">Nothing was sent. Sending schedule updates is not available yet. This review expires {new Date(preparedReview.reviewExpiresAt).toLocaleTimeString()}.</p>
+              <p role="status" className="text-sm text-emerald-50">Nothing has been sent. Confirm to authorize these exact updates for {preparedReview.channel === "sms" ? "text" : "email"}. This review expires {new Date(preparedReview.reviewExpiresAt).toLocaleTimeString()}.</p>
               <p className="text-xs text-gray-300">{preparedReview.selectedVolunteerCount} volunteers · {preparedReview.selectedChangeCount} changes · {preparedReview.channel === "sms" ? "Text message" : "Email"}</p>
               {preparedReview.previews.map((preview) => <article key={preview.memberId} className="min-w-0 rounded border border-gray-700 bg-gray-950/50 p-3">
                 <h4 className="font-medium text-gray-100">{preview.memberName}</h4>
@@ -431,8 +575,15 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
               </article>)}
               <div className="flex flex-wrap gap-2">
                 <Button variant="secondary" className="!min-h-[42px]" onClick={() => setPreparedReview(null)}>Back to review</Button>
+                <Button className="!min-h-[42px]" disabled={confirmLoading || Date.parse(preparedReview.reviewExpiresAt) <= Date.now()}
+                  onClick={() => void confirmReview()}>
+                  {confirmLoading ? "Authorizing…" : `Confirm ${preparedReview.channel === "sms" ? "text" : "email"} delivery`}
+                </Button>
                 <Button variant="tertiary" className="!min-h-[42px]" onClick={refreshDetails}>Refresh updates</Button>
               </div>
+              {confirmError ? <div role="alert" className="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100">
+                <p>Delivery could not be confirmed.</p><p className="mt-1 text-xs">{confirmError}</p>
+              </div> : null}
             </section> : null}
           </> : null}
         </div>

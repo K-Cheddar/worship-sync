@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-export const SCHEDULE_COMMUNICATED_CONTENT_VERSION = 1;
+export const SCHEDULE_COMMUNICATED_CONTENT_VERSION = 2;
 
 const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
 const compareText = (left, right) => String(left || "").localeCompare(String(right || ""));
@@ -15,7 +15,7 @@ const stableValue = (value) => {
 };
 const digest = (value) => createHash("sha256").update(JSON.stringify(stableValue(value))).digest("hex");
 
-const normalizeAssignment = (row, recipientId) => {
+const normalizeAssignment = (row, recipientId, purpose) => {
   const occurrence = row?.occurrence || row || {};
   const position = row?.position || row || {};
   return {
@@ -39,6 +39,7 @@ const normalizeAssignment = (row, recipientId) => {
     cellKey: String(row?.cellKey || ""),
     positionId: clean(row?.positionId || position.positionId || position.id),
     positionName: clean(row?.positionName || position.name || position.label),
+    purpose: clean(row?.purpose) || clean(purpose),
   };
 };
 
@@ -50,7 +51,7 @@ const normalizeAssignment = (row, recipientId) => {
 export const createScheduleCommunicationContentSnapshot = ({ recipientId, channel, purpose,
   templateVersion, messageFingerprint, assignments = [] } = {}) => {
   const normalizedAssignments = [...(Array.isArray(assignments) ? assignments : [])]
-    .map((row) => normalizeAssignment(row, recipientId))
+    .map((row) => normalizeAssignment(row, recipientId, purpose))
     .filter((row) => row.recipientId && row.occurrenceId && row.cellKey && row.positionId)
     .sort((left, right) => compareText(left.logicalOccurrenceId, right.logicalOccurrenceId) ||
       compareText(left.occurrenceId, right.occurrenceId) || compareText(left.cellKey, right.cellKey) ||
@@ -81,7 +82,7 @@ export const scheduleCommunicationContentForCoverage = (snapshot, coverage) => {
     version: snapshot.version,
     recipientId: snapshot.recipientId,
     channel: snapshot.channel,
-    purpose: snapshot.purpose,
+    purpose: match.purpose || snapshot.purpose,
     templateVersion: snapshot.templateVersion,
     messageFingerprint: snapshot.messageFingerprint,
     assignments: [match],

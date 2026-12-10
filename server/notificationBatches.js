@@ -41,8 +41,9 @@ export const approveReviewedScheduleBatch = ({
   current, churchId, scheduleId, approvalVersion, actorUid, approvedRecipients,
   now, httpError,
 }) => {
+  const supportedScheduleSmsTypes = new Set(["schedule_initial_notification", "schedule_change"]);
   if (!current || current.churchId !== churchId || current.scheduleId !== scheduleId ||
-      current.sourceType !== "team_schedule" || current.intentType !== "schedule_initial_notification") {
+      current.sourceType !== "team_schedule" || !supportedScheduleSmsTypes.has(current.intentType)) {
     throw httpError(404, "Message batch not found.");
   }
   if (!approvalVersion || approvalVersion !== current.reviewVersion) {
@@ -75,8 +76,9 @@ export const approveReviewedScheduleBatch = ({
 export const claimApprovedScheduleBatch = ({
   current, churchId, ownerToken, now, leaseMs, httpError,
 }) => {
+  const supportedScheduleSmsTypes = new Set(["schedule_initial_notification", "schedule_change"]);
   if (!current || current.churchId !== churchId || current.sourceType !== "team_schedule" ||
-      current.intentType !== "schedule_initial_notification" || !current.approval?.actorUid ||
+      !supportedScheduleSmsTypes.has(current.intentType) || !current.approval?.actorUid ||
       current.approval.reviewVersion !== current.reviewVersion) {
     return null;
   }
@@ -214,15 +216,13 @@ export const createScheduleBatchStoreOperations = ({
 
   return {
     listCandidates: async () => {
-      const filters = [
-        { field: "intentType", value: "schedule_initial_notification" },
-        { field: "status", op: "in", value: ["approved", "dispatching"] },
-      ];
+      const filters = [{ field: "intentType", op: "in", value: ["schedule_initial_notification", "schedule_change"] },
+        { field: "status", op: "in", value: ["approved", "dispatching"] }];
       const db = requireFirestore();
       if (db) {
         try {
           const snapshot = await db.collection(COLLECTIONS.notificationBatches)
-            .where("intentType", "==", "schedule_initial_notification")
+            .where("intentType", "in", ["schedule_initial_notification", "schedule_change"])
             .where("status", "in", ["approved", "dispatching"])
             .orderBy("dispatchPriorityAt", "asc")
             .limit(30)

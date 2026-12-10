@@ -1832,6 +1832,35 @@ export const prepareTeamScheduleChangeReview = async (
   { method: "POST", body: JSON.stringify(body) },
 );
 
+export const confirmTeamScheduleChangeReview = async (churchId: string, scheduleId: string, reviewToken: string) =>
+  apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
+    `api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/confirm`,
+    { method: "POST", body: JSON.stringify({ reviewToken }) },
+  );
+
+export const recoverTeamScheduleChangeOperation = async (churchId: string, scheduleId: string, reviewToken: string) =>
+  apiFetch<{ success: boolean; found: boolean; operation?: ScheduleEmailOperationStatus }>(
+    `api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/operations/recover`,
+    { method: "POST", body: JSON.stringify({ reviewToken }) },
+  );
+
+export const getTeamScheduleChangeOperations = async (churchId: string, scheduleId: string,
+  options: { group?: ScheduleEmailOperationPage["group"]; cursor?: string } = {}) => {
+  const params = new URLSearchParams();
+  if (options.group) params.set("group", options.group);
+  if (options.cursor) params.set("cursor", options.cursor);
+  const query = params.toString();
+  return apiFetch<{ success: boolean; operations: ScheduleEmailOperationStatus[];
+    pages?: Partial<Record<ScheduleEmailOperationPage["group"], Omit<ScheduleEmailOperationPage, "group">>> }>(
+    `api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/operations${query ? `?${query}` : ""}`,
+  );
+};
+
+export const getTeamScheduleChangeOperation = async (churchId: string, scheduleId: string, operationId: string,
+  refresh = false) => apiFetch<{ success: boolean; operation: ScheduleEmailOperationStatus }>(
+    `api/churches/${encodeURIComponent(churchId)}/team-schedules/${encodeURIComponent(scheduleId)}/changes/operations/${encodeURIComponent(operationId)}${refresh ? "?refresh=true" : ""}`,
+  );
+
 export const createTeamIntakeForm = async (
   churchId: string,
   body: TeamIntakeFormPayload,

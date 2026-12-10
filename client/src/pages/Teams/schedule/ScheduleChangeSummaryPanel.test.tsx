@@ -1,9 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
+  confirmTeamScheduleChangeReview,
+  getTeamScheduleChangeOperation,
   getTeamScheduleChangeDetails,
+  getTeamScheduleChangeOperations,
   getTeamScheduleChangeSummary,
   prepareTeamScheduleChangeReview,
 } from "../../../api/auth";
+import type { ScheduleEmailOperationStatus } from "../../../api/auth";
 import type {
   TeamScheduleChangeAssignment,
   TeamScheduleChangePreparedReview,
@@ -13,8 +17,12 @@ import type {
 import ScheduleChangeSummaryPanel from "./ScheduleChangeSummaryPanel";
 
 jest.mock("../../../api/auth", () => ({
+  confirmTeamScheduleChangeReview: jest.fn(),
+  getTeamScheduleChangeOperation: jest.fn(),
   getTeamScheduleChangeDetails: jest.fn(),
+  getTeamScheduleChangeOperations: jest.fn(),
   getTeamScheduleChangeSummary: jest.fn(),
+  recoverTeamScheduleChangeOperation: jest.fn(),
   prepareTeamScheduleChangeReview: jest.fn(),
 }));
 
@@ -69,12 +77,24 @@ const prepared: TeamScheduleChangePreparedReview = {
   selectedMemberIds: ["member-a"],
   selectedVolunteerCount: 1,
   selectedChangeCount: 1,
-  reviewedAt: "2026-12-02T12:00:00.000Z",
-  reviewExpiresAt: "2026-12-02T12:05:00.000Z",
+  reviewedAt: new Date().toISOString(),
+  reviewExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
   reviewToken: "signed-review-token",
   previews: [{ memberId: "member-a", memberName: "James Williams", subject: "Your schedule has been updated",
     body: "Hello James,\n\nYour schedule has been updated.", itemCount: 1, evidenceState: "no_matching_evidence" }],
-  note: "This review is prepared for the next phase. Schedule updates cannot be sent from this screen yet.",
+  note: "Confirm to authorize these schedule updates for delivery.",
+};
+
+const queuedOperation: ScheduleEmailOperationStatus = {
+  operationId: "operation-a",
+  state: "pending",
+  authorizedAt: new Date().toISOString(),
+  updatedAt: new Date().toISOString(),
+  completedAt: "",
+  retryAt: "",
+  progress: { total: 1, accepted: 0, alreadyCovered: 0, queued: 1, processing: 0,
+    waitingToRetry: 0, suppressed: 0, failed: 0, needsReview: 0 },
+  recipients: [{ memberId: "member-a", memberName: "James Williams", status: "queued" }],
 };
 
 const props = { churchId: "church-a", scheduleId: "schedule-a", scheduleRevision: "2026-12-02T12:00:00.000Z",
@@ -91,6 +111,9 @@ describe("ScheduleChangeSummaryPanel", () => {
     jest.mocked(getTeamScheduleChangeSummary).mockResolvedValue({ success: true, scheduleId: "schedule-a",
       scheduleRevision: props.scheduleRevision, state: "ready", summary });
     jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse());
+    jest.mocked(getTeamScheduleChangeOperations).mockResolvedValue({ success: true, operations: [] });
+    jest.mocked(getTeamScheduleChangeOperation).mockResolvedValue({ success: true, operation: queuedOperation });
+    jest.mocked(confirmTeamScheduleChangeReview).mockResolvedValue({ success: true, operation: queuedOperation });
     jest.mocked(prepareTeamScheduleChangeReview).mockResolvedValue(prepared);
   });
 
@@ -110,8 +133,37 @@ describe("ScheduleChangeSummaryPanel", () => {
       channel: "email", memberIds: ["member-a"], reviewContextFingerprint: "a".repeat(64),
     }));
     expect(await screen.findByRole("heading", { name: "Review prepared" })).toBeInTheDocument();
-    expect(screen.getByText(/Nothing was sent/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /send/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/Nothing has been sent/)).toBeInTheDocument();
+    const confirm = screen.getByRole("button", { name: "Confirm email delivery" });
+    expect(confirm).toBeEnabled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(confirmTeamScheduleChangeReview).toHaveBeenCalledWith(
+      "church-a", "schedule-a", "signed-review-token"));
+    expect(await screen.findByText("No confirmed delivery operations yet.")).toBeInTheDocument();
+  });
+
+  it("shows confirmed delivery progress and opens durable recipient outcomes", async () => {
+    let authorized = false;
+    jest.mocked(getTeamScheduleChangeOperations).mockImplementation(async () => ({
+      success: true, operations: authorized ? [queuedOperation] : [],
+    }));
+    jest.mocked(confirmTeamScheduleChangeReview).mockImplementation(async () => {
+      authorized = true;
+      return { success: true, operation: queuedOperation };
+    });
+    render(<ScheduleChangeSummaryPanel {...props} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Review schedule updates" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Include James Williams" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare review" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm email delivery" }));
+    expect(await screen.findByText(/0 accepted/)).toBeInTheDocument();
+    expect(screen.getByText(/1 pending/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh outcomes" }));
+    await waitFor(() => expect(getTeamScheduleChangeOperation).toHaveBeenCalledWith(
+      "church-a", "schedule-a", "operation-a", true));
+    expect((await screen.findAllByText("James Williams")).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/Queued/)).toBeInTheDocument();
+    expect(getTeamScheduleChangeOperations).toHaveBeenCalledWith("church-a", "schedule-a");
   });
 
   it("clears a selected audience when switching channels and explains why", async () => {

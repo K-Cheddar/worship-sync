@@ -1164,7 +1164,7 @@ export type TeamScheduleChangeSummary = {
 export type TeamScheduleChangeProposalItem = {
   differenceId: string;
   contentFingerprint: string;
-  kind: "initial_assignment" | "assignment_update" | "assignment_removal";
+  kind: "initial_assignment" | "assignment_update" | "service_update" | "assignment_removal";
   purpose: string;
   previousAssignments: TeamScheduleChangeAssignment[];
   historicalAssignmentScope?: TeamScheduleChangeAssignment[];

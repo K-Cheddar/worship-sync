@@ -363,10 +363,10 @@ test("three recurring Sabbath assignments reconcile removal, one service change,
 
   const proposal = result.proposals.find((row) => row.memberId === "james");
   assert.equal(proposal.items.length, 2);
-  assert.deepEqual(proposal.items.map((item) => item.kind).sort(), ["assignment_removal", "assignment_update"]);
+  assert.deepEqual(proposal.items.map((item) => item.kind).sort(), ["assignment_removal", "service_update"]);
   assert.equal(proposal.items.find((item) => item.kind === "assignment_removal").previousAssignments[0].logicalOccurrenceId,
     "sabbath-lineage-1");
-  assert.equal(proposal.items.find((item) => item.kind === "assignment_update").currentAssignments[0].logicalOccurrenceId,
+  assert.equal(proposal.items.find((item) => item.kind === "service_update").currentAssignments[0].logicalOccurrenceId,
     "sabbath-lineage-2");
   assert.ok(proposal.addressedChannels.includes("email"));
   assert.equal(proposal.items.some((item) => item.currentAssignments.some((row) =>
@@ -376,7 +376,7 @@ test("three recurring Sabbath assignments reconcile removal, one service change,
   const unrelatedOnly = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, changed),
     currentAssignments: current, acceptedCommunications: [accepted(publishedRows[2])] });
   assert.ok(unrelatedOnly.proposals.find((row) => row.memberId === "james")?.items.some((item) =>
-    item.kind === "assignment_update" && item.currentAssignments[0].logicalOccurrenceId === "sabbath-lineage-2"),
+    item.kind === "service_update" && item.currentAssignments[0].logicalOccurrenceId === "sabbath-lineage-2"),
   "acceptance for the third service cannot cover the second service");
 
   const pendingFirst = { memberId: "james", channel: "email", state: "uncertain", assignmentCoverage: [{
@@ -387,7 +387,7 @@ test("three recurring Sabbath assignments reconcile removal, one service change,
     currentAssignments: current, acceptedCommunications: publishedRows.map((row) => accepted(row)),
     pendingCommunications: [pendingFirst] });
   assert.equal(scopedPending.blocked[0].items[0].kind, "assignment_removal");
-  assert.ok(scopedPending.proposals[0].items.some((item) => item.kind === "assignment_update" &&
+  assert.ok(scopedPending.proposals[0].items.some((item) => item.kind === "service_update" &&
     item.currentAssignments[0].logicalOccurrenceId === "sabbath-lineage-2"),
   "uncertainty for the removed first service does not block the changed second service");
 });
@@ -440,12 +440,57 @@ test("legacy and uncertain removal history stay reviewable without inventing old
   assert.equal(blocked.blocked[0].items[0].previousAssignments[0].cellKey, "camera::0");
   assert.equal(blocked.blocked[0].items[0].previousContentKnown, false);
 
-  const removalReceipt = accepted({ ...old, assignmentStatus: "removed" }, {
-    purpose: "schedule_change_assignment_removal", channel: "sms" });
   const superseded = reconcileScheduleCommunicationProposals({ currentAssignments: [],
-    acceptedCommunications: [accepted(old, { channel: "email" }), removalReceipt] });
+    acceptedCommunications: [
+      accepted(old, { channel: "email", dispatchedAt: "2026-12-07T10:00:00.000Z" }),
+      accepted({ ...old, assignmentStatus: "removed" }, { purpose: "schedule_change_assignment_removal",
+        channel: "sms", dispatchedAt: "2026-12-07T11:00:00.000Z" }),
+    ] });
   assert.equal(superseded.proposals.length, 0);
   assert.equal(superseded.addressed.length, 1, "accepted removal suppresses older assignment evidence across channels");
+});
+
+test("a later cross-channel removal supersedes late older assignment acceptance across generations", () => {
+  const original = schedule({ slots: [cell("member-a")] });
+  const baseline = makeBaseline(original);
+  const old = currentAssignments(original)[0];
+  const removed = accepted({ ...old, assignmentStatus: "removed" }, {
+    purpose: "schedule_change_assignment_removal", channel: "sms", dispatchedAt: "2026-12-07T11:00:00.000Z",
+  });
+  const restored = schedule({ slots: [cell("member-a", "camera::0", {
+    assignmentCreatedAt: "2026-12-07T13:00:00.000Z",
+  })] });
+  const restoredAssignment = currentAssignments(restored)[0];
+  const staleEmail = accepted(old, { channel: "email", dispatchedAt: "2026-12-07T10:00:00.000Z" });
+
+  const needsNewMessage = reconcileScheduleCommunicationProposals({
+    changes: changesFor(baseline, restored), currentAssignments: [restoredAssignment],
+    acceptedCommunications: [staleEmail, removed],
+  });
+  assert.equal(needsNewMessage.proposals.length, 1);
+  assert.equal(needsNewMessage.proposals[0].items[0].kind, "initial_assignment");
+
+  const acceptedRestore = accepted(restoredAssignment, {
+    purpose: "schedule_initial_notification", channel: "email", dispatchedAt: "2026-12-07T12:00:00.000Z",
+  });
+  const currentIsCommunicated = reconcileScheduleCommunicationProposals({
+    changes: changesFor(baseline, restored), currentAssignments: [restoredAssignment],
+    acceptedCommunications: [staleEmail, removed, acceptedRestore],
+  });
+  assert.equal(currentIsCommunicated.proposals.length, 0);
+  assert.equal(currentIsCommunicated.addressed.length, 1);
+});
+
+test("conflicting accepted assignment and removal without dispatch order stays uncertain", () => {
+  const published = schedule({ slots: [cell("member-a")] });
+  const old = currentAssignments(published)[0];
+  const result = reconcileScheduleCommunicationProposals({ currentAssignments: [], acceptedCommunications: [
+    accepted(old, { channel: "email" }),
+    accepted({ ...old, assignmentStatus: "removed" }, { purpose: "schedule_change_assignment_removal", channel: "sms" }),
+  ] });
+  assert.equal(result.proposals.length, 0);
+  assert.equal(result.blocked.length, 1);
+  assert.equal(result.blocked[0].state, "uncertain");
 });
 
 test("conflicting accepted content without a reliable dispatch order becomes scoped uncertainty", () => {
@@ -505,6 +550,8 @@ test("prepared review tokens bind exact selected scope, channel, actor, fingerpr
   assert.equal(token.includes("@"), false);
   assert.equal(verifyScheduleChangeReviewToken({ token, secret: "wrong-secret", now: 1001 }), null);
   assert.equal(verifyScheduleChangeReviewToken({ token, secret: "review-secret", now: 301_000 }), null);
+  assert.equal(verifyScheduleChangeReviewToken({ token, secret: "review-secret", now: 301_000,
+    allowExpired: true }).reviewId, "review-a", "expired signatures remain usable only for deterministic operation recovery");
   assert.throws(() => createScheduleChangeReviewToken({ secret: "review-secret",
     payload: { ...payload, recipients: [] } }), /exact selected review scope/);
 });

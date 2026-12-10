@@ -25,6 +25,9 @@ const deleteChurchRows = async (db, collection, churchId) => {
 test("live scheduling creates the availability request, emails once, and recovers from a repeated run", { skip: !enabled }, async () => {
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
   process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
+  process.env.SCHEDULE_BULK_DISPATCH_ENABLED = "true";
+  process.env.SCHEDULE_BULK_DISPATCH_SEGMENTS_PER_SECOND = "1000";
+  process.env.SCHEDULE_BULK_DISPATCH_POLL_INTERVAL_MS = "1000";
   process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
   process.env.FIREBASE_CLIENT_EMAIL = "scheduling-email-test@demo-worshipsync.iam.gserviceaccount.com";
   process.env.FIREBASE_PRIVATE_KEY = generateKeyPairSync("rsa", {
@@ -1243,6 +1246,9 @@ test("automatic draft preparation uses the saved schedule model and notifies lea
 test("published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent", { skip: !enabled, timeout: 180_000 }, async (t) => {
   process.env.WORSHIPSYNC_SERVER_TEST_SUPPORT = "1";
   process.env.SCHEDULING_AUTOMATION_EMAIL_ENABLED = "true";
+  process.env.SCHEDULE_BULK_DISPATCH_ENABLED = "true";
+  process.env.SCHEDULE_BULK_DISPATCH_SEGMENTS_PER_SECOND = "1000";
+  process.env.SCHEDULE_BULK_DISPATCH_POLL_INTERVAL_MS = "1000";
   process.env.FIREBASE_PROJECT_ID = "demo-worshipsync";
   process.env.FIREBASE_CLIENT_EMAIL = "published-schedule-email-test@demo-worshipsync.iam.gserviceaccount.com";
   process.env.FIREBASE_PRIVATE_KEY = generateKeyPairSync("rsa", {
@@ -1252,11 +1258,20 @@ test("published schedule email prepares durably, groups private assignments, rec
   }).privateKey;
   process.env.FIREBASE_DATABASE_URL = "";
   process.env.VITE_FIREBASE_DATABASE_URL = "";
+  const twilioTestEnvKeys = ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_WEBHOOK_AUTH_TOKENS_JSON",
+    "TWILIO_INBOUND_CALLBACK_URL", "TWILIO_STATUS_CALLBACK_URL", "AUTH_VOLUNTEER_PORTAL_SECRET"];
+  const previousTwilioTestEnv = new Map(twilioTestEnvKeys.map((key) => [key, process.env[key]]));
+  process.env.AUTH_VOLUNTEER_PORTAL_SECRET = `phase3c3-offline-test-secret-${"x".repeat(40)}`;
+  const { configureTwilioTestEnvironment, createReadyChurchMessagingConfig } =
+    await import("./testSmsConfiguration.js");
+  configureTwilioTestEnvironment();
 
   const { authHandlers, authRuntimeInfo, COLLECTIONS, runSchedulingAutomationProcessor,
-    setAuthReadObserverForServerTests, setSendEmailForServerTests } =
+    seedSmsConsentForServerTests, setAuthReadObserverForServerTests, setSendEmailForServerTests,
+    startScheduleInitialSmsBatchDispatcher, stopScheduleInitialSmsBatchDispatcher } =
     await import("../authService.js");
   const { getFirestore } = await import("firebase-admin/firestore");
+  const { createFakeSmsProvider, setSmsProviderForServerTests } = await import("./smsProvider.js");
   assert.equal(authRuntimeInfo.hasFirestore, true);
   const db = getFirestore();
   const suffix = randomUUID();
@@ -1866,6 +1881,19 @@ test("published schedule email prepares durably, groups private assignments, rec
       }, response);
       return response;
     };
+    const confirmChangeReview = async (reviewToken, handler = authHandlers.confirmTeamScheduleChangeReview) => {
+      const response = makeResponse();
+      await handler({ params: { churchId, scheduleId: routeScheduleId },
+        headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession,
+        body: { reviewToken }, query: {} }, response);
+      return response;
+    };
+    const listChangeOperations = async () => {
+      const response = makeResponse();
+      await authHandlers.getTeamScheduleChangeOperations({ params: { churchId, scheduleId: routeScheduleId },
+        headers: {}, session: adminSession, body: {}, query: {} }, response);
+      return response;
+    };
     const routeActionIntentsBeforeReview = await db.collection(COLLECTIONS.notificationIntents)
       .where("operationId", "==", routeActionId).get();
     const occurrenceBeforeReview = currentPublishedRouteSchedule.occurrences[0];
@@ -1922,6 +1950,184 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(crossTenantReviewPrepare.statusCode, 404,
       "review preparation cannot authorize a cross-tenant schedule reference");
 
+    const staleConfirmationReview = await reviewPost({ body: { channel: "email", memberIds: [samId],
+      reviewContextFingerprint: refreshedReassignmentDetails.payload.reviewContextFingerprint } });
+    assert.equal(staleConfirmationReview.statusCode, 200, JSON.stringify(staleConfirmationReview.payload));
+    const staleSchedule = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
+    const staleOccurrence = staleSchedule.occurrences[0];
+    const staleTime = new Date(Date.parse(staleOccurrence.startsAt) + 15 * 60_000).toISOString();
+    await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
+      occurrences: [{ ...staleOccurrence, startsAt: staleTime }], updatedAt: new Date().toISOString(),
+    });
+    const staleConfirmation = await confirmChangeReview(staleConfirmationReview.payload.reviewToken);
+    assert.equal(staleConfirmation.statusCode, 409,
+      "confirmation rejects an exact signed review after the schedule content changes");
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "a stale confirmation cannot send or create provider work");
+    const currentChangeDetails = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(currentChangeDetails.statusCode, 200, JSON.stringify(currentChangeDetails.payload));
+    const currentSamProposal = currentChangeDetails.payload.proposals.find((row) => row.memberId === samId);
+    assert.ok(currentSamProposal?.items.some((item) => item.currentAssignments.some((row) => row.startsAt === staleTime)));
+    const currentChangeReview = await reviewPost({ body: { channel: "email", memberIds: [samId],
+      reviewContextFingerprint: currentChangeDetails.payload.reviewContextFingerprint } });
+    assert.equal(currentChangeReview.statusCode, 200, JSON.stringify(currentChangeReview.payload));
+    const changeReviewToken = currentChangeReview.payload.reviewToken;
+    const [confirmedChangeOne, confirmedChangeTwo] = await Promise.all([
+      confirmChangeReview(changeReviewToken), confirmChangeReview(changeReviewToken),
+    ]);
+    assert.equal(confirmedChangeOne.statusCode, 200, JSON.stringify(confirmedChangeOne.payload));
+    assert.equal(confirmedChangeTwo.statusCode, 200, JSON.stringify(confirmedChangeTwo.payload));
+    assert.equal(confirmedChangeOne.payload.operation.operationId, confirmedChangeTwo.payload.operation.operationId,
+      "concurrent confirmation resolves to the same deterministic durable operation");
+    assert.equal(confirmedChangeOne.payload.operation.progress.queued, 1);
+    assert.equal(providerCalls.length, callsBeforeChangeRead,
+      "confirmation persists work without making an inline provider call");
+    const changeOperationId = confirmedChangeOne.payload.operation.operationId;
+    const changeActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(changeOperationId);
+    const durableChangeAction = await changeActionRef.get();
+    assert.equal(durableChangeAction.exists, true);
+    assert.equal(durableChangeAction.data().operationType, "schedule_change");
+    assert.equal(durableChangeAction.data().recipientScopes.length, 1,
+      "durable authorization preserves the exact selected recipient subset");
+    assert.equal(JSON.stringify(durableChangeAction.data()).includes("sam@example.com"), false,
+      "durable authorization stores destination fingerprints rather than contact addresses");
+    const recoveredChange = await confirmChangeReview(changeReviewToken, authHandlers.recoverTeamScheduleChangeOperation);
+    assert.equal(recoveredChange.statusCode, 200, JSON.stringify(recoveredChange.payload));
+    assert.equal(recoveredChange.payload.found, true,
+      "the signed review recovers an already-authorized operation after a lost confirmation response");
+    assert.equal(recoveredChange.payload.operation.operationId, changeOperationId);
+    await changeActionRef.update({ dueAt: now.toISOString() });
+    const fakeNow = now;
+    now = new Date();
+    try { await run("live", 10, "2026-12"); }
+    finally { now = fakeNow; }
+    const deliveredChange = await changeActionRef.get();
+    assert.equal(deliveredChange.data().state, "completed",
+      `the existing scheduling processor completes the accepted schedule-change email action: ${JSON.stringify(deliveredChange.data().result)}`);
+    assert.equal(deliveredChange.data().result.progress.accepted, 1, JSON.stringify(deliveredChange.data().result));
+    const changeEmail = providerCalls.find((call) => call.tags?.source === "manual_schedule_change" && call.to === "sam@example.com");
+    assert.ok(changeEmail, "the isolated provider receives the explicitly confirmed update email");
+    assert.match(changeEmail.textBody, /Schedule has been updated|schedule has been updated/i);
+    assert.match(changeEmail.textBody, /schedule-response/,
+      "initial assignment updates reuse secure accept and decline response links");
+    assert.ok(changeEmail.idempotencyKey);
+    const acceptedChangeDetail = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(acceptedChangeDetail.statusCode, 200, JSON.stringify(acceptedChangeDetail.payload));
+    assert.equal(acceptedChangeDetail.payload.proposals.some((row) => row.memberId === samId), false,
+      "authoritative provider acceptance resolves the recipient's exact schedule differences");
+    const changeHistory = await listChangeOperations();
+    assert.equal(changeHistory.statusCode, 200, JSON.stringify(changeHistory.payload));
+    assert.equal(changeHistory.payload.operations[0].operationId, changeOperationId);
+    assert.equal(changeHistory.payload.operations[0].recipients[0].status, "accepted");
+    assert.equal(JSON.stringify(changeHistory.payload).includes("sam@example.com"), false,
+      "operation history does not expose destination addresses");
+
+    const smsPhoneNumber = "+19545551239";
+    await Promise.all([
+      db.collection(COLLECTIONS.teamRosterMembers).doc(alexId).update({ phoneNumber: smsPhoneNumber }),
+      db.collection(COLLECTIONS.churchMessagingConfigs).doc(churchId)
+        .set(createReadyChurchMessagingConfig({ churchId })),
+    ]);
+    await seedSmsConsentForServerTests({ churchId, phoneNumber: smsPhoneNumber, status: "opted_in" });
+    const smsProvider = createFakeSmsProvider({ sendMessage: async () => ({
+      providerMessageId: `SM_schedule_change_${suffix}`, status: "accepted",
+    }) });
+    setSmsProviderForServerTests(smsProvider);
+    const smsScheduleBeforeEdit = (await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).get()).data();
+    const smsOccurrence = smsScheduleBeforeEdit.occurrences.find((row) => row.occurrenceId === "first");
+    const smsStartsAt = new Date(Date.parse(smsOccurrence.startsAt) + 30 * 60_000).toISOString();
+    await db.collection(COLLECTIONS.teamSchedules).doc(routeScheduleId).update({
+      occurrences: smsScheduleBeforeEdit.occurrences.map((row) => row.occurrenceId === "first"
+        ? { ...row, startsAt: smsStartsAt } : row),
+      updatedAt: new Date().toISOString(),
+    });
+    const smsChangeDetails = await getScheduleChangeRoute(routeScheduleId, true);
+    assert.equal(smsChangeDetails.statusCode, 200, JSON.stringify(smsChangeDetails.payload));
+    const smsAlexProposal = smsChangeDetails.payload.proposals.find((row) => row.memberId === alexId);
+    assert.ok(smsAlexProposal, `a later schedule edit creates new SMS-reviewable work after the email acceptance: ${JSON.stringify({
+      summary: smsChangeDetails.payload.summary, proposalMemberIds: smsChangeDetails.payload.proposals.map((row) => row.memberId),
+      blocked: smsChangeDetails.payload.blocked, detailCategories: smsChangeDetails.payload.details.map((row) => row.category),
+      smsStartsAt, previousStartsAt: smsOccurrence.startsAt,
+    })}`);
+    assert.ok(smsAlexProposal.items.some((item) => item.kind === "assignment_removal"),
+      "the SMS fixture covers a previously communicated assignment removal after the reassignment email");
+    assert.equal(smsChangeDetails.payload.blocked.find((row) => row.memberId === samId)?.state, "uncertain",
+      "the SMS review leaves the other recipient's unresolved email outcome protected");
+    assert.equal(smsAlexProposal.channels.sms.eligible, true,
+      "the server checks configured church SMS, current phone uniqueness, and recorded consent");
+    const preparedSmsReview = await reviewPost({ body: { channel: "sms", memberIds: [alexId],
+      reviewContextFingerprint: smsChangeDetails.payload.reviewContextFingerprint } });
+    assert.equal(preparedSmsReview.statusCode, 200, JSON.stringify(preparedSmsReview.payload));
+    assert.equal(preparedSmsReview.payload.channel, "sms");
+    assert.equal(preparedSmsReview.payload.messageSent, false);
+    assert.equal(smsProvider.calls.length, 0, "preparing the text preview never contacts the SMS provider");
+    const confirmedSmsReview = await confirmChangeReview(preparedSmsReview.payload.reviewToken);
+    assert.equal(confirmedSmsReview.statusCode, 200, JSON.stringify(confirmedSmsReview.payload));
+    assert.equal(confirmedSmsReview.payload.operation.state, "sms_queued");
+    assert.equal(confirmedSmsReview.payload.operation.progress.queued, 1);
+    const smsOperationId = confirmedSmsReview.payload.operation.operationId;
+    const smsActionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(smsOperationId);
+    const smsActionBeforeDispatch = await smsActionRef.get();
+    assert.equal(smsActionBeforeDispatch.exists, true);
+    assert.equal(smsActionBeforeDispatch.data().channel, "sms");
+    assert.equal(smsActionBeforeDispatch.data().state, "sms_queued");
+    assert.equal(JSON.stringify(smsActionBeforeDispatch.data()).includes(smsPhoneNumber), false,
+      "durable SMS authorization stores no raw destination phone number");
+    const smsBatchSnapshot = await db.collection(COLLECTIONS.notificationBatches).doc(smsOperationId).get();
+    assert.equal(smsBatchSnapshot.data().status, "approved",
+      "confirmation durably approves the existing schedule batch for background dispatch");
+    assert.equal(smsProvider.calls.length, 0,
+      "explicit confirmation queues durable SMS work without making an inline provider call");
+    try {
+      startScheduleInitialSmsBatchDispatcher();
+      const intentSnapshot = await db.collection(COLLECTIONS.notificationIntents)
+        .where("operationId", "==", smsOperationId).limit(1).get();
+      assert.equal(intentSnapshot.size, 1, "the approved batch contains one durable schedule-change intent");
+      const smsIntentRef = intentSnapshot.docs[0].ref;
+      const sendDeadline = Date.now() + 15_000;
+      let sentIntent = null;
+      while (Date.now() < sendDeadline) {
+        const current = await smsIntentRef.get();
+        sentIntent = current.data();
+        if (sentIntent?.status === "sent") break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.equal(sentIntent?.status, "sent", JSON.stringify({
+        state: sentIntent?.status, failure: sentIntent?.lastErrorCode || "", outcome: sentIntent?.outcome || "",
+      }));
+      assert.equal(smsProvider.calls.length, 1, "the existing SMS dispatcher sends the confirmed schedule change once");
+      assert.equal(smsProvider.calls[0].to, smsPhoneNumber);
+      assert.match(smsProvider.calls[0].body, /Schedule has been updated|schedule has been updated/i);
+      assert.match(smsProvider.calls[0].body, /View your schedule: https?:\/\/\S+\/s#v_[A-Za-z0-9_-]{32}/,
+        "accepted removal SMS retains the existing secure personal schedule link");
+      assert.doesNotMatch(smsProvider.calls[0].body, /Confirm or decline:/,
+        "removal SMS does not offer obsolete assignment response actions");
+      assert.equal(sentIntent.providerMessageId, `SM_schedule_change_${suffix}`);
+      const acceptedSmsCoverage = await db.collection(COLLECTIONS.notificationDeliveries)
+        .doc(sentIntent.assignmentCoverage[0].id).get();
+      const communicatedSms = acceptedSmsCoverage.data()?.communicatedContentByChannel?.sms;
+      assert.ok(communicatedSms?.messageFingerprint && communicatedSms?.acceptedAt,
+        "provider acceptance stores the dispatched SMS content fingerprint and acceptance time against its assignment coverage");
+      const smsOperationStatus = makeResponse();
+      await authHandlers.getTeamScheduleChangeOperation({ params: { churchId, scheduleId: routeScheduleId,
+        operationId: smsOperationId }, headers: {}, session: adminSession, body: {}, query: { refresh: "true" } },
+      smsOperationStatus);
+      assert.equal(smsOperationStatus.statusCode, 200, JSON.stringify(smsOperationStatus.payload));
+      assert.equal(smsOperationStatus.payload.operation.recipients[0].status, "accepted");
+      assert.equal(JSON.stringify(smsOperationStatus.payload).includes(smsPhoneNumber), false,
+        "SMS operation history never returns the recipient phone number");
+      const acceptedSmsDetails = await getScheduleChangeRoute(routeScheduleId, true);
+      assert.equal(acceptedSmsDetails.statusCode, 200, JSON.stringify(acceptedSmsDetails.payload));
+      assert.equal(acceptedSmsDetails.payload.proposals.some((row) => row.memberId === alexId), false,
+        "authoritative SMS provider acceptance resolves the exact reviewed schedule difference");
+      assert.equal(acceptedSmsDetails.payload.blocked.find((row) => row.memberId === samId)?.state, "uncertain",
+        "SMS acceptance for another recipient cannot clear the unresolved email outcome");
+    } finally {
+      await stopScheduleInitialSmsBatchDispatcher();
+      setSmsProviderForServerTests(null);
+    }
+
+    const providerCallsBeforeRepublish = providerCalls.length;
     const unpublishResponse = makeResponse();
     await authHandlers.unpublishTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
       headers: { "x-csrf-token": authMeResponse.payload.csrfToken }, session: adminSession, body: {}, query: {} }, unpublishResponse);
@@ -1937,7 +2143,7 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal((await db.collection(COLLECTIONS.notificationIntents)
       .where("operationId", "==", routeActionId).get()).size, 1,
     "republishing does not create duplicate initial-assignment delivery work");
-    assert.equal(providerCalls.length, callsBeforeChangeRead,
+    assert.equal(providerCalls.length, providerCallsBeforeRepublish,
       "republishing does not send a schedule-change notification");
     const deleteResponse = makeResponse();
     await authHandlers.deleteTeamSchedule({ params: { churchId, scheduleId: routeScheduleId },
@@ -2883,5 +3089,9 @@ test("published schedule email prepares durably, groups private assignments, rec
     await Promise.all([preferenceUserId, adminUserId, retryChangeUserId]
       .map((userId) => db.collection(COLLECTIONS.users).doc(userId).delete()));
     await Promise.all(collectionNames.map((collection) => deleteChurchRows(db, collection, churchId)));
+    for (const [key, value] of previousTwilioTestEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });

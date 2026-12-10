@@ -6,7 +6,8 @@ const clean = (value) => String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(
 const compareText = (left, right) => String(left || "").localeCompare(String(right || ""));
 const sortedUnique = (values) => [...new Set((values || []).map(clean).filter(Boolean))].sort(compareText);
 const changePurpose = (kind) => kind === "initial_assignment" ? "schedule_initial_notification"
-  : kind === "assignment_removal" ? "schedule_change_assignment_removal" : "schedule_change_assignment_update";
+  : kind === "assignment_removal" ? "schedule_change_assignment_removal"
+    : kind === "service_update" ? "schedule_change_service_update" : "schedule_change_assignment_update";
 const slotKey = (assignment) => JSON.stringify([
   clean(assignment?.recipientId || assignment?.memberId),
   clean(assignment?.logicalOccurrenceId || assignment?.occurrenceId),
@@ -111,12 +112,15 @@ const pendingTouches = (pending, memberId, assignments) => (pending || []).filte
   });
 });
 
-const latestByChannelAndCell = (rows) => {
+const latestByResponsibility = (rows) => {
   const groups = new Map();
   for (const row of rows) {
     if (row.state !== "provider_accepted" || !row.assignment) continue;
     const assignment = row.assignment;
-    const key = `${row.recipientId}|${row.channel}|${slotKey(assignment)}`;
+    // Communicated state belongs to the responsibility, not the channel or
+    // assignment generation. Otherwise an older accepted email can resurrect
+    // an assignment after a later accepted removal by text (or vice versa).
+    const key = `${row.recipientId}|${occurrenceIdFor(assignment)}|${assignment.cellKey || ""}`;
     groups.set(key, [...(groups.get(key) || []), row]);
   }
   const accepted = [];
@@ -124,7 +128,11 @@ const latestByChannelAndCell = (rows) => {
   for (const rowsForCoverage of groups.values()) {
     const distinct = new Map();
     for (const row of rowsForCoverage) {
-      const identity = row.contentFingerprint || JSON.stringify([row.purpose || "", row.messageFingerprint || "", row.assignment]);
+      // Channel and template fingerprints differ while the communicated facts
+      // can be identical. Collapse equivalent facts before resolving order.
+      const facts = { ...row.assignment };
+      delete facts.purpose;
+      const identity = JSON.stringify(facts);
       const existing = distinct.get(identity);
       if (!existing || (!existing.dispatchedAt && row.dispatchedAt) ||
           Date.parse(row.dispatchedAt || row.dispatchAuthorizedAt || "") >
@@ -202,7 +210,7 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
   acceptedCommunications = [], legacyCoverage = [], pendingCommunications = [], historyComplete = true } = {}) => {
   if (!historyComplete) return { historyComplete: false, proposals: [], blocked: [], addressed: [] };
 
-  const acceptedResult = latestByChannelAndCell(acceptedCommunications);
+  const acceptedResult = latestByResponsibility(acceptedCommunications);
   const accepted = acceptedResult.accepted;
   const allPending = [...pendingCommunications, ...acceptedResult.conflicts];
   const memberIds = new Set([
@@ -266,8 +274,12 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
         assignmentRows(change, "after").some((after) => after.memberId === memberId && sameSlot(after, assignment)));
       const restoredAfterRemoval = acceptedRemovals.some((row) =>
         sameSlot(row.assignment, assignment));
-      const kind = previousStates.length || legacy ? "assignment_update"
-        : newlyAssigned || restoredAfterRemoval ? "initial_assignment" : "assignment_update";
+      const responsibilityChanged = relatedFacts.some((change) =>
+        ["assignment_added", "assignment_removed", "assignment_reassigned", "position_changed"].includes(change.category));
+      const serviceDetailsChanged = relatedFacts.some((change) => change.category === "service_details_changed");
+      const kind = serviceDetailsChanged && !responsibilityChanged ? "service_update"
+        : previousStates.length || legacy ? "assignment_update"
+          : newlyAssigned || restoredAfterRemoval ? "initial_assignment" : "assignment_update";
       const evidenceState = previousStates.length ? "exact_content_known"
         : legacy ? "assignment_coverage_content_unknown" : "no_matching_evidence";
       const relevantChanges = relatedFacts;
@@ -470,13 +482,13 @@ export const renderScheduleChangePreview = ({ channel, model, responseUrl = "[sc
           ? `Your ${description} assignment was removed.`
           : `Your ${description} assignment was removed. Earlier message details are unavailable.`);
       });
-    } else if (item.kind === "assignment_update") {
+    } else if (item.kind === "assignment_update" || item.kind === "service_update") {
       if (item.previousContentKnown && previous.length && current.length) {
         const pairedCount = Math.max(previous.length, current.length);
         for (let index = 0; index < pairedCount; index += 1) {
           const before = previous[index];
           const after = current[index];
-          if (before && after) lines.push(`Updated: ${assignmentDescription(before, timeZone)} -> ${assignmentDescription(after, timeZone)}`);
+          if (before && after) lines.push(`${item.kind === "service_update" ? "Service details updated" : "Updated"}: ${assignmentDescription(before, timeZone)} -> ${assignmentDescription(after, timeZone)}`);
           else if (after) lines.push(`Now scheduled: ${assignmentDescription(after, timeZone)}`);
           else if (before) lines.push(`Your ${assignmentDescription(before, timeZone)} assignment was removed.`);
         }
@@ -521,7 +533,7 @@ export const createScheduleChangeReviewToken = ({ secret, payload, now = Date.no
   return `${encoded}.${signatureFor(encoded, secret)}`;
 };
 
-export const verifyScheduleChangeReviewToken = ({ token, secret, now = Date.now() } = {}) => {
+export const verifyScheduleChangeReviewToken = ({ token, secret, now = Date.now(), allowExpired = false } = {}) => {
   if (typeof token !== "string" || !secret) return null;
   const [encoded, suppliedSignature, extra] = token.split(".");
   if (!encoded || !suppliedSignature || extra !== undefined) return null;
@@ -533,7 +545,8 @@ export const verifyScheduleChangeReviewToken = ({ token, secret, now = Date.now(
     if (payload?.v !== 1 || !payload.churchId || !payload.teamId || !payload.scheduleId || !payload.actorUid ||
         !payload.reviewId || !payload.reviewFingerprint || !["email", "sms"].includes(payload.channel) ||
         !Array.isArray(payload.recipients) || !payload.recipients.length || payload.recipients.length > 200 ||
-        !Number.isFinite(payload.createdAt) || !Number.isFinite(payload.expiresAt) || payload.expiresAt <= now) return null;
+        !Number.isFinite(payload.createdAt) || !Number.isFinite(payload.expiresAt) ||
+        (!allowExpired && payload.expiresAt <= now)) return null;
     return payload;
   } catch {
     return null;

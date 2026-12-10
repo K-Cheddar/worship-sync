@@ -174,6 +174,9 @@ try {
   const errors = [];
   const requests = [];
   const reviewPosts = [];
+  const confirmationPosts = [];
+  const preparedReviews = new Map();
+  const operationsBySchedule = new Map();
   const summaryAttempts = new Map();
   const detailAttempts = new Map();
   const stalePosts = new Map();
@@ -183,7 +186,7 @@ try {
     const request = route.request();
     const url = new URL(request.url());
     requests.push({ method: request.method(), path: url.pathname });
-    const match = url.pathname.match(/team-schedules\/([^/]+)\/changes(\/details|\/review)?$/);
+    const match = url.pathname.match(/team-schedules\/([^/]+)\/changes(.*)$/);
     const scheduleId = decodeURIComponent(match?.[1] || "");
     const routeType = match?.[2] || "";
     if (routeType === "/review" && request.method() === "POST") {
@@ -198,12 +201,12 @@ try {
         }
       }
       const channel = body.channel;
-      await route.fulfill({ status: 200, json: {
+      const review = {
         success: true, state: "prepared_review", messageSent: false, scheduleId, channel,
         selectedMemberIds: body.memberIds, selectedVolunteerCount: body.memberIds.length,
         selectedChangeCount: body.memberIds.includes("member-james") ? 2 : 1,
-        reviewedAt: "2026-12-04T12:00:00.000Z", reviewExpiresAt: "2026-12-04T12:05:00.000Z",
-        reviewToken: "signed-review-token-fixture",
+        reviewedAt: new Date().toISOString(), reviewExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        reviewToken: `signed-review-token-${reviewPosts.length}`,
         previews: body.memberIds.map((memberId) => ({ memberId,
           memberName: memberId === "member-james" ? "James Williams" : "Sam Parker",
           subject: channel === "email" ? "Schedule update for James" : "",
@@ -212,7 +215,48 @@ try {
           itemCount: memberId === "member-james" ? 2 : 1, evidenceState: "no_matching_evidence",
         })),
         note: "Prepared only; no message sent.",
+      };
+      preparedReviews.set(scheduleId, review);
+      await route.fulfill({ status: 200, json: {
+        ...review,
       } });
+      return;
+    }
+    if (routeType === "/confirm" && request.method() === "POST") {
+      const body = request.postDataJSON();
+      const review = preparedReviews.get(scheduleId);
+      assert.equal(body.reviewToken, review?.reviewToken, "confirmation submits the exact signed review");
+      confirmationPosts.push({ scheduleId, ...body, channel: review.channel });
+      const operationId = `operation-${scheduleId}-${review.channel}`;
+      const operation = {
+        operationId,
+        state: review.channel === "sms" ? "sms_queued" : "pending",
+        authorizedAt: new Date().toISOString(), updatedAt: new Date().toISOString(), completedAt: "", retryAt: "",
+        progress: { total: review.selectedMemberIds.length, accepted: 0, alreadyCovered: 0,
+          queued: review.selectedMemberIds.length, processing: 0, waitingToRetry: 0, suppressed: 0,
+          failed: 0, needsReview: 0 },
+        recipients: review.selectedMemberIds.map((memberId) => ({ memberId,
+          memberName: memberId === "member-james" ? "James Williams" : "Sam Parker", status: "queued" })),
+      };
+      operationsBySchedule.set(scheduleId, [...(operationsBySchedule.get(scheduleId) || []), operation]);
+      await route.fulfill({ status: 200, json: { success: true, operation } });
+      return;
+    }
+    if (routeType === "/operations/recover" && request.method() === "POST") {
+      const body = request.postDataJSON();
+      const found = (operationsBySchedule.get(scheduleId) || []).find((operation) =>
+        preparedReviews.get(scheduleId)?.reviewToken === body.reviewToken);
+      await route.fulfill({ status: 200, json: { success: true, found: Boolean(found), ...(found ? { operation: found } : {}) } });
+      return;
+    }
+    if (routeType.startsWith("/operations") && request.method() === "GET") {
+      const operationId = routeType.split("/")[2] || "";
+      const operations = operationsBySchedule.get(scheduleId) || [];
+      if (operationId) {
+        const operation = operations.find((row) => row.operationId === operationId);
+        await route.fulfill({ status: operation ? 200 : 404,
+          json: operation ? { success: true, operation } : { message: "Operation not found" } });
+      } else await route.fulfill({ status: 200, json: { success: true, operations } });
       return;
     }
     if (request.method() !== "GET") {
@@ -300,15 +344,21 @@ try {
   await activeDialog.getByRole("checkbox", { name: "Include James Williams" }).check();
   await activeDialog.getByRole("button", { name: "Prepare review" }).click();
   await activeDialog.getByRole("heading", { name: "Review prepared" }).waitFor();
-  assert.match(await activeDialog.innerText(), /Nothing was sent/);
+  assert.match(await activeDialog.innerText(), /Nothing has been sent/);
   assert.match(await activeDialog.innerText(), /Schedule update for James/);
   assert.match(await activeDialog.innerText(), /10:00 AM/);
   assert.equal(reviewPosts.at(-1).channel, "email");
   assert.deepEqual(reviewPosts.at(-1).memberIds, ["member-james"], "the selected volunteer subset remains exact");
   assert.equal(reviewPosts.at(-1).reviewContextFingerprint, "a".repeat(64));
   assert.equal(reviewPosts.at(-1).scheduleId, "schedule-mixed");
+  await activeDialog.getByRole("button", { name: "Confirm email delivery" }).click();
+  await activeDialog.getByText(/0 accepted/).waitFor();
+  await activeDialog.getByText(/1 pending/).waitFor();
+  assert.equal(confirmationPosts.length, 1);
+  assert.equal(confirmationPosts[0].channel, "email");
 
-  await activeDialog.getByRole("button", { name: "Back to review" }).click();
+  await activeDialog.getByRole("button", { name: "Refresh", exact: true }).click();
+  await activeDialog.getByRole("heading", { name: "Updates available for review" }).waitFor();
   await activeDialog.getByRole("radio", { name: "Text message" }).check();
   assert.match(await activeDialog.innerText(), /Selections were cleared/);
   await activeDialog.getByRole("checkbox", { name: "Include James Williams" }).check();
@@ -316,6 +366,19 @@ try {
   await activeDialog.getByText(/Estimated text: 1 segment/).waitFor();
   assert.equal(reviewPosts.at(-1).channel, "sms");
   assert.deepEqual(reviewPosts.at(-1).memberIds, ["member-james"]);
+  await activeDialog.getByRole("button", { name: "Confirm text delivery" }).click();
+  await activeDialog.getByText(/Text queued/).waitFor();
+  assert.equal(confirmationPosts.length, 2);
+  assert.equal(confirmationPosts[1].channel, "sms");
+  await page.keyboard.press("Escape");
+  await activeDialog.waitFor({ state: "detached" });
+  await review.click();
+  await page.getByText(/Text queued/).waitFor();
+  const confirmedHistory = page.getByRole("button", { name: /outcomes/i });
+  await confirmedHistory.last().click();
+  const recipientOutcome = page.getByRole("dialog", { name: "Review schedule updates" }).getByText("James Williams").first();
+  await recipientOutcome.waitFor();
+  assert.match(await recipientOutcome.locator("..").innerText(), /Queued/);
   await page.keyboard.press("Escape");
 
   await page.getByRole("button", { name: "Stale review" }).click();
@@ -379,9 +442,11 @@ try {
 
   assert.ok(requests.length > 0);
   assert.ok(requests.every((request) => request.path.includes("/changes") &&
-    (request.method === "GET" || (request.method === "POST" && request.path.endsWith("/changes/review")))),
-  "the only review mutation is the non-sending selected-scope preparation request");
+    (request.method === "GET" || (request.method === "POST" &&
+      ["/changes/review", "/changes/confirm", "/changes/operations/recover"].some((suffix) => request.path.endsWith(suffix))))),
+  "review writes are limited to preparation, explicit confirmation, and lost-response recovery");
   assert.equal(reviewPosts.length, 4, "each preparation request represents one review and none trigger another communication API");
+  assert.equal(confirmationPosts.length, 2, "email and SMS require separate explicit confirmations");
   assert.ok(reviewPosts.every((payload) => payload.memberIds.length === 1 && payload.reviewContextFingerprint),
     "each preparation binds an explicit recipient subset and review context");
   assert.deepEqual(errors, []);

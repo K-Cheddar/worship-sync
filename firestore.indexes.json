@@ -444,6 +444,8 @@
         { "fieldPath": "churchId", "order": "ASCENDING" },
         { "fieldPath": "scheduleId", "order": "ASCENDING" },
         { "fieldPath": "actionType", "order": "ASCENDING" },
+        { "fieldPath": "operationType", "order": "ASCENDING" },
+        { "fieldPath": "state", "order": "ASCENDING" },
         { "fieldPath": "authorizedAt", "order": "DESCENDING" }
       ]
     },

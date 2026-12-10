@@ -228,10 +228,11 @@ export const createSmsDeliveryReconciler = ({
       await write(COLLECTIONS.notificationIntents, relatedId, { providerAcceptedAttemptId: attemptId, updatedAt: now });
     }
     const initialScheduleSms = nextIntent?.intentType === "schedule_initial_notification" && nextIntent?.channel === "sms";
+    const scheduleChangeSms = nextIntent?.intentType === "schedule_change" && nextIntent?.channel === "sms";
     const assignmentAutomationSms = nextIntent?.channel === "sms" &&
       nextIntent?.automaticAuthorization?.kind === "automatic_scheduling" &&
       ["assignment_confirmation_follow_up", "upcoming_service_reminder"].includes(nextIntent.intentType);
-    if ((initialScheduleSms || assignmentAutomationSms) && nextIntent?.churchId &&
+    if ((initialScheduleSms || scheduleChangeSms || assignmentAutomationSms) && nextIntent?.churchId &&
         nextAttempt?.assignmentCoverage?.length && hasConfirmedSmsEvidence(nextAttempt) && nextAttempt.providerMessageId) {
       const acceptanceIntent = { ...nextIntent, status: "sent",
         intentType: nextAttempt.intentType || nextIntent.intentType,

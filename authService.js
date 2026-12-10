@@ -7548,6 +7548,8 @@ const teamsAuthHandlers = createTeamsAuthHandlers({
     notificationIntentHandlers.dispatchAutomatically(...args),
   dispatchSchedulingAssignmentSms: (...args) =>
     notificationIntentHandlers.dispatchSchedulingAssignmentSms(...args),
+  prepareScheduleChangeSmsOperation: (...args) =>
+    notificationIntentHandlers.prepareScheduleChangeSmsOperation(...args),
   sendTeamIntakeNotificationIntent: (...args) =>
     notificationIntentHandlers.sendTeamIntakeIntent(...args),
   prepareTeamIntakeNotificationIntent: (...args) =>
@@ -7676,6 +7678,8 @@ const notificationIntentHandlers = createNotificationIntentHandlers({
     teamsAuthHandlers.getAutomatedAvailabilityEmailInitialAcceptance(...args),
   resolveScheduleNotificationContext: (...args) =>
     teamsAuthHandlers.resolveScheduleNotificationContext(...args),
+  revalidateScheduleChangeRecipient: (...args) =>
+    teamsAuthHandlers.revalidateScheduleChangeRecipient(...args),
   prepareScheduleInitialSmsRecipients: (...args) =>
     teamsAuthHandlers.prepareScheduleInitialSmsRecipients(...args),
   isUniqueSmsMemberPhone,

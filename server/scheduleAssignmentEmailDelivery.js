@@ -4,12 +4,13 @@ import { replacementVacancyClaimId, replacementVacancyGeneration } from "./repla
 import { scheduleCommunicationContentForCoverage } from "./scheduleCommunicatedState.js";
 
 export const scheduleAssignmentEmailIdentity = ({ churchId, scheduleId, memberId, email = "", slots,
-  purpose = "schedule_assignment_email_notification", hashValue }) => {
+  purpose = "schedule_assignment_email_notification", operationId = "", hashValue }) => {
   const slotKeys = [...new Set((slots || []).map((slot) => `${slot.occurrenceId}#${slot.cellKey}` +
     (slot.assignmentGeneration ? `#${slot.assignmentGeneration}` : "")))].sort();
   const coverageHash = hashValue(JSON.stringify(slotKeys));
   const recipientHash = hashValue(String(email || "").trim().toLowerCase());
-  const logical = [churchId, scheduleId, memberId, purpose, "email", recipientHash, coverageHash].join("|");
+  const logical = [churchId, scheduleId, memberId, purpose, ...(operationId ? [operationId] : []),
+    "email", recipientHash, coverageHash].join("|");
   const idempotencyKey = hashValue(logical);
   return {
     intentId: hashValue(`${churchId}|notification-intent|${idempotencyKey}`),
@@ -178,7 +179,7 @@ export const rearmSuppressedScheduleAssignmentEmailForManual = async ({ db, ref,
 /** Atomically claim the message intent and every assignment slot it covers. */
 export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, actionClaimToken = null,
   coverageRows, recipientId, claimToken, timestamp, now = () => new Date(), leaseMs = 5 * 60_000,
-  allowKnownFailedRetry = false }) => db.runTransaction(async (transaction) => {
+  allowKnownFailedRetry = false, allowPreviouslyAccepted = false }) => db.runTransaction(async (transaction) => {
   const [intentSnapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
     transaction.get(ref),
     actionRef ? transaction.get(actionRef) : Promise.resolve(null),
@@ -217,7 +218,11 @@ export const claimScheduleAssignmentEmail = async ({ db, ref, actionRef = null, 
   const sendRows = [];
   for (let index = 0; index < coverageRows.length; index += 1) {
     const row = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : null;
-    if (isScheduleAssignmentCoverageAcceptedForChannel(row, recipientId, "email")) continue;
+    const acceptedByThisIntent = Array.isArray(row?.acceptedReceipts) &&
+      row.acceptedReceipts.some((receipt) => receipt?.intentId === ref.id && receipt?.channel === "email" &&
+        (!receipt.recipientId || receipt.recipientId === recipientId));
+    if (acceptedByThisIntent || !allowPreviouslyAccepted &&
+        isScheduleAssignmentCoverageAcceptedForChannel(row, recipientId, "email")) continue;
     if (row?.status === "sending") {
       const expiresAt = Date.parse(row.sendLeaseExpiresAt || "");
       if (Number.isFinite(expiresAt) && expiresAt > now().getTime()) {
@@ -303,11 +308,12 @@ export const acceptScheduleAssignmentEmail = async ({ db, ref, coverageRows, rec
   { merge: true });
   for (let index = 0; index < coverageRows.length; index += 1) {
     const current = coverageSnapshots[index].exists ? coverageSnapshots[index].data() : {};
+    const communicationContent = scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]);
     const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current, recipientId,
-      channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
+      channel: intent.channel || "email", purpose: communicationContent?.purpose || intent.intentType || "schedule_assignment_email_notification",
       event: coverageRows[index].event || "schedule.assigned", intentId: ref.id,
       attemptId: intent.attemptId || "", providerMessageId, acceptedAt,
-      communicationContent: scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]) });
+      communicationContent });
     transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
       ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
       ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),
@@ -363,11 +369,12 @@ export const acceptLateScheduleAssignmentEmailReceipt = async ({ db, ref, covera
         (current.event && current.event !== (coverageRows[index].event || current.event)) ||
         (current.recipientId || current.memberId) && (current.recipientId || current.memberId) !== recipientId ||
         current.assignmentGeneration && current.assignmentGeneration !== coverageRows[index].assignmentGeneration)) continue;
+    const communicationContent = scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]);
     const acceptedEvidence = acceptedScheduleAssignmentCoveragePatch({ current: current || {}, recipientId,
-      channel: intent.channel || "email", purpose: intent.intentType || "schedule_assignment_email_notification",
+      channel: intent.channel || "email", purpose: communicationContent?.purpose || intent.intentType || "schedule_assignment_email_notification",
       event: coverageRows[index].event || current?.event || "schedule.assigned", intentId: ref.id,
       attemptId: intent.attemptId || "", providerMessageId, acceptedAt,
-      communicationContent: scheduleCommunicationContentForCoverage(intent.communicationContentSnapshot, coverageRows[index]) });
+      communicationContent });
     transaction.set(coverageRows[index].ref, { ...acceptedEvidence, recipientId,
       ...(coverageRows[index].logicalOccurrenceId ? { logicalOccurrenceId: coverageRows[index].logicalOccurrenceId } : {}),
       ...(coverageRows[index].positionId ? { positionId: coverageRows[index].positionId } : {}),

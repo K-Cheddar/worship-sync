@@ -2,61 +2,49 @@
 
 ## Status
 
-**INCOMPLETE.** This record captures prerequisite reconciliation corrections only. The requested explicit confirmation and durable email/SMS delivery workflow is not implemented. Do not treat this phase as complete or production-ready.
+**Implementation status: INCOMPLETE.** The functional workflow is implemented: authorized leaders can review an exact published-schedule change scope, explicitly confirm one channel, leave the page, and recover operation progress while the existing email or SMS infrastructure processes the work. Provider acceptance updates the applicable communicated state; review and queueing do not. The required full client-suite gate has one reproducible failure in an untouched public portal test, so Phase 3C.3 cannot be declared complete yet. This does not mark the broader Phase 3 or production rollout complete.
 
-Work began on `in-progress-3` at reviewed reference commit `f6160f1b0fc97afffe292c1d69514a1f83f61734`.
-
-## Goal and authorization
-
-The December 9, 2026 product-owner request authorizes leaders to review schedule changes, select recipients and one channel, inspect personalized content, explicitly confirm delivery, close the review while work continues, and later recover and monitor durable operations. Existing email and SMS infrastructure must be extended; no independent delivery service or communication ledger is authorized.
-
-Supported intended purposes are new assignments, changed responsibilities or positions, changed service dates/times, supported material assignment details, and removed assignments. New assignments reuse initial-notification purpose and coverage. Updates and removals use distinct purpose identities. Service cancellation remains unsupported without authoritative saved cancellation evidence. Combined-channel sending, automatic edit notifications, free-form messages, broad resend, permanent mark-as-communicated, Phase 4, production deployment, backfill, index deployment, and live provider use remain out of scope.
+Work continued on `in-progress-3` from the product-owner supplied reference commit `fd4ea28c3ae0f43b389988420ade26c4dc63412f`.
 
 ## Before behavior
 
-The Schedule updates panel supports read-only review and a five-minute signed preview. Preparing a review sends nothing. No confirmation or schedule-change dispatch endpoint exists. Existing durable manual email actions, schedule SMS batches, notification intents, attempts, provider receipts, claims, and callbacks support their existing purposes only.
+Leaders could inspect a signed, short-lived preview of changes to a published schedule, but confirmation and durable schedule-change delivery were missing. Email and SMS workflows handled initial published assignments and other existing purposes only. Accepted schedule-change messages could not advance purpose-specific communicated evidence or close the corresponding proposals.
 
-Historical removal proposals could lose assignment identity when communicated content was unknown. Uncertain assignment delivery could disappear from review when the current schedule returned to baseline. Identical restored responsibilities could be treated as new solely because canonical delivery generation changed.
+## After behavior
 
-## Corrections implemented
+The leader chooses eligible recipients and exactly one channel, inspects the personalized content and reviewed changes, and explicitly confirms. Confirmation revalidates the signed review, actor, church/team/schedule scope, current permission, publication state, destination, eligibility, content, responsibility identity, and existing pending, accepted, or uncertain evidence. The deterministic operation is written transactionally. A repeated confirmation recovers the same operation, including after a lost response; the signed preview cannot be reused after expiry to create new work. The approved scope is never expanded.
 
-1. **Historical removal identity and wording.** Removal proposals now retain recipient, occurrence, cell, and available assignment generation in their difference content and fingerprint even when exact previous message content is unknown. When verified assignment facts are available, email/SMS wording identifies the service and responsibility without claiming an unknown prior value. Multiple removals remain independently identified. A removal with an incomplete recipient/occurrence/cell identity is blocked as `investigation_required` and shown as not ready for a message.
-2. **Uncertain removed assignments.** Pending and uncertain assignment coverage is considered for removal review even when there are no current assignments and no publication difference. It remains blocked as queued or uncertain and never becomes an automatic cancellation or duplicate initial message.
-3. **Responsibility versus generation.** An identical accepted responsibility in the same occurrence can resolve a restored responsibility after its generation changes. This is reconciliation only: accepted initial delivery coverage remains attached to the original generation. Accepted removals still allow a restored responsibility to require new communication; different occurrences remain separate.
+Email is an operation in the existing durable manual schedule-email processor and shares its claims, leases, per-recipient revalidation, provider idempotency, retries, acceptance handling, and 12-recipient live-run budget. SMS uses the existing notification batch, intents, attempts, provider readiness and callback paths, consent/STOP rules, provider idempotency, retry, and uncertainty safeguards. Both paths use existing secure volunteer schedule/response-link generation; removals do not offer obsolete confirm/decline actions. No new worker service or communication ledger was introduced.
+
+Progress and recipient outcomes are saved with the operation and can be reopened or refreshed from the existing Schedule updates panel after leaving it. Outcomes distinguish accepted, queued, failed, suppressed, and uncertain states. Phone numbers and other unnecessary contact details are omitted from operation history responses.
+
+Only authoritative provider acceptance advances communicated evidence. Accepted email and SMS record the actual dispatched content and purpose-specific fingerprint/receipt against the exact reviewed responsibility. Accepted updates resolve only their applicable proposals; a removal resolves the matching old responsibility without creating a service cancellation. Position and assignment changes supersede the correct previous responsibility. Schedule reversals can become new proposals. Late receipts cannot replace newer accepted state, and partial success is assignment-specific. Uncertain outcomes remain protected across channels and assignment generations. Initial delivery and change delivery share the existing per-assignment fence to prevent duplicate applicable initial notifications.
 
 ## Architecture and compatibility
 
-These changes extend `scheduleChangeCommunicationReview.js` and pass the immutable publication baseline's assignment facts into reconciliation. No collections, provider paths, API routes, indexes, delivery budgets, worker invocations, retry behavior, or persisted schedule shapes were added or changed. The client API type now represents the investigation-required state, and the review panel explains that history must be checked before preparing a removal message.
+The implementation extends `scheduleChangeCommunicationReview.js`, `scheduleCommunicatedState.js`, the existing manual schedule email action/processor, and the existing SMS batch/intent/attempt/callback pipeline. Schedule-change operations use the existing `teamSchedulingActions` collection; SMS uses existing `notificationBatches` and `notificationIntents`. The new Firestore index definitions are in `firestore.indexes.json`; index deployment remains an operations step and was not performed. The existing scheduling processor entry point/configuration remains the worker mechanism; no separate service was added.
 
-Existing initial email/SMS, automatic publication notifications, consent and STOP handling, response links, replacement invitations, reminders, claims, retries, provider idempotency, and rollout restrictions remain intentionally unchanged.
+Assignment removal is supported only when historical recipient, occurrence, and cell identity can be established. Incomplete historical identity requires investigation and cannot be sent. Service cancellation remains unsupported without authoritative saved cancellation evidence. Automatic edit-triggered notifications, combined-channel sending, broad resends, permanent mark-as-communicated, backfill, production access, live provider messages, index deployment, and production deployment remain out of scope.
 
-## Delivery work still required
-
-- Implement confirmation by recomputing authoritative review scope and validating signed token integrity/expiry, actor, tenant, schedule/team ownership, permissions, destinations, eligibility, content, current publication/archive state, and overlapping accepted/pending/uncertain work.
-- Persist one deterministic, actor- and scope-bound operation transactionally; recover committed operations after a lost HTTP response and reject expired tokens for new work.
-- Extend durable manual schedule email processing and durable SMS batch/intent processing, sharing existing bounded budgets and provider safeguards. Automatic scheduling notification settings must not become a prerequisite for manually authorized updates.
-- Revalidate each approved responsibility immediately before dispatch. Do not expand the selected scope or bypass an uncertain provider attempt with a new idempotency key.
-- Generate only the appropriate dispatch-time secure schedule/response links. Updates must preserve existing response semantics; removals must not expose obsolete confirm/decline actions.
-- Persist exact dispatched content and purpose-specific responsibility evidence. Advance communicated state only on provider acceptance, preserving order, late receipts, uncertainty, partial outcomes, and removal/restoration semantics.
-- Resolve accepted proposals, preserve queued/failed/suppressed/uncertain distinctions, and expose bounded operation discovery, status recovery, progress, and recipient outcomes in the existing review panel.
-- Add isolated provider-rendering, API authorization/recovery/concurrency, Firestore claims/acceptance/recovery, shared-budget, permission-revocation, overlap, partial-success, late-acceptance, and leader UI tests.
-- Document production worker invocation/configuration/index prerequisites without enabling them or using live services.
-
-No service cancellation message is supported. The current service model does not supply authoritative saved cancellation evidence to this workflow. This phase must not redesign recurring-service propagation.
+Existing initial schedule notifications, manual sends, publication behavior, response links, consent and STOP handling, replacement invitations, reminders, claims, retries, provider idempotency, callbacks, and rollout restrictions remain unchanged except for the explicit schedule-change purpose extensions and acceptance reconciliation described above.
 
 ## Verification
 
-Development checks run for the implemented corrections:
+- `npm.cmd run checks`: server suite passed (1,740 passed, 165 skipped, 0 failed). Client suite had 10,438 passed and 1 failed. The failure is `client/src/public/PublicApp.portal.test.tsx`, “opens the unified My Schedule from the accountless availability URL”; the accountless URL remains on loading and does not issue the expected `/schedule` fetch. The same test fails when run alone with `npm.cmd test --prefix client -- --runInBand --runTestsByPath src/public/PublicApp.portal.test.tsx -t "opens the unified My Schedule from the accountless availability URL"`. The failing test and its production component are untouched by this change.
+- `npm.cmd run test:server:emulator` with the loopback Firestore emulator: 1,496 passed, 418 skipped, 0 failed (1,914 total). The focused integration `published schedule email prepares durably, groups private assignments, reconciles manual sends, and is idempotent` passed within this suite; delivery used isolated fake providers.
+- `npm.cmd run test:e2e:schedule-change-review --prefix client`: passed at 360, 390, 768, 1024, 1280, and 1920px. Recipient selection, channel-specific previews, stale refresh, exclusions, pending/addressed states, keyboard focus, limited access, and no-dispatch preparation were verified.
+- `npm.cmd run lint:check --prefix client`: passed.
+- `npm.cmd run type-check --prefix client`: passed.
+- `npm.cmd run build --prefix client`: passed. Vite emitted existing dynamic/static import and large-chunk advisories.
+- `node --check` on changed JavaScript modules and the browser test: passed. `firestore.indexes.json` and the updated release-note JSON parsed successfully. `git diff --check`: passed (Git reported line-ending normalization warnings only).
+- `client/src/pages/Teams/schedule/ScheduleChangeSummaryPanel.test.tsx`: focused suite passed, 11 tests.
 
-- `node --test server/scheduleChangeCommunicationReview.test.js server/teamScheduleChangeTracking.test.js` — **34 passed, 0 failed**.
-- `npm.cmd test --prefix client -- --runInBand --runTestsByPath src/pages/Teams/schedule/ScheduleChangeSummaryPanel.test.tsx` — **1 suite, 10 tests passed**.
-- `node --check server/scheduleChangeCommunicationReview.js` and `node --check server/teamsAuthHandlers.js` — passed.
-- `npm.cmd run lint:check --prefix client` — passed.
-- `npm.cmd run type-check --prefix client` — passed.
-- `git diff --check` — passed; Git reported only the checkout's LF-to-CRLF normalization warnings.
+No production Firestore, real provider, production credential, backfill, deployed index, production deployment, or production-readiness verification was used or performed.
 
-These checks verify prerequisite reconciliation changes only. No full offline server, client, or Firestore emulator suite was run for this partial implementation. No browser fixture, authenticated application, production Firestore, live provider, production credential, deployment, or production readiness verification was performed.
+## Release note
+
+Updated the existing unreleased **Review published schedule changes** product note to cover explicit sending and follow-up progress. No duplicate release fragment was added.
 
 ## Completion decision
 
-Phase 3C.3 is **not complete**. The explicit authorization workflow, durable dispatch, response-link substitution, acceptance evidence, proposal resolution, operation tracking, required integration verification, and production prerequisites remain unimplemented. Phase 3C as a whole cannot be declared complete.
+The functional implementation milestones are complete, but overall Phase 3C.3 status remains **INCOMPLETE** until the required full client suite passes. The public portal failure is outside this change's scope and must be resolved or otherwise addressed before rerunning that gate. This decision applies to implementation and offline verification only; the required Firestore indexes still need the normal reviewed deployment before production rollout.

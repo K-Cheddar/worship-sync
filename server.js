@@ -1614,6 +1614,22 @@ app.post(
   "/api/churches/:churchId/team-schedules/:scheduleId/changes/review",
   authHandlers.prepareTeamScheduleChangeReview,
 );
+app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/confirm",
+  authHandlers.confirmTeamScheduleChangeReview,
+);
+app.post(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/operations/recover",
+  authHandlers.recoverTeamScheduleChangeOperation,
+);
+app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/operations",
+  authHandlers.getTeamScheduleChangeOperations,
+);
+app.get(
+  "/api/churches/:churchId/team-schedules/:scheduleId/changes/operations/:operationId",
+  authHandlers.getTeamScheduleChangeOperation,
+);
 app.get(
   "/api/churches/:churchId/team-schedules/:scheduleId/email-operations",
   authHandlers.getTeamScheduleEmailOperations,
