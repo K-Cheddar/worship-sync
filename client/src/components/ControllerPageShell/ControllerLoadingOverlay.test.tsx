@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import BootstrapLoadingScreen from "../BootstrapLoadingScreen";
 import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
 import { SLOW_STARTUP_MESSAGE_DELAY_MS } from "../../constants";
+import { ControllerInfoContext } from "../../context/controllerInfo";
 import type { ControllerStartupInfo } from "../../context/controllerInfo";
 
 const makeStartupInfo = (
@@ -62,6 +63,95 @@ describe("ControllerLoadingOverlay", () => {
       "Not yet measurable",
     );
     expect(screen.queryByText(/Database sync: 0%/)).toBeNull();
+  });
+
+  it("shows the recovery status without inventing replication progress", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: { status: "optimizing" },
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "optimizing-offline-content" })}
+          connectionStatus={{ status: "connecting", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent(
+      "Optimizing offline content",
+    );
+    expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent(
+      "WorshipSync is refreshing your local content database to improve performance.",
+    );
+    expect(screen.queryByText(/Database sync:/)).toBeNull();
+  });
+
+  it("offers retry when a recovery is deferred", async () => {
+    const retryContentDatabaseRecovery = jest.fn().mockResolvedValue(undefined);
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          reason: "multiple-contexts",
+          message: "Another WorshipSync session is using this church. Close the other sessions, then retry.",
+        },
+        retryContentDatabaseRecovery,
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    expect(retryContentDatabaseRecovery).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not offer retry when the completed replacement is missing", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          reason: "replacement-missing-after-cutover",
+          message: "WorshipSync couldn't find the recovered local database. It has kept the retained database untouched. Contact support before retrying or clearing this browser's data.",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={null}
+          startupInfo={makeStartupInfo()}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByText(/couldn't find the recovered local database/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry recovery" })).toBeNull();
+  });
+
+  it("offers retry after a diagnostic startup paused a pending recovery", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          reason: "recovery-disabled-after-deferral",
+          message: "Recovery is currently disabled for this church. Your existing local content remains available, but synchronization is paused until recovery is re-enabled.",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("synchronization is paused");
+    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeInTheDocument();
   });
 
   it("keeps valid progress visible during slow startup", () => {

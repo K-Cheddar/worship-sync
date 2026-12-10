@@ -68,4 +68,22 @@ describe("ControllerPageShell thumbnail preview state", () => {
     expect(interactionLayer).not.toHaveAttribute("inert");
     expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
   });
+
+  it("keeps controller interactions disabled while offline content is optimizing", () => {
+    render(
+      <ControllerPageShell
+        dbProgress={100}
+        startupInfo={{
+          stage: "optimizing-offline-content",
+          startedAt: Date.now(),
+          lastMeaningfulActivityAt: Date.now(),
+          failure: null,
+        }}
+      >
+        <div>Controller content</div>
+      </ControllerPageShell>,
+    );
+
+    expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+  });
 });

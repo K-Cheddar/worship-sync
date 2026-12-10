@@ -1,0 +1,7 @@
+{
+  "id": "automatic-local-content-recovery",
+  "date": "2026-12-09",
+  "type": "improved",
+  "title": "More reliable offline content",
+  "description": "WorshipSync checks local content automatically and safely rebuilds a replica when verified revision metadata is pathological, while retaining the original and protecting saved changes."
+}
