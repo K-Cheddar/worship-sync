@@ -53,7 +53,7 @@ const verifiedConfig = (overrides = {}) => {
     senderPoolPhoneNumbers: [value.senderPhoneNumber],
     configurationFingerprint: churchMessagingConfigurationFingerprint(value),
     configRevision: value.configRevision,
-    inboundCallbackUrl: "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound",
+    inboundCallbackUrl: "https://worshipsync.net/api/webhooks/twilio/sms-inbound",
     inboundCallbackVerified: true,
   };
   return value;
@@ -417,8 +417,8 @@ test("Twilio target accounts and webhook signing tokens are explicitly account s
     TWILIO_ACCOUNT_SID: parentSid,
     TWILIO_AUTH_TOKEN: "parent-auth-token",
     TWILIO_WEBHOOK_AUTH_TOKENS_JSON: JSON.stringify({ [churchSid]: "church-auth-token" }),
-    TWILIO_INBOUND_CALLBACK_URL: "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound",
-    TWILIO_STATUS_CALLBACK_URL: "https://www.worshipsync.net/api/webhooks/twilio/sms-status",
+    TWILIO_INBOUND_CALLBACK_URL: "https://worshipsync.net/api/webhooks/twilio/sms-inbound",
+    TWILIO_STATUS_CALLBACK_URL: "https://worshipsync.net/api/webhooks/twilio/sms-status",
   };
   assert.equal(resolveTwilioWebhookAuthToken({ accountSid: churchSid, env }), "church-auth-token");
   assert.equal(resolveTwilioWebhookAuthToken({ accountSid: parentSid, env }), "parent-auth-token");

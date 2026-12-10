@@ -5,8 +5,8 @@ export const TEST_TWILIO_CHURCH_ACCOUNT_SID = `AC${"b".repeat(32)}`;
 export const TEST_TWILIO_MESSAGING_SERVICE_SID = `MG${"c".repeat(32)}`;
 export const TEST_TWILIO_CHURCH_AUTH_TOKEN = "test-church-token";
 export const TEST_TWILIO_SENDER_PHONE_NUMBER = "+14155550999";
-export const TEST_TWILIO_INBOUND_CALLBACK_URL = "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound";
-export const TEST_TWILIO_STATUS_CALLBACK_URL = "https://www.worshipsync.net/api/webhooks/twilio/sms-status";
+export const TEST_TWILIO_INBOUND_CALLBACK_URL = "https://worshipsync.net/api/webhooks/twilio/sms-inbound";
+export const TEST_TWILIO_STATUS_CALLBACK_URL = "https://worshipsync.net/api/webhooks/twilio/sms-status";
 
 export const configureTwilioTestEnvironment = () => {
   process.env.TWILIO_ACCOUNT_SID = TEST_TWILIO_PARENT_ACCOUNT_SID;

@@ -14,8 +14,8 @@ const parentSid = `AC${"a".repeat(32)}`;
 const churchSid = `AC${"b".repeat(32)}`;
 const serviceSid = `MG${"c".repeat(32)}`;
 const sender = "+14155550999";
-const inboundUrl = "https://www.worshipsync.net/api/webhooks/twilio/sms-inbound";
-const statusUrl = "https://www.worshipsync.net/api/webhooks/twilio/sms-status";
+const inboundUrl = "https://worshipsync.net/api/webhooks/twilio/sms-inbound";
+const statusUrl = "https://worshipsync.net/api/webhooks/twilio/sms-status";
 const env = {
   NODE_ENV: "production",
   TWILIO_ACCOUNT_SID: parentSid,
@@ -38,22 +38,40 @@ const config = (overrides = {}) => ({
   ...overrides,
 });
 
-const providerClient = ({ accountStatus = "active", serviceAccountSid = churchSid, pool = [sender], serviceUrl = inboundUrl } = {}) =>
-  (parentAccount, authToken, options) => {
-    assert.equal(parentAccount, parentSid);
-    assert.equal(authToken, "parent-secret");
-    assert.deepEqual(options, { accountSid: churchSid });
+const providerClient = ({
+  targetAccountSid = churchSid,
+  accountStatus = "active",
+  numberAccountSid = targetAccountSid,
+  serviceAccountSid = targetAccountSid,
+  pool = [sender],
+  serviceUrl = inboundUrl,
+  acceptedServiceTokens = targetAccountSid === parentSid ? ["parent-secret"] : ["church-secret"],
+} = {}) => {
+  const factoryCalls = [];
+  const clientFactory = (credentialAccountSid, authToken, options) => {
+    factoryCalls.push({ credentialAccountSid, authToken, options });
+    const parentV2010Auth = credentialAccountSid === parentSid && authToken === "parent-secret" &&
+      (targetAccountSid === parentSid ? !options?.accountSid : options?.accountSid === targetAccountSid);
+    const serviceAuth = credentialAccountSid === targetAccountSid && acceptedServiceTokens.includes(authToken);
+    const unauthorized = async () => {
+      throw Object.assign(new Error("Twilio rejected test credentials"), { status: 401, code: 20003 });
+    };
+    const serviceRequest = (callback) => serviceAuth ? callback() : unauthorized();
     return {
       api: { v2010: { accounts: (accountSid) => ({
-        fetch: async () => ({ sid: accountSid, status: accountStatus }),
-        incomingPhoneNumbers: { list: async () => [{ phoneNumber: sender, accountSid, smsUrl: inboundUrl, smsMethod: "POST" }] },
+        fetch: async () => parentV2010Auth ? { sid: accountSid, status: accountStatus } : unauthorized(),
+        incomingPhoneNumbers: { list: async () => parentV2010Auth
+          ? [{ phoneNumber: sender, accountSid: numberAccountSid, smsUrl: inboundUrl, smsMethod: "POST" }]
+          : unauthorized() },
       }) } },
       messaging: { v1: { services: (sid) => ({
-        fetch: async () => ({ sid, accountSid: serviceAccountSid, inboundRequestUrl: serviceUrl, inboundMethod: "POST" }),
-        phoneNumbers: { list: async () => pool.map((phoneNumber) => ({ phoneNumber })) },
+        fetch: async () => serviceRequest(() => ({ sid, accountSid: serviceAccountSid, inboundRequestUrl: serviceUrl, inboundMethod: "POST" })),
+        phoneNumbers: { list: async () => serviceRequest(() => pool.map((phoneNumber) => ({ phoneNumber }))) },
       }) } },
     };
   };
+  return { clientFactory, factoryCalls };
+};
 
 const fakeDb = (seed = {}) => {
   const docs = new Map(Object.entries(seed));
@@ -85,7 +103,8 @@ const fakeDb = (seed = {}) => {
 
 test("verification checks account, dedicated number, single-sender service pool and inbound callback read-only", async () => {
   const raw = config();
-  const verification = await verifyTwilioChurchMessagingConfiguration({ config: raw, env, clientFactory: providerClient() });
+  const provider = providerClient();
+  const verification = await verifyTwilioChurchMessagingConfiguration({ config: raw, env, clientFactory: provider.clientFactory });
   assert.equal(verification.status, "verified");
   assert.equal(verification.accountSid, churchSid);
   assert.equal(verification.senderPhoneNumber, sender);
@@ -93,20 +112,83 @@ test("verification checks account, dedicated number, single-sender service pool 
   assert.equal(verification.inboundCallbackUrl, inboundUrl);
   assert.equal(verification.inboundCallbackVerified, true);
   assert.doesNotMatch(JSON.stringify(verification), /secret|authToken/i);
+  assert.deepEqual(provider.factoryCalls, [
+    { credentialAccountSid: parentSid, authToken: "parent-secret", options: { accountSid: churchSid } },
+    { credentialAccountSid: churchSid, authToken: "church-secret", options: undefined },
+  ]);
+});
+
+test("parent-account configuration verification uses parent credentials for both Twilio APIs", async () => {
+  const parentConfig = config({ twilioAccountSid: parentSid });
+  const provider = providerClient({ targetAccountSid: parentSid, serviceAccountSid: parentSid });
+  const verification = await verifyTwilioChurchMessagingConfiguration({
+    config: parentConfig,
+    env: { ...env, TWILIO_WEBHOOK_AUTH_TOKENS_JSON: "{}" },
+    clientFactory: provider.clientFactory,
+  });
+  assert.equal(verification.accountSid, parentSid);
+  assert.deepEqual(provider.factoryCalls, [
+    { credentialAccountSid: parentSid, authToken: "parent-secret", options: {} },
+  ]);
+});
+
+test("subaccount Messaging Service verification rejects missing and incorrect account credentials", async () => {
+  const missingCredentials = providerClient();
+  await assert.rejects(verifyTwilioChurchMessagingConfiguration({
+    config: config(),
+    env: { ...env, TWILIO_WEBHOOK_AUTH_TOKENS_JSON: "{}" },
+    clientFactory: missingCredentials.clientFactory,
+  }), /credentials for this Twilio Messaging Service account are not configured/i);
+  assert.deepEqual(missingCredentials.factoryCalls, [], "missing subaccount credentials fail before any Twilio request");
+
+  const wrongCredentials = providerClient({ acceptedServiceTokens: ["valid-church-token"] });
+  await assert.rejects(verifyTwilioChurchMessagingConfiguration({
+    config: config(),
+    env: { ...env, TWILIO_WEBHOOK_AUTH_TOKENS_JSON: JSON.stringify({ [churchSid]: "wrong-church-token" }) },
+    clientFactory: wrongCredentials.clientFactory,
+  }), (error) => {
+    assert.match(error.message, /rejected the configured credentials/i);
+    assert.doesNotMatch(error.message, /wrong-church-token|parent-secret/);
+    return true;
+  });
+  assert.deepEqual(wrongCredentials.factoryCalls.map(({ credentialAccountSid, authToken }) => [credentialAccountSid, authToken]), [
+    [parentSid, "parent-secret"], [churchSid, "wrong-church-token"],
+  ]);
+});
+
+test("Messaging Service verification preserves same-account token rotation fallback", async () => {
+  const provider = providerClient({ acceptedServiceTokens: ["new-church-token"] });
+  const rotationEnv = {
+    ...env,
+    TWILIO_WEBHOOK_AUTH_TOKENS_JSON: JSON.stringify({ [churchSid]: ["old-church-token", "new-church-token"] }),
+  };
+  const verification = await verifyTwilioChurchMessagingConfiguration({
+    config: config(), env: rotationEnv, clientFactory: provider.clientFactory,
+  });
+  assert.equal(verification.status, "verified");
+  assert.deepEqual(provider.factoryCalls.map(({ credentialAccountSid, authToken }) => [credentialAccountSid, authToken]), [
+    [parentSid, "parent-secret"], [churchSid, "old-church-token"], [churchSid, "new-church-token"],
+  ]);
 });
 
 test("verification rejects foreign accounts, extra senders, and changed inbound callbacks", async () => {
   await assert.rejects(verifyTwilioChurchMessagingConfiguration({
-    config: config(), env, clientFactory: providerClient({ serviceAccountSid: parentSid }),
+    config: config(), env, clientFactory: providerClient({ serviceAccountSid: parentSid }).clientFactory,
   }), /does not belong/i);
   await assert.rejects(verifyTwilioChurchMessagingConfiguration({
-    config: config(), env, clientFactory: providerClient({ pool: [sender, "+14155550888"] }),
+    config: config(), env, clientFactory: providerClient({ pool: [sender, "+14155550888"] }).clientFactory,
   }), /sender pool must contain only/i);
   await assert.rejects(verifyTwilioChurchMessagingConfiguration({
-    config: config(), env, clientFactory: providerClient({ serviceUrl: "https://attacker.test/inbound" }),
+    config: config(), env, clientFactory: providerClient({ numberAccountSid: parentSid }).clientFactory,
+  }), /not assigned to the configured Twilio account/i);
+  await assert.rejects(verifyTwilioChurchMessagingConfiguration({
+    config: config(), env, clientFactory: providerClient({ numberAccountSid: "" }).clientFactory,
+  }), /not assigned to the configured Twilio account/i);
+  await assert.rejects(verifyTwilioChurchMessagingConfiguration({
+    config: config(), env, clientFactory: providerClient({ serviceUrl: "https://attacker.test/inbound" }).clientFactory,
   }), /inbound callback must match/i);
   await assert.rejects(verifyTwilioChurchMessagingConfiguration({
-    config: config(), env: { ...env, TWILIO_INBOUND_CALLBACK_URL: "http://localhost/inbound" }, clientFactory: providerClient(),
+    config: config(), env: { ...env, TWILIO_INBOUND_CALLBACK_URL: "http://localhost/inbound" }, clientFactory: providerClient().clientFactory,
   }), /public HTTPS URL/i);
 });
 
@@ -142,7 +224,7 @@ test("configuration writes are revision checked, exclusive and invalidate verifi
 
 test("verification writes only when the checked revision and identity still match", async () => {
   const original = config();
-  const verification = await verifyTwilioChurchMessagingConfiguration({ config: original, env, clientFactory: providerClient() });
+  const verification = await verifyTwilioChurchMessagingConfiguration({ config: original, env, clientFactory: providerClient().clientFactory });
   const db = fakeDb({ "churchMessagingConfigs:church-1": original });
   const saved = await recordChurchMessagingProviderVerification({
     db, churchId: "church-1", expectedRevision: 4, verification, actor: "operator@example.test",

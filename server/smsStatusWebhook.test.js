@@ -26,7 +26,7 @@ const createResponse = () => ({
   },
 });
 
-const createHandler = ({ valid = true, attempt } = {}) => {
+const createHandler = ({ valid = true, attempt, authTokens = ["account-a-token"] } = {}) => {
   let saved = null;
   const handler = createSmsStatusWebhookHandler({
     getDoc: async () => attempt ? { ...attempt } : null,
@@ -36,10 +36,10 @@ const createHandler = ({ valid = true, attempt } = {}) => {
       Object.assign(attempt, update);
     },
     nowIso: () => "2026-09-23T12:00:00.000Z",
-    validateSignature: () => valid,
+    validateSignature: ({ authToken, signature }) => valid && signature === `signed:${authToken}`,
     normalizeStatus: (value) => String(value || "").toLowerCase(),
     getCallbackUrl: () => "https://example.test/api/webhooks/twilio/sms-status",
-    getAuthToken: () => "token",
+    getAuthTokensForAccount: (incomingAccountSid) => incomingAccountSid === accountSid ? authTokens : [],
   });
   return { handler, getSaved: () => saved };
 };
@@ -62,7 +62,7 @@ test("status webhook is idempotent and does not regress delivered", async () => 
     },
   });
   const req = {
-    headers: { "x-twilio-signature": "valid" },
+    headers: { "x-twilio-signature": "signed:account-a-token" },
       body: { AccountSid: accountSid, From: senderPhoneNumber, To: recipientPhoneNumber, MessageSid: "SM123", MessageStatus: "sent" },
   };
   const first = createResponse();
@@ -87,7 +87,7 @@ test("status webhook advances a matching attempt", async () => {
   const res = createResponse();
   await handler(
     {
-      headers: { "x-twilio-signature": "valid" },
+      headers: { "x-twilio-signature": "signed:account-a-token" },
       body: { AccountSid: accountSid, From: senderPhoneNumber, To: recipientPhoneNumber, MessageSid: "SM123", MessageStatus: "delivered" },
     },
     res,
@@ -114,7 +114,7 @@ test("status webhook ignores a mismatched account, sender, recipient, or service
   ]) {
     const res = createResponse();
     await handler({
-      headers: { "x-twilio-signature": "valid" },
+      headers: { "x-twilio-signature": "signed:account-a-token" },
       body: {
         AccountSid: accountSid,
         From: senderPhoneNumber,
@@ -125,9 +125,34 @@ test("status webhook ignores a mismatched account, sender, recipient, or service
         ...patch,
       },
     }, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(res.payload.ignored, true);
+    assert.equal(res.statusCode, patch.AccountSid ? 403 : 200);
+    if (!patch.AccountSid) assert.equal(res.payload.ignored, true);
   }
   assert.equal(getSaved(), null);
+});
+
+test("status webhook validates against only the originating account token", async () => {
+  const { handler } = createHandler({ attempt: {
+    ...attemptIdentity,
+    attemptId: "attempt_1",
+    providerMessageId: "SM123",
+    status: "sent",
+  } });
+  const wrongAccountToken = createResponse();
+  await handler({
+    headers: { "x-twilio-signature": "signed:parent-account-token" },
+    body: { AccountSid: accountSid, From: senderPhoneNumber, To: recipientPhoneNumber,
+      MessageSid: "SM123", MessageStatus: "delivered" },
+  }, wrongAccountToken);
+  assert.equal(wrongAccountToken.statusCode, 403);
+
+  const correctAccountToken = createResponse();
+  await handler({
+    headers: { "x-twilio-signature": "signed:account-a-token" },
+    body: { AccountSid: accountSid, From: senderPhoneNumber, To: recipientPhoneNumber,
+      MessageSid: "SM123", MessageStatus: "delivered" },
+  }, correctAccountToken);
+  assert.equal(correctAccountToken.statusCode, 200);
+  assert.equal(correctAccountToken.payload.updated, true);
 });
 

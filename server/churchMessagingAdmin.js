@@ -10,6 +10,7 @@ import { normalizeUsPhoneNumber } from "./phoneNumber.js";
 import {
   resolveTwilioAccountConfiguration,
   resolveTwilioStatusCallbackUrl,
+  resolveTwilioWebhookAuthTokens,
 } from "./smsProvider.js";
 import { resolveTwilioInboundCallbackUrl } from "./smsInboundWebhook.js";
 
@@ -84,31 +85,78 @@ export const verifyTwilioChurchMessagingConfiguration = async ({
   if (!parentAccountSid || !parentAuthToken || targetAccountSid !== config.twilioAccountSid) {
     throw new Error("Primary Twilio credentials or the configured target account are not available on this server.");
   }
-  const client = clientFactory(parentAccountSid, parentAuthToken, {
-    ...(targetAccountSid !== parentAccountSid ? { accountSid: targetAccountSid } : {}),
-  });
-  const account = await client.api.v2010.accounts(targetAccountSid).fetch();
+  const subaccountMessagingAuthTokens = targetAccountSid === parentAccountSid
+    ? [parentAuthToken]
+    : resolveTwilioWebhookAuthTokens({ accountSid: targetAccountSid, env });
+  if (config.messagingServiceId && !subaccountMessagingAuthTokens.length) {
+    throw new Error("Credentials for this Twilio Messaging Service account are not configured on this server.");
+  }
+
+  let accountClient;
+  try {
+    accountClient = clientFactory(parentAccountSid, parentAuthToken, {
+      ...(targetAccountSid !== parentAccountSid ? { accountSid: targetAccountSid } : {}),
+    });
+  } catch {
+    throw new Error("The Twilio account verification client could not be initialized.");
+  }
+
+  let account;
+  try {
+    account = await accountClient.api.v2010.accounts(targetAccountSid).fetch();
+  } catch {
+    throw new Error("The configured Twilio account could not be verified.");
+  }
   if (String(account.sid || "") !== targetAccountSid || String(account.status || "").toLowerCase() !== "active") {
     throw new Error("The configured Twilio account is unavailable or inactive.");
   }
-  const numbers = await client.api.v2010.accounts(targetAccountSid).incomingPhoneNumbers.list({
-    phoneNumber: config.senderPhoneNumber,
-    limit: 2,
-  });
+
+  let numbers;
+  try {
+    numbers = await accountClient.api.v2010.accounts(targetAccountSid).incomingPhoneNumbers.list({
+      phoneNumber: config.senderPhoneNumber,
+      limit: 2,
+    });
+  } catch {
+    throw new Error("The dedicated Twilio sender could not be verified.");
+  }
   const matchingNumbers = (Array.isArray(numbers) ? numbers : []).filter((number) =>
     normalizeUsPhoneNumber(number.phoneNumber) === config.senderPhoneNumber);
-  if (matchingNumbers.length !== 1 || String(matchingNumbers[0]?.accountSid || targetAccountSid) !== targetAccountSid) {
+  if (matchingNumbers.length !== 1 || String(matchingNumbers[0]?.accountSid || "") !== targetAccountSid) {
     throw new Error("The dedicated sending number is not assigned to the configured Twilio account.");
   }
 
   const inboundCallbackUrl = resolveTwilioInboundCallbackUrl({ env });
   let senderPoolPhoneNumbers = [config.senderPhoneNumber];
   if (config.messagingServiceId) {
-    const service = await client.messaging.v1.services(config.messagingServiceId).fetch();
+    let service;
+    let senders;
+    // Parent credentials can target child v2010 resources, but the Messaging
+    // Services API is hosted on messaging.twilio.com and needs the account's
+    // own credentials. Keep the parent-authenticated client for v2010 above.
+    for (let tokenIndex = 0; tokenIndex < subaccountMessagingAuthTokens.length; tokenIndex += 1) {
+      const authToken = subaccountMessagingAuthTokens[tokenIndex];
+      try {
+        const messagingClient = targetAccountSid === parentAccountSid
+          ? accountClient
+          : clientFactory(targetAccountSid, authToken);
+        service = await messagingClient.messaging.v1.services(config.messagingServiceId).fetch();
+        senders = await messagingClient.messaging.v1.services(config.messagingServiceId).phoneNumbers.list({ limit: 20 });
+        break;
+      } catch (error) {
+        const authenticationRejected = error?.status === 401 || error?.status === 403 || Number(error?.code) === 20003;
+        if (authenticationRejected && tokenIndex + 1 < subaccountMessagingAuthTokens.length) continue;
+        throw new Error(authenticationRejected
+          ? "Twilio rejected the configured credentials for this Messaging Service account."
+          : "The configured Twilio Messaging Service could not be verified.");
+      }
+    }
+    if (!service || !Array.isArray(senders)) {
+      throw new Error("The configured Twilio Messaging Service could not be verified.");
+    }
     if (String(service.sid || "") !== config.messagingServiceId || String(service.accountSid || "") !== targetAccountSid) {
       throw new Error("The Messaging Service does not belong to the configured Twilio account.");
     }
-    const senders = await client.messaging.v1.services(config.messagingServiceId).phoneNumbers.list({ limit: 20 });
     senderPoolPhoneNumbers = (Array.isArray(senders) ? senders : [])
       .map((sender) => normalizeUsPhoneNumber(sender.phoneNumber))
       .filter(Boolean)
