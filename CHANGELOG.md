@@ -1,3 +1,17 @@
+# [2.56.0](https://github.com/K-Cheddar/worship-sync/compare/v2.55.0...v2.56.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* correct content database recovery generations ([fe5b235](https://github.com/K-Cheddar/worship-sync/commit/fe5b2353b0abfab0ebfc5e0c9a42535f7764dacc))
+* gate deferred recovery on saved content readiness ([4f39a49](https://github.com/K-Cheddar/worship-sync/commit/4f39a49c6da5808960e771d69b7d329322003bd4))
+* show recovery prerequisites while blocked ([5c27be5](https://github.com/K-Cheddar/worship-sync/commit/5c27be5bf765d75d3dd61348fb2c3babb1d4380d))
+
+
+### Features
+
+* refine content recovery health and progress ([95d2ffb](https://github.com/K-Cheddar/worship-sync/commit/95d2ffb34dd2c92f7d43e1ffcf66306a7b220eb8))
+
 # [2.55.0](https://github.com/K-Cheddar/worship-sync/compare/v2.54.1...v2.55.0) (2026-12-10)
 
 
