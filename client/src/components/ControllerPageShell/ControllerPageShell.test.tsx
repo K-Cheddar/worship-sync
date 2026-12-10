@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import ControllerPageShell from "./ControllerPageShell";
 import { useThumbnailPreviewMode } from "../../context/thumbnailPreviewMode";
+import { ControllerInfoContext } from "../../context/controllerInfo";
 
 jest.mock("../../containers/Toolbar/Toolbar", () => ({
   __esModule: true,
@@ -85,5 +86,31 @@ describe("ControllerPageShell thumbnail preview state", () => {
     );
 
     expect(screen.getByTestId("controller-interaction-layer")).toHaveAttribute("inert");
+  });
+
+  it("keeps the selected saved content interactive under a nonblocking deferred banner", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: true,
+          reason: "single-context-prerequisite",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerPageShell
+          dbProgress={null}
+          connectionStatus={{ status: "failed", retryCount: 0 }}
+        >
+          <div data-testid="controller-page-content">Controller content</div>
+        </ControllerPageShell>
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("controller-interaction-layer")).not.toHaveAttribute("inert");
+    expect(screen.getByTestId("controller-page-content")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Select Stream from toolbar" })).toBeEnabled();
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).not.toHaveClass("fixed");
   });
 });

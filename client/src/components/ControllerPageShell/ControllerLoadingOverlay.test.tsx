@@ -79,12 +79,155 @@ describe("ControllerLoadingOverlay", () => {
     );
 
     expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent(
-      "Optimizing offline content",
+      "Getting saved content ready",
     );
     expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent(
-      "WorshipSync is refreshing your local content database to improve performance.",
+      "Your saved content stays safely on this device while WorshipSync works.",
     );
     expect(screen.queryByText(/Database sync:/)).toBeNull();
+  });
+
+  it("shows the three recovery stages with measured counts or indeterminate download activity", () => {
+    const { rerender } = render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "optimizing",
+          progress: { stage: "checking", completed: 8, total: 40 },
+        },
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo()} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent("Checking saved content");
+    expect(screen.getByText("8 of 40")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "8");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuetext", "8 of 40 saved versions");
+
+    rerender(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "optimizing",
+          progress: { stage: "refreshing", downloadedCount: 27 },
+        },
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo()} />
+      </ControllerInfoContext.Provider>,
+    );
+    expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent("Refreshing saved content");
+    expect(screen.getByText("Downloaded 27 items from the server.")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).not.toHaveAttribute("aria-valuenow");
+
+    rerender(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "optimizing",
+          progress: { stage: "verifying", completed: 39, total: 40 },
+        },
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo()} />
+      </ControllerInfoContext.Provider>,
+    );
+    expect(screen.getByTestId("content-database-recovery-overlay")).toHaveTextContent("Verifying everything is ready");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "39");
+    expect(screen.getByText("39 of 40")).toBeInTheDocument();
+  });
+
+  it("keeps accessible saved content visible behind a compact banner and exposes read-only health details", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: true,
+          reason: "single-context-prerequisite",
+          message: "Close other windows sharing this storage.",
+          record: {
+            status: "deferred",
+            originalMetrics: {
+              documentCount: 1,
+              metadataBytes: 8_322_999,
+              nodeEntries: 136_916,
+              duplicateNodeEntries: 134_498,
+              complexDocumentCount: 1,
+            },
+          },
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={null} startupInfo={makeStartupInfo()} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).toBeInTheDocument();
+    expect(screen.queryByTestId("content-database-recovery-deferred")).toBeNull();
+    expect(screen.getAllByText(/windows sharing this storage/)).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Refresh content" })).toBeInTheDocument();
+    fireEvent.click(screen.getByText("More details"));
+    expect(screen.getByText(/134,498 repeated entries/)).toBeInTheDocument();
+    expect(screen.getByText(/single-context-prerequisite/)).toBeInTheDocument();
+  });
+
+  it("shows a brief success confirmation and then removes it", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "complete",
+          completedAt: Date.now(),
+        },
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByRole("status")).toHaveTextContent("Saved content is ready");
+    act(() => jest.advanceTimersByTime(4500));
+    expect(screen.queryByText(/Saved content is ready/)).toBeNull();
+  });
+
+  it("shows no recovery notice for a healthy installation after an app update", () => {
+    render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: { status: "healthy", savedContentAvailable: true },
+      } as never}>
+        <ControllerLoadingOverlay
+          dbProgress={100}
+          startupInfo={makeStartupInfo({ stage: "completed" })}
+          connectionStatus={{ status: "connected", retryCount: 0 }}
+        />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
+    expect(screen.queryByTestId("content-database-recovery-overlay")).toBeNull();
+    expect(screen.queryByTestId("controller-loading-overlay")).toBeNull();
+  });
+
+  it("removes the deferred banner after success and does not leave a permanent notice", () => {
+    const { rerender } = render(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: true,
+          reason: "single-context-prerequisite",
+        },
+        retryContentDatabaseRecovery: jest.fn(),
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).toBeInTheDocument();
+
+    rerender(
+      <ControllerInfoContext.Provider value={{
+        contentDatabaseRecovery: { status: "complete", completedAt: Date.now() },
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+    expect(screen.queryByTestId("content-database-recovery-deferred-banner")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Saved content is ready");
+    act(() => jest.advanceTimersByTime(4500));
+    expect(screen.queryByText(/Saved content is ready/)).toBeNull();
   });
 
   it("offers retry when a recovery is deferred", async () => {
@@ -106,7 +249,7 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh content" }));
     expect(retryContentDatabaseRecovery).toHaveBeenCalledTimes(1);
   });
 
@@ -128,10 +271,10 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
-    expect(screen.getByRole("button", { name: "Preparing retry…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh content" }));
+    expect(screen.getByRole("button", { name: "Getting ready…" })).toBeDisabled();
     await act(async () => resolveRetry(false));
-    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Refresh content" })).toBeEnabled();
   });
 
   it("keeps retry pending when the provider is reloading", async () => {
@@ -149,9 +292,9 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh content" }));
     await waitFor(() => expect(retryContentDatabaseRecovery).toHaveBeenCalledTimes(1));
-    expect(screen.getByRole("button", { name: "Preparing retry…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Getting ready…" })).toBeDisabled();
   });
 
   it("explains when recovery backoff temporarily prevents a retry", async () => {
@@ -174,9 +317,9 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Recovery is temporarily paused. Try again after");
-    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh content" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Try again after");
+    expect(screen.getByRole("button", { name: "Refresh content" })).toBeEnabled();
   });
 
   it("does not offer retry when the completed replacement is missing", () => {
@@ -198,7 +341,7 @@ describe("ControllerLoadingOverlay", () => {
     );
 
     expect(screen.getByText(/couldn't find the recovered local database/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Retry recovery" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Refresh content" })).toBeNull();
   });
 
   it("offers retry after a diagnostic startup paused a pending recovery", () => {
@@ -207,7 +350,7 @@ describe("ControllerLoadingOverlay", () => {
         contentDatabaseRecovery: {
           status: "deferred",
           reason: "recovery-disabled-after-deferral",
-          message: "Recovery is currently disabled for this church. Your existing local content remains available, but synchronization is paused until recovery is re-enabled.",
+          message: "The saved content refresh is paused. Saved content remains available on this device, but changes from this device are paused too.",
         },
         retryContentDatabaseRecovery: jest.fn(),
       } as never}>
@@ -219,8 +362,8 @@ describe("ControllerLoadingOverlay", () => {
       </ControllerInfoContext.Provider>,
     );
 
-    expect(screen.getByRole("alert")).toHaveTextContent("synchronization is paused");
-    expect(screen.getByRole("button", { name: "Retry recovery" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("changes from this device are paused");
+    expect(screen.getByRole("button", { name: "Refresh content" })).toBeInTheDocument();
   });
 
   it("keeps valid progress visible during slow startup", () => {
@@ -342,7 +485,7 @@ describe("ControllerLoadingOverlay", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent(
-      "Sync is reconnecting. New changes may be delayed.",
+      "Saved content on this device is available. WorshipSync is reconnecting; recent changes may not be syncing yet.",
     );
     expect(screen.queryByTestId("loading-logo")).toBeNull();
   });

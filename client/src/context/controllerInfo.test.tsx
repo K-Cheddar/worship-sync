@@ -8,6 +8,7 @@ import ControllerInfoProvider, {
   canRetrySync413,
   cancelSongV2CleanupMaintenance,
   ControllerInfoContext,
+  getContentDatabaseRecoveryMessage,
   nextSyncBatchSize,
   scheduleSongV2CleanupMaintenance,
 } from "./controllerInfo";
@@ -215,6 +216,8 @@ const Probe = () => {
       <div data-testid="content-db-name">{context?.db?.name}</div>
       <div data-testid="recovery-status">{context?.contentDatabaseRecovery?.status}</div>
       <div data-testid="recovery-message">{context?.contentDatabaseRecovery?.message}</div>
+      <div data-testid="recovery-content-available">{String(context?.contentDatabaseRecovery?.savedContentAvailable ?? false)}</div>
+      <div data-testid="recovery-progress">{JSON.stringify(context?.contentDatabaseRecovery?.progress ?? null)}</div>
       <div data-testid="bootstrap-ready">{context?.bootstrapReady ? "yes" : "no"}</div>
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
       <div data-testid="startup-failure">{context?.startupInfo?.failure?.kind}</div>
@@ -225,6 +228,18 @@ const Probe = () => {
 };
 
 describe("ControllerInfoProvider", () => {
+  it("explains the same-storage prerequisite without implying independent devices must close", () => {
+    const message = getContentDatabaseRecoveryMessage({
+      status: "deferred",
+      reason: "multiple-contexts",
+    });
+
+    expect(message).toContain("same browser profile or Electron installation");
+    expect(message).toMatch(/other church devices can keep working normally/i);
+    expect(message).toContain("changes from this device are paused");
+    expect(message).not.toContain("close the other sessions");
+  });
+
   const renderAuthenticatedStartup = (path = "/workstation/operator") => render(
     <Provider store={store}>
       <GlobalInfoContext.Provider value={createMockGlobalContext({
@@ -463,6 +478,7 @@ describe("ControllerInfoProvider", () => {
       "worship-sync-startup-test-church-recovery-generation-2",
     ));
     expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("true");
     expect(mockPouchInstances.map(({ name }) => name)).toContain(
       "worship-sync-startup-test-church-recovery-generation-2",
     );
@@ -513,7 +529,8 @@ describe("ControllerInfoProvider", () => {
     renderAuthenticatedStartup();
 
     await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
-    expect(screen.getByTestId("recovery-message")).toHaveTextContent("cannot detect older sessions");
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("same browser profile or Electron installation");
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("Other church devices can keep working normally");
     expect(recovery.runContentDatabaseRecovery).not.toHaveBeenCalled();
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
   });
@@ -579,6 +596,12 @@ describe("ControllerInfoProvider", () => {
     const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
     reuseMockDatabaseDocuments = true;
     let finishRecovery!: (result: unknown) => void;
+    let recoveryCallbacks!: {
+      onPhase: (phase: "audit" | "media" | "replication" | "verification") => void;
+      onAuditProgress: (completed: number, total: number) => void;
+      onReplicationProgress: (docsRead: number, docsWritten: number) => void;
+      onVerificationProgress: (completed: number, total: number) => void;
+    };
     recovery.tryAcquireContentRecoveryLock.mockResolvedValue({ mode: "exclusive", release: jest.fn() });
     recovery.prepareContentDatabaseRecovery.mockResolvedValue({
       enabled: true,
@@ -593,8 +616,9 @@ describe("ControllerInfoProvider", () => {
         legacyContextPreparedAt: Date.now(),
       },
     });
-    recovery.runContentDatabaseRecovery.mockImplementation(() => new Promise((resolve) => {
+    recovery.runContentDatabaseRecovery.mockImplementation((options) => new Promise((resolve) => {
       finishRecovery = resolve;
+      recoveryCallbacks = options;
     }));
     const recoveryResult = {
       status: "complete",
@@ -614,6 +638,21 @@ describe("ControllerInfoProvider", () => {
     const view = renderAuthenticatedStartup();
 
     await waitFor(() => expect(recovery.runContentDatabaseRecovery).toHaveBeenCalled());
+    act(() => {
+      recoveryCallbacks.onPhase("audit");
+      recoveryCallbacks.onAuditProgress(4, 12);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"completed":4,"total":12'));
+    act(() => {
+      recoveryCallbacks.onPhase("replication");
+      recoveryCallbacks.onReplicationProgress(27, 24);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"downloadedCount":27'));
+    act(() => {
+      recoveryCallbacks.onPhase("verification");
+      recoveryCallbacks.onVerificationProgress(2, 12);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"stage":"verifying","completed":2,"total":12'));
     const originalDb = mockPouchInstances.find(({ name }) => name === baseDatabase)!;
     await originalDb.put({ _id: "pre-recovery-work", value: "keep-on-original" });
     const originalWriteCount = originalDb.put.mock.calls.length;
@@ -693,6 +732,7 @@ describe("ControllerInfoProvider", () => {
     await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
     await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved in generation A"));
     expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("true");
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(replicationCountBeforeDeferredStartup);
     unmountDeferred();
 

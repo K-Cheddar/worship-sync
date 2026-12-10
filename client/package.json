@@ -127,7 +127,7 @@
     "test:e2e:schedules-performance": "node e2e/schedules-performance.mjs",
     "test:e2e:schedule-staffing-responsive": "node e2e/schedules-performance.mjs --responsive-only",
     "test:e2e:browser": "npm run test:e2e:responsive-navigation && npm run test:e2e:board-controller-mobile && npm run test:e2e:schedule-quick-member",
-    "test:e2e:content-database-recovery": "node e2e/content-database-recovery.mjs && node ../scripts/browser-local-leaf-audit.test.mjs",
+    "test:e2e:content-database-recovery": "node e2e/content-database-recovery.mjs && node ../scripts/browser-local-leaf-audit.test.mjs && node e2e/recovery-ui-screenshots.mjs",
     "eject": "vite eject",
     "lint": "eslint src --ext .ts,.tsx,.js,.jsx && eslint e2e --ext .mjs",
     "lint:fix": "eslint src --ext .ts,.tsx,.js,.jsx --fix && eslint e2e --ext .mjs --fix",

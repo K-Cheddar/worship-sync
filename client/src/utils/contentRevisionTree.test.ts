@@ -1,7 +1,29 @@
 import {
+  classifyContentDatabaseHealth,
+  emptyContentRecoveryMetrics,
   isPathologicalRevisionTree,
   summarizeRevisionTree,
 } from "./contentRevisionTree";
+
+const classifyTree = (
+  metrics: ReturnType<typeof summarizeRevisionTree>,
+  complexDocumentCount: number,
+) => classifyContentDatabaseHealth({
+  ...emptyContentRecoveryMetrics(),
+  documentCount: 1,
+  metadataBytes: metrics.metadataBytes,
+  maxMetadataBytesPerDocument: metrics.metadataBytes,
+  nodeEntries: metrics.nodeEntries,
+  maxNodeEntriesPerDocument: metrics.nodeEntries,
+  uniqueRevisionCount: metrics.uniqueRevisionCount,
+  duplicateNodeEntries: metrics.duplicateNodeEntries,
+  maxDuplicateNodeEntriesPerDocument: metrics.duplicateNodeEntries,
+  maxDuplicateRatioPerDocument: metrics.nodeEntries > 0 ? metrics.duplicateNodeEntries / metrics.nodeEntries : 0,
+  leafEntries: metrics.leafEntries,
+  uniqueLeafCount: metrics.uniqueLeafCount,
+  duplicateLeafEntries: metrics.duplicateLeafEntries,
+  complexDocumentCount,
+});
 
 describe("content revision-tree inspection", () => {
   it("ignores a normal tree with conflicts and tombstones", () => {
@@ -19,6 +41,7 @@ describe("content revision-tree inspection", () => {
       maxPathDepth: 2,
     });
     expect(isPathologicalRevisionTree(metrics)).toBe(false);
+    expect(classifyTree(metrics, 0)).toBe("healthy");
   });
 
   it("detects substantial repeated nodes without relying on a document ID", () => {
@@ -37,6 +60,23 @@ describe("content revision-tree inspection", () => {
     expect(metrics.duplicateNodeEntries).toBe(1_197);
     expect(metrics.duplicateLeafEntries).toBe(399);
     expect(isPathologicalRevisionTree(metrics)).toBe(true);
+    expect(classifyTree(metrics, 1)).toBe("recovery-required");
+  });
+
+  it("allows low-level repeated metadata to continue quietly while marking it abnormal", () => {
+    const repeatedBranch = {
+      pos: 1,
+      ids: ["root", {}, [["leaf", {}, []]]],
+    };
+    const metrics = summarizeRevisionTree(
+      "small-repeated-tree",
+      [repeatedBranch, JSON.parse(JSON.stringify(repeatedBranch))],
+      256,
+    );
+
+    expect(metrics.duplicateNodeEntries).toBeGreaterThan(0);
+    expect(isPathologicalRevisionTree(metrics)).toBe(false);
+    expect(classifyTree(metrics, 0)).toBe("abnormal-but-stable");
   });
 
   it("does not classify a large but unique tree as duplicated", () => {

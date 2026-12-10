@@ -20,6 +20,7 @@ declare global {
     probeRecoveryLock: (mode: "shared" | "exclusive") => Promise<boolean>;
     releaseRecoveryLock: () => void;
     runRecoverySafetyRegressionProof: () => Promise<Record<string, unknown>>;
+    runRecoveryHealthRevalidationProof: () => Promise<Record<string, unknown>>;
   }
 }
 
@@ -42,23 +43,6 @@ const readLocalDocumentIds = async (databaseName: string) => {
       const request = transaction.objectStore("local-store").getAllKeys();
       request.onsuccess = () => resolve(request.result.map(String));
       request.onerror = () => reject(request.error ?? new Error("test-local-store-read-failed"));
-    });
-  } finally {
-    database.close();
-  }
-};
-
-const readRawMetadata = async (databaseName: string, documentId: string) => {
-  const database = await openIdb(`_pouch_${databaseName}`);
-  try {
-    return await new Promise<Record<string, unknown>>((resolve, reject) => {
-      const transaction = database.transaction("document-store", "readonly");
-      const request = transaction.objectStore("document-store").get(documentId);
-      request.onsuccess = () => {
-        if (!request.result) reject(new Error("test-metadata-row-missing"));
-        else resolve(request.result as Record<string, unknown>);
-      };
-      request.onerror = () => reject(request.error ?? new Error("test-metadata-read-failed"));
     });
   } finally {
     database.close();
@@ -179,6 +163,152 @@ window.runRecoverySafetyRegressionProof = async () => {
   }
 };
 
+window.runRecoveryHealthRevalidationProof = async () => {
+  const tenantId = `health-revalidation-proof-${crypto.randomUUID()}`;
+  const staleEligibleDatabaseName = `worship-sync-${tenantId}-eligible`;
+  const staleDeferredDatabaseName = `worship-sync-${tenantId}-deferred`;
+  const incompleteDatabaseName = `worship-sync-${tenantId}-incomplete`;
+  const databases = [staleEligibleDatabaseName, staleDeferredDatabaseName, incompleteDatabaseName];
+  const activeDatabases: PouchDB.Database[] = [];
+  const metrics = {
+    documentCount: 1,
+    metadataBytes: 8_322_999,
+    nodeEntries: 136_916,
+    uniqueRevisionCount: 2_418,
+    duplicateNodeEntries: 134_498,
+    leafEntries: 180,
+    uniqueLeafCount: 180,
+    duplicateLeafEntries: 0,
+    complexDocumentCount: 1,
+  };
+  const stateKey = (databaseName: string) => JSON.stringify([
+    window.location.origin,
+    tenantId,
+    databaseName,
+  ]);
+  const saveRecord = async (record: Record<string, unknown>) => {
+    const stateDatabase = await openIdb("worshipsync-content-recovery-state");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = stateDatabase.transaction("states", "readwrite");
+        transaction.objectStore("states").put(record);
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error ?? new Error("health-proof-write-aborted"));
+        transaction.onerror = () => reject(transaction.error ?? new Error("health-proof-write-failed"));
+      });
+    } finally {
+      stateDatabase.close();
+    }
+  };
+  const readRecord = async (databaseName: string) => {
+    const stateDatabase = await openIdb("worshipsync-content-recovery-state");
+    try {
+      return await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+        const transaction = stateDatabase.transaction("states", "readonly");
+        const request = transaction.objectStore("states").get(stateKey(databaseName));
+        request.onsuccess = () => resolve(request.result as Record<string, unknown> | undefined);
+        request.onerror = () => reject(request.error ?? new Error("health-proof-read-failed"));
+      });
+    } finally {
+      stateDatabase.close();
+    }
+  };
+  try {
+    for (const name of databases) {
+      const database = new PouchDB(name);
+      activeDatabases.push(database);
+      await database.info();
+      await database.put({ _id: "saved-before-health-recheck", name: "Saved content" });
+    }
+    await saveRecord({
+      key: stateKey(staleEligibleDatabaseName), tenantId,
+      baseDatabaseName: staleEligibleDatabaseName, version: 1,
+      status: "eligible", healthClassification: "recovery-required",
+      selectedDatabaseName: staleEligibleDatabaseName, originalMetrics: metrics,
+      attemptCount: 0,
+    });
+    await saveRecord({
+      key: stateKey(staleDeferredDatabaseName), tenantId,
+      baseDatabaseName: staleDeferredDatabaseName, version: 1,
+      status: "deferred", reason: "single-context-prerequisite",
+      healthClassification: "recovery-required",
+      selectedDatabaseName: staleDeferredDatabaseName, originalMetrics: metrics,
+      attemptCount: 0,
+    });
+    await saveRecord({
+      key: stateKey(incompleteDatabaseName), tenantId,
+      baseDatabaseName: incompleteDatabaseName, version: 1,
+      status: "eligible", healthClassification: "recovery-required",
+      selectedDatabaseName: incompleteDatabaseName, originalMetrics: metrics,
+      attemptCount: 0,
+    });
+
+    const eligibleResult = await prepareContentDatabaseRecovery({
+      tenantId,
+      baseDatabaseName: staleEligibleDatabaseName,
+    });
+    const deferredResult = await prepareContentDatabaseRecovery({
+      tenantId,
+      baseDatabaseName: staleDeferredDatabaseName,
+    });
+    assert(eligibleResult.status === "healthy" && eligibleResult.selectedDatabaseName === staleEligibleDatabaseName,
+      "a stale eligibility record was not cleared after a complete healthy inspection");
+    assert(deferredResult.status === "healthy" && deferredResult.selectedDatabaseName === staleDeferredDatabaseName,
+      "a stale same-storage prerequisite banner remained after a complete healthy inspection");
+    assert((await activeDatabases[0].get("saved-before-health-recheck")).name === "Saved content",
+      "healthy revalidation changed the selected database's saved content");
+
+    const originalWorker = window.Worker;
+    Object.defineProperty(window, "Worker", {
+      configurable: true,
+      value: class {
+        onerror: ((event: ErrorEvent) => void) | null = null;
+        onmessage: ((event: MessageEvent) => void) | null = null;
+        terminate() {}
+        postMessage() {
+          queueMicrotask(() => this.onerror?.(new ErrorEvent("error")));
+        }
+      },
+    });
+    let incompleteResult;
+    try {
+      incompleteResult = await prepareContentDatabaseRecovery({
+        tenantId,
+        baseDatabaseName: incompleteDatabaseName,
+      });
+    } finally {
+      Object.defineProperty(window, "Worker", { configurable: true, value: originalWorker });
+    }
+    const retainedEligibility = await readRecord(incompleteDatabaseName);
+    assert(incompleteResult.status === "optimizing" &&
+      retainedEligibility?.status === "eligible" &&
+      retainedEligibility.healthClassification === "recovery-required",
+    "an incomplete reinspection cleared previously confirmed pathology");
+
+    return {
+      staleEligibleCleared: eligibleResult.status,
+      staleDeferredCleared: deferredResult.status,
+      selectedDatabasesPreserved: true,
+      incompleteInspectionPreservedEligibility: true,
+    };
+  } finally {
+    for (const database of activeDatabases) await database.destroy().catch(() => undefined);
+    const stateDatabase = await openIdb("worshipsync-content-recovery-state");
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = stateDatabase.transaction("states", "readwrite");
+        const store = transaction.objectStore("states");
+        databases.forEach((name) => store.delete(stateKey(name)));
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error ?? new Error("health-proof-cleanup-aborted"));
+        transaction.onerror = () => reject(transaction.error ?? new Error("health-proof-cleanup-failed"));
+      });
+    } finally {
+      stateDatabase.close();
+    }
+  }
+};
+
 const duplicateIndexedDbTreeForFixture = async (databaseName: string, documentId: string, copies = 350) => {
   // Test fixture only: reproduce repeated rev-tree entries inside real Chromium IndexedDB.
   const database = await openIdb(`_pouch_${databaseName}`);
@@ -223,10 +353,10 @@ const seedReplicas = async (baseName: string, extraDocumentCount = 0) => {
   const source = new PouchDB(baseName);
   await Promise.all([remote.info(), source.info()]);
   const pathologyId = `${baseName}-pathology`;
-  let pathology = await remote.put({ _id: pathologyId, text: "first" });
-  pathology = await remote.put({
+  const firstPathologyRevision = await remote.put({ _id: pathologyId, text: "first" });
+  const pathology = await remote.put({
     _id: pathologyId,
-    _rev: pathology.rev,
+    _rev: firstPathologyRevision.rev,
     text: "saved content",
     _attachments: {
       "saved.txt": {
@@ -477,11 +607,21 @@ window.runContentDatabaseRecoveryProof = async () => {
     const memoryBefore = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
     const recoveryStartedAt = performance.now();
     let sampledHeapPeak = memoryBefore;
+    const recoveryPhases: string[] = [];
+    const auditProgress: Array<{ completed: number; total: number }> = [];
+    const replicationProgress: Array<{ docsRead: number; docsWritten: number }> = [];
+    const verificationProgress: Array<{ completed: number; total: number }> = [];
     const heapSampler = window.setInterval(() => {
       const value = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize;
       if (typeof value === "number") sampledHeapPeak = Math.max(sampledHeapPeak ?? 0, value);
     }, 20);
-    const resumed = await runContentDatabaseRecovery(recoveryOptions(`${prefix}-resume-tenant`, source, remote));
+    const resumed = await runContentDatabaseRecovery({
+      ...recoveryOptions(`${prefix}-resume-tenant`, source, remote),
+      onPhase: (phase) => { if (phase) recoveryPhases.push(phase); },
+      onAuditProgress: (completed, total) => auditProgress.push({ completed, total }),
+      onReplicationProgress: (docsRead, docsWritten) => replicationProgress.push({ docsRead, docsWritten }),
+      onVerificationProgress: (completed, total) => verificationProgress.push({ completed, total }),
+    });
     window.clearInterval(heapSampler);
     const recoveryDurationMs = Math.round(performance.now() - recoveryStartedAt);
     const memoryAfter = (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory?.usedJSHeapSize ?? null;
@@ -489,6 +629,12 @@ window.runContentDatabaseRecoveryProof = async () => {
     assert(resumed.record.originalMetrics?.duplicateNodeEntries! > 1_000, "original complexity was not recorded");
     assert(resumed.record.replacementMetrics?.duplicateNodeEntries === 0, "replacement retained duplicate nodes");
     assert(resumed.record.replacementMetrics!.duplicateNodeEntries === 0, "replacement retained duplicate nodes");
+    assert(recoveryPhases.join(",") === "audit,media,replication,verification", "recovery phases were missing or out of order");
+    assert(auditProgress.at(-1)?.completed === auditProgress.at(-1)?.total && (auditProgress.at(-1)?.total ?? 0) > 0,
+      "bounded revision audit did not report accurate completed/total progress");
+    assert(replicationProgress.some(({ docsRead }) => docsRead > 0), "replication did not report downloaded item counts");
+    assert(verificationProgress.at(-1)?.completed === verificationProgress.at(-1)?.total && (verificationProgress.at(-1)?.total ?? 0) > 0,
+      "verification did not report accurate completed/total progress");
 
     const replacement = new PouchDB(resumed.record.selectedDatabaseName);
     createdDatabases.push(replacement);
@@ -659,6 +805,12 @@ window.runContentDatabaseRecoveryProof = async () => {
       cleanupPreservedEarlierChangedGeneration: true,
       detectedDuplicateNodes: before.record?.originalMetrics?.duplicateNodeEntries,
       interruptedThenResumed: true,
+      recoveryProgress: {
+        phases: recoveryPhases,
+        audit: auditProgress.at(-1),
+        downloadedItems: replicationProgress.at(-1)?.docsRead,
+        verification: verificationProgress.at(-1),
+      },
       replacementDuplicateNodes: resumed.record.replacementMetrics?.duplicateNodeEntries,
       conflictsTombstonesAttachmentsAndMediaPreserved: true,
       postRecoverySync: true,
