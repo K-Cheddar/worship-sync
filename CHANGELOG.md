@@ -1,3 +1,17 @@
+# [2.55.0](https://github.com/K-Cheddar/worship-sync/compare/v2.54.1...v2.55.0) (2026-12-10)
+
+
+### Bug Fixes
+
+* verify recovery cutover synchronization ([4a95160](https://github.com/K-Cheddar/worship-sync/commit/4a951606c4e1936167bdf448922ae6947ba06512))
+
+
+### Features
+
+* make local content recovery reusable ([044987f](https://github.com/K-Cheddar/worship-sync/commit/044987f6b8e249f80d5d71c8c186ddf321fec5fd))
+* make local database recovery universal ([dbfe645](https://github.com/K-Cheddar/worship-sync/commit/dbfe645cbd1f2db7e4d25a4aecf67cee58fa8ed8))
+* recover pathological local content databases ([719590e](https://github.com/K-Cheddar/worship-sync/commit/719590e51e0d09f6ea283acf4f9d3310bb9a291d))
+
 ## [2.54.1](https://github.com/K-Cheddar/worship-sync/compare/v2.54.0...v2.54.1) (2026-12-08)
 
 
