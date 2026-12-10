@@ -1,9 +1,11 @@
 import TeamManager from "../managers/TeamManager";
 import { useTeamsPage } from "../TeamsPageContext";
+import { useTeamLeadershipAssignmentIndex } from "../hooks/useTeamLeadershipAssignmentIndex";
 
 const TeamsGroupsPage = () => {
   const { pageData, upsertData, removeData, refresh, reconcileTeamsProjection, invalidateMemberEditability, canEditTeams, canEditTeam } =
     useTeamsPage();
+  const leadershipAssignments = useTeamLeadershipAssignmentIndex();
 
   return (
     <TeamManager
@@ -15,6 +17,7 @@ const TeamsGroupsPage = () => {
       data={pageData}
       canEditTeams={canEditTeams}
       canEditTeam={canEditTeam}
+      leadershipAssignments={leadershipAssignments}
       onSaved={(team, replaceId) =>
         upsertData("teams", "teamId", team, replaceId)
       }

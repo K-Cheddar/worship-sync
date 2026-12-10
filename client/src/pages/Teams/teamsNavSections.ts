@@ -10,6 +10,7 @@ import {
   Mic2,
   MessageSquareText,
   Settings2,
+  ShieldCheck,
   UserRoundCog,
   Users,
 } from "lucide-react";
@@ -57,6 +58,14 @@ export const teamsNavSections: TeamsNavSection[] = [
     label: "Teams",
     description: "Organize members into scheduling teams.",
     icon: Users,
+    domain: "teams",
+  },
+  {
+    path: "/teams-and-services/leadership",
+    routePath: "leadership",
+    label: "Leadership",
+    description: "Review and assign team leaders.",
+    icon: ShieldCheck,
     domain: "teams",
   },
   {
@@ -141,6 +150,7 @@ export type TeamsNavCapabilities = {
   hasBroadTeamsReadAccess: boolean;
   canViewServices: boolean;
   canManageTeamAvailability?: boolean;
+  canManageTeamLeadership?: boolean;
 };
 
 /** One permission model for both navigation layouts and nested route guards. */
@@ -149,11 +159,13 @@ export const getAvailableTeamsNavSections = ({
   hasBroadTeamsReadAccess,
   canViewServices,
   canManageTeamAvailability = false,
+  canManageTeamLeadership = false,
 }: TeamsNavCapabilities): TeamsNavSection[] => {
   if (!hasTeamsWorkspaceAccess && !canViewServices) return [];
 
   const availableTeamsSections = hasTeamsWorkspaceAccess
     ? teamsNavSections
+        .filter((section) => section.routePath !== "leadership" || canManageTeamLeadership)
         .filter((section) =>
           hasBroadTeamsReadAccess ||
           ((section.routePath !== "messages" && section.routePath !== "forms") ||
@@ -215,7 +227,7 @@ export const homeNavSection: TeamsNavSection = {
 export const teamsNavGroups = [
   { label: "Services", icon: CalendarRange, routes: ["services", "templates", "microphones", "service-setup"] },
   { label: "Scheduling", icon: CalendarDays, routes: ["schedules", "forms", "messages"] },
-  { label: "Teams", icon: Users, routes: ["groups", "members", "positions", "roles", "qualifications"] },
+  { label: "Teams", icon: Users, routes: ["groups", "members", "positions", "roles", "qualifications", "leadership"] },
 ];
 
 export const matchesTeamsNavPath = (pathname: string, path: string) =>

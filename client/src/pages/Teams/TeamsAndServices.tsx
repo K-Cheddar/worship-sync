@@ -53,6 +53,7 @@ const TeamsFormsPage = lazyRoute(() => import("./pages/TeamsFormsPage"));
 const TeamsMembersPage = lazyRoute(() => import("./pages/TeamsMembersPage"));
 const TeamsPositionsPage = lazyRoute(() => import("./pages/TeamsPositionsPage"));
 const TeamsGroupsPage = lazyRoute(() => import("./pages/TeamsGroupsPage"));
+const TeamsLeadershipPage = lazyRoute(() => import("./pages/TeamsLeadershipPage"));
 const TeamsRolesPage = lazyRoute(() => import("./pages/TeamsRolesPage"));
 const TeamsQualificationsPage = lazyRoute(() => import("./pages/TeamsQualificationsPage"));
 const TeamsPlansPage = lazyRoute(() => import("./pages/TeamsPlansPage"));
@@ -319,6 +320,14 @@ const TeamsAndServicesRoutes = () => (
         element={
           <TeamsSectionRoute routePath="groups">
             <TeamsGroupsPage />
+          </TeamsSectionRoute>
+        }
+      />
+      <Route
+        path="leadership"
+        element={
+          <TeamsSectionRoute routePath="leadership">
+            <TeamsLeadershipPage />
           </TeamsSectionRoute>
         }
       />

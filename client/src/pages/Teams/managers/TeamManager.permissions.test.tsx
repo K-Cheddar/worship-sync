@@ -17,7 +17,7 @@ import {
   updateTeamRosterMemberProfile,
   updateTeam,
 } from "../../../api/auth";
-import type { TeamRecord, TeamRosterMember } from "../../../api/authTypes";
+import type { TeamLeadershipDirectoryAssignment, TeamRecord, TeamRosterMember } from "../../../api/authTypes";
 import type { TeamsData } from "../types";
 import { TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 
@@ -82,6 +82,7 @@ const renderManager = (
     onRosterMutationReconcile?: (memberId: string) => void;
     onTeamRosterSaved?: (team: TeamRecord) => void;
     onSaved?: (team: TeamRecord) => void;
+    leadershipAssignments?: TeamLeadershipDirectoryAssignment[] | null;
   } = {},
 ) => {
   const initialTeams = overrides.teams ?? [worship, av];
@@ -114,6 +115,7 @@ const renderManager = (
                 teams={renderedTeams} positions={overrides.positions ?? []} roles={overrides.roles ?? []} qualificationAreas={overrides.qualificationAreas ?? []}
                 members={renderedMembers} data={{ ...data, teams: renderedTeams, members: renderedMembers, qualificationLevels: overrides.qualificationLevels ?? [] }} canEditTeams={permissions.canEditTeams ?? false}
                 canEditTeam={permissions.canEditTeam ?? ((teamId) => teamId === worship.teamId)}
+                leadershipAssignments={overrides.leadershipAssignments}
                 onSaved={(team, replaceId) => { upsertTeam(team, replaceId); overrides.onSaved?.(team); }}
                 onArchived={jest.fn()} onRemoved={(teamId) => setRenderedTeams((current) => current.filter((team) => team.teamId !== teamId))}
                 onTeamRosterSaved={(team) => { upsertTeam(team); overrides.onTeamRosterSaved?.(team); }}
@@ -476,6 +478,35 @@ it("keeps creation and roster controls available to global Teams editors", async
   await user.click(screen.getByRole("button", { name: "Team actions" }));
   expect(await screen.findByText("Archive team")).toBeInTheDocument();
   expect(screen.getByText("Delete team")).toBeInTheDocument();
+});
+
+it("warns before archiving or deleting a team with a leadership assignment", async () => {
+  const user = userEvent.setup();
+  const assignment: TeamLeadershipDirectoryAssignment = {
+    membershipId: "church-1_leader",
+    permissionsRevision: 2,
+    assignmentId: "worship-leader",
+    presetId: "team-leader",
+    presetVersion: 2,
+    scope: { type: "team", id: worship.teamId },
+    assignmentFingerprint: "f".repeat(64),
+    grantCount: 17,
+  };
+  renderManager(TEAMS_SECTION_PATHS.groups, {
+    canEditTeams: true,
+    canEditTeam: () => true,
+  }, { leadershipAssignments: [assignment] });
+
+  await user.click(screen.getByRole("button", { name: "Edit Worship" }));
+  await user.click(screen.getByRole("button", { name: "Team actions" }));
+  await user.click(await screen.findByText("Archive team"));
+  expect(screen.getByRole("heading", { name: "Archive Worship?" })).toBeInTheDocument();
+  expect(screen.getByText(/1 active leadership assignment will stop granting access/)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+  await user.click(screen.getByRole("button", { name: "Team actions" }));
+  await user.click(await screen.findByText("Delete team"));
+  expect(screen.getByText(/1 active leadership assignment will stop granting access/)).toBeInTheDocument();
 });
 
 it("keeps global membership edits in the draft until Save and sends the original baseline", async () => {

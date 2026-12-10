@@ -19,7 +19,7 @@ import {
   type TeamPayload,
   type TeamUpdatePayload,
 } from "../../../api/auth";
-import type { TeamRecord, TeamPosition, TeamQualificationArea, TeamRole, TeamRosterMember } from "../../../api/authTypes";
+import type { TeamLeadershipDirectoryAssignment, TeamRecord, TeamPosition, TeamQualificationArea, TeamRole, TeamRosterMember } from "../../../api/authTypes";
 import generateRandomId from "../../../utils/generateRandomId";
 import CreatePanel from "../CreatePanel";
 import PortableDataActions from "../../../components/PortableDataTransfer/PortableDataActions";
@@ -54,6 +54,7 @@ import { useTeamsRestoreOnMount, useTeamsReturnNavigation } from "../hooks/useTe
 import { useTeamsUnsavedChanges } from "../hooks/useTeamsUnsavedChanges";
 import { useTeamsNavigationGuard } from "../TeamsNavigationGuardContext";
 import type { TeamsData } from "../types";
+import { countLeadershipAssignmentsForScopes, leadershipResourceChangeWarning } from "../teamLeadershipWarnings";
 
 // Key used to track an in-flight save for the create form, which has no team id
 // yet. Existing teams are tracked by their own teamId.
@@ -74,6 +75,7 @@ type TeamManagerProps = {
   data: TeamsData;
   canEditTeams: boolean;
   canEditTeam: (teamId: string) => boolean;
+  leadershipAssignments?: TeamLeadershipDirectoryAssignment[] | null;
   onSaved: (team: TeamRecord, replaceId?: string) => void;
   onArchived: () => void;
   onRemoved: (teamId: string) => void;
@@ -82,6 +84,11 @@ type TeamManagerProps = {
   onRosterMemberRemoved?: (memberId: string) => void;
   onRosterMutationReconcile?: (memberId: string) => void;
   onImported?: () => void | Promise<void>;
+};
+
+type TeamActionTarget = {
+  churchId: string;
+  team: TeamRecord;
 };
 
 const TeamManager = ({
@@ -93,6 +100,7 @@ const TeamManager = ({
   data,
   canEditTeams,
   canEditTeam,
+  leadershipAssignments,
   onSaved,
   onArchived,
   onRemoved,
@@ -105,13 +113,17 @@ const TeamManager = ({
   const context = useContext(GlobalInfoContext);
   const { showToast } = useToast();
   const churchId = context?.churchId || "";
+  const activeChurchIdRef = useRef(churchId);
+  activeChurchIdRef.current = churchId;
   const [editing, setEditing] = useState<TeamRecord | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [listQuery, setListQuery] = useState("");
   const [listFilters, setListFilters] = useState<EntityListFilterState>({ teamIds: [], includeArchived: false });
   const [showFilters, setShowFilters] = useState(false);
-  const [deleting, setDeleting] = useState<TeamRecord | null>(null);
+  const [deleting, setDeleting] = useState<TeamActionTarget | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<TeamActionTarget | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
   const [candidateQuery, setCandidateQuery] = useState("");
   const [candidates, setCandidates] = useState<TeamRosterCandidate[]>([]);
   const [candidateHasMore, setCandidateHasMore] = useState(false);
@@ -123,6 +135,19 @@ const TeamManager = ({
   const candidateAddInFlightRef = useRef(false);
   const [rosterMutationMemberId, setRosterMutationMemberId] = useState<string | null>(null);
   const [rosterMutationBusy, setRosterMutationBusy] = useState(false);
+
+  const teamLeadershipCount = (teamId: string) => {
+    const scopes = [
+      { type: "team" as const, id: teamId },
+      ...(data.teamCategories || [])
+        .filter((category) => category.teamId === teamId)
+        .map((category) => ({ type: "category" as const, id: category.categoryId })),
+      ...positions
+        .filter((position) => position.teamId === teamId)
+        .map((position) => ({ type: "position" as const, id: position.positionId })),
+    ];
+    return countLeadershipAssignmentsForScopes(leadershipAssignments, scopes);
+  };
   const [draft, setDraft] = useState<TeamPayload>({
     name: "",
     description: "",
@@ -142,6 +167,12 @@ const TeamManager = ({
   const pendingEditTeamIdRef = useRef<string | null>(null);
   const { returnTo, finishEditing } = useTeamsReturnNavigation();
   const { requestDiscardAction, requestNavigation } = useTeamsNavigationGuard();
+  useEffect(() => {
+    setDeleting(null);
+    setArchiveTarget(null);
+    setDeleteBusy(false);
+    setArchiveBusy(false);
+  }, [churchId]);
   const hasEditAuthorityForTeam = useCallback(
     (teamId: string) => canEditTeams || canEditTeam(teamId),
     [canEditTeam, canEditTeams],
@@ -251,7 +282,12 @@ const TeamManager = ({
   const confirmDelete = async () => {
     if (!canEditTeams) return;
     if (!deleting) return;
-    const team = deleting;
+    const ownerChurchId = deleting.churchId;
+    const team = deleting.team;
+    if (ownerChurchId !== churchId) {
+      setDeleting(null);
+      return;
+    }
     if (team.teamId.startsWith("local-")) {
       onRemoved(team.teamId);
       setDeleting(null);
@@ -260,13 +296,39 @@ const TeamManager = ({
     setDeleteBusy(true);
     onRemoved(team.teamId);
     try {
-      await deleteTeam(churchId, team.teamId);
+      await deleteTeam(ownerChurchId, team.teamId);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       setDeleting(null);
     } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showApiErrorToast(showToast, error, "Could not delete this team.");
       onSaved(team);
     } finally {
-      setDeleteBusy(false);
+      if (activeChurchIdRef.current === ownerChurchId) setDeleteBusy(false);
+    }
+  };
+
+  const confirmArchive = async () => {
+    if (!archiveTarget || !canEditTeams || archiveBusy) return;
+    const { churchId: ownerChurchId, team } = archiveTarget;
+    if (ownerChurchId !== churchId) {
+      setArchiveTarget(null);
+      return;
+    }
+    setArchiveBusy(true);
+    const archivedTeam = { ...team, archivedAt: new Date().toISOString() };
+    onSaved(archivedTeam);
+    try {
+      await archiveTeam(ownerChurchId, team.teamId);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
+      setArchiveTarget(null);
+      finishEditing(reset);
+    } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
+      showApiErrorToast(showToast, error, "Could not archive this team.");
+      onSaved(team);
+    } finally {
+      if (activeChurchIdRef.current === ownerChurchId) setArchiveBusy(false);
     }
   };
 
@@ -627,22 +689,9 @@ const TeamManager = ({
                   onArchive={
                     editing.archivedAt
                       ? undefined
-                      : async () => {
-                        const archivedTeam = {
-                          ...editing,
-                          archivedAt: new Date().toISOString(),
-                        };
-                        onSaved(archivedTeam);
-                        try {
-                          await archiveTeam(churchId, editing.teamId);
-                          finishEditing(reset);
-                        } catch (error) {
-                          showApiErrorToast(showToast, error, "Could not archive this team.");
-                          onSaved(editing);
-                        }
-                      }
+                      : () => setArchiveTarget({ churchId, team: editing })
                   }
-                  onDelete={() => setDeleting(editing)}
+                  onDelete={() => setDeleting({ churchId, team: editing })}
                 />
               ) : null}
             </TeamsReturnToolbar>
@@ -770,15 +819,38 @@ const TeamManager = ({
         ) : null}
       </CreatePanel>
       <DeleteModal
-        isOpen={Boolean(deleting)}
+        isOpen={Boolean(deleting && deleting.churchId === churchId)}
         onClose={() => setDeleting(null)}
         onConfirm={() => void confirmDelete()}
-        itemName={deleting?.name}
+        itemName={deleting?.team.name}
         isConfirming={deleteBusy}
         message="Permanently delete the team"
-        impacts={deleting ? describeDeletionImpacts("team", deleting.teamId, data) : undefined}
+        impacts={deleting?.churchId === churchId ? [
+          ...describeDeletionImpacts("team", deleting.team.teamId, data),
+          leadershipResourceChangeWarning("deleted", "team", teamLeadershipCount(deleting.team.teamId)),
+        ].filter((impact): impact is string => Boolean(impact)) : undefined}
         warningMessage="This cannot be undone. Archive instead if you only want to hide it."
       />
+      <Modal
+        isOpen={Boolean(archiveTarget && archiveTarget.churchId === churchId)}
+        onClose={() => setArchiveTarget(null)}
+        title={`Archive ${archiveTarget?.team.name || "team"}?`}
+        description="Archiving stops the team's leadership assignments from granting access."
+        size="sm"
+        busy={archiveBusy}
+      >
+        {archiveTarget?.churchId === churchId ? <div className="space-y-4 text-sm text-gray-200">
+          {leadershipResourceChangeWarning("archived", "team", teamLeadershipCount(archiveTarget.team.teamId)) ? (
+            <p className="rounded-md border border-amber-700/60 bg-amber-950/25 p-3 text-amber-100" role="status">
+              {leadershipResourceChangeWarning("archived", "team", teamLeadershipCount(archiveTarget.team.teamId))}
+            </p>
+          ) : <p>Archiving hides this team while keeping its history.</p>}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={archiveBusy} onClick={() => setArchiveTarget(null)}>Cancel</Button>
+            <Button type="button" isLoading={archiveBusy} disabled={archiveBusy} onClick={() => void confirmArchive()}>Archive team</Button>
+          </div>
+        </div> : null}
+      </Modal>
       <Modal
         isOpen={Boolean(rosterMutationMemberId)}
         onClose={() => { if (!rosterMutationBusy) setRosterMutationMemberId(null); }}

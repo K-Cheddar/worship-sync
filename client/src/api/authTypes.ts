@@ -418,6 +418,82 @@ export type TeamRecord = {
   archivedAt?: string | null;
 };
 
+export type TeamLeadershipScope = {
+  type: "team" | "category" | "position";
+  id: string;
+};
+
+export type TeamLeadershipDirectoryMembership = {
+  membershipId: string;
+  permissionsRevision: number;
+};
+
+export type TeamLeadershipDirectoryAssignment = {
+  membershipId: string;
+  permissionsRevision: number;
+  assignmentId: string;
+  presetId: string;
+  presetVersion: number;
+  scope: TeamLeadershipScope;
+  assignmentFingerprint: string;
+  grantCount: number;
+};
+
+export type TeamLeadershipDirectoryResponse = {
+  churchId: string;
+  eligibleMemberships: TeamLeadershipDirectoryMembership[];
+  assignments: TeamLeadershipDirectoryAssignment[];
+};
+
+export type TeamLeadershipEffectiveAccess = {
+  capability: string;
+  scope: TeamLeadershipScope;
+  grantCount: number;
+  leadershipAssignmentIds: string[];
+  directGrantIds: string[];
+};
+
+export type TeamLeadershipAssignmentsResponse = {
+  membershipId: string;
+  permissionsRevision: number;
+  assignments: Array<{
+    assignmentId: string;
+    presetId: string;
+    presetVersion: number;
+    scope: TeamLeadershipScope;
+    active: boolean;
+    grants: Array<{ capability: string; scope: TeamLeadershipScope }>;
+    assignmentFingerprint: string;
+    grantCount: number;
+    effectiveGrantCount: number;
+  }>;
+  effectiveAccess: TeamLeadershipEffectiveAccess[];
+};
+
+export type TeamLeadershipMutationBody = {
+  action: "assign" | "update" | "remove";
+  assignmentId: string;
+  presetId?: string;
+  scope?: TeamLeadershipScope;
+  expectedPermissionRevision: number;
+  expectedAssignmentFingerprint?: string;
+  operationId: string;
+};
+
+export type TeamLeadershipMutationResponse = {
+  success: boolean;
+  status: "committed" | "already-applied";
+  assignmentId: string;
+  action: "assign" | "update" | "remove";
+  presetId: string | null;
+  scope: TeamLeadershipScope | null;
+  grantCount: number;
+  permissionsRevision: number;
+  assignmentFingerprint: string;
+  eventId: string;
+  auditEventId: string;
+};
+
 export type TeamRole = {
   roleId: string;
   churchId: string;

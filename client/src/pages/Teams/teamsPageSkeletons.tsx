@@ -382,6 +382,24 @@ export const TeamsGroupsPageSkeleton = () => (
   </SkeletonStatus>
 );
 
+export const TeamsLeadershipPageSkeleton = () => (
+  <SkeletonStatus label="Loading leadership">
+    <div className="grid min-h-80 gap-3 p-4 lg:grid-cols-[minmax(12rem,0.72fr)_minmax(18rem,1.15fr)_minmax(16rem,1fr)]">
+      {Array.from({ length: 3 }, (_, index) => (
+        <section key={index} className="space-y-3 rounded-lg border border-gray-800 bg-gray-950/40 p-3">
+          <div className={cn(skeletonBar, "h-5 w-32")} />
+          <div className={cn(skeletonBar, "h-4 w-full max-w-48")} />
+          <div className="space-y-2 pt-2">
+            <div className={cn(skeletonBar, "h-12 w-full")} />
+            <div className={cn(skeletonBar, "h-12 w-full")} />
+            <div className={cn(skeletonBar, "h-12 w-full")} />
+          </div>
+        </section>
+      ))}
+    </div>
+  </SkeletonStatus>
+);
+
 export const TeamsRolesPageSkeleton = () => (
   <SkeletonStatus label="Loading team roles">
     <SkeletonManagerPanel rowVariant="icon" />
@@ -648,6 +666,8 @@ export const getTeamsSectionSkeleton = (routePath: string) => {
       return <TeamsPositionsPageSkeleton />;
     case "groups":
       return <TeamsGroupsPageSkeleton />;
+    case "leadership":
+      return <TeamsLeadershipPageSkeleton />;
     case "roles":
       return <TeamsRolesPageSkeleton />;
     case "qualifications":

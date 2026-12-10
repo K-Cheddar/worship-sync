@@ -18638,6 +18638,22 @@ export const createTeamsAuthHandlers = ({
       }
     },
 
+    async getTeamLeadershipDirectory(req, res) {
+      try {
+        const { churchId } = req.params;
+        const actor = await requireAdminSession(req, churchId);
+        if (!teamLeadershipManager?.listAssignmentDirectory) throw httpError(503, "Leadership management is unavailable.");
+        return res.json(await teamLeadershipManager.listAssignmentDirectory({
+          churchId,
+          actorMembershipId: String(actor.membership?.membershipId || "").trim(),
+          actorUid: String(actor.user?.uid || "").trim(),
+          securityContext: { req, session: actor },
+        }));
+      } catch (error) {
+        return sendTeamsJsonError(res, error, "Could not load leadership assignments.");
+      }
+    },
+
     async mutateTeamLeadershipAssignment(req, res) {
       try {
         await assertCsrf(req);

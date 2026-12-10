@@ -69,6 +69,10 @@ import type {
   TeamQualificationArea,
   TeamQualificationLevel,
   TeamRole,
+  TeamLeadershipDirectoryResponse,
+  TeamLeadershipAssignmentsResponse,
+  TeamLeadershipMutationBody,
+  TeamLeadershipMutationResponse,
   TeamIntakeForm,
   TeamAvailabilityManagementData,
   TeamIntakePreview,
@@ -1221,6 +1225,32 @@ export const revokeTrustedDevice = async (deviceId: string) =>
 export const listChurchMembers = async (churchId: string) =>
   apiFetch<{ success: boolean; members: ChurchMemberRow[] }>(
     `api/churches/${churchId}/members`,
+  );
+
+export const listTeamLeadershipDirectory = async (churchId: string) =>
+  apiFetch<TeamLeadershipDirectoryResponse>(
+    `api/churches/${churchId}/team-leadership`,
+  );
+
+export const getTeamLeadershipAssignments = async (
+  churchId: string,
+  membershipId: string,
+) =>
+  apiFetch<TeamLeadershipAssignmentsResponse>(
+    `api/churches/${churchId}/memberships/${membershipId}/team-leadership`,
+  );
+
+export const mutateTeamLeadershipAssignment = async (
+  churchId: string,
+  membershipId: string,
+  body: TeamLeadershipMutationBody,
+) =>
+  apiFetch<TeamLeadershipMutationResponse>(
+    `api/churches/${churchId}/memberships/${membershipId}/team-leadership`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
   );
 
 export type ChurchServiceTimeZoneResponse = {

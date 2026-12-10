@@ -1,9 +1,11 @@
 import PositionManager from "../managers/PositionManager";
 import { useTeamsPage } from "../TeamsPageContext";
+import { useTeamLeadershipAssignmentIndex } from "../hooks/useTeamLeadershipAssignmentIndex";
 
 const TeamsPositionsPage = () => {
   const { pageData, upsertData, removeData, reorderPositions, refresh, canEditTeam } =
     useTeamsPage();
+  const leadershipAssignments = useTeamLeadershipAssignmentIndex();
 
   return (
     <PositionManager
@@ -11,6 +13,7 @@ const TeamsPositionsPage = () => {
       teams={pageData.teams}
       data={pageData}
       canEditTeam={canEditTeam}
+      leadershipAssignments={leadershipAssignments}
       onSaved={(position, replaceId) =>
         upsertData("positions", "positionId", position, replaceId)
       }

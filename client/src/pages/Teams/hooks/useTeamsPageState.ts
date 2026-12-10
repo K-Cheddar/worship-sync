@@ -1685,6 +1685,7 @@ export const useTeamsPageState = (
   }, []);
   const canManageTeamAvailability =
     canEditTeams || pageData.teams.some((team) => canEditTeam(team.teamId));
+  const canManageTeamLeadership = context?.role === "admin" && context?.sessionKind === "human";
   const availableNavSections = useMemo(
     () =>
       getAvailableTeamsNavSections({
@@ -1692,8 +1693,9 @@ export const useTeamsPageState = (
         hasBroadTeamsReadAccess,
         canViewServices,
         canManageTeamAvailability,
+        canManageTeamLeadership,
       }),
-    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability],
+    [hasTeamsWorkspaceAccess, hasBroadTeamsReadAccess, canViewServices, canManageTeamAvailability, canManageTeamLeadership],
   );
 
   return useMemo(() => ({
@@ -1713,6 +1715,7 @@ export const useTeamsPageState = (
     canEditAnyTeam,
     canEditTeam,
     canManageTeamAvailability,
+    canManageTeamLeadership,
     pageData,
     normalizedPageData,
     servicePlanSummaries,
@@ -1758,6 +1761,7 @@ export const useTeamsPageState = (
     canEditAnyTeam,
     canEditTeam,
     canManageTeamAvailability,
+    canManageTeamLeadership,
     pageData,
     normalizedPageData,
     servicePlanSummaries,

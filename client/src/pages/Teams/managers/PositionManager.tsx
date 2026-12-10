@@ -18,6 +18,7 @@ import { ServicePlanMicrophoneIcon } from "../../../components/ServicePlanMicrop
 import { ServiceEquipmentIcon, getServiceEquipmentSubtypeLabel } from "../../../components/ServiceEquipmentIcon";
 import TextArea from "../../../components/TextArea/TextArea";
 import DeleteModal from "../../../components/Modal/DeleteModal";
+import Modal from "../../../components/Modal/Modal";
 import { GlobalInfoContext } from "../../../context/globalInfo";
 import { useToast } from "../../../context/toastContext";
 import {
@@ -35,7 +36,7 @@ import {
   reorderTeamCategories,
   reviewTeamCategory,
 } from "../../../api/auth";
-import type { TeamCategory, TeamRecord, TeamPosition } from "../../../api/authTypes";
+import type { TeamCategory, TeamLeadershipDirectoryAssignment, TeamRecord, TeamPosition } from "../../../api/authTypes";
 import type { ServiceEquipment, ServicePlanMicrophone } from "../../../types/servicePlan";
 import generateRandomId from "../../../utils/generateRandomId";
 import CreatePanel from "../CreatePanel";
@@ -74,6 +75,7 @@ import { useTeamsUnsavedChanges } from "../hooks/useTeamsUnsavedChanges";
 import { useTeamsNavigationGuard } from "../TeamsNavigationGuardContext";
 import { useTeamsTeamSearchParam } from "../hooks/useTeamsTeamSearchParam";
 import type { TeamsData } from "../types";
+import { countLeadershipAssignmentsForScopes, leadershipResourceChangeWarning } from "../teamLeadershipWarnings";
 
 type PositionDraft = {
   name: string;
@@ -82,6 +84,16 @@ type PositionDraft = {
   qualificationAreaId: string;
   defaultMicrophoneId: string;
   defaultIemId: string;
+};
+
+type PositionActionTarget = {
+  churchId: string;
+  position: TeamPosition;
+};
+
+type CategoryActionTarget = {
+  churchId: string;
+  category: TeamCategory;
 };
 
 // Key used to track an in-flight save for the create form, which has no
@@ -97,6 +109,7 @@ type PositionManagerProps = {
   teams: TeamRecord[];
   data: TeamsData;
   canEditTeam: (teamId: string) => boolean;
+  leadershipAssignments?: TeamLeadershipDirectoryAssignment[] | null;
   onSaved: (position: TeamPosition, replaceId?: string) => void;
   onArchived: () => void;
   onRemoved: (positionId: string) => void;
@@ -109,6 +122,7 @@ const PositionManager = ({
   teams,
   data,
   canEditTeam,
+  leadershipAssignments,
   onSaved,
   onArchived,
   onRemoved,
@@ -118,6 +132,8 @@ const PositionManager = ({
   const context = useContext(GlobalInfoContext);
   const { showToast } = useToast();
   const churchId = context?.churchId || "";
+  const activeChurchIdRef = useRef(churchId);
+  activeChurchIdRef.current = churchId;
   const defaultMicrophoneLabelId = useId();
   const sensors = useSensors();
   const activeTeams = useMemo(() => teams.filter(isActive), [teams]);
@@ -128,8 +144,11 @@ const PositionManager = ({
   const [selectedTeamId, setSelectedTeamId] = useState("");
   const [editing, setEditing] = useState<TeamPosition | null>(null);
   const [showCreate, setShowCreate] = useState(false);
-  const [deleting, setDeleting] = useState<TeamPosition | null>(null);
+  const [deleting, setDeleting] = useState<PositionActionTarget | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [archivePositionTarget, setArchivePositionTarget] = useState<PositionActionTarget | null>(null);
+  const [archivePositionBusy, setArchivePositionBusy] = useState(false);
+  const [archiveCategoryTarget, setArchiveCategoryTarget] = useState<CategoryActionTarget | null>(null);
   const [draft, setDraft] = useState<PositionDraft>({
     name: "",
     description: "",
@@ -168,6 +187,32 @@ const PositionManager = ({
   const { returnTo, finishEditing } = useTeamsReturnNavigation();
   const { requestDiscardAction } = useTeamsNavigationGuard();
   const pendingEditPositionIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setEditing(null);
+    setDeleting(null);
+    setDeleteBusy(false);
+    setArchivePositionTarget(null);
+    setArchivePositionBusy(false);
+    setArchiveCategoryTarget(null);
+    setCategoryActionBusy("");
+    setConfirmDeleteCategoryId("");
+    setShowCategoryManager(false);
+  }, [churchId]);
+
+  const positionLeadershipCount = (positionId: string) => countLeadershipAssignmentsForScopes(
+    leadershipAssignments,
+    [{ type: "position", id: positionId }],
+  );
+  const categoryLeadershipCount = (category: TeamCategory) => countLeadershipAssignmentsForScopes(
+    leadershipAssignments,
+    [
+      { type: "category", id: category.categoryId },
+      ...positions
+        .filter((position) => position.teamId === category.teamId && position.categoryId === category.categoryId)
+        .map((position) => ({ type: "position" as const, id: position.positionId })),
+    ],
+  );
 
   const applyTeamId = useCallback((nextTeamId: string) => {
     setSelectedTeamId(nextTeamId);
@@ -311,8 +356,13 @@ const PositionManager = ({
   };
 
   const confirmDelete = async () => {
-    if (!deleting || !canEditTeam(deleting.teamId)) return;
-    const position = deleting;
+    if (!deleting || !canEditTeam(deleting.position.teamId)) return;
+    const ownerChurchId = deleting.churchId;
+    const position = deleting.position;
+    if (ownerChurchId !== churchId) {
+      setDeleting(null);
+      return;
+    }
     if (position.positionId.startsWith("local-")) {
       onRemoved(position.positionId);
       setDeleting(null);
@@ -321,13 +371,39 @@ const PositionManager = ({
     setDeleteBusy(true);
     onRemoved(position.positionId);
     try {
-      await deleteTeamPosition(churchId, position.positionId);
+      await deleteTeamPosition(ownerChurchId, position.positionId);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       setDeleting(null);
     } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showApiErrorToast(showToast, error, "Could not delete this position.");
       onSaved(position);
     } finally {
-      setDeleteBusy(false);
+      if (activeChurchIdRef.current === ownerChurchId) setDeleteBusy(false);
+    }
+  };
+
+  const confirmArchivePosition = async () => {
+    if (!archivePositionTarget || !canEditTeam(archivePositionTarget.position.teamId) || archivePositionBusy) return;
+    const { churchId: ownerChurchId, position } = archivePositionTarget;
+    if (ownerChurchId !== churchId) {
+      setArchivePositionTarget(null);
+      return;
+    }
+    setArchivePositionBusy(true);
+    const archivedPosition = { ...position, archivedAt: new Date().toISOString() };
+    onSaved(archivedPosition);
+    try {
+      await archiveTeamPosition(ownerChurchId, position.positionId);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
+      setArchivePositionTarget(null);
+      finishEditing(reset);
+    } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
+      showApiErrorToast(showToast, error, "Could not archive this position.");
+      onSaved(position);
+    } finally {
+      if (activeChurchIdRef.current === ownerChurchId) setArchivePositionBusy(false);
     }
   };
 
@@ -562,17 +638,31 @@ const PositionManager = ({
     }
   };
 
-  const archiveCategory = async (category: TeamCategory) => {
+  const archiveCategory = (category: TeamCategory) => {
     if (categoryActionBusy || !canEditTeam(category.teamId)) return;
+    setArchiveCategoryTarget({ churchId, category });
+  };
+
+  const confirmArchiveCategory = async () => {
+    if (!archiveCategoryTarget || categoryActionBusy || !canEditTeam(archiveCategoryTarget.category.teamId)) return;
+    const { churchId: ownerChurchId, category } = archiveCategoryTarget;
+    if (ownerChurchId !== churchId) {
+      setArchiveCategoryTarget(null);
+      return;
+    }
     setCategoryActionBusy(`archive:${category.categoryId}`);
     try {
-      await archiveTeamCategory(churchId, category.categoryId, category.revision);
+      await archiveTeamCategory(ownerChurchId, category.categoryId, category.revision);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
+      setArchiveCategoryTarget(null);
       await onArchived();
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showToast("Category archived.", "success");
     } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showApiErrorToast(showToast, error, "Move or unassign its active positions before archiving.");
     } finally {
-      setCategoryActionBusy("");
+      if (activeChurchIdRef.current === ownerChurchId) setCategoryActionBusy("");
     }
   };
 
@@ -582,16 +672,20 @@ const PositionManager = ({
       setConfirmDeleteCategoryId(category.categoryId);
       return;
     }
+    const ownerChurchId = churchId;
     setCategoryActionBusy(`delete:${category.categoryId}`);
     try {
-      await deleteTeamCategory(churchId, category.categoryId, category.revision);
+      await deleteTeamCategory(ownerChurchId, category.categoryId, category.revision);
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       setConfirmDeleteCategoryId("");
       await onArchived();
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showToast("Category removed.", "success");
     } catch (error) {
+      if (activeChurchIdRef.current !== ownerChurchId) return;
       showApiErrorToast(showToast, error, "This category is still referenced by a position.");
     } finally {
-      setCategoryActionBusy("");
+      if (activeChurchIdRef.current === ownerChurchId) setCategoryActionBusy("");
     }
   };
 
@@ -788,11 +882,14 @@ const PositionManager = ({
                                       <Button type="button" variant="tertiary" aria-label={`Move ${category.name} down`} onClick={() => void moveCategory(category, 1)} disabled={busy || index >= activeCount - 1}>↓</Button>
                                       <Button type="button" variant="tertiary" onClick={() => { setEditingCategoryId(category.categoryId); setEditingCategoryName(category.name); }} disabled={busy}>Rename</Button>
                                       {category.reviewRequired ? <Button type="button" variant="tertiary" onClick={() => void markCategoryReviewed(category)} disabled={busy} isLoading={categoryActionBusy === `review:${category.categoryId}`}>Mark reviewed</Button> : null}
-                                      <Button type="button" variant="tertiary" onClick={() => void archiveCategory(category)} disabled={busy || activeReferences > 0} isLoading={categoryActionBusy === `archive:${category.categoryId}`}>Archive</Button>
+                                  <Button type="button" variant="tertiary" onClick={() => archiveCategory(category)} disabled={busy || activeReferences > 0} isLoading={categoryActionBusy === `archive:${category.categoryId}`}>Archive</Button>
                                     </>
                                   ) : confirmDeleteCategoryId === category.categoryId ? (
                                     <>
-                                      <span className="text-xs text-gray-300">Remove this empty category?</span>
+                                      <span className="text-xs text-gray-300">
+                                        Remove this empty category?
+                                        {leadershipResourceChangeWarning("deleted", "category", categoryLeadershipCount(category)) ? ` ${leadershipResourceChangeWarning("deleted", "category", categoryLeadershipCount(category))}` : ""}
+                                      </span>
                                       <Button type="button" variant="destructive" onClick={() => void removeCategory(category)} disabled={busy || allReferences > 0} isLoading={categoryActionBusy === `delete:${category.categoryId}`}>Remove</Button>
                                       <Button type="button" variant="tertiary" onClick={() => setConfirmDeleteCategoryId("")} disabled={busy}>Cancel</Button>
                                     </>
@@ -861,23 +958,9 @@ const PositionManager = ({
                   onArchive={
                     editing.archivedAt
                       ? undefined
-                      : async () => {
-                        const archivedPosition = {
-                          ...editing,
-                          archivedAt: new Date().toISOString(),
-                        };
-                        onSaved(archivedPosition);
-                        try {
-                          if (!canEditTeam(editing.teamId)) return;
-                          await archiveTeamPosition(churchId, editing.positionId);
-                          finishEditing(reset);
-                        } catch (error) {
-                          showApiErrorToast(showToast, error, "Could not archive this position.");
-                          onSaved(editing);
-                        }
-                      }
+                      : () => setArchivePositionTarget({ churchId, position: editing })
                   }
-                  onDelete={() => setDeleting(editing)}
+                  onDelete={() => setDeleting({ churchId, position: editing })}
                 />
               ) : null}
             </TeamsReturnToolbar>
@@ -1019,15 +1102,58 @@ const PositionManager = ({
         </div>
       </CreatePanel>
       <DeleteModal
-        isOpen={Boolean(deleting)}
+        isOpen={Boolean(deleting && deleting.churchId === churchId)}
         onClose={() => setDeleting(null)}
         onConfirm={() => void confirmDelete()}
-        itemName={deleting?.name}
+        itemName={deleting?.position.name}
         isConfirming={deleteBusy}
         message="Permanently delete the position"
-        impacts={deleting ? describeDeletionImpacts("position", deleting.positionId, data) : undefined}
+        impacts={deleting?.churchId === churchId ? [
+          ...describeDeletionImpacts("position", deleting.position.positionId, data),
+          leadershipResourceChangeWarning("deleted", "position", positionLeadershipCount(deleting.position.positionId)),
+        ].filter((impact): impact is string => Boolean(impact)) : undefined}
         warningMessage="This cannot be undone. Archive instead if you only want to hide it."
       />
+      <Modal
+        isOpen={Boolean(archivePositionTarget && archivePositionTarget.churchId === churchId)}
+        onClose={() => setArchivePositionTarget(null)}
+        title={`Archive ${archivePositionTarget?.position.name || "position"}?`}
+        description="Archiving stops this position's leadership assignments from granting access."
+        size="sm"
+        busy={archivePositionBusy}
+      >
+        {archivePositionTarget?.churchId === churchId ? <div className="space-y-4 text-sm text-gray-200">
+          {leadershipResourceChangeWarning("archived", "position", positionLeadershipCount(archivePositionTarget.position.positionId)) ? (
+            <p className="rounded-md border border-amber-700/60 bg-amber-950/25 p-3 text-amber-100" role="status">
+              {leadershipResourceChangeWarning("archived", "position", positionLeadershipCount(archivePositionTarget.position.positionId))}
+            </p>
+          ) : <p>Archiving hides this position while keeping its history.</p>}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={archivePositionBusy} onClick={() => setArchivePositionTarget(null)}>Cancel</Button>
+            <Button type="button" isLoading={archivePositionBusy} disabled={archivePositionBusy} onClick={() => void confirmArchivePosition()}>Archive position</Button>
+          </div>
+        </div> : null}
+      </Modal>
+      <Modal
+        isOpen={Boolean(archiveCategoryTarget && archiveCategoryTarget.churchId === churchId)}
+        onClose={() => { if (!categoryActionBusy) setArchiveCategoryTarget(null); }}
+        title={`Archive ${archiveCategoryTarget?.category.name || "category"}?`}
+        description="Archiving stops leadership assignments in this category and its positions from granting access."
+        size="sm"
+        busy={Boolean(categoryActionBusy)}
+      >
+        {archiveCategoryTarget?.churchId === churchId ? <div className="space-y-4 text-sm text-gray-200">
+          {leadershipResourceChangeWarning("archived", "category", categoryLeadershipCount(archiveCategoryTarget.category)) ? (
+            <p className="rounded-md border border-amber-700/60 bg-amber-950/25 p-3 text-amber-100" role="status">
+              {leadershipResourceChangeWarning("archived", "category", categoryLeadershipCount(archiveCategoryTarget.category))}
+            </p>
+          ) : <p>Archiving hides this category while keeping its history.</p>}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={Boolean(categoryActionBusy)} onClick={() => setArchiveCategoryTarget(null)}>Cancel</Button>
+            <Button type="button" isLoading={Boolean(categoryActionBusy)} disabled={Boolean(categoryActionBusy)} onClick={() => void confirmArchiveCategory()}>Archive category</Button>
+          </div>
+        </div> : null}
+      </Modal>
     </>
   );
 };

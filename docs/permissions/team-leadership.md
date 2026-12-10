@@ -4,7 +4,7 @@
 
 TEAM-002 provides isolated-development support for Team, Category, and Position leaders on `in-progress-4`. It does not enable production grant authority, migrate production memberships or categories, replace the ordinary schedule UI, or merge/deploy PR #462. Services planning and volunteer self-service remain independent permission families.
 
-The current preset authority and route foundations are implemented. The visual management options are ready for owner review; final management UI is intentionally not implemented until the owner chooses an option.
+The current preset authority and route foundations are implemented. The owner selected Option B, centralized leadership management, on 2026-12-10. The admin-only management page is implemented on this branch for isolated development; it does not enable production leadership authority.
 
 ## Capability matrix
 
@@ -41,7 +41,7 @@ Overlapping assignments remain additive. Removing a Category group revokes only 
 
 Stable IDs keep a rename or reorder attached to the same Category or Position. Moving a Position within a Team changes the Category that can manage it. Moving it to another Team/church invalidates a Position grant bound to its original team. Archived Category/Position scopes cannot authorize new operations; historical assignment and audit records remain. No category-removal path promotes a Category grant to Team scope.
 
-The current backend returns the assignment list and each active grant with its effective scope. Resource archive/delete confirmation warnings with the affected leader list and the final write-path handling remain part of the unapproved management UI and follow-up resource-lifecycle integration.
+The current backend returns the assignment list and each active grant with its effective scope. The centralized page at `/teams-and-services/leadership` groups Team, Category, and Position assignments, supports multiple scopes per person, shows overlapping authority and effective capabilities, and lets administrators remove one assignment without disturbing other grants. The directory loads once for the church and detailed access loads only for the selected leader. Team and Positions archive/delete confirmations warn when the available leadership index shows affected assignments; if that index cannot be read, they show a general warning. Archived or moved scopes remain reviewable under Show archived and explain that their grants no longer match an active resource.
 
 ## Scoped roster foundation
 
@@ -93,6 +93,6 @@ These emulator measurements are synthetic observations, not production latency, 
 
 ## Owner design decision
 
-See [the three responsive management prototypes](team-leadership-ui-options.html). Choose Option A (leadership in Team and Positions screens), Option B (centralized leadership view), or Option C (member access details). No final UI work starts until the owner explicitly selects an option. Each option demonstrates desktop and mobile layouts, adding a Category leader, assigning multiple scopes, effective access, overlapping assignments, removal, empty state, and archived-resource warning.
+The owner selected **Option B — Centralized leadership** on 2026-12-10. The [three responsive management prototypes](team-leadership-ui-options.html) remain available as the design record. The implemented page follows the selected centralized scope-tree and effective-access layout. The earlier option approval does not authorize production grant activation, migration, deployment, or merge of PR #462.
 
-The capability boundaries above follow the written TEAM-002 constraints and require no additional authority expansion decision for this prototype. The remaining owner decision is the management UI organization and any changes requested to the displayed archive-warning flow.
+The capability boundaries above follow the written TEAM-002 constraints and require no additional authority expansion decision. Resource archive/delete paths now warn about affected leadership assignments when their directory is available, and the Leadership page preserves archived assignments for review and cleanup.

@@ -1622,6 +1622,10 @@ app.patch(
   authHandlers.updateTeamRosterMemberProfile,
 );
 app.get(
+  "/api/churches/:churchId/team-leadership",
+  authHandlers.getTeamLeadershipDirectory,
+);
+app.get(
   "/api/churches/:churchId/memberships/:membershipId/team-leadership",
   authHandlers.getTeamLeadershipAssignments,
 );

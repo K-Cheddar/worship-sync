@@ -35,7 +35,10 @@ import {
   dispatchAvailabilityNotificationBatch,
   createHumanSession,
   getAuthBootstrap,
+  getTeamLeadershipAssignments,
+  listTeamLeadershipDirectory,
   logoutSession,
+  mutateTeamLeadershipAssignment,
   removeChurchMember,
   revokeTrustedDevice,
   resendChurchInvite,
@@ -263,6 +266,44 @@ describe("api/auth", () => {
           "x-workstation-token": "ws-full-access",
           "x-csrf-token": "csrf-test-token",
         }),
+      }),
+    );
+  });
+
+  it("loads the central leadership index and a selected member's effective access", async () => {
+    const directory = { churchId: "church-1", eligibleMemberships: [], assignments: [] };
+    const details = { membershipId: "church-1_member", permissionsRevision: 3, assignments: [], effectiveAccess: [] };
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(directory) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve(details) });
+
+    await expect(listTeamLeadershipDirectory("church-1")).resolves.toMatchObject(directory);
+    await expect(getTeamLeadershipAssignments("church-1", "church-1_member")).resolves.toMatchObject(details);
+
+    expect(global.fetch).toHaveBeenNthCalledWith(1, "http://localhost:5000/api/churches/church-1/team-leadership", expect.objectContaining({ credentials: "include" }));
+    expect(global.fetch).toHaveBeenNthCalledWith(2, "http://localhost:5000/api/churches/church-1/memberships/church-1_member/team-leadership", expect.objectContaining({ credentials: "include" }));
+  });
+
+  it("sends a revision-bound leadership mutation with CSRF protection", async () => {
+    csrfStore.token = "csrf-test-token";
+    const body = {
+      action: "assign" as const,
+      assignmentId: "assign-1",
+      operationId: "operation-1",
+      presetId: "team-leader",
+      scope: { type: "team" as const, id: "team-1" },
+      expectedPermissionRevision: 4,
+    };
+    (global.fetch as jest.Mock).mockResolvedValueOnce({ ok: true, status: 200, json: () => Promise.resolve({ success: true }) });
+
+    await mutateTeamLeadershipAssignment("church-1", "church-1_member", body);
+
+    expect(global.fetch).toHaveBeenCalledWith(
+      "http://localhost:5000/api/churches/church-1/memberships/church-1_member/team-leadership",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ "x-csrf-token": "csrf-test-token" }),
+        body: JSON.stringify(body),
       }),
     );
   });

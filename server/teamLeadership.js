@@ -490,5 +490,79 @@ export const createTeamLeadershipManager = ({
     });
   };
 
-  return Object.freeze({ mutate, listAssignments });
+  const listAssignmentDirectory = async ({ churchId, actorMembershipId, actorUid, securityContext } = {}) => {
+    if (environment.NODE_ENV === "production") {
+      throw Object.assign(new Error("Granular leadership management is disabled in production."), {
+        statusCode: 503, code: "AUTHORIZATION_PRODUCTION_CUTOVER_DISABLED",
+      });
+    }
+    if (!safeId(churchId, 160) || !safeId(actorMembershipId, 200) || !safeId(actorUid, 200)) {
+      throw Object.assign(new Error("Leadership query identity is incomplete."), { statusCode: 400, code: "INVALID_LEADERSHIP_REQUEST" });
+    }
+    const db = getFirestore();
+    if (!db?.runTransaction) throw unavailable();
+    return db.runTransaction(async (transaction) => {
+      const membershipsQuery = db.collection("memberships").where("churchId", "==", churchId);
+      const [actorSnapshot, churchSnapshot, membershipsSnapshot] = await Promise.all([
+        transaction.get(db.collection("memberships").doc(actorMembershipId)),
+        transaction.get(db.collection("churches").doc(churchId)),
+        transaction.get(membershipsQuery),
+      ]);
+      if (!actorSnapshot.exists || !churchSnapshot.exists) throw conflict("Church membership not found.");
+      const actor = { id: actorSnapshot.id, ...actorSnapshot.data() };
+      const church = { churchId: churchSnapshot.id, ...churchSnapshot.data() };
+      const directory = { churches: { [churchId]: church }, teams: {}, categories: {}, positions: {}, serviceTypes: {} };
+      if (actor.userId !== actorUid || !adminIn({ membership: actor, churchId, directory, now: clock() })) throw forbidden();
+      if (assertCurrentAuthority) {
+        await assertCurrentAuthority({ transaction, db, currentMembership: actor, churchId,
+          userId: actorUid, membershipId: actorMembershipId, securityContext });
+      }
+
+      const eligibleMemberships = [];
+      const assignments = [];
+      for (const snapshot of membershipsSnapshot.docs || []) {
+        const membership = { membershipId: snapshot.id, ...snapshot.data() };
+        if (membership.status !== "active" || membership.churchId !== churchId || !safeId(membership.userId, 200)) continue;
+        const state = resolveMembershipAuthorizationState(membership);
+        if (!state.valid || state.source !== "grant-authoritative" || !Array.isArray(membership.authorizationGrants)) continue;
+        const permissionsRevision = membershipPermissionRevision(membership);
+        eligibleMemberships.push({ membershipId: snapshot.id, permissionsRevision });
+
+        const groups = new Map();
+        for (const grant of membership.authorizationGrants) {
+          if (grant?.status !== "active" || grant?.provenance?.type !== "leadership-preset" || !safeId(grant.provenance.reference, 200)) continue;
+          const group = groups.get(grant.provenance.reference) || [];
+          group.push(grant);
+          groups.set(grant.provenance.reference, group);
+        }
+        for (const [assignmentId, grants] of groups) {
+          const first = grants[0];
+          const scope = first?.scope;
+          if (!isRecord(scope) || !new Set(["team", "category", "position"]).has(scope.type) || !safeId(scope.id, 200)) continue;
+          if (grants.some((grant) => grant.provenance?.field !== first.provenance?.field ||
+              grant.provenance?.version !== first.provenance?.version ||
+              grant.scope?.type !== scope.type || grant.scope?.id !== scope.id)) continue;
+          assignments.push({
+            membershipId: snapshot.id,
+            permissionsRevision,
+            assignmentId,
+            presetId: first.provenance.field,
+            presetVersion: first.provenance.version,
+            scope,
+            assignmentFingerprint: leadershipAssignmentFingerprint(grants),
+            grantCount: grants.length,
+          });
+        }
+      }
+
+      return {
+        churchId,
+        eligibleMemberships: eligibleMemberships.sort((a, b) => a.membershipId.localeCompare(b.membershipId)),
+        assignments: assignments.sort((a, b) => a.membershipId.localeCompare(b.membershipId) ||
+          a.scope.type.localeCompare(b.scope.type) || a.scope.id.localeCompare(b.scope.id)),
+      };
+    });
+  };
+
+  return Object.freeze({ mutate, listAssignments, listAssignmentDirectory });
 };

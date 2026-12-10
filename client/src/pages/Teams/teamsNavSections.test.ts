@@ -14,7 +14,7 @@ describe("available Teams and Services sections", () => {
     expect(groups.map(({ label, sections }) => [label, sections.map(({ routePath }) => routePath)])).toEqual([
       ["Services", ["services", "templates", "microphones", "service-setup"]],
       ["Scheduling", ["schedules", "forms", "messages"]],
-      ["Teams", ["groups", "members", "positions", "roles", "qualifications"]],
+      ["Teams", ["groups", "members", "positions", "roles", "qualifications", "leadership"]],
     ]);
     expect(groups[0].sections[2].path).toBe("/teams-and-services/microphones");
     expect(matchesTeamsNavPath("/teams-and-services/forms/form-1", "/teams-and-services/forms")).toBe(true);
@@ -58,6 +58,7 @@ describe("available Teams and Services sections", () => {
       hasTeamsWorkspaceAccess: true,
       hasBroadTeamsReadAccess: true,
       canViewServices: true,
+      canManageTeamLeadership: true,
     });
 
     expect(sections.map(({ routePath }) => routePath)).toEqual([
@@ -65,6 +66,7 @@ describe("available Teams and Services sections", () => {
       "members",
       "positions",
       "groups",
+      "leadership",
       "roles",
       "qualifications",
       "forms",
@@ -74,6 +76,17 @@ describe("available Teams and Services sections", () => {
       "microphones",
       "service-setup",
     ]);
+  });
+
+  it("keeps Leadership hidden from non-admin Teams editors", () => {
+    const sections = getAvailableTeamsNavSections({
+      hasTeamsWorkspaceAccess: true,
+      hasBroadTeamsReadAccess: true,
+      canViewServices: false,
+    });
+
+    expect(sections.some(({ routePath }) => routePath === "leadership")).toBe(false);
+    expect(isTeamsNavPathAvailable("/teams-and-services/leadership", sections)).toBe(false);
   });
 
   it("adds Services only when its separate permission is present", () => {

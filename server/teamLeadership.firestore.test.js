@@ -360,7 +360,7 @@ test("emulator concurrent edits conflict and a failed grouped write leaves no pa
       db.collection("memberships").doc(actorId).set(membership({ churchId, membershipId: actorId, userId: "admin", admin: true })),
       db.collection("memberships").doc(leaderId).set(membership({ churchId, membershipId: leaderId, userId: "leader" })),
     ]);
-    const { manager } = createManager({ db, rtdb });
+    const { manager, successfulTransactions } = createManager({ db, rtdb });
     const actor = { churchId, actorMembershipId: actorId, actorUid: "admin" };
     const concurrent = await Promise.allSettled(["first", "second"].map((label) => manager.mutate({
       ...actor, action: "assign", membershipId: leaderId, assignmentId: label, presetId: "team-leader",
@@ -432,5 +432,63 @@ test("leadership assignment reads and writes recheck the current administrator a
       scope: { type: "team", id: `team_${suffix}` }, expectedPermissionRevision: 1,
       operationId: `check_operation_${suffix}` }), { code: "AUTHORIZATION_CONFLICT", statusCode: 409 });
     assert.equal(authorityChecks, 2);
+  });
+});
+
+test("leadership directory reads one church membership query and returns only eligible revisions and assignments", { skip: !emulatorEnabled }, async () => {
+  await withFixture(async ({ db, rtdb }) => {
+    const suffix = randomUUID().replaceAll("-", "");
+    const churchId = `lead_directory_church_${suffix}`;
+    const actorMembershipId = `${churchId}_admin`;
+    const leaderMembershipId = `${churchId}_leader`;
+    const legacyMembershipId = `${churchId}_legacy`;
+    const teamId = `lead_directory_team_${suffix}`;
+    const categoryId = `lead_directory_category_${suffix}`;
+    const actorUid = `lead_directory_admin_user_${suffix}`;
+    await Promise.all([
+      db.collection("churches").doc(churchId).set({ churchId, status: "active" }),
+      db.collection("teams").doc(teamId).set({ teamId, churchId, status: "active" }),
+      db.collection("teamCategories").doc(categoryId).set({ categoryId, teamId, churchId, status: "active" }),
+      db.collection("memberships").doc(actorMembershipId).set(membership({ churchId, membershipId: actorMembershipId, userId: actorUid, admin: true })),
+      db.collection("memberships").doc(leaderMembershipId).set(membership({ churchId, membershipId: leaderMembershipId, userId: `leader_${suffix}` })),
+      db.collection("memberships").doc(legacyMembershipId).set({ membershipId: legacyMembershipId, churchId, userId: `legacy_${suffix}`, status: "active" }),
+      db.collection("memberships").doc(`${churchId}_removed`).set(membership({ churchId, membershipId: `${churchId}_removed`, userId: `removed_${suffix}` })).then(() =>
+        db.collection("memberships").doc(`${churchId}_removed`).update({ status: "removed" })),
+    ]);
+    const { manager, successfulTransactions } = createManager({ db, rtdb });
+    const actor = { churchId, actorMembershipId, actorUid };
+    const assignment = await manager.mutate({
+      ...actor,
+      action: "assign",
+      membershipId: leaderMembershipId,
+      assignmentId: `directory_category_${suffix}`,
+      presetId: "category-leader",
+      scope: { type: "category", id: categoryId },
+      expectedPermissionRevision: 1,
+      operationId: `directory_assign_${suffix}`,
+    });
+    const directory = await manager.listAssignmentDirectory(actor);
+    assert.equal(directory.churchId, churchId);
+    assert.deepEqual(Object.keys(directory).sort(), ["assignments", "churchId", "eligibleMemberships"]);
+    assert.deepEqual(directory.eligibleMemberships.map(({ membershipId }) => membershipId).sort(), [actorMembershipId, leaderMembershipId].sort());
+    assert.equal(directory.assignments.length, 1);
+    assert.deepEqual(directory.assignments[0], {
+      membershipId: leaderMembershipId,
+      permissionsRevision: 2,
+      assignmentId: assignment.assignmentId,
+      presetId: "category-leader",
+      presetVersion: TEAM_LEADERSHIP_PRESET_VERSION,
+      scope: { type: "category", id: categoryId },
+      assignmentFingerprint: assignment.assignmentFingerprint,
+      grantCount: TEAM_LEADERSHIP_PRESETS.category.capabilities.length,
+    });
+    assert.deepEqual(successfulTransactions.at(-1), {
+      documentReads: 2,
+      queryOperations: 1,
+      returnedDocuments: 6,
+      writes: 0,
+    });
+    assert.equal("userId" in directory.eligibleMemberships[0], false);
+    assert.equal("email" in directory.assignments[0], false);
   });
 });

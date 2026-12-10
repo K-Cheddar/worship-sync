@@ -86,7 +86,7 @@ Controller Full to Board Moderation is expected compatibility: shadow comparison
 
 The TEAM-001 category migration now reports unresolved ambiguous/malformed labels and exits non-successfully while any remain. Position category reassignment and category archival create their security events inside the same Firestore transaction as the authority-changing category update.
 
-TEAM-001 provides stable category identity and ownership for the separate TEAM-002 leadership foundation. TEAM-002 now adds versioned leadership grant groups, scoped roster access, and transaction-time credential, device, membership, grant, and resource checks. Its normal schedule/read paths and final management UI remain separate work; the management UI is waiting for the owner’s A/B/C choice. None of this enables production migration or granular enforcement.
+TEAM-001 provides stable category identity and ownership for the separate TEAM-002 leadership foundation. TEAM-002 now adds versioned leadership grant groups, scoped roster access, and transaction-time credential, device, membership, grant, and resource checks. The owner selected the centralized Option B management UI, now implemented on `in-progress-4`; normal schedule/read paths remain separate work. None of this enables production migration or granular enforcement.
 
 ## Verification and representative measurements
 

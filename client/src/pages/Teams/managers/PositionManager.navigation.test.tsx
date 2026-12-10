@@ -17,7 +17,7 @@ import {
   reviewTeamCategory,
   updateTeamPosition,
 } from "../../../api/auth";
-import type { TeamCategory, TeamPosition, TeamRecord } from "../../../api/authTypes";
+import type { TeamCategory, TeamLeadershipDirectoryAssignment, TeamPosition, TeamRecord } from "../../../api/authTypes";
 import type { TeamsData } from "../types";
 import { buildGroupsReturnTo, TEAMS_POSITION_EDIT_SEARCH_PARAM, TEAMS_RETURN_STORAGE_KEY, TEAMS_SECTION_PATHS } from "../teamsReturnNavigation";
 
@@ -88,14 +88,17 @@ const renderScopedManager = (
   positions: TeamPosition[],
   teams: TeamRecord[],
   initialEntry: string = TEAMS_SECTION_PATHS.positions,
+  leadershipAssignments?: TeamLeadershipDirectoryAssignment[] | null,
+  teamCategories: TeamCategory[] = [],
 ) => render(
   <MemoryRouter initialEntries={[initialEntry]}>
     <GlobalInfoContext.Provider value={{ churchId: "church-1" } as never}>
       <ToastProvider>
         <TeamsNavigationGuardProvider>
           <PositionManager
-            positions={positions} teams={teams} data={{ ...data, positions, teams }}
+            positions={positions} teams={teams} data={{ ...data, positions, teams, teamCategories }}
             canEditTeam={(teamId) => teamId === team.teamId}
+            leadershipAssignments={leadershipAssignments}
             onSaved={jest.fn()} onArchived={jest.fn()} onRemoved={jest.fn()} onReordered={jest.fn()}
           />
         </TeamsNavigationGuardProvider>
@@ -141,6 +144,28 @@ beforeEach(() => {
 afterEach(() => sessionStorage.removeItem(TEAMS_RETURN_STORAGE_KEY));
 
 describe("PositionManager return navigation", () => {
+  it("warns before archiving a category with a leadership assignment", async () => {
+    const user = userEvent.setup();
+    const assignment: TeamLeadershipDirectoryAssignment = {
+      membershipId: "church-1_leader",
+      permissionsRevision: 2,
+      assignmentId: "media-leader",
+      presetId: "category-leader",
+      presetVersion: 2,
+      scope: { type: "category", id: category.categoryId },
+      assignmentFingerprint: "c".repeat(64),
+      grantCount: 14,
+    };
+    renderScopedManager([position], [team], TEAMS_SECTION_PATHS.positions, [assignment], [category]);
+
+    await user.click(screen.getByRole("button", { name: "Manage categories" }));
+    await user.click(screen.getByRole("button", { name: "Archive" }));
+
+    expect(screen.getByRole("heading", { name: "Archive Media?" })).toBeInTheDocument();
+    expect(screen.getByText(/1 active leadership assignment will stop granting access/)).toBeInTheDocument();
+    expect(archiveTeamCategory).not.toHaveBeenCalled();
+  });
+
   it("creates a team category in the Positions manager", async () => {
     const user = userEvent.setup();
     render(
