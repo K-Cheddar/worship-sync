@@ -2082,16 +2082,13 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
         if (data) {
           const now = Date.now();
           let inventoryUncertain = false;
+          const activeApplicationHostIds: string[] = [];
           const activeControllerHostIds = Object.entries(data).flatMap(
             ([instanceId, instance]) => {
               if (!instance || typeof instance !== "object") {
                 inventoryUncertain = true;
                 return [];
               }
-              const mightBeController =
-                instance.isOnController === true ||
-                instance.presenceSurface === "controller";
-              if (!mightBeController) return [];
               if (typeof instance.database !== "string") {
                 inventoryUncertain = true;
                 return [];
@@ -2115,14 +2112,20 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
                 inventoryUncertain = true;
                 return [];
               }
+              activeApplicationHostIds.push(instanceId);
+              const mightBeController =
+                instance.isOnController === true ||
+                instance.presenceSurface === "controller";
+              if (!mightBeController) return [];
               return [instanceId];
             },
           );
           controllerPresence.publish(
             inventoryUncertain ? null : activeControllerHostIds,
+            inventoryUncertain ? null : activeApplicationHostIds,
           );
         } else {
-          controllerPresence.publish([]);
+          controllerPresence.publish([], []);
         }
         if (data) {
           // Clean up stale instances (older than 1 hour)
@@ -2161,8 +2164,8 @@ const GlobalInfoProvider = ({ children }: { children: React.ReactNode }) => {
       },
       {
         label: "active instances",
-        onError: () => controllerPresence.publish(null),
-        onPermissionDenied: () => controllerPresence.publish(null),
+        onError: () => controllerPresence.publish(null, null),
+        onPermissionDenied: () => controllerPresence.publish(null, null),
       }
     );
 

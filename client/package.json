@@ -1,7 +1,7 @@
 {
   "name": "worship-sync",
   "productName": "WorshipSync",
-  "version": "2.41.2",
+  "version": "2.56.0",
   "private": true,
   "dependencies": {
     "@cloudinary/react": "^1.14.4",
@@ -88,7 +88,7 @@
   },
   "overrides": {
     "resolve-url-loader": "5.0.0",
-    "esbuild": "^0.27.2"
+    "esbuild": "$esbuild"
   },
   "scripts": {
     "preelectron": "node scripts/prepare-video-tools.mjs",
@@ -129,6 +129,7 @@
     "test:e2e:credits-storage-sharing": "node e2e/credits-storage-sharing.mjs",
     "test:e2e:local-video-sharing": "node e2e/local-video-sharing.mjs",
     "test:e2e:browser": "npm run test:e2e:responsive-navigation && npm run test:e2e:board-controller-mobile && npm run test:e2e:schedule-quick-member",
+    "test:e2e:content-database-recovery": "node e2e/content-database-recovery.mjs && node ../scripts/browser-local-leaf-audit.test.mjs && node e2e/recovery-ui-screenshots.mjs",
     "eject": "vite eject",
     "lint": "eslint src --ext .ts,.tsx,.js,.jsx && eslint e2e --ext .mjs",
     "lint:fix": "eslint src --ext .ts,.tsx,.js,.jsx --fix && eslint e2e --ext .mjs --fix",
@@ -267,6 +268,7 @@
     "electron": "^41.2.0",
     "electron-builder": "26.15.3",
     "encoding": "^0.1.13",
+    "esbuild": "^0.27.2",
     "eslint-config-prettier": "^10.1.8",
     "eslint-config-react-app": "^7.0.1",
     "eslint-plugin-import": "^2.32.0",

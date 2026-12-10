@@ -8,17 +8,23 @@ import ControllerInfoProvider, {
   canRetrySync413,
   cancelSongV2CleanupMaintenance,
   ControllerInfoContext,
+  getContentDatabaseRecoveryMessage,
   nextSyncBatchSize,
   scheduleSongV2CleanupMaintenance,
 } from "./controllerInfo";
 import { GlobalInfoContext } from "./globalInfo";
 import { createMockGlobalContext } from "../test/mocks";
 import {
+  isContentReplicationIdle,
   hasSuccessfulInitialContentReplication,
   hasSuccessfulLiveContentReplication,
 } from "../utils/contentReplicationActivity";
 import * as startupDiagnostics from "../utils/startupDiagnostics";
 import { getReplicationDiagnosticsSnapshot } from "../utils/replicationDiagnostics";
+import {
+  getContentDatabaseRecoveryCopy,
+  retainedContentDatabaseCleanupConfirmationMessage,
+} from "../utils/contentDatabaseRecoveryUi";
 
 jest.mock("../utils/startupDiagnostics", () => {
   const actual = jest.requireActual("../utils/startupDiagnostics");
@@ -35,6 +41,21 @@ jest.mock("../utils/startupDiagnostics", () => {
   };
 });
 
+jest.mock("../utils/contentDatabaseRecovery", () => ({
+  acquireContentSessionLock: jest.fn().mockResolvedValue(null),
+  cleanupRetainedContentDatabase: jest.fn().mockResolvedValue("not-due"),
+  getPersistedContentDatabaseRecovery: jest.fn().mockResolvedValue(undefined),
+  prepareContentDatabaseRecovery: jest.fn(async ({ baseDatabaseName }: { baseDatabaseName: string }) => ({
+    enabled: true,
+    selectedDatabaseName: baseDatabaseName,
+    status: "healthy",
+  })),
+  retryContentDatabaseRecovery: jest.fn(),
+  runContentDatabaseRecovery: jest.fn(),
+  setContentDatabaseRecoveryDeferred: jest.fn(),
+  tryAcquireContentRecoveryLock: jest.fn().mockResolvedValue(null),
+}));
+
 const mockPouchInstances: Array<{
   name: string;
   get: jest.Mock;
@@ -50,13 +71,20 @@ const mockPouchInstances: Array<{
 }> = [];
 let mockLocalItemDocs: Array<Record<string, unknown>> = [];
 const liveSyncHandles: Array<{
+  databaseName: string;
   cancel: jest.Mock;
   emit: (event: string, value?: any) => void;
+  pushLocalDocument: (id: string) => Promise<void>;
+  pullRemoteDocument: (id: string) => Promise<void>;
 }> = [];
 const liveSyncBatchSizes: number[] = [];
 const liveSyncOwners: string[] = [];
 const liveSyncOptions: Array<Record<string, unknown>> = [];
-const replicationCalls: Array<{ name: string; options?: Record<string, unknown> }> = [];
+const replicationCalls: Array<{
+  name: string;
+  targetName?: string;
+  options?: Record<string, unknown>;
+}> = [];
 const initialPullHandles: Array<{ emit: (event: string, value?: any) => void }> = [];
 const changeFeedHandles: Array<{
   databaseName: string;
@@ -66,6 +94,8 @@ let completeInitialPullAutomatically = true;
 let localPouchConstructorFailureName: string | null = null;
 let deferredLocalItemSnapshot: Promise<unknown> | null = null;
 const verifiedCheckpointDatabaseNames = new Set<string>();
+const mockDatabaseDocuments = new Map<string, Map<string, Record<string, unknown>>>();
+let reuseMockDatabaseDocuments = false;
 
 const createSyncHandle = (completeAfterSetup = false) => {
   const listeners = new Map<string, (value?: any) => void>();
@@ -87,7 +117,13 @@ jest.mock("pouchdb-browser", () => {
     if (name === localPouchConstructorFailureName) {
       throw new Error("Local PouchDB initialization failed");
     }
-    const localDocs = new Map<string, Record<string, unknown>>();
+    let localDocs = reuseMockDatabaseDocuments
+      ? mockDatabaseDocuments.get(name)
+      : undefined;
+    if (!localDocs) {
+      localDocs = new Map<string, Record<string, unknown>>();
+      if (reuseMockDatabaseDocuments) mockDatabaseDocuments.set(name, localDocs);
+    }
     const originalBulkDocs = jest.fn().mockResolvedValue([]);
     const instance = {
       name,
@@ -99,7 +135,7 @@ jest.mock("pouchdb-browser", () => {
           return {
             _id: id,
             localDatabaseName: name,
-            sourceDatabaseName: name,
+            sourceDatabaseName: name.replace(/-recovery-generation-\d+$/, ""),
             complete: true,
           };
         }
@@ -114,6 +150,7 @@ jest.mock("pouchdb-browser", () => {
         return { ok: true, id: doc._id, rev: "1-local" };
       }),
       destroy: jest.fn().mockResolvedValue(undefined),
+      close: jest.fn().mockResolvedValue(undefined),
       bulkDocs: originalBulkDocs,
       originalBulkDocs,
       allDocs: jest.fn().mockImplementation(() => deferredLocalItemSnapshot ?? Promise.resolve({ update_seq: 0, rows: mockLocalItemDocs.map((doc) => ({ doc })) })),
@@ -122,12 +159,33 @@ jest.mock("pouchdb-browser", () => {
         liveSyncOptions.push(options ?? {});
         if (typeof options?.batch_size === "number") liveSyncBatchSizes.push(options.batch_size);
         const handle = createSyncHandle();
-        liveSyncHandles.push(handle);
+        const remoteName = (_remote as { name: string }).name;
+        liveSyncHandles.push({
+          databaseName: name,
+          cancel: handle.cancel,
+          emit: handle.emit,
+          pushLocalDocument: async (id: string) => {
+            const doc = localDocs!.get(id);
+            if (!doc) throw new Error(`Missing local test document: ${id}`);
+            const remoteDocs = mockDatabaseDocuments.get(remoteName)!;
+            remoteDocs.set(id, { ...doc });
+          },
+          pullRemoteDocument: async (id: string) => {
+            const remoteDocs = mockDatabaseDocuments.get(remoteName)!;
+            const doc = remoteDocs.get(id);
+            if (!doc) throw new Error(`Missing remote test document: ${id}`);
+            localDocs!.set(id, { ...doc });
+          },
+        });
         return handle;
       }),
       replicate: {
-        to: jest.fn((_target: unknown, options?: Record<string, unknown>) => {
-          replicationCalls.push({ name, options });
+        to: jest.fn((target: unknown, options?: Record<string, unknown>) => {
+          replicationCalls.push({
+            name,
+            targetName: (target as { name?: string })?.name,
+            options,
+          });
           const handle = createSyncHandle(completeInitialPullAutomatically);
           if (!name.includes("bibles")) initialPullHandles.push(handle);
           return handle;
@@ -159,15 +217,66 @@ const Probe = () => {
       <div data-testid="status">{context?.connectionStatus.status}</div>
       <div data-testid="message">{context?.connectionStatus.message}</div>
       <div data-testid="has-db">{context?.db ? "yes" : "no"}</div>
+      <div data-testid="content-db-name">{context?.db?.name}</div>
+      <div data-testid="recovery-status">{context?.contentDatabaseRecovery?.status}</div>
+      <div data-testid="recovery-message">{context?.contentDatabaseRecovery?.message}</div>
+      <div data-testid="recovery-content-available">{String(context?.contentDatabaseRecovery?.savedContentAvailable ?? false)}</div>
+      <div data-testid="recovery-enabled">{String(context?.isContentDatabaseRecoveryEnabled ?? false)}</div>
+      <div data-testid="recovery-sync-resumed">{String(context?.contentDatabaseRecovery?.syncResumed ?? false)}</div>
+      <div data-testid="recovery-progress">{JSON.stringify(context?.contentDatabaseRecovery?.progress ?? null)}</div>
       <div data-testid="bootstrap-ready">{context?.bootstrapReady ? "yes" : "no"}</div>
       <div data-testid="startup-stage">{context?.startupInfo?.stage}</div>
       <div data-testid="startup-failure">{context?.startupInfo?.failure?.kind}</div>
       <button type="button" onClick={() => context?.pullFromRemote()}>Pull</button>
+      <button type="button" onClick={() => void context?.retryContentDatabaseRecovery?.()}>Retry recovery</button>
     </div>
   );
 };
 
 describe("ControllerInfoProvider", () => {
+  it("uses the approved brief copy for the ordinary recovery prerequisite", () => {
+    const message = getContentDatabaseRecoveryMessage({
+      status: "deferred",
+      reason: "multiple-contexts",
+    });
+
+    expect(message).toBe("WorshipSync needs to fix an issue on this device before your changes can sync.");
+    expect(message).not.toMatch(/browser profile|Electron|other church devices|revision/i);
+  });
+
+  it("provides reason-specific next steps and keeps the same-storage confirmation separate", () => {
+    const network = getContentDatabaseRecoveryCopy("network-or-authentication");
+    expect(network.message).toMatch(/reconnect to the internet and sign in if asked/i);
+    expect(network.message).not.toMatch(/close other/i);
+
+    const unsynced = getContentDatabaseRecoveryCopy("local-revisions-not-acknowledged");
+    expect(unsynced.message).toMatch(/Some changes haven't synced yet/i);
+    expect(unsynced.message).toMatch(/keep this window open/i);
+
+    const ordinary = getContentDatabaseRecoveryCopy("single-context-prerequisite");
+    expect(ordinary.title).toBe("Sync paused");
+    expect(ordinary.actionLabel).toBe("Fix sync");
+    expect(ordinary.confirmation).toEqual({
+      title: "Fix synchronization",
+      message: "WorshipSync needs to repair how content is stored on this device.",
+      safetyMessage: "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.",
+      confirmLabel: "Fix and restart",
+    });
+
+    expect(getContentDatabaseRecoveryCopy("replacement-missing-after-cutover").actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-unsupported", { terminalRecoveryFailure: true }).actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-disabled-after-deferral").actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-disabled-after-deferral", { recoveryEnabled: true })).toMatchObject({
+      actionLabel: "Try again",
+      message: "Sync is still paused on this device. Try again to restore it.",
+    });
+    expect(retainedContentDatabaseCleanupConfirmationMessage).toContain(
+      "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.",
+    );
+    expect(retainedContentDatabaseCleanupConfirmationMessage).toContain("Cancel keeps it.");
+    expect(retainedContentDatabaseCleanupConfirmationMessage).not.toMatch(/browser profile|Electron|other church devices/i);
+  });
+
   const renderAuthenticatedStartup = (path = "/workstation/operator") => render(
     <Provider store={store}>
       <GlobalInfoContext.Provider value={createMockGlobalContext({
@@ -192,9 +301,24 @@ describe("ControllerInfoProvider", () => {
   };
 
   beforeEach(() => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    recovery.acquireContentSessionLock.mockReset().mockResolvedValue(null);
+    recovery.cleanupRetainedContentDatabase.mockReset().mockResolvedValue("not-due");
+    recovery.getPersistedContentDatabaseRecovery.mockReset().mockResolvedValue(undefined);
+    recovery.prepareContentDatabaseRecovery.mockReset().mockImplementation(async ({ baseDatabaseName }: { baseDatabaseName: string }) => ({
+      enabled: true,
+      selectedDatabaseName: baseDatabaseName,
+      status: "healthy",
+    }));
+    recovery.retryContentDatabaseRecovery.mockReset();
+    recovery.runContentDatabaseRecovery.mockReset();
+    recovery.setContentDatabaseRecoveryDeferred.mockReset();
+    recovery.tryAcquireContentRecoveryLock.mockReset().mockResolvedValue(null);
     mockLocalItemDocs = [];
     mockPouchInstances.length = 0;
     liveSyncHandles.length = 0;
+    mockDatabaseDocuments.clear();
+    reuseMockDatabaseDocuments = false;
     liveSyncBatchSizes.length = 0;
     liveSyncOwners.length = 0;
     liveSyncOptions.length = 0;
@@ -292,9 +416,9 @@ describe("ControllerInfoProvider", () => {
     const seededDb = mockPouchInstances.find(
       (instance) =>
         instance.name === "worship-sync-demo-guest" &&
-        instance.bulkDocs.mock.calls.length > 0,
+        instance.originalBulkDocs.mock.calls.length > 0,
     );
-    expect(seededDb?.bulkDocs).toHaveBeenCalledWith(
+    expect(seededDb?.originalBulkDocs).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({ _id: "ItemLists" }),
         expect.objectContaining({ _id: "offline-demo-outline" }),
@@ -367,6 +491,425 @@ describe("ControllerInfoProvider", () => {
       "item-cache-subscriber.skipped",
       { mode: "replication-only" },
     );
+  });
+
+  it("opens the persisted selected generation during diagnostic startup after a deferred subsequent generation", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery");
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    verifiedCheckpointDatabaseNames.add("worship-sync-startup-test-church-recovery-generation-2");
+    recovery.getPersistedContentDatabaseRecovery.mockResolvedValue({
+      enabled: false,
+      selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      status: "deferred",
+      reason: "recovery-disabled-after-deferral",
+      record: {
+        tenantId: "startup-test-church",
+        baseDatabaseName: "worship-sync-startup-test-church-recovery-generation-1",
+        status: "deferred",
+        selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      },
+    });
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(
+      "worship-sync-startup-test-church-recovery-generation-2",
+    ));
+    expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("true");
+    expect(screen.getByTestId("recovery-enabled")).toHaveTextContent("false");
+    expect(mockPouchInstances.map(({ name }) => name)).toContain(
+      "worship-sync-startup-test-church-recovery-generation-2",
+    );
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+    const confirm = jest.spyOn(window, "confirm");
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(recovery.retryContentDatabaseRecovery).not.toHaveBeenCalled();
+  });
+
+  it("honors a completed selected generation in diagnostic startup mode", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery");
+    recovery.getPersistedContentDatabaseRecovery.mockResolvedValue({
+      enabled: false,
+      selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      status: "complete",
+      record: {
+        tenantId: "startup-test-church",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "complete",
+        selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      },
+    });
+    jest.mocked(startupDiagnostics.getStartupDiagnosticMode).mockReturnValue("replication-only");
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(
+      "worship-sync-startup-test-church-recovery-generation-2",
+    ));
+    expect(mockPouchInstances.map(({ name }) => name)).toContain(
+      "worship-sync-startup-test-church-recovery-generation-2",
+    );
+  });
+
+  it("allows a deferred diagnostic-mode recovery to be retried after normal startup resumes", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery");
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      status: "deferred",
+      reason: "recovery-disabled-after-deferral",
+      record: {
+        tenantId: "startup-test-church",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "deferred",
+        reason: "recovery-disabled-after-deferral",
+        selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      },
+    });
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    expect(screen.getByTestId("recovery-enabled")).toHaveTextContent("true");
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("Sync is still paused on this device. Try again to restore it.");
+  });
+
+  it("defers pathological startup until the operator confirms the same-storage update prerequisite", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    recovery.tryAcquireContentRecoveryLock.mockResolvedValue({ mode: "exclusive", release: jest.fn() });
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: "worship-sync-startup-test-church",
+      status: "optimizing",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "eligible",
+        selectedDatabaseName: "worship-sync-startup-test-church",
+        attemptCount: 0,
+      },
+    });
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("WorshipSync needs to fix an issue on this device before your changes can sync.");
+    expect(recovery.runContentDatabaseRecovery).not.toHaveBeenCalled();
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+  });
+
+  it("keeps the selected generation available when the operator cancels recovery retry", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "deferred",
+      reason: "network-or-authentication",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "deferred",
+        selectedDatabaseName: selectedGeneration,
+        attemptCount: 1,
+      },
+    });
+    const confirm = jest.spyOn(window, "confirm").mockReturnValue(false);
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(
+      "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing. Continue?",
+    );
+    expect(recovery.retryContentDatabaseRecovery).not.toHaveBeenCalled();
+    expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration);
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+  });
+
+  it("does not label a partial selected database as saved content available", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "deferred",
+      reason: "network-or-authentication",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: selectedGeneration,
+        status: "deferred",
+        selectedDatabaseName: selectedGeneration,
+        attemptCount: 1,
+      },
+    });
+    mockLocalItemDocs = [{ _id: "partial-local-song", type: "song", name: "Partial download" }];
+    completeInitialPullAutomatically = false;
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    expect(screen.getByTestId("progress")).not.toHaveTextContent("100");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("false");
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+  });
+
+  it("keeps ordinary startup and synchronization available when health is unknown", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: "worship-sync-startup-test-church",
+      status: "unknown",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "unknown",
+        selectedDatabaseName: "worship-sync-startup-test-church",
+        attemptCount: 0,
+        lastInspectionAttemptAt: Date.now(),
+      },
+    });
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("unknown"));
+    await waitFor(() => expect(replicationCalls.some(({ name, options }) =>
+      !name.includes("bibles") && options?.retry === true,
+    )).toBe(true));
+    expect(recovery.runContentDatabaseRecovery).not.toHaveBeenCalled();
+  });
+
+  it("selects a verified replacement through the provider and resumes normal synchronization", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery") as Record<string, jest.Mock>;
+    const baseDatabase = "worship-sync-startup-test-church";
+    const selectedGeneration = "worship-sync-startup-test-church-recovery-generation-1";
+    reuseMockDatabaseDocuments = true;
+    let finishRecovery!: (result: unknown) => void;
+    let recoveryCallbacks!: {
+      onPhase: (phase: "audit" | "media" | "replication" | "verification") => void;
+      onAuditProgress: (completed: number, total: number) => void;
+      onReplicationProgress: (docsRead: number, docsWritten: number) => void;
+      onVerificationProgress: (completed: number, total: number) => void;
+    };
+    recovery.tryAcquireContentRecoveryLock.mockResolvedValue({ mode: "exclusive", release: jest.fn() });
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: "worship-sync-startup-test-church",
+      status: "optimizing",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "eligible",
+        selectedDatabaseName: "worship-sync-startup-test-church",
+        attemptCount: 0,
+        legacyContextPreparedAt: Date.now(),
+      },
+    });
+    recovery.runContentDatabaseRecovery.mockImplementation((options) => new Promise((resolve) => {
+      finishRecovery = resolve;
+      recoveryCallbacks = options;
+    }));
+    const recoveryResult = {
+      status: "complete",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: baseDatabase,
+        status: "complete",
+        selectedDatabaseName: selectedGeneration,
+        replacementDatabaseName: selectedGeneration,
+        attemptCount: 1,
+        startedAt: Date.now(),
+        originalMetrics: { nodeEntries: 10, duplicateNodeEntries: 4 },
+        replacementMetrics: { nodeEntries: 6, duplicateNodeEntries: 0 },
+      },
+    };
+    resolveCouchSession();
+    const view = renderAuthenticatedStartup();
+
+    await waitFor(() => expect(recovery.runContentDatabaseRecovery).toHaveBeenCalled());
+    act(() => {
+      recoveryCallbacks.onPhase("audit");
+      recoveryCallbacks.onAuditProgress(4, 12);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"completed":4,"total":12'));
+    act(() => {
+      recoveryCallbacks.onPhase("replication");
+      recoveryCallbacks.onReplicationProgress(27, 24);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"downloadedCount":27'));
+    act(() => {
+      recoveryCallbacks.onPhase("verification");
+      recoveryCallbacks.onVerificationProgress(2, 12);
+    });
+    await waitFor(() => expect(screen.getByTestId("recovery-progress")).toHaveTextContent('"stage":"verifying","completed":2,"total":12'));
+    const originalDb = mockPouchInstances.find(({ name }) => name === baseDatabase)!;
+    await originalDb.put({ _id: "pre-recovery-work", value: "keep-on-original" });
+    const originalWriteCount = originalDb.put.mock.calls.length;
+    const originalBulkWriteCount = originalDb.originalBulkDocs.mock.calls.length;
+    await act(async () => finishRecovery(recoveryResult));
+
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    expect(screen.getByTestId("recovery-status")).toHaveTextContent("complete");
+    // The initial pull is remote.replicate.to(local), so its recorded owner is
+    // the remote URL. The provider's ordinary bidirectional sync is local.sync(remote).
+    await waitFor(() => expect(liveSyncOwners).toContain(selectedGeneration));
+    const liveSyncIndex = liveSyncOwners.indexOf(selectedGeneration);
+    expect(liveSyncOptions[liveSyncIndex]).toMatchObject({
+      retry: true,
+      live: true,
+      selector: { _id: { $ne: "media" } },
+    });
+    const liveSync = liveSyncHandles.find(({ databaseName }) => databaseName === selectedGeneration)!;
+    expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("false");
+    act(() => liveSync.emit("active"));
+    expect(screen.getByTestId("recovery-sync-resumed")).toHaveTextContent("true");
+    const replacementDb = mockPouchInstances.find(({ name }) => name === selectedGeneration)!;
+    const remoteDb = mockPouchInstances.find(({ name }) => name.includes(`/${baseDatabase}`))!;
+    expect(replicationCalls.some(({ name, options }) =>
+      name === remoteDb.name && options?.retry === true,
+    )).toBe(true);
+    expect(replicationCalls.some(({ name, targetName }) =>
+      name === remoteDb.name && targetName === selectedGeneration,
+    )).toBe(true);
+
+    await replacementDb.put({ _id: "edit-after-cutover", value: "local-edit" });
+    await liveSync.pushLocalDocument("edit-after-cutover");
+    expect(await remoteDb.get("edit-after-cutover")).toMatchObject({ value: "local-edit" });
+
+    await remoteDb.put({ _id: "remote-edit-after-cutover", value: "remote-edit" });
+    await liveSync.pullRemoteDocument("remote-edit-after-cutover");
+    expect(await replacementDb.get("remote-edit-after-cutover")).toMatchObject({ value: "remote-edit" });
+    expect(await originalDb.get("pre-recovery-work")).toMatchObject({ value: "keep-on-original" });
+    expect(originalDb.put).toHaveBeenCalledTimes(originalWriteCount);
+    expect(originalDb.originalBulkDocs).toHaveBeenCalledTimes(originalBulkWriteCount);
+    expect(liveSyncOwners).not.toContain(baseDatabase);
+
+    // A fresh provider lifecycle must honor the persisted generation and start
+    // its ordinary pull/live-sync against that same selected database.
+    view.unmount();
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "complete",
+      record: recoveryResult.record,
+    });
+    const { unmount: unmountReloaded } = renderAuthenticatedStartup();
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    await waitFor(() => expect(liveSyncHandles.filter(({ databaseName }) => databaseName === selectedGeneration).length).toBeGreaterThan(1));
+    expect(replicationCalls.some(({ name, targetName }) =>
+      name.includes(`/${baseDatabase}`) && targetName === selectedGeneration,
+    )).toBe(true);
+    const reloadedDb = mockPouchInstances.filter(({ name }) => name === selectedGeneration).at(-1)!;
+    expect(await reloadedDb.get("edit-after-cutover")).toMatchObject({ value: "local-edit" });
+    expect(await reloadedDb.get("remote-edit-after-cutover")).toMatchObject({ value: "remote-edit" });
+    unmountReloaded();
+
+    await replacementDb.put({ _id: "saved-in-generation-a", type: "song", name: "Saved in generation A" });
+    verifiedCheckpointDatabaseNames.add(selectedGeneration);
+    mockLocalItemDocs = [{ _id: "saved-in-generation-a", type: "song", name: "Saved in generation A" }];
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "deferred",
+      reason: "network-or-authentication",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: selectedGeneration,
+        status: "deferred",
+        selectedDatabaseName: selectedGeneration,
+        attemptCount: 1,
+      },
+    });
+    const replicationCountBeforeDeferredStartup = replicationCalls.filter(({ name }) => !name.includes("bibles")).length;
+    const { unmount: unmountDeferred } = renderAuthenticatedStartup();
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(selectedGeneration));
+    await waitFor(() => expect(screen.getByTestId("cache-name")).toHaveTextContent("Saved in generation A"));
+    expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred");
+    expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("true");
+    expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(replicationCountBeforeDeferredStartup);
+    unmountDeferred();
+
+    const secondGeneration = `${baseDatabase}-recovery-generation-2`;
+    let finishSecondRecovery!: (result: unknown) => void;
+    recovery.runContentDatabaseRecovery.mockClear();
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: selectedGeneration,
+      status: "optimizing",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: selectedGeneration,
+        status: "eligible",
+        selectedDatabaseName: selectedGeneration,
+        attemptCount: 1,
+        legacyContextPreparedAt: Date.now(),
+      },
+    });
+    recovery.runContentDatabaseRecovery.mockImplementation(() => new Promise((resolve) => {
+      finishSecondRecovery = resolve;
+    }));
+    const secondLeaseRelease = jest.fn();
+    recovery.tryAcquireContentRecoveryLock.mockResolvedValue({ mode: "exclusive", release: secondLeaseRelease });
+    const { unmount: unmountSecondRecovery } = renderAuthenticatedStartup();
+    await waitFor(() => expect(recovery.runContentDatabaseRecovery).toHaveBeenCalledTimes(1));
+    const secondRun = recovery.runContentDatabaseRecovery.mock.calls[0][0] as {
+      baseDatabaseName: string;
+      sourceDb: { name: string };
+    };
+    expect(secondRun.baseDatabaseName).toBe(selectedGeneration);
+    expect(secondRun.sourceDb.name).toBe(selectedGeneration);
+    expect(secondLeaseRelease).not.toHaveBeenCalled();
+    await act(async () => finishSecondRecovery({
+      status: "complete",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: selectedGeneration,
+        status: "complete",
+        selectedDatabaseName: secondGeneration,
+        replacementDatabaseName: secondGeneration,
+        attemptCount: 2,
+        originalMetrics: { nodeEntries: 10, duplicateNodeEntries: 5 },
+        replacementMetrics: { nodeEntries: 6, duplicateNodeEntries: 0 },
+      },
+    }));
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(secondGeneration));
+    await waitFor(() => expect(liveSyncOwners).toContain(secondGeneration));
+    const secondReplacementDb = mockPouchInstances.filter(({ name }) => name === secondGeneration).at(-1)!;
+    const secondLiveSync = liveSyncHandles.filter(({ databaseName }) => databaseName === secondGeneration).at(-1)!;
+    const currentRemoteDb = mockPouchInstances.find(({ name }) => name.includes(`/${baseDatabase}`))!;
+    await secondReplacementDb.put({ _id: "generation-b-push", value: "push from B" });
+    await secondLiveSync.pushLocalDocument("generation-b-push");
+    expect(await currentRemoteDb.get("generation-b-push")).toMatchObject({ value: "push from B" });
+    await currentRemoteDb.put({ _id: "generation-b-pull", value: "pull to B" });
+    await secondLiveSync.pullRemoteDocument("generation-b-pull");
+    expect(await secondReplacementDb.get("generation-b-pull")).toMatchObject({ value: "pull to B" });
+    unmountSecondRecovery();
+
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: secondGeneration,
+      status: "complete",
+      record: {
+        tenantId: "church-1",
+        baseDatabaseName: baseDatabase,
+        status: "complete",
+        selectedDatabaseName: secondGeneration,
+      },
+    });
+    const { unmount: unmountGenerationBReload } = renderAuthenticatedStartup();
+    await waitFor(() => expect(screen.getByTestId("content-db-name")).toHaveTextContent(secondGeneration));
+    await waitFor(() => expect(liveSyncHandles.filter(({ databaseName }) => databaseName === secondGeneration).length).toBeGreaterThan(1));
+    const reloadedGenerationB = mockPouchInstances.filter(({ name }) => name === secondGeneration).at(-1)!;
+    expect(await reloadedGenerationB.get("generation-b-push")).toMatchObject({ value: "push from B" });
+    expect(await reloadedGenerationB.get("generation-b-pull")).toMatchObject({ value: "pull to B" });
+    unmountGenerationBReload();
   });
 
   it("initializes Bible only when its authenticated database session is ready", async () => {
@@ -524,12 +1067,14 @@ describe("controller replication 413 batch policy", () => {
       </Provider>,
     );
     await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
 
     for (let index = 0; index < 5; index += 1) {
       const current = liveSyncHandles[liveSyncHandles.length - 1];
       act(() => current.emit("error", { status: 413, message: "Content Too Large" }));
       await waitFor(() => expect(liveSyncHandles).toHaveLength(index + 2));
       expect(current.cancel).toHaveBeenCalledTimes(1);
+      expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
     }
 
     const smallestBatch = liveSyncHandles[liveSyncHandles.length - 1];
@@ -541,7 +1086,10 @@ describe("controller replication 413 batch policy", () => {
       selector: { _id: { $ne: "media" } },
     }));
     expect(smallestBatch.cancel).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("message")).toHaveTextContent("one database document is too large");
+    expect(screen.getByTestId("message")).toHaveTextContent("Some changes may not have synced yet");
+    expect(screen.getByTestId("message")).toHaveTextContent("contact support before clearing saved content");
+    expect(screen.getByTestId("message")).not.toHaveTextContent("database document");
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 
   it("replaces an auth-failed live handle after renewing the session", async () => {
@@ -564,11 +1112,25 @@ describe("controller replication 413 batch policy", () => {
     await waitFor(() => expect(liveSyncHandles).toHaveLength(2));
     expect(failedHandle.cancel).toHaveBeenCalledTimes(1);
     expect(liveSyncHandles[1].cancel).not.toHaveBeenCalled();
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
+
+    act(() => {
+      failedHandle.emit("active");
+      failedHandle.emit("paused");
+      failedHandle.emit("complete");
+      failedHandle.emit("denied", { status: 403, name: "forbidden" });
+      failedHandle.emit("error", { status: 500, message: "stale failure" });
+    });
+    expect(screen.getByTestId("status")).toHaveTextContent("retrying");
+    expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(false);
+
     act(() => liveSyncHandles[1].emit("active"));
     expect(screen.getByTestId("status")).toHaveTextContent("connected");
     expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(false);
     act(() => liveSyncHandles[1].emit("paused"));
     await waitFor(() => expect(hasSuccessfulLiveContentReplication("worship-sync-test")).toBe(true));
+    expect(isContentReplicationIdle("worship-sync-test")).toBe(true);
   });
 
   it("excludes the legacy media aggregate from startup and reconnect pulls", async () => {
@@ -597,6 +1159,45 @@ describe("controller replication 413 batch policy", () => {
     expect(replicationCalls.find(({ options }) => options?.retry === false)?.options).toEqual(expect.objectContaining({
       selector: { _id: { $ne: "media" } },
     }));
+  });
+
+  it("keeps one bounded writer installed across initial, live, and manual content pulls", async () => {
+    (global.fetch as jest.Mock).mockResolvedValue({
+      headers: { get: () => "application/json" },
+      json: async () => ({ success: true }),
+    });
+    render(
+      <Provider store={store}>
+        <GlobalInfoContext.Provider value={createMockGlobalContext() as any}>
+          <MemoryRouter initialEntries={["/controller"]}>
+            <ControllerInfoProvider><Probe /></ControllerInfoProvider>
+          </MemoryRouter>
+        </GlobalInfoContext.Provider>
+      </Provider>,
+    );
+
+    await waitFor(() => expect(liveSyncHandles).toHaveLength(1));
+    const localDb = mockPouchInstances.find(({ name }) => name === "worship-sync-test");
+    expect(localDb).toBeDefined();
+    const guardedBulkDocs = localDb!.bulkDocs;
+    expect(guardedBulkDocs).not.toBe(localDb!.originalBulkDocs);
+
+    const tombstones = Array.from({ length: 9 }, (_, index) => ({
+      _id: "resolved-conflicts",
+      _rev: `21-deleted-${index}`,
+      _deleted: true,
+      _revisions: { start: 21, ids: [`deleted-${index}`, `parent-${index}`] },
+    }));
+    localDb!.originalBulkDocs.mockClear();
+    await act(async () => {
+      await localDb!.bulkDocs({ docs: tombstones, new_edits: false });
+    });
+    expect(localDb!.originalBulkDocs.mock.calls.map(([request]) =>
+      (request as { docs: unknown[] }).docs.length)).toEqual([4, 4, 1]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Pull" }));
+    await waitFor(() => expect(replicationCalls.filter(({ options }) => options?.retry === false)).toHaveLength(1));
+    expect(localDb!.bulkDocs).toBe(guardedBulkDocs);
   });
 
   it("does not expose initial content replication as complete until its successful pull settles", async () => {
@@ -673,7 +1274,9 @@ describe("controller replication 413 batch policy", () => {
     const databaseName = "worship-sync-startup-test-church";
     expect(hasSuccessfulInitialContentReplication(databaseName)).toBe(true);
     expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);
-
+    await waitFor(() => expect(isContentReplicationIdle(databaseName)).toBe(false));
+    expect(screen.getByTestId("startup-stage")).toHaveTextContent("completed");
+    expect(screen.getByTestId("bootstrap-ready")).toHaveTextContent("yes");
     act(() => initialPullHandles.at(-1)!.emit("complete"));
     await waitFor(() => expect(liveSyncHandles.length).toBeGreaterThan(0));
     expect(hasSuccessfulLiveContentReplication(databaseName)).toBe(false);

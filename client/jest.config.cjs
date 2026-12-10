@@ -10,6 +10,8 @@ module.exports = {
       "<rootDir>/src/__mocks__/context/controllerInfo.tsx",
     "^.+[\\\\/]utils[\\\\/]environment(\\.ts)?$":
       "<rootDir>/src/__mocks__/utils/environment.ts",
+    "^.+[\\\\/]utils[\\\\/]contentDatabaseRecovery(\\.ts)?$":
+      "<rootDir>/src/__mocks__/utils/contentDatabaseRecovery.ts",
   },
   transform: {
     "^.+\\.(ts|tsx)$": "<rootDir>/jestImportMetaTransform.cjs",

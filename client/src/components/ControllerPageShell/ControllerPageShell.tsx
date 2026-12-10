@@ -1,4 +1,4 @@
-import { CSSProperties, MouseEventHandler, ReactNode, Ref } from "react";
+import { CSSProperties, MouseEventHandler, ReactNode, Ref, useContext } from "react";
 import Toolbar, {
   ToolbarVariant,
 } from "../../containers/Toolbar/Toolbar";
@@ -9,6 +9,7 @@ import {
 } from "../../context/controllerInfo";
 import ControllerLoadingOverlay from "./ControllerLoadingOverlay";
 import { ThumbnailPreviewModeProvider } from "../../context/thumbnailPreviewMode";
+import { ControllerInfoContext } from "../../context/controllerInfo";
 
 type ControllerPageShellProps = {
   children: ReactNode;
@@ -39,7 +40,12 @@ const ControllerPageShell = ({
   mainClassName = "flex flex-1 relative min-h-0 bg-homepage-canvas",
   layoutRef,
 }: ControllerPageShellProps) => {
-  const isStartupLoading = dbProgress !== 100;
+  const controllerInfo = useContext(ControllerInfoContext);
+  const recovery = controllerInfo?.contentDatabaseRecovery;
+  const isStartupLoading =
+    (dbProgress !== 100 && !recovery?.savedContentAvailable) ||
+    (recovery?.status === "deferred" && !recovery.savedContentAvailable) ||
+    startupInfo?.stage === "optimizing-offline-content";
 
   return (
     <ThumbnailPreviewModeProvider>

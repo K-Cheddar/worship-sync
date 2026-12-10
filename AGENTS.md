@@ -1,5 +1,14 @@
 # AGENTS.md
 
+## Mandatory release boundary
+
+Implementation work ends at a verified, merge-ready pull request unless the repository owner separately authorizes the next release action. This applies to all changes, including hotfixes and urgent production corrections.
+
+- Never merge a pull request, push directly to `master`, publish a release, deploy to Heroku, or initiate any production deployment as part of implementation work.
+- Passing tests, CI, security scans, or automated review does not grant production deployment authorization.
+- When requested, implement and verify the change on a topic branch, push that branch, open a pull request targeting `master`, obtain required CI and automated review results, and resolve valid findings.
+- Stop when the pull request is verified and merge-ready. The repository owner independently reviews and authorizes the production merge and any later release or deployment.
+
 ## Repository contract
 
 WorshipSync supports live services. A regression can disrupt an operator, lose or misroute data, or appear directly to an audience. Preserve safety, clarity, responsiveness, recoverability, compatibility, and tenant boundaries.
