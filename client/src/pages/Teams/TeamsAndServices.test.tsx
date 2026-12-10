@@ -189,6 +189,11 @@ jest.mock("../../api/auth", () => ({
   getTeamsBootstrap: jest.fn(),
   getTeamScheduleDetail: jest.fn(),
   getTeamSchedulePublicLink: jest.fn(),
+  listTeamLeadershipDirectory: jest.fn().mockResolvedValue({
+    churchId: "church-1",
+    eligibleMemberships: [],
+    assignments: [],
+  }),
   getTeamAvailabilityManagementData: jest.fn().mockResolvedValue({ success: true, members: [] }),
   ensureTeamScheduleForPeriod: jest.fn(),
   sendTeamSchedule: jest.fn(),
