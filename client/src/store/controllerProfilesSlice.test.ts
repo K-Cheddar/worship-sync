@@ -6,6 +6,8 @@ import reducer, {
   reorderControllerProfiles,
   selectControllerProfiles,
   selectControllerProfilesLoaded,
+  selectControllerProfilesRemoteRevision,
+  setControllerProfileDefaultSend,
   setControllerProfileDefaultSends,
   setControllerProfileDescription,
   setControllerProfileEnabled,
@@ -68,8 +70,10 @@ describe("church scoped profile snapshots", () => {
     const store = createStore();
     store.dispatch(setControllerProfilesForChurch({ churchId: "church-2", data: [] }));
     expect(store.getState().controllerProfiles.syncedChurchId).toBe("church-2");
+    expect(selectControllerProfilesRemoteRevision(store.getState())).toBe(1);
     store.dispatch(setControllerProfilesFromRemote([]));
     expect(store.getState().controllerProfiles.syncedChurchId).toBeNull();
+    expect(selectControllerProfilesRemoteRevision(store.getState())).toBe(2);
   });
 });
 
@@ -218,6 +222,47 @@ describe("editing a controller", () => {
     expect(
       profilesOf(store).find((p) => p.id === id)!.defaultSendOutputIds,
     ).toEqual([]);
+  });
+
+  it("allows defaults on the never-configured Presentation controller's built-in displays", () => {
+    const store = createStore();
+    store.dispatch(
+      setControllerProfileDefaultSends({
+        id: PRESENTATION_CONTROLLER_ID,
+        outputIds: ["projector", "monitor", "stream", "out_lobby"],
+      }),
+    );
+    expect(
+      profilesOf(store).find((profile) => profile.id === PRESENTATION_CONTROLLER_ID)
+        ?.defaultSendOutputIds,
+    ).toEqual(["projector", "monitor", "stream"]);
+  });
+
+  it("applies one saved default target without replacing other current selections", () => {
+    const store = createStore();
+    store.dispatch(addControllerProfile({ name: "Lobby" }));
+    const id = auxIdOf(store);
+    store.dispatch(setControllerProfileOutputs({ id, outputIds: ["a", "b"] }));
+    store.dispatch(setControllerProfileDefaultSend({ id, outputId: "a", enabled: true }));
+    store.dispatch(setControllerProfileDefaultSend({ id, outputId: "b", enabled: true }));
+    store.dispatch(setControllerProfileDefaultSend({ id, outputId: "a", enabled: false }));
+
+    expect(profilesOf(store).find((p) => p.id === id)!.defaultSendOutputIds).toEqual([
+      "b",
+    ]);
+  });
+
+  it("does not add a default for a display that was unassigned before acknowledgement", () => {
+    const store = createStore();
+    store.dispatch(addControllerProfile({ name: "Lobby" }));
+    const id = auxIdOf(store);
+    store.dispatch(setControllerProfileOutputs({ id, outputIds: ["a"] }));
+    store.dispatch(setControllerProfileOutputs({ id, outputIds: [] }));
+    store.dispatch(setControllerProfileDefaultSend({ id, outputId: "a", enabled: true }));
+
+    expect(profilesOf(store).find((p) => p.id === id)!.defaultSendOutputIds).toEqual(
+      [],
+    );
   });
 });
 

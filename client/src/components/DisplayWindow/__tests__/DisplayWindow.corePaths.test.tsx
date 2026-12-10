@@ -4,6 +4,7 @@ import DisplayWindow from "../DisplayWindow";
 import type { Box, MediaType } from "../../../types";
 import type { LocalVideoFileResolution } from "../../../hooks/useLocalVideoFileUrl";
 import { setServerTimeOffset } from "../../../utils/serverTime";
+import { createOutputSlot } from "../../../store/presentationSlice";
 
 const mockUseSelector = jest.fn();
 const mockUseCachedVideoUrl = jest.fn((url?: string) => url);
@@ -193,6 +194,7 @@ jest.mock("../DisplayBox", () => ({
         data-prev-words={prevBox?.words ?? ""}
         data-has-prev-box={prevBox ? "true" : "false"}
         data-video-loaded={isWindowVideoLoaded ? "true" : "false"}
+        data-show-background={props.showBackground ? "true" : "false"}
         data-local-source-status={showLocalSourceStatus ? "true" : "false"}
       />
     );
@@ -2511,6 +2513,120 @@ describe("DisplayWindow core paths", () => {
     );
     expect(screen.getByTestId("display-box")).toBeInTheDocument();
     expect(screen.getByTestId("projector-clock-timer")).toBeInTheDocument();
+  });
+
+  it("renders source-profile chrome while keeping audio settings with the physical destination", () => {
+    const projector = createOutputSlot("projector", "projector");
+    const monitor = createOutputSlot("monitor", "monitor");
+    monitor.followingOutputId = projector.id;
+    mockUseSelector.mockImplementation((selector) =>
+      selector({
+        ...baseState,
+        displayOutputs: {
+          list: [
+            {
+              id: "projector",
+              type: "projector",
+              name: "Sanctuary",
+              order: 0,
+              enabled: true,
+              settings: {
+                showClock: false,
+                showTimer: false,
+                showBackground: true,
+                localVideoAudioEnabled: false,
+                localVideoVolume: 100,
+              },
+            },
+            {
+              id: "monitor",
+              type: "monitor",
+              name: "Stage",
+              order: 1,
+              enabled: true,
+              settings: {
+                showClock: true,
+                showTimer: true,
+                showNextSlide: true,
+                showBackground: false,
+                localVideoAudioEnabled: true,
+                localVideoVolume: 40,
+              },
+            },
+          ],
+          isLoaded: true,
+        },
+        presentation: {
+          outputs: { projector, monitor },
+          pendingMirrorChanges: {},
+        },
+      }),
+    );
+
+    const { rerender } = render(
+      <DisplayWindow
+        outputId="monitor"
+        displayType="projector"
+        boxes={[baseBox]}
+        localVideoInput={localVideoInputFixture}
+        canCaptureLocalVideo
+        showClockTimer
+      />,
+    );
+
+    expect(screen.queryByTestId("projector-clock-timer")).not.toBeInTheDocument();
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-play-audio",
+      "true",
+    );
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-volume",
+      "0.4",
+    );
+    expect(screen.getByTestId("display-box")).toHaveAttribute(
+      "data-show-background",
+      "true",
+    );
+
+    rerender(
+      <DisplayWindow
+        outputId="monitor"
+        displayType="projector"
+        boxes={[baseBox]}
+        localVideoInput={localVideoInputFixture}
+        canCaptureLocalVideo
+        showClockTimer
+        renderIdentity={{
+          destinationOutputId: "monitor",
+          renderingOutputId: "projector",
+          mode: "effective",
+          isHoldingSnapshot: true,
+          heldRenderSettings: {
+            showClock: false,
+            showTimer: false,
+            clockFontSize: 88,
+            timerFontSize: 88,
+            showNextSlide: false,
+            showBackground: false,
+            transitionDurationMs: 1000,
+          },
+        }}
+      />,
+    );
+
+    expect(screen.queryByTestId("projector-clock-timer")).not.toBeInTheDocument();
+    expect(screen.getByTestId("display-box")).toHaveAttribute(
+      "data-show-background",
+      "false",
+    );
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-play-audio",
+      "true",
+    );
+    expect(screen.getByTestId("local-video-input-view")).toHaveAttribute(
+      "data-volume",
+      "0.4",
+    );
   });
 
   it("scales remote source status hosted in the full-frame preview lane", () => {

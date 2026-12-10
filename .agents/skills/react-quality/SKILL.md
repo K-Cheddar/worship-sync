@@ -115,7 +115,7 @@ Client lint enforces `testing-library/no-node-access`: use Testing Library queri
 
 Client lint also enforces `jest/no-conditional-expect`: do not put `expect` inside `if`, `switch`, ternary callbacks, or similar conditional branches. Partition the data first and assert at top level, or use one clear aggregate assertion.
 
-After editing client tests, run `npm.cmd run lint:check --prefix client`. Do not leave scratch tests such as `__tmp_*.test.tsx`; delete debug-only files or promote them to real coverage.
+After editing client tests, lint the changed test files when practical. Use the shared verification policy in AGENTS.md to decide when the broader client lint command is needed. Do not leave scratch tests such as `__tmp_*.test.tsx`; delete debug-only files or promote them to real coverage.
 
 ### Changing an existing expectation
 
@@ -125,4 +125,4 @@ Treat an expectation change as a behavior-contract decision, not cleanup. Before
 
 Record the intended state owner, effect purpose, async stale-response policy, and expected render scope when they matter. Re-read callers, consumers, parallel implementations, and affected tests before handoff.
 
-Run the narrowest focused tests plus client lint and the applicable type/build command. `npm.cmd run type-check --prefix client` is valuable diagnostic evidence but is not currently a clean gate; see the [enforcement assessment](references/enforcement-assessment.md). Keep required verification separate from optional confidence checks.
+Follow the verification policy in AGENTS.md. Run focused tests for changed behavior and directly affected consumers, plus the lint, type-check, integration, or build evidence that applies to the changed boundary. The client TypeScript check is an explicit CI gate; a Vite build alone does not establish type correctness. Keep missing required evidence distinct from optional confidence checks.

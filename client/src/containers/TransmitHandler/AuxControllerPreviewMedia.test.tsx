@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -13,7 +14,12 @@ import { ActiveControllerProvider } from "../../context/activeController";
 import { controllerProfilesSlice } from "../../store/controllerProfilesSlice";
 import { displayOutputsSlice } from "../../store/displayOutputsSlice";
 import {
+  displayMirrorSettingsSlice,
+  setDisplayMirrorSettingsFromRemote,
+} from "../../store/displayMirrorSettingsSlice";
+import {
   presentationSlice,
+  selectResolvedOutputSlot,
   setOutputTransmitting,
   syncOutputSlots,
   updatePresentation,
@@ -22,6 +28,7 @@ import { preferencesSlice } from "../../store/preferencesSlice";
 import { timersSlice } from "../../store/timersSlice";
 import itemListsReducer from "../../store/itemListsSlice";
 import type { Box } from "../../types";
+import { isPushOutputType, type DisplayOutput, type PushOutputType } from "../../utils/displayOutputs";
 import { subscribeLocalVideoRealtime } from "../../utils/localVideoRealtimeRelay";
 import {
   __resetLocalVideoDiagnosticsForTests,
@@ -118,11 +125,16 @@ const OUTPUTS = {
   },
 };
 
-const createStore = () => {
+const createStore = (additionalOutputs: DisplayOutput[] = []) => {
+  const allOutputs: DisplayOutput[] = [
+    ...(Object.values(OUTPUTS) as DisplayOutput[]),
+    ...additionalOutputs,
+  ];
   const store = configureStore({
     reducer: {
       presentation: presentationSlice.reducer,
       displayOutputs: displayOutputsSlice.reducer,
+      displayMirrorSettings: displayMirrorSettingsSlice.reducer,
       controllerProfiles: controllerProfilesSlice.reducer,
       timers: timersSlice.reducer,
       undoable: (
@@ -138,9 +150,7 @@ const createStore = () => {
       ) => state,
     },
   });
-  store.dispatch(
-    displayOutputsSlice.actions.setDisplayOutputsFromRemote(OUTPUTS),
-  );
+  store.dispatch(displayOutputsSlice.actions.setDisplayOutputsFromRemote(allOutputs));
   store.dispatch(
     controllerProfilesSlice.actions.setControllerProfilesFromRemote([
       {
@@ -159,19 +169,22 @@ const createStore = () => {
         name: "Lobby",
         order: 1,
         enabled: true,
-        outputIds: ["out_lobby"],
+        outputIds: ["out_lobby", ...additionalOutputs.map(({ id }) => id)],
         outputsConfigured: true,
         outlineScope: AUX_ID,
       },
     ]),
   );
+  store.dispatch(setDisplayMirrorSettingsFromRemote(null));
   store.dispatch(
-    syncOutputSlots([
-      { id: "projector", type: "projector" },
-      { id: "out_lobby", type: "projector" },
-      { id: "monitor", type: "monitor" },
-      { id: "stream", type: "stream" },
-    ]),
+    syncOutputSlots(
+      allOutputs
+        .filter(
+          (output): output is DisplayOutput & { type: PushOutputType } =>
+            isPushOutputType(output.type),
+        )
+        .map(({ id, type }) => ({ id, type })),
+    ),
   );
   return store;
 };
@@ -198,6 +211,18 @@ const slide = (name: string, mediaKey: string, background: string) => ({
   },
 });
 
+const openMirrorControls = async (
+  user: ReturnType<typeof userEvent.setup>,
+  outputId: string,
+) => {
+  await user.click(
+    within(screen.getByTestId(`quick-link-rail-${outputId}`)).getByRole(
+      "button",
+      { name: "Mirroring" },
+    ),
+  );
+};
+
 describe("Aux Controller preview video continuity", () => {
   const originalPlay = HTMLMediaElement.prototype.play;
   const originalPause = HTMLMediaElement.prototype.pause;
@@ -210,6 +235,7 @@ describe("Aux Controller preview video continuity", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    localStorage.clear();
     Object.defineProperty(HTMLMediaElement.prototype, "play", {
       configurable: true,
       value: jest.fn().mockResolvedValue(undefined),
@@ -300,7 +326,15 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
-    const stagedCard = screen.getByTestId("aux-staged-preview");
+    await openMirrorControls(user, "out_lobby");
+    expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "Expand mirror display preview" }),
+    );
+    const mirrorPreview = screen.getByTestId(
+      "mirror-secondary-preview-out_lobby",
+    );
+    const stagedCard = screen.getByTestId("staged-preview-out_lobby");
     const stagedVideo = (await within(stagedCard).findByTestId(
       "hls-video-player",
     )) as HTMLVideoElement;
@@ -331,9 +365,26 @@ describe("Aux Controller preview video continuity", () => {
     fireEvent.loadedMetadata(stagedVideo);
     playhead = 18.25;
     const playheadBeforeTransition = playhead;
+    seek.mockClear();
+
+    await user.click(
+      screen.getByRole("button", { name: "Collapse mirror display preview" }),
+    );
+    expect(mirrorPreview).toHaveAttribute("hidden");
+    expect(stagedCard).toHaveAttribute("hidden");
+    expect(within(stagedCard).getByTestId("hls-video-player")).toBe(stagedVideo);
+    expect(stagedVideo.currentTime).toBeCloseTo(playheadBeforeTransition, 2);
+    await user.click(
+      screen.getByRole("button", { name: "Expand mirror display preview" }),
+    );
+    expect(mirrorPreview).not.toHaveAttribute("hidden");
+    expect(stagedCard).toHaveAttribute("hidden");
+    expect(within(stagedCard).getByTestId("hls-video-player")).toBe(stagedVideo);
+    expect(stagedVideo.currentTime).toBeCloseTo(playheadBeforeTransition, 2);
+    expect(seek).not.toHaveBeenCalled();
+    expect(load.mock.contexts).not.toContain(stagedVideo);
     play.mockClear();
     pause.mockClear();
-    seek.mockClear();
 
     await user.click(screen.getByRole("button", { name: "Mirror Main" }));
 
@@ -364,6 +415,161 @@ describe("Aux Controller preview video continuity", () => {
     expect(store.getState().presentation.outputs.out_lobby.info.name).toBe(
       "Staged video",
     );
+  });
+
+  it("can mirror while collapsed, then inspect independently changed staged content", async () => {
+    const user = userEvent.setup();
+    const store = createStore();
+    store.dispatch(
+      setOutputTransmitting({ outputId: "projector", value: true }),
+    );
+    store.dispatch(
+      setOutputTransmitting({ outputId: "out_lobby", value: true }),
+    );
+    store.dispatch(
+      updatePresentation({
+        ...slide("Main video", "main-video", "https://media.test/main.mp4"),
+        outputIds: ["projector"],
+      }),
+    );
+    store.dispatch(
+      updatePresentation({
+        ...slide("Staged video", "staged-video", "https://media.test/staged.mp4"),
+        outputIds: ["out_lobby"],
+      }),
+    );
+
+    render(
+      <Provider store={store}>
+        <ActiveControllerProvider profileId={AUX_ID}>
+          <TransmitHandler />
+        </ActiveControllerProvider>
+      </Provider>,
+    );
+
+    await openMirrorControls(user, "out_lobby");
+    expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Mirror Main" }));
+    expect(screen.queryByTestId("mirror-secondary-preview-out_lobby")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Stop mirroring" }),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    act(() => {
+      store.dispatch(
+        updatePresentation({
+          ...slide(
+            "Changed while mirroring",
+            "changed-staged-video",
+            "https://media.test/changed-staged.mp4",
+          ),
+          outputIds: ["out_lobby"],
+        }),
+      );
+    });
+    expect(store.getState().presentation.outputs.out_lobby.info.name).toBe(
+      "Changed while mirroring",
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Expand mirror display preview" }),
+    );
+    const stagedCard = await screen.findByTestId("staged-preview-out_lobby");
+    expect(stagedCard).not.toHaveAttribute("hidden");
+    expect(within(stagedCard).getByTestId("hls-video-player")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
+    expect(stagedCard).toHaveAttribute("hidden");
+    expect(selectResolvedOutputSlot(store.getState(), "out_lobby").info.name).toBe(
+      "Changed while mirroring",
+    );
+  });
+
+  it("scopes shared local-video preview subscriptions to independently opened destinations", async () => {
+    localStorage.setItem("worshipsync_local_video_debug", "true");
+    const user = userEvent.setup();
+    const additionalOutputs: DisplayOutput[] = [
+      { id: "out_lobby_east", type: "projector", name: "Lobby East", order: 4, enabled: true },
+      { id: "out_lobby_west", type: "projector", name: "Lobby West", order: 5, enabled: true },
+    ];
+    const outputIds = ["out_lobby", ...additionalOutputs.map(({ id }) => id)];
+    const store = createStore(additionalOutputs);
+    const mirrorSettings = Object.fromEntries(
+      outputIds.map((outputId) => [
+        outputId,
+        { configured: true, sourceIds: ["projector"], preferredSourceId: "projector" },
+      ]),
+    );
+    store.dispatch(setDisplayMirrorSettingsFromRemote(mirrorSettings));
+    store.dispatch(
+      setOutputTransmitting({ outputId: "projector", value: true }),
+    );
+    for (const outputId of outputIds) {
+      store.dispatch(setOutputTransmitting({ outputId, value: true }));
+    }
+    store.dispatch(
+      updatePresentation({
+        type: "local-video",
+        name: "Shared camera",
+        slide: null,
+        localVideoInput: {
+          sourceId: "shared-local-video",
+          deviceLabel: "Shared USB Capture",
+          ownerDeviceId: "local-device",
+          ownerLabel: "Booth",
+        },
+        outputIds: ["projector"],
+      }),
+    );
+
+    const view = render(
+      <Provider store={store}>
+        <ActiveControllerProvider profileId={AUX_ID}>
+          <TransmitHandler />
+        </ActiveControllerProvider>
+      </Provider>,
+    );
+
+    for (const outputId of outputIds) {
+      await openMirrorControls(user, outputId);
+    }
+    expect(
+      screen.getAllByRole("button", { name: "Expand mirror display preview" }),
+    ).toHaveLength(outputIds.length);
+    expect(activeRealtimeOutputCount("shared-local-video", "projector")).toBe(0);
+    for (let index = 0; index < outputIds.length; index += 1) {
+      await user.click(
+        screen.getAllByRole("button", { name: "Expand mirror display preview" })[0],
+      );
+    }
+    for (const outputId of outputIds) {
+      await screen.findByTestId(`mirror-source-preview-${outputId}`);
+    }
+    await waitForRealtimeOutputCount(
+      "shared-local-video",
+      "projector",
+      outputIds.length,
+    );
+
+    await user.click(
+      screen.getAllByRole("button", { name: "Collapse mirror display preview" })[0],
+    );
+    await waitForRealtimeOutputCount(
+      "shared-local-video",
+      "projector",
+      outputIds.length - 1,
+    );
+    await user.click(
+      screen.getAllByRole("button", { name: "Expand mirror display preview" })[0],
+    );
+    await waitForRealtimeOutputCount(
+      "shared-local-video",
+      "projector",
+      outputIds.length,
+    );
+
+    view.unmount();
+    await waitForRealtimeOutputCount("shared-local-video", "projector", 0);
   });
 
   it("keeps Aux local-video subscriptions at the same baseline across mirror cycles", async () => {
@@ -409,11 +615,11 @@ describe("Aux Controller preview video continuity", () => {
       </Provider>,
     );
 
-    const projectorCard = screen.getByTestId("aux-projector-preview");
-    const stagedCard = screen.getByTestId("aux-staged-preview");
-    const projectorLocalVideo = within(projectorCard).getByTestId(
-      "current-lane-local-video",
+    await openMirrorControls(user, "out_lobby");
+    await user.click(
+      screen.getByRole("button", { name: "Expand mirror display preview" }),
     );
+    const stagedCard = screen.getByTestId("staged-preview-out_lobby");
     const stagedVideo = (await within(stagedCard).findByTestId(
       "hls-video-player",
     )) as HTMLVideoElement;
@@ -432,44 +638,33 @@ describe("Aux Controller preview video continuity", () => {
     fireEvent.loadedMetadata(stagedVideo);
     playhead = 18.25;
     seek.mockClear();
-    await waitFor(() => expect(mockSubscribeRealtime).toHaveBeenCalled());
-    const projectorBaseline = activeRealtimeOutputCount(
-      "main-local-video",
-      "projector",
-    );
-    expect(projectorBaseline).toBeGreaterThan(0);
+    let destinationBaseline = 0;
 
     for (let cycle = 0; cycle < 3; cycle += 1) {
       await user.click(screen.getByRole("button", { name: "Mirror Main" }));
       expect(stagedCard).not.toHaveAttribute("hidden");
-      expect(within(projectorCard).getByTestId("current-lane-local-video")).toBe(
-        projectorLocalVideo,
-      );
+      await waitFor(() => {
+        expect(
+          selectResolvedOutputSlot(store.getState(), "out_lobby").info.name,
+        ).toBe("Main camera");
+      });
+      await waitForRealtimeOutputCount("main-local-video", "out_lobby", 1);
+      destinationBaseline ||= activeRealtimeOutputCount("main-local-video", "out_lobby");
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
         stagedVideo,
       );
       expect(stagedVideo.currentTime).toBeCloseTo(18.25, 2);
       expect(seek).not.toHaveBeenCalled();
       expect(load.mock.contexts).not.toContain(stagedVideo);
-      await waitForRealtimeOutputCount("main-local-video", "projector", 0);
-
       await user.click(screen.getByRole("button", { name: "Stop mirroring" }));
       expect(stagedCard).toHaveAttribute("hidden");
-      expect(within(projectorCard).getByTestId("current-lane-local-video")).toBe(
-        projectorLocalVideo,
-      );
       expect(within(stagedCard).getByTestId("hls-video-player")).toBe(
         stagedVideo,
       );
       expect(stagedVideo.currentTime).toBeCloseTo(18.25, 2);
       expect(seek).not.toHaveBeenCalled();
       expect(load.mock.contexts).not.toContain(stagedVideo);
-      await waitForRealtimeOutputCount(
-        "main-local-video",
-        "projector",
-        projectorBaseline,
-      );
-      expect(projectorCard).toBe(screen.getByTestId("aux-projector-preview"));
+      await waitForRealtimeOutputCount("main-local-video", "out_lobby", destinationBaseline);
     }
   }, 30_000);
 });
@@ -496,7 +691,11 @@ const waitForRealtimeOutputCount = async (
   expectedCount: number,
 ) =>
   waitFor(
-    () =>
-      expect(activeRealtimeOutputCount(sourceId, outputId)).toBe(expectedCount),
+    () => {
+      const activeCount = activeRealtimeOutputCount(sourceId, outputId);
+      if (activeCount !== expectedCount) {
+        throw new Error(`${sourceId}/${outputId}: expected ${expectedCount} active subscriptions, got ${activeCount}.`);
+      }
+    },
     { timeout: 1_000 },
   );

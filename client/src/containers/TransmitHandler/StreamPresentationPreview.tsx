@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import { useSelector } from "../../hooks";
@@ -11,12 +13,17 @@ import { useContext } from "react";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type StreamPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
+  centerPreview?: boolean;
   readOnly?: boolean;
   isVisible?: boolean;
   suspendPreviewMedia?: boolean;
@@ -29,14 +36,21 @@ type StreamPresentationPreviewProps = {
   showFocusedStreamControls: boolean;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
+  previewHeaderClassName?: string;
+  /** Render this display's staged slot instead of its mirrored source. */
+  renderMode?: DisplayRenderMode;
 };
 
 const StreamPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
+    centerPreview,
     readOnly = false,
     isVisible = true,
     suspendPreviewMedia = false,
@@ -46,20 +60,29 @@ const StreamPresentationPreview = memo(
     outputId = "stream",
     name = "Stream",
     footer,
+    footerVisible,
+    headerStatus,
+    previewHeaderClassName,
+    renderMode = "effective",
   }: StreamPresentationPreviewProps) => {
     const globalInfo = useContext(GlobalInfoContext);
-    const hiddenStatus = globalInfo?.contentHiddenByOutput?.[outputId];
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "stream"),
+    );
+    const contentStateOutputId = renderIdentity.renderingOutputId;
+    const hiddenStatus = globalInfo?.contentHiddenByOutput?.[contentStateOutputId];
     const info = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "stream").info,
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "stream").info,
     );
     const prevInfo = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "stream").prevInfo,
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "stream").prevInfo,
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "stream").isTransmitting,
     );
     const streamItemContentBlocked = useSelector(
-      (state) => selectOutputSlot(state, outputId, "stream").itemContentBlocked,
+      (state) =>
+        selectDisplayRenderSlot(state, renderIdentity, "stream").itemContentBlocked,
     );
     const isContentHidden = streamItemContentBlocked;
     const timers = useSelector((state) => state.timers.timers);
@@ -74,15 +97,18 @@ const StreamPresentationPreview = memo(
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}
         info={info}
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
-        quickLinks={variant === "overlayStreamFocus" ? [] : quickLinks}
-        hideQuickLinks={readOnly || variant === "overlayStreamFocus"}
+        quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
+        hideQuickLinks={readOnly}
         hideHeader={variant === "overlayStreamFocus"}
         minimalHeader={
           readOnly ||
@@ -104,8 +130,10 @@ const StreamPresentationPreview = memo(
         }
         previewScale={previewScale}
         fillWidth={fillWidth}
-        centerPreview={variant === "overlayStreamFocus"}
+        centerPreview={centerPreview ?? variant === "overlayStreamFocus"}
         footer={footer}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
       />

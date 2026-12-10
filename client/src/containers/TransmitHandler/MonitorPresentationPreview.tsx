@@ -1,7 +1,9 @@
 import { ComponentProps, memo, type ReactNode } from "react";
 import {
   selectOutputSlot,
-  selectResolvedOutputSlot,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  type DisplayRenderMode,
 } from "../../store/presentationSlice";
 import PresentationPreview from "../../components/Presentation/PresentationPreview";
 import ScaledBoardPreview from "../../boards/ScaledBoardPreview";
@@ -10,12 +12,17 @@ import { useSelector } from "../../hooks";
 type PresentationQuickLinks = ComponentProps<
   typeof PresentationPreview
 >["quickLinks"];
+type ContextualQuickLinks = ComponentProps<
+  typeof PresentationPreview
+>["contextualQuickLinks"];
 
 type MonitorPresentationPreviewProps = {
   quickLinks: PresentationQuickLinks;
+  contextualQuickLinks?: ContextualQuickLinks;
   isMobile?: boolean;
   previewScale?: number;
   fillWidth?: boolean;
+  centerPreview?: boolean;
   readOnly?: boolean;
   isVisible?: boolean;
   suspendPreviewMedia?: boolean;
@@ -26,14 +33,21 @@ type MonitorPresentationPreviewProps = {
   name?: string;
   /** Mirror / follower chrome for this display, shown inside the card. */
   footer?: ReactNode;
+  footerVisible?: boolean;
+  headerStatus?: ReactNode;
+  previewHeaderClassName?: string;
+  /** Which content owner this preview represents. */
+  renderMode?: DisplayRenderMode;
 };
 
 const MonitorPresentationPreview = memo(
   ({
     quickLinks,
+    contextualQuickLinks,
     isMobile,
     previewScale,
     fillWidth,
+    centerPreview,
     readOnly = false,
     isVisible = true,
     suspendPreviewMedia = false,
@@ -41,12 +55,16 @@ const MonitorPresentationPreview = memo(
     outputId = "monitor",
     name = "Monitor",
     footer,
+    footerVisible,
+    headerStatus,
+    previewHeaderClassName,
+    renderMode = "effective",
   }: MonitorPresentationPreviewProps) => {
-    const info = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").info,
+    const renderIdentity = useSelector((state) =>
+      selectDisplayRenderIdentity(state, outputId, renderMode, "monitor"),
     );
-    const prevInfo = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").prevInfo,
+    const { info, prevInfo, boardAliasId: monitorBoardAliasId } = useSelector(
+      (state) => selectDisplayRenderSlot(state, renderIdentity, "monitor"),
     );
     const isTransmitting = useSelector(
       (state) => selectOutputSlot(state, outputId, "monitor").isTransmitting,
@@ -60,15 +78,13 @@ const MonitorPresentationPreview = memo(
     );
     // When the monitor is swapped to a discussion board, the preview should show
     // the board too so it matches what's actually on the monitor.
-    const monitorBoardAliasId = useSelector(
-      (state) => selectResolvedOutputSlot(state, outputId, "monitor").boardAliasId,
-    );
-
     return (
       <PresentationPreview
         timers={timers}
         name={name}
+        previewHeaderClassName={previewHeaderClassName}
         outputId={outputId}
+        renderIdentity={renderIdentity}
         prevInfo={prevInfo}
         timerInfo={timerInfo}
         prevTimerInfo={prevTimerInfo}
@@ -76,18 +92,26 @@ const MonitorPresentationPreview = memo(
         isTransmitting={isTransmitting}
         toggleIsTransmitting={toggleIsTransmitting}
         quickLinks={quickLinks}
+        contextualQuickLinks={contextualQuickLinks}
         hideQuickLinks={readOnly}
         minimalHeader={readOnly}
         isMobile={isMobile}
         showClockTimer
         previewScale={previewScale}
         fillWidth={fillWidth}
+        centerPreview={centerPreview}
         footer={footer}
+        footerVisible={footerVisible}
+        headerStatus={headerStatus}
         isVisible={isVisible}
         suspendPreviewMedia={suspendPreviewMedia}
         previewOverride={
           monitorBoardAliasId ? (
-            <ScaledBoardPreview aliasId={monitorBoardAliasId} />
+            <ScaledBoardPreview
+              aliasId={monitorBoardAliasId}
+              outputId={outputId}
+              renderIdentity={renderIdentity}
+            />
           ) : undefined
         }
       />

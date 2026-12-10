@@ -9,12 +9,17 @@ import {
   selectDisplayOutputsLoaded,
 } from "../../store/displayOutputsSlice";
 import {
+  inheritRenderProfileSettings,
   isDisplayChromeReady,
   resolveDisplaySettings,
   resolveOutputDefaults,
 } from "../../utils/displaySettings";
 import { useScreenOverrides } from "../../hooks/useScreenOverrides";
 import { GlobalInfoContext } from "../../context/globalInfo";
+import {
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 
 type MonitorBoardViewProps = {
   aliasId: string;
@@ -29,6 +34,8 @@ type MonitorBoardViewProps = {
   missingAliasDescription?: string;
   /** Display whose band settings apply; defaults to the built-in monitor. */
   outputId?: string;
+  /** Source rendering identity; local screen overrides remain destination-specific. */
+  renderIdentity?: DisplayRenderIdentity;
 };
 
 /**
@@ -42,7 +49,18 @@ const MonitorBoardView = ({
   missingAliasTitle,
   missingAliasDescription,
   outputId = "monitor",
+  renderIdentity: renderIdentityOverride,
 }: MonitorBoardViewProps) => {
+  const selectedRenderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(
+      state,
+      outputId,
+      "effective",
+      outputId === "stream" ? "stream" : outputId === "projector" ? "projector" : "monitor",
+    ),
+  );
+  const renderIdentity = renderIdentityOverride ?? selectedRenderIdentity;
+  const renderProfileOutputId = renderIdentity.renderingOutputId;
   const registryOutputs = useSelector(selectDisplayOutputs);
   const registryLoaded = useSelector(selectDisplayOutputsLoaded);
   // Same override source as the normal layout, so one physical screen cannot
@@ -51,36 +69,63 @@ const MonitorBoardView = ({
   // Same fallback as every other surface: the built-in monitor keeps honouring
   // the church-wide settings until it is configured as a display.
   const legacyMonitorSettings = useSelector((state) =>
-    outputId === "monitor"
+    outputId === "monitor" || renderProfileOutputId === "monitor"
       ? state.undoable?.present?.preferences?.monitorSettings
       : undefined,
   );
   // Subscribed like every other live surface, so a setting changed on the
   // controller reaches this board without a reload.
   const screenOverrides = useScreenOverrides(outputId, pairedDeviceSettings);
-  const { showClock, showTimer, clockFontSize, timerFontSize } =
-    useMemo(
-      () =>
-        resolveDisplaySettings(
-          resolveOutputDefaults(
-            registryOutputs.find((output) => output.id === outputId)?.settings,
-            legacyMonitorSettings,
-          ),
-          screenOverrides,
-          registryOutputs.find((output) => output.id === outputId)?.type,
-        ),
-      [legacyMonitorSettings, outputId, screenOverrides, registryOutputs],
+  const effectiveScreenOverrides = renderProfileOutputId === outputId
+    ? screenOverrides
+    : undefined;
+  const { showClock, showTimer, clockFontSize, timerFontSize } = useMemo(() => {
+    const destination = registryOutputs.find((output) => output.id === outputId);
+    const renderProfile = registryOutputs.find((output) => output.id === renderProfileOutputId);
+    const destinationSettings = resolveDisplaySettings(
+      resolveOutputDefaults(
+        destination?.settings,
+        outputId === "monitor" ? legacyMonitorSettings : undefined,
+        destination?.type === "projector" || destination?.type === "monitor" || destination?.type === "stream"
+          ? destination.type
+          : "monitor",
+      ),
+      effectiveScreenOverrides,
+      destination?.type === "projector" || destination?.type === "monitor" || destination?.type === "stream"
+        ? destination.type
+        : "monitor",
     );
+    if (renderIdentity.isHoldingSnapshot) {
+      return renderIdentity.heldRenderSettings
+        ? inheritRenderProfileSettings(destinationSettings, renderIdentity.heldRenderSettings)
+        : destinationSettings;
+    }
+    if (!renderProfile || renderProfile.id === outputId) return destinationSettings;
+    const sourceSettings = resolveDisplaySettings(
+      resolveOutputDefaults(
+        renderProfile.settings,
+        renderProfile.id === "monitor" ? legacyMonitorSettings : undefined,
+        renderProfile.type === "projector" || renderProfile.type === "monitor" || renderProfile.type === "stream"
+          ? renderProfile.type
+          : "monitor",
+      ),
+      undefined,
+      renderProfile.type === "projector" || renderProfile.type === "monitor" || renderProfile.type === "stream"
+        ? renderProfile.type
+        : "monitor",
+    );
+    return inheritRenderProfileSettings(destinationSettings, sourceSettings);
+  }, [effectiveScreenOverrides, legacyMonitorSettings, outputId, renderIdentity, renderProfileOutputId, registryOutputs]);
   // Same first-paint gate as DisplayWindow: shipped defaults are on.
   const effectiveShowClock = isDisplayChromeReady(
     registryLoaded,
-    screenOverrides?.showClock,
+    effectiveScreenOverrides?.showClock,
   )
     ? showClock
     : false;
   const effectiveShowTimer = isDisplayChromeReady(
     registryLoaded,
-    screenOverrides?.showTimer,
+    effectiveScreenOverrides?.showTimer,
   )
     ? showTimer
     : false;

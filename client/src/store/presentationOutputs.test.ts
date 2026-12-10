@@ -7,6 +7,9 @@ import {
   toggleOutputTransmitting,
   updateOutputsFromRemote,
   updatePresentation,
+  selectResolvedOutputSlot,
+  selectOutputMirrorPending,
+  setOutputMirrorPending,
   toLegacyPresentationShape,
 } from "./presentationSlice";
 import { Presentation } from "../types";
@@ -119,6 +122,131 @@ describe("per-output transmit", () => {
     expect(
       Object.values(outputs(store)).every((slot) => !slot.isTransmitting),
     ).toBe(true);
+  });
+});
+
+describe("mirror save progress", () => {
+  it("tracks pending state locally and clears it when the request settles", () => {
+    const store = createStore();
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(false);
+
+    store.dispatch(setOutputMirrorPending({ outputId: "out_lobby", pending: true }));
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(true);
+
+    store.dispatch(setOutputMirrorPending({ outputId: "out_lobby", pending: false }));
+    expect(selectOutputMirrorPending(store.getState(), "out_lobby")).toBe(false);
+    expect(store.getState().presentation.pendingMirrorChanges).toEqual({});
+  });
+});
+
+describe("held mirror snapshots", () => {
+  it("keeps built-in staged state behind a held source frame and restores it on stop", () => {
+    const store = withExtraOutputs();
+    store.dispatch(toggleOutputTransmitting("stream"));
+    store.dispatch(
+      presentationSlice.actions.updateStream({
+        ...presentation("Lobby stage", "Welcome"),
+        outputIds: ["stream"],
+      } as Presentation),
+    );
+    const staged = outputs(store).stream.info;
+    const snapshot = {
+      id: "out_foyer_stream",
+      type: "stream" as const,
+      info: { ...presentation("Sanctuary", "Hymn"), displayType: "stream" as const, time: 500 },
+      prevInfo: { ...presentation("Previous sanctuary", "Verse"), displayType: "stream" as const, time: 400 },
+      itemContentBlocked: false,
+      boardAliasId: "",
+    };
+
+    store.dispatch(
+      presentationSlice.actions.setOutputFollowing({
+        outputId: "stream",
+        followingOutputId: "out_foyer_stream",
+      }),
+    );
+    store.dispatch(
+      updateOutputsFromRemote({
+        out_foyer_stream: {
+          type: "stream",
+          info: snapshot.info,
+        },
+      }),
+    );
+    store.dispatch(
+      presentationSlice.actions.updateStreamFromRemote(
+        presentation("Sanctuary update", "Source changed"),
+      ),
+    );
+    expect(outputs(store).stream.info).toEqual(staged);
+    expect(
+      selectResolvedOutputSlot(store.getState(), "stream", "stream").info,
+    ).toMatchObject(snapshot.info);
+
+    store.dispatch(
+      presentationSlice.actions.captureOutputMirrorHold({
+        outputId: "stream",
+        followingOutputId: "out_foyer_stream",
+        followingOutputName: "Foyer Stream",
+        snapshot,
+      }),
+    );
+
+    // The flat keys are the held source frame for older clients. A new client
+    // with a snapshot must leave the destination's own stage untouched.
+    store.dispatch(
+      presentationSlice.actions.updateStreamFromRemote(
+        presentation("New sanctuary item", "Source update"),
+      ),
+    );
+    store.dispatch(
+      presentationSlice.actions.setStreamItemContentBlockedFromRemote(true),
+    );
+    expect(outputs(store).stream.info).toEqual(staged);
+    expect(outputs(store).stream.itemContentBlocked).toBe(false);
+    expect(selectResolvedOutputSlot(store.getState(), "stream", "stream").info).toEqual(
+      snapshot.info,
+    );
+
+    // The sidecar carries changes to the destination's independently staged
+    // overlay lanes, even when the slide timestamp itself has not changed.
+    const nextStaged = {
+      ...staged,
+      formattedTextDisplayInfo: {
+        text: "Lobby announcement",
+        time: (staged.formattedTextDisplayInfo?.time ?? 0) + 100,
+      },
+    } as Presentation;
+    store.dispatch(
+      updateOutputsFromRemote({
+        stream: {
+          type: "stream",
+          followingOutputId: "out_foyer_stream",
+          followingOutputName: "Foyer Stream",
+          followingSnapshot: snapshot,
+          stagedInfo: nextStaged,
+          stagedPrevInfo: outputs(store).stream.prevInfo,
+        },
+      }),
+    );
+    expect(outputs(store).stream.info.formattedTextDisplayInfo).toEqual(
+      nextStaged.formattedTextDisplayInfo,
+    );
+    expect(outputs(store).stream.followingSnapshot?.info).toEqual(snapshot.info);
+
+    store.dispatch(
+      presentationSlice.actions.setOutputFollowing({
+        outputId: "stream",
+        followingOutputId: "",
+      }),
+    );
+    expect(outputs(store).stream.info.formattedTextDisplayInfo).toEqual(
+      nextStaged.formattedTextDisplayInfo,
+    );
+    expect(outputs(store).stream.prevInfo.name).toBe("Sanctuary");
+    expect(selectResolvedOutputSlot(store.getState(), "stream", "stream")).toBe(
+      outputs(store).stream,
+    );
   });
 });
 

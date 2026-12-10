@@ -137,6 +137,7 @@ const loadStoreWithPresentationSync = (
     jest.doMock("../context/globalInfo", () => ({
       globalFireDbInfo,
       globalHostId: "host-123",
+      getWriteAuthorityRevision: () => 0,
     }));
     jest.doMock("firebase/database", () => ({
       ref: refMock,
@@ -3857,6 +3858,17 @@ describe("store module", () => {
     jest.resetModules();
     jest.clearAllMocks();
     localStorage.clear();
+  });
+
+  it("does not publish blank presentation state during initialization or controller reset", async () => {
+    const { store, updateMock } = loadStoreWithPresentationSync();
+    await waitForListenerDelay();
+    expect(updateMock).not.toHaveBeenCalled();
+
+    store.dispatch({ type: "RESET_CONTROLLER_SESSION" });
+    await waitForListenerDelay();
+
+    expect(updateMock).not.toHaveBeenCalled();
   });
 
   it("repairs an unmatched service plan song when song docs load later", async () => {
@@ -8231,11 +8243,11 @@ describe("store module", () => {
     expect(updateMock).toHaveBeenCalledTimes(1);
     expect(updateMock).toHaveBeenCalledWith(
       "churches/church-main/data/presentation",
-      {
+      expect.objectContaining({
         projectorInfo: expect.objectContaining({
           name: "Projector only update",
         }),
-      },
+      }),
     );
     expect(localStorage.getItem("monitorInfo")).toBe(
       JSON.stringify(staleMonitor),
@@ -8257,7 +8269,13 @@ describe("store module", () => {
       writePresentationSnapshotToFirebase(store.getState()),
     ).resolves.toBe(true);
 
+    // Legacy fields and output metadata use one atomic multi-path update. The
+    // first write rejects, and the retry includes both scopes together.
     expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(updateMock.mock.calls.map(([path]) => path)).toEqual([
+      "churches/church-main/data/presentation",
+      "churches/church-main/data/presentation",
+    ]);
   });
 
   it("pushes the current stream snapshot when stream transmission turns on", async () => {

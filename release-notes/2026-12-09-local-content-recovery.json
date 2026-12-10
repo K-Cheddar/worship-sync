@@ -3,5 +3,5 @@
   "date": "2026-12-09",
   "type": "improved",
   "title": "More reliable offline content",
-  "description": "WorshipSync checks saved content, safely refreshes it when needed, and shows clear progress while protecting the copy on this device."
+  "description": "WorshipSync safely restores saved content when needed, explains how to restart sync, and confirms success only after synchronization resumes."
 }

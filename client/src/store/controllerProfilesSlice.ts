@@ -11,6 +11,7 @@ import {
   ControllerProfile,
   createControllerProfileId,
   getDefaultControllerProfiles,
+  getEffectiveOutputIds,
   getUniqueControllerProfileName,
   isBuiltInControllerId,
   normalizeControllerProfiles,
@@ -25,12 +26,15 @@ type ControllerProfilesState = {
   isLoaded: boolean;
   /** Church whose Firebase snapshot currently populates this registry. */
   syncedChurchId?: string | null;
+  /** Counts Firebase snapshots so late mutation acknowledgements cannot win. */
+  remoteRevision: number;
 };
 
 const initialState: ControllerProfilesState = {
   list: getDefaultControllerProfiles(),
   isLoaded: false,
   syncedChurchId: null,
+  remoteRevision: 0,
 };
 
 const reindex = (list: ControllerProfile[]) =>
@@ -57,6 +61,7 @@ export const controllerProfilesSlice = createSlice({
       state.list = normalizeControllerProfiles(action.payload);
       state.isLoaded = true;
       state.syncedChurchId = null;
+      state.remoteRevision += 1;
     },
     setControllerProfilesForChurch: (
       state,
@@ -65,6 +70,7 @@ export const controllerProfilesSlice = createSlice({
       state.list = normalizeControllerProfiles(action.payload.data);
       state.isLoaded = true;
       state.syncedChurchId = action.payload.churchId;
+      state.remoteRevision += 1;
     },
     addControllerProfile: {
       reducer: (
@@ -214,7 +220,31 @@ export const controllerProfilesSlice = createSlice({
       // receive the send and would misrepresent what the toggle does.
       profile.defaultSendOutputIds = Array.from(
         new Set(action.payload.outputIds),
-      ).filter((id) => profile.outputIds.includes(id));
+      ).filter((id) => getEffectiveOutputIds(profile).includes(id));
+    },
+    /** Apply one acknowledged default target without replacing newer choices. */
+    setControllerProfileDefaultSend: (
+      state,
+      action: PayloadAction<{
+        id: string;
+        outputId: string;
+        enabled: boolean;
+      }>,
+    ) => {
+      const profile = state.list.find((p) => p.id === action.payload.id);
+      if (!profile) return;
+      if (action.payload.enabled) {
+        if (!getEffectiveOutputIds(profile).includes(action.payload.outputId)) {
+          return;
+        }
+        profile.defaultSendOutputIds = Array.from(
+          new Set([...profile.defaultSendOutputIds, action.payload.outputId]),
+        );
+        return;
+      }
+      profile.defaultSendOutputIds = profile.defaultSendOutputIds.filter(
+        (id) => id !== action.payload.outputId,
+      );
     },
     /**
      * Built-ins are retired with `setControllerProfileEnabled`, not removed:
@@ -263,6 +293,10 @@ export const selectControllerProfilesChurchId = (state: {
   controllerProfiles?: ControllerProfilesState;
 }): string | null => state?.controllerProfiles?.syncedChurchId ?? null;
 
+export const selectControllerProfilesRemoteRevision = (state: {
+  controllerProfiles?: ControllerProfilesState;
+}): number => state?.controllerProfiles?.remoteRevision ?? 0;
+
 export const {
   setControllerProfilesFromRemote,
   setControllerProfilesForChurch,
@@ -274,6 +308,7 @@ export const {
   setControllerProfileEnabled,
   setControllerProfileOutputs,
   setControllerProfileDefaultSends,
+  setControllerProfileDefaultSend,
   removeControllerProfile,
   reorderControllerProfiles,
 } = controllerProfilesSlice.actions;

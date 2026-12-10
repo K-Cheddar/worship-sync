@@ -6,14 +6,22 @@ import QuickLink, {
   COMPACT_QUICK_LINK_LABEL_FONT_SIZE,
   COMPACT_QUICK_LINK_TILE_CLASS,
 } from "../QuickLink/QuickLink";
+import ContextualQuickLink, {
+  type ContextualQuickLinkItem,
+} from "../QuickLink/ContextualQuickLink";
+import AnimateCollapse from "../AnimateCollapse/AnimateCollapse";
 import {
   Presentation as PresentationType,
   QuickLinkType,
   TimerInfo,
 } from "../../types";
 import { EyeOff, MonitorX, MonitorUp } from "lucide-react";
-import { useDispatch } from "../../hooks";
-import { clearOutput } from "../../store/presentationSlice";
+import { useDispatch, useSelector } from "../../hooks";
+import {
+  clearOutput,
+  selectDisplayRenderIdentity,
+  type DisplayRenderIdentity,
+} from "../../store/presentationSlice";
 import Button from "../Button/Button";
 import cn from "classnames";
 import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
@@ -32,11 +40,15 @@ type PresentationPreviewProps = {
   name: string;
   /** Display this tile controls; clear and quick links act on it alone. */
   outputId: string;
+  /** Content/rendering owner selected by the preview surface. */
+  renderIdentity?: DisplayRenderIdentity;
   info: PresentationType;
   prevInfo: PresentationType;
   isTransmitting: boolean;
   toggleIsTransmitting: () => void;
   quickLinks: QuickLinkType[];
+  /** Built-in actions for this display, measured and overflowed with saved links. */
+  contextualQuickLinks?: ContextualQuickLinkItem[];
   /** When true, preview uses full row width; quick links are not rendered here. */
   hideQuickLinks?: boolean;
   /** When true, the title bar is removed entirely. */
@@ -56,6 +68,8 @@ type PresentationPreviewProps = {
   /** The last known hidden state is being retained without a fresh connection. */
   contentHiddenUnconfirmed?: boolean;
   contentHiddenUnconfirmedLabel?: "Offline" | "Syncing";
+  /** Optional fixed height for the title bar in compact nested previews. */
+  previewHeaderClassName?: string;
   /** Multiplier for DisplayWindow width (vw). Default 1; use 2 for double-size previews. */
   previewScale?: number;
   /**
@@ -73,6 +87,10 @@ type PresentationPreviewProps = {
    * visually tied to the screen it affects rather than floating below the tile.
    */
   footer?: ReactNode;
+  /** Keep footer controls mounted while removing their row from the layout. */
+  footerVisible?: boolean;
+  /** Small live-state indicators beside the display name. */
+  headerStatus?: ReactNode;
   /**
    * When false, keep DisplayWindow and its file-video elements mounted, pause
    * them at their current position, and suppress animation/local capture while
@@ -87,11 +105,13 @@ type PresentationPreviewProps = {
 const PresentationPreview = ({
   name,
   outputId,
+  renderIdentity,
   prevInfo,
   info,
   isTransmitting,
   toggleIsTransmitting,
   quickLinks,
+  contextualQuickLinks = [],
   hideQuickLinks = false,
   hideHeader = false,
   minimalHeader = false,
@@ -105,11 +125,14 @@ const PresentationPreview = ({
   showContentHiddenIndicator = false,
   contentHiddenUnconfirmed = false,
   contentHiddenUnconfirmedLabel = "Offline",
+  previewHeaderClassName,
   previewScale = 1,
   fillWidth = false,
   centerPreview = false,
   previewOverride,
   footer,
+  footerVisible = true,
+  headerStatus,
   isVisible = true,
   suspendPreviewMedia = false,
 }: PresentationPreviewProps) => {
@@ -125,7 +148,7 @@ const PresentationPreview = ({
   const [shouldShowClearLabel, setShouldShowClearLabel] = useState(true);
   const [shouldShowTransmitLabel, setShouldShowTransmitLabel] = useState(true);
   const quickLinkRailRef = useRef<HTMLUListElement | null>(null);
-  const quickLinkMeasureRef = useRef<HTMLLIElement | null>(null);
+  const contextualQuickLinkMeasureRef = useRef<HTMLLIElement | null>(null);
   const quickLinkOverflowMeasureRef = useRef<HTMLButtonElement | null>(null);
   const previewColumnRef = useRef<HTMLDivElement | null>(null);
   const [visibleQuickLinkCount, setVisibleQuickLinkCount] = useState(1);
@@ -174,6 +197,10 @@ const PresentationPreview = ({
   const previewIsVisible =
     isVisible && rendererIsVisible && !previewDeepSuspended;
 
+  const quickLinkRenderIdentity = useSelector((state) =>
+    selectDisplayRenderIdentity(state, outputId, "independent"),
+  );
+
   // This display only. The per-surface clears iterate every slot of a type, so
   // clearing Lobby would blank Main alongside it.
   const handleClear = () => {
@@ -183,17 +210,33 @@ const PresentationPreview = ({
   const filteredQuickLinks = quickLinks.filter(
     (link) => link.action !== "clear",
   );
+  const quickLinkRailItems = [
+    ...filteredQuickLinks.map((link) => ({ kind: "content" as const, link })),
+    ...contextualQuickLinks.map((link) => ({ kind: "contextual" as const, link })),
+  ];
+  const contentQuickLinkCount = filteredQuickLinks.length;
+  const contextualQuickLinkCount = contextualQuickLinks.length;
+  const quickLinkMeasureSignature = JSON.stringify(
+    filteredQuickLinks.map(({ id, label }) => [id, label]),
+  );
+  const contextualQuickLinksUseTouchTargets =
+    typeof window !== "undefined" &&
+    (window.innerWidth <= 768 ||
+      (window.innerWidth <= 1024 &&
+        window.matchMedia?.("(pointer: coarse)").matches === true));
 
   useEffect(() => {
-    if (hideQuickLinks || filteredQuickLinks.length === 0) return;
+    if (
+      hideQuickLinks ||
+      contentQuickLinkCount + contextualQuickLinkCount === 0
+    ) return;
 
     const updateVisibleQuickLinkCount = () => {
       const rail = quickLinkRailRef.current;
-      const tileMeasurement = quickLinkMeasureRef.current;
+      const contextualTileMeasurement = contextualQuickLinkMeasureRef.current;
       const overflowMeasurement = quickLinkOverflowMeasureRef.current;
       if (
         !rail ||
-        !tileMeasurement ||
         !overflowMeasurement ||
         previewColumnHeight == null
       ) {
@@ -206,28 +249,54 @@ const PresentationPreview = ({
         (parseFloat(railStyle.paddingTop) || 0) +
         (parseFloat(railStyle.paddingBottom) || 0);
       const availableHeight = Math.max(0, previewColumnHeight - verticalPadding);
-      const tileHeight = tileMeasurement.getBoundingClientRect().height;
+      const contentTileMeasurements = Array.from(
+        rail.querySelectorAll<HTMLLIElement>(
+          '[data-measure="quick-link-tile"]',
+        ),
+      );
+      const contentTileHeights = contentTileMeasurements.map(
+        (measurement) => measurement.getBoundingClientRect().height,
+      );
+      const contextualTileHeight =
+        contextualTileMeasurement?.getBoundingClientRect().height ?? 0;
       const overflowButtonHeight =
         overflowMeasurement.getBoundingClientRect().height;
-      if (tileHeight <= 0 || overflowButtonHeight <= 0) {
+      if (
+        (contentQuickLinkCount > 0 &&
+          (contentTileHeights.length !== contentQuickLinkCount ||
+            contentTileHeights.some((height) => height <= 0))) ||
+        (contextualQuickLinkCount > 0 && contextualTileHeight <= 0) ||
+        overflowButtonHeight <= 0
+      ) {
         setVisibleQuickLinkCount((current) => (current === 1 ? current : 1));
         return;
       }
-      const linkCount = filteredQuickLinks.length;
+      const linkCount = contentQuickLinkCount + contextualQuickLinkCount;
+      const itemHeights = [
+        ...contentTileHeights,
+        ...Array.from(
+          { length: contextualQuickLinkCount },
+          () => contextualTileHeight,
+        ),
+      ];
       const allLinksHeight =
-        linkCount * tileHeight +
+        itemHeights.reduce((total, height) => total + height, 0) +
         Math.max(0, linkCount - 1) * quickLinkGap;
       let nextVisibleCount = linkCount;
 
       if (allLinksHeight > availableHeight) {
         const availableForLinks =
           availableHeight - overflowButtonHeight - quickLinkGap;
-        nextVisibleCount = Math.max(
-          1,
-          Math.floor(
-            (availableForLinks + quickLinkGap) / (tileHeight + quickLinkGap),
-          ),
-        );
+        let fittedCount = 0;
+        let fittedHeight = 0;
+        for (const height of itemHeights) {
+          const nextHeight =
+            fittedHeight + height + (fittedCount > 0 ? quickLinkGap : 0);
+          if (nextHeight > availableForLinks) break;
+          fittedHeight = nextHeight;
+          fittedCount += 1;
+        }
+        nextVisibleCount = Math.max(1, fittedCount);
       }
 
       nextVisibleCount = Math.min(linkCount, nextVisibleCount);
@@ -242,15 +311,27 @@ const PresentationPreview = ({
     }
 
     const observer = new ResizeObserver(updateVisibleQuickLinkCount);
-    if (quickLinkMeasureRef.current) {
-      observer.observe(quickLinkMeasureRef.current);
+    if (quickLinkRailRef.current) {
+      quickLinkRailRef.current
+        .querySelectorAll<HTMLLIElement>('[data-measure="quick-link-tile"]')
+        .forEach((measurement) => observer.observe(measurement));
+    }
+    if (contextualQuickLinkMeasureRef.current) {
+      observer.observe(contextualQuickLinkMeasureRef.current);
     }
     if (quickLinkOverflowMeasureRef.current) {
       observer.observe(quickLinkOverflowMeasureRef.current);
     }
     updateVisibleQuickLinkCount();
     return () => observer.disconnect();
-  }, [filteredQuickLinks.length, hideQuickLinks, previewColumnHeight]);
+  }, [
+    contentQuickLinkCount,
+    contextualQuickLinkCount,
+    quickLinkMeasureSignature,
+    hideQuickLinks,
+    previewColumnHeight,
+    contextualQuickLinksUseTouchTargets,
+  ]);
 
   useEffect(() => {
     if (hideQuickLinks) return;
@@ -274,10 +355,10 @@ const PresentationPreview = ({
     return () => observer.disconnect();
   }, [hideQuickLinks, name, previewScale]);
 
-  const hasOverflow = filteredQuickLinks.length > visibleQuickLinkCount;
-  const visibleQuickLinks = filteredQuickLinks.slice(0, visibleQuickLinkCount);
+  const hasOverflow = quickLinkRailItems.length > visibleQuickLinkCount;
+  const visibleQuickLinks = quickLinkRailItems.slice(0, visibleQuickLinkCount);
   const overflowQuickLinks = hasOverflow
-    ? filteredQuickLinks.slice(visibleQuickLinks.length)
+    ? quickLinkRailItems.slice(visibleQuickLinks.length)
     : [];
 
   useEffect(() => {
@@ -358,6 +439,7 @@ const PresentationPreview = ({
     // Without this the preview resolves the built-in output's settings, so a
     // second projector would render the first one's clock, timer, and background.
     outputId,
+    renderIdentity,
     currentItemId: info.itemId,
     displayType: info.displayType,
     participantOverlayInfo: info.participantOverlayInfo,
@@ -419,8 +501,10 @@ const PresentationPreview = ({
             data-measure="presentation-preview-column"
             className={cn(
               "@container/preview flex flex-col self-start",
-              (hideQuickLinks || fillWidth) && "w-full min-w-0",
+              (hideQuickLinks || fillWidth) && "min-w-0",
+              hideQuickLinks && "w-full",
               fillWidth && "items-stretch",
+              fillWidth && !hideQuickLinks && "flex-1",
               hideQuickLinks && !fillWidth && "items-center",
               // Match DisplayWindow width so the header never exceeds the preview (w-fit used the
               // header’s intrinsic width and could overflow past the aspect-video box below).
@@ -428,7 +512,9 @@ const PresentationPreview = ({
             )}
             style={
               fillWidth
-                ? { width: "100%" }
+                ? hideQuickLinks
+                  ? { width: "100%" }
+                  : undefined
                 : !hideQuickLinks
                   ? { maxWidth: "100%" }
                   : undefined
@@ -443,17 +529,23 @@ const PresentationPreview = ({
                   minimalHeader
                     ? "flex items-center justify-center"
                     : "grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2",
+                  previewHeaderClassName,
                 )}
               >
                 <span
                   ref={titleRef}
                   data-measure="presentation-title"
                   className={cn(
-                    "truncate min-w-0 text-left",
+                    "flex min-w-0 items-center gap-1 text-left",
                     minimalHeader && "w-full text-center",
                   )}
                 >
-                  {name}
+                  <span className="truncate min-w-0">{name}</span>
+                  {headerStatus != null && (
+                    <span className="flex shrink-0 items-center gap-1">
+                      {headerStatus}
+                    </span>
+                  )}
                 </span>
                 {!minimalHeader && (
                   <>
@@ -590,36 +682,50 @@ const PresentationPreview = ({
               {previewOverride ?? <DisplayWindow {...displayWindowProps} />}
             </div>
           </div>
-          {!hideQuickLinks && filteredQuickLinks.length > 0 && (
+          {!hideQuickLinks && quickLinkRailItems.length > 0 && (
             <ul
               ref={quickLinkRailRef}
               data-testid={`quick-link-rail-${outputId}`}
               className="relative grid min-h-0 w-[clamp(4.5rem,5vw,14rem)] shrink-0 grid-cols-1 content-start gap-1 overflow-hidden py-1 pr-1"
-              style={
+                style={
                 previewColumnHeight != null
                   ? { height: `${previewColumnHeight}px` }
                   : undefined
               }
             >
-              <li
-                ref={quickLinkMeasureRef}
-                aria-hidden="true"
-                data-measure="quick-link-tile"
-                className={cn(
-                  COMPACT_QUICK_LINK_TILE_CLASS,
-                  "pointer-events-none invisible absolute left-0 right-1 top-0 gap-1",
-                )}
-              >
-                <div className="aspect-video w-full border border-gray-500" />
-                <p
-                  className={COMPACT_QUICK_LINK_LABEL_CLASS}
-                  style={{ fontSize: COMPACT_QUICK_LINK_LABEL_FONT_SIZE }}
+              {filteredQuickLinks.map((link) => (
+                <li
+                  key={`measure-${link.id}`}
+                  aria-hidden="true"
+                  inert
+                  data-measure="quick-link-tile"
+                  data-quick-link-measure-id={link.id}
+                  data-quick-link-measure-label-empty={
+                    link.label.trim() === "" ? "true" : "false"
+                  }
+                  className={cn(
+                    COMPACT_QUICK_LINK_TILE_CLASS,
+                    "pointer-events-none invisible absolute left-0 right-1 top-0 gap-1",
+                  )}
                 >
-                  Quick Link
-                  <br />
-                  Quick Link
-                </p>
-              </li>
+                  <div className="aspect-video w-full border border-gray-500" />
+                  <p
+                    className={COMPACT_QUICK_LINK_LABEL_CLASS}
+                    style={{ fontSize: COMPACT_QUICK_LINK_LABEL_FONT_SIZE }}
+                  >
+                    {link.label}
+                  </p>
+                </li>
+              ))}
+              {contextualQuickLinks[0] && (
+                <ContextualQuickLink
+                  {...contextualQuickLinks[0]}
+                  isTouchTarget={contextualQuickLinksUseTouchTargets}
+                  isMeasurement
+                  measurementRef={contextualQuickLinkMeasureRef}
+                  measurementClassName="pointer-events-none invisible absolute left-0 right-1 top-0"
+                />
+              )}
               <li
                 aria-hidden="true"
                 className="pointer-events-none invisible absolute left-0 right-1 top-0"
@@ -635,17 +741,26 @@ const PresentationPreview = ({
                   +N
                 </Button>
               </li>
-              {visibleQuickLinks.map((link) => (
-                <QuickLink
-                  timers={timers}
-                  displayType={info.displayType}
-                  outputId={outputId}
-                  isMobile={isMobile}
-                  compact
-                  {...link}
-                  key={link.id}
-                />
-              ))}
+              {visibleQuickLinks.map((item) =>
+                item.kind === "content" ? (
+                  <QuickLink
+                    timers={timers}
+                    displayType={info.displayType}
+                    outputId={outputId}
+                    renderIdentity={quickLinkRenderIdentity}
+                    isMobile={isMobile}
+                    compact
+                    {...item.link}
+                    key={item.link.id}
+                  />
+                ) : (
+                  <ContextualQuickLink
+                    {...item.link}
+                    isTouchTarget={contextualQuickLinksUseTouchTargets}
+                    key={item.link.id}
+                  />
+                ),
+              )}
               {overflowQuickLinks.length > 0 && (
                 <PopoverPanel
                   TriggeringButton={
@@ -665,18 +780,28 @@ const PresentationPreview = ({
                   bodyClassName="max-h-[min(60vh,28rem)] overflow-y-auto"
                 >
                   <ul className="grid grid-cols-1 gap-1">
-                    {overflowQuickLinks.map((link) => (
-                      <QuickLink
-                        timers={timers}
-                        displayType={info.displayType}
-                        outputId={outputId}
-                        isMobile={isMobile}
-                        compact
-                        {...link}
-                        onAction={() => setIsOverflowOpen(false)}
-                        key={link.id}
-                      />
-                    ))}
+                    {overflowQuickLinks.map((item) =>
+                      item.kind === "content" ? (
+                        <QuickLink
+                          timers={timers}
+                          displayType={info.displayType}
+                          outputId={outputId}
+                          renderIdentity={quickLinkRenderIdentity}
+                          isMobile={isMobile}
+                          compact
+                          {...item.link}
+                          onAction={() => setIsOverflowOpen(false)}
+                          key={item.link.id}
+                        />
+                      ) : (
+                        <ContextualQuickLink
+                          {...item.link}
+                          isTouchTarget={contextualQuickLinksUseTouchTargets}
+                          onAction={() => setIsOverflowOpen(false)}
+                          key={item.link.id}
+                        />
+                      ),
+                    )}
                   </ul>
                 </PopoverPanel>
               )}
@@ -684,9 +809,18 @@ const PresentationPreview = ({
           )}
         </div>
         {footer != null ? (
-          <div className="empty:hidden border-t border-white/10 px-2 py-1.5">
-            {footer}
-          </div>
+          <AnimateCollapse
+            open={footerVisible}
+            className="border-t border-white/10"
+            hideContentAfterClose
+          >
+            <div
+              data-testid={`mirror-controls-panel-${outputId}`}
+              className="px-2 py-1"
+            >
+              {footer}
+            </div>
+          </AnimateCollapse>
         ) : null}
       </section>
     </div>

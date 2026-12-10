@@ -582,10 +582,21 @@ describe("reordering visible outputs", () => {
     ).toEqual(["monitor", "projector", "stream", "credits", "board"]);
   });
 
-  it("keeps unlisted outputs after the rows the operator can see", () => {
+    it("keeps unlisted outputs in their existing registry positions", () => {
     const result = reorderVisibleOutputIds(visible, all, "stream", "projector");
     expect(result?.slice(3)).toEqual(["credits", "board"]);
   });
+
+    it("reorders only push positions when pull displays are interleaved", () => {
+      expect(
+        reorderVisibleOutputIds(
+          ["projector", "monitor", "stream"],
+          ["projector", "credits", "monitor", "board", "stream"],
+          "stream",
+          "projector",
+        ),
+      ).toEqual(["stream", "credits", "projector", "board", "monitor"]);
+    });
 
   it("treats a drop on the original row as no change", () => {
     expect(

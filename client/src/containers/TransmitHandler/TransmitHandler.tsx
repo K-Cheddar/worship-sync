@@ -2,7 +2,6 @@ import {
   Fragment,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
 } from "react";
@@ -18,48 +17,123 @@ import {
   clearStream,
   selectOutputSlot,
   selectOutputSlots,
+  selectDisplayRenderIdentity,
+  selectDisplayRenderSlot,
+  selectOutputFollowingName,
 } from "../../store/presentationSlice";
 import Button from "../../components/Button/Button";
 import { ControllerInfoContext } from "../../context/controllerInfo";
+import { GlobalInfoContext } from "../../context/globalInfo";
 import ErrorBoundary from "../../components/ErrorBoundary/ErrorBoundary";
-import QuickLink from "../../components/QuickLink/QuickLink";
 import cn from "classnames";
-import { ChevronDown, MonitorUp, MonitorX } from "lucide-react";
+import {
+  ChevronDown,
+  MessagesSquare,
+  MonitorUp,
+  MonitorX,
+} from "lucide-react";
+import OverlappingDisplaysIcon from "../../components/QuickLink/OverlappingDisplaysIcon";
+import type { ContextualQuickLinkItem } from "../../components/QuickLink/ContextualQuickLink";
 import { CLEAR_ACTION_ICON_COLOR } from "../../constants";
 import ProjectorPresentationPreview from "./ProjectorPresentationPreview";
 import MonitorPresentationPreview from "./MonitorPresentationPreview";
 import StreamPresentationPreview from "./StreamPresentationPreview";
+import MirrorDisplayPreview from "./MirrorDisplayPreview";
 import BoardMonitorPreview from "./BoardMonitorPreview";
 import { useResolvedBoardDisplayAlias } from "../../boards/useResolvedBoardDisplayAlias";
 import {
-  DisplayOutput,
   isPushOutputType,
   getBoardCapableOutputs,
 } from "../../utils/displayOutputs";
 import { getQuickLinksForOutput } from "../../utils/quickLinksForOutput";
 import { QuickLinkType } from "../../types";
 import { selectDisplayOutputs } from "../../store/displayOutputsSlice";
+import { selectControllerProfiles } from "../../store/controllerProfilesSlice";
 import { useActiveControllerProfile } from "../../context/activeController";
 import { getControllerOutputs } from "../../utils/controllerProfiles";
 import MirrorDisplayTile from "../../components/MirrorDisplay/MirrorDisplayTile";
-
-/** Stream quick links shown below the preview on overlay controller (max count). */
-const OVERLAY_STREAM_QUICK_LINKS_VISIBLE = 10;
+import AnimateCollapse from "../../components/AnimateCollapse/AnimateCollapse";
+import {
+  selectDisplayMirrorSettingsChurchId,
+  selectDisplayMirrorSettingsLoaded,
+  selectDisplayMirrorSettingsRaw,
+} from "../../store/displayMirrorSettingsSlice";
+import { normalizeDisplayMirrorSetting } from "../../utils/displayMirrorSettings";
 
 export type TransmitScreen = "projector" | "monitor" | "stream";
+
+type TransmitPanelVisibility = {
+  mirrorControlsOpenByOutputId: Record<string, boolean>;
+  boardPanelVisible: boolean;
+  boardSectionOpen: boolean;
+};
+
+const DEFAULT_TRANSMIT_PANEL_VISIBILITY: TransmitPanelVisibility = {
+  mirrorControlsOpenByOutputId: {},
+  boardPanelVisible: false,
+  boardSectionOpen: false,
+};
+
+const getTransmitPanelVisibilityStorageKey = (
+  churchId: string | undefined,
+  controllerId: string,
+) =>
+  `worshipsync:transmit-panel-visibility:v1:${encodeURIComponent(churchId || "local")}:${encodeURIComponent(controllerId)}`;
+
+const readTransmitPanelVisibility = (key: string): TransmitPanelVisibility => {
+  try {
+    if (typeof window === "undefined") return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    const storedValue = window.localStorage.getItem(key);
+    if (!storedValue) return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    const parsed: unknown = JSON.parse(storedValue);
+    if (!parsed || typeof parsed !== "object") {
+      return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+    }
+
+    const storedMirrorControls = (
+      parsed as Partial<TransmitPanelVisibility>
+    ).mirrorControlsOpenByOutputId;
+    const mirrorControlsOpenByOutputId: Record<string, boolean> = {};
+    if (storedMirrorControls && typeof storedMirrorControls === "object") {
+      for (const [outputId, isOpen] of Object.entries(storedMirrorControls)) {
+        if (typeof isOpen === "boolean") {
+          mirrorControlsOpenByOutputId[outputId] = isOpen;
+        }
+      }
+    }
+
+    const storedVisibility = parsed as Partial<TransmitPanelVisibility>;
+    return {
+      mirrorControlsOpenByOutputId,
+      boardPanelVisible: storedVisibility.boardPanelVisible === true,
+      boardSectionOpen:
+        typeof storedVisibility.boardSectionOpen === "boolean"
+          ? storedVisibility.boardSectionOpen
+          : storedVisibility.boardPanelVisible === true,
+    };
+  } catch {
+    return DEFAULT_TRANSMIT_PANEL_VISIBILITY;
+  }
+};
+
+const writeTransmitPanelVisibility = (
+  key: string,
+  visibility: TransmitPanelVisibility,
+) => {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(key, JSON.stringify(visibility));
+    }
+  } catch {
+    // Storage may be unavailable in private browsing; the live UI still works.
+  }
+};
 
 const DEFAULT_TRANSMIT_SCREENS: TransmitScreen[] = [
   "projector",
   "monitor",
   "stream",
 ];
-
-const NOOP_TOGGLE = () => undefined;
-
-type PreviewOutput = {
-  output: DisplayOutput;
-  isMirrorSource: boolean;
-};
 
 type TransmitHandlerProps = {
   visibleScreens?: TransmitScreen[];
@@ -107,13 +181,22 @@ const TransmitHandler = ({
   // what keeps an auxiliary controller from showing — or arming — a display
   // that belongs to someone else.
   const displayOutputs = useSelector(selectDisplayOutputs);
-  const followingOutputIdByOutputId = useSelector((state) => {
-    const map: Record<string, string> = {};
-    for (const slot of Object.values(selectOutputSlots(state))) {
-      map[slot.id] = slot.followingOutputId ?? "";
-    }
-    return map;
-  }, shallowEqual);
+  const displayOutputsLoaded = useSelector((state) => state.displayOutputs?.isLoaded ?? false);
+  const displayOutputsChurchId = useSelector((state) => state.displayOutputs?.syncedChurchId ?? null);
+  const controllerProfiles = useSelector(selectControllerProfiles);
+  const controllerProfilesLoaded = useSelector((state) => state.controllerProfiles?.isLoaded ?? false);
+  const controllerProfilesChurchId = useSelector((state) => state.controllerProfiles?.syncedChurchId ?? null);
+  const { churchId } = useContext(GlobalInfoContext) || {};
+  const mirrorSettingsRaw = useSelector(selectDisplayMirrorSettingsRaw);
+  const mirrorSettingsLoaded = useSelector(selectDisplayMirrorSettingsLoaded);
+  const mirrorSettingsChurchId = useSelector(selectDisplayMirrorSettingsChurchId);
+  const mirrorSettingsReady =
+    mirrorSettingsLoaded &&
+    (!churchId || mirrorSettingsChurchId === churchId) &&
+    displayOutputsLoaded &&
+    (!churchId || displayOutputsChurchId === churchId) &&
+    controllerProfilesLoaded &&
+    (!churchId || controllerProfilesChurchId === churchId);
   const controllerProfile = useActiveControllerProfile();
   const ownedOutputs = useMemo(
     () => getControllerOutputs(controllerProfile, displayOutputs),
@@ -128,96 +211,63 @@ const TransmitHandler = ({
       ),
     [ownedOutputs, visibleScreens],
   );
-
-  // The first enabled projector in registry order is the Aux Controller's
-  // primary TVs output. Keep additional assigned projectors in the normal list.
-  const auxTvOutput =
-    controllerProfile.type === "aux-presentation"
-      ? visibleOutputs.find((output) => output.type === "projector")
-      : undefined;
-  const auxTvFollowingId = auxTvOutput
-    ? (followingOutputIdByOutputId[auxTvOutput.id] ?? "")
-    : "";
-
-  // Aux controllers join another room's screen for a shared moment (sermon,
-  // announcements) without sending there. Sources are enabled same-type
-  // displays this controller does not own, plus a currently followed source
-  // that became unavailable so its last preview and status remain visible.
-  const mirrorSourceIdsByOutput = useMemo(() => {
-    if (controllerProfile.type !== "aux-presentation") return {};
-    const ownedIds = new Set(ownedOutputs.map((output) => output.id));
-    return ownedOutputs.reduce<Record<string, string[]>>((acc, output) => {
-      acc[output.id] = displayOutputs
-        .filter(
-          (candidate) =>
-            (candidate.enabled ||
-              followingOutputIdByOutputId[output.id] === candidate.id) &&
-            candidate.type === output.type &&
-            !ownedIds.has(candidate.id),
-        )
-        .map((candidate) => candidate.id);
-      return acc;
-    }, {});
+  const followingOutputIdByOutputId = useSelector((state) => {
+    const following: Record<string, string> = {};
+    for (const slot of Object.values(selectOutputSlots(state))) {
+      following[slot.id] = slot.followingOutputId;
+    }
+    return following;
+  }, shallowEqual);
+  const followingOutputNameByOutputId = useSelector((state) => {
+    const followingNames: Record<string, string> = {};
+    for (const output of visibleOutputs) {
+      followingNames[output.id] = selectOutputFollowingName(state, output.id);
+    }
+    return followingNames;
+  }, shallowEqual);
+  const boardAliasIdByOutputId = useSelector((state) => {
+    const aliases: Record<string, string> = {};
+    for (const output of visibleOutputs) {
+      if (output.type !== "projector" && output.type !== "monitor") continue;
+      const renderIdentity = selectDisplayRenderIdentity(
+        state,
+        output.id,
+        "effective",
+        output.type,
+      );
+      aliases[output.id] =
+        selectDisplayRenderSlot(state, renderIdentity, output.type).boardAliasId ?? "";
+    }
+    return aliases;
+  }, shallowEqual);
+  const mirrorSettingByOutputId = useMemo(() => {
+    if (!mirrorSettingsReady) return {};
+    const rawSettings =
+      mirrorSettingsRaw && typeof mirrorSettingsRaw === "object"
+        ? (mirrorSettingsRaw as Record<string, unknown>)
+        : {};
+    return Object.fromEntries(
+      visibleOutputs.map((output) => [
+        output.id,
+        normalizeDisplayMirrorSetting(
+          rawSettings[output.id],
+          output,
+          displayOutputs,
+          controllerProfiles,
+          controllerProfile.id,
+          followingOutputIdByOutputId[output.id],
+        ),
+      ]),
+    );
   }, [
-    controllerProfile.type,
-    ownedOutputs,
+    mirrorSettingsReady,
+    mirrorSettingsRaw,
+    visibleOutputs,
     displayOutputs,
+    controllerProfiles,
+    controllerProfile.id,
     followingOutputIdByOutputId,
   ]);
-
-  // Keep eligible source previews visible before a mirror is selected. This
-  // makes the source and the follower's mirror control a single visual pair;
-  // the source tile remains read-only and never becomes an owned output.
-  const previewOutputs = useMemo<PreviewOutput[]>(() => {
-    if (controllerProfile.type !== "aux-presentation") {
-      return visibleOutputs.map((output) => ({
-        output,
-        isMirrorSource: false,
-      }));
-    }
-
-    const ownedOutputIds = new Set(visibleOutputs.map((output) => output.id));
-    const addedSourceIds = new Set<string>();
-    const previews: PreviewOutput[] = [];
-
-    for (const output of visibleOutputs) {
-      for (const sourceId of mirrorSourceIdsByOutput[output.id] ?? []) {
-        const source = displayOutputs.find(
-          (candidate) => candidate.id === sourceId,
-        );
-        if (
-          source &&
-          isPushOutputType(source.type) &&
-          !ownedOutputIds.has(source.id) &&
-          !addedSourceIds.has(source.id)
-        ) {
-          previews.push({ output: source, isMirrorSource: true });
-          addedSourceIds.add(source.id);
-        }
-      }
-
-      previews.push({ output, isMirrorSource: false });
-    }
-
-    return previews;
-  }, [
-    controllerProfile.type,
-    displayOutputs,
-    mirrorSourceIdsByOutput,
-    visibleOutputs,
-  ]);
-
-  const auxProjectorSource = auxTvOutput
-    ? (displayOutputs.find(
-        (output) =>
-          output.id === "projector" &&
-          mirrorSourceIdsByOutput[auxTvOutput.id]?.includes(output.id),
-      ) ??
-      displayOutputs.find((output) =>
-        mirrorSourceIdsByOutput[auxTvOutput.id]?.includes(output.id),
-      ))
-    : undefined;
-
   // The overlay controller's focused header acts on the first stream output it
   // shows; per-stream control lives on each tile below it.
   const primaryStreamOutput = visibleOutputs.find(
@@ -237,9 +287,6 @@ const TransmitHandler = ({
       selectOutputSlot(state, primaryStreamOutputId, "stream")
         .itemContentBlocked,
   );
-  const [isTransmitting, setIsTransmitting] = useState(false);
-
-  const timers = useSelector((state) => state.timers.timers);
 
   const dispatch = useDispatch();
 
@@ -269,7 +316,56 @@ const TransmitHandler = ({
     }
     return "";
   });
-  const [isBoardSectionOpen, setIsBoardSectionOpen] = useState(false);
+  const panelVisibilityStorageKey = getTransmitPanelVisibilityStorageKey(
+    churchId,
+    controllerProfile.id,
+  );
+  const [storedPanelVisibility, setStoredPanelVisibility] = useState(() => ({
+    key: panelVisibilityStorageKey,
+    value: readTransmitPanelVisibility(panelVisibilityStorageKey),
+  }));
+  const panelVisibility =
+    storedPanelVisibility.key === panelVisibilityStorageKey
+      ? storedPanelVisibility.value
+      : readTransmitPanelVisibility(panelVisibilityStorageKey);
+  const isMirrorControlsOpenByOutputId =
+    panelVisibility.mirrorControlsOpenByOutputId;
+  const isBoardPanelVisible = panelVisibility.boardPanelVisible;
+  const isBoardSectionOpen = panelVisibility.boardSectionOpen;
+  const savePanelVisibility = useCallback(
+    (nextVisibility: TransmitPanelVisibility) => {
+      writeTransmitPanelVisibility(panelVisibilityStorageKey, nextVisibility);
+      setStoredPanelVisibility({
+        key: panelVisibilityStorageKey,
+        value: nextVisibility,
+      });
+    },
+    [panelVisibilityStorageKey],
+  );
+  const toggleMirrorControls = useCallback((outputId: string) => {
+    savePanelVisibility({
+      ...panelVisibility,
+      mirrorControlsOpenByOutputId: {
+        ...panelVisibility.mirrorControlsOpenByOutputId,
+        [outputId]: !panelVisibility.mirrorControlsOpenByOutputId[outputId],
+      },
+    });
+  }, [panelVisibility, savePanelVisibility]);
+  const toggleBoardPanel = useCallback(() => {
+    savePanelVisibility({
+      ...panelVisibility,
+      boardPanelVisible: !panelVisibility.boardPanelVisible,
+      boardSectionOpen: !panelVisibility.boardPanelVisible
+        ? true
+        : panelVisibility.boardSectionOpen,
+    });
+  }, [panelVisibility, savePanelVisibility]);
+  const toggleBoardSection = useCallback(() => {
+    savePanelVisibility({
+      ...panelVisibility,
+      boardSectionOpen: !panelVisibility.boardSectionOpen,
+    });
+  }, [panelVisibility, savePanelVisibility]);
 
   const liveByOutputId = useSelector((state) => {
     const map: Record<string, boolean> = {};
@@ -295,7 +391,6 @@ const TransmitHandler = ({
   // types by default while owning only a projector.
   const hasOutputOfType = (type: TransmitScreen) =>
     visibleOutputs.some((output) => output.type === type);
-  const showProjector = hasOutputOfType("projector");
   const showMonitor = hasOutputOfType("monitor");
   const showStream = hasOutputOfType("stream");
 
@@ -340,94 +435,89 @@ const TransmitHandler = ({
   }, [boardHostOutputId, showBoardSection, visibleOutputs]);
 
   const boardSection = showBoardSection ? (
-    <div className="relative shrink-0 overflow-hidden rounded-sm border border-white/12 bg-black/30">
-      <button
-        type="button"
-        onClick={() => setIsBoardSectionOpen((open) => !open)}
-        className={cn(
-          "flex w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 py-1 text-xs font-semibold transition-colors",
-          isBoardSectionOpen && "border-b border-white/10",
-          "hover:bg-black/40 active:bg-black/50",
-          "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-500/60",
-        )}
-        aria-expanded={isBoardSectionOpen}
-        aria-controls="discussion-board-panel"
-      >
-        <span className="truncate min-w-0 text-left">Discussion Board</span>
-        <ChevronDown
-          className={cn(
-            "size-3.5 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none",
-            isBoardSectionOpen ? "rotate-180" : "rotate-0",
-          )}
-          aria-hidden
-        />
-      </button>
+    <AnimateCollapse
+      open={isBoardPanelVisible}
+      className="w-full shrink-0"
+      unmountOnExit
+    >
       <div
-        id="discussion-board-panel"
-        className={cn(
-          "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
-          isBoardSectionOpen ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-        )}
+        data-testid="discussion-board-controls"
+        className="relative w-full shrink-0 overflow-hidden rounded-sm border border-white/12 bg-black/30"
       >
-        <div
-          className="min-h-0 overflow-hidden"
-          inert={isBoardSectionOpen ? undefined : true}
+        <button
+          type="button"
+          data-testid="discussion-board-header"
+          onClick={toggleBoardSection}
+          className={cn(
+            "flex h-8 min-h-8 w-full cursor-pointer items-center justify-between gap-2 bg-black/25 px-2 text-xs font-semibold transition-colors",
+            isMobile && "h-[44px] min-h-[44px]",
+            isBoardSectionOpen && "border-b border-white/10",
+            "hover:bg-black/40 active:bg-black/50",
+            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-500/60",
+          )}
+          aria-expanded={isBoardSectionOpen}
+          aria-controls="discussion-board-panel"
         >
-          <div className="pb-2 pr-2">
-            <BoardMonitorPreview
-              aliasId={boardAliasId}
-              boardCapableOutputs={boardCapableOutputs}
-              isOpen={isBoardSectionOpen}
-              isMobile={isMobile}
-              previewScale={previewScale}
-              fillWidth={fillWidth}
-            />
+          <span className="truncate min-w-0 text-left">Discussion Board</span>
+          <ChevronDown
+            className={cn(
+              "size-3.5 shrink-0 transition-transform duration-200 ease-out motion-reduce:transition-none",
+              isBoardSectionOpen ? "rotate-180" : "rotate-0",
+            )}
+            aria-hidden
+          />
+        </button>
+        <div
+          id="discussion-board-panel"
+          className={cn(
+            "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
+            isBoardSectionOpen ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+          )}
+        >
+          <div
+            className="min-h-0 overflow-hidden"
+            inert={isBoardSectionOpen ? undefined : true}
+          >
+            <div className="pb-2 pr-2">
+              <BoardMonitorPreview
+                aliasId={boardAliasId}
+                boardCapableOutputs={boardCapableOutputs}
+                isOpen={isBoardPanelVisible && isBoardSectionOpen}
+                isMobile={isMobile}
+                previewScale={previewScale}
+                fillWidth={fillWidth}
+              />
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </AnimateCollapse>
   ) : null;
 
-  const showBulkControls =
-    !readOnly && showProjector && showMonitor && showStream;
+  const showBulkControls = !readOnly && visibleOutputs.length >= 2;
+  const showClearAll = !readOnly && visibleOutputs.length > 0;
   const showFocusedStreamControls =
     !readOnly &&
     showStream &&
     (showStreamOverlayOnlyToggle || showClearStreamOverlaysButton);
 
-  useEffect(() => {
-    if (!showBulkControls) return;
-    setIsTransmitting(
-      visibleOutputs.length > 0 &&
-      visibleOutputs.every((output) => liveByOutputId[output.id]),
-    );
-  }, [showBulkControls, liveByOutputId, visibleOutputs]);
+  const isTransmitting =
+    visibleOutputs.length > 0 &&
+    visibleOutputs.every((output) => liveByOutputId[output.id]);
 
   const handleSetTransmitting = useCallback(() => {
-    setIsTransmitting((prev) => {
-      const next = !prev;
-      queueMicrotask(() =>
-        dispatch(
-          setTransmitToAll({
-            value: next,
-            outputIds: visibleOutputs.map((output) => output.id),
-          }),
-        ),
-      );
-      return next;
-    });
-  }, [dispatch, visibleOutputs]);
+    dispatch(
+      setTransmitToAll({
+        value: !isTransmitting,
+        outputIds: visibleOutputs.map((output) => output.id),
+      }),
+    );
+  }, [dispatch, isTransmitting, visibleOutputs]);
 
-  // Clear every enabled push output, not just the ones this controller shows —
-  // Clear All is a panic button and should blank the room, not only the tiles in
-  // view. Disabled displays are left alone: a clear is a write, and a display the
-  // operator turned off should not be written to.
+  // Clear All follows this controller's assigned, enabled push displays only.
   const clearableOutputIds = useMemo(
-    () =>
-      displayOutputs
-        .filter((output) => output.enabled && isPushOutputType(output.type))
-        .map((output) => output.id),
-    [displayOutputs],
+    () => ownedOutputs.map((output) => output.id),
+    [ownedOutputs],
   );
 
   const handleClearAll = useCallback(() => {
@@ -467,14 +557,6 @@ const TransmitHandler = ({
     return map;
   }, [allQuickLinks, visibleOutputs]);
 
-  const overlayStreamQuickLinksBelowPreview = useMemo(() => {
-    if (!primaryStreamOutput) return [];
-    const actionable = (
-      quickLinksByOutputId[primaryStreamOutput.id] ?? []
-    ).filter((link) => link.action !== "clear");
-    return actionable.slice(0, OVERLAY_STREAM_QUICK_LINKS_VISIBLE);
-  }, [primaryStreamOutput, quickLinksByOutputId]);
-
   return (
     <ErrorBoundary>
       <div
@@ -492,7 +574,7 @@ const TransmitHandler = ({
             variant === "overlayStreamFocus" && "gap-3",
           )}
         >
-          {showBulkControls && (
+          {showClearAll && (
             <div className="w-full flex justify-center items-center gap-4">
               <Button
                 onClick={handleClearAll}
@@ -503,14 +585,18 @@ const TransmitHandler = ({
               >
                 Clear All
               </Button>
-              <hr className="border-r border-gray-400 max-md:h-12 h-6" />
-              <Toggle
-                label="Live on All"
-                icon={MonitorUp}
-                value={isTransmitting}
-                onChange={handleSetTransmitting}
-                color="#22c55e"
-              />
+              {showBulkControls && (
+                <>
+                  <hr className="border-r border-gray-400 max-md:h-12 h-6" />
+                  <Toggle
+                    label="Live on All"
+                    icon={MonitorUp}
+                    value={isTransmitting}
+                    onChange={handleSetTransmitting}
+                    color="#22c55e"
+                  />
+                </>
+              )}
             </div>
           )}
           {showFocusedStreamControls && (
@@ -541,7 +627,7 @@ const TransmitHandler = ({
                     svg={MonitorX}
                     color={CLEAR_ACTION_ICON_COLOR}
                   >
-                    Clear All
+                    Clear Stream
                   </Button>
                   <div className="text-sm font-semibold text-white text-center">
                     Stream
@@ -598,132 +684,141 @@ const TransmitHandler = ({
                 : "flex flex-col",
             )}
           >
-            {/* One ordered pass over every push output. Splitting streams into
-                a second pass pinned them last, so reordering a stream relative to
-                a projector changed the registry and nothing on screen. */}
-            {auxTvOutput && (
-              <Fragment key={`aux-tv-preview-${auxTvOutput.id}`}>
-                <ProjectorPresentationPreview
-                  outputId={auxTvOutput.id}
-                  name={auxTvOutput.name}
-                  toggleIsTransmitting={toggleByOutputId[auxTvOutput.id]}
-                  quickLinks={quickLinksByOutputId[auxTvOutput.id] ?? []}
+            {/* Each assigned display is one consistent control surface. Mirror source
+                previews stay out of this list; the active destination resolves its
+                source directly and keeps its own Live and staged state. */}
+            {visibleOutputs.map((output) => {
+              const mirrorSetting = mirrorSettingByOutputId[output.id];
+              const sourceOutputId = mirrorSetting?.sourceIds[0] ?? "";
+              const sourceOutput = displayOutputs.find(
+                (candidate) => candidate.id === sourceOutputId,
+              );
+              const followingOutputId =
+                followingOutputIdByOutputId[output.id] ?? "";
+              const followingSource = displayOutputs.find(
+                (candidate) => candidate.id === followingOutputId,
+              );
+              const followingSourceName =
+                followingSource?.name ||
+                followingOutputNameByOutputId[output.id] ||
+                followingOutputId;
+              const isFollowing = Boolean(followingOutputId);
+              const isHeldMirror =
+                isFollowing &&
+                (!followingSource?.enabled || followingOutputId !== sourceOutputId);
+              const mirrorTooltip = isFollowing
+                ? `Mirroring ${followingSourceName}${isHeldMirror ? " (source unavailable or no longer configured)" : ""}`
+                : `Mirror ${sourceOutput?.name ?? "display"}`;
+              const boardIsActive = Boolean(boardAliasIdByOutputId[output.id]);
+              const mirrorControlsVisible =
+                isMirrorControlsOpenByOutputId[output.id] ?? false;
+              const contextualQuickLinksForOutput: ContextualQuickLinkItem[] = [];
+
+              if (!readOnly && (sourceOutputId || isFollowing)) {
+                contextualQuickLinksForOutput.push({
+                  id: `mirroring-${output.id}`,
+                  label: "Mirroring",
+                  ariaLabel: "Mirroring",
+                  tooltip: mirrorTooltip,
+                  statusDescription: isFollowing
+                    ? isHeldMirror
+                      ? `Mirroring ${followingSourceName}; the source is unavailable or no longer configured.`
+                      : `Currently mirroring ${followingSourceName}.`
+                    : `Not currently mirroring. Configured source: ${sourceOutput?.name ?? "Unavailable display"}.`,
+                  icon: OverlappingDisplaysIcon,
+                  isExpanded: mirrorControlsVisible,
+                  isActive: isFollowing && !isHeldMirror,
+                  isWarning: isHeldMirror,
+                  onClick: () => toggleMirrorControls(output.id),
+                });
+              }
+
+              if (
+                !readOnly &&
+                showBoardSection &&
+                output.id === boardAnchorOutputId
+              ) {
+                contextualQuickLinksForOutput.push({
+                  id: `discussion-board-${output.id}`,
+                  label: "Board",
+                  ariaLabel: "Discussion Board",
+                  tooltip: "Discussion Board",
+                  statusDescription: boardIsActive
+                    ? `Discussion Board is displayed on ${output.name}.`
+                    : "Discussion Board is not currently displayed.",
+                  icon: MessagesSquare,
+                  isExpanded: isBoardPanelVisible,
+                  isActive: boardIsActive,
+                  onClick: toggleBoardPanel,
+                });
+              }
+
+              const headerStatus = (
+                <>
+                  {isFollowing && (
+                    <span
+                      role="img"
+                      aria-label={mirrorTooltip}
+                      title={mirrorTooltip}
+                      className={cn(
+                        "inline-flex shrink-0 items-center",
+                        isHeldMirror ? "text-amber-300" : "text-green-400",
+                      )}
+                    >
+                      <OverlappingDisplaysIcon className="size-3.5" />
+                    </span>
+                  )}
+                  {boardIsActive && (
+                    <span
+                      role="img"
+                      aria-label={`Discussion Board displayed on ${output.name}`}
+                      title="Discussion Board"
+                      className="inline-flex shrink-0 items-center text-green-400"
+                    >
+                      <MessagesSquare
+                        className="size-3.5"
+                        strokeWidth={1.8}
+                        aria-hidden="true"
+                      />
+                    </span>
+                  )}
+                </>
+              );
+              const sourcePreview =
+                sourceOutput ? (
+                  <MirrorDisplayPreview
+                    output={sourceOutput}
+                    name={`Mirror source: ${sourceOutput.name}`}
+                    renderMode="effective"
+                    isMobile={isMobile}
+                    previewScale={previewScale}
+                    isVisible={isPreviewActive && mirrorControlsVisible}
+                  />
+                ) : undefined;
+              const stagedPreview = (
+                <MirrorDisplayPreview
+                  output={output}
+                  name={`Staged for ${output.name}`}
+                  renderMode="independent"
                   isMobile={isMobile}
                   previewScale={previewScale}
-                  fillWidth={fillWidth}
-                  readOnly={readOnly}
-                  isVisible={isPreviewActive}
-                  footer={
-                    !readOnly ? (
-                      <MirrorDisplayTile
-                        outputId={auxTvOutput.id}
-                        sourceOutputIds={
-                          mirrorSourceIdsByOutput[auxTvOutput.id] ?? []
-                        }
-                      />
-                    ) : undefined
-                  }
+                  isVisible={isPreviewActive && mirrorControlsVisible}
                 />
-                {/* Keep both secondary previews mounted so toggling mirrors
-                    preserves the staged video element and its playhead. The
-                    inactive card is hidden and its media playback is suspended. */}
-                {auxProjectorSource && (
-                  <div
-                    data-testid="aux-projector-preview"
-                    hidden={Boolean(auxTvFollowingId)}
-                    aria-hidden={Boolean(auxTvFollowingId)}
-                  >
-                  <ProjectorPresentationPreview
-                      outputId={auxProjectorSource.id}
-                      name="Projector"
-                    readOnly
-                    quickLinks={[]}
-                    toggleIsTransmitting={NOOP_TOGGLE}
-                    isMobile={isMobile}
-                    previewScale={previewScale}
-                    centerPreview
-                      isVisible={isPreviewActive && !auxTvFollowingId}
-                  />
-                  </div>
-                )}
-                {auxTvOutput && (
-                  <div
-                    data-testid="aux-staged-preview"
-                    hidden={!auxTvFollowingId}
-                    aria-hidden={!auxTvFollowingId}
-                  >
-                  <ProjectorPresentationPreview
-                      outputId={auxTvOutput.id}
-                      name="Staged for TVs"
-                    readOnly
-                      resolveOwnOutput
-                    quickLinks={[]}
-                    toggleIsTransmitting={NOOP_TOGGLE}
-                    isMobile={isMobile}
-                    previewScale={previewScale}
-                    centerPreview
-                      isVisible={isPreviewActive && Boolean(auxTvFollowingId)}
-                  />
-                  </div>
-                )}
-              </Fragment>
-            )}
-            {previewOutputs
-              .filter(
-                ({ output, isMirrorSource }) =>
-                  output.id !== auxTvOutput?.id &&
-                  !(
-                    auxTvOutput &&
-                    isMirrorSource &&
-                    (output.id === auxProjectorSource?.id ||
-                      output.id === auxTvFollowingId)
-                  ),
-              )
-              .map(({ output, isMirrorSource }) => {
-              // The board sits directly under the display hosting it, so it
-              // travels with that tile when the operator reorders displays.
-              const board =
-                !isMirrorSource && output.id === boardAnchorOutputId
-                  ? boardSection
-                  : null;
-              // Lives inside this display's card so Clear / Live / Mirror all
-              // read as one control surface for the screen they affect.
-              // Mirror controls stay on the follower only. The source does not
-              // need a "mirrored by" badge — that status is irrelevant there.
-                const displayFooter = isMirrorSource ? (
-                  <div className="w-full px-2 pb-2 text-center text-[10px] font-semibold uppercase tracking-wider text-cyan-200">
-                    SOURCE
-                  </div>
-                ) : !readOnly &&
-                  controllerProfile.type === "aux-presentation" ? (
-                    <MirrorDisplayTile
-                      outputId={output.id}
-                      sourceOutputIds={mirrorSourceIdsByOutput[output.id] ?? []}
-                      stagedPreview={
-                        output.type === "projector" ? (
-                          <ProjectorPresentationPreview
-                            outputId={output.id}
-                            name="Staged for TVs"
-                            readOnly
-                            resolveOwnOutput
-                            quickLinks={[]}
-                            toggleIsTransmitting={NOOP_TOGGLE}
-                            isMobile={isMobile}
-                            previewScale={previewScale}
-                            fillWidth={fillWidth}
-                            isVisible={isPreviewActive}
-                          />
-                        ) : undefined
-                      }
-                    />
-                  ) : null;
-              const outputReadOnly = readOnly || isMirrorSource;
-              const toggleIsTransmitting = isMirrorSource
-                ? NOOP_TOGGLE
-                : toggleByOutputId[output.id];
-              const outputQuickLinks = isMirrorSource
-                ? []
-                  : (quickLinksByOutputId[output.id] ?? []);
+              );
+              const displayFooter = !readOnly ? (
+                <MirrorDisplayTile
+                  outputId={output.id}
+                  controllerId={controllerProfile.id}
+                  sourceOutputId={sourceOutputId}
+                  sourcePreview={sourcePreview}
+                  stagedPreview={stagedPreview}
+                  previewsActive={isPreviewActive && mirrorControlsVisible}
+                  controlsVisible={mirrorControlsVisible}
+                  isMobile={isMobile}
+                />
+              ) : undefined;
+              const board = output.id === boardAnchorOutputId ? boardSection : null;
+              const quickLinksForOutput = quickLinksByOutputId[output.id] ?? [];
 
               if (output.type === "projector") {
                 return (
@@ -731,14 +826,17 @@ const TransmitHandler = ({
                     <ProjectorPresentationPreview
                       outputId={output.id}
                       name={output.name}
-                      toggleIsTransmitting={toggleIsTransmitting}
-                      quickLinks={outputQuickLinks}
+                      toggleIsTransmitting={toggleByOutputId[output.id]}
+                      quickLinks={quickLinksForOutput}
+                      contextualQuickLinks={contextualQuickLinksForOutput}
                       isMobile={isMobile}
                       previewScale={previewScale}
                       fillWidth={fillWidth}
-                      readOnly={outputReadOnly}
+                      readOnly={readOnly}
                       isVisible={isPreviewActive}
+                      footerVisible={mirrorControlsVisible}
                       footer={displayFooter}
+                      headerStatus={headerStatus}
                     />
                     {board}
                   </Fragment>
@@ -751,14 +849,17 @@ const TransmitHandler = ({
                     <MonitorPresentationPreview
                       outputId={output.id}
                       name={output.name}
-                      toggleIsTransmitting={toggleIsTransmitting}
-                      quickLinks={outputQuickLinks}
+                      toggleIsTransmitting={toggleByOutputId[output.id]}
+                      quickLinks={quickLinksForOutput}
+                      contextualQuickLinks={contextualQuickLinksForOutput}
                       isMobile={isMobile}
                       previewScale={previewScale}
                       fillWidth={fillWidth}
-                      readOnly={outputReadOnly}
+                      readOnly={readOnly}
                       isVisible={isPreviewActive}
+                      footerVisible={mirrorControlsVisible}
                       footer={displayFooter}
+                      headerStatus={headerStatus}
                     />
                     {board}
                   </Fragment>
@@ -770,40 +871,23 @@ const TransmitHandler = ({
                   <StreamPresentationPreview
                     outputId={output.id}
                     name={output.name}
-                    toggleIsTransmitting={toggleIsTransmitting}
-                    quickLinks={outputQuickLinks}
-                    variant={isMirrorSource ? "default" : variant}
-                    showFocusedStreamControls={
-                      isMirrorSource ? false : showFocusedStreamControls
-                    }
+                    toggleIsTransmitting={toggleByOutputId[output.id]}
+                    quickLinks={quickLinksForOutput}
+                    contextualQuickLinks={contextualQuickLinksForOutput}
+                    variant={variant}
+                    showFocusedStreamControls={showFocusedStreamControls}
                     isMobile={isMobile}
                     previewScale={previewScale}
                     fillWidth={fillWidth}
-                    readOnly={outputReadOnly}
+                    readOnly={readOnly}
                     isVisible={isPreviewActive}
+                    footerVisible={mirrorControlsVisible}
                     footer={displayFooter}
+                    headerStatus={headerStatus}
                   />
-                  {/* Belongs to the primary stream only — it would otherwise
-                      repeat under every stream tile. */}
-                  {!isMirrorSource &&
-                    variant === "overlayStreamFocus" &&
-                    output.id === primaryStreamOutput?.id &&
-                    overlayStreamQuickLinksBelowPreview.length > 0 && (
-                      <ul className="grid w-full shrink-0 grid-cols-4 gap-2 border-t border-white/12 py-1 pt-2">
-                        {overlayStreamQuickLinksBelowPreview.map((link) => (
-                          <QuickLink
-                            key={link.id}
-                            timers={timers}
-                            displayType="stream"
-                            isMobile={isMobile}
-                            {...link}
-                          />
-                        ))}
-                      </ul>
-                    )}
                 </Fragment>
               );
-              })}
+            })}
             {showBoardSection && !boardAnchorOutputId && boardSection}
           </div>
         </section>

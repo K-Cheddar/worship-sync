@@ -269,9 +269,8 @@ export const resolveBoardTakeoverOutputId = (
 /**
  * Sequence of output ids after dragging one visible row onto another.
  *
- * Reordering acts on the rows an operator can actually see. Dragging within the
- * full registry would shuffle pull outputs that are not listed, so those keep
- * their relative order at the end of the sequence instead.
+ * Reordering acts on the rows an operator can actually see. Hidden or
+ * non-reorderable registry entries keep their existing positions.
  *
  * Returns null when the drag changes nothing.
  */
@@ -287,7 +286,12 @@ export const reorderVisibleOutputIds = (
   const to = next.indexOf(overId);
   if (from < 0 || to < 0) return null;
   next.splice(to, 0, next.splice(from, 1)[0]);
-  return [...next, ...allIds.filter((id) => !next.includes(id))];
+  const visible = new Set(visibleIds);
+  let nextVisibleIndex = 0;
+  const reordered = allIds.map((id) =>
+    visible.has(id) ? next[nextVisibleIndex++] : id,
+  );
+  return [...reordered, ...next.slice(nextVisibleIndex)];
 };
 
 /** Sentinel order for entries whose stored `order` was missing or unparseable. */
