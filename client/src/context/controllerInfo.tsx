@@ -106,6 +106,11 @@ import {
   type ContentRecoveryReason,
   type ContentRecoveryStatus,
 } from "../utils/contentDatabaseRecovery";
+import {
+  contentDatabaseRecoverySafetyMessage,
+  getContentDatabaseRecoveryCopy,
+  retainedContentDatabaseCleanupConfirmationMessage,
+} from "../utils/contentDatabaseRecoveryUi";
 
 export type ConnectionStatus = {
   status: "connecting" | "retrying" | "failed" | "connected";
@@ -158,6 +163,7 @@ export type ContentDatabaseRecoveryUi = {
   record?: ContentDatabaseRecoveryRecord;
   progress?: ContentDatabaseRecoveryProgress;
   completedAt?: number;
+  syncResumed?: boolean;
 };
 
 export type ContentDatabaseRecoveryProgress = {
@@ -194,37 +200,22 @@ export const describeControllerSyncError = (error: unknown) => {
 };
 
 export const getContentDatabaseRecoveryMessage = (
-  recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record">,
+  recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record"> & {
+    recoveryEnabled?: boolean;
+  },
 ) => {
   if (recovery.status === "optimizing") {
-    return "WorshipSync is refreshing saved content on this device. Your saved content remains here while it works.";
+    return "WorshipSync is restoring saved content on this device so your changes can sync again.";
   }
   if (recovery.status !== "deferred") return undefined;
-  if (recovery.reason === "multiple-contexts") {
-    return "Another WorshipSync tab or window may be using saved content in this same browser profile or Electron installation. Save any open edits and close the other windows that share this storage, then try again. Saved content remains available here, but changes from this device are paused. Other church devices can keep working normally.";
-  }
-  if (recovery.reason === "single-context-prerequisite") {
-    return "To safely refresh saved content here, save any open edits and close other WorshipSync tabs or windows using this same browser profile or Electron installation, then reopen WorshipSync and try again. Saved content remains available here, but changes from this device are paused. Other church devices can keep working normally.";
-  }
-  if (recovery.reason === "local-revisions-not-acknowledged") {
-    return "Some changes may not have reached the server. Saved content on this device remains available, but changes from this device are paused. Check your connection and try again; contact support before clearing this browser's data. Other church devices can keep working normally.";
-  }
-  if (recovery.reason === "replacement-missing-after-cutover") {
-    return "WorshipSync couldn't reopen refreshed saved content on this device. The previous saved copy has been kept, but changes here aren't syncing. Other church devices can keep working normally. Contact support before trying again or clearing this browser's data.";
-  }
-  if (recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete") {
-    return "WorshipSync couldn't confirm refreshed saved content on this device. The previous saved copy has been kept, but changes here aren't syncing. Other church devices can keep working normally. Contact support before trying again or clearing this browser's data.";
-  }
-  if (recovery.reason === "recovery-disabled-after-deferral") {
-    return "The saved content refresh is paused in this startup mode. Your saved content on this device remains available, but changes from this device are paused too. Return to normal startup and try again; other church devices can keep working normally.";
-  }
-  if (recovery.reason === "network-or-authentication") {
-    return "WorshipSync couldn't reach the server. Saved content on this device remains available, but changes from this device aren't syncing right now. Check your connection, then try again. Other church devices can keep working normally.";
-  }
-  if (recovery.reason === "revision-content-unavailable") {
-    return "WorshipSync couldn't verify that all saved items and attachments are ready. Your saved content on this device remains available, but changes from this device are paused. Other church devices can keep working normally. Contact support before clearing this browser's data.";
-  }
-  return "WorshipSync couldn't safely refresh saved content. Your saved content on this device remains available, but changes from this device are paused. Try again or contact support. Other church devices can keep working normally.";
+  return getContentDatabaseRecoveryCopy(
+    recovery.reason,
+    {
+      terminalRecoveryFailure: recovery.reason === "recovery-unsupported" &&
+        recovery.record?.status === "complete",
+      recoveryEnabled: recovery.recoveryEnabled,
+    },
+  ).message;
 };
 
 type ControllerInfoContextType = {
@@ -243,7 +234,8 @@ type ControllerInfoContextType = {
   connectionStatus: ConnectionStatus;
   startupInfo: ControllerStartupInfo;
   contentDatabaseRecovery?: ContentDatabaseRecoveryUi;
-  retryContentDatabaseRecovery?: () => Promise<boolean>;
+  isContentDatabaseRecoveryEnabled?: boolean;
+  retryContentDatabaseRecovery?: (safetyPrerequisiteAcknowledged?: boolean) => Promise<boolean>;
   bibleStartupFailure: StartupFailure | null;
   subscribeToStartupActivity: StartupActivitySubscription;
   setIsMobile: (val: boolean) => void;
@@ -535,6 +527,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     undefined,
   );
   const [dbProgress, setDbProgress] = useState<number | null>(null);
+  const [contentLiveSyncActiveScope, setContentLiveSyncActiveScope] = useState<string | null>(null);
   const [bibleDbProgress, setBibleDbProgress] = useState<number | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [isPhone, setIsPhone] = useState(false);
@@ -680,6 +673,10 @@ const ControllerInfoProvider = ({ children }: any) => {
   const activeDatabaseKeyRef = useRef(activeDatabaseKey);
   activeDatabaseKeyRef.current = activeDatabaseKey;
 
+  useEffect(() => {
+    setContentLiveSyncActiveScope(null);
+  }, [databaseSessionKey, db?.name, isAuthenticatedSession]);
+
   const subscribeToStartupActivity = useCallback<StartupActivitySubscription>(
     (listener) => {
       startupActivityListenersRef.current.add(listener);
@@ -813,7 +810,12 @@ const ControllerInfoProvider = ({ children }: any) => {
       status: "failed",
       retryCount: 0,
       failureReason: "replication",
-              message: getContentDatabaseRecoveryMessage({ status: "deferred", reason, record: deferredRecord }),
+              message: getContentDatabaseRecoveryMessage({
+                status: "deferred",
+                reason,
+                record: deferredRecord,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
+              }),
     });
     recordStartupDiagnostic("content", "recovery.deferred", {
       reason,
@@ -828,6 +830,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     activeDatabaseKey,
     churchId,
     contentAccountId,
+    isContentDatabaseRecoveryEnabled,
     noteStartupActivity,
     protectContentDatabase,
   ]);
@@ -1324,6 +1327,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           batchesLimit: syncOptions.batches_limit,
         });
         contentLiveSyncDiagnosticRunRef.current = diagnosticRun;
+        setContentLiveSyncActiveScope(null);
         const liveSync = localDb.sync(remoteDb, syncOptions);
         syncRef.current = liveSync;
         const isCurrentAttempt = () =>
@@ -1355,6 +1359,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           })
           .on("active", () => {
             if (!isCurrentAttempt()) return;
+            setContentLiveSyncActiveScope(JSON.stringify([databaseSessionKey, localDb.name]));
             recordStartupDiagnostic("content", "live-sync.active");
             contentDatabaseSessionRef.current?.invalidateLiveReplication();
             syncActivity.setBusy(true);
@@ -1422,7 +1427,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             syncRef.current = null;
             failedSync.cancel();
             const message =
-              "Sync is blocked because one database document is too large to upload. Local changes remain on this device and may not reach other devices. Contact support before continuing.";
+              "Some changes may not have synced yet. Keep WorshipSync open and contact support before clearing saved content on this device.";
             console.error(
               "Controller replication blocked by HTTP 413 at batch_size 1; an individual document is likely too large.",
               error,
@@ -1476,7 +1481,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             if (!sessionResult.success) {
               if (retryCount >= MAX_REPLICATION_AUTH_RETRIES) {
                 const message =
-                  "Sync could not renew the server session. Sign in again to resume syncing.";
+                  "WorshipSync needs you to sign in again before your changes can sync.";
                 setConnectionStatus({
                   status: "failed",
                   retryCount,
@@ -1514,7 +1519,7 @@ const ControllerInfoProvider = ({ children }: any) => {
           status: "failed",
           retryCount: syncRetryRef.current,
           failureReason: "replication",
-          message: `Sync stopped: ${detail}. Check your connection and reload to try again.`,
+          message: "WorshipSync couldn't sync your changes. Check your connection and sign in if asked, then reload to try again.",
         });
         syncActivity.release();
         if (contentSyncActivityRef.current === syncActivity) {
@@ -1524,7 +1529,7 @@ const ControllerInfoProvider = ({ children }: any) => {
 
       startLiveSync();
     },
-    [activeContentRecovery.status, getCouchSession, isContentDatabaseRecoveryEnabled],
+    [activeContentRecovery.status, databaseSessionKey, getCouchSession, isContentDatabaseRecoveryEnabled],
   );
 
   const pullFromRemote = useCallback(() => {
@@ -1572,7 +1577,10 @@ const ControllerInfoProvider = ({ children }: any) => {
     manualContentPullRef.current = pull;
   }, [db, isAuthenticatedSession, activeContentRecovery.status, isContentDatabaseRecoveryEnabled]);
 
-  const retryCurrentContentDatabaseRecovery = useCallback(async () => {
+  const retryCurrentContentDatabaseRecovery = useCallback(async (
+    safetyPrerequisiteAcknowledged = false,
+  ) => {
+    if (!isContentDatabaseRecoveryEnabled) return false;
     if (activeContentRecovery.status !== "deferred") return false;
     if (
       activeContentRecovery.reason === "replacement-missing-after-cutover" ||
@@ -1581,8 +1589,8 @@ const ControllerInfoProvider = ({ children }: any) => {
         activeContentRecovery.record?.status === "complete"
       )
     ) return false;
-    if (!window.confirm(
-      "Save any open edits. To safely refresh saved content here, close other WorshipSync tabs or windows using this same browser profile or Electron installation. WorshipSync on other church devices can keep working normally. Reload and try again?",
+    if (!safetyPrerequisiteAcknowledged && !window.confirm(
+      `${contentDatabaseRecoverySafetyMessage} Continue?`,
     )) return false;
     if (activeContentRecovery.record) {
       const accepted = await retryContentDatabaseRecovery(activeContentRecovery.record);
@@ -1597,6 +1605,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     activeContentRecovery.status,
     activeContentRecovery.reason,
     activeContentRecovery.record,
+    isContentDatabaseRecoveryEnabled,
   ]);
 
   const bibleSyncDb = useCallback(
@@ -1875,7 +1884,7 @@ const ControllerInfoProvider = ({ children }: any) => {
             );
             if (cleanupLease) {
               const legacyContextsClosed = window.confirm(
-                "WorshipSync can remove an older saved copy from this device. Save any open edits and close other WorshipSync tabs or windows using this same browser profile or Electron installation. Other church devices can stay open. Remove the older copy? Cancel keeps it.",
+                retainedContentDatabaseCleanupConfirmationMessage,
               );
               const canCleanup = () => isCurrentSession() &&
                 cleanupLease.mode === "exclusive" &&
@@ -2065,6 +2074,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                 status: "deferred",
                 reason: prepared.reason,
                 record: prepared.record,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
             setDbProgress(null);
@@ -2095,6 +2105,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               message: getContentDatabaseRecoveryMessage({
                 status: "deferred",
                 reason: prepared.reason ?? "inspection-incomplete",
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
           }
@@ -2122,6 +2133,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                 status: "deferred",
                 reason: previousRecovery.reason,
                 record: previousRecovery.record,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
             setDbProgress(null);
@@ -2341,10 +2353,13 @@ const ControllerInfoProvider = ({ children }: any) => {
       reason: activeContentRecovery.reason,
       progress: activeContentRecovery.progress,
       completedAt: activeContentRecovery.completedAt,
+      syncResumed: activeContentRecovery.status === "complete" &&
+        Boolean(contentDatabaseScope && contentLiveSyncActiveScope === contentDatabaseScope),
       message: getContentDatabaseRecoveryMessage({
         status: activeContentRecovery.status,
         reason: activeContentRecovery.reason,
         record: activeContentRecovery.record,
+        recoveryEnabled: isContentDatabaseRecoveryEnabled,
       }),
       record: activeContentRecovery.record,
     }),
@@ -2354,6 +2369,9 @@ const ControllerInfoProvider = ({ children }: any) => {
       activeContentRecovery.progress,
       activeContentRecovery.completedAt,
       activeContentRecovery.record,
+      isContentDatabaseRecoveryEnabled,
+      contentDatabaseScope,
+      contentLiveSyncActiveScope,
       db,
       selectedLocalContentDatabaseName,
       bootstrapReady,
@@ -3781,6 +3799,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       connectionStatus,
       startupInfo,
       contentDatabaseRecovery,
+      isContentDatabaseRecoveryEnabled,
       retryContentDatabaseRecovery: retryCurrentContentDatabaseRecovery,
       subscribeToStartupActivity,
       login: _login,
@@ -3802,6 +3821,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       connectionStatus,
       startupInfo,
       contentDatabaseRecovery,
+      isContentDatabaseRecoveryEnabled,
       retryCurrentContentDatabaseRecovery,
       subscribeToStartupActivity,
       _logout,
