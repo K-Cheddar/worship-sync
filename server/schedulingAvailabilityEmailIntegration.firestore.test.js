@@ -11,8 +11,11 @@ import { teamScheduleChangeBaselineId } from "./teamScheduleChangeTracking.js";
 import {
   acceptScheduleAssignmentEmail,
   acceptLateScheduleAssignmentEmailReceipt,
+  claimScheduleAssignmentReservations,
   confirmScheduleAssignmentEmailDispatch,
   isScheduleAssignmentCoverageAccepted,
+  scheduleAssignmentReservationRows,
+  updateScheduleAssignmentReservationState,
 } from "./scheduleAssignmentEmailDelivery.js";
 
 const enabled = (process.env.WORSHIPSYNC_SERVER_TEST_MODE === "emulator" && Boolean(process.env.FIRESTORE_EMULATOR_HOST));
@@ -1663,6 +1666,83 @@ test("published schedule email prepares durably, groups private assignments, rec
         result: { lifecycle: "awaiting_published_schedule_notification" } };
     };
 
+    const reservationScheduleId = `${scheduleId}-reservation-integration`;
+    const reservationMemberIds = ["email-overlap", "sms-overlap", "reservation-free"]
+      .map((label) => `${label}-${suffix}`);
+    const reservationCellKeys = reservationMemberIds.map((_, index) => `${positionId}::${100 + index}`);
+    await db.collection(COLLECTIONS.teams).doc(teamId).update({ memberIds: [
+      ...team.memberIds, ...reservationMemberIds,
+    ] });
+    await Promise.all(reservationMemberIds.map((memberId, index) =>
+      db.collection(COLLECTIONS.teamRosterMembers).doc(memberId).set({ memberId, churchId,
+        firstName: `Reservation${index}`, lastName: "Volunteer", email: `${memberId}@example.com`, archivedAt: null })));
+    const reservationSchedule = {
+      ...schedule, scheduleId: reservationScheduleId, name: "Reservation Integration Schedule", published: true,
+      occurrences: [{ occurrenceId: "reservation-service", serviceId: "reservation-service",
+        name: "Reservation Service", serviceDate: "2099-01-04", startsAt: "2099-01-04T15:00:00.000Z" }],
+      assignments: { "reservation-service": Object.fromEntries(reservationMemberIds.map((memberId, index) =>
+        [reservationCellKeys[index], { primaryMemberId: memberId }])) }, guests: [], responses: {},
+    };
+    const reservationAction = makePublishedAction(reservationSchedule);
+    const reservationClaimToken = `reservation-action-${suffix}`;
+    const claimedReservationAction = { ...reservationAction, state: "claimed", claimToken: reservationClaimToken,
+      claimExpiresAt: new Date(now.getTime() + 5 * 60_000).toISOString() };
+    await Promise.all([
+      db.collection(COLLECTIONS.teamSchedules).doc(reservationScheduleId).set(reservationSchedule),
+      db.collection(COLLECTIONS.teamSchedulingActions).doc(reservationAction.actionId).set(claimedReservationAction),
+    ]);
+    const reservationRowsFor = (memberId, cellKey) => scheduleAssignmentReservationRows({ churchId, scheduleId: reservationScheduleId,
+      memberId, slots: [{ occurrenceId: "reservation-service", cellKey }], hashValue,
+      collections: COLLECTIONS, db, schedule: reservationSchedule });
+    const emailOverlapRows = reservationRowsFor(reservationMemberIds[0], reservationCellKeys[0]);
+    const smsOverlapRows = reservationRowsFor(reservationMemberIds[1], reservationCellKeys[1]);
+    for (const [rows, ownerOperationId, channel] of [
+      [emailOverlapRows, `schedule-change-email-${suffix}`, "email"],
+      [smsOverlapRows, `schedule-change-sms-${suffix}`, "sms"],
+    ]) {
+      assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId, intentId: ownerOperationId,
+        channel, purpose: "schedule_change", state: "preparing", timestamp: now.toISOString(), now: () => new Date(now) }), true);
+      await updateScheduleAssignmentReservationState({ db, rows, ownerOperationId, intentId: ownerOperationId,
+        state: "authorized", timestamp: now.toISOString() });
+    }
+    const reservationProviderStart = providerCalls.length;
+    const deliverReservationAction = () => authHandlers.deliverAutomatedPublishedScheduleNotification({
+      churchId, teamId, action: claimedReservationAction, claimToken: reservationClaimToken,
+      mode: "live", runId: `reservation-run-${suffix}`, now: () => new Date(now),
+    });
+    const blockedOverlaps = await deliverReservationAction();
+    assert.equal(providerCalls.length, reservationProviderStart + 1,
+      "the nonoverlapping published assignment proceeds while both reserved assignments remain held");
+    assert.deepEqual(new Set(providerCalls.slice(reservationProviderStart).map((call) => call.to)),
+      new Set([`${reservationMemberIds[2]}@example.com`]));
+    assert.equal(blockedOverlaps.emailResult.pendingCount, 2);
+    const reservationIntents = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", reservationAction.actionId).get();
+    const reservationIntentByMember = new Map(reservationIntents.docs.map((doc) => [doc.data().memberId, doc.data()]));
+    assert.equal(reservationIntentByMember.get(reservationMemberIds[0]).status, "ready",
+      "an email reservation conflict does not claim or consume the automatic email intent");
+    assert.equal(reservationIntentByMember.get(reservationMemberIds[1]).status, "ready",
+      "an SMS reservation conflict does not claim or consume the automatic email intent");
+    assert.equal(reservationIntentByMember.get(reservationMemberIds[2]).status, "sent");
+    assert.equal((await emailOverlapRows[0].ref.get()).data().ownerOperationId, `schedule-change-email-${suffix}`);
+    assert.equal((await smsOverlapRows[0].ref.get()).data().ownerOperationId, `schedule-change-sms-${suffix}`);
+
+    await updateScheduleAssignmentReservationState({ db, rows: emailOverlapRows,
+      ownerOperationId: `schedule-change-email-${suffix}`, intentId: `schedule-change-email-${suffix}`,
+      state: "failed", timestamp: now.toISOString() });
+    await updateScheduleAssignmentReservationState({ db, rows: smsOverlapRows,
+      ownerOperationId: `schedule-change-sms-${suffix}`, intentId: `schedule-change-sms-${suffix}`,
+      state: "failed", timestamp: now.toISOString() });
+    const afterReservationsSettled = await deliverReservationAction();
+    assert.equal(afterReservationsSettled.emailResult.acceptedCount, 3);
+    assert.equal(providerCalls.length, reservationProviderStart + 3,
+      "automatic email resumes the two responsibilities after their schedule-change reservations settle");
+    assert.deepEqual(new Set(providerCalls.slice(reservationProviderStart).map((call) => call.to)),
+      new Set(reservationMemberIds.map((memberId) => `${memberId}@example.com`)));
+    const settledReservationIntents = await db.collection(COLLECTIONS.notificationIntents)
+      .where("operationId", "==", reservationAction.actionId).get();
+    assert.ok(settledReservationIntents.docs.every((doc) => doc.data().status === "sent"));
+
     const unpublishedSchedule = { ...schedule, scheduleId: `${scheduleId}-unpublished` };
     const unpublishedAction = makePublishedAction(unpublishedSchedule);
     await Promise.all([
@@ -2127,6 +2207,34 @@ test("published schedule email prepares durably, groups private assignments, rec
     assert.equal(partiallyDelivered.result.progress.queued, 1, JSON.stringify(partiallyDelivered.result));
     assert.equal(providerCalls.length, callsBeforeMultiEmail + 12,
       "the shared live run budget stops a thirteen-recipient operation after twelve actual provider deliveries");
+    const reservationsBeforeRecovery = await db.collection(COLLECTIONS.notificationDeliveries)
+      .where("ownerOperationId", "==", multiOperationId).get();
+    const acceptedReservationIdsBeforeRecovery = reservationsBeforeRecovery.docs
+      .filter((doc) => doc.data().state === "accepted").map((doc) => doc.id).sort();
+    const queuedReservationIdsBeforeRecovery = reservationsBeforeRecovery.docs
+      .filter((doc) => doc.data().state === "authorized").map((doc) => doc.id).sort();
+    assert.ok(acceptedReservationIdsBeforeRecovery.length > 0);
+    assert.ok(queuedReservationIdsBeforeRecovery.length > 0,
+      "the queued recipient retains an authorized reservation before recovery");
+    const partiallyRecovered = await confirmChangeReview(multiReview.payload.reviewToken,
+      authHandlers.recoverTeamScheduleChangeOperation);
+    assert.equal(partiallyRecovered.statusCode, 200, JSON.stringify(partiallyRecovered.payload));
+    const reservationsAfterRecovery = await db.collection(COLLECTIONS.notificationDeliveries)
+      .where("ownerOperationId", "==", multiOperationId).get();
+    assert.deepEqual(reservationsAfterRecovery.docs.filter((doc) => doc.data().state === "accepted")
+      .map((doc) => doc.id).sort(), acceptedReservationIdsBeforeRecovery,
+      "recovering a partially completed operation does not reacquire its accepted responsibilities");
+    assert.deepEqual(reservationsAfterRecovery.docs.filter((doc) => doc.data().state === "authorized")
+      .map((doc) => doc.id).sort(), queuedReservationIdsBeforeRecovery,
+      "the queued responsibility remains authorized and recoverable");
+    const repeatedRecovery = await confirmChangeReview(multiReview.payload.reviewToken,
+      authHandlers.recoverTeamScheduleChangeOperation);
+    assert.equal(repeatedRecovery.statusCode, 200, JSON.stringify(repeatedRecovery.payload));
+    const reservationsAfterRepeatedRecovery = await db.collection(COLLECTIONS.notificationDeliveries)
+      .where("ownerOperationId", "==", multiOperationId).get();
+    assert.deepEqual(reservationsAfterRepeatedRecovery.docs.map((doc) => doc.data().state).sort(),
+      reservationsAfterRecovery.docs.map((doc) => doc.data().state).sort(),
+      "repeated recovery is idempotent and cannot regress accepted or queued reservation state");
     const fakeNowBeforeMultiEmailRecovery = now;
     now = new Date(Date.parse(partiallyDelivered.nextAttemptAt || new Date().toISOString()));
     try { await run("live", 10, "2026-12"); }

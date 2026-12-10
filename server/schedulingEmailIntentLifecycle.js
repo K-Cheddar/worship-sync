@@ -49,13 +49,17 @@ export const suppressUnclaimedSchedulingEmail = ({ db, ref, reason, timestamp, a
 
 /** Convert an abandoned send to an explicit uncertain result without consulting current eligibility. */
 export const recoverExpiredSchedulingEmailLease = ({ db, ref, timestamp, actionRef = null,
-  actionClaimToken = null, coverageRefs = [], now = () => new Date() }) =>
+  actionClaimToken = null, coverageRefs = [], reservationRows = [],
+  reservationOwnerOperationId = "", reservationIntentId = "", now = () => new Date() }) =>
   db.runTransaction(async (transaction) => {
-    const [snapshot, actionSnapshot, ...coverageSnapshots] = await Promise.all([
+    const [snapshot, actionSnapshot, ...deliverySnapshots] = await Promise.all([
       transaction.get(ref),
       actionRef ? transaction.get(actionRef) : Promise.resolve(null),
       ...coverageRefs.map((coverageRef) => transaction.get(coverageRef)),
+      ...reservationRows.map((row) => transaction.get(row.ref)),
     ]);
+    const coverageSnapshots = deliverySnapshots.slice(0, coverageRefs.length);
+    const reservationSnapshots = deliverySnapshots.slice(coverageRefs.length);
     if (actionRef && !ownsSchedulingActionClaim(actionSnapshot, actionClaimToken, now)) return { stale: true };
     if (!snapshot.exists || snapshot.data().status !== "sending") return { recovered: false };
     const row = snapshot.data();
@@ -73,6 +77,13 @@ export const recoverExpiredSchedulingEmailLease = ({ db, ref, timestamp, actionR
           reviewReason: "The prior process stopped after the provider call may have begun.", updatedAt: timestamp() },
         { merge: true });
       }
+    }
+    for (let index = 0; index < reservationRows.length; index += 1) {
+      const reservation = reservationSnapshots[index].exists ? reservationSnapshots[index].data() : null;
+      if (reservation?.ownerOperationId !== reservationOwnerOperationId ||
+          reservation?.intentId !== reservationIntentId || reservation?.state !== "sending") continue;
+      transaction.set(reservationRows[index].ref, { state: "unknown", expiresAt: null,
+        updatedAt: timestamp() }, { merge: true });
     }
     return { recovered: true };
   });

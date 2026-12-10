@@ -39,22 +39,41 @@ export const scheduleAssignmentReservationRows = ({ churchId, scheduleId, member
 /** Return the durable reservation records to write, or null when another active operation owns a slot. */
 export const scheduleAssignmentReservationClaim = ({ rows = [], snapshots = [], ownerOperationId,
   intentId, channel, purpose, state = "sending", timestamp, expiresAt = null }) => {
-  const terminalStates = new Set(["accepted", "failed", "suppressed", "released"]);
   const writes = [];
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
     const snapshot = snapshots[index];
     const current = snapshot?.exists ? snapshot.data() : null;
-    if (current && !(current.ownerOperationId === ownerOperationId && current.intentId === intentId) &&
-        !terminalStates.has(String(current.state || ""))) return null;
+    const sameOwner = current?.ownerOperationId === ownerOperationId && current?.intentId === intentId;
+    const reviewedTakeover = state === "preparing" && purpose === "schedule_change" && current?.state === "accepted";
+    const terminalTakeover = state === "preparing" && ["failed", "suppressed", "released"].includes(String(current?.state || ""));
+    if (current && !sameOwner && !reviewedTakeover && !terminalTakeover) return null;
+    if (sameOwner && !reservationTransitionAllowed(current.state, state)) return null;
     writes.push({ row, data: { churchId: row.churchId || "", scheduleId: row.scheduleId || "",
       recipientId: row.memberId || "", occurrenceId: row.occurrenceId,
       logicalOccurrenceId: row.logicalOccurrenceId, cellKey: row.cellKey,
       assignmentGeneration: row.assignmentGeneration, ownerOperationId, intentId,
-      channel, purpose, state, expiresAt, updatedAt: timestamp } });
+      channel, purpose, state, expiresAt: state === "preparing" ? expiresAt : null,
+      acceptedAt: current?.acceptedAt || null, updatedAt: timestamp } });
   }
   return writes;
 };
+
+const reservationTransitions = {
+  preparing: new Set(["authorized", "released", "sending", "suppressed", "failed", "unknown", "review_required"]),
+  queued: new Set(["authorized", "released", "sending", "suppressed", "failed"]),
+  authorized: new Set(["sending", "accepted", "failed", "suppressed", "retryable_failure", "review_required", "unknown"]),
+  sending: new Set(["accepted", "failed", "suppressed", "retryable_failure", "review_required", "unknown"]),
+  retryable_failure: new Set(["sending", "accepted", "failed", "suppressed", "review_required", "unknown"]),
+  unknown: new Set(["accepted"]),
+  review_required: new Set(["accepted"]),
+  accepted: new Set(),
+  failed: new Set(["sending"]),
+  suppressed: new Set(["sending"]),
+  released: new Set(["preparing", "sending"]),
+};
+
+const reservationTransitionAllowed = (from, to) => from === to || reservationTransitions[String(from || "")]?.has(to) === true;
 
 const reservationOwnerIsActive = (snapshot) => Boolean(snapshot?.exists &&
   !["completed", "sent", "failed", "cancelled", "canceled", "review_required", "suppressed"]
@@ -63,7 +82,8 @@ const reservationOwnerIsActive = (snapshot) => Boolean(snapshot?.exists &&
 /** Claim an exact assignment scope in bounded transactions before authorization or provider dispatch. */
 export const claimScheduleAssignmentReservations = async ({ db, rows = [], ownerOperationId, intentId,
   channel, purpose, timestamp, state = "authorized", leaseMs = 5 * 60_000, now = () => new Date(),
-  actionRefForId = null, batchSize = 100 } = {}) => {
+  actionRefForId = null, actionClaimToken = null, requireActionClaim = false,
+  releasePreparingOnConflict = false, batchSize = 100 } = {}) => {
   const sortedRows = [...rows].sort((left, right) => left.id.localeCompare(right.id));
   const claimed = [];
   const batchLimit = Math.max(1, Math.min(100, Math.floor(Number(batchSize) || 100)));
@@ -77,7 +97,8 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
           ownerRef ? transaction.get(ownerRef) : Promise.resolve(null),
           ...chunk.map((row) => transaction.get(row.ref)),
         ]);
-        if (ownerSnapshot?.exists) return;
+        if (releasePreparingOnConflict && ownerRef && !ownsAction(ownerSnapshot, actionClaimToken, now)) return;
+        if (!releasePreparingOnConflict && ownerSnapshot?.exists) return;
         snapshots.forEach((snapshot, index) => {
           const current = snapshot.exists ? snapshot.data() : null;
           if (current?.ownerOperationId !== ownerOperationId || current.intentId !== intentId || current.state !== "preparing") return;
@@ -90,16 +111,22 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
     const chunk = sortedRows.slice(offset, offset + batchLimit);
     const result = await db.runTransaction(async (transaction) => {
       const snapshots = await Promise.all(chunk.map((row) => transaction.get(row.ref)));
+      const currentOwnerRef = actionRefForId?.(ownerOperationId);
       const ownerIds = [...new Set(snapshots.flatMap((snapshot) => {
         const data = snapshot.exists ? snapshot.data() : null;
         const expiredPreparing = data?.state === "preparing" && Date.parse(data.expiresAt || "") <= now().getTime();
-        return expiredPreparing && data.ownerOperationId !== ownerOperationId && data.ownerOperationId
+        const releasedSameOwner = data?.state === "released" && data.ownerOperationId === ownerOperationId && state === "preparing";
+        return (expiredPreparing && data.ownerOperationId !== ownerOperationId || releasedSameOwner) && data.ownerOperationId
           ? [data.ownerOperationId] : [];
       }))];
-      const ownerSnapshots = await Promise.all(ownerIds.map((id) => {
-        const ref = actionRefForId?.(id);
-        return ref ? transaction.get(ref) : Promise.resolve(null);
-      }));
+      const [currentOwnerSnapshot, ...ownerSnapshots] = await Promise.all([
+        currentOwnerRef ? transaction.get(currentOwnerRef) : Promise.resolve(null),
+        ...ownerIds.map((id) => {
+          const ref = actionRefForId?.(id);
+          return ref ? transaction.get(ref) : Promise.resolve(null);
+        }),
+      ]);
+      if (requireActionClaim && !ownsAction(currentOwnerSnapshot, actionClaimToken, now)) return false;
       const owners = new Map(ownerIds.map((id, index) => [id, ownerSnapshots[index]]));
       const writes = [];
       for (let index = 0; index < chunk.length; index += 1) {
@@ -114,15 +141,34 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
           const owner = owners.get(current.ownerOperationId);
           expiredOwnerComplete = !reservationOwnerIsActive(owner);
         }
-        if (current && !sameOwner && !terminal && !expiredOwnerComplete) return false;
-        const effectiveState = sameOwner && current?.state !== "preparing" && ["preparing", "authorized"].includes(state)
-          ? current.state : state;
+        // Only a freshly reviewed schedule-change operation may replace an
+        // accepted reservation, and only at the preparation boundary. The
+        // accepted receipt itself stays in the coverage ledger and acceptedAt
+        // remains on the shared reservation as historical evidence.
+        const canTakeOverAccepted = current?.state === "accepted" && state === "preparing" && purpose === "schedule_change";
+        const canTakeOverOtherTerminal = ["failed", "suppressed", "released"].includes(String(current?.state || "")) && state === "preparing";
+        if (current && !sameOwner && !canTakeOverAccepted && !canTakeOverOtherTerminal && !expiredOwnerComplete) return false;
+        if (current && !sameOwner && (canTakeOverAccepted || canTakeOverOtherTerminal || expiredOwnerComplete) &&
+            current?.state === "preparing" && owners.get(current.ownerOperationId)?.exists &&
+            reservationOwnerIsActive(owners.get(current.ownerOperationId))) return false;
+        if (sameOwner && current?.state === "released" && state === "preparing" && owners.get(ownerOperationId)?.exists) return false;
+        const preserveExistingState = sameOwner && !(current?.state === "released" && state === "preparing") &&
+          ["preparing", "authorized"].includes(state) &&
+          ["accepted", "unknown", "review_required", "sending", "retryable_failure", "failed", "suppressed", "released", "authorized"]
+            .includes(current?.state);
+        const effectiveState = preserveExistingState ? current.state : state;
+        if (current && sameOwner && effectiveState !== current.state && !reservationTransitionAllowed(current.state, effectiveState)) return false;
+        if (current && sameOwner && effectiveState === current.state && current.state !== "preparing") continue;
+        if (current && !sameOwner && !reservationTransitionAllowed(current.state, effectiveState) && !terminal && !expiredOwnerComplete) return false;
         writes.push({ row, data: {
           churchId: row.churchId, scheduleId: row.scheduleId, recipientId: row.memberId,
           occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
           cellKey: row.cellKey, assignmentGeneration: row.assignmentGeneration,
           ownerOperationId, intentId, channel, purpose, state: effectiveState,
           expiresAt: effectiveState === "preparing" ? new Date(now().getTime() + leaseMs).toISOString() : null,
+          // Keep acceptance evidence when a freshly reviewed operation takes
+          // ownership of this assignment for a later update.
+          acceptedAt: current?.acceptedAt || null,
           updatedAt: stamp(),
         } });
       }
@@ -140,16 +186,26 @@ export const claimScheduleAssignmentReservations = async ({ db, rows = [], owner
 
 /** Move or release only reservations still owned by this operation and intent. */
 export const updateScheduleAssignmentReservationState = async ({ db, rows = [], ownerOperationId,
-  intentId, state, timestamp, batchSize = 100 } = {}) => {
+  intentId, state, timestamp, batchSize = 100, onlyFromStates = null,
+  actionRef = null, actionClaimToken = null, now = () => new Date(), blockIfActionExistsRef = null } = {}) => {
   const stamp = timestamp || new Date().toISOString();
+  const expectedStates = onlyFromStates ? new Set(onlyFromStates) : null;
   for (let offset = 0; offset < rows.length; offset += Math.max(1, Math.min(100, batchSize))) {
     const chunk = rows.slice(offset, offset + Math.max(1, Math.min(100, batchSize)));
     await db.runTransaction(async (transaction) => {
-      const snapshots = await Promise.all(chunk.map((row) => transaction.get(row.ref)));
+      const [actionSnapshot, blockedOwnerSnapshot, ...snapshots] = await Promise.all([
+        actionRef ? transaction.get(actionRef) : Promise.resolve(null),
+        blockIfActionExistsRef ? transaction.get(blockIfActionExistsRef) : Promise.resolve(null),
+        ...chunk.map((row) => transaction.get(row.ref)),
+      ]);
+      if (actionRef && !ownsAction(actionSnapshot, actionClaimToken, now)) return;
+      if (blockedOwnerSnapshot?.exists) return;
       snapshots.forEach((snapshot, index) => {
         if (!snapshot.exists || snapshot.data().ownerOperationId !== ownerOperationId ||
-            snapshot.data().intentId !== intentId) return;
-        transaction.set(chunk[index].ref, { state, expiresAt: null, updatedAt: stamp }, { merge: true });
+            snapshot.data().intentId !== intentId || expectedStates && !expectedStates.has(snapshot.data().state) ||
+            !reservationTransitionAllowed(snapshot.data().state, state)) return;
+        transaction.set(chunk[index].ref, { state, expiresAt: null,
+          ...(state === "accepted" ? { acceptedAt: stamp } : {}), updatedAt: stamp }, { merge: true });
       });
     });
   }
@@ -163,8 +219,10 @@ const reservationStateForEmailOutcome = (status) => ({ sent: "accepted", suppres
 const writeOwnedReservationState = ({ transaction, rows, snapshots, ownerOperationId, intentId, state, timestamp }) => {
   for (let index = 0; index < rows.length; index += 1) {
     const current = snapshots[index]?.exists ? snapshots[index].data() : null;
-    if (current?.ownerOperationId !== ownerOperationId || current?.intentId !== intentId) continue;
-    transaction.set(rows[index].ref, { state, expiresAt: null, updatedAt: timestamp }, { merge: true });
+    if (current?.ownerOperationId !== ownerOperationId || current?.intentId !== intentId ||
+        !reservationTransitionAllowed(current.state, state)) continue;
+    transaction.set(rows[index].ref, { state, expiresAt: null,
+      ...(state === "accepted" ? { acceptedAt: timestamp } : {}), updatedAt: timestamp }, { merge: true });
   }
 };
 
@@ -631,14 +689,19 @@ export const confirmScheduleAssignmentEmailDispatch = async ({ db, ref, coverage
     if (claimRows.some(({ snapshot }) => {
       if (!snapshot?.exists) return false;
       const current = snapshot.data();
-      return !(current.ownerOperationId === reservationOwnerOperationId && current.intentId === reservationIntentId) &&
-        !reservationIsTerminal(current.state);
+      const sameOwner = current.ownerOperationId === reservationOwnerOperationId && current.intentId === reservationIntentId;
+      const availableTerminal = !sameOwner && ["failed", "suppressed", "released"].includes(String(current.state || ""));
+      return !sameOwner && !availableTerminal || !reservationTransitionAllowed(current.state, "sending");
     })) return false;
-    for (const { row } of claimRows) transaction.set(row.ref, { churchId: row.churchId, scheduleId: row.scheduleId,
-      recipientId: row.memberId, occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
-      cellKey: row.cellKey, assignmentGeneration: row.assignmentGeneration, ownerOperationId: reservationOwnerOperationId,
-      intentId: reservationIntentId, channel: reservationChannel, purpose: reservationPurpose,
-      state: "sending", expiresAt: null, updatedAt: timestamp }, { merge: true });
+    for (const { row, snapshot } of claimRows) {
+      const current = snapshot?.exists ? snapshot.data() : null;
+      const sameOwner = current?.ownerOperationId === reservationOwnerOperationId && current?.intentId === reservationIntentId;
+      transaction.set(row.ref, { churchId: row.churchId, scheduleId: row.scheduleId,
+        recipientId: row.memberId, occurrenceId: row.occurrenceId, logicalOccurrenceId: row.logicalOccurrenceId,
+        cellKey: row.cellKey, assignmentGeneration: row.assignmentGeneration, ownerOperationId: reservationOwnerOperationId,
+        intentId: reservationIntentId, channel: reservationChannel, purpose: reservationPurpose,
+        state: "sending", expiresAt: null, ...(!sameOwner ? { acceptedAt: null } : {}), updatedAt: timestamp }, { merge: true });
+    }
   }
   transaction.set(ref, { providerDispatchClaimToken: claimToken,
     providerDispatchClaimedAt: timestamp,

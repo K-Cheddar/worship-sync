@@ -19121,8 +19121,27 @@ export const createTeamsAuthHandlers = ({
       churchId: action.churchId, scheduleId: action.scheduleId, memberId: scope.memberId,
       slots: scope.slots || [], hashValue, collections: COLLECTIONS, db, schedule }));
   };
-  const reserveScheduleChangeOperationScope = async ({ action, db, state = "preparing" } = {}) => {
-    const rows = await scheduleChangeReservationRowsForOperation(action, db);
+  const recoverableScheduleChangeReservationRows = async (action, db) => {
+    const outcomes = new Map((action?.result?.recipientOutcomes || []).map((row) => [row.memberId, row]));
+    const scopes = (action?.recipientScopes || []).filter((scope) => {
+      const outcome = outcomes.get(scope.memberId);
+      return !outcome || ["queued", "waitingToRetry"].includes(outcome.status);
+    });
+    if (!scopes.length) return [];
+    const rows = await scheduleChangeReservationRowsForOperation({ ...action, recipientScopes: scopes }, db);
+    const snapshots = await Promise.all(rows.map((row) => row.ref.get()));
+    return rows.filter((row, index) => {
+      const snapshot = snapshots[index];
+      if (!snapshot.exists) return true;
+      const current = snapshot.data();
+      return current.ownerOperationId === action.actionId && current.intentId === action.actionId &&
+        ["preparing", "authorized", "queued", "retryable_failure"].includes(current.state);
+    });
+  };
+  const reserveScheduleChangeOperationScope = async ({ action, db, state = "preparing", recovery = false } = {}) => {
+    const rows = recovery
+      ? await recoverableScheduleChangeReservationRows(action, db)
+      : await scheduleChangeReservationRowsForOperation(action, db);
     const claimed = await claimScheduleAssignmentReservations({ db, rows, ownerOperationId: action.actionId,
       intentId: action.actionId, channel: action.channel, purpose: "schedule_change", state,
       timestamp: action.authorizedAt || nowIso(), now: () => new Date(),
@@ -19156,9 +19175,7 @@ export const createTeamsAuthHandlers = ({
     }
     if (existing) {
       if (["pending", "claimed", "retryable_failure", "sms_queued"].includes(existing.state)) {
-        const reservationRows = await reserveScheduleChangeOperationScope({ action: existing, db, state: "authorized" });
-        await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
-          ownerOperationId: operationId, intentId: operationId, state: "authorized", timestamp: nowIso() });
+        await reserveScheduleChangeOperationScope({ action: existing, db, state: "authorized", recovery: true });
       }
       return summarizeScheduleEmailOperation(existing);
     }
@@ -19285,11 +19302,13 @@ export const createTeamsAuthHandlers = ({
       });
     } catch (error) {
       await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
-        ownerOperationId: operationId, intentId: operationId, state: "released", timestamp: nowIso() }).catch(() => undefined);
+        ownerOperationId: operationId, intentId: operationId, state: "released", onlyFromStates: ["preparing"],
+        blockIfActionExistsRef: operationRef, timestamp: nowIso() }).catch(() => undefined);
       throw error;
     }
     await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
-      ownerOperationId: operationId, intentId: operationId, state: "authorized", timestamp: nowIso() });
+      ownerOperationId: operationId, intentId: operationId, state: "authorized",
+      onlyFromStates: ["preparing"], timestamp: nowIso() });
     return summarizeScheduleEmailOperation(committed);
   };
 

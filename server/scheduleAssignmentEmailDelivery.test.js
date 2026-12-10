@@ -17,6 +17,7 @@ import {
   claimScheduleAssignmentReservations,
   updateScheduleAssignmentReservationState,
 } from "./scheduleAssignmentEmailDelivery.js";
+import { recoverExpiredSchedulingEmailLease } from "./schedulingEmailIntentLifecycle.js";
 
 const hashValue = (value) => createHash("sha256").update(String(value)).digest("hex");
 
@@ -198,6 +199,11 @@ test("transactional assignment reservations serialize cross-channel overlap and 
       assignmentGeneration: "generation-1" }],
   });
   const rows = makeRows();
+  const acceptedEvidenceRef = db.collection("notificationDeliveries").doc("accepted-coverage-evidence");
+  const acceptedEvidence = { acceptedReceipts: [{ intentId: "accepted-intent", channel: "email",
+    purpose: "schedule_change", providerMessageId: "prior-provider-acceptance", acceptedAt: timestamp() }],
+  communicatedContentByChannel: { email: { providerAccepted: true, contentFingerprint: hashValue("prior accepted content") } } };
+  await acceptedEvidenceRef.set(acceptedEvidence);
   let arrivals = 0;
   let release;
   const barrier = new Promise((resolve) => { release = resolve; });
@@ -217,11 +223,17 @@ test("transactional assignment reservations serialize cross-channel overlap and 
     intentId: winner, state: "accepted", timestamp: timestamp() });
   assert.equal(await claimScheduleAssignmentReservations({ db, rows, ownerOperationId: "later-reviewed-change",
     intentId: "later-reviewed-change", channel: "email", purpose: "schedule_change", timestamp,
-    state: "authorized" }), true, "accepted evidence can be followed by a separately reviewed update");
+    state: "preparing" }), true, "a freshly reviewed update may acquire an accepted responsibility");
+  await updateScheduleAssignmentReservationState({ db, rows, ownerOperationId: "later-reviewed-change",
+    intentId: "later-reviewed-change", state: "authorized", timestamp: timestamp() });
+  const afterReviewedUpdate = (await rows[0].ref.get()).data();
+  assert.equal(afterReviewedUpdate.ownerOperationId, "later-reviewed-change");
+  assert.deepEqual((await acceptedEvidenceRef.get()).data(), acceptedEvidence,
+    "acquiring a reservation for a new reviewed operation leaves the existing accepted communication ledger intact");
   const nonoverlappingRows = makeRows("different-service");
   assert.equal(await claimScheduleAssignmentReservations({ db, rows: nonoverlappingRows,
     ownerOperationId: "nonoverlapping-change", intentId: "nonoverlapping-change",
-    channel: "sms", purpose: "schedule_change", timestamp, state: "authorized" }), true);
+    channel: "sms", purpose: "schedule_change", timestamp, state: "preparing" }), true);
 });
 
 test("email provider gate owns the shared assignment reservation through acceptance", async () => {
@@ -247,10 +259,128 @@ test("email provider gate owns the shared assignment reservation through accepta
   assert.equal(await acceptScheduleAssignmentEmail({ db, ref, coverageRows: claim.toSendRows, recipientId: "member",
     claimToken: "send-claim", providerMessageId: "provider-1", timestamp,
     reservationRows, reservationOwnerOperationId: "initial-operation", reservationIntentId: "initial-operation" }), true);
-  assert.equal((await reservationRows[0].ref.get()).data().state, "accepted");
+  const acceptedReservation = (await reservationRows[0].ref.get()).data();
+  assert.equal(acceptedReservation.state, "accepted");
+  assert.equal(acceptedReservation.acceptedAt, timestamp());
   assert.equal(await claimScheduleAssignmentReservations({ db, rows: reservationRows,
     ownerOperationId: "later-reviewed-change", intentId: "later-reviewed-change", channel: "sms",
-    purpose: "schedule_change", timestamp, state: "authorized" }), true);
+    purpose: "schedule_change", timestamp, state: "preparing" }), true);
+  const subsequentReservation = (await reservationRows[0].ref.get()).data();
+  assert.equal(subsequentReservation.state, "preparing");
+  assert.equal(subsequentReservation.acceptedAt, acceptedReservation.acceptedAt,
+    "a subsequent reviewed operation retains the earlier acceptance timestamp");
+});
+
+test("repeated recovery cannot regress accepted, uncertain, retryable, or active reservations", async () => {
+  const db = createMemoryFirestore();
+  const states = ["accepted", "unknown", "review_required", "sending", "retryable_failure", "authorized"];
+  const rows = states.map((state, index) => ({
+    ...scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+      slots: [{ occurrenceId: "service", cellKey: `camera::${index}`, assignmentGeneration: `generation-${index}` }],
+      hashValue, collections: { notificationDeliveries: "notificationDeliveries" }, db })[0],
+    originalState: state,
+  }));
+  await Promise.all(rows.map((row) => row.ref.set({ ownerOperationId: "operation", intentId: "operation",
+    state: row.originalState, acceptedAt: row.originalState === "accepted" ? timestamp() : null,
+    updatedAt: timestamp(), claimToken: row.originalState === "sending" ? "active-claim" : undefined })));
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await claimScheduleAssignmentReservations({ db, rows, ownerOperationId: "operation", intentId: "operation",
+      channel: "email", purpose: "schedule_change", state: "authorized", timestamp, now });
+    await updateScheduleAssignmentReservationState({ db, rows, ownerOperationId: "operation", intentId: "operation",
+      state: "authorized", timestamp: timestamp() });
+  }
+
+  const current = await Promise.all(rows.map(async (row) => (await row.ref.get()).data()));
+  assert.deepEqual(current.map((row) => row.state), states,
+    "recovering an operation leaves accepted, uncertain, active, retryable, and queued authorization states intact");
+  assert.equal(current[0].acceptedAt, timestamp());
+  assert.equal(current[3].claimToken, "active-claim");
+});
+
+test("concurrent dispatch confirmation assigns one reservation owner", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("concurrent-intent");
+  const coverageRows = makeCoverage(db).map((row) => ({ ...row, logicalOccurrenceId: "service-lineage",
+    assignmentGeneration: "generation-1" }));
+  const reservationRows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", slots: coverageRows, hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  await ref.set(makeIntent({ status: "sending", claimToken: "send-claim", sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" }));
+  await coverageRows[0].ref.set({ status: "sending", claimToken: "send-claim", sendLeaseExpiresAt: "2026-11-30T12:01:00.000Z" });
+  await reservationRows[0].ref.set({ ownerOperationId: "first-operation", intentId: "first-operation",
+    state: "authorized", channel: "email", purpose: "schedule_change" });
+  const confirm = (ownerOperationId) => confirmScheduleAssignmentEmailDispatch({ db, ref,
+    coverageRows, claimToken: "send-claim", reservationRows, reservationOwnerOperationId: ownerOperationId,
+    reservationIntentId: ownerOperationId, reservationChannel: "email", reservationPurpose: "schedule_change", now });
+
+  const results = await Promise.all([confirm("first-operation"), confirm("second-operation")]);
+  assert.equal(results.filter(Boolean).length, 1);
+  const reservation = (await reservationRows[0].ref.get()).data();
+  assert.equal(reservation.ownerOperationId, results[0] ? "first-operation" : "second-operation");
+  assert.equal(reservation.state, "sending");
+});
+
+test("expired email lease recovery protects the reservation and late acceptance cannot replace a newer owner", async () => {
+  const db = createMemoryFirestore();
+  const ref = db.collection("notificationIntents").doc("interrupted-intent");
+  const coverageRows = makeCoverage(db).map((row) => ({ ...row, logicalOccurrenceId: "service-lineage",
+    assignmentGeneration: "generation-1" }));
+  const reservationRows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule",
+    memberId: "member", slots: coverageRows, hashValue,
+    collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  await ref.set(makeIntent({ status: "sending", claimToken: "old-claim",
+    sendLeaseExpiresAt: "2026-11-30T11:59:00.000Z", failureClassification: null }));
+  await coverageRows[0].ref.set({ status: "sending", claimToken: "old-claim", recipientId: "member",
+    assignmentGeneration: "generation-1" });
+  await reservationRows[0].ref.set({ ownerOperationId: "old-operation", intentId: "old-operation",
+    state: "sending", channel: "email", purpose: "schedule_assignment_email_notification" });
+  const recovered = await recoverExpiredSchedulingEmailLease({ db, ref, coverageRefs: coverageRows.map((row) => row.ref),
+    reservationRows, reservationOwnerOperationId: "old-operation", reservationIntentId: "old-operation",
+    timestamp, now: () => new Date(timestamp()) });
+  assert.equal(recovered.recovered, true);
+  assert.equal((await reservationRows[0].ref.get()).data().state, "unknown");
+
+  await reservationRows[0].ref.set({ ownerOperationId: "new-operation", intentId: "new-operation",
+    state: "authorized", channel: "sms", purpose: "schedule_change" });
+  assert.equal(await acceptScheduleAssignmentEmail({ db, ref, coverageRows, recipientId: "member",
+    claimToken: "old-claim", providerMessageId: "late-accepted", timestamp,
+    reservationRows, reservationOwnerOperationId: "old-operation", reservationIntentId: "old-operation" }), true);
+  const reservation = (await reservationRows[0].ref.get()).data();
+  assert.equal(reservation.ownerOperationId, "new-operation");
+  assert.equal(reservation.intentId, "new-operation");
+  assert.equal(reservation.state, "authorized");
+  assert.equal((await coverageRows[0].ref.get()).data().acceptedReceipts[0].providerMessageId, "late-accepted",
+    "late acceptance remains historical evidence even when another operation owns the reservation");
+});
+
+test("authorization cleanup cannot release a preparing reservation after its operation commits", async () => {
+  const db = createMemoryFirestore();
+  const rows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule", memberId: "member",
+    slots: [{ occurrenceId: "service", cellKey: "camera::0", assignmentGeneration: "generation-1" }],
+    hashValue, collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  const operationRef = db.collection("teamSchedulingActions").doc("committed-operation");
+  await rows[0].ref.set({ ownerOperationId: operationRef.id, intentId: operationRef.id, state: "preparing" });
+  await operationRef.set({ actionId: operationRef.id, state: "pending", operationType: "schedule_change" });
+
+  await updateScheduleAssignmentReservationState({ db, rows, ownerOperationId: operationRef.id,
+    intentId: operationRef.id, state: "released", onlyFromStates: ["preparing"],
+    blockIfActionExistsRef: operationRef, timestamp: timestamp() });
+  assert.equal((await rows[0].ref.get()).data().state, "preparing",
+    "failure cleanup rechecks the committed action before releasing its reservations");
+
+  const anotherOperationRows = scheduleAssignmentReservationRows({ churchId: "church", scheduleId: "schedule",
+    memberId: "another-member", slots: [{ occurrenceId: "service", cellKey: "camera::1", assignmentGeneration: "generation-1" }],
+    hashValue, collections: { notificationDeliveries: "notificationDeliveries" }, db });
+  await anotherOperationRows[0].ref.set({ ownerOperationId: "another-operation", intentId: "another-operation",
+    state: "authorized" });
+  await updateScheduleAssignmentReservationState({ db, rows: anotherOperationRows,
+    ownerOperationId: "failed-operation", intentId: "failed-operation", state: "released",
+    onlyFromStates: ["preparing"], timestamp: timestamp() });
+  const otherOwner = (await anotherOperationRows[0].ref.get()).data();
+  assert.equal(otherOwner.ownerOperationId, "another-operation");
+  assert.equal(otherOwner.state, "authorized",
+    "cleanup for a failed confirmation cannot release another operation's reservation");
 });
 
 test("a late provider acceptance repairs an expired uncertain intent and assignment coverage", async () => {

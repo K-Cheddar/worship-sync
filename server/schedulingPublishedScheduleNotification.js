@@ -6,11 +6,14 @@ import {
 import {
   acceptScheduleAssignmentEmail,
   claimScheduleAssignmentEmail,
+  claimScheduleAssignmentReservations,
   confirmScheduleAssignmentEmailDispatch,
   finishScheduleAssignmentEmail,
   isScheduleAssignmentCoverageAccepted,
   scheduleAssignmentCoverageRows,
   scheduleAssignmentEmailIdentity,
+  scheduleAssignmentReservationRows,
+  updateScheduleAssignmentReservationState,
 } from "./scheduleAssignmentEmailDelivery.js";
 import { deliveryKey } from "./notificationLedger.js";
 import {
@@ -174,8 +177,13 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       if (row.churchId !== action.churchId || row.operationId !== action.actionId) continue;
       const coverageRefs = (row.assignmentCoverage || []).map((slot) =>
         slot?.id ? db.collection(COLLECTIONS.notificationDeliveries).doc(slot.id) : null).filter(Boolean);
+      const reservationRows = scheduleAssignmentReservationRows({ churchId: action.churchId,
+        scheduleId: action.scheduleId, memberId: row.recipientId, slots: row.assignmentCoverage || [],
+        hashValue, collections: COLLECTIONS, db });
       const recovered = await recoverExpiredSchedulingEmailLease({ db, ref: doc.ref, actionRef,
-        actionClaimToken: claimToken, coverageRefs, timestamp: () => stamp(now), now });
+        actionClaimToken: claimToken, coverageRefs, reservationRows,
+        reservationOwnerOperationId: action.actionId, reservationIntentId: action.actionId,
+        timestamp: () => stamp(now), now });
       if (recovered.stale) return { blocked: true, completed: false,
         reason: "The published schedule notification claim is no longer current." };
       if (recovered.active) pendingLeases.push(recovered.leaseExpiresAt);
@@ -522,9 +530,15 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       recipientEmail: recipient.email, memberId: recipient.memberId, slots,
       hashValue, collections: COLLECTIONS, db, schedule });
 
-  const finalizeAcceptedWithLedger = ({ db, ref, claimToken, recipient, coverageRows, now, providerMessageId }) =>
+  const reservationRowsForRecipient = ({ db, action, recipient, slots, schedule }) =>
+    scheduleAssignmentReservationRows({ churchId: action.churchId, scheduleId: action.scheduleId,
+      memberId: recipient.memberId, slots, hashValue, collections: COLLECTIONS, db, schedule });
+
+  const finalizeAcceptedWithLedger = ({ db, ref, claimToken, recipient, coverageRows, now, providerMessageId,
+    reservationArgs }) =>
     acceptScheduleAssignmentEmail({ db, ref, claimToken, recipientId: recipient.memberId, coverageRows,
       providerMessageId, timestamp: () => stamp(now),
+      ...reservationArgs,
       buildConfirmationFollowUpWork: (args) => buildAcceptedAssignmentConfirmationFollowUpWork({
         ...args, collections: COLLECTIONS, hashValue,
       }) });
@@ -574,10 +588,26 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
     const coverageRows = coverageRowsForRecipient({ db, action, recipient: freshRecipient, slots: toSendSlots,
       schedule: current.schedule });
     const actionRef = db.collection(COLLECTIONS.teamSchedulingActions).doc(action.actionId);
+    const reservationRows = reservationRowsForRecipient({ db, action, recipient: freshRecipient,
+      slots: toSendSlots, schedule: current.schedule });
+    const reservationArgs = { reservationRows, reservationOwnerOperationId: action.actionId,
+      reservationIntentId: action.actionId };
+    const reservationClaimed = await claimScheduleAssignmentReservations({ db, rows: reservationRows,
+      ownerOperationId: action.actionId, intentId: action.actionId, channel: "email",
+      purpose: "schedule_assignment_email_notification", state: "preparing",
+      timestamp: () => stamp(now), now, actionRefForId: (id) => db.collection(COLLECTIONS.teamSchedulingActions).doc(id),
+      actionClaimToken: action.claimToken, requireActionClaim: true, releasePreparingOnConflict: true });
+    if (!reservationClaimed) return { blocked: true, reservationConflict: true };
     const claimed = await claimScheduleAssignmentEmail({ db, ref, actionRef, actionClaimToken: action.claimToken,
       coverageRows, recipientId: freshRecipient.memberId, claimToken, timestamp: () => stamp(now), now,
       leaseMs: SEND_LEASE_MS });
-    if (claimed.terminal !== "claimed") return claimed;
+    if (claimed.terminal !== "claimed") {
+      await updateScheduleAssignmentReservationState({ db, rows: reservationRows,
+        ownerOperationId: action.actionId, intentId: action.actionId, state: "released",
+        onlyFromStates: ["preparing"], actionRef, actionClaimToken: action.claimToken, now,
+        timestamp: stamp(now) });
+      return claimed;
+    }
     const claimedSlotKeys = new Set(claimed.toSendRows.map((row) => `${row.occurrenceId}#${row.cellKey}`));
     const claimedSlots = toSendSlots.filter((slot) => claimedSlotKeys.has(`${slot.occurrenceId}#${slot.cellKey}`));
     const assignmentGroups = new Map();
@@ -599,7 +629,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
         actionRef, actionClaimToken: action.claimToken, now, status: "review_required",
         failureClassification: "response_token_expired",
-        reviewReason: "The response link expired before delivery.", timestamp: () => stamp(now) });
+        reviewReason: "The response link expired before delivery.", timestamp: () => stamp(now), ...reservationArgs });
       return { review: true };
     }
     const fingerprint = hashValue(JSON.stringify([message.subject, message.text, message.html]));
@@ -608,7 +638,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         actionRef, actionClaimToken: action.claimToken, now, status: "review_required",
         failureClassification: "message_changed",
         reviewReason: "The email content changed after it was prepared. Review the schedule before sending.",
-        timestamp: () => stamp(now) });
+        timestamp: () => stamp(now), ...reservationArgs });
       return { review: true };
     }
     const communicationContentSnapshot = createScheduleCommunicationContentSnapshot({
@@ -650,7 +680,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       const suppressed = await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
         actionRef, actionClaimToken: action.claimToken, now, status: "suppressed",
         failureClassification: "authorization_changed_before_dispatch", reviewReason: preDispatch.reason,
-        lastError: null, timestamp: () => stamp(now) });
+        lastError: null, timestamp: () => stamp(now), ...reservationArgs });
       return suppressed ? { suppressed: true } : { blocked: true };
     }
     const beforeSendRecipient = await readRecipients({ churchId: action.churchId, team: preDispatch.team,
@@ -663,11 +693,13 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       const suppressed = await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
         actionRef, actionClaimToken: action.claimToken, now, status: "suppressed",
         failureClassification: "eligibility_changed_before_dispatch",
-        reviewReason: latest?.reason || "recipient_or_assignment_changed", lastError: null, timestamp: () => stamp(now) });
+        reviewReason: latest?.reason || "recipient_or_assignment_changed", lastError: null,
+        timestamp: () => stamp(now), ...reservationArgs });
       return suppressed ? { suppressed: true } : { blocked: true };
     }
     if (!await confirmScheduleAssignmentEmailDispatch({ db, ref, coverageRows: claimed.toSendRows,
-      actionRef, actionClaimToken: action.claimToken, claimToken, now })) return { blocked: true };
+      actionRef, actionClaimToken: action.claimToken, claimToken, ...reservationArgs,
+      reservationChannel: "email", reservationPurpose: "schedule_assignment_email_notification", now })) return { blocked: true };
     try {
       const providerResponse = await sendEmail({ to: latest.email, subject: message.subject, textBody: message.text,
         htmlBody: message.html, tags: { type: "schedule_assigned", source: "published_schedule_automation" },
@@ -676,11 +708,12 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       if (!providerMessageId) {
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken, status: "unknown",
           failureClassification: "missing_provider_receipt",
-          reviewReason: "The provider response did not include an acceptance receipt.", timestamp: () => stamp(now) });
+          reviewReason: "The provider response did not include an acceptance receipt.",
+          timestamp: () => stamp(now), ...reservationArgs });
         return { review: true };
       }
       const accepted = await finalizeAcceptedWithLedger({ db, ref, claimToken, recipient: latest,
-        coverageRows: claimed.toSendRows, now, providerMessageId });
+        coverageRows: claimed.toSendRows, now, providerMessageId, reservationArgs });
       return accepted ? { accepted: true } : { review: true };
     } catch (error) {
       const statusCode = Number(error?.statusCode || error?.status || error?.response?.status || 0);
@@ -691,7 +724,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         await finishScheduleAssignmentEmail({ db, ref, coverageRows: claimed.toSendRows, claimToken,
           status: "retryable_failure", nextAttemptAt: retryAt, safeToRetryUntil,
           failureClassification: "provider_rejected_retryable", lastError: "Email provider asked the sender to retry later.",
-          timestamp: () => stamp(now) });
+          timestamp: () => stamp(now), ...reservationArgs });
         return { retryAt };
       }
       const definiteRejection = statusCode >= 400 && statusCode < 500 && statusCode !== 409;
@@ -700,7 +733,7 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
         failureClassification: definiteRejection ? "provider_rejected" : "provider_outcome_uncertain",
         reviewReason: definiteRejection ? null : "The provider outcome could not be confirmed; automatic resend is held.",
         lastError: definiteRejection ? "The email provider rejected the request." : "Email outcome could not be confirmed.",
-        timestamp: () => stamp(now) });
+        timestamp: () => stamp(now), ...reservationArgs });
       return definiteRejection ? { failed: true } : { review: true };
     }
   };
@@ -775,9 +808,13 @@ export const createSchedulingPublishedScheduleNotificationOperation = ({
       if (row.churchId !== churchId || row.teamId !== teamId || row.scheduleId !== action.scheduleId || row.operationId !== action.actionId) continue;
       const coverageRefs = (row.assignmentCoverage || []).map((slot) =>
         slot?.id ? db.collection(COLLECTIONS.notificationDeliveries).doc(slot.id) : null).filter(Boolean);
+      const reservationRows = reservationRowsForRecipient({ db, action, recipient: { memberId: row.recipientId },
+        slots: row.assignmentCoverage || [], schedule: initial.schedule });
       if (row.status === "sending") {
         const recovered = await recoverExpiredSchedulingEmailLease({ db, ref: doc.ref, actionRef,
-          actionClaimToken: action.claimToken, coverageRefs, timestamp: () => stamp(now), now });
+          actionClaimToken: action.claimToken, coverageRefs, reservationRows,
+          reservationOwnerOperationId: action.actionId, reservationIntentId: action.actionId,
+          timestamp: () => stamp(now), now });
         if (recovered.stale) return { blocked: true, completed: false,
           reason: "The published schedule notification claim is no longer current.", ...counts };
         if (recovered.recovered) { counts.uncertainCount += 1; continue; }
