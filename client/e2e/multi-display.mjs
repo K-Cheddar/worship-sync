@@ -874,9 +874,7 @@ try {
   await browser.close();
   browser = undefined;
 
-  if (realPreviewVisualOnly) {
-    console.log("Real display source and staged previews passed desktop and narrow layout checks in Chromium.");
-  } else {
+  if (realPreviewVisualOnly) console.log("Real display source and staged previews passed desktop and narrow layout checks in Chromium.");
   const electronUserData = join(buildDir, "electron-user-data");
   await mkdir(electronUserData, { recursive: true });
   const electronEnv = Object.fromEntries(
@@ -924,8 +922,9 @@ try {
     await stopChildProcessTree(electronProcess);
     electronProcess = undefined;
   }
-  console.log("Multi-display rendering and video sync passed in Chromium and Electron with isolated Firebase fixtures.");
-  }
+  console.log(realPreviewVisualOnly
+    ? "Real display source and staged previews passed in Chromium and Electron."
+    : "Multi-display rendering and video sync passed in Chromium and Electron with isolated Firebase fixtures.");
 } finally {
   await desktopPage?.close().catch(() => undefined);
   await desktop?.close().catch(() => undefined);
