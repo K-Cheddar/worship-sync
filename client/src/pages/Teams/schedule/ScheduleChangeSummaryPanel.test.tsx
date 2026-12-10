@@ -192,7 +192,9 @@ describe("ScheduleChangeSummaryPanel", () => {
     jest.mocked(getTeamScheduleChangeDetails).mockResolvedValue(detailsResponse({
       summary: { ...summary, changeCount: 0, affectedVolunteerCount: 0 }, details: [], proposals: [proposal],
       blocked: [{ memberId: "member-b", name: "Sam Rivera", state: "uncertain", items: [proposal.items[0]],
-        pendingCommunications: [{ channel: "sms", state: "uncertain" }] }],
+        pendingCommunications: [{ channel: "sms", state: "uncertain" }] },
+        { memberId: "member-c", name: "Riley Chen", state: "investigation_required", items: [proposal.items[0]],
+          pendingCommunications: [] }],
       proposalCount: 1,
     }));
     render(<ScheduleChangeSummaryPanel {...props} />);
@@ -203,6 +205,8 @@ describe("ScheduleChangeSummaryPanel", () => {
     expect(screen.getByText("Changes requiring attention")).toBeInTheDocument();
     expect(screen.getByText("Sam Rivera")).toBeInTheDocument();
     expect(screen.getByText(/delivery outcome needs review/i)).toBeInTheDocument();
+    expect(screen.getByText("Removal details need review")).toBeInTheDocument();
+    expect(screen.getByText(/Review the schedule history to identify the removed responsibility/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Prepare review" })).toBeDisabled();
   });
 

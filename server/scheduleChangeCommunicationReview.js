@@ -54,6 +54,10 @@ const acceptedResponsibilityMatchesCurrent = (row, current, changes, acceptedRow
   if (identityMatchesCurrent(row, current)) return true;
   const assignment = row.assignment;
   if (!assignment || row.recipientId !== current.memberId && row.memberId !== current.memberId) return false;
+  // A generation is delivery identity, not responsibility identity. An
+  // accepted identical responsibility in this same occurrence remains known
+  // after remove-and-restore creates a new generation. No coverage is copied.
+  if (sameSlot(assignment, current) && exactAssignmentContent(assignment, current)) return true;
   if (changes.some((change) => factMapsAcceptedToCurrent(change, assignment, current))) return true;
 
   // If the role changed more than once, the final diff may omit an intermediate
@@ -156,6 +160,13 @@ const makeDifference = ({ memberId, kind, previousAssignments = [], currentAssig
     recipientId: memberId,
     purpose: changePurpose(kind),
     previous,
+    historicalAssignmentScope: kind === "assignment_removal" ? previous.map((assignment) => ({
+      recipientId: memberId,
+      logicalOccurrenceId: assignment.logicalOccurrenceId || assignment.occurrenceId || "",
+      occurrenceId: assignment.occurrenceId || "",
+      cellKey: assignment.cellKey || "",
+      assignmentGeneration: assignment.assignmentGeneration || "",
+    })) : [],
     current,
     changeIds: factualChangeIds,
     changeFingerprints: sortedUnique(changeFingerprints),
@@ -174,6 +185,9 @@ const makeDifference = ({ memberId, kind, previousAssignments = [], currentAssig
     changeFingerprints: sortedUnique(changeFingerprints),
     evidenceState,
     previousContentKnown: previous.length > 0 && evidenceState === "exact_content_known",
+    historicalAssignmentScope: content.historicalAssignmentScope,
+    requiresInvestigation: kind === "assignment_removal" && previous.some((assignment) =>
+      !clean(assignment.memberId || memberId) || !occurrenceIdFor(assignment) || !String(assignment.cellKey || "")),
     historyComplete,
   };
 };
@@ -184,7 +198,7 @@ const makeDifference = ({ memberId, kind, previousAssignments = [], currentAssig
  * generation here can establish that a responsibility is already known, but
  * never transfers or writes initial-delivery coverage to the new generation.
  */
-export const reconcileScheduleCommunicationProposals = ({ changes = [], currentAssignments = [],
+export const reconcileScheduleCommunicationProposals = ({ changes = [], currentAssignments = [], historicalAssignments = [],
   acceptedCommunications = [], legacyCoverage = [], pendingCommunications = [], historyComplete = true } = {}) => {
   if (!historyComplete) return { historyComplete: false, proposals: [], blocked: [], addressed: [] };
 
@@ -227,7 +241,8 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
       const acceptedRemovals = memberAccepted.filter((row) => row.assignment?.assignmentStatus === "removed" &&
         sameSlot(row.assignment, assignment));
       const exactStates = matchingStates.filter((row) => row.assignment?.assignmentStatus !== "removed" &&
-        (sameGeneration(row.assignment, assignment) || row.purpose === "replacement_request" && row.invitationAccepted === true) &&
+        (sameGeneration(row.assignment, assignment) || row.purpose === "replacement_request" && row.invitationAccepted === true ||
+          sameSlot(row.assignment, assignment)) &&
         exactAssignmentContent(row.assignment, assignment));
       if (exactStates.length) {
         memberAddressed.push({ assignment, channels: sortedUnique(exactStates.map((row) => row.channel)),
@@ -268,6 +283,14 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
     }
 
     const removalCandidates = new Map();
+    const historicalRows = historicalAssignments.filter((row) => clean(row.memberId) === memberId);
+    const resolveHistoricalAssignment = (assignment) => {
+      const occurrence = occurrenceIdFor(assignment);
+      const matches = historicalRows.filter((row) => occurrence && occurrenceIdFor(row) === occurrence &&
+        String(row.cellKey || "") === String(assignment.cellKey || "") &&
+        (!clean(assignment.assignmentGeneration) || sameGeneration(row, assignment)));
+      return matches.length === 1 ? { ...matches[0], ...assignment, memberId } : { ...assignment, memberId };
+    };
     const addRemovalCandidate = ({ assignment, evidenceState, channels = [], source }) => {
       if (!assignment || assignment.memberId && assignment.memberId !== memberId) return;
       const candidate = { ...assignment, memberId };
@@ -297,6 +320,20 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
         assignmentGeneration: row.assignmentGeneration || "" }, evidenceState: "assignment_coverage_content_unknown",
       channels: [row.channel], source: "legacy_coverage" });
     });
+    memberPending.forEach((row) => {
+      const coverage = Array.isArray(row.assignmentCoverage) ? row.assignmentCoverage
+        : Array.isArray(row.slots) ? row.slots : [];
+      for (const slot of coverage) {
+        const occurrence = clean(slot.logicalOccurrenceId || slot.occurrenceId || slot.coverageOccurrenceId);
+        const identity = resolveHistoricalAssignment({ recipientId: memberId, memberId,
+          occurrenceId: slot.occurrenceId || occurrence, logicalOccurrenceId: slot.logicalOccurrenceId || occurrence,
+          cellKey: slot.cellKey || "", assignmentGeneration: slot.assignmentGeneration || row.assignmentGeneration || "" });
+        if (!current.some((assignment) => sameSlot(assignment, identity))) {
+          addRemovalCandidate({ assignment: identity, evidenceState: "assignment_coverage_content_unknown",
+            channels: [row.channel], source: row.source || "pending_communication" });
+        }
+      }
+    });
     const removedFacts = facts.filter((change) => ["assignment_removed", "assignment_reassigned"].includes(change.category));
     for (const change of removedFacts) {
       for (const previous of assignmentRows(change, "before")) {
@@ -320,12 +357,19 @@ export const reconcileScheduleCommunicationProposals = ({ changes = [], currentA
       const hasAcceptedOrLegacyEvidence = candidate.evidenceState !== "no_matching_evidence";
       const previousPending = pendingTouches(memberPending, memberId, [previous]);
       if (!hasAcceptedOrLegacyEvidence && !previousPending.length) continue;
-      const exactPrevious = candidate.evidenceState === "exact_content_known" ? [previous] : [];
-      const evidenceState = exactPrevious.length ? "exact_content_known" : "assignment_coverage_content_unknown";
-      const item = makeDifference({ memberId, kind: "assignment_removal", previousAssignments: exactPrevious,
+      // Preserve the historical scope and verified facts in authorization
+      // even when old message content is unavailable. The flag stays false.
+      const previousScope = [resolveHistoricalAssignment(previous)];
+      const contentKnown = candidate.evidenceState === "exact_content_known";
+      const evidenceState = contentKnown ? "exact_content_known" : "assignment_coverage_content_unknown";
+      const item = makeDifference({ memberId, kind: "assignment_removal", previousAssignments: previousScope,
         changeIds: relatedRemovalFacts.map((change) => change.changeId),
         changeFingerprints: relatedRemovalFacts.map((change) => change.changeFingerprint), evidenceState });
-      if (previousPending.length) {
+      if (item.requiresInvestigation) {
+        blocked.push({ memberId, state: "investigation_required", items: [item], pendingCommunications: previousPending.map((pending) => ({
+          channel: pending.channel || "", state: pending.state,
+        })) });
+      } else if (previousPending.length) {
         blocked.push({ memberId, state: previousPending.some((pending) => ["uncertain", "review_required"].includes(pending.state))
           ? "uncertain" : "queued", items: [item], pendingCommunications: previousPending.map((pending) => ({
           channel: pending.channel || "", state: pending.state,
@@ -357,6 +401,8 @@ export const buildScheduleChangeMessageModel = ({ churchName, teamName, recipien
     previousAssignments: item.previousAssignments || [],
     currentAssignments: item.currentAssignments || [],
     previousContentKnown: item.previousContentKnown === true,
+    historicalAssignmentScope: item.historicalAssignmentScope || [],
+    requiresInvestigation: item.requiresInvestigation === true,
     evidenceState: item.evidenceState || "no_matching_evidence",
   })),
 });
@@ -415,9 +461,15 @@ export const renderScheduleChangePreview = ({ channel, model, responseUrl = "[sc
       current.forEach((assignment) => lines.push(`Added to your schedule: ${assignmentDescription(assignment, timeZone)}`));
       needsResponseLinks = needsResponseLinks || current.length > 0;
     } else if (item.kind === "assignment_removal") {
-      previous.forEach((assignment) => lines.push(item.previousContentKnown
-        ? `Your ${assignmentDescription(assignment, timeZone)} assignment was removed.`
-        : "An assignment was removed from your schedule."));
+      previous.forEach((assignment) => {
+        const hasVerifiedFacts = Boolean(assignment.serviceName || assignment.positionName || assignment.positionId ||
+          assignment.startsAt || assignment.serviceDate);
+        const description = hasVerifiedFacts ? assignmentDescription(assignment, timeZone)
+          : "one of your scheduled responsibilities";
+        lines.push(item.previousContentKnown
+          ? `Your ${description} assignment was removed.`
+          : `Your ${description} assignment was removed. Earlier message details are unavailable.`);
+      });
     } else if (item.kind === "assignment_update") {
       if (item.previousContentKnown && previous.length && current.length) {
         const pairedCount = Math.max(previous.length, current.length);

@@ -18278,6 +18278,7 @@ export const createTeamsAuthHandlers = ({
     const reconciliation = reconcileScheduleCommunicationProposals({
       changes,
       currentAssignments: currentBaseline.assignmentSlots,
+      historicalAssignments: baseline?.assignmentSlots || [],
       acceptedCommunications,
       legacyCoverage,
       pendingCommunications,

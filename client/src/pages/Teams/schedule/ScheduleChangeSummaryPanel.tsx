@@ -374,6 +374,14 @@ const ScheduleChangeSummaryPanel = ({ churchId, scheduleId, scheduleRevision, po
               </div>)}
             </section> : null}
 
+            {blocked.some((row) => row.state === "investigation_required") ? <section aria-labelledby="change-review-investigation-heading" className="space-y-2">
+              <h3 id="change-review-investigation-heading" className="font-semibold text-gray-100">Removal details need review</h3>
+              {blocked.filter((row) => row.state === "investigation_required").map((row) => <div key={`${row.memberId}:${row.state}`} className="rounded border border-amber-700/50 bg-amber-950/15 p-3 text-sm">
+                <p className="font-medium text-gray-100">{row.name}</p>
+                <p className="mt-1 text-xs text-amber-100">Review the schedule history to identify the removed responsibility before preparing a message.</p>
+              </div>)}
+            </section> : null}
+
             {addressed.length ? <section aria-labelledby="change-review-addressed-heading" className="space-y-2">
               <h3 id="change-review-addressed-heading" className="font-semibold text-gray-100">Already up to date</h3>
               {addressed.map((row) => <div key={row.memberId} className="rounded border border-gray-700 p-3 text-sm">

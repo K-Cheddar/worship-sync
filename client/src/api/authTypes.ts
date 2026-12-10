@@ -1167,8 +1167,10 @@ export type TeamScheduleChangeProposalItem = {
   kind: "initial_assignment" | "assignment_update" | "assignment_removal";
   purpose: string;
   previousAssignments: TeamScheduleChangeAssignment[];
+  historicalAssignmentScope?: TeamScheduleChangeAssignment[];
   currentAssignments: TeamScheduleChangeAssignment[];
   previousContentKnown: boolean;
+  requiresInvestigation?: boolean;
   evidenceState: "exact_content_known" | "assignment_coverage_content_unknown" | "no_matching_evidence";
   changeIds: string[];
   changeFingerprints: string[];
@@ -1195,7 +1197,7 @@ export type TeamScheduleChangeProposal = {
 export type TeamScheduleChangeBlocked = {
   memberId: string;
   name: string;
-  state: "uncertain" | "queued";
+  state: "uncertain" | "queued" | "investigation_required";
   items: TeamScheduleChangeProposalItem[];
   pendingCommunications: { channel: string; state: string }[];
 };

@@ -305,6 +305,8 @@ Editors can review new/removed assignments, reassignments, unambiguous position 
 
 **Approval source:** Current product-owner request, “WorshipSync — Scheduling & Notifications UX Refinement, Phase 3C.2: Communicated-State Reconciliation and Schedule Change Review,” supplied 2026-12-07. The publication baseline and saved-state difference behavior remain as approved in Phase 3C.1.
 
+**Phase 3C.3 intent and status (product-owner request, 2026-12-09):** Leaders will explicitly confirm exact, separately selected email or SMS schedule-change work. Confirmation, durable processing, recovery, and monitoring must reuse the existing notification delivery systems. Acceptance, rather than review or queueing, advances communicated state. Assignment removal does not imply service cancellation; cancellation wording remains unavailable without saved cancellation evidence. Development has corrected historical removal identity and wording, uncertain removed-assignment discovery, and responsibility-versus-generation reconciliation. Confirmation, dispatch, operation recovery, and accepted-state advancement are not implemented by that correction. See the [Phase 3C.3 implementation record](../team-schedule-change-delivery-phase-3c3.md); Phase 3C.3 is in progress.
+
 ## Implementation references
 
 These references locate current code, not additional product requirements.

@@ -120,6 +120,72 @@ test("a communicated assignment removed later remains reviewable even when publi
   assert.equal(result.proposals[0].items[0].previousContentKnown, true);
 });
 
+test("multiple historical removals preserve independent identity, verified wording, and signed content scope", () => {
+  const published = threeSabbathSchedule();
+  const baseline = makeBaseline(published);
+  const assignments = currentAssignments(published);
+  const result = reconcileScheduleCommunicationProposals({
+    changes: [], currentAssignments: [], historicalAssignments: assignments,
+    acceptedCommunications: assignments.slice(0, 2).map((assignment) => accepted(assignment)),
+  });
+  const items = result.proposals[0].items;
+  assert.equal(items.length, 2);
+  assert.notEqual(items[0].differenceId, items[1].differenceId);
+  assert.notEqual(items[0].contentFingerprint, items[1].contentFingerprint);
+  assert.ok(items.every((item) => item.historicalAssignmentScope[0].recipientId === "james"));
+  assert.ok(items.every((item) => item.historicalAssignmentScope[0].assignmentGeneration));
+  assert.ok(items.every((item) => item.previousContentKnown));
+  assert.equal(baseline.assignmentSlots.length, 3);
+
+  const unknown = reconcileScheduleCommunicationProposals({
+    changes: [], currentAssignments: [], historicalAssignments: assignments,
+    legacyCoverage: assignments.slice(0, 2).map((assignment) => ({ recipientId: assignment.memberId,
+      channel: "email", occurrenceId: assignment.occurrenceId, logicalOccurrenceId: assignment.logicalOccurrenceId,
+      cellKey: assignment.cellKey, assignmentGeneration: assignment.assignmentGeneration })),
+  });
+  const unknownItems = unknown.proposals[0].items;
+  assert.equal(unknownItems.length, 2);
+  assert.ok(unknownItems.every((item) => !item.previousContentKnown));
+  const previews = unknownItems.map((item) => renderScheduleChangePreview({ channel: "sms", model: {
+    churchName: "WorshipSync", teamName: "Media", items: [item],
+  } }).body);
+  assert.match(previews[0], /Sabbath Service/);
+  assert.match(previews[0], /Camera 1/);
+  assert.match(previews[0], /Earlier message details are unavailable/);
+  assert.notEqual(previews[0], previews[1], "each removed occurrence remains identifiable");
+});
+
+test("uncertain added assignment removed back to baseline remains visible but never becomes a new initial send", () => {
+  const published = schedule();
+  const baseline = makeBaseline(published);
+  const added = schedule({ slots: [cell("member-a")] });
+  const addedAssignment = currentAssignments(added)[0];
+  const result = reconcileScheduleCommunicationProposals({
+    changes: changesFor(baseline, published), currentAssignments: [], historicalAssignments: baseline.assignmentSlots,
+    pendingCommunications: [{ memberId: "member-a", channel: "email", state: "uncertain", source: "notification_intent",
+      assignmentCoverage: [{ occurrenceId: addedAssignment.occurrenceId,
+        logicalOccurrenceId: addedAssignment.logicalOccurrenceId, cellKey: addedAssignment.cellKey,
+        assignmentGeneration: addedAssignment.assignmentGeneration }] }],
+  });
+  assert.equal(result.proposals.length, 0);
+  assert.equal(result.blocked.length, 1);
+  assert.equal(result.blocked[0].state, "uncertain");
+  assert.equal(result.blocked[0].items[0].kind, "assignment_removal");
+  assert.equal(result.blocked[0].items[0].historicalAssignmentScope[0].assignmentGeneration,
+    addedAssignment.assignmentGeneration);
+});
+
+test("historical removal without a safe occurrence identity requires investigation", () => {
+  const result = reconcileScheduleCommunicationProposals({ currentAssignments: [], pendingCommunications: [{
+    memberId: "member-a", channel: "email", state: "uncertain", assignmentCoverage: [{
+      occurrenceId: "", logicalOccurrenceId: "", cellKey: "camera::0", assignmentGeneration: "gen-a",
+    }],
+  }] });
+  assert.equal(result.proposals.length, 0);
+  assert.equal(result.blocked[0].state, "investigation_required");
+  assert.equal(result.blocked[0].items[0].requiresInvestigation, true);
+});
+
 test("a later initial email containing the current service time addresses the time change", () => {
   const published = schedule({ slots: [cell("member-a")] });
   const baseline = makeBaseline(published);
@@ -270,6 +336,21 @@ test("an accepted removal suppresses a repeated removal but does not cover a res
   assert.equal(afterRestore.proposals[0].items[0].kind, "initial_assignment");
 });
 
+test("restoring identical responsibility under a new generation remains known without transferring coverage", () => {
+  const original = schedule({ slots: [cell("member-a")] });
+  const acceptedOriginal = accepted(currentAssignments(original)[0]);
+  const restored = schedule({ slots: [cell("member-a", "camera::0", { assignmentCreatedAt: "2026-12-07T13:00:00.000Z" })] });
+  const restoredAssignment = currentAssignments(restored)[0];
+  assert.notEqual(restoredAssignment.assignmentGeneration, acceptedOriginal.assignment.assignmentGeneration);
+  const result = reconcileScheduleCommunicationProposals({ currentAssignments: [restoredAssignment],
+    acceptedCommunications: [acceptedOriginal] });
+  assert.deepEqual(result.proposals, []);
+  assert.equal(result.addressed[0].assignments[0].assignment.assignmentGeneration,
+    restoredAssignment.assignmentGeneration);
+  assert.equal(acceptedOriginal.assignment.assignmentGeneration === restoredAssignment.assignmentGeneration, false,
+    "reconciliation does not mutate or copy generation-specific accepted evidence");
+});
+
 test("three recurring Sabbath assignments reconcile removal, one service change, and an unchanged service independently", () => {
   const published = threeSabbathSchedule();
   const baseline = makeBaseline(published);
@@ -341,7 +422,8 @@ test("legacy and uncertain removal history stay reviewable without inventing old
     logicalOccurrenceId: old.logicalOccurrenceId, cellKey: old.cellKey, assignmentGeneration: old.assignmentGeneration }];
   const noCurrentFacts = reconcileScheduleCommunicationProposals({ currentAssignments: [], legacyCoverage: exactLegacy });
   assert.equal(noCurrentFacts.proposals[0].items[0].kind, "assignment_removal");
-  assert.deepEqual(noCurrentFacts.proposals[0].items[0].previousAssignments, []);
+  assert.equal(noCurrentFacts.proposals[0].items[0].previousAssignments[0].cellKey, "camera::0");
+  assert.equal(noCurrentFacts.proposals[0].items[0].previousContentKnown, false);
   assert.equal(noCurrentFacts.proposals[0].items[0].evidenceState, "assignment_coverage_content_unknown");
 
   const baseline = makeBaseline(published);
@@ -351,11 +433,12 @@ test("legacy and uncertain removal history stay reviewable without inventing old
     cellKey: old.cellKey, assignmentGeneration: old.assignmentGeneration,
   }] }];
   const blocked = reconcileScheduleCommunicationProposals({ changes: changesFor(baseline, removed), currentAssignments: [],
-    pendingCommunications: pending });
+    historicalAssignments: baseline.assignmentSlots, pendingCommunications: pending });
   assert.equal(blocked.proposals.length, 0);
   assert.equal(blocked.blocked[0].state, "uncertain");
   assert.equal(blocked.blocked[0].items[0].kind, "assignment_removal");
-  assert.deepEqual(blocked.blocked[0].items[0].previousAssignments, []);
+  assert.equal(blocked.blocked[0].items[0].previousAssignments[0].cellKey, "camera::0");
+  assert.equal(blocked.blocked[0].items[0].previousContentKnown, false);
 
   const removalReceipt = accepted({ ...old, assignmentStatus: "removed" }, {
     purpose: "schedule_change_assignment_removal", channel: "sms" });
