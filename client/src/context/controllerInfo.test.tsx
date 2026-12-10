@@ -221,6 +221,7 @@ const Probe = () => {
       <div data-testid="recovery-status">{context?.contentDatabaseRecovery?.status}</div>
       <div data-testid="recovery-message">{context?.contentDatabaseRecovery?.message}</div>
       <div data-testid="recovery-content-available">{String(context?.contentDatabaseRecovery?.savedContentAvailable ?? false)}</div>
+      <div data-testid="recovery-enabled">{String(context?.isContentDatabaseRecoveryEnabled ?? false)}</div>
       <div data-testid="recovery-sync-resumed">{String(context?.contentDatabaseRecovery?.syncResumed ?? false)}</div>
       <div data-testid="recovery-progress">{JSON.stringify(context?.contentDatabaseRecovery?.progress ?? null)}</div>
       <div data-testid="bootstrap-ready">{context?.bootstrapReady ? "yes" : "no"}</div>
@@ -263,8 +264,12 @@ describe("ControllerInfoProvider", () => {
     });
 
     expect(getContentDatabaseRecoveryCopy("replacement-missing-after-cutover").actionLabel).toBeUndefined();
-    expect(getContentDatabaseRecoveryCopy("recovery-unsupported", true).actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-unsupported", { terminalRecoveryFailure: true }).actionLabel).toBeUndefined();
     expect(getContentDatabaseRecoveryCopy("recovery-disabled-after-deferral").actionLabel).toBeUndefined();
+    expect(getContentDatabaseRecoveryCopy("recovery-disabled-after-deferral", { recoveryEnabled: true })).toMatchObject({
+      actionLabel: "Try again",
+      message: "Sync is still paused on this device. Try again to restore it.",
+    });
     expect(retainedContentDatabaseCleanupConfirmationMessage).toContain(
       "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.",
     );
@@ -512,10 +517,15 @@ describe("ControllerInfoProvider", () => {
     ));
     expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred");
     expect(screen.getByTestId("recovery-content-available")).toHaveTextContent("true");
+    expect(screen.getByTestId("recovery-enabled")).toHaveTextContent("false");
     expect(mockPouchInstances.map(({ name }) => name)).toContain(
       "worship-sync-startup-test-church-recovery-generation-2",
     );
     expect(replicationCalls.filter(({ name }) => !name.includes("bibles"))).toHaveLength(0);
+    const confirm = jest.spyOn(window, "confirm");
+    fireEvent.click(screen.getByRole("button", { name: "Retry recovery" }));
+    expect(confirm).not.toHaveBeenCalled();
+    expect(recovery.retryContentDatabaseRecovery).not.toHaveBeenCalled();
   });
 
   it("honors a completed selected generation in diagnostic startup mode", async () => {
@@ -541,6 +551,29 @@ describe("ControllerInfoProvider", () => {
     expect(mockPouchInstances.map(({ name }) => name)).toContain(
       "worship-sync-startup-test-church-recovery-generation-2",
     );
+  });
+
+  it("allows a deferred diagnostic-mode recovery to be retried after normal startup resumes", async () => {
+    const recovery = jest.requireMock("../utils/contentDatabaseRecovery");
+    recovery.prepareContentDatabaseRecovery.mockResolvedValue({
+      enabled: true,
+      selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      status: "deferred",
+      reason: "recovery-disabled-after-deferral",
+      record: {
+        tenantId: "startup-test-church",
+        baseDatabaseName: "worship-sync-startup-test-church",
+        status: "deferred",
+        reason: "recovery-disabled-after-deferral",
+        selectedDatabaseName: "worship-sync-startup-test-church-recovery-generation-2",
+      },
+    });
+    resolveCouchSession();
+    renderAuthenticatedStartup();
+
+    await waitFor(() => expect(screen.getByTestId("recovery-status")).toHaveTextContent("deferred"));
+    expect(screen.getByTestId("recovery-enabled")).toHaveTextContent("true");
+    expect(screen.getByTestId("recovery-message")).toHaveTextContent("Sync is still paused on this device. Try again to restore it.");
   });
 
   it("defers pathological startup until the operator confirms the same-storage update prerequisite", async () => {

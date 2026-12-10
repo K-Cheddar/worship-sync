@@ -12,6 +12,11 @@ export type ContentDatabaseRecoveryCopy = {
   };
 };
 
+type ContentDatabaseRecoveryCopyOptions = {
+  terminalRecoveryFailure?: boolean;
+  recoveryEnabled?: boolean;
+};
+
 const sameStorageSafetyMessage =
   "Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.";
 
@@ -28,7 +33,10 @@ const retryConfirmation = (
 
 export const getContentDatabaseRecoveryCopy = (
   reason?: ContentRecoveryReason,
-  terminalRecoveryFailure = false,
+  {
+    terminalRecoveryFailure = false,
+    recoveryEnabled = false,
+  }: ContentDatabaseRecoveryCopyOptions = {},
 ): ContentDatabaseRecoveryCopy => {
   if (
     reason === "multiple-contexts" ||
@@ -74,6 +82,18 @@ export const getContentDatabaseRecoveryCopy = (
   }
 
   if (reason === "recovery-disabled-after-deferral") {
+    if (recoveryEnabled) {
+      return {
+        title: "Sync paused",
+        message: "Sync is still paused on this device. Try again to restore it.",
+        actionLabel: "Try again",
+        confirmation: retryConfirmation(
+          "Try sync again",
+          "WorshipSync will try to restore sync on this device.",
+          "Try again",
+        ),
+      };
+    }
     return {
       title: "Sync paused",
       message: "WorshipSync can't sync changes here. Close this screen and reopen WorshipSync normally to try again.",

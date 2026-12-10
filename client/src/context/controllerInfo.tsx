@@ -200,7 +200,9 @@ export const describeControllerSyncError = (error: unknown) => {
 };
 
 export const getContentDatabaseRecoveryMessage = (
-  recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record">,
+  recovery: Pick<ContentDatabaseRecoveryUi, "status" | "reason" | "record"> & {
+    recoveryEnabled?: boolean;
+  },
 ) => {
   if (recovery.status === "optimizing") {
     return "WorshipSync is restoring saved content on this device so your changes can sync again.";
@@ -208,7 +210,11 @@ export const getContentDatabaseRecoveryMessage = (
   if (recovery.status !== "deferred") return undefined;
   return getContentDatabaseRecoveryCopy(
     recovery.reason,
-    recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete",
+    {
+      terminalRecoveryFailure: recovery.reason === "recovery-unsupported" &&
+        recovery.record?.status === "complete",
+      recoveryEnabled: recovery.recoveryEnabled,
+    },
   ).message;
 };
 
@@ -228,6 +234,7 @@ type ControllerInfoContextType = {
   connectionStatus: ConnectionStatus;
   startupInfo: ControllerStartupInfo;
   contentDatabaseRecovery?: ContentDatabaseRecoveryUi;
+  isContentDatabaseRecoveryEnabled?: boolean;
   retryContentDatabaseRecovery?: (safetyPrerequisiteAcknowledged?: boolean) => Promise<boolean>;
   bibleStartupFailure: StartupFailure | null;
   subscribeToStartupActivity: StartupActivitySubscription;
@@ -803,7 +810,12 @@ const ControllerInfoProvider = ({ children }: any) => {
       status: "failed",
       retryCount: 0,
       failureReason: "replication",
-              message: getContentDatabaseRecoveryMessage({ status: "deferred", reason, record: deferredRecord }),
+              message: getContentDatabaseRecoveryMessage({
+                status: "deferred",
+                reason,
+                record: deferredRecord,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
+              }),
     });
     recordStartupDiagnostic("content", "recovery.deferred", {
       reason,
@@ -818,6 +830,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     activeDatabaseKey,
     churchId,
     contentAccountId,
+    isContentDatabaseRecoveryEnabled,
     noteStartupActivity,
     protectContentDatabase,
   ]);
@@ -1567,6 +1580,7 @@ const ControllerInfoProvider = ({ children }: any) => {
   const retryCurrentContentDatabaseRecovery = useCallback(async (
     safetyPrerequisiteAcknowledged = false,
   ) => {
+    if (!isContentDatabaseRecoveryEnabled) return false;
     if (activeContentRecovery.status !== "deferred") return false;
     if (
       activeContentRecovery.reason === "replacement-missing-after-cutover" ||
@@ -1591,6 +1605,7 @@ const ControllerInfoProvider = ({ children }: any) => {
     activeContentRecovery.status,
     activeContentRecovery.reason,
     activeContentRecovery.record,
+    isContentDatabaseRecoveryEnabled,
   ]);
 
   const bibleSyncDb = useCallback(
@@ -2059,6 +2074,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                 status: "deferred",
                 reason: prepared.reason,
                 record: prepared.record,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
             setDbProgress(null);
@@ -2089,6 +2105,7 @@ const ControllerInfoProvider = ({ children }: any) => {
               message: getContentDatabaseRecoveryMessage({
                 status: "deferred",
                 reason: prepared.reason ?? "inspection-incomplete",
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
           }
@@ -2116,6 +2133,7 @@ const ControllerInfoProvider = ({ children }: any) => {
                 status: "deferred",
                 reason: previousRecovery.reason,
                 record: previousRecovery.record,
+                recoveryEnabled: isContentDatabaseRecoveryEnabled,
               }),
             });
             setDbProgress(null);
@@ -2341,6 +2359,7 @@ const ControllerInfoProvider = ({ children }: any) => {
         status: activeContentRecovery.status,
         reason: activeContentRecovery.reason,
         record: activeContentRecovery.record,
+        recoveryEnabled: isContentDatabaseRecoveryEnabled,
       }),
       record: activeContentRecovery.record,
     }),
@@ -2350,6 +2369,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       activeContentRecovery.progress,
       activeContentRecovery.completedAt,
       activeContentRecovery.record,
+      isContentDatabaseRecoveryEnabled,
       contentDatabaseScope,
       contentLiveSyncActiveScope,
       db,
@@ -3779,6 +3799,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       connectionStatus,
       startupInfo,
       contentDatabaseRecovery,
+      isContentDatabaseRecoveryEnabled,
       retryContentDatabaseRecovery: retryCurrentContentDatabaseRecovery,
       subscribeToStartupActivity,
       login: _login,
@@ -3800,6 +3821,7 @@ const ControllerInfoProvider = ({ children }: any) => {
       connectionStatus,
       startupInfo,
       contentDatabaseRecovery,
+      isContentDatabaseRecoveryEnabled,
       retryCurrentContentDatabaseRecovery,
       subscribeToStartupActivity,
       _logout,

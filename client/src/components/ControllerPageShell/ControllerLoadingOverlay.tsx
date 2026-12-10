@@ -94,7 +94,11 @@ const ControllerLoadingOverlay = ({
   const recoveryCopy = recovery?.status === "deferred"
     ? getContentDatabaseRecoveryCopy(
         recovery.reason,
-        recovery.reason === "recovery-unsupported" && recovery.record?.status === "complete",
+        {
+          terminalRecoveryFailure: recovery.reason === "recovery-unsupported" &&
+            recovery.record?.status === "complete",
+          recoveryEnabled: controllerInfo?.isContentDatabaseRecoveryEnabled,
+        },
       )
     : undefined;
   const confirmedRecoveryAt = recovery?.status === "complete" &&

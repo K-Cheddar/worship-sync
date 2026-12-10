@@ -200,9 +200,10 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
   });
 
-  it("keeps the required startup-mode action visible when saved content cannot be confirmed", () => {
+  it("explains that recovery needs normal startup before retrying", () => {
     render(
       <ControllerInfoContext.Provider value={{
+        isContentDatabaseRecoveryEnabled: false,
         contentDatabaseRecovery: {
           status: "deferred",
           savedContentAvailable: false,
@@ -217,6 +218,32 @@ describe("ControllerLoadingOverlay", () => {
     expect(screen.getByTestId("content-database-recovery-deferred")).toHaveTextContent("Close this screen and reopen WorshipSync normally to try again.");
     expect(screen.getByTestId("content-database-recovery-deferred")).toHaveTextContent("can't sync changes here");
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("offers a safe retry after normal startup resumes", () => {
+    const retryContentDatabaseRecovery = jest.fn();
+    render(
+      <ControllerInfoContext.Provider value={{
+        isContentDatabaseRecoveryEnabled: true,
+        contentDatabaseRecovery: {
+          status: "deferred",
+          savedContentAvailable: true,
+          reason: "recovery-disabled-after-deferral",
+        },
+        retryContentDatabaseRecovery,
+      } as never}>
+        <ControllerLoadingOverlay dbProgress={100} startupInfo={makeStartupInfo({ stage: "completed" })} />
+      </ControllerInfoContext.Provider>,
+    );
+
+    expect(screen.getByTestId("content-database-recovery-deferred-banner")).toHaveTextContent("Sync is still paused on this device. Try again to restore it.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent("WorshipSync will try to restore sync on this device.");
+    expect(dialog).toHaveTextContent("Save any unfinished work and close any other open WorshipSync tabs or windows before continuing.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(retryContentDatabaseRecovery).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
   });
 
   it("shows a connection-specific action when saved content is available", () => {
